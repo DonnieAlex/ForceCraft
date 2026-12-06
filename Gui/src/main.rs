@@ -9195,6 +9195,12 @@ fn folder_relative_path(path: &str, base: &str) -> String {
     path.strip_prefix(&prefix).unwrap_or(path).to_string()
 }
 
+/// Render a moved-pair relationship with ASCII, because the bundled UI font
+/// has no glyph for the Unicode arrow and painted a missing-glyph box.
+fn folder_move_pair_label(left: &str, right: &str) -> String {
+    format!("{left} -> {right}")
+}
+
 /// Parse one side's `user-files` capture into bounded entries. Label queries
 /// return files from the whole depot, so they are filtered to the folder here.
 fn parse_folder_diff_entries(
@@ -13972,6 +13978,32 @@ const JOB_VIEW_RESULT_LIMIT: usize = 2000;
 const JOB_BRIDGE_MAX_JOBS: usize = 500;
 const JOB_VIEW_DEFAULT_POS: (f32, f32) = (240.0, 140.0);
 const JOB_VIEW_DEFAULT_SIZE: (f32, f32) = (760.0, 520.0);
+/// Height of the expanded Jobs filter area. Two action rows (view management
+/// and the Pending bridge), the quick-filter row, the query row and the two
+/// explanatory notes need more space than the single-row layout the other
+/// filtered views use.
+const JOB_VIEW_FILTER_HEIGHT: f32 = 184.0;
+/// Width budget of the action controls in the default 1500 px window with the
+/// default 789 px navigation pane. Controls that exceed this wrap or clip.
+#[cfg(test)]
+const JOB_VIEW_DEFAULT_PANEL_WIDTH: f32 = 692.0;
+#[cfg(test)]
+const JOB_VIEW_MANAGE_ACTIONS: [&str; 6] =
+    ["Apply", "New…", "Save As…", "Edit…", "Rename…", "Delete"];
+#[cfg(test)]
+const JOB_VIEW_BRIDGE_ACTIONS: [&str; 2] = ["Use in Pending", "Clear Pending"];
+
+/// Approximate natural width of one action row, used by the layout test.
+#[cfg(test)]
+fn job_view_action_width(ctx: &egui::Context, labels: &[&str]) -> f32 {
+    const BUTTON_PADDING: f32 = 18.0;
+    const SPACING: f32 = 6.0;
+    labels
+        .iter()
+        .map(|label| text_width(ctx, label, 13.0) + BUTTON_PADDING)
+        .sum::<f32>()
+        + SPACING * labels.len().saturating_sub(1) as f32
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum JobViewField {
@@ -31072,7 +31104,7 @@ impl App {
                 used_right.insert(right.rel.clone());
                 rows.push(FolderDiffRow {
                     class: FolderDiffClass::Moved,
-                    display: format!("{} → {}", left.rel, right.rel),
+                    display: folder_move_pair_label(&left.rel, &right.rel),
                     left: Some(left),
                     right: Some(right.clone()),
                 });
@@ -31207,9 +31239,9 @@ impl App {
                     return;
                 };
                 self.status = format!(
-                    "Moved pair {} → {}: different depot paths cannot be compared in the Diff \
+                    "Moved pair {}: different depot paths cannot be compared in the Diff \
                      window, which compares revisions of one file.",
-                    left.path, right.path
+                    folder_move_pair_label(&left.path, &right.path)
                 );
             }
         }
@@ -37642,7 +37674,9 @@ impl App {
                 | MainTab::GitReferences
         ) {
             150.0
-        } else if matches!(tab, MainTab::Branches | MainTab::Labels | MainTab::Jobs) {
+        } else if matches!(tab, MainTab::Jobs) {
+            JOB_VIEW_FILTER_HEIGHT
+        } else if matches!(tab, MainTab::Branches | MainTab::Labels) {
             161.0
         } else {
             0.0
@@ -39218,10 +39252,9 @@ impl App {
             self.handle_action(Action::JobViewClearPending);
         }
         if filter.expanded {
-            let bottom = if matches!(
-                tab,
-                MainTab::Jobs | MainTab::Branches | MainTab::Labels
-            ) {
+            let bottom = if tab == MainTab::Jobs {
+                rect.top() + JOB_VIEW_FILTER_HEIGHT
+            } else if matches!(tab, MainTab::Branches | MainTab::Labels) {
                 rect.top() + 161.0
             } else {
                 rect.top() + 150.0
@@ -39258,7 +39291,10 @@ impl App {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.add_space(4.0);
                 let mut selected_choice: Option<Option<usize>> = None;
-                ui.horizontal(|ui| {
+                // View management and the Pending bridge are separate rows:
+                // the combined control set is wider than the default right
+                // panel and the bridge buttons were clipped off-screen.
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Job view:").color(TEXT_DIM));
                     let selected_text = choice
                         .clone()
@@ -39344,6 +39380,8 @@ impl App {
                     if delete.clicked() {
                         self.handle_action(Action::JobViewDelete);
                     }
+                });
+                ui.horizontal_wrapped(|ui| {
                     let use_pending = ui.add_enabled(
                         use_reason.is_none(),
                         egui::Button::new("Use in Pending").small(),
@@ -73781,6 +73819,119 @@ mod preview_limit_tests {
 }
 
 #[cfg(test)]
+mod thumbnail_tests {
+    use super::{read_thumbnail_png, THUMB_MAX_PIXELS, THUMB_MAX_SIDE};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A valid, metadata-free 1x1 RGB PNG.
+    const ONE_PIXEL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    struct TestFile(PathBuf);
+
+    impl TestFile {
+        fn new(tag: &str, bytes: &[u8]) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "forcecraft-thumb-{}-{}-{tag}.png",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, bytes).expect("write thumbnail fixture");
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().expect("utf-8 fixture path")
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A signature plus an IHDR chunk is enough for `image_dimensions`; the
+    /// cap checks run before the decoder, so no pixel data is needed here.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn png_below_the_read_cap_loads_with_its_dimensions() {
+        let file = TestFile::new("ok", ONE_PIXEL_PNG);
+        let (bytes, dims) =
+            read_thumbnail_png(file.path(), 8 * 1024 * 1024).expect("a small PNG loads");
+        assert_eq!(dims, (1, 1));
+        assert_eq!(bytes.len(), ONE_PIXEL_PNG.len());
+    }
+
+    #[test]
+    fn oversized_and_unreadable_files_refuse_with_the_reason_the_grid_shows() {
+        let huge = TestFile::new("huge", &vec![0u8; 1024 * 1024 + 1]);
+        let reason = read_thumbnail_png(huge.path(), 1024 * 1024)
+            .expect_err("a MiB cap refuses a file one byte above it");
+        assert_eq!(reason, "image is 1.0 MiB; thumbnails stop at 1 MiB");
+
+        let broken = TestFile::new("broken", b"not a png at all\n");
+        assert_eq!(
+            read_thumbnail_png(broken.path(), 8 * 1024 * 1024)
+                .expect_err("a non-PNG payload is refused"),
+            "the PNG header could not be read"
+        );
+
+        let empty = TestFile::new("empty", &png_header(0, 10));
+        assert_eq!(
+            read_thumbnail_png(empty.path(), 8 * 1024 * 1024)
+                .expect_err("a zero dimension is refused"),
+            "the PNG has an empty size"
+        );
+    }
+
+    #[test]
+    fn side_and_pixel_caps_refuse_before_decoding() {
+        // The header-only fixtures would fail the decoder; receiving the cap
+        // message proves the bound is checked before a decode is attempted.
+        let wide = TestFile::new(
+            "wide",
+            &png_header(THUMB_MAX_SIDE + 1, 1),
+        );
+        assert_eq!(
+            read_thumbnail_png(wide.path(), 8 * 1024 * 1024)
+                .expect_err("a side above the cap is refused"),
+            format!(
+                "image is {}×1; thumbnails stop at {} px per side",
+                THUMB_MAX_SIDE + 1,
+                THUMB_MAX_SIDE
+            )
+        );
+
+        let side = (THUMB_MAX_PIXELS as f64).sqrt().ceil() as u32 + 1;
+        let mega = TestFile::new("mega", &png_header(side, side));
+        let reason = read_thumbnail_png(mega.path(), 8 * 1024 * 1024)
+            .expect_err("an image above the pixel cap is refused");
+        assert!(
+            reason.starts_with(&format!("image is {side}×{side}; thumbnails decode at most ")),
+            "{reason}"
+        );
+        assert!(reason.contains("megapixels"), "{reason}");
+    }
+}
+
+#[cfg(test)]
 mod diff_parse_tests {
     use super::{
         build_diff_view, diff_chunk_index, diff_chunk_step, empty_diff_status,
@@ -77525,6 +77676,7 @@ mod timelapse_tests {
     }
 }
 
+
 #[cfg(test)]
 mod history_view_tests {
     use super::*;
@@ -77666,3 +77818,56 @@ mod stream_graph_toolbar_tests {
     }
 }
 
+#[cfg(test)]
+mod folder_diff_tests {
+    use super::*;
+
+    #[test]
+    fn moved_pair_labels_use_a_renderable_ascii_arrow() {
+        let label = folder_move_pair_label("left/move.txt", "right/move.txt");
+        assert_eq!(label, "left/move.txt -> right/move.txt");
+        assert!(!label.contains('\u{2192}'));
+    }
+}
+
+#[cfg(test)]
+mod job_view_layout_tests {
+    use super::*;
+
+    #[test]
+    fn job_view_action_groups_fit_the_default_panel() {
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        let selector = text_width(&ctx, "Job view:", 13.0) + 220.0 + 6.0;
+        let manage = job_view_action_width(&ctx, &JOB_VIEW_MANAGE_ACTIONS);
+        let bridge = job_view_action_width(&ctx, &JOB_VIEW_BRIDGE_ACTIONS);
+        let _ = ctx.end_pass();
+
+        assert!(
+            selector + manage <= JOB_VIEW_DEFAULT_PANEL_WIDTH,
+            "management row needs {:.0}px but the default panel is {JOB_VIEW_DEFAULT_PANEL_WIDTH}px",
+            selector + manage
+        );
+        assert!(
+            bridge <= JOB_VIEW_DEFAULT_PANEL_WIDTH,
+            "bridge row needs {:.0}px but the default panel is {JOB_VIEW_DEFAULT_PANEL_WIDTH}px",
+            bridge
+        );
+        assert!(
+            selector + manage + bridge > JOB_VIEW_DEFAULT_PANEL_WIDTH,
+            "the two rows must be split; one combined row must not fit"
+        );
+    }
+
+    #[test]
+    fn job_view_filter_area_reserves_both_action_rows() {
+        // Top pad, four 20 px rows (view management, bridge, quick filter,
+        // query), four 4 px gaps and up to three wrapped note lines at 15 px.
+        let content = 4.0 + 4.0 * 20.0 + 4.0 * 4.0 + 3.0 * 15.0;
+        let area = JOB_VIEW_FILTER_HEIGHT - 35.0;
+        assert!(
+            content <= area,
+            "content needs {content}px but the expanded Jobs filter area is {area}px"
+        );
+    }
+}

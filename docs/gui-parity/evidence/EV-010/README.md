@@ -1203,7 +1203,85 @@ unload entry, and the filter-bar Unloaded... control always opened Streams.
 | `505-unloaded-filter-empty.png` | P2-1 | Name filter "zzz" hides the one archived row and says "No archived objects match these filters." while the section count stays "1 archived workspaces". |
 | `506-unloaded-stale-reload.png` | P2-1 | A row whose object was reloaded server-side keeps its stale entry; Reload... now shows "Error: Workspace 'old-ws': Client 'old-ws' is already loaded." and Status "failed". |
 | `507-live-unloaded.txt` | P2-1 | Environment, build hashes, seed, per-step observations, the two fixes and tests, restart persistence, [PENDING] items and residual limits. |
+## Job view builder live check (2026-12-06)
 
+A disposable loopback server held four jobs with different statuses, users and
+descriptions, two numbered pending changelists linked through fixes, and a
+default-changelist edit. The live debug GUI built a three-condition job view,
+saved it, hid the Date column, moved User before Description, killed and
+relaunched the client, and reused the view as a Pending filter. The server
+listing and fix links match every drawn row. The run exposed one layout
+defect at the default window width: the Pending-bridge buttons were clipped
+off the filter row, so `Use in Pending` could not be reached. The action bar
+now wraps into two rows and the expanded Jobs filter area reserves the extra
+row; two targeted layout tests cover the split.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `508-gui-jobs-actions-clipped-before-fix.png` | P2-2 | Baseline defect at the default 1500x920 window: the Jobs view row clips `Use in Pending` at the right edge and hides `Clear Pending`. |
+| `509-gui-jobs-default-after-fix.png` | P2-2 | After the fix: view selection and management on the first row, `Use in Pending` and `Clear Pending` on the second, then the quick filter, applied query and notes; four live jobs are listed. |
+| `510-gui-job-view-builder.png` | P2-2 | New Job View "Asset open" with Status is open, Description contains Asset and User is accept, the generated query preview, inline validation state and Create. |
+| `511-gui-job-view-applied.png` | P2-2 | Saved and applied view: `1 match`, only JOB-001 with status open, user accept and description "Asset review pending"; Date is hidden and User precedes Description. |
+| `512-gui-job-view-invalid-blank.png` | P2-2 | Invalid view: an empty condition value reports "Condition 1 needs a value." and Create stays disabled with no write. |
+| `513-gui-job-view-empty-result.png` | P2-2 | Empty result: "Closed accept" reports `no matches` and "No jobs match job view \"Closed accept\"." with no synthesized row. |
+| `514-gui-job-view-after-relaunch.png` | P2-2 | After a kill and relaunch the view is still applied: "Asset open", `1 match`, JOB-001 and the same visible-column order with Date hidden. |
+| `515-gui-pending-job-view.png` | P2-2 | Use in Pending: `job view "Asset open" (1 linked change(s))`, `1 match`, only change 2 "Job bridge alpha work"; the default change and change 3 are absent. |
+| `516-gui-job-view-duplicate-name.png` | P2-2 | Invalid view: the duplicate name "Asset open" reports that it already exists and Create stays disabled. |
+| [`gui-pending-job-view-cleared.png`](gui-pending-job-view-cleared.png) | P2-2 | Support frame: `clear job view` drops the bridge and Pending returns to `3 matches` (default, change 2 and change 3). |
+| [`517-live-job-view.txt`](517-live-job-view.txt) | P2-2 | Environment, build hashes, seed, step log, server rows and fix links, settings excerpts, the clipping fix and its tests, checks and residual limits. |
+
+## Image and folder diff live check (2026-12-06)
+
+A disposable loopback server held two labelled states of one depot folder:
+unchanged, edited, added, deleted and moved paths plus a two-revision PNG and a
+20-megapixel PNG. The live debug GUI compared the two labels with every folder
+filter, opened the PNG pair in all four image modes, compared identical bytes
+against the workspace, and refused the oversized image explicitly. A second
+seed with 2,001 labelled files exposed the folder-query cap. The run found one
+rendering defect: the moved-pair label used a Unicode arrow the bundled font
+cannot draw, so it now uses an ASCII `->` relation.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `518-image-diff-side-by-side.png` | P2-3 | `logo.png` opened from a Changed folder pair as Revision #1 vs Revision #2: 96x64 red-yellow vs 96x64 blue-cyan, 454 B vs 456 B, same dimensions, "Raw bytes: differ (454 B vs 456 B)", with mode, Fit/1:1/zoom and format/limit controls. |
+| `519-image-diff-overlay.png` | P2-3 | Overlay mode at 0.50 opacity blends the two revisions into one 96x64 frame. |
+| `520-image-diff-slider.png` | P2-3 | Slider mode splits the canvas at Divider 0.50, revision #1 on the left and revision #2 on the right. |
+| `521-image-diff-tween.png` | P2-3 | Tween mode with Play and Blend; Blend 0.45 renders the crossfade and the footer reads "blend 0.45". |
+| `522-image-diff-no-difference.png` | P2-3 | Head Revision #2 vs Workspace when the workspace is synced to head: both sides 96x64/456 B, "Raw bytes: identical (content hash)" and "same dimensions". |
+| `523-image-diff-oversized.png` | P2-3 | `huge.png` #1 vs #2: both sides measured at 5000x4000 and refused with "this view refuses to decode more than 16 megapixels"; raw byte counts still compare and no partial texture is drawn. |
+| `524-folder-diff-all.png` | P2-3 | `//depot/tree/...@L1` vs `//depot/tree/...@L2`: Total 7 · Identical 1 · Changed 3 · Unique 2 (left 1 / right 1) · Moved 1, with the added/removed/moved/same rows and live revisions and actions. |
+| `525-folder-diff-changed-filter.png` | P2-3 | Changed (3) filter draws only `assets/huge.png`, `assets/logo.png` and `changed/b.txt`, each #1 add -> #2 edit. |
+| `526-folder-diff-unique-filter.png` | P2-3 | Unique (2) filter draws `added/new.txt` (right only) and `removed/old.txt` (left only), each with a missing other side. |
+| `527-folder-diff-moved-filter.png` | P2-3 | Moved (1) filter draws the single `left/move.txt -> right/move.txt` pair (#1 add -> #1 move/add) with the renderable ASCII relationship label. |
+| [`folder-diff-identical-filter.png`](folder-diff-identical-filter.png) | P2-3 | Support frame: Identical (1) filter leaves only `same/a.txt` (#1 add -> #1 add). |
+| [`folder-diff-no-difference.png`](folder-diff-no-difference.png) | P2-3 | Support frame: both sides `@L2` give Total 6 · Identical 6 and six Identical rows, an explicit no-difference comparison rather than an empty table. |
+| [`folder-diff-capped.png`](folder-diff-capped.png) | P2-3 | Support frame: both sides `@L3` (2,001 files) report Total 2000 · Identical 2000 plus "One or both queries were capped at 2000 files ... the classification and counts may be incomplete." |
+| [`live-image-folder-diff.txt`](live-image-folder-diff.txt) | P2-3 | Environment, build hashes, seed and server `@L1`/`@L2`/`@L3` output, per-frame observations, the ASCII-arrow fix and its test, checks, [PENDING] content-digest/folder-cap items and residual limits. |
+
+## File thumbnails live check (2026-12-06)
+
+A disposable loopback server and an `//depot/assets` folder of eleven image and
+non-image files exercised the Files view as List and as Small (80), Medium (120)
+and Large (160) thumbnails. The live GUI also covered a missing workspace copy,
+the exposed per-file MiB preference at 1 and 8 MiB, a 300-image folder for the
+bounded cache, and a 160 -> List switch with a retained selection. The run
+needed no product fix: the PNG tiles, the explicit reasons, the preference
+boundary and the memory plateau all matched the implementation. Only PNG
+pixels decode in this build, so the other image formats are recorded as
+unsupported rather than rendered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `528-gui-thumbs-80-assets.png` | P2-4 | Files in Thumbnails 80 over `//depot/assets/` (11 of 11 files, seven columns): blue.png, red.png, mid.png and tall.png render as images; gif/zip/binary/broken/huge/large/mega/jpg/text rows show type icons with reason lines and the live status check. |
+| `529-gui-thumbs-120-assets.png` | P2-4 | Thumbnails 120 for the same folder: five columns, the same order and the same image/icon mix. |
+| `530-gui-thumbs-160-reasons.png` | P2-4 | Thumbnails 160: four columns with the format reasons readable (GIF/JPG unsupported, broken PNG header) and the 33.0 MiB, 8.3 MiB and 5000x5000 refusals; mid.png renders. |
+| `531-gui-thumbs-not-local.png` | P2-4 | `blue.png` removed from the workspace: the depot row keeps `#1/1 · current` and its tile becomes a type icon with the reason "not local" instead of a stale or fabricated thumbnail. |
+| `532-gui-thumbs-max-mb1-refused.png` | P2-4 | `ui.files.thumbs.max_mb=1`: the 6.9 MiB mid.png is refused (`image is 6.9 MiB; thumbnails stop at 1 MiB`) while blue.png and red.png still render. |
+| `533-gui-thumbs-max-mb8-rendered.png` | P2-4 | Default `ui.files.thumbs.max_mb=8`: the same mid.png renders; large.png (8.3 MiB) and huge.png (33.0 MiB) remain refused. |
+| `534-gui-thumbs-list-selection.png` | P2-4 | Switching 160 -> List keeps the selected large.png highlighted, with its 8,655,141-byte size and the same eleven rows; the view-mode label becomes "List". |
+| `535-gui-thumbs-many-top.png` | P2-4 | `//depot/many/` (300 of 300 files) at Thumbnails 80, img001..img021 visible; GUI VmRSS 209,824 kB before scrolling. |
+| `536-gui-thumbs-many-bottom.png` | P2-4 | The end of the same folder: img274..img300 render correctly; VmRSS 363,812 kB after the first pass and 366,864 kB after two more full cycles, a plateau under the 48-megapixel cache cap. |
+| [`537-live-thumbnails.txt`](537-live-thumbnails.txt) | P2-4 | Environment, build hashes, seed sizes, exact refusal strings, cache constants and RSS measurements, the new `thumbnail_tests`, checks and [PENDING] items (Maya option, PNG-only decoding, hidden cache counters, tooltip capture, folder-address navigation). |
 ## Localisation, charset and dates live check (2026-12-06)
 
 A disposable loopback server held four depot files, including a UTF-8 path and

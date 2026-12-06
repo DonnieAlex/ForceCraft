@@ -117,15 +117,12 @@ Targeted tests
   a no-op only when the host has none of the candidate fonts).
 
 Checks
-  scripts/check-evidence-index.sh -> in this isolated worktree the check
-    reports the reserved 508-537 range as missing, because those numbers
-    belong to the parallel jobs, folder-diff and thumbnail/help runs that are
-    not merged here. The 538-547 files are unique, numbered without gaps
-    inside the allocated range, and each is named by
-    docs/gui-parity/evidence/EV-010/README.md and/or
-    docs/gui-parity/EVIDENCE.md (checked with a per-number grep). The full
-    index passes once the round merges every reserved range.
+  scripts/check-evidence-index.sh -> ok: 547 numbered files, contiguous 1..547,
+    all indexed (after merging the parallel jobs, image/folder-diff and
+    thumbnail evidence).
   ./scripts/check-original-prose.sh -> ok.
+  cargo test -p forcecraft-gui -> 215 passed after the merge (209 before the
+    parallel test additions).
 
 [PENDING]
   - Language selection is intentionally disabled. This build ships no
