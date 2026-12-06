@@ -73754,6 +73754,119 @@ mod preview_limit_tests {
 }
 
 #[cfg(test)]
+mod thumbnail_tests {
+    use super::{read_thumbnail_png, THUMB_MAX_PIXELS, THUMB_MAX_SIDE};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A valid, metadata-free 1x1 RGB PNG.
+    const ONE_PIXEL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    struct TestFile(PathBuf);
+
+    impl TestFile {
+        fn new(tag: &str, bytes: &[u8]) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "forcecraft-thumb-{}-{}-{tag}.png",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, bytes).expect("write thumbnail fixture");
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().expect("utf-8 fixture path")
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A signature plus an IHDR chunk is enough for `image_dimensions`; the
+    /// cap checks run before the decoder, so no pixel data is needed here.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn png_below_the_read_cap_loads_with_its_dimensions() {
+        let file = TestFile::new("ok", ONE_PIXEL_PNG);
+        let (bytes, dims) =
+            read_thumbnail_png(file.path(), 8 * 1024 * 1024).expect("a small PNG loads");
+        assert_eq!(dims, (1, 1));
+        assert_eq!(bytes.len(), ONE_PIXEL_PNG.len());
+    }
+
+    #[test]
+    fn oversized_and_unreadable_files_refuse_with_the_reason_the_grid_shows() {
+        let huge = TestFile::new("huge", &vec![0u8; 1024 * 1024 + 1]);
+        let reason = read_thumbnail_png(huge.path(), 1024 * 1024)
+            .expect_err("a MiB cap refuses a file one byte above it");
+        assert_eq!(reason, "image is 1.0 MiB; thumbnails stop at 1 MiB");
+
+        let broken = TestFile::new("broken", b"not a png at all\n");
+        assert_eq!(
+            read_thumbnail_png(broken.path(), 8 * 1024 * 1024)
+                .expect_err("a non-PNG payload is refused"),
+            "the PNG header could not be read"
+        );
+
+        let empty = TestFile::new("empty", &png_header(0, 10));
+        assert_eq!(
+            read_thumbnail_png(empty.path(), 8 * 1024 * 1024)
+                .expect_err("a zero dimension is refused"),
+            "the PNG has an empty size"
+        );
+    }
+
+    #[test]
+    fn side_and_pixel_caps_refuse_before_decoding() {
+        // The header-only fixtures would fail the decoder; receiving the cap
+        // message proves the bound is checked before a decode is attempted.
+        let wide = TestFile::new(
+            "wide",
+            &png_header(THUMB_MAX_SIDE + 1, 1),
+        );
+        assert_eq!(
+            read_thumbnail_png(wide.path(), 8 * 1024 * 1024)
+                .expect_err("a side above the cap is refused"),
+            format!(
+                "image is {}×1; thumbnails stop at {} px per side",
+                THUMB_MAX_SIDE + 1,
+                THUMB_MAX_SIDE
+            )
+        );
+
+        let side = (THUMB_MAX_PIXELS as f64).sqrt().ceil() as u32 + 1;
+        let mega = TestFile::new("mega", &png_header(side, side));
+        let reason = read_thumbnail_png(mega.path(), 8 * 1024 * 1024)
+            .expect_err("an image above the pixel cap is refused");
+        assert!(
+            reason.starts_with(&format!("image is {side}×{side}; thumbnails decode at most ")),
+            "{reason}"
+        );
+        assert!(reason.contains("megapixels"), "{reason}");
+    }
+}
+
+#[cfg(test)]
 mod diff_parse_tests {
     use super::{
         build_diff_view, diff_chunk_index, diff_chunk_step, empty_diff_status,

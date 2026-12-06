@@ -1257,3 +1257,28 @@ cannot draw, so it now uses an ASCII `->` relation.
 | [`folder-diff-no-difference.png`](folder-diff-no-difference.png) | P2-3 | Support frame: both sides `@L2` give Total 6 · Identical 6 and six Identical rows, an explicit no-difference comparison rather than an empty table. |
 | [`folder-diff-capped.png`](folder-diff-capped.png) | P2-3 | Support frame: both sides `@L3` (2,001 files) report Total 2000 · Identical 2000 plus "One or both queries were capped at 2000 files ... the classification and counts may be incomplete." |
 | [`live-image-folder-diff.txt`](live-image-folder-diff.txt) | P2-3 | Environment, build hashes, seed and server `@L1`/`@L2`/`@L3` output, per-frame observations, the ASCII-arrow fix and its test, checks, [PENDING] content-digest/folder-cap items and residual limits. |
+
+## File thumbnails live check (2026-12-06)
+
+A disposable loopback server and an `//depot/assets` folder of eleven image and
+non-image files exercised the Files view as List and as Small (80), Medium (120)
+and Large (160) thumbnails. The live GUI also covered a missing workspace copy,
+the exposed per-file MiB preference at 1 and 8 MiB, a 300-image folder for the
+bounded cache, and a 160 -> List switch with a retained selection. The run
+needed no product fix: the PNG tiles, the explicit reasons, the preference
+boundary and the memory plateau all matched the implementation. Only PNG
+pixels decode in this build, so the other image formats are recorded as
+unsupported rather than rendered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `528-gui-thumbs-80-assets.png` | P2-4 | Files in Thumbnails 80 over `//depot/assets/` (11 of 11 files, seven columns): blue.png, red.png, mid.png and tall.png render as images; gif/zip/binary/broken/huge/large/mega/jpg/text rows show type icons with reason lines and the live status check. |
+| `529-gui-thumbs-120-assets.png` | P2-4 | Thumbnails 120 for the same folder: five columns, the same order and the same image/icon mix. |
+| `530-gui-thumbs-160-reasons.png` | P2-4 | Thumbnails 160: four columns with the format reasons readable (GIF/JPG unsupported, broken PNG header) and the 33.0 MiB, 8.3 MiB and 5000x5000 refusals; mid.png renders. |
+| `531-gui-thumbs-not-local.png` | P2-4 | `blue.png` removed from the workspace: the depot row keeps `#1/1 · current` and its tile becomes a type icon with the reason "not local" instead of a stale or fabricated thumbnail. |
+| `532-gui-thumbs-max-mb1-refused.png` | P2-4 | `ui.files.thumbs.max_mb=1`: the 6.9 MiB mid.png is refused (`image is 6.9 MiB; thumbnails stop at 1 MiB`) while blue.png and red.png still render. |
+| `533-gui-thumbs-max-mb8-rendered.png` | P2-4 | Default `ui.files.thumbs.max_mb=8`: the same mid.png renders; large.png (8.3 MiB) and huge.png (33.0 MiB) remain refused. |
+| `534-gui-thumbs-list-selection.png` | P2-4 | Switching 160 -> List keeps the selected large.png highlighted, with its 8,655,141-byte size and the same eleven rows; the view-mode label becomes "List". |
+| `535-gui-thumbs-many-top.png` | P2-4 | `//depot/many/` (300 of 300 files) at Thumbnails 80, img001..img021 visible; GUI VmRSS 209,824 kB before scrolling. |
+| `536-gui-thumbs-many-bottom.png` | P2-4 | The end of the same folder: img274..img300 render correctly; VmRSS 363,812 kB after the first pass and 366,864 kB after two more full cycles, a plateau under the 48-megapixel cache cap. |
+| [`537-live-thumbnails.txt`](537-live-thumbnails.txt) | P2-4 | Environment, build hashes, seed sizes, exact refusal strings, cache constants and RSS measurements, the new `thumbnail_tests`, checks and [PENDING] items (Maya option, PNG-only decoding, hidden cache counters, tooltip capture, folder-address navigation). |
