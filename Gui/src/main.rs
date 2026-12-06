@@ -42140,10 +42140,17 @@ impl App {
         let mut views: Vec<JobView> = Vec::new();
         let mut last_raw = None;
         let mut pending_raw = None;
-        for (key, raw) in settings {
-            let Some(suffix) = key.strip_prefix(&prefix) else {
-                continue;
-            };
+        // A hand-edited file can contain two keys that decode to the same name
+        // (for example `A` and the equivalent `%41`). Sort first so the
+        // surviving record does not depend on hash-map iteration order.
+        let mut entries: Vec<(&str, &String)> = settings
+            .iter()
+            .filter_map(|(key, raw)| {
+                key.strip_prefix(&prefix).map(|suffix| (suffix, raw))
+            })
+            .collect();
+        entries.sort_by(|left, right| left.0.cmp(right.0));
+        for (suffix, raw) in entries {
             if suffix == "last" {
                 last_raw = Some(raw.clone());
             } else if suffix == "pending" {
@@ -83013,6 +83020,394 @@ mod job_view_layout_tests {
         assert!(
             content <= area,
             "content needs {content}px but the expanded Jobs filter area is {area}px"
+        );
+    }
+}
+
+#[cfg(test)]
+mod job_view_query_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn row(field: JobViewField, op: JobViewOp, value: &str) -> JobViewRow {
+        JobViewRow {
+            field,
+            op,
+            value: value.to_string(),
+        }
+    }
+
+    fn names(views: &[JobView]) -> Vec<String> {
+        views.iter().map(|view| view.name.clone()).collect()
+    }
+
+    fn assert_rows(actual: &[JobViewRow], expected: &[JobViewRow]) {
+        assert_eq!(actual.len(), expected.len(), "row count");
+        for (index, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(actual.field, expected.field, "row {index} field");
+            assert_eq!(actual.op, expected.op, "row {index} op");
+            assert_eq!(actual.value, expected.value, "row {index} value");
+        }
+    }
+
+    fn app_with_connection(tag: &str) -> (SettingsTestGuard, App) {
+        let guard = SettingsTestGuard::new(tag);
+        let mut values = HashMap::new();
+        values.insert("server".to_string(), "jobs.example.com:1666".to_string());
+        values.insert("user".to_string(), "alice".to_string());
+        values.insert("client".to_string(), "ws".to_string());
+        save_settings(&values).expect("seed connection");
+        let app = App::new(egui::Context::default(), None);
+        (guard, app)
+    }
+
+    fn asset_rows() -> Vec<JobViewRow> {
+        vec![
+            row(JobViewField::Status, JobViewOp::Is, "open"),
+            row(
+                JobViewField::Description,
+                JobViewOp::Contains,
+                "asset",
+            ),
+        ]
+    }
+
+    #[test]
+    fn saved_job_view_crud_applies_and_keeps_the_default_view() {
+        let (_guard, mut app) = app_with_connection("job-view-crud");
+        let asset = asset_rows();
+
+        app.commit_job_view("Mine", &[row(JobViewField::Job, JobViewOp::Is, "JOB-001")], None)
+            .expect("save Mine");
+        assert_eq!(names(&app.job_views), vec!["Mine"]);
+        assert_eq!(app.job_view_active.as_deref(), Some("Mine"));
+        assert_eq!(app.job_view_choice.as_deref(), Some("Mine"));
+
+        app.commit_job_view("Asset open", &asset, None)
+            .expect("save Asset open");
+        assert_eq!(names(&app.job_views), vec!["Asset open", "Mine"]);
+        assert_eq!(app.job_view_active.as_deref(), Some("Asset open"));
+        assert_rows(&app.job_views[0].rows, &asset);
+
+        // Applying a saved view records both the runtime view and the selector
+        // choice. No server is configured, so the query is not started.
+        app.job_view_choice = Some("Mine".to_string());
+        app.connected = true;
+        app.configured = false;
+        app.apply_job_view_choice();
+        assert_eq!(app.job_view_active.as_deref(), Some("Mine"));
+        assert_eq!(app.job_view_choice.as_deref(), Some("Mine"));
+        assert!(!app.jobs.iter().any(|entry| entry.name == "JOB-001"));
+
+        // Rename keeps the active/selected markers on the same record.
+        app.rename_job_view("Mine", "My jobs")
+            .expect("rename Mine");
+        assert_eq!(names(&app.job_views), vec!["Asset open", "My jobs"]);
+        assert_eq!(app.job_view_active.as_deref(), Some("My jobs"));
+        assert_eq!(app.job_view_choice.as_deref(), Some("My jobs"));
+
+        // Saving with an existing name replaces that record instead of adding
+        // a duplicate.
+        let updated = vec![row(JobViewField::User, JobViewOp::Is, "accept")];
+        app.commit_job_view("My jobs", &updated, Some("My jobs"))
+            .expect("edit My jobs");
+        assert_eq!(names(&app.job_views), vec!["Asset open", "My jobs"]);
+        assert_rows(&app.job_views[1].rows, &updated);
+
+        app.delete_job_view("My jobs");
+        assert_eq!(names(&app.job_views), vec!["Asset open"]);
+        assert!(app.job_view_active.is_none());
+        assert!(app.job_view_choice.is_none());
+        assert!(app.status.contains("Deleted job view"));
+
+        // Deleting a selected but not applied view falls back to the applied
+        // one, and the built-in Default view remains available.
+        app.job_view_choice = Some("Asset open".to_string());
+        app.job_view_active = Some("Asset open".to_string());
+        app.delete_job_view("Asset open");
+        assert!(app.job_views.is_empty());
+        assert!(app.job_view_choice_name().is_none());
+        assert!(app.active_job_view().is_none());
+        assert_eq!(job_view_query_text(&[]), "user-jobs -m 2000");
+    }
+
+    #[test]
+    fn saved_job_view_names_reject_empty_and_duplicate_values() {
+        let (_guard, mut app) = app_with_connection("job-view-names");
+        let rows = asset_rows();
+        app.commit_job_view("Asset open", &rows, None)
+            .expect("save Asset open");
+
+        for empty in ["", " ", "   "] {
+            let error = app
+                .commit_job_view(empty, &rows, None)
+                .expect_err("empty name must fail");
+            assert!(error.contains("Enter a name"), "{error}");
+        }
+        let too_long = "x".repeat(MAX_FILTER_NAME_CHARS + 1);
+        assert!(app.commit_job_view(&too_long, &rows, None).is_err());
+
+        // Duplicate matching ignores case and surrounding whitespace is
+        // trimmed before the check.
+        for duplicate in ["Asset open", "asset OPEN", "ASSET OPEN"] {
+            let error = app
+                .commit_job_view(duplicate, &rows, None)
+                .expect_err("duplicate name must fail");
+            assert!(error.contains("already exists"), "{error}");
+        }
+        app.commit_job_view("Second", &rows, None)
+            .expect("save Second");
+
+        assert!(app.rename_job_view("Asset open", "").is_err());
+        assert!(app
+            .rename_job_view("Asset open", "Second")
+            .is_err());
+        assert!(app
+            .rename_job_view("Missing", "Other")
+            .expect_err("unknown view")
+            .contains("no longer exists"));
+        app.rename_job_view("Asset open", "Asset review")
+            .expect("rename to a free name");
+        assert_eq!(names(&app.job_views), vec!["Asset review", "Second"]);
+
+        // Invalid rows are rejected before a view is created.
+        let error = app
+            .commit_job_view(
+                "Blank",
+                &[row(JobViewField::Status, JobViewOp::Is, " ")],
+                None,
+            )
+            .expect_err("blank condition");
+        assert!(error.contains("needs a value"), "{error}");
+        assert_eq!(names(&app.job_views), vec!["Asset review", "Second"]);
+    }
+
+    #[test]
+    fn saved_job_view_persistence_round_trips_per_connection() {
+        let (guard, mut app) = app_with_connection("job-view-persist");
+        let asset = asset_rows();
+        let mine = vec![row(JobViewField::Job, JobViewOp::Contains, "JOB-")];
+        app.commit_job_view("Asset open", &asset, None)
+            .expect("save Asset open");
+        app.commit_job_view("Mine", &mine, None)
+            .expect("save Mine");
+
+        app.job_view_choice = Some("Asset open".to_string());
+        app.connected = true;
+        app.configured = false;
+        app.apply_job_view_choice();
+        app.persist_ui_state();
+
+        let connection = app.job_view_connection_key();
+        let prefix = format!("{JOB_VIEW_STORE_PREFIX}{connection}.");
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get(JOB_VIEW_STORE_VERSION_KEY).map(String::as_str),
+            Some(JOB_VIEW_STORE_VERSION)
+        );
+        assert_eq!(
+            stored.get(&format!(
+                "{prefix}view.{}",
+                encode_connection_field("Asset open")
+            )),
+            Some(&encode_job_view_rows(&asset))
+        );
+        assert_eq!(
+            stored.get(&format!("{prefix}last")).map(String::as_str),
+            Some(encode_connection_field("Asset open").as_str())
+        );
+
+        let mut restored = App::new(egui::Context::default(), None);
+        assert_eq!(names(&restored.job_views), vec!["Asset open", "Mine"]);
+        assert_rows(&restored.job_views[0].rows, &asset);
+        assert_rows(&restored.job_views[1].rows, &mine);
+        assert_eq!(restored.job_view_active.as_deref(), Some("Asset open"));
+        assert_eq!(restored.job_view_choice.as_deref(), Some("Asset open"));
+
+        // Views are scoped by server, user and workspace. Another connection
+        // does not inherit or overwrite them.
+        restored.server = "other.example.com:1666".to_string();
+        restored.restore_job_views(&stored);
+        assert!(restored.job_views.is_empty());
+        assert!(restored.job_view_active.is_none());
+        restored.server = "jobs.example.com:1666".to_string();
+        restored.restore_job_views(&stored);
+        assert_eq!(names(&restored.job_views), vec!["Asset open", "Mine"]);
+    }
+
+    #[test]
+    fn saved_job_view_encoding_rejects_malformed_rows() {
+        let rows = vec![
+            row(JobViewField::Job, JobViewOp::Is, "JOB-1"),
+            row(JobViewField::Status, JobViewOp::Is, "open"),
+            row(JobViewField::Description, JobViewOp::NotEmpty, ""),
+        ];
+        let encoded = encode_job_view_rows(&rows);
+        assert_eq!(
+            encoded,
+            "job|is|JOB-1;status|is|open;description|not-empty|"
+        );
+        assert_rows(&decode_job_view_rows(&encoded).expect("round-trip"), &rows);
+        assert!(decode_job_view_rows("")
+            .expect("empty rows")
+            .is_empty());
+
+        for malformed in [
+            "status",
+            "status|is",
+            "status|is|open|extra",
+            "bogus|is|open",
+            "status|contains|open",
+            "status|is|",
+            "%FF|is|open",
+            "job|is|%FF",
+            ";",
+            "job|is|one;;job|is|two",
+        ] {
+            assert!(
+                decode_job_view_rows(malformed).is_none(),
+                "malformed rows must be rejected: {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_job_view_restore_skips_malformed_entries_deterministically() {
+        let _guard = SettingsTestGuard::new("job-view-restore");
+        let mut settings = HashMap::new();
+        settings.insert("server".to_string(), "jobs.example.com:1666".to_string());
+        settings.insert("user".to_string(), "alice".to_string());
+        settings.insert("client".to_string(), "ws".to_string());
+        settings.insert(
+            JOB_VIEW_STORE_VERSION_KEY.to_string(),
+            JOB_VIEW_STORE_VERSION.to_string(),
+        );
+        let prefix =
+            format!("{JOB_VIEW_STORE_PREFIX}jobs.example.com:1666|alice|ws.");
+        let good = asset_rows();
+        let first = vec![row(JobViewField::User, JobViewOp::Is, "first")];
+        let second = vec![row(JobViewField::User, JobViewOp::Is, "second")];
+
+        settings.insert(format!("{prefix}view.Good"), encode_job_view_rows(&good));
+        // Two keys decode to the name "A"; sorting selects `%41` first so the
+        // result does not depend on the map iteration order.
+        settings.insert(
+            format!("{prefix}view.%41"),
+            encode_job_view_rows(&first),
+        );
+        settings.insert(format!("{prefix}view.A"), encode_job_view_rows(&second));
+        settings.insert(format!("{prefix}view.Broken"), "status|is".to_string());
+        settings.insert(
+            format!("{prefix}view.%FF"),
+            encode_job_view_rows(&good),
+        );
+        settings.insert(format!("{prefix}last"), "Ghost".to_string());
+        settings.insert(format!("{prefix}pending"), "Broken|nope".to_string());
+        settings.insert(format!("{prefix}unknown"), "ignored".to_string());
+        save_settings(&settings).expect("seed job views");
+
+        let app = App::new(egui::Context::default(), None);
+        assert_eq!(names(&app.job_views), vec!["A", "Good"]);
+        assert_rows(&app.job_views[0].rows, &first);
+        assert_rows(&app.job_views[1].rows, &good);
+        assert!(app.job_view_active.is_none());
+        assert!(app.job_view_choice.is_none());
+        assert!(app.job_pending_bridge.is_none());
+        assert!(app.job_view_store_compatible);
+    }
+
+    #[test]
+    fn saved_job_view_empty_result_and_default_query_do_not_panic() {
+        let (_guard, mut app) = app_with_connection("job-view-empty");
+        let entry = SpecListEntry {
+            name: "JOB-001".to_string(),
+            kind: "open".to_string(),
+            owner: "alice".to_string(),
+            description: "Asset review pending".to_string(),
+            date: "2026/12/06".to_string(),
+        };
+        let closed = vec![row(JobViewField::Status, JobViewOp::Is, "closed")];
+        app.job_views.push(JobView {
+            name: "Closed".to_string(),
+            rows: closed.clone(),
+        });
+        app.job_view_active = Some("Closed".to_string());
+        app.job_view_choice = Some("Closed".to_string());
+        app.jobs.push(entry.clone());
+        app.connected = true;
+        app.configured = false;
+        app.job_view_loading = false;
+        app.job_view_error = None;
+
+        assert!(!job_view_rows_match(&closed, &entry));
+        assert!(job_view_rows_match(&[], &entry));
+        let rendered = app.table_rows(MainTab::Jobs);
+        assert_eq!(rendered.len(), 1);
+        assert!(rendered[0].span_all);
+        assert!(
+            rendered[0].cells[0]
+                .text
+                .contains("No jobs match job view \"Closed\"."),
+            "unexpected empty-state row: {:?}",
+            rendered[0].cells[0].text
+        );
+
+        // Clearing the jobs reply keeps the same friendly empty state and
+        // never panics on an empty result.
+        app.jobs.clear();
+        let rendered = app.table_rows(MainTab::Jobs);
+        assert_eq!(rendered.len(), 1);
+        assert!(rendered[0].span_all);
+    }
+
+    #[test]
+    fn saved_job_view_schema_mismatch_is_read_only() {
+        let guard = SettingsTestGuard::new("job-view-schema");
+        let prefix =
+            format!("{JOB_VIEW_STORE_PREFIX}jobs.example.com:1666|alice|ws.");
+        let mut values = HashMap::new();
+        values.insert("server".to_string(), "jobs.example.com:1666".to_string());
+        values.insert("user".to_string(), "alice".to_string());
+        values.insert("client".to_string(), "ws".to_string());
+        values.insert(JOB_VIEW_STORE_VERSION_KEY.to_string(), "2".to_string());
+        values.insert(
+            format!("{prefix}view.Older"),
+            encode_job_view_rows(&asset_rows()),
+        );
+        values.insert(format!("{prefix}last"), encode_connection_field("Older"));
+        save_settings(&values).expect("seed newer schema");
+
+        let mut app = App::new(egui::Context::default(), None);
+        assert!(!app.job_view_store_compatible);
+        assert!(app.job_views.is_empty());
+        let report = app
+            .log
+            .iter()
+            .find(|line| line.text.contains("job views use schema"))
+            .map(|line| line.text.clone())
+            .expect("schema mismatch is reported");
+        assert!(report.contains("schema 2"), "{report}");
+        assert!(report.contains(JOB_VIEW_STORE_VERSION), "{report}");
+        assert!(report.contains("ignored"), "{report}");
+
+        let error = app
+            .commit_job_view("New", &asset_rows(), None)
+            .expect_err("newer schema is read-only");
+        assert!(error.contains("read-only"), "{error}");
+        app.persist_ui_state();
+
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get(JOB_VIEW_STORE_VERSION_KEY).map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            stored.get(&format!("{prefix}view.Older")),
+            Some(&encode_job_view_rows(&asset_rows()))
+        );
+        assert_eq!(
+            stored.get(&format!("{prefix}last")).map(String::as_str),
+            Some(encode_connection_field("Older").as_str())
         );
     }
 }
