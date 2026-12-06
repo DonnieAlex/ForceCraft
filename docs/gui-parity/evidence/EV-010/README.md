@@ -6,8 +6,10 @@ dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
 Index status (2026-12-06, merged `f899043`): 597 numbered records, contiguous
-1–597, and every existing record stays named below. This refresh added no new
-evidence number.
+1–597, and every existing record stays named below. That refresh added no new
+evidence number. A later batch adds server strict-WAL records 608–609; numbers
+598–607 are reserved for the concurrent batch, so run the full contiguity check
+after those records land.
 
 ## Environment
 
@@ -1446,3 +1448,17 @@ signal it painted the documented Dark fallback.
 | [`596-gui-theme-system-dark.png`](596-gui-theme-system-dark.png) | P2-7 | System mode with `GTK_THEME=Adwaita:dark` paints dark. |
 | [`597-gui-theme-relaunch-light.png`](597-gui-theme-relaunch-light.png) | P2-7 | After the live Light choice was persisted and the window closed, a relaunch with no theme override starts light. |
 | [`live-gui-theme.txt`](live-gui-theme.txt) | P2-7 | Environment, build commit, live click sequence, settings excerpt, frames, checks, focused tests and [PENDING] icon/font/count residual. |
+
+## Server strict WAL durability (2026-12-06)
+
+A disposable loopback server ran with `FORCECRAFT_STRICT_WAL=1`, accepted one
+submitted file and was killed with SIGKILL immediately after the submit ACK.
+The restarted server loaded the change and `print -q` matched the submitted
+bytes. The record also lists the committed SQLite journal/synchronous state,
+the focused strict-WAL tests and the remaining in-memory rollback limit. This
+is server write-path evidence, not a GUI frame run.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`608-strict-wal-sigkill.txt`](608-strict-wal-sigkill.txt) | #210 | Opt-in flag, SIGKILL/restart procedure, strict-mode startup logs, `wal`/`FULL` pragmas, `//depot/seed.txt#1` read-back, focused tests, checks and residual limits. |
+| [`609-strict-wal-live-counter.txt`](609-strict-wal-live-counter.txt) | #210 | Several live mutating commands under strict mode; the admission line reports `strict_commits=4` and the second revision is listed. |
