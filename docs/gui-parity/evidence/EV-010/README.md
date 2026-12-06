@@ -1230,3 +1230,30 @@ row; two targeted layout tests cover the split.
 | `516-gui-job-view-duplicate-name.png` | P2-2 | Invalid view: the duplicate name "Asset open" reports that it already exists and Create stays disabled. |
 | [`gui-pending-job-view-cleared.png`](gui-pending-job-view-cleared.png) | P2-2 | Support frame: `clear job view` drops the bridge and Pending returns to `3 matches` (default, change 2 and change 3). |
 | [`517-live-job-view.txt`](517-live-job-view.txt) | P2-2 | Environment, build hashes, seed, step log, server rows and fix links, settings excerpts, the clipping fix and its tests, checks and residual limits. |
+
+## Help surface live check (2026-12-06)
+
+A disposable loopback server held two files across changes 2 and 3. The live
+debug GUI on a private nested Xwayland display opened the Help menu, System
+Info, Debugging Info, What's New, Help Contents, HTML API Help and About,
+copied the two diagnostic reports through the X clipboard, saved a report, and
+repeated System Info/Debugging Info with no configured connection. The
+external manual check used a logging `xdg-open` stub and an empty PATH. The run
+exposed two defects: System Info (and the Window menu reason) still described
+single-instance reuse as unimplemented, and a failed Help Contents launch
+produced no visible error. Both are fixed in this branch with targeted tests.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `548-system-info-live.png` | P2-11 | System Info from the live connection: app 0.1.0, server ForceCraft/LINUX26X86_64/0.1.0, address, user, workspace, root source, connection/TLS, settings/ticket/trust paths, OS, language, credential state and reply age. The single-instance row now describes the Unix focus socket. |
+| `549-help-menu-live.png` | P2-11 | Help menu: System Info (Ctrl+I), Debugging Info, What's New, Help Contents / Documentation, disabled Online Help/Support/Message of the Day with reasons, local update placeholder, Notifications and About. |
+| `550-debugging-info-live.png` | P2-11 | Debugging Info: live connection, idle job, six open tabs, notification/error counts, recent `user-files`/`user-have`/`user-opened`/`user-info` timings, no errors, the last 20 log lines and the redacted settings keys. |
+| `551-whats-new-live.png` | P2-11 | Local What's New: ForceCraft 0.1.0, the six shipped entries, non-authoritative notice, "Core / network feed: not available" and the local update placeholder. |
+| `552-about-live.png` | P2-11 | About ForceCraft: logo, Version 0.1.0, clean-room description, copyright and Rev. ForceCraft/0.1.0 matching the other Help tabs. |
+| `553-html-api-help-live.png` | P2-11 | HTML API Help: supported subset, disabled-by-design scripts/API/windows/actions/remote schemes/images/stylesheets/frames/plugins/network, post-action reason and the 256 KiB/5000-line limits that match the constants. |
+| `554-help-contents-opened.png` | P2-11 | Help Contents resolved the local README and handed the absolute path to the logging `xdg-open`; the Log names the same path and no network target was used. |
+| `555-system-info-no-connection.png` | P2-11 | No connection: server version/uptime are explicitly unavailable, the info reply is "not read yet", the state is "disconnected (link lost)" and the root comes from the cwd fallback. |
+| `556-debugging-info-empty.png` | P2-11 | No connection: two failed commands (`user-info`, `user-clients -h`), their Connection refused errors and the two matching log lines; no successful connection is fabricated. |
+| [`557-live-help-surface.txt`](557-live-help-surface.txt) | P2-11 | Environment, build hashes, seed, per-frame observations, clipboard/report excerpts, both defects and fixes, tests, checks and residual limits. |
+| [`system-info-before-fix.png`](system-info-before-fix.png) | P2-11 | Support frame: the pre-fix System Info row claimed single-instance reuse was not implemented. |
+| [`help-contents-no-opener.png`](help-contents-no-opener.png) | P2-11 | Support frame: with no `xdg-open` the Log now shows the red "Could not open ...README.md: No such file or directory (os error 2)" line instead of a silent failure. |

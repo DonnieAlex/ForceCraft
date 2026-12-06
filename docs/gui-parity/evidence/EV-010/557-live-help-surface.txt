@@ -1,0 +1,169 @@
+Help surface live verification (P2-11 / issue #294)
+===================================================
+
+Date:        2026-12-06
+Task:        P2-11 Help surface (System Info, Debugging Info, What's New,
+             Help Contents, HTML API Help, About, unavailable help links)
+Type:        acceptance
+Branch:      issue/294-gui-help
+Base:        c57c4ce (Merge pull request #376 from DonnieAlex/issue/285-gui-job-builder)
+GUI:         target/debug/forcecraft-gui, SHA-256
+             4b3aac3701f6aa0d3c35845137abbc53ee69e7a8bfab15cc27e579aac6f40bc2
+Server:      target/debug/forcecraft (ForceCraft/LINUX26X86_64/0.1.0),
+             SHA-256 567c2f72e2886234206c6d31efa8d48426507e6c7df6cd4c1793517ab5fc14a6
+
+Environment
+-----------
+- Disposable loopback server: 127.0.0.1:19394,
+  root /tmp/opencode/fc-294/root, FORCECRAFT_BIND=127.0.0.1,
+  FORCECRAFT_SUPERUSER=accept.
+- Workspace: accept-ws, user accept,
+  root /tmp/opencode/fc-294/ws, view //depot/... //accept-ws/...
+- Private nested display: `dbus-run-session -- kwin_wayland --virtual
+  --xwayland --xwayland-display :53 --width 1600 --height 1000
+  --socket wayland-fc294`; kwin started Xwayland on DISPLAY=:3. The GUI was
+  launched with WAYLAND_DISPLAY unset so it used the X11 backend.
+- Isolated settings: /tmp/opencode/fc-294/gui-live.conf (connected) and
+  /tmp/opencode/fc-294/gui-empty.conf (no server/user/workspace).
+  Isolated single-instance sockets under /tmp/opencode/fc-294/.
+- The run used the ordinary acceptance hooks only:
+  FORCECRAFT_GUI_DIALOG=systeminfo, FORCECRAFT_GUI_DIALOG=debuginfo and
+  FORCECRAFT_GUI_SOCKET. Menus and buttons were driven with XTest; frames were
+  captured from the live ForceCraft X11 window with ImageMagick `import`.
+- `xdg-open` was replaced by a logging stub for the external-link check
+  (PATH=/tmp/opencode/fc-294/bin); the unavailable-opener case used
+  PATH=/tmp/opencode/fc-294/emptybin.
+
+Seed (ordinary fcc commands)
+----------------------------
+- Change 2: add //depot/docs/notes.md and //depot/src/hello.txt.
+- Change 3: edit //depot/src/hello.txt (#2).
+- `fcc files //...` returned:
+    //depot/docs/notes.md#1 - add change 2 (text)
+    //depot/src/hello.txt#2 - edit change 3 (text)
+- `fcc info` reported the same server address, user, client and client root
+  shown by System Info.
+
+Observed results
+----------------
+1. System Info (548) opened from Help > System Info (Ctrl+I binding shown).
+   - ForceCraft version 0.1.0 (matches Gui/Cargo.toml package version).
+   - Client core version: "Not exposed: forcecraft-client has no version
+     command or reply" (truthful; the core has no version command).
+   - Server address 127.0.0.1:19394, server version
+     ForceCraft/LINUX26X86_64/0.1.0 (2026/11/22), server date live.
+   - User accept, workspace accept-ws, root /tmp/opencode/fc-294/ws with the
+     "selected workspace root" source; connection state "connected";
+     TLS/trust "TLS disabled (plain TCP); accept any certificate (insecure)".
+   - Settings file is the isolated path; tickets/trust files are named as
+     paths only ("ticket contents are never read"); OS/architecture, UI
+     language, credential state and the info-reply age are explicit.
+   - Copy All produced a 1,285-character clipboard text whose first lines are
+     the same values (read back with Tk's clipboard API from the X server):
+        ForceCraft System Information
+        Generated: 2026/12/06 (UTC date)
+        ForceCraft version: 0.1.0
+        Server version: ForceCraft/LINUX26X86_64/0.1.0 (2026/11/22)
+        User: accept
+        Workspace (client): accept-ws
+2. Help menu (549): System Info..., Debugging Info..., What's New,
+   Help Contents / Documentation (enabled; README resolved), Online Help
+   (disabled), Support (disabled), Show Message of the Day (disabled),
+   Check for Updates (local placeholder), Notifications..., About ForceCraft.
+   The three disabled entries are visible with their reasons instead of being
+   hidden or fabricated.
+3. Debugging Info (550) reported the live connection, active job "idle; 0
+   queued command(s)", the six open tabs, notifications/errors, the recent
+   user-files/user-have/user-opened/user-info command timings, "Recent errors:
+   none", the last 20 of 20 log lines and the relevant settings keys. The
+   report states the redaction rule before the data. Copy Diagnostics
+   produced a 3,064-character clipboard report with the same connection and
+   command data; Save Report wrote a 3,085-byte
+   /tmp/opencode/fc-294/forcecraft-debug-report.txt with the same header.
+4. What's New (551): ForceCraft 0.1.0, "Release notes (local,
+   non-authoritative) — updated 2026-11-27", the six shipped entries, and the
+   explicit "Core / network feed: not available" line. No network request and
+   no fabricated release feed; the dashboard notice remains a local
+   placeholder.
+5. HTML API Help (553), opened from Window > HTML API Help (the same
+   Action::HtmlHelp exposed under Tools > HTML Tools): supported subset,
+   disabled-by-design list (scripts, scripting API, floating windows, actions,
+   remote schemes, images, stylesheets, frames, plugins, network), the
+   post-action URL reason, and limits 256 KiB / 5000 lines. The limits match
+   HTML_MAX_BYTES and HTML_MAX_LINES in Gui/src/main.rs.
+6. Help Contents (554): resolved /home/alessio/OpenCodeProjects/p4d/
+   fc-wt-294/README.md and handed that absolute path to the OS opener; the
+   logging stub recorded the same path as its only argument, and the Log
+   reported "fcc: help contents requested: <path>". No URL or help server was
+   contacted.
+7. No-connection state (555/556): with no server configured, System Info
+   reported "Not available: refresh while connected to read the user-info
+   reply" for the server version and "the user-info reply has not been read"
+   for uptime, "Info reply: not read yet", a "disconnected (link lost)" state
+   and the cwd-fallback root. Debugging Info listed the two failed commands
+   (`fcc user-info` and `fcc user-clients -h`), their "Connection refused
+   (os error 111)" errors, and the two matching log lines. Nothing claimed a
+   successful connection or invented a server value.
+8. About ForceCraft (552): logo, ForceCraft, Version 0.1.0, "Clean-room
+   version control tooling", copyright and Rev. ForceCraft/0.1.0 matching
+   System Info/What's New.
+9. Unavailable external/manual link: with PATH set to an empty directory the
+   same Help Contents action could not start xdg-open. After the fix the Log
+   shows the red line
+     fcc: Could not open /home/alessio/OpenCodeProjects/p4d/fc-wt-294/README.md:
+     No such file or directory (os error 2)
+   (support frame help-contents-no-opener.png). Before the fix the launch
+   refusal existed only in the internal status string, which this build does
+   not paint, so the failure was silent.
+
+Defects found and fixed
+-----------------------
+A. System Info repeated the pre-P2-12 claim that single-instance reuse is not
+   implemented ("no IPC listener exists"). The Window menu "Reuse Existing
+   Instance..." tooltip used the same stale constant. Single-instance focus
+   reuse is implemented on Unix through the private per-user socket in
+   `instance_socket_path`/`start_instance_listener`; the copy now comes from
+   one cfg-selected `SINGLE_INSTANCE_SUMMARY` constant and says:
+     Unix: "Automatic on Unix: a second launch focuses this window through a
+     private per-user socket; a stale socket or a failed bind starts a new
+     window instead."
+     Non-Unix: "Not implemented on this platform: ..."
+   Before/after frame: system-info-before-fix.png / 548-system-info-live.png.
+   Test: help_surface_tests::system_info_single_instance_copy_matches_the_platform.
+
+B. Help Contents could fail to launch the resolved manual without any visible
+   error: `open_external` returned `()` and only set `App::status`, which is
+   not painted by this build. `open_external` now returns whether the path was
+   resolved and the opener started; `open_help_contents_from` logs the refusal
+   as an error line. This also keeps the existing "File is not in this
+   workspace" / "File is not available locally" refusals reviewable.
+   Test: help_surface_tests::help_contents_reports_unresolved_and_unlaunchable_manuals
+   plus help_surface_tests::open_external_returns_false_for_a_missing_file.
+
+Checks
+------
+- cargo test -p forcecraft-gui: 212 passed, 0 failed.
+- ./scripts/check-original-prose.sh: ok.
+- scripts/check-evidence-index.sh in this isolated worktree reports the
+  reserved 518-547 range as missing because those numbers belong to parallel
+  issues that have not been merged here. The 548-557 files themselves are
+  unique, numbered without gaps inside the allocated range, and each is named
+  by docs/gui-parity/evidence/EV-010/README.md (checked with a per-number
+  grep; the full index passes after the round merges every reserved range).
+
+[PENDING] and residual limits
+-----------------------------
+- Online Help, Support and Message of the Day remain unimplemented by design:
+  there is no online target, support target or core MOTD command, and the
+  build makes no network request. They stay disabled with reasons.
+- Core-provided release notes/update feed remain unavailable: the client core
+  exposes no release-notes or version command; What's New is local only.
+- HELP_CONTENTS resolves the project README (then docs/gui-design.md and
+  executable/cwd candidates); a packaged install without those files has no
+  manual, and that case is covered by the error path, not by a shipped manual.
+- Save Report was exercised once to a fresh path; the overwrite-confirmation
+  branch was not re-exercised live (covered by the earlier P2-11 run).
+- HTML API Help was opened from the Window menu; the Tools > HTML Tools
+  submenu path was not separately clicked.
+- Clipboard reads used Tk on the same private X server; only X11/Xwayland was
+  exercised, not the native Wayland backend.
