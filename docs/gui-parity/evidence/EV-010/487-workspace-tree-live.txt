@@ -1,0 +1,265 @@
+Workspace tree live check (P1-16, issue #282)
+Date: 2026-12-06
+
+Build and environment
+---------------------
+Base commit: e1f58a9 (origin/master), branch issue/282-gui-workspace-tree,
+             worktree ../fc-wt-282.
+GUI: target/debug/forcecraft-gui, debug build from this tree with the two
+     fixes below, SHA-256
+     7c42e10ce547d6d5e3743d8a2b3f62c02640137d3e4df9b14bd3a84503641cf0.
+Server: target/debug/forcecraft, same tree, SHA-256
+        9c6690ede4c7672b753ac6440b2d1783f10cd9f3fa78d6969cb8fa064882d802.
+Client: target/debug/fcc, same tree, SHA-256
+        611ee41df4b971916515082b765a4f445b6d479eb4926674741d18ce59fb81c4.
+Server: FORCECRAFT_PORT=18482, FORCECRAFT_BIND=127.0.0.1,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-282/root,
+        FORCECRAFT_SUPERUSER=accept. Loopback only; disposable root.
+Display: private kwin_wayland virtual output with Xwayland on :4,
+         1600x1000; the GUI client area was 1600x977.
+Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET. No
+          production server, real workspace or user settings file was used.
+Capture: FORCECRAFT_GUI_SCREENSHOT/..._DELAY/..._EXIT for the fixed-state
+         frames 485 and 487; X11 `import -window <id>` for 478-484 and 486.
+         Expansion, menu and context-menu frames were driven with XTest
+         pointer/keyboard events. No frame was fabricated or edited.
+
+Workspaces and seed
+-------------------
+accept-ws (user accept, root /tmp/opencode/fc-282/ws,
+view //depot/... //accept-ws/...):
+  change 1 "Initial import for workspace tree check"
+    //depot/src/hello.txt          text
+    //depot/src/util.rs            text
+    //depot/docs/readme.md         text
+    //depot/old/gone.txt           text
+    //depot/assets/pixel.png       binary (added with `fcc add -t binary`)
+  change 2 "Remove the obsolete file"
+    //depot/old/gone.txt#2         delete
+  Pending default change
+    //depot/src/hello.txt          edit, one local line changed
+  Local-only rows created but never opened:
+    notes/scratch.txt             untracked
+    .hidden.txt                   hidden, untracked
+    .p4ignore                     hidden, contains "build/"
+    build/out.o                   ignored, untracked
+  Missing local file:
+    docs/readme.md was synced and then removed from disk while its #1 have
+    record and depot revision stayed in place. The empty docs folder was
+    pruned from the workspace tree.
+  The GUI settings `cwd` was /tmp/opencode/fc-282/ws/src and the process cwd
+  was /tmp/opencode/fc-282/cwd-outside, so the tree root could not come from
+  the process cwd or from the configured cwd alone.
+
+empty-ws (user accept, root /tmp/opencode/fc-282/empty, view
+//depot/... //empty-ws/...): a real but empty local root.
+
+unmapped-ws (user accept, root /tmp/opencode/fc-282/ws-unmapped, view
+//depot/... //unmapped-ws/mapped/...): the mapped depot files sit under
+mapped/, while outside.txt and rootonly/local.txt are local files outside the
+view mapping. `fcc sync -f //depot/...` populated mapped/.
+
+Representative seed commands (ordinary fcc commands, disposable server)
+------------------------------------------------------------------------
+$ fcc client -i                # define accept-ws, empty-ws, unmapped-ws
+$ fcc add src/hello.txt src/util.rs docs/readme.md old/gone.txt
+$ fcc add -t binary assets/pixel.png
+$ fcc submit -d "Initial import for workspace tree check"
+$ fcc sync -f //depot/...
+$ fcc delete old/gone.txt
+$ fcc submit -d "Remove the obsolete file"
+$ fcc sync -f //depot/...
+$ fcc edit src/hello.txt       # then edit the workspace file
+$ rm docs/readme.md            # missing local tracked file
+$ printf 'untracked local\n' > notes/scratch.txt
+$ printf 'hidden local\n' > .hidden.txt
+$ printf 'build/\n' > .p4ignore
+$ printf 'object bytes\n' > build/out.o
+
+Server-side checks used for the row data
+----------------------------------------
+$ fcc files //...
+  //depot/assets/pixel.png#1 - add change 1 (binary)
+  //depot/docs/readme.md#1 - add change 1 (text)
+  //depot/old/gone.txt#2 - delete change 2 (text)
+  //depot/src/hello.txt#1 - add change 1 (text)
+  //depot/src/util.rs#1 - add change 1 (text)
+$ fcc opened
+  //depot/src/hello.txt#1 - edit default change (text)
+$ fcc have
+  //depot/assets/pixel.png#1 - /tmp/opencode/fc-282/ws/assets/pixel.png
+  //depot/docs/readme.md#1 - /tmp/opencode/fc-282/ws/docs/readme.md
+  //depot/old/gone.txt#2 - /tmp/opencode/fc-282/ws/old/gone.txt
+  //depot/src/hello.txt#1 - /tmp/opencode/fc-282/ws/src/hello.txt
+  //depot/src/util.rs#1 - /tmp/opencode/fc-282/ws/src/util.rs
+
+Numbered frames
+---------------
+478-workspace-tree-root.png
+  Workspace tab, live client root /tmp/opencode/fc-282/ws expanded. The root
+  shows assets/, notes/, old/ and src/ even though the configured cwd was
+  ws/src and the process cwd was outside the workspace. The footer reads
+  "5 / 9 files - selected workspace root". hidden, ignored and local-only
+  rows are filtered by the default toggles; the Files table shows the live
+  depot rows from the same refresh.
+
+479-workspace-tree-expanded-selected.png
+  The src disclosure triangle was clicked and hello.txt selected. The tree
+  shows "hello.txt #1 <text> - edit" and "util.rs #1 <text>": the pending
+  opened/modified row carries both its live revision/type and the edit
+  action. Selection moved the Files address to /tmp/opencode/fc-282/ws/src/
+  and the status path to the selected workspace file. This frame is from the
+  same final build as the rest.
+
+480-workspace-tree-type-text.png
+  The tree filter menu was used to choose Text. The binary row pixel.png and
+  its assets/ folder disappeared, while the text rows remained; the footer
+  changed from 5 / 9 to 4 / 9 files. All Types was restored afterwards for
+  the ignored-file frame.
+
+481-workspace-tree-hidden-toggle.png
+  "Show Hidden Files" was enabled from the same menu. .hidden.txt and
+  .p4ignore appeared as local text rows; the footer changed to 6 / 9 files.
+  The .p4ignore row is the ignore source that the ignored-file row below
+  uses.
+
+482-workspace-tree-ignored-toggle.png
+  With type All restored, "Show Ignored Files" was enabled. build/ appeared
+  and out.o rendered as "out.o <binary> - local - ignored"; the footer
+  changed to 8 / 9 files. The ignored row is cached and only becomes visible
+  through the toggle.
+
+483-depot-tree-deleted-shown.png
+  Depot tab, //depot/expanded and old/expanded. gone.txt rendered as
+  "gone.txt #2 <text> - deleted" with the default Show Deleted Files state.
+  The server reports //depot/old/gone.txt#2 as a delete action.
+
+484-depot-tree-deleted-hidden.png
+  "Show Deleted Files" was turned off. The old/ folder and its only deleted
+  child disappeared and the footer dropped from 5 / 5 to 4 / 5 files. This
+  is the deleted-file toggle, exercised on the depot tree where a deleted
+  revision is visible.
+
+485-empty-workspace.png
+  A second run selected empty-ws. The root exists and is empty; the tree
+  shows only "/tmp/opencode/fc-282/empty" with "0 / 5 files - selected
+  workspace root" and no invented rows. The Files table still lists the
+  depot files because it is a server listing, not the local tree.
+
+486-unmapped-root.png
+  A third run selected unmapped-ws and expanded mapped/src. The mapped rows
+  are tracked ("hello.txt #1 <text>", "util.rs #1 <text>"), while
+  outside.txt is shown as "<text> - local" and rootonly/ is a local folder.
+  The tree therefore scans the whole client root and applies server state
+  only to the mapped paths.
+
+487-workspace-tree-live.txt
+  This record.
+
+Supporting frames (unnumbered, cited here)
+------------------------------------------
+tree-missing-local.png
+  The missing-local-file run (accept-ws, cwd ws/src). Files still lists
+  readme.md from the depot, but the workspace tree root has no docs/ row and
+  the footer is 7 / 9 with the persisted hidden/ignored toggles. The tracked
+  file was removed from disk after sync, and the workspace tree did not
+  invent a row for it. A `FORCECRAFT_GUI_SELECT=../docs/readme.md` hook did
+  not move the tree selection or the address, confirming the same absence
+  through the selection path.
+
+tree-filter-menu.png
+  The filter menu stays open after the opening click (final build). It lists
+  the local, hidden, ignored and deleted toggles, the four type filters, and
+  Refresh/Collapse/Expand/Clear.
+
+tree-context-menu.png
+  Right-click on the selected hello.txt tree row. The menu exposes Open,
+  Check Out, Get Latest Revision, Rename/Move, Diff Files Against...,
+  Revision Graph, Time-lapse View and the Show In submenu.
+
+tree-diff-from-tree.png
+  Choosing "Diff Files Against..." on the selected workspace-tree row opened
+  the in-app Diff for hello.txt (//depot/src/hello.txt), Head Revision #1 vs
+  Workspace, +1 / -1, one chunk. This is the navigation-to-diff path exposed
+  from the tree.
+
+tree-expansion-after-refresh.png
+  //depot/src was expanded, then Filter menu > Refresh Tree was run. The
+  expansion and the selected rows survived: hello.txt #1 <text> - edit and
+  util.rs #1 <text> are still visible.
+
+tree-folder-refresh-error-before-fix.png
+  Before the folder-address fix: selecting the src folder in the workspace
+  tree triggered a refresh that ran `fcc user-files //depot/src`, and the
+  server rejected the bare folder with "must refer to client 'accept-ws' or
+  a depot." The error notification is visible in this frame.
+
+tree-folder-click-fixed.png
+  After the folder-address fix: the same folder selection refreshed without
+  an error notification. The address stayed on the workspace folder and the
+  Files table kept its live rows.
+
+tree-filter-menu-before-fix-open.png / tree-filter-menu-before-fix-gone.png
+  Before the popup-lifetime fix: the first frame after the filter click
+  showed the menu, and the next frame (no further click) showed it gone.
+  The opening press was being treated as an outside click. After the fix,
+  tree-filter-menu.png shows the menu still open on a later frame.
+
+Defects found and fixed
+-----------------------
+1. Selecting a workspace or depot folder as the current tree row could make
+   the next refresh send a bare folder to user-files.
+   `depot_target` returned `//depot/src` for a folder, and
+   `files_query_pattern` only appends `...` when the address already ends in
+   `/`. The server rejects the bare path as an incomplete spec.
+   Fix: `depot_target` appends the trailing slash for a non-file selection;
+   file selections keep the exact path.
+   Test: `workspace_tree_tests::depot_target_keeps_folder_addresses_recursive`.
+   Before: tree-folder-refresh-error-before-fix.png. After:
+   tree-folder-click-fixed.png.
+
+2. The tree filter/sort menu disappeared after the frame that opened it.
+   `draw_nav_popup` re-armed the popup only when a press was inside the menu
+   rectangles. The opening press is on the toolbar button outside those
+   rectangles, so the same frame dropped the menu; a later repaint could not
+   bring it back. This made the hidden/ignored/deleted/type controls
+   effectively invisible, although a click at their coordinates could still
+   activate an entry.
+   Fix: `NavPopup` records `ignore_press` for the opening frame, and
+   `nav_popup_survives_press` keeps the menu across repaints until a later
+   press outside it.
+   Test: `workspace_tree_tests::nav_popup_stays_open_until_an_outside_press`.
+   Before: tree-filter-menu-before-fix-open.png and
+   tree-filter-menu-before-fix-gone.png. After: tree-filter-menu.png.
+
+GUI tests after the fixes
+-------------------------
+`cargo test -p forcecraft-gui` -> 185 passed, 0 failed (14 cases in
+workspace_tree_tests, including the two new regression tests above).
+
+Residual notes
+--------------
+- The workspace tree is the local disk view: a tracked file whose local copy
+  is missing is not invented there. The depot tree still shows it. Frame 483
+  shows the deleted head revision in the depot tree.
+- `fcc sync -f` recreated the locally deleted old/gone.txt after the delete
+  submit, so the workspace tree showed it with a "deleted" marker rather than
+  as a missing local file. The missing-local case in this run was
+  docs/readme.md, which sync did not recreate before it was removed.
+- Ignore matching reads only a root-level .p4ignore/.gitignore; the core
+  exposes no server-side ignore source, and the footer says so. Nested ignore
+  files were not exercised.
+- The live seed used text and binary kinds; symlink filtering is covered by
+  the unit tests but was not seeded live. The 10,000-file / 32-level caps and
+  their truncation footer were not reached in this small workspace.
+- The missing-local selection sets a status string, but the status bar shows
+  the selected path rather than the transient status message, so the frame
+  records the absent row/address instead of a visible sentence.
+- No production server, real user workspace, user settings file or vendor
+  asset was used. The disposable server and private display were stopped
+  after the run.
+- In this isolated issue branch `scripts/check-evidence-index.sh` reports the
+  missing 428-477 range: those numbers belong to the parallel issue branches
+  in the same integration round. Files 478-487 are contiguous and every one
+  is named by this directory's README; the gap check is expected to pass once
+  the parallel ranges are merged.

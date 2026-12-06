@@ -1020,6 +1020,190 @@ three-page pagination.
 | [`custom-tools-roundtrip.txt`](custom-tools-roundtrip.txt) | P1-11 | The exported `forcecraft.custom-tools/1` file that was re-imported. |
 | [`live-print-export.txt`](live-print-export.txt) | P1-11 | Environment, build hashes, seed, observations, the centering fix and tests, checks and residual limits. |
 
+## Dashboard widgets live check (2026-12-04)
+
+A disposable loopback server held six depot files, two submitted-work
+workspaces (one shelved numbered change), two jobs, a fix, an unresolved
+integrate and a deliberately out-of-sync have list. A second empty server
+provided the zero-data state. The debug GUI ran on a private kwin_wayland
+Xwayland display with isolated settings and sockets. The run checked the nine
+widgets against the corresponding client commands, removed three widgets and
+changed the column count from the live controls, waited for the timed refresh,
+killed the server, and relaunched to check the persisted layout.
+
+The run exposed four defects: the Pending widget missed shelf-only numbered
+changes because shelving flips the change status; the Resolve widget never
+queried the server and claimed no unresolved files; an empty `resolve -n`
+result was treated as a failed probe; and the offline banner claimed the last
+successful counts were visible after the probe chain had reset them. All four
+are fixed in this branch with targeted tests.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `438-dashboard-before-fix.png` | P1-12 | Pre-fix: Pending 0 despite change 7 being open and shelved, and Resolve "—" while `resolve -n` reports one file. Open 4, Shelved 1, Submitted 6, Jobs 2, Fixes 1, Have 6, Out of sync 2. |
+| `439-dashboard-live-all-widgets.png` | P1-12 | Post-fix: Pending 1, Open 4, Shelved 1, Submitted 6, Jobs 2, Fixes 1, Have 6, Out of sync 2, Resolve 1 with "user-resolve -n"; six recent submitted changes. |
+| `440-dashboard-widgets-menu.png` | P1-12 | Widgets menu with all nine checkboxes selected and the Recent changes limit. |
+| `441-dashboard-configured-3-columns.png` | P1-12 | Jobs, Fixes and Have revisions unchecked; Columns changed from 5 to 3 in the live DragValue. Six tiles in three columns; the persisted keys agree. |
+| `442-dashboard-auto-refresh.png` | P1-12 | After change 9 was created outside the GUI, the 5-second timer updated Pending 1 -> 2 and Open 4 -> 5 without Update now or F5. |
+| `443-dashboard-layout-restored.png` | P1-12 | After SIGKILL and relaunch, the six-widget, three-column layout and the current five open files returned. |
+| `444-dashboard-source-failed-before-fix.png` | P1-12 | Server stopped: explicit dashes and "Not connected" notes, layout retained, but the banner wrongly claimed the last successful counts were still shown. |
+| `445-dashboard-source-failed-fixed.png` | P1-12 | Same failure after the copy fix: counts are unavailable until the connection returns; six widgets and three columns unchanged. |
+| `446-empty-dashboard.png` | P1-12 | Empty server and workspace: every count is 0, Resolve is 0, and Out of sync is "—" with the Files-view prerequisite. |
+| `447-dashboard-live.txt` | P1-12 | Environment, build hashes, seed, server counts, defects/fixes, per-frame observations, checks and residual limits. |
+
+## Stream Graph live check (2026-12-04/06)
+
+A disposable loopback server held nine streams in three stream depots with a
+four-level parent hierarchy, plus a depot with a single mainline stream. On a
+private nested X11/Xwayland display the live debug GUI rendered the graph from
+`user-streams`, selected nodes and loaded their specs, filtered by text, type
+and depot, switched the hint layer, zoomed and fitted, and double-clicked a
+node into the Streams view. The run exposed and fixed three real UI defects:
+a toolbar overflow that hid Fit, graph shapes painting outside the canvas, and
+an empty-filter legend overprint. The single-stream and invalid persisted
+states are recorded in the text log; no capture was fabricated.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `448-gui-streamgraph-live.png` | P1-13 | Nine live streams in three depots: roots `//solo/main`, `//streams/main`, `//streams2/main`; `main → dev/rel/virt`, `dev → feat → task`, `streams2 main → dev2`; type legend and "9 stream(s)". |
+| `449-gui-streamgraph-selection.png` | P1-13 | `//streams/main` selected: Path, short name, mainline type, root parent and stream-list title; the details pane loaded from the lazy `user-stream -o` read. |
+| `450-gui-streamgraph-children.png` | P1-13 | Same selection scrolled: `Children: 3` with `//streams/dev`, `//streams/rel`, `//streams/virt`, Open in Streams, Edit Spec and Reload details. |
+| `451-gui-streamgraph-text-filter.png` | P1-13 | Text filter `task`: one task node after Fit at 160%, "1 node(s) have a filtered-out parent and are shown as roots.", task-only legend and "1 stream(s)". |
+| `452-gui-streamgraph-type-filter.png` | P1-13 | Stream type `development`: dev, feat and dev2, `dev → feat` retained, two filtered-out parents and a development-only legend. |
+| `453-gui-streamgraph-clipping-before-fix.png` | P1-13 | Before the clip fix: the filtered task node is painted left of the canvas over the picker and text-filter controls. |
+| `454-gui-streamgraph-single-stream.png` | P1-13 | Depot `solo` has one mainline stream and no edges; the selected details report `Children: 0` and "1 stream(s)". |
+| `455-gui-streamgraph-toolbar-before-fix.png` | P1-13 | Before the toolbar fix: the row ends "- 54% + Refresh"; Fit is painted under the right-aligned Refresh and cannot be clicked. |
+| `456-gui-streamgraph-toolbar-fixed.png` | P1-13 | After the fix: "- 160% + Fit Refresh" all visible in the default 1500px window. |
+| `457-live-stream-graph.txt` | P1-13 | Environment, seed, build hashes, per-step observations, navigation and export result, invalid/no-match/single-stream cases, the three fixes and tests, and residual limits. |
+## Find File results live check (2026-12-06)
+
+A disposable loopback server held eight seeded files with one edited head and
+one deleted head. The live debug GUI searched by name, path and wildcard in
+explicit subtree scopes, checked empty and capped result sets, refused an
+invalid depot scope, compared deleted-file exclusion on and off, and activated
+a result to reach the file in the depot tree and Files view. The run exposed a
+subtree-scope defect: `//depot/...` scopes hid bare-name matches and widened
+wildcard queries to the whole depot. The query builder was fixed and covered by
+`find_query_tests`.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `458-find-name-scope-before-fix.png` | P1-14 | Before the fix, `hello.txt` in `//depot/...` shows "Showing 0 of at most 500 result(s)" and "1 loaded row(s) hidden by the scope/pattern/filter" even though the core returned the row. |
+| `459-find-name-scope-fixed.png` | P1-14 | After the fix the same query shows 1 of 500: `//depot/src/hello.txt`, Revision `#2`, Action `edit`, Change `4`, Filetype `text`, with Date/Size `—`. |
+| `460-find-path-pattern.png` | P1-14 | Pattern `src/other.rs` returns `//depot/src/other.rs #1 add change 3 text`, narrowed by the path fragment. |
+| `461-find-wildcard-scope.png` | P1-14 | `*.rs` in `//depot/src/...` returns 2 of 500 (`other.rs`, `util.rs`), combining the subtree root with the wildcard instead of searching the whole depot. |
+| `462-find-empty-result.png` | P1-14 | `nomatch-xyz` shows 0 of 500 and the empty-state line; the core's no-match message is also shown in red. |
+| `463-find-result-cap.png` | P1-14 | With `ui.find.max=2`, `*.txt` shows "Showing 2 of at most 2 result(s)" and the cap-reached notice with `guide.txt` and `notes.txt`. |
+| `464-find-invalid-scope.png` | P1-14 | Scope `depot` in Depot mode shows the inline error requiring a `//` path; no search command is recorded and the dialog says no search has run. |
+| `465-find-deleted-excluded.png` | P1-14 | `removed.txt` with Exclude deleted checked returns 0 rows and the plain empty-state line. |
+| `466-find-deleted-included.png` | P1-14 | The same query with exclusion off returns `//depot/src/removed.txt #2 delete change 5 text`. |
+| `467-find-navigation-open.png` | P1-14 | Open on the `hello.txt` result sets the address to `//depot/src/`, expands and selects the file in the depot tree, lists 1/1 in Files and shows the path in the status bar. |
+| `live-find-file-runs.txt` | P1-14 | Environment, build hashes, seed, per-step observations, the scope fix and test, and residual limits. |
+
+## History viewer live check (2026-12-06)
+
+A disposable loopback server held four revisions of `//depot/src/app.txt`
+(one by a second user), a deleted file, a notes change and a label. The live
+debug GUI opened file and folder history, compared the rows and details with
+the server replies, applied a user filter, opened a revision pair diff, ran
+annotate, and exercised the invalid-target and no-change states. The run
+exposed three display defects: the header named the workspace path instead of
+the depot target, the right-hand detail fields fell outside the default pane,
+and the folder Files tab count was hard-coded to zero. The fixes are covered
+by `history_view_tests`.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `468-file-history-rows.png` | P1-15 | File history for `//depot/src/app.txt` lists revisions #4..#1 with the live change, date, user, filetype, action and description. The header names the depot target. |
+| `469-file-history-revision-details.png` | P1-15 | Selecting #2 shows the revision, date, submitter, workspace, action, changelist 2, filetype text and the description inside the visible pane. |
+| `470-file-history-filter-user.png` | P1-15 | The User filter `bob` reports "1 of 4 match" and draws only revision #3. |
+| `471-get-revision-core-gap.png` | P1-15 | Get Rev on #1 sends `user-sync //depot/src/app.txt#1`; the core rejects the #rev form with "no such file(s)" (the CLI fails identically). |
+| `472-history-diff-previous.png` | P1-15 | Diff Prev on #3 opens Left Revision #2 vs Right Revision #3, +1/-1, with the `line three` → `line three bob` change. |
+| `473-history-annotate.png` | P1-15 | Annotate on #2 opens Time-lapse View with bounds #1-#2 and per-line attribution 1, 2, 1 from the printed revisions. |
+| `474-folder-history-rows.png` | P1-15 | Folder history for `//depot/src` lists 5 changes with the live per-change file lists. |
+| `475-folder-history-details.png` | P1-15 | Change 6 details show the date, user, client, files `1: util.rs` and description; the Files tab reads 1. |
+| `476-history-invalid-target.png` | P1-15 | An unmapped workspace folder leaves an explicit "Select a depot folder in the tree first." state. |
+| `477-history-no-history.png` | P1-15 | `//depot/empty` reports 0 change(s) and "The server returned no changes for this folder." |
+| [`live-history-viewer.txt`](live-history-viewer.txt) | P1-15 | Environment, seed, server output, per-frame observations, the three fixes and residual limits. |
+## Workspace tree live check (2026-12-06)
+
+A disposable loopback server held three workspaces: a normal client root with
+tracked, pending, local, hidden, ignored, deleted and missing-local rows; an
+empty root; and a partly unmapped root whose view maps only a `mapped/`
+subtree. The live debug GUI scanned each client root, expanded the tree,
+selected a file, used the type/hidden/ignored/deleted controls, and opened the
+diff from the tree context menu. The run exposed and fixed two defects: a
+folder selection refreshed `user-files` with a bare depot path, and the tree
+filter/sort menu was dismissed by its own opening click after one frame.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `478-workspace-tree-root.png` | P1-16 | Workspace tree scans the live client root `/tmp/opencode/fc-282/ws` even though the configured cwd was `ws/src` and the process cwd was outside the workspace; footer `5 / 9 files · selected workspace root`. |
+| `479-workspace-tree-expanded-selected.png` | P1-16 | `src` expanded and `hello.txt` selected: `hello.txt #1 <text> · edit` and `util.rs #1 <text>`; the Files address follows the selection and the pending edit marker is live. |
+| `480-workspace-tree-type-text.png` | P1-16 | Text type restriction hides the binary `pixel.png` and its `assets/` folder; footer drops to `4 / 9 files`. |
+| `481-workspace-tree-hidden-toggle.png` | P1-16 | Show Hidden Files reveals `.hidden.txt` and `.p4ignore` as local text rows; footer `6 / 9 files`. |
+| `482-workspace-tree-ignored-toggle.png` | P1-16 | Show Ignored Files reveals `build/out.o` as `out.o <binary> · local · ignored` from the root `.p4ignore`; footer `8 / 9 files`. |
+| `483-depot-tree-deleted-shown.png` | P1-16 | Depot tree `old/` shows `gone.txt #2 <text> · deleted` while Show Deleted Files is on; the server reports a delete action. |
+| `484-depot-tree-deleted-hidden.png` | P1-16 | Show Deleted Files off removes the old/ folder and its only deleted child; footer drops to `4 / 5 files`. |
+| `485-empty-workspace.png` | P1-16 | A real empty client root shows only the root row and `0 / 5 files · selected workspace root`; no rows are invented. |
+| `486-unmapped-root.png` | P1-16 | `unmapped-ws` maps `//depot/...` under `mapped/`: mapped rows are tracked (`#1 <text>`) while `outside.txt` and `rootonly/` are local rows outside the mapping. |
+| `487-workspace-tree-live.txt` | P1-16 | Environment, build hashes, seed, per-frame observations, both fixes and regression tests, and residual limits. |
+| [`tree-missing-local.png`](tree-missing-local.png) | P1-16 | A tracked `docs/readme.md` removed from disk is absent from the workspace tree (no docs/ row); the depot row remains in Files. |
+| [`tree-filter-menu.png`](tree-filter-menu.png) | P1-16 | The filter menu stays open after the opening click and lists all visibility/type controls plus Refresh/Collapse/Expand/Clear. |
+| [`tree-context-menu.png`](tree-context-menu.png) | P1-16 | The selected tree file exposes Open, Get Latest, Rename/Move, Diff Files Against..., Revision Graph, Time-lapse View, Show In and the other file actions. |
+| [`tree-diff-from-tree.png`](tree-diff-from-tree.png) | P1-16 | Diff Files Against... on the selected tree row opens the in-app Diff for `hello.txt` (Head #1 vs Workspace, +1/-1). |
+| [`tree-expansion-after-refresh.png`](tree-expansion-after-refresh.png) | P1-16 | After Filter > Refresh Tree, the expanded `src` folder and its edit/tracked rows survive the refresh. |
+| [`tree-folder-refresh-error-before-fix.png`](tree-folder-refresh-error-before-fix.png) | P1-16 | Defect frame: selecting the `src` folder triggered `fcc user-files //depot/src` and the server rejected the bare folder spec. |
+| [`tree-folder-click-fixed.png`](tree-folder-click-fixed.png) | P1-16 | After the folder-address fix the same folder selection refreshes with no error. |
+| [`tree-filter-menu-before-fix-open.png`](tree-filter-menu-before-fix-open.png) | P1-16 | Defect frame: the filter menu in the frame that opened it. |
+| [`tree-filter-menu-before-fix-gone.png`](tree-filter-menu-before-fix-gone.png) | P1-16 | Defect frame: the next frame with no further click, when the menu had already vanished. |
+## Notification surface live check (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:18883 held one submitted change and
+three files. The live debug GUI drove real notification sources: Log Off and
+Reconnect produced informational notices, a cleared server field produced the
+reconnect warning, an invalid endpoint and a stopped server produced command
+errors, and repeated refreshes aggregated them per command family. Dismissal,
+Dismiss All, the severity filters, the empty state, the persistent-dismissal
+restart, the non-modal banner and the modal-suppression rule were exercised. No
+product defect required a code change.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `488-gui-notification-center-seeded.png` | P1-17 | The centre holds the single read, locally generated update notice with 0 unread; filters read All (1), Info (1), Warning (0), Error (0), and Message of the Day is disabled with its no-core-command reason. |
+| `489-gui-notification-center-empty-after-relaunch.png` | P1-17 | After Dismiss All and a kill/relaunch the centre is empty (0 notifications, 0 unread, all counters 0, badge 0) and the update notice does not return; the settings line still records `d=update-check-placeholder`. |
+| `490-gui-notification-dismiss-aggregation.png` | P1-17 | Dismissing the user-files error drops exactly that row (8/8 to 7/7, Error 4 to 3, badge 8 to 7) while the other aggregated rows and their x3/x8/x13 counters remain. |
+| `491-gui-notification-info-stack.png` | P1-17 | Log Off, Reconnect attempt and Reconnected stack as three distinct unread info rows with ages, bodies and Connection... actions. |
+| `492-gui-notification-warning-banner.png` | P1-17 | Reconnect with an empty server field sends no command and raises the warning "Reconnect not started" in both the centre and the amber top-right banner. |
+| `493-gui-notification-error-filter.png` | P1-17 | The Error filter shows the two command-error rows with their exact core messages and Show Errors actions, with Info and Warning excluded. |
+| `494-gui-notification-error-banner.png` | P1-17 | A refresh failure raises the red non-modal banner with the newest error title/body and Open/Dismiss controls over the unchanged Files view. |
+| `495-gui-notification-confirmation-unobstructed.png` | P1-17 | The Delete Local File confirmation for `scratch.txt` stays complete and clickable with an unread error pending; no notification or banner is painted over the modal. |
+| `496-gui-notification-many-unread.png` | P1-17 | Eight notifications (Info 3, Warning 1, Error 4) with x4/x3/x8 aggregation plus connection-lost x13 stay scrollable and responsive while automatic reconnect keeps retrying. |
+| [`notification-clear-errors-retained.png`](notification-clear-errors-retained.png) | P1-17 | Support frame: Dismiss All leaves zero notifications and an explicit empty state while the Errors window keeps its 15 recorded entries. |
+| [`497-live-notifications.txt`](497-live-notifications.txt) | P1-17 | Environment, build hashes, seed, per-frame observations, the settings excerpt, the confirmation-suppression check and residual limits (MOTD unavailable, 60-item cap not reached live). |
+## Unloaded surface live check (2026-12-06)
+
+A disposable loopback server held two workspaces, two labels, a stream depot
+with a mainline and a development stream, and a three-file depot. The live
+debug GUI opened the Unloaded surface, unloaded a workspace and a label through
+their context menus, reloaded both through the surface, and exercised the
+stream section, filters, the empty state, a stale reload target and server
+restart persistence. Two defects were fixed: the workspace context menu had no
+unload entry, and the filter-bar Unloaded... control always opened Streams.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `498-gui-unloaded-empty.png` | P2-1 | Empty state: the Workspaces section says "0 archived workspaces" and "No archived objects match these filters."; Show deleted is rendered disabled. |
+| `499-gui-workspace-menu-before-after.png` | P2-1 | Workspace context menu before the fix (left: no unload entry) and after (right: "Unload Workspace 'old-ws'..." and "Open Unloaded Workspaces..."). |
+| `500-unload-workspace-confirm.png` | P2-1 | "Unload Workspace 'old-ws'?" confirmation with the archive/restore note; Unload and Cancel. |
+| `501-unloaded-workspaces-list.png` | P2-1 | Workspaces section after unload: "1 archived workspaces", old-ws with owner accept, type workspace, root /tmp/opencode/fc-284/oldws, date and a Reload... control; the main view no longer lists old-ws. |
+| `502-workspace-reloaded.png` | P2-1 | After the reload confirmation the surface is empty again and the main Workspaces view shows both workspaces; the server again lists accept-ws and old-ws and `fcc unloaded` is empty. |
+| `503-unloaded-labels-list.png` | P2-1 | Labels section opened from the Labels view's Unloaded... control (Labels, not Streams): "1 archived labels", rel-1 with owner, type label, date and description. |
+| `504-unloaded-streams-list.png` | P2-1 | Streams section: "1 archived streams", //streams/dev, type development, parent //streams/main, owner and description. |
+| `505-unloaded-filter-empty.png` | P2-1 | Name filter "zzz" hides the one archived row and says "No archived objects match these filters." while the section count stays "1 archived workspaces". |
+| `506-unloaded-stale-reload.png` | P2-1 | A row whose object was reloaded server-side keeps its stale entry; Reload... now shows "Error: Workspace 'old-ws': Client 'old-ws' is already loaded." and Status "failed". |
+| `507-live-unloaded.txt` | P2-1 | Environment, build hashes, seed, per-step observations, the two fixes and tests, restart persistence, [PENDING] items and residual limits. |
+
 ## Job view builder live check (2026-12-06)
 
 A disposable loopback server held four jobs with different statuses, users and
