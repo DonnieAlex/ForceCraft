@@ -1,0 +1,102 @@
+ForceCraft administration panel live check (issue #302)
+Date: 2026-12-06
+Branch: issue/302-gui-admin at base e912347 plus the panel commit under test.
+
+Binaries (SHA-256):
+  forcecraft-gui  748d090f793186487b828a02bb9b3604bff69cb2b9b3a1fc840eef0eb33a20ed
+  forcecraft      ef024f808bc5e6d05485bc590a411ce211d77e23542ec2f2bd0b9e3d6e0dc20c
+  fcc             94ee1869ef4e700d1673e200d66727fe0e6c954f2fff2bef7989234d36cd7495
+
+Server: 127.0.0.1:19302 (plain TCP), disposable root
+        /tmp/opencode/fc-302/root, FORCECRAFT_SUPERUSER=admin.
+Display: private nested kwin_wayland 1600x1000 with Xwayland :1.
+GUI settings: isolated /tmp/opencode/fc-302/gui.conf (admin) and
+        /tmp/opencode/fc-302/gui-alice.conf (normal user). Instance socket
+        isolated under /tmp/opencode/fc-302.
+Capture: built-in FORCECRAFT_GUI_SCREENSHOT PPM hook, 300 frames, then
+        ImageMagick convert to PNG. The screenshots and this file were
+        recaptured from the final binary after the last code change. FORCECRAFT_GUI_ADMIN selects the section;
+        FORCECRAFT_GUI_DIALOG=admin opens the panel at startup. Both are
+        acceptance hooks and are inert unless set.
+
+Seed (all through fcc, user admin):
+  user alice        Email alice@example.test, FullName "Alice Example"
+  group ops         Description "Operations team", Users: alice, Owners: admin
+  protections       super user admin * //...
+                    write user alice * //depot/...
+                    read user * * //...
+  triggers          change-submit //depot/... "echo submit"
+  quota user        alice max file size 1048576, max bytes 2097152
+  quota depot       //depot max file size 4194304, max bytes unlimited
+  workspace         accept-ws (admin, root /tmp/opencode/fc-302/ws)
+                    alice-ws (alice, root /tmp/opencode/fc-302/alice-ws)
+
+CLI read-back (same commands the panel sends):
+  $ fcc admin sysinfo
+  Server version: ForceCraft/LINUX26X86_64/0.1.0 (2026/11/22)
+  Server root: /tmp/opencode/fc-302/root
+  Transport: plain
+  Replica: no
+  Uptime: 00:01:08
+  State: files=0 changes=0 clients=0 users=3
+  Admission: accepted=73 rejected_global=0 rejected_per_ip=0 ...
+  $ fcc protects
+  super user admin * //...
+  write user alice * //depot/...
+  read user * * //...
+  $ fcc users
+  admin <admin@...> (admin) accessed 2026/12/06
+  alice <alice@example.test> (Alice Example) accessed 2026/12/06
+  $ fcc groups
+  ops
+  $ fcc triggers
+  # A ForceCraft Trigger Specification.
+  Triggers:
+      change-submit //depot/... "echo submit"
+  $ fcc configure show
+  P4ROOT=/tmp/opencode/fc-302/root (-r)
+  P4PORT=127.0.0.1:19302 (-p)
+  P4JOURNAL=/tmp/opencode/fc-302/root/journal (-J)
+  P4LOG=/tmp/opencode/fc-302/root/log (-L)
+  server: 1 (P4DEBUG)
+  $ fcc admin quota --list
+  Quota depot '//depot': max file size 4194304, max bytes unlimited.
+  Quota user 'alice': max file size 1048576, max bytes 2097152.
+  Defaults: max file size unlimited, user bytes unlimited, depot bytes unlimited.
+
+Panel observations:
+  631 Server tab: live version/root/transport/replica/uptime/state/admission in
+      a two-column grid; the panel states that ForceCraft has no separate
+      administration tool and that the read needs a super user.
+  632 Quotas: both quota rows plus the defaults line match fcc exactly.
+  633 Protections: the three live rules match fcc protects.
+  634 Users: both accounts with email/full name/access date.
+  635 Groups: the live group list.
+  636 Triggers: the stored trigger table and its spec help block.
+  637 Configuration: the same five P4ROOT/P4PORT/P4JOURNAL/P4LOG/server lines
+      as fcc configure show.
+  638 Non-super account alice: the Server tab shows the server's exact
+      "You don't have permission for this operation." in red instead of data;
+      the protections tab remains readable (not captured separately).
+  639 Copy Diagnostics payload: live server fields plus every section command,
+      "Not read" for sections not fetched, the permission note for
+      super-only sections, and the five disabled-change reasons with their
+      CLI forms.
+  640 This file.
+
+Unsupported changes shown in the panel (visible text, not hover tooltips):
+  quota write, protections write, triggers write, server configuration write,
+  and server restart/stop. Each names the real fcc command and why the desktop
+  does not run it. Users and groups link to the existing spec editors instead
+  of duplicating an editor.
+
+Scope and limits:
+  - The panel is read-only; no live write was attempted from it.
+  - Server info and quota rows require a super user. Protections, users,
+    groups, triggers and configuration are readable by any account.
+  - Only one section loads at a time; a section is fetched on open or Refresh.
+  - The copy report redacts a counter whose key contains "auth"
+    (auth_failures) because the shared redaction rule is deliberately broad.
+  - Only the Linux X11/Xwayland backend was exercised.
+  - There is no separate administration tool, vendor or otherwise; the menu
+    opens this native panel and the panel says so.

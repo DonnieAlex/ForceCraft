@@ -52,14 +52,14 @@ All project text calls the vendor implementation “reference software/client/se
 
 Those strings are isolated (for example `Server/src/spec_help.rs`) and marked compatibility-only. They must never be used for ForceCraft branding, UI labels, marketing or docs prose.
 
-### Status snapshot (last refreshed 2026-12-06, issue #288)
+### Status snapshot (last refreshed 2026-12-06, issue #302)
 
 Last refreshed 2026-12-06 against merged `origin/master`. The numbered EV-010
-set is complete at 630 records, contiguous 1–630 (issue #303 added 615–620 and
-issue #288 added 621–630).
+set is complete at 640 records, contiguous 1–640 (issue #303 added 615–620,
+issue #288 added 621–630 and issue #302 added 631–640).
 The workspace test list on
-this merged branch is 811 tests (server 457 = 191 lib + 266 bin; client 114 =
-95 lib + 19 fcc; GUI 240) across nine unit targets plus two doc-test targets
+this merged branch is 816 tests (server 457 = 191 lib + 266 bin; client 114 =
+95 lib + 19 fcc; GUI 245) across nine unit targets plus two doc-test targets
 with no doc tests. Parity was not re-run for this refresh: client 69/69 and
 server 81/81 remain the last recorded matrix results.
 
@@ -67,9 +67,13 @@ server 81/81 remain the last recorded matrix results.
 |---|---:|---:|---|
 | P0 | 19 / 19 | 0 | All 19 rows, including P0-0.1–P0-0.5, have live acceptance records; P0-0.3 is verified by EV-010 155–158. Residual sub-items remain `[PENDING]`: P0-5 global shelf, P0-10 sync/submit cancellation, P0-14 optional columns. |
 | P1 | 17 / 17 | 0 | P1-1 through P1-17 are live-verified. Explicit core gaps remain: P1-3 syntax highlighting/audio-video, P1-7 charset/MFA, P1-15 Get Revision, P1-17 MOTD. |
-| P2 | 2 full + 8 partial | 3 blocked | Full: P2-1, P2-11. Partial: P2-2, P2-3, P2-4, P2-7 (theme verified; icon scaling, font pickers and item counts `[PENDING]`, #290), P2-9, P2-10 (policy verified under decision 0002; update/analytics/MOTD `[PENDING]`), P2-12, P2-13. Blocked: P2-5 DVCS (#288; supported subset live-verified 2026-12-06 and recorded by #303; clone/fetch/push remain unsupported), P2-6 administration (#289/#302), P2-8 search/review (#291/#304). |
+| P2 | 3 full + 8 partial | 2 blocked | Full: P2-1, P2-6 (read-only native panel; writes stay CLI-only), P2-11. Partial: P2-2, P2-3, P2-4, P2-7 (theme verified; icon scaling, font pickers and item counts `[PENDING]`, #290), P2-9, P2-10 (policy verified under decision 0002; update/analytics/MOTD `[PENDING]`), P2-12, P2-13. Blocked: P2-5 DVCS (#288; supported subset live-verified 2026-12-06 and recorded by #303; clone/fetch/push remain unsupported), P2-8 search/review (#291/#304). |
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (630 numbered evidence items, contiguous 1–630). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this merged branch: 811 (server 457 = 191 lib + 266 bin; client 114 = 95 lib + 19 fcc; GUI 240), nine unit targets plus two empty doc-test targets.
+The P2-6 row no longer claims the reference administration tool: Tools >
+Administration opens a native read-only panel whose sections map to the
+existing server commands.
+
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (640 numbered evidence items, contiguous 1–640). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this merged branch: 816 (server 457 = 191 lib + 266 bin; client 114 = 95 lib + 19 fcc; GUI 245), nine unit targets plus two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 
@@ -220,7 +224,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P2-3 | C | Image diff (slider/overlay/tween) and folder diff with filters | Verified (live, 2026-12-06; cross-root content equality and folder cap [PENDING]) | unassigned (C) | Compare two image revisions in-app; run a folder diff with identical/unique/moved filters. | EV-001 §10 P2-3; EV-010 518-527 | `main.rs:draw_image_diff`, `main.rs:draw_folder_diff_dialog` | P0-4 |
 | P2-4 | B | File viewer thumbnails (list/80/120/160) and Maya thumbnail option | Verified (live, 2026-12-06; Maya option and non-PNG decoding [PENDING]) | unassigned (B) | Switch a folder to thumbnail mode and see generated thumbnails. | EV-001 §10 P2-4; EV-010 528-537; EV-002 `file_view_list` | `main.rs:draw_files_grid`, `main.rs:thumbnail_for_row`, `main.rs:read_thumbnail_png` | P1-3 |
 | P2-5 | C | DVCS: init/clone/fetch/push dialogs and progress | Blocked (no DVCS transfer commands; supported subset live-verified 2026-12-06; #288; subset recorded in [`../dvcs-surface.md`](../dvcs-surface.md) by #303) | unassigned (C) | Full: clone a repo, fetch, push a changelist from the UI. Subset: create/list/read a repo spec, see the unsupported reason, and confirm no fake clone/fetch/push. | EV-001 §10 P2-5; EV-010 621-630 | `main.rs:draw_repo_details`, `main.rs:valid_repo_name`; `workflows/dvcs.rs` | P0-10 |
-| P2-6 | C | Administration integration: launch `reference admin tool` for the current connection | Blocked (no admin target; #289, #302) | unassigned (C) | Tools > Administration opens the admin tool on the active server. | EV-001 §10 P2-6 | `workflows/admin.rs` | P1-7 |
+| P2-6 | C | Native administration panel: server info, quotas, protections, users, groups, triggers and configuration, read-only with copyable diagnostics; no reference admin tool is launched | Verified (live, 2026-12-06; read-only; writes stay CLI-only) | unassigned (C) | Tools > Administration opens the native panel on the active server; each section matches its CLI read; unavailable writes state their reason. | EV-010 631-640; EV-001 §10 P2-6 | `main.rs:AdminPanel`, `main.rs:admin_dialog`, `main.rs:fetch_admin_section` | P1-7 |
 | P2-7 | A | Theming parity: Light/Dark/system, icon scaling, app/content/log fonts, item counts | Verified (live, 2026-12-06; icon scaling, font pickers and item-count toggle [PENDING]; #290) | unassigned (A) | Switch theme and icon scale without unexpected restart surprises. | EV-001 §10 P2-7; EV-010 `588`–`597`, `live-gui-theme.txt`; EV-002 `configure_style`, Display prefs | `theme.rs`, `workflows/preferences.rs`; now `main.rs:apply_theme`, `main.rs:configure_style`, `main.rs:pref_display_page` | P0-1 |
 | P2-8 | C | reference search and code review service/Code Review: engine chooser, review actions, status links | Blocked (no review/search service; #291, #304) | unassigned (C) | Search indexed content; open/add a changelist to a review from the UI. | EV-001 §10 P2-8 | `workflows/code_review.rs` | P1-14 |
 | P2-9 | A | Localisation/encoding/date-time parity: language, charset propagation, server/local time, date formats | Verified (live, 2026-12-06; language/charset [PENDING]) | unassigned (A) | Switch date format and time zone; dates render consistently in all views; non-ASCII server text stays readable; unsupported language/charset controls are explicit. | EV-010 `538-gui-display-preferences.png`–`547-live-localisation.txt`; EV-001 §10 P2-9; EV-002 `display_date`, Display prefs | `state/locale.rs`, `theme.rs`; now `main.rs:display_date`, `main.rs:install_fonts` | P0-1 |
@@ -332,6 +336,8 @@ None recorded at baseline.
 - 2026-12-06: P2-11 live-verified: System Info and Debugging Info render the live connection and copy/save redacted reports, What's New is local and non-authoritative, HTML API Help matches the sandbox subset and limits, Help Contents launches the resolved local document through the OS opener, About matches the package version, and the unavailable online-help/support/MOTD entries and no-connection states are explicit. Two defects were fixed: the single-instance row and Window-menu reason still claimed reuse was unimplemented, and a failed Help Contents launch was silent. Evidence EV-010 548-557.
 
 - 2026-12-06: P2-12 live-verified on a disposable loopback server: Open With and Files-row context launch an argv/cwd-logging program, `.txt` stays remembered/default across restart, File > Open and Show In > File Browser reach the system opener with the local file/folder, a second Unix launch exits in 2-3 ms with one process/window, and a stale socket falls back to a new window. Three defects fixed: synced depot rows failed to open (and reported nothing) before the client spec loaded, Files-row context Open With was disabled, and the dialog repeated a stale "single-instance not implemented" note. OS association registration, desktop packaging and launch-path forwarding remain [PENDING]; macOS is unsupported and Windows has build groundwork only. See EV-010 558-567.
+
+- 2026-12-06: P2-6 replaced the disabled reference admin-tool entry with a native, read-only panel. Server info, quotas, protections, users, groups, triggers and configuration read live through the existing `fcc` commands; an ordinary account gets the server's permission error for the super-only reads. Quota, protection, trigger, configuration and lifecycle writes are shown with the exact CLI form and the reason the desktop leaves them alone, and users/groups link to the existing spec editors. No separate or vendor tool is started or claimed. Five tests cover the section commands, per-section reply/error state, diagnostics text, unavailable reasons and menu wiring; `cargo test -p forcecraft-gui` 245 passed. See EV-010 631-640.
 
 ## 5.2 Ghidra corrections (2026-11-26)
 

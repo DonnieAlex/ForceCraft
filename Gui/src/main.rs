@@ -1675,6 +1675,9 @@ enum Job {
     StreamGraphSpecRead,
     PopulateStream,
     SwitchStream,
+    /// One read for the administration panel; `AdminPanel::pending` selects the
+    /// section that receives the reply.
+    Admin,
 }
 
 /// Number of entries in `MainTab::ALL_TABS`. Every fixed-size per-view array
@@ -2213,6 +2216,308 @@ impl HelpTab {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Read-only server administration (issue #302)
+//
+// The reference client offers a menu entry that launches a separate
+// administration tool. ForceCraft has no such tool, so the desktop opens a
+// native, read-first panel instead. Every section maps to a server command the
+// `fcc` CLI already sends. Writes that the desktop does not expose stay
+// disabled with the exact reason and the working CLI form.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AdminSection {
+    Server,
+    Quotas,
+    Protections,
+    Users,
+    Groups,
+    Triggers,
+    Configuration,
+}
+
+impl AdminSection {
+    const ALL: [AdminSection; 7] = [
+        AdminSection::Server,
+        AdminSection::Quotas,
+        AdminSection::Protections,
+        AdminSection::Users,
+        AdminSection::Groups,
+        AdminSection::Triggers,
+        AdminSection::Configuration,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            AdminSection::Server => "Server",
+            AdminSection::Quotas => "Quotas",
+            AdminSection::Protections => "Protections",
+            AdminSection::Users => "Users",
+            AdminSection::Groups => "Groups",
+            AdminSection::Triggers => "Triggers",
+            AdminSection::Configuration => "Configuration",
+        }
+    }
+
+    fn help(self) -> &'static str {
+        match self {
+            AdminSection::Server => {
+                "Server version, root, transport, replica mode, uptime, store counts and \
+                 login admission. The server restricts this read to a super user."
+            }
+            AdminSection::Quotas => {
+                "Per-user and per-depot limits plus the effective defaults. The server \
+                 restricts this read to a super user."
+            }
+            AdminSection::Protections => {
+                "The active access rules as the server evaluates them. Any account can read \
+                 the table; only a super user can replace it."
+            }
+            AdminSection::Users => {
+                "Registered accounts with their email, full name and last access. Any account \
+                 can read the list."
+            }
+            AdminSection::Groups => {
+                "Group names the server stores. Use the Groups view for members, owners and \
+                 spec details."
+            }
+            AdminSection::Triggers => {
+                "The stored trigger table exactly as the server would return it to the spec \
+                 form. Any account can read it."
+            }
+            AdminSection::Configuration => {
+                "Server configuration variables and their effective values. The server \
+                 restricts changes to a super user."
+            }
+        }
+    }
+
+    /// Wire function and arguments for this section. These are the same
+    /// commands `fcc` uses; the panel adds no private protocol.
+    fn wire(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            AdminSection::Server => ("user-admin", &["sysinfo"]),
+            AdminSection::Quotas => ("user-admin", &["quota", "--list"]),
+            AdminSection::Protections => ("user-protects", &[]),
+            AdminSection::Users => ("user-users", &[]),
+            AdminSection::Groups => ("user-groups", &[]),
+            AdminSection::Triggers => ("user-triggers", &[]),
+            AdminSection::Configuration => ("user-configure", &["show"]),
+        }
+    }
+
+    fn command_text(self) -> String {
+        match self {
+            AdminSection::Server => "fcc admin sysinfo",
+            AdminSection::Quotas => "fcc admin quota --list",
+            AdminSection::Protections => "fcc protects",
+            AdminSection::Users => "fcc users",
+            AdminSection::Groups => "fcc groups",
+            AdminSection::Triggers => "fcc triggers",
+            AdminSection::Configuration => "fcc configure show",
+        }
+        .to_string()
+    }
+
+    fn needs_super(self) -> bool {
+        matches!(self, AdminSection::Server | AdminSection::Quotas)
+    }
+}
+
+#[derive(Clone, Default)]
+struct AdminSectionData {
+    lines: Vec<String>,
+    /// Spec/form replies arrive through `client-OutputData`, not line messages.
+    text: String,
+    error: Option<String>,
+    loaded_at: Option<Instant>,
+}
+
+/// Read-first administration state. The panel never stores credentials and
+/// never runs a write command; `pending` is the one section whose reply is
+/// being collected on the single command worker.
+struct AdminPanel {
+    open: bool,
+    section: AdminSection,
+    pending: Option<AdminSection>,
+    server: AdminSectionData,
+    quotas: AdminSectionData,
+    protections: AdminSectionData,
+    users: AdminSectionData,
+    groups: AdminSectionData,
+    triggers: AdminSectionData,
+    configuration: AdminSectionData,
+}
+
+impl Default for AdminPanel {
+    fn default() -> Self {
+        Self {
+            open: false,
+            section: AdminSection::Server,
+            pending: None,
+            server: AdminSectionData::default(),
+            quotas: AdminSectionData::default(),
+            protections: AdminSectionData::default(),
+            users: AdminSectionData::default(),
+            groups: AdminSectionData::default(),
+            triggers: AdminSectionData::default(),
+            configuration: AdminSectionData::default(),
+        }
+    }
+}
+
+impl AdminPanel {
+    fn data(&self, section: AdminSection) -> &AdminSectionData {
+        match section {
+            AdminSection::Server => &self.server,
+            AdminSection::Quotas => &self.quotas,
+            AdminSection::Protections => &self.protections,
+            AdminSection::Users => &self.users,
+            AdminSection::Groups => &self.groups,
+            AdminSection::Triggers => &self.triggers,
+            AdminSection::Configuration => &self.configuration,
+        }
+    }
+
+    fn data_mut(&mut self, section: AdminSection) -> &mut AdminSectionData {
+        match section {
+            AdminSection::Server => &mut self.server,
+            AdminSection::Quotas => &mut self.quotas,
+            AdminSection::Protections => &mut self.protections,
+            AdminSection::Users => &mut self.users,
+            AdminSection::Groups => &mut self.groups,
+            AdminSection::Triggers => &mut self.triggers,
+            AdminSection::Configuration => &mut self.configuration,
+        }
+    }
+
+    fn begin(&mut self, section: AdminSection) {
+        self.pending = Some(section);
+        let data = self.data_mut(section);
+        data.lines.clear();
+        data.text.clear();
+        data.error = None;
+        data.loaded_at = None;
+    }
+
+    fn push_line(&mut self, section: AdminSection, line: &str) {
+        let data = self.data_mut(section);
+        if data.lines.len() < 400 {
+            data.lines.push(line.to_string());
+        }
+    }
+
+    fn push_text(&mut self, section: AdminSection, text: &str) {
+        let data = self.data_mut(section);
+        if data.text.len() < 256 * 1024 {
+            data.text.push_str(text);
+        }
+    }
+
+    fn record_error(&mut self, section: AdminSection, line: &str) {
+        self.data_mut(section).error = Some(line.to_string());
+    }
+
+    /// Close the in-flight read. A rejected command still counts as a read so
+    /// the panel can show the server's exact reason instead of staying busy.
+    fn finish(&mut self, error: bool) {
+        if let Some(section) = self.pending.take() {
+            let data = self.data_mut(section);
+            data.loaded_at = Some(Instant::now());
+            if error && data.error.is_none() {
+                data.error = Some(
+                    "The server rejected this read without a message; see the activity log."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    fn diagnostics_text(&self, server: &str, user: &str, client: &str) -> String {
+        let mut out = String::from("ForceCraft Server Administration\n");
+        out.push_str(&format!(
+            "Generated: {} (UTC date)\nServer: {}\nUser: {}\nWorkspace: {}\n\n",
+            help_today_stamp(),
+            redact_diagnostic_line(server),
+            redact_diagnostic_line(user),
+            redact_diagnostic_line(client)
+        ));
+        for section in AdminSection::ALL {
+            out.push_str(&format!("== {} ==\n", section.label()));
+            out.push_str(&format!("Command: {}\n", section.command_text()));
+            if section.needs_super() {
+                out.push_str("Access: server administrator (super) required\n");
+            }
+            let data = self.data(section);
+            if let Some(error) = &data.error {
+                out.push_str(&format!("Error: {}\n", redact_diagnostic_line(error)));
+            } else if data.lines.is_empty() && data.text.trim().is_empty() {
+                out.push_str("Not read\n");
+            } else {
+                for line in &data.lines {
+                    out.push_str(&redact_diagnostic_line(line));
+                    out.push('\n');
+                }
+                if !data.text.trim().is_empty() {
+                    for line in data.text.lines() {
+                        out.push_str(&redact_diagnostic_line(line));
+                        out.push('\n');
+                    }
+                }
+            }
+            out.push('\n');
+        }
+        out.push_str("== Changes not available in this panel ==\n");
+        for (label, reason) in ADMIN_WRITE_ACTIONS {
+            out.push_str(&format!("{label}: {reason}\n"));
+        }
+        out.push_str(
+            "Users and groups: edited through the existing User and Group spec editors \
+             (File > New > User/Group) and the Groups view.\n",
+        );
+        out
+    }
+}
+
+/// Write actions the reference administration tool implies but that this panel
+/// deliberately does not perform. Each reason names the real server command and
+/// why the desktop leaves it alone; no entry claims a tool that does not exist.
+const ADMIN_QUOTA_WRITE_REASON: &str = "Read-only here. Change a row with `fcc admin quota \
+     --user <name>` or `--depot <path>` (and optional `--max-file-size`/`--max-bytes`); the \
+     server requires a super user and the desktop has no quota editor.";
+const ADMIN_PROTECTIONS_WRITE_REASON: &str = "Read-only here. The server replaces the table \
+     only through its super-user protections spec form (`fcc protect -i`); the desktop has no \
+     protections editor, so this panel never writes access rules.";
+const ADMIN_TRIGGERS_WRITE_REASON: &str = "Read-only here. The server replaces triggers only \
+     through its super-user trigger spec form (`fcc triggers -i`); the desktop has no trigger \
+     editor.";
+const ADMIN_CONFIG_WRITE_REASON: &str = "Read-only here. Set or unset a variable with \
+     `fcc configure set NAME=VALUE` or `fcc configure unset NAME`; the server requires a super \
+     user and the desktop does not edit server configuration.";
+const ADMIN_SERVER_LIFECYCLE_REASON: &str = "Not offered in the desktop. `fcc admin restart` and \
+     `fcc admin stop` terminate the server process; use the service manager so the restart \
+     policy, connection drain and journal flush stay explicit.";
+
+const ADMIN_WRITE_ACTIONS: [(&str, &str); 5] = [
+    ("Edit quota limits", ADMIN_QUOTA_WRITE_REASON),
+    ("Edit protections", ADMIN_PROTECTIONS_WRITE_REASON),
+    ("Edit triggers", ADMIN_TRIGGERS_WRITE_REASON),
+    ("Edit server configuration", ADMIN_CONFIG_WRITE_REASON),
+    ("Restart or stop the server", ADMIN_SERVER_LIFECYCLE_REASON),
+];
+
+/// Split a `Key: value` read into a display grid. A line without a key colon is
+/// kept whole in the value column so no server text is dropped.
+fn admin_kv_line(line: &str) -> (String, String) {
+    match line.split_once(':') {
+        Some((key, value)) if !key.trim().is_empty() => {
+            (key.trim().to_string(), value.trim().to_string())
+        }
+        _ => (String::new(), line.to_string()),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
     Exit,
@@ -2366,6 +2671,8 @@ enum Action {
     ChangeFiletype,
     /// Open the server-wide File Types (Typemap) editor.
     TypemapEditor,
+    /// Open the read-only server administration panel on one section.
+    AdminPanel(AdminSection),
     FileProperties,
     ShelveFiles,
     Unshelve,
@@ -16542,6 +16849,8 @@ struct App {
     help_debug_filter: String,
     help_debug_path: String,
     help_debug_overwrite: bool,
+    /// Read-only server administration panel (issue #302).
+    admin: AdminPanel,
     log_filter_open: bool,
     preferences_page: usize,
     pref_launch: u8,
@@ -18656,6 +18965,7 @@ impl App {
             help_debug_filter: String::new(),
             help_debug_path: default_help_debug_path(),
             help_debug_overwrite: false,
+            admin: AdminPanel::default(),
             log_filter_open: false,
             preferences_page: 0,
             pref_launch: 2,
@@ -22524,6 +22834,7 @@ impl App {
             Job::StreamGraphSpecRead => "Reading stream details…",
             Job::PopulateStream => "Populating stream…",
             Job::SwitchStream => "Switching stream…",
+            Job::Admin => "Reading server administration data…",
         }
         .to_string();
         match job {
@@ -23693,12 +24004,25 @@ impl App {
                         }
                         self.help_info_at = Some(Instant::now());
                     }
+                    // Administration reads are per-section; the panel owns the
+                    // error text so a normal account's permission refusal is a
+                    // visible row instead of a global notification.
+                    let admin_read = self.busy == Some(Job::Admin);
+                    if admin_read {
+                        if let Some(section) = self.admin.pending {
+                            if error {
+                                self.admin.record_error(section, &text);
+                            } else {
+                                self.admin.push_line(section, &text);
+                            }
+                        }
+                    }
                     let severity = classify_line_severity(&text, error);
                     // An empty resolve preview is a normal dashboard result,
                     // even though the core marks the message as an error.
                     let benign_dashboard_resolve =
                         self.busy == Some(Job::DashResolve) && is_empty_resolve_message(&text);
-                    if severity != LogSeverity::Info && !benign_dashboard_resolve {
+                    if severity != LogSeverity::Info && !benign_dashboard_resolve && !admin_read {
                         let command = match self.busy {
                             Some(job) => self.active_activity_command(job),
                             None => "fcc".to_string(),
@@ -24134,7 +24458,12 @@ impl App {
                     self.push(text, error && !informational);
                 }
                 UiEvent::Text(data) => {
-                    if self.busy == Some(Job::ClientHost) {
+                    if self.busy == Some(Job::Admin) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if let Some(section) = self.admin.pending {
+                            self.admin.push_text(section, &text);
+                        }
+                    } else if self.busy == Some(Job::ClientHost) {
                         let text = String::from_utf8_lossy(&data).into_owned();
                         let spec = parse_client_spec(&text);
                         if !spec.client.is_empty() {
@@ -24146,8 +24475,7 @@ impl App {
                                 entry.host = spec.host;
                             }
                         }
-                    }
-                    if self.busy == Some(Job::GetClientSpec) {
+                    } else if self.busy == Some(Job::GetClientSpec) {
                         let text = String::from_utf8_lossy(&data).into_owned();
                         self.handle_workspace_spec_text(&text);
                     } else if self.busy == Some(Job::TypemapRead) {
@@ -24347,6 +24675,9 @@ impl App {
             }
             self.finish_activity(job, error, cancelled);
             self.busy = None;
+            if job == Job::Admin {
+                self.admin.finish(error);
+            }
             self.rx = None;
             self.cancel_token = None;
             self.in_finish = true;
@@ -26293,6 +26624,51 @@ impl App {
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                         self.begin_unloaded_reload(kind, target.trim().to_string());
                     }
+                }
+            }
+        }
+        static ADMIN_CAPTURE_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        // Acceptance hook: open the read-only administration panel on one
+        // section once the connection is idle. Inert unless FORCECRAFT_GUI_ADMIN
+        // is set to a section key.
+        if let Ok(section) = std::env::var("FORCECRAFT_GUI_ADMIN") {
+            if !ADMIN_CAPTURE_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.connected
+                && self.busy.is_none()
+            {
+                let section = match section.trim().to_ascii_lowercase().as_str() {
+                    "quotas" | "quota" => AdminSection::Quotas,
+                    "protections" | "protects" => AdminSection::Protections,
+                    "users" | "user" => AdminSection::Users,
+                    "groups" | "group" => AdminSection::Groups,
+                    "triggers" | "trigger" => AdminSection::Triggers,
+                    "configuration" | "config" | "configure" => AdminSection::Configuration,
+                    _ => AdminSection::Server,
+                };
+                ADMIN_CAPTURE_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.open_admin(section);
+            }
+        }
+        static ADMIN_DIAGNOSTICS_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        // Acceptance hook: write the exact Copy Diagnostics payload after the
+        // current section finishes. Inert unless the variable is set.
+        if let Ok(path) = std::env::var("FORCECRAFT_GUI_ADMIN_DIAGNOSTICS") {
+            let section = self.admin.section;
+            if !ADMIN_DIAGNOSTICS_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.admin.open
+                && self.admin.pending.is_none()
+                && self.admin.data(section).loaded_at.is_some()
+            {
+                ADMIN_DIAGNOSTICS_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                let text = self.admin.diagnostics_text(
+                    self.server.trim(),
+                    self.user.trim(),
+                    self.client.trim(),
+                );
+                if let Err(error) = std::fs::write(&path, text) {
+                    self.status = format!("Could not write administration diagnostics: {error}");
                 }
             }
         }
@@ -33722,6 +34098,7 @@ impl App {
             || self.tool_confirm.is_some()
             || self.openwith.is_some()
             || self.manage_assoc.is_some()
+            || self.admin.open
             || self.html_open
             || self.html_help_open
     }
@@ -34184,6 +34561,7 @@ impl App {
             Action::RenameMove => self.open_rename_dialog(),
             Action::ChangeFiletype => self.open_filetype_dialog(),
             Action::TypemapEditor => self.open_typemap_editor(),
+            Action::AdminPanel(section) => self.open_admin(section),
             Action::FileProperties => self.open_properties_dialog(),
             Action::ShelveFiles => {
                 let paths = self.selection_paths(self.active_tab);
@@ -35367,8 +35745,12 @@ impl App {
         let tools = vec![
             submenu_w(
                 "Administration",
-                280.0,
+                300.0,
                 vec![
+                    item(
+                        "Server Administration...",
+                        Action::AdminPanel(AdminSection::Server),
+                    ),
                     item_sc_reason(
                         "File Types (Typemap)...",
                         "Ctrl+Shift+A",
@@ -35376,25 +35758,18 @@ impl App {
                         typemap_reason,
                     ),
                     separator(),
-                    item_disabled_reason(
+                    item(
                         "Users and Groups...",
-                        "",
-                        "Users and groups are edited through the User/Group spec editors; no administration console is integrated.",
+                        Action::AdminPanel(AdminSection::Users),
                     ),
-                    item_disabled_reason(
+                    item(
                         "Protections...",
-                        "",
-                        "The client core exposes no protections spec or command.",
+                        Action::AdminPanel(AdminSection::Protections),
                     ),
-                    item_disabled_reason(
-                        "Triggers...",
-                        "",
-                        "The client core exposes no triggers spec or command.",
-                    ),
-                    item_disabled_reason(
+                    item("Triggers...", Action::AdminPanel(AdminSection::Triggers)),
+                    item(
                         "Server Configuration...",
-                        "",
-                        "The client core exposes no server configuration spec or command.",
+                        Action::AdminPanel(AdminSection::Configuration),
                     ),
                 ],
             ),
@@ -63540,6 +63915,317 @@ impl App {
         self.workspace_editor = Some(editor);
     }
 
+    fn open_admin(&mut self, section: AdminSection) {
+        self.admin.open = true;
+        self.admin.section = section;
+        self.mark_ui_dirty();
+        if self.configured && self.connected && self.busy.is_none() {
+            self.fetch_admin_section(section);
+        }
+    }
+
+    /// Read one section through the ordinary command worker. The panel never
+    /// queues a read: the single worker plus `AdminPanel::pending` is what maps
+    /// a reply back to its section, so a second read would need a second slot.
+    fn fetch_admin_section(&mut self, section: AdminSection) {
+        if !(self.configured && self.connected) {
+            self.status = "Connect to a server before reading administration data".to_string();
+            return;
+        }
+        if self.busy.is_some() {
+            self.status =
+                "Wait for the running command before reading administration data".to_string();
+            return;
+        }
+        let (func, args) = section.wire();
+        self.admin.begin(section);
+        self.start(
+            Job::Admin,
+            func,
+            args.iter().map(|arg| arg.to_string()).collect(),
+        );
+        if self.busy != Some(Job::Admin) {
+            self.admin.record_error(
+                section,
+                "The read did not start; check the connection fields and the Log.",
+            );
+            self.admin.finish(true);
+        }
+    }
+
+    fn admin_dialog(&mut self, ctx: &egui::Context) {
+        if !self.admin.open {
+            return;
+        }
+        let mut open = true;
+        let mut close_requested = false;
+        let mut select: Option<AdminSection> = None;
+        let mut refresh = false;
+        let mut copy = false;
+        let mut open_groups = false;
+        let mut edit_user = false;
+        let current = self.admin.section;
+        let pending = self.admin.pending == Some(current);
+        let busy = self.busy.is_some();
+        let configured = self.configured && self.connected;
+        let diagnostics = self.admin.diagnostics_text(
+            self.server.trim(),
+            self.user.trim(),
+            self.client.trim(),
+        );
+        let data = self.admin.data(current);
+        let mut lines = data.lines.clone();
+        if !data.text.trim().is_empty() {
+            lines.extend(data.text.lines().map(|line| line.to_string()));
+        }
+        let error = data
+            .error
+            .as_ref()
+            .map(|error| redact_diagnostic_line(error));
+        let loaded_at = data.loaded_at;
+        let command = current.command_text();
+        let help = current.help();
+        let needs_super = current.needs_super();
+        let grid = current == AdminSection::Server;
+
+        egui::Window::new("Server Administration")
+            .id(Id::new("admin-window"))
+            .open(&mut open)
+            .default_pos(Pos2::new(220.0, 120.0))
+            .default_size([880.0, 680.0])
+            .min_size([620.0, 380.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_min_width(700.0);
+                ui.horizontal_wrapped(|ui| {
+                    for section in AdminSection::ALL {
+                        if ui
+                            .selectable_label(self.admin.section == section, section.label())
+                            .clicked()
+                        {
+                            select = Some(section);
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_requested = true;
+                        }
+                    });
+                });
+                ui.separator();
+                ui.label(
+                    RichText::new(
+                        "ForceCraft has no separate administration tool to launch. This panel \
+                         reads the live server through the same commands the fcc CLI uses; it \
+                         starts no other process and never claims a missing tool.",
+                    )
+                    .color(theme_text_soft())
+                    .size(11.5),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let can_read = configured && !busy;
+                    if ui
+                        .add_enabled(can_read, egui::Button::new("Refresh"))
+                        .on_hover_text(if configured {
+                            "Read this section again"
+                        } else {
+                            "Connect to a server first"
+                        })
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                    if ui
+                        .button("Copy Diagnostics")
+                        .on_hover_text(
+                            "Copy every loaded section and the unavailable-change reasons",
+                        )
+                        .clicked()
+                    {
+                        copy = true;
+                    }
+                    ui.label(
+                        RichText::new(command.clone())
+                            .color(theme_text_dim())
+                            .size(10.5),
+                    );
+                });
+                if let Some(at) = loaded_at {
+                    ui.label(
+                        RichText::new(format!("Read {}", format_age(at)))
+                            .color(theme_text_dim())
+                            .size(10.5),
+                    );
+                }
+                if !configured {
+                    ui.label(
+                        RichText::new(
+                            "Not connected. Connect to a server, then press Refresh to read \
+                             this section.",
+                        )
+                        .color(theme_warning())
+                        .size(10.5),
+                    );
+                }
+                if needs_super {
+                    ui.label(
+                        RichText::new(
+                            "This read is limited to a server administrator (super) account; a \
+                             normal account receives the server's permission error below.",
+                        )
+                        .color(theme_text_dim())
+                        .size(10.5),
+                    );
+                }
+                ui.label(
+                    RichText::new(help)
+                        .color(theme_text_dim())
+                        .size(10.5),
+                );
+                ui.separator();
+                if pending {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(format!("Reading {command}…")).color(theme_text_dim()));
+                    });
+                } else if let Some(error) = &error {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(error)
+                                .monospace()
+                                .color(theme_error())
+                                .size(11.0),
+                        )
+                        .wrap(),
+                    );
+                } else if lines.is_empty() {
+                    ui.label(
+                        RichText::new("Not read yet. Press Refresh to query the server.")
+                            .color(theme_text_dim()),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            if grid {
+                                egui::Grid::new("admin-server-grid")
+                                    .num_columns(2)
+                                    .spacing([16.0, 6.0])
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        for line in &lines {
+                                            let (key, value) = admin_kv_line(line);
+                                            if !key.is_empty() {
+                                                ui.label(
+                                                    RichText::new(&key)
+                                                        .strong()
+                                                        .color(theme_text_muted())
+                                                        .size(11.0),
+                                                );
+                                            } else {
+                                                ui.label("");
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&value)
+                                                        .monospace()
+                                                        .color(theme_text())
+                                                        .size(11.5),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            } else {
+                                for line in &lines {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .color(theme_text())
+                                                .size(11.0),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                        });
+                }
+                ui.separator();
+                egui::CollapsingHeader::new("Changes not available in this panel")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for (label, reason) in ADMIN_WRITE_ACTIONS {
+                            ui.add_enabled(false, egui::Button::new(label));
+                            ui.label(
+                                RichText::new(reason)
+                                    .color(theme_text_dim())
+                                    .size(10.5),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new(
+                                "Users and groups are edited through the existing User and \
+                                 Group spec editors and the Groups view.",
+                            )
+                            .color(theme_text_soft())
+                            .size(10.5),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("Open Groups view")
+                                .on_hover_text("Show the live group rows and their spec editors")
+                                .clicked()
+                            {
+                                open_groups = true;
+                            }
+                            if ui
+                                .button("Edit Current User...")
+                                .on_hover_text("Open the User spec editor for the signed-in account")
+                                .clicked()
+                            {
+                                edit_user = true;
+                            }
+                        });
+                    });
+            });
+
+        if let Some(section) = select {
+            self.admin.section = section;
+            if self.admin.data(section).loaded_at.is_none()
+                && self.admin.pending.is_none()
+                && self.configured
+                && self.connected
+                && self.busy.is_none()
+            {
+                self.fetch_admin_section(section);
+            }
+        }
+        if refresh {
+            self.fetch_admin_section(self.admin.section);
+        }
+        if copy {
+            ctx.copy_text(diagnostics);
+            self.status = "Administration diagnostics copied".to_string();
+        }
+        if open_groups {
+            self.handle_action(Action::SelectTab(MainTab::Groups));
+            open = false;
+        }
+        if edit_user {
+            self.handle_action(Action::OpenSpec(SpecType::User));
+            open = false;
+        }
+        self.admin.open = open && !close_requested;
+    }
+
     fn open_help(&mut self, tab: HelpTab) {
         self.help_tab = tab;
         self.help_open = true;
@@ -67807,6 +68493,10 @@ impl eframe::App for App {
                     "typemap" | "filetypes" | "file-types" => {
                         self.typemap_capture_pending = true
                     }
+                    "admin" | "administration" => {
+                        self.admin.open = true;
+                        self.admin.section = AdminSection::Server;
+                    }
                     _ => {}
                 }
             }
@@ -67971,6 +68661,7 @@ impl eframe::App for App {
         self.stream_spec_dialog(ctx);
         self.about_dialog(ctx);
         self.help_dialog(ctx);
+        self.admin_dialog(ctx);
         self.unloaded_dialog(ctx);
         self.unload_confirm_dialog(ctx);
         self.log_filter_dialog(ctx);
@@ -79298,5 +79989,156 @@ mod theme_tests {
             Some(ThemePreference::Light)
         );
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod admin_panel_tests {
+    use super::*;
+
+    #[test]
+    fn administration_sections_use_the_real_server_commands() {
+        assert_eq!(AdminSection::Server.wire().0, "user-admin");
+        assert_eq!(AdminSection::Server.wire().1, &["sysinfo"]);
+        assert_eq!(AdminSection::Quotas.wire().0, "user-admin");
+        assert_eq!(AdminSection::Quotas.wire().1, &["quota", "--list"]);
+        assert_eq!(AdminSection::Protections.wire().0, "user-protects");
+        assert_eq!(AdminSection::Users.wire().0, "user-users");
+        assert_eq!(AdminSection::Groups.wire().0, "user-groups");
+        assert_eq!(AdminSection::Triggers.wire().0, "user-triggers");
+        assert_eq!(AdminSection::Configuration.wire().0, "user-configure");
+        assert_eq!(AdminSection::Configuration.wire().1, &["show"]);
+
+        assert!(AdminSection::Server.needs_super());
+        assert!(AdminSection::Quotas.needs_super());
+        assert!(!AdminSection::Protections.needs_super());
+        for section in AdminSection::ALL {
+            assert!(!section.label().is_empty());
+            assert!(section.command_text().starts_with("fcc "));
+            assert!(section.command_text().contains(section.wire().0.trim_start_matches("user-"))
+                || section.command_text().contains("admin"));
+        }
+    }
+
+    #[test]
+    fn admin_panel_tracks_pending_lines_and_errors_per_section() {
+        let mut panel = AdminPanel::default();
+        panel.begin(AdminSection::Quotas);
+        assert_eq!(panel.pending, Some(AdminSection::Quotas));
+        panel.push_line(
+            AdminSection::Quotas,
+            "Quota user 'alice': max file size unlimited, max bytes 1048576.",
+        );
+        panel.finish(false);
+        assert_eq!(panel.pending, None);
+        assert!(panel.data(AdminSection::Quotas).loaded_at.is_some());
+        assert_eq!(panel.data(AdminSection::Quotas).lines.len(), 1);
+        assert!(panel.data(AdminSection::Server).lines.is_empty());
+
+        panel.begin(AdminSection::Server);
+        panel.record_error(
+            AdminSection::Server,
+            "You don't have permission for this operation.",
+        );
+        panel.finish(true);
+        assert_eq!(
+            panel.data(AdminSection::Server).error.as_deref(),
+            Some("You don't have permission for this operation.")
+        );
+
+        panel.begin(AdminSection::Triggers);
+        panel.push_text(AdminSection::Triggers, "Triggers:\n\tchange-submit //... \"tool\"\n");
+        panel.finish(false);
+        assert!(panel
+            .data(AdminSection::Triggers)
+            .text
+            .contains("Triggers:"));
+    }
+
+    #[test]
+    fn admin_diagnostics_text_names_loaded_sections_and_unavailable_changes() {
+        let mut panel = AdminPanel::default();
+        panel.begin(AdminSection::Protections);
+        panel.push_line(AdminSection::Protections, "super group * //...");
+        panel.finish(false);
+
+        let text = panel.diagnostics_text("ssl:server:1666", "admin", "accept-ws");
+        assert!(text.contains("ForceCraft Server Administration"));
+        assert!(text.contains("== Protections =="));
+        assert!(text.contains("Command: fcc protects"));
+        assert!(text.contains("super group * //..."));
+        assert!(text.contains("== Quotas =="));
+        assert!(text.contains("Not read"));
+        for (label, reason) in ADMIN_WRITE_ACTIONS {
+            assert!(text.contains(label));
+            assert!(text.contains(reason));
+        }
+        assert!(text.contains("Users and groups:"));
+        assert!(!text.to_ascii_lowercase().contains("admin tool"));
+    }
+
+    #[test]
+    fn unsupported_admin_writes_state_the_real_cli_reason() {
+        for (label, reason) in ADMIN_WRITE_ACTIONS {
+            assert!(!label.is_empty());
+            assert!(
+                reason.starts_with("Read-only here") || reason.starts_with("Not offered"),
+                "{label}: {reason}"
+            );
+            assert!(reason.contains("fcc "), "{label}: {reason}");
+        }
+        assert!(ADMIN_QUOTA_WRITE_REASON.contains("fcc admin quota"));
+        assert!(ADMIN_PROTECTIONS_WRITE_REASON.contains("fcc protect -i"));
+        assert!(ADMIN_TRIGGERS_WRITE_REASON.contains("fcc triggers -i"));
+        assert!(ADMIN_CONFIG_WRITE_REASON.contains("fcc configure"));
+        assert!(!ADMIN_SERVER_LIFECYCLE_REASON.to_ascii_lowercase().contains("admin tool"));
+    }
+
+    #[test]
+    fn administration_menu_opens_real_sections_not_a_missing_tool() {
+        let _settings = SettingsTestGuard::new("admin-menu");
+        let app = App::new(egui::Context::default(), None);
+        let menus = app.menu_defs();
+        let (_, tools) = menus
+            .iter()
+            .find(|(label, _)| *label == "Tools")
+            .expect("Tools menu");
+        let entries = tools
+            .iter()
+            .find_map(|node| match node {
+                MenuNode::Submenu {
+                    label, children, ..
+                } if label == "Administration" => Some(children),
+                _ => None,
+            })
+            .expect("Tools > Administration submenu");
+
+        let mut sections = Vec::new();
+        for node in entries {
+            match node {
+                MenuNode::Item {
+                    label,
+                    enabled,
+                    action,
+                    reason,
+                    ..
+                } => match action {
+                    Some(Action::AdminPanel(section)) => {
+                        assert!(*enabled, "{label} must be enabled");
+                        assert!(reason.is_none(), "{label} must not carry a disabled reason");
+                        sections.push(*section)
+                    }
+                    Some(Action::TypemapEditor) => {}
+                    other => panic!("{label} has an unexpected action: {other:?}"),
+                },
+                MenuNode::Separator => {}
+                _ => panic!("unexpected Administration child: expected a menu item"),
+            }
+        }
+        assert!(sections.contains(&AdminSection::Server));
+        assert!(sections.contains(&AdminSection::Users));
+        assert!(sections.contains(&AdminSection::Protections));
+        assert!(sections.contains(&AdminSection::Triggers));
+        assert!(sections.contains(&AdminSection::Configuration));
     }
 }

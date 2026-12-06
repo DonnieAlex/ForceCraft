@@ -5,13 +5,14 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 630 numbered records, contiguous 1–630, and every
+Index status (2026-12-06): 640 numbered records, contiguous 1–640, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
 repository/DVCS command-surface records 615–620; issue #288 added the live
-desktop/GUI DVCS subset records 621–630.
+desktop/GUI DVCS subset records 621–630; issue #302 added the native
+administration panel records 631–640.
 
 ## Environment
 
@@ -1602,3 +1603,39 @@ before-fix frame shows the note was absent from the default details strip. The
 GUI has no repository-history surface; graph log/rev-list remain `fcc` reads
 under the #303 subset. Clone, fetch and push remain `[PENDING]`, so P2-5 is not
 Done.
+
+## Native administration panel (issue #302, 2026-12-06)
+
+The desktop no longer offers a disabled reference admin-tool entry. Tools >
+Administration opens a native, read-only panel whose sections map to the same
+server commands the `fcc` CLI sends. No separate administration process is
+started and the panel states that no such tool exists.
+
+Live run: `forcecraft-gui` SHA-256 `748d090f…` on branch `issue/302-gui-admin`
+at base `e912347`, against a disposable loopback server on 127.0.0.1:19302
+(root `/tmp/opencode/fc-302/root`, `FORCECRAFT_SUPERUSER=admin`). Private nested
+`kwin_wayland` Xwayland display :1, 1600x1000; isolated settings and instance
+socket; built-in PPM screenshot hook and ImageMagick conversion. Seed: user
+`alice`, group `ops`, three protection rules, one trigger, two quota rows and
+the workspaces `accept-ws`/`alice-ws`. A second run used the ordinary account
+`alice` to capture the server's permission refusal.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`631-gui-admin-server.png`](631-gui-admin-server.png) | #302 | Server tab: live version, root, transport, replica mode, uptime, store counts and admission counters match `fcc admin sysinfo`; the intro says ForceCraft launches no separate administration tool and the section names the super-user limit. |
+| [`632-gui-admin-quotas.png`](632-gui-admin-quotas.png) | #302 | Quotas tab: the user and depot rows plus the defaults line match `fcc admin quota --list`. |
+| [`633-gui-admin-protections.png`](633-gui-admin-protections.png) | #302 | Protections tab: the three live rules match `fcc protects`. |
+| [`634-gui-admin-users.png`](634-gui-admin-users.png) | #302 | Users tab: both accounts with email, full name and access date. |
+| [`635-gui-admin-groups.png`](635-gui-admin-groups.png) | #302 | Groups tab: the live group list shows `ops`. |
+| [`636-gui-admin-triggers.png`](636-gui-admin-triggers.png) | #302 | Triggers tab: the stored trigger table and its original spec help block. |
+| [`637-gui-admin-configuration.png`](637-gui-admin-configuration.png) | #302 | Configuration tab: the five `P4ROOT`/`P4PORT`/`P4JOURNAL`/`P4LOG`/`server` lines match `fcc configure show`. |
+| [`638-gui-admin-non-super.png`](638-gui-admin-non-super.png) | #302 | Ordinary account `alice`: the Server tab shows the server's exact `You don't have permission for this operation.` in red instead of data. |
+| [`639-gui-admin-diagnostics.txt`](639-gui-admin-diagnostics.txt) | #302 | Copy Diagnostics payload from the live server section: every section command, `Not read` for unfetched sections, the super-user note and all five unavailable-change reasons with their CLI forms. |
+| [`640-live-admin-gui.txt`](640-live-admin-gui.txt) | #302 | Build hashes, environment, seed/read-back commands, per-record observations and the read-only scope. |
+
+The panel lists quota, protections, trigger, server-configuration and
+server-lifecycle writes as unavailable with the real CLI form and the reason
+the desktop does not run them; users and groups link to the existing spec
+editors. Only one section is fetched at a time, the copy report applies the
+shared defensive redaction (which also hides `auth_failures` because the key
+contains "auth"), and only Linux X11/Xwayland was exercised.
