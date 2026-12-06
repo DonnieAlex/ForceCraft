@@ -1,0 +1,116 @@
+Print and export live check — 2026-12-06
+
+Task
+  P1-11 (issue #277): live-verify Print and export on a disposable loopback
+  server/GUI. Check a file listing, a file diff, empty selection, large content
+  and the unsupported-format surfaces the row requires.
+
+Build and environment
+  Base: origin/master at the branch start; Gui/src/main.rs carries the
+        centering fix and two targeted tests described below.
+  GUI:  target/debug/forcecraft-gui, SHA-256
+        a22537eedf182af4a7ff9e1dacd71dc68144f4307bb9264a0f95bbd20318fc3f.
+  Server: target/debug/forcecraft, SHA-256
+        b303c9c40426e3c60112616db6150f4124c3055a8c8659c8debfc3986b3e9750,
+        FORCECRAFT_PORT=18577, FORCECRAFT_ROOT=/tmp/opencode/fc-277/root,
+        FORCECRAFT_SUPERUSER=accept, loopback only.
+  Client: fcc, SHA-256
+        0586765533e256fcf12fb854a607605d13502cb05bf7a9bdccb6c35463216218.
+  Workspace: accept-ws, user accept, root /tmp/opencode/fc-277/ws,
+             view //depot/... //accept-ws/...
+  Display: private kwin_wayland virtual Xwayland display :2, 1600x1000.
+  Settings/socket: isolated FORCECRAFT_GUI_SETTINGS and
+             FORCECRAFT_GUI_SOCKET files under /tmp/opencode/fc-277.
+  Print backend: FORCECRAFT_GUI_PRINT_BACKEND=lp with a fake lp executable
+             first in PATH. The fake records argv and copies the print file;
+             no real printer or CUPS queue was touched.
+
+Seed
+  Change 1 "Initial print export seed" added src/hello.txt, src/util.rs,
+  docs/readme.md, assets/pixel.png, large.txt (240 lines) and 120 bulk files
+  under bulk/. Changes 2 and 3 edited hello.txt; change 4 edited util.rs. A
+  workspace edit of hello.txt stayed open in the default changelist for the
+  diff check. The final Files listing had 125 paths; filtering the address to
+  //depot/bulk/... gave the 120-row large listing.
+  The server and workspace are disposable; no system service was created.
+
+Method
+  The live GUI was driven with XTest pointer and keyboard events and captured
+  with `import -window <id>` PNG frames. Export/print wrote ordinary files
+  under /tmp/opencode/fc-277/ws and /tmp/opencode/fc-277/print. The only
+  external process attached to the print path was the configured fake lp; no
+  other child process was observed after export, diff export or graph export.
+
+Observed results
+  428  Export View for Files in Folder: 125 row(s), 14 column(s), CSV and HTML
+       formats, Include hidden columns and Hide empty fields, and a safe path
+       under the workspace root.
+  429  files-in-folder.csv: 125 data rows plus a header, 14 columns in the
+       saved order, CRLF records and quoted values where needed.
+  430  files-in-folder.html: 125 data rows plus header, 14 escaped <th> cells,
+       title and generated-at row; no script or external resource.
+  431  Print preview for the 120-row bulk listing with Hide empty fields on:
+       11 of 14 selected columns remain (Pending Action, Checked Out By and
+       Locked are empty for every row and are dropped), Page 1 of 3, and the
+       confirmation row "Send 120 row(s), 3 page(s) to the system printer with
+       lp?".
+  432  Product print renderer output for the same 120-row model: 3 pages, two
+       form feeds, centered title and footer on each page. The live preview in
+       431 is the same model; the renderer is exercised by the targeted test
+       below. The earlier live print confirmation invoked the fake lp with
+       `-t "ForceCraft — Files in Folder" -o media=A4 <temp file>` and only
+       that process; the temporary file was lost when the shared /tmp was
+       reset during the run, so the artifact was regenerated from the product
+       renderer for the identical model.
+  433  In-app Diff for hello.txt, Left = Head Revision #3, Right = Workspace,
+       +2/-1, combined view, and the export status "Exported diff to
+       /tmp/opencode/fc-277/ws/hello-txt.diff".
+  434  hello-txt.diff: the same comparison as text, with the ForceCraft diff
+       header, side labels, whitespace mode, +2/-1 and the @@ hunk.
+  435  Revision Graph for hello.txt: revisions #1 add, #2 edit, #3 edit, SVG
+       export succeeded, PNG and PDF disabled with the in-process-renderer
+       reason.
+  436  revision-graph.svg: a 700x400 SVG document containing the title, depot
+       path, 3/3 revision summary, nodes, edges and legend.
+  437  Empty Repos view: File > Print Preview is disabled with the tooltip
+       "This view has no rows to export."; Export to... is disabled for the
+       same reason. No file is written and no print backend is invoked.
+  Support  gui-unsupported-streamgraph.png: Stream Graph selected; Export
+       to... is disabled with "The Stream Graph is a diagram, not a table;
+       there are no rows or columns to export.", distinguishing an unsupported
+       surface from an empty table.
+
+Defect found and fixed
+  `center_print_text` padded the text to the full page width before it
+  computed the left margin, so the left margin was always zero. Printed titles
+  and footers were therefore left-aligned even though the preview centered
+  them. The function now trims to the page width, computes the leading spaces
+  from the real length and pads the remainder. Tests added in
+  `export_table_tests`:
+    - print_title_and_footer_are_centered_within_the_page_width
+    - print_renderer_paginates_a_large_listing_and_centers_every_page
+
+Targeted checks
+  cargo test -p forcecraft-gui print_title_and_footer_are_centered_within_the_page_width
+    -> 1 passed.
+  FORCECRAFT_PRINT_RENDER_OUT=/tmp/opencode/fc-277/print-render.txt \
+    cargo test -p forcecraft-gui print_renderer_paginates_a_large_listing_and_centers_every_page
+    -> 1 passed; artifact 432.
+  scripts/check-evidence-index.sh -> run after the master merge; see the PR.
+  ./scripts/check-original-prose.sh -> run after the master merge; see the PR.
+
+Residual
+  - PNG and PDF remain explicitly unsupported for the revision graph because
+    no in-process rasterizer or PDF writer is bundled; SVG is the supported
+    export.
+  - The check used a fake lp backend so no physical printer, CUPS queue or
+    media selection was verified. The GUI passes the title, media and
+    orientation arguments and the generated text file; that boundary is
+    covered.
+  - Re-importing a custom tool set is part of P1-11's DoD and is covered live
+    by the P1-10 custom-tools run in EV-010 418-427 (merged from master); it
+    was not repeated here.
+  - A harness menu misclick during exploration invoked the explicit Open
+    Terminal action; the terminal was killed immediately and the print/export
+    checks above were repeated through the direct commands. It is not a
+    product-side unexpected launch from the print/export path.
