@@ -9,8 +9,10 @@ Task
 
 Build and environment
   Base: origin/master c94212b, merged with origin/master db41648. All captures
-        in this record were repeated on the merged HEAD f7f7b27 with the final
-        binary, so they include the parallel P1-11..P1-14 mainline changes.
+        in this record were repeated on HEAD f7f7b27 with the binary below, so
+        they include the parallel P1-11..P1-14 mainline changes. A later merge
+        of the parallel P1-15/P1-16 history and workspace-tree work adds 222
+        lines to Gui/src/main.rs but touches no unloaded-surface line.
   GUI:  target/debug/forcecraft-gui, SHA-256
         6a96d828a612bf2e8de2c94430313aef36c8efb03bf31b542e1f1269385bb38a.
   Server: target/debug/forcecraft, SHA-256
@@ -122,7 +124,8 @@ Targeted tests
     workspace_unload_entry_is_disabled_for_an_archived_workspace
     unload_action_without_a_workspace_selection_reports_it
     filter_bar_unloaded_button_follows_the_active_view
-  cargo test -p forcecraft-gui -> 202 passed, 0 failed.
+  cargo test -p forcecraft-gui -> 202 passed at the run; 207 passed after
+    merging the parallel P1-15/P1-16 tests.
 
 Checks
   scripts/check-evidence-index.sh (see the repository check output for the
