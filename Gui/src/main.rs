@@ -5219,10 +5219,11 @@ fn pad_print_text(text: &str, width: usize) -> String {
 }
 
 fn center_print_text(text: &str, width: usize) -> String {
-    let text = pad_print_text(text, width);
-    let length = text.chars().count().min(width);
+    let text: String = text.chars().take(width).collect();
+    let length = text.chars().count();
     let left = width.saturating_sub(length) / 2;
-    format!("{}{}", " ".repeat(left), text)
+    let right = width.saturating_sub(left + length);
+    format!("{}{}{}", " ".repeat(left), text, " ".repeat(right))
 }
 
 fn print_row_line(values: &[String], widths: &[usize]) -> String {
@@ -72372,6 +72373,83 @@ mod export_table_tests {
         assert!(text.contains("Charlie"));
         assert!(text.contains("Alpha"));
         assert!(!text.contains("Hidden"));
+    }
+
+    #[test]
+    fn print_title_and_footer_are_centered_within_the_page_width() {
+        assert_eq!(center_print_text("Title", 21), "        Title        ");
+        assert_eq!(center_print_text("Wide title", 6), "Wide t");
+
+        let table = ExportTable {
+            title: "View".to_string(),
+            headers: vec!["Header".to_string()],
+            rows: vec![vec!["value".to_string()]],
+        };
+        let text = render_print_table_text(
+            &table,
+            "My Title",
+            "Footer",
+            PrintPageSize::A4,
+            PrintOrientation::Portrait,
+        );
+        let width = print_text_width(PrintPageSize::A4, PrintOrientation::Portrait);
+        let first = text.lines().next().expect("title line");
+        assert_eq!(first.chars().count(), width);
+        assert!(first.starts_with(' '));
+        assert!(first.contains("My Title"));
+        let footer = text
+            .lines()
+            .find(|line| line.contains("Page 1/1"))
+            .expect("footer line");
+        assert_eq!(footer.chars().count(), width);
+        assert!(footer.starts_with(' '));
+        assert!(footer.contains("Footer — Page 1/1"));
+    }
+
+    #[test]
+    fn print_renderer_paginates_a_large_listing_and_centers_every_page() {
+        let table = ExportTable {
+            title: "Files in Folder".to_string(),
+            headers: vec![
+                "File".to_string(),
+                "Revision".to_string(),
+                "Size".to_string(),
+            ],
+            rows: (1..=120)
+                .map(|index| {
+                    vec![
+                        format!("file{index:03}.txt"),
+                        "#1/1".to_string(),
+                        "14 bytes".to_string(),
+                    ]
+                })
+                .collect(),
+        };
+        let text = render_print_table_text(
+            &table,
+            "ForceCraft — Files in Folder",
+            "Files in Folder — 120 row(s)",
+            PrintPageSize::A4,
+            PrintOrientation::Portrait,
+        );
+        assert_eq!(text.matches('\x0c').count(), 2);
+        assert!(text.contains("Page 3/3"));
+        let width = print_text_width(PrintPageSize::A4, PrintOrientation::Portrait);
+        let first = text.lines().next().expect("title line");
+        assert_eq!(first.chars().count(), width);
+        assert!(first.starts_with(' '));
+        assert!(first.contains("ForceCraft — Files in Folder"));
+        let footer = text
+            .lines()
+            .find(|line| line.contains("Page 1/1"))
+            .or_else(|| text.lines().find(|line| line.contains("Page 1/3")))
+            .expect("first footer line");
+        assert_eq!(footer.chars().count(), width);
+        assert!(footer.starts_with(' '));
+        assert!(text.contains("file120.txt"));
+        if let Ok(path) = std::env::var("FORCECRAFT_PRINT_RENDER_OUT") {
+            std::fs::write(path, &text).expect("write print render");
+        }
     }
 
     #[test]
