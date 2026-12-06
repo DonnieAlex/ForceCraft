@@ -21,8 +21,10 @@ original to ForceCraft.
 
 Third-party Rust dependencies are unmodified crates.io releases and are not
 vendor code. `docs/third-party.md` lists them with the licences they declare and
-the notice obligations that apply when a binary ships; ForceCraft's own code is
-licensed under the terms in `LICENSE`.
+the notice obligations that apply when a binary ships. ForceCraft's own code is
+licensed under the GNU Affero General Public License, version 3 only
+(`AGPL-3.0-only`); the full text is in `LICENSE` and the practical obligations
+are summarised in `docs/licensing.md`.
 
 See `docs/clean-room.md`, `docs/agents/original-prose.md`, `ASSETS.md` and
 `docs/third-party.md`. A release tarball ships this notice with `LICENSE`,

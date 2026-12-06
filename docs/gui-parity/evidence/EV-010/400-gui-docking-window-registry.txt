@@ -1,0 +1,48 @@
+Live X11 window registry — P1-8 multi-window docking
+Date: 2026-12-04
+
+Display: private KWin virtual output + Xwayland :4 (1600x1000).
+GUI: target/debug/forcecraft-gui (debug build from this worktree).
+
+Command: python3 /tmp/opencode/fc-274/x11tool.py list (walks the X root tree and prints named toplevels)
+0x40000c	depth=0	geom=320,201 960x620	'Pending Changelists — ForceCraft'
+0x400003	depth=0	geom=0,23 1600x977	'accept-ws,  127.0.0.1:18474,  tester - ForceCraft'
+0x200002	depth=0	geom=0,0 1x1	'KWin'
+
+Command: xprop -root _NET_CLIENT_LIST _NET_CLIENT_LIST_STACKING _NET_ACTIVE_WINDOW
+_NET_CLIENT_LIST(WINDOW): window id # 0x40000c, 0x400003
+_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x40000c, 0x400003
+_NET_ACTIVE_WINDOW(WINDOW): window id # 0x400003
+
+Command: xprop -id 0x40000c _NET_WM_PID WM_CLASS WM_NAME _NET_WM_NAME
+_NET_WM_PID(CARDINAL) = 2559972
+WM_CLASS(STRING) = "forcecraft-gui", "forcecraft-gui"
+WM_NAME(STRING) = "Pending Changelists â\302\200\302\224 ForceCraft"
+_NET_WM_NAME(UTF8_STRING) = "Pending Changelists — ForceCraft"
+
+Command: xprop -id 0x400003 _NET_WM_PID WM_CLASS WM_NAME _NET_WM_NAME
+_NET_WM_PID(CARDINAL) = 2559972
+WM_CLASS(STRING) = "forcecraft-gui", "forcecraft-gui"
+WM_NAME(STRING) = "accept-ws,  127.0.0.1:18474,  tester - ForceCraft"
+_NET_WM_NAME(UTF8_STRING) = "accept-ws,  127.0.0.1:18474,  tester - ForceCraft"
+
+
+Window-menu focus check
+Before: xprop -root _NET_ACTIVE_WINDOW
+_NET_ACTIVE_WINDOW(WINDOW): window id # 0x400003
+After Window > Pending Changelists — torn-off window:
+_NET_ACTIVE_WINDOW(WINDOW): window id # 0x40000c
+
+Duplicate guard: View > Pending Changelists while Pending is torn off
+_NET_ACTIVE_WINDOW(WINDOW): window id # 0x40000c
+Settings after the click:
+ui.current_tab=files
+ui.tabs=files
+ui.torn=pending
+
+Main-window close with a torn window open
+Command: send WM_DELETE_WINDOW to the main window 0x400003
+Windows afterwards:
+0x200002	depth=0	geom=0,0 1x1	'KWin'
+GUI process afterwards:
+none

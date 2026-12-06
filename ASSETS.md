@@ -18,7 +18,7 @@ screenshots, stylesheets, fonts or translations are included.
 2. Add a row to the table above naming the family and its origin/licence.
 3. Keep editable SVG sources next to generated PNGs where practical.
 4. If an asset was produced by an outside contributor, record the licence that
-   permits redistribution under Apache-2.0.
+   permits redistribution as part of this AGPL-3.0-only project.
 5. Remove any asset whose provenance cannot be stated.
 
 The CI prose check covers source text; asset review is part of the PR checklist.

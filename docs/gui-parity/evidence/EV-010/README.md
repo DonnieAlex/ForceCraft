@@ -852,3 +852,140 @@ rejected inline without a server write.
 | `366-gui-repo-edited.png` | P1-4 | Repo `//depot/repo/alpha` saved with Default Branch develop; the refreshed row and the server both show develop, Options lfs. |
 | `367-gui-remotes-gitrefs-unsupported.png` | P1-4 | Remote Mappings and Git References show explicit unsupported messages and no invented rows; New > Remote Mapping is disabled. |
 | [`live-groups-remotes-repos-gitrefs.txt`](live-groups-remotes-repos-gitrefs.txt) | P1-4 | Environment, build hashes, seed, step log, server state, validation cases and residual notes. |
+
+
+## Generic spec editor live round-trip (2026-12-04)
+
+A disposable loopback server and the live debug GUI opened, edited and saved
+label, job, branch, stream, depot, user and group specs. Validation was checked
+against a deliberately invalid label View line and against a stream parent the
+core rejects. The advanced tab was used to add an unknown field and a comment.
+A layout defect found by the run (action rows falling under the bottom Log
+panel and receiving no clicks) was fixed in this branch.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `368-spec-label-editor.png` | P1-5 | Label Spec: LAB-1 loaded through `user-label -o`; descriptor fields, required marker, read-only Update/Access and the List section are populated from the server. |
+| `369-spec-label-validation.png` | P1-5 | A three-token View line is rejected inline with "View line 1 must be a depot path or a source/target pair."; Create stays open and no command is sent. |
+| `370-spec-label-roundtrip.png` | P1-5 | Reopened LAB-1 after Save: the edited description and server timestamps are present, proving the text round-tripped through `user-label -i`/`-o`. |
+| `371-spec-job-roundtrip.png` | P1-5 | JOB-001 with Status changed to suspended and a new description; the saved server form is recorded in the run log. |
+| `372-spec-branch-roundtrip.png` | P1-5 | Reopened BR-1 with the edited description and refreshed Update/Access values. |
+| `373-spec-stream-server-error.png` | P1-5 | A locally valid Parent (`//streams/missing`) is refused by the core; the exact server message is shown inline in red and in the Log. |
+| `374-spec-stream-roundtrip.png` | P1-5 | Reopened //streams/dev with the corrected parent, edited description and refreshed timestamps. |
+| `375-spec-unknown-field.png` | P1-5 | Advanced raw mode with a user comment and `X-Acceptance-Field: keep-me` before Save; the editor preserved both lines, while the core dropped them on save. |
+| `376-spec-user-roundtrip.png` | P1-5 | Reopened tester with FullName "Live User Roundtrip" and refreshed timestamps. |
+| `377-spec-live-roundtrip.txt` | P1-5 | Environment, validation and unknown-field results, the layout fix and test, server read-back for every spec, and residual limits. |
+
+The live run also exposed and fixed the action-row/layout defect: spec windows
+could extend below the bottom Log panel, where the panel swallowed pointer
+input, leaving Save/Delete/Cancel visible but inert. `clamp_spec_window_rect`
+now keeps the window inside the screen area above the panel, and the fields
+ScrollArea reserves room for the action row. The regression test is
+`spec_window_geometry_tests::spec_window_is_clamped_above_the_log_panel`.
+
+## Stream-actions live check (2026-12-04)
+
+A disposable StreamDepth 1 `//streams` depot was used to create, edit, copy,
+merge, populate, unload, reload and delete stream specifications from the live
+Streams view. Each step was read back with the ordinary client; the run also
+covers the invalid-parent and parent-with-children refusals.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `378-gui-stream-create-livechild.png` | P1-6 | `//streams/livechild` created from the `//streams/dev` context menu; the list row and "Stream //streams/livechild saved." are visible. |
+| `379-gui-stream-edit-saved.png` | P1-6 | A stream spec description was edited and saved; the Log reports "Stream //streams/dev saved." |
+| `380-gui-stream-invalid-parent.png` | P1-6 | Parent `//streams/nope` is refused inline with "Parent stream ... doesn't exist."; the editor keeps the form. |
+| `381-gui-stream-copy-saved.png` | P1-6 | Copy of `//streams/livechild` to `//streams/livecopy` saved and listed; the Log shows the copied pair. |
+| `382-gui-stream-merge-saved.png` | P1-6 | Merge of `//streams/livechild` into `//streams/livemerge` saved; the row shows parent `//streams/livechild`. |
+| `383-gui-stream-populate-live.png` | P1-6 | Populate `//streams/livechild` from `//streams/dev`: "2 files branched (change 16)." |
+| `384-gui-stream-reload.png` | P1-6 | Unloaded `//streams/livecopy` restored through the Unloaded surface; the Log reports "reloaded". |
+| `385-gui-stream-delete-leaf.png` | P1-6 | Leaf stream `//streams/livemerge` deleted after confirmation; the list and Log agree. |
+| `386-gui-stream-delete-with-children-refused.png` | P1-6 | Deleting `//streams/dev` is refused with the four child paths and a "Delete or reparent the children first." reason that stays visible. |
+| `387-live-stream-actions.txt` | P1-6 | Environment, seed, build hashes, step log, server read-backs, defect/fix, tests and residual limits. |
+## Connection manager live check (2026-12-04)
+
+Two disposable loopback servers held different users and workspaces. The live
+debug GUI added two favourites, switched between them, renamed and removed an
+entry, rejected a duplicate and an empty name, attempted a dead endpoint, and
+was killed and relaunched. The run exposed one stale workspace-selector defect,
+fixed with a focused regression test.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `388-gui-connection-favorites-two.png` | P1-7 | Manage Favorite Connections lists A-main (tester @ server A / conn-a) and B-side (alice @ server B / conn-b); the selected row fills name and endpoint details. |
+| `389-gui-connection-switch-a.png` | P1-7 | A-main connected: title/workspace conn-a, Files `hello-a.txt`, Log server root `rootA`, status Connected. |
+| `390-gui-connection-switch-b-before-fix.png` | P1-7 | Pre-fix B-side switch: data and server root are B, but the workspace combo still names conn-a. |
+| `391-gui-connection-switch-b-fixed.png` | P1-7 | Post-fix B-side switch: workspace combo conn-b, Files `hello-b.txt`, Log server root `rootB`, Connected. |
+| `392-gui-connection-duplicate-name.png` | P1-7 | Renaming a favourite to the other name shows "already exists"; the stored list is unchanged. |
+| `393-gui-connection-empty-name.png` | P1-7 | Empty name shows the 1-80 character/whitespace/control-character rule; the stored list is unchanged. |
+| `394-gui-connection-failed-port.png` | P1-7 | Dead endpoint 127.0.0.1:18699 shows Connection lost and the reconnect banner; favourites and recents remain intact. |
+| `395-gui-connection-settings.txt` | P1-7 | Persisted active fields, `conn.favorites.v1` and `conn.recent.v1`, field order and surviving-list checks. |
+| `396-gui-connection-relaunch.png` | P1-7 | After a stop/relaunch the GUI restored the A connection and the two favourites; workspace combo conn-a. |
+| `397-live-connection-manager.txt` | P1-7 | Environment, server seed, per-frame observations, the workspace-selector fix, tests and residual limits. |
+
+## Multi-window and docking live check (2026-12-04)
+
+A disposable loopback server held five pending changelists across one workspace. The live debug GUI tore Pending into its own window, docked it from its Dock control, the Window menu and the native title-bar close, raised it from the Window menu without duplicating it, restored it with its saved 1100x700 size after a kill/relaunch, and refused tear-off for the last remaining tab and for Stream Graph. The X11 registry and `_NET_ACTIVE_WINDOW` confirm two real toplevels and independent focus.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `398-gui-torn-pending-two-windows.png` | P1-8 | Pending in its own titled window with the live 3-match list, filter bar, details strip and Dock control; Files remains in the main window. |
+| `399-gui-torn-window-menu.png` | P1-8 | Window menu lists the main window and the checked "Pending Changelists — torn-off window" with Close Tab, Dock Window and Errors. |
+| `400-gui-docking-window-registry.txt` | P1-8 | Two ForceCraft toplevels with one PID, their geometry/titles, `_NET_ACTIVE_WINDOW` changes for Window-menu focus, the View-menu duplicate guard and the main-close result. |
+| `401-gui-docked-after-dock-button.png` | P1-8 | After the child Dock control: one window, Pending active and "4 matches" after Refresh for a change created outside the GUI. |
+| `402-gui-docked-after-native-close.png` | P1-8 | Native title-bar close docked Pending and left the main window running; Refresh showed the fifth pending change. |
+| `403-gui-torn-restored-after-restart.png` | P1-8 | After SIGKILL and relaunch the saved torn window returned at 1100x700 and loaded the current five pending rows. |
+| `404-gui-last-tab-tearoff-disabled.png` | P1-8 | With only Files open, Tear Off Current Tab and Dock Window are disabled and the menu says "No torn-off windows". |
+| `405-gui-streamgraph-tearoff-disabled.png` | P1-8 | Stream Graph active: Tear Off Current Tab stays disabled because that view is not tearable. |
+| `406-gui-docked-from-window-menu.png` | P1-8 | Window > Dock Window > Pending Changelists returns Pending to the main strip with its five rows and filter state. |
+| `407-gui-docking-live.txt` | P1-8 | Environment, build hashes, seed, step log, independent close results, the [PENDING] child-refresh limit and residual notes. |
+
+## Bookmarks and Go To live check (2026-12-04)
+
+A disposable loopback server held two submitted changes, a three-file depot, a
+stream depot with mainline and development streams, and a label. The live debug
+GUI added depot and workspace bookmarks, renamed one, reopened both, exercised
+Go To for a depot file, a change and a stream, checked empty and stale targets,
+removed a bookmark, and kept the remaining records across a kill/relaunch. The
+run exposed one defect in Go To change: the Submitted listing was not loaded
+and its rows did not carry the changelist number, so the tab opened empty and
+unselected. The row model, the load request and the post-load reselection were
+fixed and covered by a GUI test.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `408-add-bookmark-dialog.png` | P1-9 | Add Bookmark for the depot folder `//depot/src`; the label is edited to `Source files` and the connection scope is `127.0.0.1:18701 / tester / bookmark-ws`. |
+| `409-manage-bookmarks-renamed.png` | P1-9 | Manage Bookmarks lists the depot folder and the workspace folder `/tmp/opencode/fc-275/ws/src`; the second entry was renamed to `WS source` and its details are shown. |
+| `410-bookmark-open-depot.png` | P1-9 | Opening `Source files` switches to Depot, reveals and selects `//depot/src`, sets the address and lists `app.txt #2/2` and `util.txt #1/1`. |
+| `411-goto-depot-file.png` | P1-9 | Go To Depot `//depot/src/app.txt` expands the tree, selects `app.txt`, lists 1/1 file and shows the path in the status bar. |
+| `412-goto-change.png` | P1-9 | Go To Change 2 after the fix: Submitted Changelists shows five matches, change 2 is selected, and the editor reports submitted with the live description. |
+| `413-goto-stream.png` | P1-9 | Go To Stream `//main/dev` opens the Streams view and `Stream Spec: //main/dev` with owner, parent, type and options from the server. |
+| `414-goto-empty-target.png` | P1-9 | An empty Change name stays in the dialog with `Enter a change name.`; the selected change row is unchanged behind it. |
+| `415-bookmark-removed.png` | P1-9 | After Remove, the list holds only `WS source`; the removed depot entry is gone from the settings store. |
+| `416-bookmarks-after-relaunch.png` | P1-9 | After a kill/relaunch both bookmarks return with the same labels, targets, server, user and workspace. |
+| `417-bookmarks-goto-live.txt` | P1-9 | Environment, seed, per-step observations, empty/stale target checks, the Go To change fix and test, persistence/removal settings excerpts and residual limits. |
+
+## Custom tools and HTML surface live check (2026-12-04)
+
+A disposable loopback server and workspace with one selected tracked file
+exercised the tools manager, the tool editor, a file context-menu entry, the
+exact-command confirmation, a successful argv run and two failure paths. A
+local HTML document with script, remote-resource and `javascript:` content was
+opened in the sandboxed tab while an HTTP listener confirmed that nothing was
+fetched. The run exposed and fixed one rendering defect: HTML table cells put
+each character on its own line.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `418-gui-custom-tools-manager.png` | P1-10 | Custom Tools manager lists Argv Tool, Broken Program and Exit Seven as File-selection in-app-console tools; the window states arguments are an argv vector, never a shell. |
+| `419-gui-custom-tool-editor.png` | P1-10 | Add Custom Tool with name, description, program, `%f %F %d %D %c %p %u %s` argument template, working directory, terminal, applicability and context-menu inclusion; saved as a File-selection tool. |
+| `420-gui-file-context-custom-tools.png` | P1-10 | The tracked notes.md context menu exposes a Custom Tools submenu with all three enabled file tools. |
+| `421-gui-custom-tool-confirm.png` | P1-10 | Confirmation shows the exact substituted command for `%f`, `%p`, `%u`, `%s` and `%d`, the selected file and the working directory. |
+| `422-gui-custom-tool-console-argv.png` | P1-10 | In-app console lists the ten argv entries, the substituted values and `cwd`; status Completed and Log "Tool 'Argv Tool' completed". |
+| `423-gui-custom-tool-bad-program.png` | P1-10 | Missing program: red "Could not start: No such file or directory (os error 2)" in the console and the Log. |
+| `424-gui-custom-tool-exit-code.png` | P1-10 | Non-zero exit: "Exited with status 7", the red stderr line "failing on purpose" and the Log status line. |
+| `425-gui-html-tab-sample.png` | P1-10 | The documented sample renders headings, lists, a two-column table and a preformatted local-path example. |
+| `426-gui-html-injection-blocked.png` | P1-10 | A local document with script, stylesheet, image, iframe, `javascript:` link and entity-encoded tags renders only safe text; warnings list every removed construct and the HTTP listener recorded no request. |
+| `427-gui-html-subset-help.png` | P1-10 | HTML API Help lists the supported subset, the disabled-by-design features (scripts, API, windows, actions, remote URLs, images, stylesheets, frames, plugins, network) and the 256 KiB/5000-line limits. |
+| [`html-table-before-fix.png`](html-table-before-fix.png) | P1-10 | Defect frame: the same table before the fix renders header text one character per line (`C/a/p/a`, `S/t/a/t`). |
+| [`live-custom-tools-html.txt`](live-custom-tools-html.txt) | P1-10 | Environment, build hashes, seed, step log, safety-boundary observations, the table fix and its tests, checks and residual limits. |

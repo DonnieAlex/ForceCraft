@@ -705,6 +705,25 @@ fn default_spec_geometry(spec: SpecType) -> Rect {
     )
 }
 
+/// Keep a spec window's remembered rectangle inside the area that is actually
+/// interactive. The bottom log panel owns the region below the central area;
+/// a spec window that extends under it still paints, but its action row stops
+/// receiving clicks. Shrinking and moving the rectangle keeps Save/Cancel
+/// reachable on short screens and after the log panel is enlarged.
+fn clamp_spec_window_rect(rect: Rect, bounds: Rect) -> Rect {
+    let width = rect.width().min(bounds.width()).max(1.0);
+    let height = rect.height().min(bounds.height()).max(1.0);
+    let min_x = rect
+        .min
+        .x
+        .clamp(bounds.min.x, (bounds.max.x - width).max(bounds.min.x));
+    let min_y = rect
+        .min
+        .y
+        .clamp(bounds.min.y, (bounds.max.y - height).max(bounds.min.y));
+    Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(width, height))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpecFieldKind {
     Scalar,
@@ -15471,6 +15490,8 @@ struct App {
     selected_change: Option<u32>,
     selected_change_row: Option<usize>,
     pending_reselect: Option<u32>,
+    /// Changelist to reveal once an outstanding Submitted listing arrives.
+    submitted_reselect: Option<u32>,
     selected_tree: Option<TreeSelection>,
 
     active_tab: MainTab,
@@ -17625,6 +17646,7 @@ impl App {
             selected_change: None,
             selected_change_row: None,
             pending_reselect: None,
+            submitted_reselect: None,
             selected_tree: None,
             active_tab: initial,
             open_tabs,
@@ -20719,6 +20741,10 @@ impl App {
         self.server = profile.server.clone();
         self.user = profile.user.clone();
         self.client = profile.client.clone();
+        // The workspace selector is a view of the active client, not a separate
+        // setting; keep it in step or the navigation combo keeps naming the
+        // workspace from the previous connection.
+        self.workspace_choice = profile.client.trim().to_string();
         self.client_root = None;
         self.client_spec_root = None;
         self.client_view.clear();
@@ -20746,6 +20772,7 @@ impl App {
             return false;
         }
         self.connection_error = None;
+        self.workspace_choice = self.client.trim().to_string();
         self.persist_settings();
         if self.job_view_connection_key() != self.job_views_connection {
             let settings = load_settings();
@@ -23852,6 +23879,9 @@ impl App {
                     .collect();
                 self.start_batch(Job::RepoSpecs, "user-repo", arg_sets);
             }
+            if job == Job::Changes && !error {
+                self.restore_submitted_reselection();
+            }
             if job == Job::PendingChanges && !error {
                 // Leave an unresolved reselect for the shelf fetch: a
                 // shelf-only change appears in `changes -s shelved`, not in
@@ -25659,6 +25689,25 @@ impl App {
             self.pending_reselect = None;
         }
         present
+    }
+
+    /// Reapply the Submitted selection queued by Go To once the changelist
+    /// listing arrives. Without this the target tab opens empty and no row is
+    /// highlighted when it had not been loaded before.
+    fn restore_submitted_reselection(&mut self) -> bool {
+        let Some(change) = self.submitted_reselect else {
+            return false;
+        };
+        let rows = self.visible_rows(MainTab::Submitted);
+        let Some(index) = rows.iter().position(|row| row.change == Some(change)) else {
+            return false;
+        };
+        if let Some(row) = rows.get(index).cloned() {
+            self.select_single(MainTab::Submitted, index);
+            self.on_row_selected(MainTab::Submitted, index, &row);
+        }
+        self.submitted_reselect = None;
+        true
     }
 
     fn open_pending_editor(&mut self, target: Option<u32>) {
@@ -42167,6 +42216,7 @@ impl App {
                             ),
                             Some("changeset"),
                         )
+                        .with_change(change.number)
                     })
                     .collect()
             }
@@ -54586,6 +54636,16 @@ impl App {
         self.selected_change = Some(number);
         if pending {
             self.pending_reselect = Some(number);
+            if self.pending_changes.is_empty() && self.pending.is_empty() {
+                self.refresh_pending(Some(number));
+            }
+        } else {
+            self.submitted_reselect = Some(number);
+            if self.changes.is_empty() {
+                self.start(Job::Changes, "user-changes", vec![]);
+            } else {
+                self.restore_submitted_reselection();
+            }
         }
         let rows = self.visible_rows(tab);
         if let Some(index) = rows.iter().position(|row| row.change == Some(number)) {
@@ -60876,14 +60936,17 @@ impl App {
                 .unwrap_or_default()
         };
         if name.is_empty() {
-            editor.form.errors = vec!["No spec name to delete.".to_string()];
+            // The editor re-runs form validation every frame and clears
+            // `form.errors`, so an action refusal has to live in the field that
+            // survives it or the user sees the dialog return with no reason.
+            editor.server_error = Some("No spec name to delete.".to_string());
             self.spec_editor = Some(editor);
             return;
         }
         if editor.spec_type == SpecType::Stream {
             if let Some(reason) = self.stream_delete_blocker(&name) {
                 editor.confirm_delete = false;
-                editor.form.errors = vec![reason];
+                editor.server_error = Some(reason);
                 self.spec_editor = Some(editor);
                 return;
             }
@@ -60987,6 +61050,20 @@ impl App {
             .get(&spec_type)
             .copied()
             .unwrap_or_else(|| default_spec_geometry(spec_type));
+        // The log panel is drawn below the central area and captures pointer
+        // input there even when a spec window paints over it. Clamp the window
+        // to the screen area above that panel so its action row stays
+        // reachable. `available_rect` is not used here: after the side panels
+        // it can name only the table strip, which would push the dialog aside.
+        let mut bounds = ctx.screen_rect().shrink(4.0);
+        // Keep dialogs below the menu/toolbar/address strip even though the
+        // side-panel split can make `available_rect` narrower than the screen.
+        bounds.min.y = bounds.min.y.max(ctx.available_rect().min.y + 4.0);
+        if self.show_log || self.dashboard_open {
+            bounds.max.y =
+                (bounds.max.y - self.bottom_height - 8.0).max(bounds.min.y + 120.0);
+        }
+        let geometry = clamp_spec_window_rect(geometry, bounds);
         if !editor.loading && !editor.saving && !editor.deleting && !editor.advanced {
             let existing = self.existing_spec_names(spec_type);
             validate_spec_form(spec_type, &mut editor.form, editor.is_new, &existing);
@@ -61008,7 +61085,12 @@ impl App {
             .open(&mut open)
             .default_pos(geometry.min)
             .default_size([geometry.width(), geometry.height()])
-            .min_size([560.0, 420.0])
+            .min_size([
+                560.0_f32.min(bounds.width()),
+                420.0_f32.min(bounds.height()),
+            ])
+            .max_size(bounds.size())
+            .constrain_to(bounds)
             .resizable(true)
             .collapsible(false)
             .frame(dialog_frame(ctx))
@@ -61070,9 +61152,17 @@ impl App {
                         });
                 }
                 ui.add_space(4.0);
+                // Leave room for the action row (and a possible error or
+                // delete-confirmation block) so it cannot be laid out below a
+                // height-constrained window where the log panel swallows it.
+                let scroll_height = (ui.available_height() - 120.0).clamp(160.0, 430.0);
                 egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(430.0)
+                    // Shrink to the fields, not to the window's remaining
+                    // height: a full-height scroll area leaves no space for
+                    // the action row in short forms, so the row is laid out
+                    // below the window's interactive rect.
+                    .auto_shrink([false, true])
+                    .max_height(scroll_height)
                     .show(ui, |ui| {
                         ui.add_enabled_ui(enabled, |ui| {
                             collapsed_section(
@@ -70893,6 +70983,31 @@ mod pending_changelist_tests {
     }
 
     #[test]
+    fn submitted_reselection_waits_for_the_loaded_changelists() {
+        let (mut app, _settings) = test_app("submitted-reselect");
+        app.submitted_reselect = Some(2);
+        app.selected_change = Some(9);
+
+        // Go To opened the view before the changelist listing arrived: keep
+        // the request pending and do not fabricate a selection.
+        assert!(!app.restore_submitted_reselection());
+        assert_eq!(app.selected_change, Some(9));
+        assert_eq!(app.submitted_reselect, Some(2));
+
+        app.changes = vec![
+            change_entry(1, "alice", "first"),
+            change_entry(2, "alice", "second"),
+        ];
+        assert!(app.restore_submitted_reselection());
+        assert_eq!(app.selected_change, Some(2));
+        assert_eq!(app.submitted_reselect, None);
+        let index = app.selected_row[MainTab::Submitted.index()]
+            .expect("the requested changelist row is selected");
+        let rows = app.visible_rows(MainTab::Submitted);
+        assert_eq!(rows[index].change, Some(2));
+    }
+
+    #[test]
     fn pending_rows_and_selection_follow_a_move_and_a_removal() {
         let (mut app, _settings) = test_app("pending-rows");
         app.connected = true;
@@ -72841,6 +72956,88 @@ mod delete_routing_tests {
             .expect("disabled reason")
             .contains("Tracked files must be reverted"));
     }
+
+    fn stream_entry(root: &str, parent: &str) -> StreamEntry {
+        StreamEntry {
+            name: root.rsplit('/').next().unwrap_or("").to_string(),
+            root: root.to_string(),
+            parent: parent.to_string(),
+            kind: "development".to_string(),
+            description: String::new(),
+            status: String::new(),
+        }
+    }
+
+    fn open_delete_editor(app: &mut App, path: &str) {
+        app.spec_editor = Some(SpecEditor {
+            spec_type: SpecType::Stream,
+            form: SpecForm::default(),
+            editing_name: path.to_string(),
+            is_new: false,
+            loading: false,
+            saving: false,
+            deleting: false,
+            confirm_delete: true,
+            load_error: None,
+            server_error: None,
+            advanced: false,
+            presets: Vec::new(),
+        });
+    }
+
+    #[test]
+    fn delete_stream_with_children_keeps_the_refusal_visible() {
+        let (mut app, _settings) = test_app("delete-stream-children");
+        app.streams = vec![
+            stream_entry("//streams/dev", "//streams/main"),
+            stream_entry("//streams/child", "//streams/dev"),
+        ];
+        open_delete_editor(&mut app, "//streams/dev");
+        app.delete_spec_editor();
+        let editor = app.spec_editor.as_mut().expect("editor stays open");
+        assert!(!editor.confirm_delete);
+        assert!(!editor.deleting);
+        let reason = editor.server_error.clone().expect("refusal reason");
+        assert!(reason.contains("has child stream(s)"));
+        assert!(reason.contains("//streams/child"));
+        // The editor validates the form on every frame; that clears
+        // `form.errors`, so the refusal must survive a validation pass.
+        let spec_type = editor.spec_type;
+        validate_spec_form(spec_type, &mut editor.form, false, &[]);
+        assert_eq!(editor.server_error.as_deref(), Some(reason.as_str()));
+    }
+
+    #[test]
+    fn delete_stream_without_children_starts_the_command() {
+        let (mut app, _settings) = test_app("delete-stream-leaf");
+        app.streams = vec![stream_entry("//streams/leaf", "//streams/main")];
+        open_delete_editor(&mut app, "//streams/leaf");
+        app.delete_spec_editor();
+        let editor = app.spec_editor.as_ref().expect("editor stays open");
+        assert!(editor.deleting);
+        assert!(editor.server_error.is_none());
+    }
+}
+
+#[cfg(test)]
+mod spec_window_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn spec_window_is_clamped_above_the_log_panel() {
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 90.0), Pos2::new(1500.0, 650.0));
+        let tall = Rect::from_min_size(Pos2::new(294.0, 184.0), Vec2::new(800.0, 660.0));
+        let clamped = clamp_spec_window_rect(tall, bounds);
+        assert_eq!(clamped.min, Pos2::new(294.0, 90.0));
+        assert_eq!(clamped.size(), Vec2::new(800.0, 560.0));
+        assert!(clamped.max.y <= bounds.max.y);
+
+        let small = Rect::from_min_size(Pos2::new(210.0, 100.0), Vec2::new(640.0, 420.0));
+        assert_eq!(clamp_spec_window_rect(small, bounds), small);
+
+        let oversized = Rect::from_min_size(Pos2::new(-50.0, 400.0), Vec2::new(2000.0, 900.0));
+        assert_eq!(clamp_spec_window_rect(oversized, bounds), bounds);
+    }
 }
 
 #[cfg(test)]
@@ -73836,6 +74033,20 @@ mod connection_tests {
             );
             assert_eq!(saved_favorites.len(), 1);
             assert_eq!(saved_favorites[0].name, "Other");
+        });
+    }
+
+    #[test]
+    fn applying_a_profile_syncs_the_workspace_selector() {
+        app_with_settings("workspace-choice", |app, _path| {
+            app.workspace_choice = "previous-ws".to_string();
+            let selected = profile("Selected", "saved.example.com:1666", "alice", "ws-new");
+            app.apply_connection_profile(&selected);
+            assert_eq!(app.client, "ws-new");
+            assert_eq!(
+                app.workspace_choice, "ws-new",
+                "the workspace combo must name the workspace of the active profile"
+            );
         });
     }
 
