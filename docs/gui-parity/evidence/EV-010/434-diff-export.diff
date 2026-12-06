@@ -1,0 +1,15 @@
+# ForceCraft diff
+# File: //depot/src/hello.txt
+# Left: Head Revision #3
+# Right: Workspace
+# Whitespace: Show all differences
+# Status: +2 / -1
+
+@@ -1,5 +1,6 @@
+ line 1
+ line 2 edited, "quoted"
+ line 3 again
+-line 4
++line 4 pending change
+ line 5
++line 6 added

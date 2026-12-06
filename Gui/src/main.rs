@@ -490,7 +490,7 @@ const HELP_WHATS_NEW_ENTRIES: &[&str] = &[
 // refresh instead of issuing a command per widget per frame, and keeps its own
 // counts so it cannot disturb the main tables' selection or filters.
 const DASH_WIDGET_COUNT: usize = 9;
-const DASH_STEP_COUNT: usize = 7;
+const DASH_STEP_COUNT: usize = 8;
 const DASH_RECENT_DEFAULT: usize = 20;
 const DASH_RECENT_MAX: usize = 100;
 const DASH_COLUMNS_DEFAULT: usize = 5;
@@ -498,7 +498,6 @@ const DASH_COLUMNS_MIN: usize = 2;
 const DASH_COLUMNS_MAX: usize = 5;
 const DASH_TILE_HEIGHT: f32 = 52.0;
 const DASH_TILE_GAP: f32 = 6.0;
-const DASH_RESOLVE_NOTE: &str = "No unresolved files were reported.";
 const DASH_MOTD_NOTE: &str = "Unavailable: this core exposes no Message of the Day command.";
 const DASH_WHATS_NEW_NOTE: &str =
     "Local only: opens the non-authoritative notes shipped with this build. No release-notes or \
@@ -1156,6 +1155,7 @@ enum Job {
     DashSubmitted,
     DashJobs,
     DashFixes,
+    DashResolve,
     Sync,
     Login,
     Logout,
@@ -3092,7 +3092,7 @@ impl DashWidget {
 
     fn source(self) -> &'static str {
         match self {
-            DashWidget::PendingChanges => "user-changes -s pending",
+            DashWidget::PendingChanges => "user-changes -s pending + -s shelved",
             DashWidget::OpenFiles => "user-opened",
             DashWidget::Shelved => "user-changes -s shelved (changelists; no separate file count)",
             DashWidget::Submitted => "user-changes -m <limit>",
@@ -3100,7 +3100,7 @@ impl DashWidget {
             DashWidget::Fixes => "user-fixes",
             DashWidget::Have => "user-have",
             DashWidget::OutOfSync => "user-have + user-files",
-            DashWidget::Resolve => "user-resolve",
+            DashWidget::Resolve => "user-resolve -n",
         }
     }
 
@@ -3148,6 +3148,18 @@ struct Dashboard {
     /// Chain-level error (offline, start failure, aborted probe).
     error: Option<String>,
     metrics: [DashMetric; DASH_WIDGET_COUNT],
+    /// Numbered pending changes returned by `changes -s pending`.
+    pending_changes: BTreeSet<u32>,
+    /// Numbered changes returned by `changes -s shelved`. A shelf flips the
+    /// change status on the server, so these must be merged into the Pending
+    /// widget or it would report fewer changelists than the Pending view.
+    shelved_changes: BTreeSet<u32>,
+    /// Files returned by `resolve -n`, keyed by path so repeated preview lines
+    /// for one file count once.
+    unresolved: BTreeSet<String>,
+    /// The core reports "No file(s) to resolve." as a command error. For the
+    /// dashboard that is the normal empty result, not a failed probe.
+    resolve_empty: bool,
     recent: Vec<ChangeEntry>,
     recent_state: DashState,
     recent_note: String,
@@ -3167,6 +3179,10 @@ impl Default for Dashboard {
             updated: None,
             error: None,
             metrics: std::array::from_fn(|_| DashMetric::default()),
+            pending_changes: BTreeSet::new(),
+            shelved_changes: BTreeSet::new(),
+            unresolved: BTreeSet::new(),
+            resolve_empty: false,
             recent: Vec::new(),
             recent_state: DashState::Idle,
             recent_note: String::new(),
@@ -3185,8 +3201,39 @@ fn dashboard_job_widget(job: Job) -> Option<DashWidget> {
         Job::DashSubmitted => Some(DashWidget::Submitted),
         Job::DashJobs => Some(DashWidget::Jobs),
         Job::DashFixes => Some(DashWidget::Fixes),
+        Job::DashResolve => Some(DashWidget::Resolve),
         _ => None,
     }
+}
+
+/// Number of distinct numbered changelists that are still open. The server
+/// moves a change to the `shelved` status when its files are shelved, so the
+/// pending probe alone misses shelf-only changes that the Pending view keeps.
+fn dashboard_pending_count(pending: &BTreeSet<u32>, shelved: &BTreeSet<u32>) -> usize {
+    pending.union(shelved).copied().filter(|number| *number > 0).count()
+}
+
+/// Offline copy for the dashboard. A probe chain that starts and then loses the
+/// link clears the metric values, so the banner must not claim that the last
+/// successful counts are still on screen. Every tile is reset to this explicit
+/// state so a stale count cannot survive the disconnect.
+fn dashboard_offline_note() -> &'static str {
+    "Not connected to a server; no counts are available until the connection returns."
+}
+
+fn reset_dashboard_offline(metrics: &mut [DashMetric; DASH_WIDGET_COUNT]) {
+    for metric in metrics {
+        metric.state = DashState::Idle;
+        metric.value = 0;
+        metric.note = "Not connected; no refresh was attempted.".to_string();
+    }
+}
+
+/// The core signals an empty `resolve -n` result as a command error. The
+/// dashboard converts that one message into a successful zero count.
+fn is_empty_resolve_message(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.contains("no file(s) to resolve") || lower.contains("no files to resolve")
 }
 
 fn parse_dashboard_widgets(raw: &str) -> Option<[bool; DASH_WIDGET_COUNT]> {
@@ -5219,10 +5266,11 @@ fn pad_print_text(text: &str, width: usize) -> String {
 }
 
 fn center_print_text(text: &str, width: usize) -> String {
-    let text = pad_print_text(text, width);
-    let length = text.chars().count().min(width);
+    let text: String = text.chars().take(width).collect();
+    let length = text.chars().count();
     let left = width.saturating_sub(length) / 2;
-    format!("{}{}", " ".repeat(left), text)
+    let right = width.saturating_sub(left + length);
+    format!("{}{}{}", " ".repeat(left), text, " ".repeat(right))
 }
 
 fn print_row_line(values: &[String], widths: &[usize]) -> String {
@@ -9690,6 +9738,92 @@ fn draw_revgraph_legend(painter: &egui::Painter, canvas: Rect) {
     }
 }
 
+/// Result of the stream-graph toolbar row. The rects are returned so the
+/// layout test can prove that Fit and Refresh stay inside the view instead of
+/// being clipped or drawn over each other.
+#[derive(Default)]
+struct StreamGraphToolbarResponse {
+    refresh: bool,
+    zoom_factor: Option<f32>,
+    fit_rect: Option<Rect>,
+    refresh_rect: Option<Rect>,
+}
+
+fn draw_stream_graph_toolbar(
+    ui: &mut egui::Ui,
+    state: &mut StreamGraphState,
+    can_refresh: bool,
+    refresh_reason: &str,
+) -> StreamGraphToolbarResponse {
+    let mut response = StreamGraphToolbarResponse::default();
+    // The hints toggle lives in the picker as a checkbox. A second combo here
+    // used the whole row budget and hid Fit behind the right-aligned Refresh.
+    ui.label("Label:");
+    let label = match state.label {
+        0 => "Name",
+        1 => "Path",
+        _ => "Type",
+    };
+    egui::ComboBox::from_id_salt("sg-label")
+        .width(84.0)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut state.label, 0, "Name");
+            ui.selectable_value(&mut state.label, 1, "Path");
+            ui.selectable_value(&mut state.label, 2, "Type");
+        });
+    ui.separator();
+    ui.label("Width:");
+    ui.add_sized(
+        [120.0, 18.0],
+        egui::Slider::new(&mut state.width, SG_MIN_WIDTH..=SG_MAX_WIDTH).show_value(false),
+    )
+    .on_hover_text("Node width in graph units; labels stay readable when zoomed out.");
+    ui.separator();
+    if ui.button("−").on_hover_text("Zoom out").clicked() {
+        response.zoom_factor = Some(1.0 / 1.2);
+    }
+    ui.label(format!("{:.0}%", state.zoom * 100.0));
+    if ui.button("+").on_hover_text("Zoom in").clicked() {
+        response.zoom_factor = Some(1.2);
+    }
+    let fit = ui
+        .button("Fit")
+        .on_hover_text("Fit the whole graph in the canvas");
+    response.fit_rect = Some(fit.rect);
+    if fit.clicked() {
+        state.fit_requested = true;
+    }
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let refresh = ui.add_enabled(can_refresh, egui::Button::new("Refresh"));
+        response.refresh_rect = Some(refresh.rect);
+        let refresh = if can_refresh {
+            refresh
+        } else {
+            refresh.on_disabled_hover_text(refresh_reason)
+        };
+        if refresh
+            .on_hover_text("Re-read the stream list from the server")
+            .clicked()
+        {
+            response.refresh = true;
+        }
+    });
+    response
+}
+
+/// Graph shapes must be clipped to the canvas; otherwise a node panned past
+/// the canvas edge paints over the picker/details panel.
+fn stream_graph_canvas_painter(ui: &egui::Ui, canvas: Rect) -> egui::Painter {
+    ui.painter().with_clip_rect(canvas)
+}
+
+/// The direction legend only makes sense when the filtered graph has kinds.
+/// Drawing it next to the empty-filter message overprints that message.
+fn stream_graph_legend_shows_hint(model: &StreamGraphModel, hints: bool) -> bool {
+    hints && !model.kinds.is_empty()
+}
+
 fn draw_stream_graph_legend(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -9745,7 +9879,7 @@ fn draw_stream_graph_legend(
             x += 14.0 + width + 12.0;
         }
     }
-    if hints && x + 140.0 < footer.right() - 190.0 {
+    if stream_graph_legend_shows_hint(model, hints) && x + 140.0 < footer.right() - 190.0 {
         painter.text(
             Pos2::new(x, y),
             Align2::LEFT_CENTER,
@@ -21698,6 +21832,7 @@ impl App {
             Job::DashSubmitted => "Reading dashboard submitted changes…",
             Job::DashJobs => "Reading dashboard jobs…",
             Job::DashFixes => "Reading dashboard fixes…",
+            Job::DashResolve => "Reading dashboard unresolved files…",
             Job::Sync => "Synchronizing…",
             Job::Login => "Logging in…",
             Job::Logout => "Logging out…",
@@ -21820,6 +21955,11 @@ impl App {
             }
             Job::DashFixes => {
                 self.dashboard.metrics[DashWidget::Fixes.index()].value = 0;
+            }
+            Job::DashResolve => {
+                self.dashboard.unresolved.clear();
+                self.dashboard.resolve_empty = false;
+                self.dashboard.metrics[DashWidget::Resolve.index()].value = 0;
             }
             Job::PendingChanges => {
                 self.pending_changes.clear();
@@ -22196,6 +22336,7 @@ impl App {
             Job::DashSubmitted => Some(self.dashboard.recent.len()),
             Job::DashJobs => Some(self.dashboard.metrics[DashWidget::Jobs.index()].value),
             Job::DashFixes => Some(self.dashboard.metrics[DashWidget::Fixes.index()].value),
+            Job::DashResolve => Some(self.dashboard.metrics[DashWidget::Resolve.index()].value),
             _ => None,
         }
     }
@@ -22639,23 +22780,10 @@ impl App {
         if !self.connected {
             self.dashboard.loading = false;
             self.dashboard.refresh_again = false;
-            self.dashboard.error = Some(if self.dashboard.updated.is_some() {
-                "Not connected to a server; showing the last successful counts.".to_string()
-            } else {
-                "Not connected to a server; the dashboard stays unloaded.".to_string()
-            });
-            for widget in DashWidget::ALL {
-                let metric = &mut self.dashboard.metrics[widget.index()];
-                if metric.state == DashState::Loading {
-                    metric.state = DashState::Idle;
-                    metric.value = 0;
-                    metric.note = "Not connected; no refresh was attempted.".to_string();
-                }
-            }
-            if self.dashboard.recent_state == DashState::Loading {
-                self.dashboard.recent_state = DashState::Idle;
-                self.dashboard.recent_note = "Not connected; no refresh was attempted.".to_string();
-            }
+            self.dashboard.error = Some(dashboard_offline_note().to_string());
+            reset_dashboard_offline(&mut self.dashboard.metrics);
+            self.dashboard.recent_state = DashState::Idle;
+            self.dashboard.recent_note = "Not connected; no refresh was attempted.".to_string();
             return;
         }
         if self.dashboard.loading {
@@ -22674,17 +22802,15 @@ impl App {
         self.dashboard.recent_state = DashState::Loading;
         self.dashboard.recent_note = "Refreshing…".to_string();
         self.dashboard.have.clear();
+        self.dashboard.pending_changes.clear();
+        self.dashboard.shelved_changes.clear();
+        self.dashboard.unresolved.clear();
+        self.dashboard.resolve_empty = false;
         for widget in DashWidget::ALL {
             let metric = &mut self.dashboard.metrics[widget.index()];
-            if widget == DashWidget::Resolve {
-                metric.state = DashState::Unsupported;
-                metric.value = 0;
-                metric.note = DASH_RESOLVE_NOTE.to_string();
-            } else {
-                metric.state = DashState::Loading;
-                metric.value = 0;
-                metric.note = "Refreshing…".to_string();
-            }
+            metric.state = DashState::Loading;
+            metric.value = 0;
+            metric.note = "Refreshing…".to_string();
         }
         self.start_dashboard_step(0);
         if self.busy.is_none() {
@@ -22722,6 +22848,7 @@ impl App {
             ),
             5 => self.start(Job::DashJobs, "user-jobs", vec![]),
             6 => self.start(Job::DashFixes, "user-fixes", vec![]),
+            7 => self.start(Job::DashResolve, "user-resolve", vec!["-n".to_string()]),
             _ => {}
         }
     }
@@ -22736,6 +22863,9 @@ impl App {
         if !self.dashboard.loading {
             return;
         }
+        // The empty resolve preview arrives with error set; treat it as a
+        // completed probe with zero unresolved files.
+        let error = error && !(widget == DashWidget::Resolve && self.dashboard.resolve_empty);
         if error {
             let note = format!("{} failed; see the Log.", widget.source());
             let metric = &mut self.dashboard.metrics[widget.index()];
@@ -22946,7 +23076,11 @@ impl App {
                         self.help_info_at = Some(Instant::now());
                     }
                     let severity = classify_line_severity(&text, error);
-                    if severity != LogSeverity::Info {
+                    // An empty resolve preview is a normal dashboard result,
+                    // even though the core marks the message as an error.
+                    let benign_dashboard_resolve =
+                        self.busy == Some(Job::DashResolve) && is_empty_resolve_message(&text);
+                    if severity != LogSeverity::Info && !benign_dashboard_resolve {
                         let command = match self.busy {
                             Some(job) => self.active_activity_command(job),
                             None => "fcc".to_string(),
@@ -22957,7 +23091,14 @@ impl App {
                             severity == LogSeverity::Warning,
                         );
                     }
-                    self.note_activity_line(&text, severity);
+                    self.note_activity_line(
+                        &text,
+                        if benign_dashboard_resolve {
+                            LogSeverity::Info
+                        } else {
+                            severity
+                        },
+                    );
                     if error && self.submit_stage != SubmitStage::Idle && self.submit.is_some() {
                         self.submit_errors.push(text.clone());
                     }
@@ -23076,16 +23217,28 @@ impl App {
                         Some(Job::DashPendingChanges) => {
                             if let Some(entry) = parse_change_entry(&text) {
                                 if entry.number > 0 {
+                                    self.dashboard.pending_changes.insert(entry.number);
                                     self.dashboard.metrics
                                         [DashWidget::PendingChanges.index()]
-                                    .value += 1;
+                                    .value = dashboard_pending_count(
+                                        &self.dashboard.pending_changes,
+                                        &self.dashboard.shelved_changes,
+                                    );
                                 }
                             }
                         }
                         Some(Job::DashShelves) => {
                             if let Some(entry) = parse_change_entry(&text) {
                                 if entry.number > 0 {
-                                    self.dashboard.metrics[DashWidget::Shelved.index()].value += 1;
+                                    self.dashboard.shelved_changes.insert(entry.number);
+                                    self.dashboard.metrics[DashWidget::Shelved.index()].value =
+                                        self.dashboard.shelved_changes.len();
+                                    self.dashboard.metrics
+                                        [DashWidget::PendingChanges.index()]
+                                    .value = dashboard_pending_count(
+                                        &self.dashboard.pending_changes,
+                                        &self.dashboard.shelved_changes,
+                                    );
                                 }
                             }
                         }
@@ -23113,6 +23266,15 @@ impl App {
                         Some(Job::DashFixes) => {
                             if parse_fixed_job(&text).is_some() {
                                 self.dashboard.metrics[DashWidget::Fixes.index()].value += 1;
+                            }
+                        }
+                        Some(Job::DashResolve) => {
+                            if is_empty_resolve_message(&text) {
+                                self.dashboard.resolve_empty = true;
+                            } else if let Some(record) = parse_resolve_record_line(&text) {
+                                self.dashboard.unresolved.insert(record.depot);
+                                self.dashboard.metrics[DashWidget::Resolve.index()].value =
+                                    self.dashboard.unresolved.len();
                             }
                         }
                         Some(Job::PendingChanges) => {
@@ -37527,91 +37689,27 @@ impl App {
             "A command is already running; wait for it to finish."
         };
 
-        ui.allocate_new_ui(
-            egui::UiBuilder::new()
-                .max_rect(toolbar.shrink2(Vec2::new(8.0, 6.0)))
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.label("Copy/Merge Hints:");
-                egui::ComboBox::from_id_salt("sg-hints")
-                    .width(198.0)
-                    .selected_text(if self.stream_graph.hints {
-                        "Parent → child direction"
-                    } else {
-                        "Off"
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.stream_graph.hints, false, "Off");
-                        ui.selectable_value(
-                            &mut self.stream_graph.hints,
-                            true,
-                            "Parent → child direction",
-                        );
-                    })
-                    .response
-                    .on_hover_text(
-                        "This core reports no copy/merge source records; hints annotate the reported parent → child direction.",
-                    );
-                ui.separator();
-                ui.label("Label:");
-                let label = match self.stream_graph.label {
-                    0 => "Name",
-                    1 => "Path",
-                    _ => "Type",
-                };
-                egui::ComboBox::from_id_salt("sg-label")
-                    .width(92.0)
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.stream_graph.label, 0, "Name");
-                        ui.selectable_value(&mut self.stream_graph.label, 1, "Path");
-                        ui.selectable_value(&mut self.stream_graph.label, 2, "Type");
-                    });
-                ui.separator();
-                ui.label("Width:");
-                ui.add(
-                    egui::Slider::new(
-                        &mut self.stream_graph.width,
-                        SG_MIN_WIDTH..=SG_MAX_WIDTH,
+        let toolbar_response = ui
+            .allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(toolbar.shrink2(Vec2::new(8.0, 6.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    draw_stream_graph_toolbar(
+                        ui,
+                        &mut self.stream_graph,
+                        can_refresh,
+                        refresh_reason,
                     )
-                    .show_value(false),
-                )
-                .on_hover_text("Node width in graph units; labels stay readable when zoomed out.");
-                ui.separator();
-                if ui
-                    .button("−")
-                    .on_hover_text("Zoom out")
-                    .clicked()
-                {
-                    zoom_factor = Some(1.0 / 1.2);
-                }
-                ui.label(format!("{:.0}%", self.stream_graph.zoom * 100.0));
-                if ui.button("+").on_hover_text("Zoom in").clicked() {
-                    zoom_factor = Some(1.2);
-                }
-                if ui
-                    .button("Fit")
-                    .on_hover_text("Fit the whole graph in the canvas")
-                    .clicked()
-                {
-                    self.stream_graph.fit_requested = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let refresh = ui.add_enabled(can_refresh, egui::Button::new("Refresh"));
-                    let refresh = if can_refresh {
-                        refresh
-                    } else {
-                        refresh.on_disabled_hover_text(refresh_reason)
-                    };
-                    if refresh
-                        .on_hover_text("Re-read the stream list from the server")
-                        .clicked()
-                    {
-                        refresh_request = true;
-                    }
-                });
-            },
-        );
+                },
+            )
+            .inner;
+        if toolbar_response.refresh {
+            refresh_request = true;
+        }
+        if toolbar_response.zoom_factor.is_some() {
+            zoom_factor = toolbar_response.zoom_factor;
+        }
 
         let picker_rect = Rect::from_min_max(
             Pos2::new(panel.left() + 8.0, panel.top() + 8.0),
@@ -38035,8 +38133,12 @@ impl App {
             },
         );
 
-        painter.rect_filled(canvas, 0.0, BG_PRESSED);
-        painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+        // Keep graph shapes inside the canvas. Without this clip a node or
+        // edge panned past the canvas edge paints over the picker/details
+        // panel and its controls.
+        let canvas_painter = stream_graph_canvas_painter(ui, canvas);
+        canvas_painter.rect_filled(canvas, 0.0, BG_PRESSED);
+        canvas_painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
         let canvas_response = ui.interact(
             canvas,
             Id::new("sg-canvas"),
@@ -38116,7 +38218,7 @@ impl App {
             } else {
                 "The server returned no streams."
             };
-            painter.text(
+            canvas_painter.text(
                 canvas.center(),
                 Align2::CENTER_CENTER,
                 message,
@@ -38134,12 +38236,12 @@ impl App {
                     color.b().saturating_add(40),
                 );
                 let width = (1.2 * zoom).clamp(0.6, 2.4);
-                painter.line_segment([from, to], Stroke::new(width, color));
+                canvas_painter.line_segment([from, to], Stroke::new(width, color));
                 if self.stream_graph.hints && (to - from).length() > 12.0 {
                     let direction = (to - from).normalized();
                     let side = Vec2::new(-direction.y, direction.x);
                     let base = to - direction * (8.0 * zoom).clamp(4.0, 9.0);
-                    painter.add(egui::Shape::convex_polygon(
+                    canvas_painter.add(egui::Shape::convex_polygon(
                         vec![
                             to,
                             base + side * (4.0 * zoom).clamp(2.0, 5.0),
@@ -38184,12 +38286,12 @@ impl App {
                 } else {
                     (4.0 * zoom).clamp(2.0, 6.0)
                 };
-                painter.rect_filled(
+                canvas_painter.rect_filled(
                     node_rect,
                     radius,
                     if selected { SELECTION_UNFOCUSED } else { BG_RAISED },
                 );
-                painter.rect_stroke(
+                canvas_painter.rect_stroke(
                     node_rect,
                     radius,
                     Stroke::new(
@@ -38203,7 +38305,7 @@ impl App {
                         if selected { ACCENT } else { kind_color },
                     ),
                 );
-                painter.rect_filled(
+                canvas_painter.rect_filled(
                     Rect::from_min_max(
                         node_rect.min,
                         Pos2::new(
@@ -38220,7 +38322,7 @@ impl App {
                         node_rect.center().y,
                     );
                     let radius = (4.0 * zoom).clamp(2.0, 5.0);
-                    painter.add(egui::Shape::convex_polygon(
+                    canvas_painter.add(egui::Shape::convex_polygon(
                         vec![
                             Pos2::new(center.x, center.y - radius),
                             Pos2::new(center.x + radius, center.y),
@@ -38260,7 +38362,7 @@ impl App {
                     };
                     let text_width = (node_rect.width() - (34.0 * zoom).clamp(20.0, 36.0))
                         .max(12.0);
-                    painter.text(
+                    canvas_painter.text(
                         Pos2::new(
                             node_rect.left() + (10.0 * zoom).clamp(5.0, 12.0),
                             node_rect.top() + node_rect.height() * 0.36,
@@ -38270,7 +38372,7 @@ impl App {
                         FontId::proportional(size),
                         TEXT,
                     );
-                    painter.text(
+                    canvas_painter.text(
                         Pos2::new(
                             node_rect.left() + (10.0 * zoom).clamp(5.0, 12.0),
                             node_rect.top() + node_rect.height() * 0.72,
@@ -38280,7 +38382,7 @@ impl App {
                         FontId::proportional(detail_size),
                         TEXT_DIM,
                     );
-                    painter.text(
+                    canvas_painter.text(
                         Pos2::new(
                             node_rect.right() - (8.0 * zoom).clamp(4.0, 9.0),
                             node_rect.center().y,
@@ -57032,6 +57134,10 @@ impl App {
         let folder = !whole_depot
             && !trimmed.ends_with("...")
             && !(self.find.scope_is_file || find_scope_is_file_like(&trimmed));
+        // `//depot/folder/...` is a subtree even though it is not a bare
+        // folder path. Keep that distinction from a single-file scope so both
+        // wildcard and bare-name queries narrow to the same root.
+        let subtree = !whole_depot && (folder || trimmed.ends_with("..."));
         let mut scope_filter = None;
         let spec = if pattern.is_empty() {
             if whole_depot {
@@ -57046,9 +57152,9 @@ impl App {
         } else if pattern.contains('*') {
             if whole_depot {
                 pattern.clone()
-            } else if !folder {
-                // A file scope cannot contain a wildcard subtree. Let the
-                // pattern run depot-wide instead of building `file/*.rs`.
+            } else if !subtree {
+                // A single-file scope cannot contain a wildcard subtree. Let
+                // the pattern run depot-wide instead of building `file/*.rs`.
                 return Ok((
                     pattern,
                     None,
@@ -57066,7 +57172,9 @@ impl App {
             }
         } else {
             if !whole_depot {
-                scope_filter = Some(if folder {
+                // The client-side narrowing uses the root prefix, not the
+                // literal `...` suffix, so a subtree scope keeps its matches.
+                scope_filter = Some(if subtree {
                     format!("{}/", root.trim_end_matches('/'))
                 } else {
                     trimmed.clone()
@@ -72401,6 +72509,83 @@ mod export_table_tests {
     }
 
     #[test]
+    fn print_title_and_footer_are_centered_within_the_page_width() {
+        assert_eq!(center_print_text("Title", 21), "        Title        ");
+        assert_eq!(center_print_text("Wide title", 6), "Wide t");
+
+        let table = ExportTable {
+            title: "View".to_string(),
+            headers: vec!["Header".to_string()],
+            rows: vec![vec!["value".to_string()]],
+        };
+        let text = render_print_table_text(
+            &table,
+            "My Title",
+            "Footer",
+            PrintPageSize::A4,
+            PrintOrientation::Portrait,
+        );
+        let width = print_text_width(PrintPageSize::A4, PrintOrientation::Portrait);
+        let first = text.lines().next().expect("title line");
+        assert_eq!(first.chars().count(), width);
+        assert!(first.starts_with(' '));
+        assert!(first.contains("My Title"));
+        let footer = text
+            .lines()
+            .find(|line| line.contains("Page 1/1"))
+            .expect("footer line");
+        assert_eq!(footer.chars().count(), width);
+        assert!(footer.starts_with(' '));
+        assert!(footer.contains("Footer — Page 1/1"));
+    }
+
+    #[test]
+    fn print_renderer_paginates_a_large_listing_and_centers_every_page() {
+        let table = ExportTable {
+            title: "Files in Folder".to_string(),
+            headers: vec![
+                "File".to_string(),
+                "Revision".to_string(),
+                "Size".to_string(),
+            ],
+            rows: (1..=120)
+                .map(|index| {
+                    vec![
+                        format!("file{index:03}.txt"),
+                        "#1/1".to_string(),
+                        "14 bytes".to_string(),
+                    ]
+                })
+                .collect(),
+        };
+        let text = render_print_table_text(
+            &table,
+            "ForceCraft — Files in Folder",
+            "Files in Folder — 120 row(s)",
+            PrintPageSize::A4,
+            PrintOrientation::Portrait,
+        );
+        assert_eq!(text.matches('\x0c').count(), 2);
+        assert!(text.contains("Page 3/3"));
+        let width = print_text_width(PrintPageSize::A4, PrintOrientation::Portrait);
+        let first = text.lines().next().expect("title line");
+        assert_eq!(first.chars().count(), width);
+        assert!(first.starts_with(' '));
+        assert!(first.contains("ForceCraft — Files in Folder"));
+        let footer = text
+            .lines()
+            .find(|line| line.contains("Page 1/1"))
+            .or_else(|| text.lines().find(|line| line.contains("Page 1/3")))
+            .expect("first footer line");
+        assert_eq!(footer.chars().count(), width);
+        assert!(footer.starts_with(' '));
+        assert!(text.contains("file120.txt"));
+        if let Ok(path) = std::env::var("FORCECRAFT_PRINT_RENDER_OUT") {
+            std::fs::write(path, &text).expect("write print render");
+        }
+    }
+
+    #[test]
     fn hide_empty_drops_only_fields_with_no_values() {
         let columns = schema(&[("a", "A"), ("b", "B"), ("c", "C")]);
         let state = state(&[("a", true), ("b", true), ("c", true)]);
@@ -76739,6 +76924,147 @@ mod date_display_tests {
 }
 
 #[cfg(test)]
+mod find_query_tests {
+    use super::*;
+
+    fn app_with_find(pattern: &str, scope: &str, scope_is_file: bool) -> App {
+        let mut app = App::new(egui::Context::default(), None);
+        app.find.pattern = pattern.to_string();
+        app.find.scope = scope.to_string();
+        app.find.scope_mode = FindScopeMode::Depot;
+        app.find.scope_is_file = scope_is_file;
+        app
+    }
+
+    #[test]
+    fn a_depot_subtree_scope_narrows_a_bare_name_to_its_root() {
+        let mut app = app_with_find("hello.txt", "//depot/...", false);
+        let (spec, scope_filter, notice) = app.find_build_query().expect("query");
+        assert_eq!(spec, "hello.txt");
+        assert_eq!(scope_filter.as_deref(), Some("//depot/"));
+        assert!(notice.is_none());
+
+        app.find.results = vec![FileEntry {
+            depot: "//depot/src/hello.txt".to_string(),
+            rev: 2,
+            change: 4,
+            action: "edit".to_string(),
+            kind: "text".to_string(),
+            ..FileEntry::default()
+        }];
+        app.find.scope_filter = scope_filter;
+        assert_eq!(app.find_view_indices().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_subtree_scope_narrows_to_the_folder() {
+        let app = app_with_find("hello.txt", "//depot/src/...", false);
+        let (spec, scope_filter, _) = app.find_build_query().expect("query");
+        assert_eq!(spec, "hello.txt");
+        assert_eq!(scope_filter.as_deref(), Some("//depot/src/"));
+    }
+
+    #[test]
+    fn a_wildcard_is_combined_with_the_subtree_root() {
+        let app = app_with_find("*.rs", "//depot/src/...", false);
+        let (spec, scope_filter, _) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//depot/src/*.rs");
+        assert!(scope_filter.is_none());
+
+        let app = app_with_find("*.rs", "//depot/...", false);
+        let (spec, _, _) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//depot/*.rs");
+    }
+
+    #[test]
+    fn a_file_scope_is_not_widened_to_a_subtree() {
+        let app = app_with_find("", "//depot/src/hello.txt", true);
+        let (spec, scope_filter, _) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//depot/src/hello.txt");
+        assert!(scope_filter.is_none());
+    }
+
+    #[test]
+    fn a_depot_scope_without_slashes_is_refused() {
+        let app = app_with_find("hello.txt", "depot", false);
+        assert!(app.find_build_query().is_err());
+    }
+}
+
+#[cfg(test)]
+mod dashboard_tests {
+    use super::*;
+
+    #[test]
+    fn pending_count_merges_shelf_only_changes_without_double_counting() {
+        let mut pending = BTreeSet::new();
+        let mut shelved = BTreeSet::new();
+        assert_eq!(dashboard_pending_count(&pending, &shelved), 0);
+
+        pending.insert(7);
+        assert_eq!(dashboard_pending_count(&pending, &shelved), 1);
+
+        // Shelving flips the change to the shelved status, so the pending probe
+        // no longer reports it; the union must still count it once.
+        pending.clear();
+        shelved.insert(7);
+        assert_eq!(dashboard_pending_count(&pending, &shelved), 1);
+
+        pending.insert(8);
+        assert_eq!(dashboard_pending_count(&pending, &shelved), 2);
+
+        // A change reported by both probes is one changelist, not two.
+        pending.insert(7);
+        assert_eq!(dashboard_pending_count(&pending, &shelved), 2);
+    }
+
+    #[test]
+    fn empty_resolve_message_is_recognised_as_a_zero_result() {
+        assert!(is_empty_resolve_message("No file(s) to resolve."));
+        assert!(is_empty_resolve_message("no files to resolve"));
+        assert!(!is_empty_resolve_message(
+            "/ws/tgt.txt - merging //depot/src_a.txt#2"
+        ));
+    }
+
+    #[test]
+    fn offline_note_does_not_claim_stale_counts_are_visible() {
+        let note = dashboard_offline_note();
+        assert!(note.contains("no counts"));
+        assert!(!note.contains("last successful"));
+    }
+
+    #[test]
+    fn offline_reset_clears_ready_widget_values_and_notes() {
+        let mut metrics: [DashMetric; DASH_WIDGET_COUNT] =
+            std::array::from_fn(|_| DashMetric {
+                state: DashState::Ready,
+                value: 7,
+                note: "user-files".to_string(),
+            });
+        reset_dashboard_offline(&mut metrics);
+        assert!(metrics.iter().all(|metric| metric.state == DashState::Idle));
+        assert!(metrics.iter().all(|metric| metric.value == 0));
+        assert!(metrics
+            .iter()
+            .all(|metric| metric.note.contains("no refresh was attempted")));
+    }
+
+    #[test]
+    fn resolve_preview_collapses_repeated_lines_for_one_file() {
+        let capture = "\
+/ws/src/tgt.txt - merging //depot/src/tgt.txt#2
+/ws/src/tgt.txt - merging //depot/src/tgt.txt#3
+/ws/src/other.txt - merging //depot/src/other.txt#2
+";
+        let records = parse_resolve_preview(capture);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].depot, "/ws/src/tgt.txt");
+        assert_eq!(records[0].preview_lines.len(), 2);
+    }
+}
+
+#[cfg(test)]
 mod html_tests {
     use super::*;
 
@@ -76917,3 +77243,75 @@ mod history_view_tests {
         assert_eq!(app.detail_labels(MainTab::History)[1], "Files (1)");
     }
 }
+
+#[cfg(test)]
+mod stream_graph_toolbar_tests {
+    use super::*;
+
+    /// Width of the right panel at the default 1500px window after the left
+    /// navigation panel. The toolbar must keep Fit and Refresh inside it.
+    const DEFAULT_VIEW_WIDTH: f32 = 708.0;
+
+    #[test]
+    fn fit_and_refresh_stay_inside_the_default_view() {
+        let ctx = egui::Context::default();
+        let mut state = StreamGraphState::default();
+        let mut response = None;
+        let mut view_right = 0.0;
+        ctx.begin_pass(egui::RawInput::default());
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(DEFAULT_VIEW_WIDTH, 40.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    // The child can grow by the panel margin; compare against
+                    // the rect it actually allocated, not the requested size.
+                    view_right = ui.max_rect().right();
+                    response = Some(draw_stream_graph_toolbar(ui, &mut state, true, ""));
+                },
+            );
+        });
+        let _ = ctx.end_pass();
+
+        let response = response.expect("toolbar rendered");
+        let fit = response.fit_rect.expect("fit button rect");
+        let refresh = response.refresh_rect.expect("refresh button rect");
+        assert!(
+            fit.right() <= view_right + 0.5,
+            "Fit is clipped at {fit:?} in a {view_right}px view"
+        );
+        assert!(
+            refresh.right() <= view_right + 0.5,
+            "Refresh is clipped at {refresh:?} in a {view_right}px view"
+        );
+        assert!(
+            fit.right() <= refresh.left() + 0.5,
+            "Fit {fit:?} overlaps the right-aligned Refresh {refresh:?}"
+        );
+    }
+
+    #[test]
+    fn legend_hint_is_hidden_when_no_stream_types_match() {
+        let mut model = StreamGraphModel::default();
+        assert!(!stream_graph_legend_shows_hint(&model, true));
+        model
+            .kinds
+            .push(("mainline".to_string(), Color32::WHITE));
+        assert!(stream_graph_legend_shows_hint(&model, true));
+        assert!(!stream_graph_legend_shows_hint(&model, false));
+    }
+
+    #[test]
+    fn canvas_painter_is_clipped_to_the_canvas_rect() {
+        let ctx = egui::Context::default();
+        let canvas = Rect::from_min_size(Pos2::new(120.0, 60.0), Vec2::new(320.0, 200.0));
+        let mut clip = None;
+        ctx.begin_pass(egui::RawInput::default());
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            clip = Some(stream_graph_canvas_painter(ui, canvas).clip_rect());
+        });
+        let _ = ctx.end_pass();
+        assert_eq!(clip.expect("canvas painter"), canvas);
+    }
+}
+
