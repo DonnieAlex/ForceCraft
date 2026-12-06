@@ -1357,3 +1357,38 @@ the dialog repeated a stale "single-instance not implemented" claim.
 | [`565-xdg-open-fallback.txt`](565-xdg-open-fallback.txt) | P2-12 | System-opener dispatch log: Open sends the local file `/tmp/opencode/fc-295/ws/docs/readme.md`; Show In > File Browser sends the folder `/tmp/opencode/fc-295/ws/docs`; no shell is involved. |
 | [`566-single-instance.txt`](566-single-instance.txt) | P2-12 | Second launch exits 0 in 2-3 ms with one process/window; stale socket is replaced by a 0600 Unix socket and a new window; a competing focused window keeps focus and ForceCraft gets `_NET_WM_STATE_DEMANDS_ATTENTION`; a CLI path is ignored. |
 | [`567-live-os-integration.txt`](567-live-os-integration.txt) | P2-12 | Environment, build hashes, seed, launch argv/cwd, association settings, the three fixes and their four tests, checks, [PENDING] OS registration/path forwarding/macOS/Windows items and residual limits. |
+
+## Context menus, double-click and drop live check (2026-12-06)
+
+A disposable loopback server held a four-file depot, a numbered pending
+changelist with two files, a second workspace and a stream depot with a
+mainline and a development child. The live debug GUI opened the file, folder,
+pending-changelist, stream and workspace context menus, proved that each action
+followed the clicked object, exercised the default pending-row double-click and
+a persisted Preview mapping for file rows, and dropped an untracked local file
+through the documented hook. Three defects were fixed: dialogs that extended
+under the Log panel lost their action-row clicks, the Files details pane used
+the unsorted row model, and a Preview double-click loaded content without
+selecting the Preview tab. Internal file-on-file drag remains `[PENDING]`.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `568-gui-file-context.png` | P2-13 | File row context menu for `util.rs`, titled by its `Refresh 'util.rs'` entry; tracked-only entries `Mark for Add...` and `Delete Local File` are disabled, while Check Out, Rename/Move, Change Filetype, Diff, Revision Graph and Time-lapse are enabled. |
+| `569-gui-file-properties-target.png` | P2-13 | `File Properties...` from that menu opens "File Properties: util.rs" with Depot path `//depot/src/util.rs`, head #1 and file size 13, proving the action followed the right-clicked row. |
+| `570-gui-folder-context.png` | P2-13 | Tree folder `src` menu: file actions, Check Out, Rename/Move, Merge/Integrate Files..., Copy Files..., Branch File..., Undo Changes..., Clean... and Tag with Label... are disabled; Folder History, Diff Files Against..., Find File..., New Folder... and Refresh 'src' remain enabled. |
+| `571-gui-folder-history-target.png` | P2-13 | Folder History from that menu opens "History of Folder: //depot/src"; the Log shows `user-filelog -m 200 //depot/src/...` and the returned changes 1 and 2. |
+| `572-gui-pending-context.png` | P2-13 | Pending changelist `3` menu names change 3 in View/Edit/Delete Pending Changelist, keeps Submit... enabled, and disables Resolve/Move/Shelve/Unshelve/Delete Shelved/Remove All Jobs with their reasons. |
+| `573-gui-pending-editor-target.png` | P2-13 | View Pending Changelist '3' opens "Pending Changelist: 3" with both files, the scrollable body and the Save/New Numbered/Delete/Cancel row above the Log panel after the geometry fix; Cancel closes it. |
+| `574-gui-stream-context.png` | P2-13 | Stream `//streams/dev` menu shows View Stream, Work in this Stream..., New/Edit/Delete/Merge/Copy/Populate/Unload entries and disables cross-stream file operations, stream resolve, stream history and the stream revision graph with explicit reasons. |
+| `575-gui-stream-view-target.png` | P2-13 | View Stream from that menu opens "Stream Spec: //streams/dev" with Parent `//streams/main`, Type development and the seeded description. |
+| `576-gui-workspace-context.png` | P2-13 | Workspace menu for the non-current `probe-ws` row lists View/Switch/Get Revision/New/Clone/Edit/Rename/Delete/Unload/Open Unloaded/Refresh entries for `probe-ws`. |
+| [`context-workspace-view-target.png`](context-workspace-view-target.png) | P2-13 | Support frame: View Workspace 'probe-ws' opens "Workspace: probe-ws" with Client `probe-ws` and Root `/tmp/opencode/fc-296/probe`, not the current accept-ws. |
+| [`context-doubleclick-preview.png`](context-doubleclick-preview.png) | P2-13 | Support frame: with `ui.doubleclick.v1.filerow=preview`, double-clicking `util.rs` selects the Preview tab and renders "util.rs workspace" with the line "util pending". |
+| [`context-prefs-doubleclick.png`](context-prefs-doubleclick.png) | P2-13 | Support frame: Double Click preferences show File row = Preview and spell out the unavailable actions below every object type, e.g. Preview/Diff/History/Properties are not available for folders or streams. |
+| [`context-drag-drop.png`](context-drag-drop.png) | P2-13 | Support frame: a local drop of untracked `ws/src/drop-new.txt` logs `//depot/src/drop-new.txt#1 - add default change (text)` and the default changelist grows to two files. |
+| [`context-prefs-dragdrop.png`](context-prefs-dragdrop.png) | P2-13 | Support frame: Drag and Drop preferences keep local file drop enabled and disable the three internal gestures with the click-only hit-testing explanation. |
+| [`context-prefs-contextmenus.png`](context-prefs-contextmenus.png) | P2-13 | Support frame: Context Menus preferences list the ordered per-object items, visibility toggles, move controls and the live preview for Tree file. |
+| [`context-pending-editor-before-fix.png`](context-pending-editor-before-fix.png) | P2-13 | Support frame: before the fix the pending editor extended under the Log panel; its Save/Cancel row painted there and the panel swallowed the clicks. |
+| [`context-submit-editor-after-fix.png`](context-submit-editor-after-fix.png) | P2-13 | Support frame: after the fix Submit Changelist: 3 fits above the Log panel, keeps its scrollable body and leaves Save/Submit/Cancel clickable. |
+| [`context-file-details-before-fix.png`](context-file-details-before-fix.png) | P2-13 | Support frame: before the fix a sorted Files view highlighted util.rs while Details rendered pixel.png because the pane used the unsorted row model. |
+| [`577-live-context-menus.txt`](577-live-context-menus.txt) | P2-13 | Environment, binary hashes, seed, per-menu observations and disabled reasons, double-click and drop steps, the three fixes and tests, checks and residual limits. |
