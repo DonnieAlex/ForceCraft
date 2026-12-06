@@ -1392,3 +1392,29 @@ selecting the Preview tab. Internal file-on-file drag remains `[PENDING]`.
 | [`context-submit-editor-after-fix.png`](context-submit-editor-after-fix.png) | P2-13 | Support frame: after the fix Submit Changelist: 3 fits above the Log panel, keeps its scrollable body and leaves Save/Submit/Cancel clickable. |
 | [`context-file-details-before-fix.png`](context-file-details-before-fix.png) | P2-13 | Support frame: before the fix a sorted Files view highlighted util.rs while Details rendered pixel.png because the pane used the unsorted row model. |
 | [`577-live-context-menus.txt`](577-live-context-menus.txt) | P2-13 | Environment, binary hashes, seed, per-menu observations and disabled reasons, double-click and drop steps, the three fixes and tests, checks and residual limits. |
+
+## Update check and analytics policy live check (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:18693 held two depot files in change
+1. The live debug GUI on a private kwin_wayland Xwayland display opened
+Preferences -> Connections, clicked the disabled update toggle, opened Help ->
+Check for Updates (local placeholder), read the dashboard notice and the
+Notification Center row, opened What's New, killed and relaunched the client,
+and repeated the controls. The run exposed one policy defect: the "unavailable"
+reasons existed only as disabled-widget tooltips, which egui never displays, so
+the controls were disabled without a reachable reason. The page now draws both
+reasons as text. A network trace over the whole session shows the only TCP
+peer was the configured loopback server.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `578-gui-pref-update-analytics-before-fix.png` | P2-10 | Pre-fix Connections page: both toggles greyed and unchecked; no reason text is visible. |
+| `579-gui-pref-update-hover-no-reason-before-fix.png` | P2-10 | Defect frame: pointer parked on the disabled update control; no tooltip or reason appears because egui does not report hover for disabled widgets. |
+| `580-gui-pref-update-analytics-reasons-after-fix.png` | P2-10 | After the fix: both disabled controls carry their explicit "no service or endpoint" reasons as visible text. |
+| `581-gui-pref-update-analytics-after-restart.png` | P2-10 | After kill/relaunch and reconnect: both controls still off and disabled with the same reasons; nothing is persisted or re-enabled. |
+| `582-gui-help-menu-update-placeholder.png` | P2-10 | Help menu: local update placeholder; online help/support/MOTD disabled with reasons; no version claim. |
+| `583-gui-dashboard-update-placeholder.png` | P2-10 | Dashboard after the update action: local-placeholder note naming no service, no contact and no version; MOTD/What's New/update notices. |
+| `584-gui-notification-update-placeholder.png` | P2-10 | Notification Center: one unread informational update notice with the no-service body and "Open update notice" action. |
+| `585-gui-whats-new-local.png` | P2-10 | What's New renders the six shipped entries and states that no core or network feed exists. |
+| [`586-gui-update-analytics-network-trace.txt`](586-gui-update-analytics-network-trace.txt) | P2-10 | strace network trace (only 127.0.0.1:18693 over TCP), settings grep (no endpoint/toggle keys), binary URL scan and hashes. |
+| [`587-live-update-analytics-policy.txt`](587-live-update-analytics-policy.txt) | P2-10 | Environment, build hashes, seed, per-step observations, the tooltip defect and its fix/test, checks, [PENDING] update/analytics/MOTD items and residual limits. |
