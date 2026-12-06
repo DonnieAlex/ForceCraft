@@ -1,0 +1,76 @@
+Search and review boundary live re-verification (issue #291, P2-8)
+Date: 2026-12-06
+
+Build and isolation
+-------------------
+Base: ace76f54c77faa4ab16adb4835aad5b9fb22a6ce (origin/master)
+Branch: issue/291-gui-review-verify, no source change under test.
+Binaries (SHA-256):
+  forcecraft-gui  ffa4fa7e156af8b543c1303442e3c20bfb76d379d7156ae072e34cd5a7240981
+  forcecraft      c046622d92133c7c5831c0dc5982be18140f1600bd0fc59335dc6d04b819d588
+  fcc             9d8ee1314a625307a04247443f6c2163517495997716f8b34852c060be9daf19
+
+Display: private nested kwin_wayland virtual framebuffer 1600x1000 with
+         Xwayland :1. The built-in PPM screenshot hook captured frames; XWarp
+         only positioned the pointer for hover reasons.
+Settings: isolated HOME with a ForceCraft settings file containing only
+         server, user, client, cwd, insecure and ui.version.
+Server: 127.0.0.1:19522 (plain TCP), disposable root
+         /tmp/opencode/fc-291/root, super user probe.
+Workspace: probe-ws at /tmp/opencode/fc-291/ws, view //depot/... //probe-ws/...
+Seed: change 1 added src/a.txt, src/b.txt, docs/readme.md and notes.txt;
+      change 2 rewrote src/a.txt. Four head files, one with #2.
+
+Observed results
+----------------
+666 Find dialog opened through the content-search request. Find File is the
+    only executable tab; Find Text and Search Service are dim; the inline note
+    says there is no desktop content-result view and points at
+    `fcc grep -n -e <text> <filespec>`, and that the hosted services have no
+    endpoint and are never contacted.
+667 Find File *.txt over //depot/... ran live: "Showing 3 of at most 500
+    result(s)" with notes.txt #1 add change 1, src/a.txt #2 edit change 2 and
+    src/b.txt #1 add change 1. Date and size stay — because the files reply
+    does not carry them.
+668 Search menu: Search Service and Code Review Service are disabled entries.
+669 Hover on Code Review Service shows the exact reason: no review endpoint,
+    credential or upload path; the desktop never sends a review command or
+    content; `fcc review` only reads the submitted-change list.
+670 Hover on the disabled Find Text tab shows the exact reason: the desktop has
+    no content-result view, the core supports content search through grep, and
+    the CLI form is the supported path.
+671 fcc grep returned depot-wide and single-file head-revision lines, an
+    optional case-folded result and a successful empty no-match; help names
+    user-grep.
+672 fcc review listed both submitted changes; fcc reviews was empty; the GUI
+    has no review action, status, badge, link or upload path.
+673 A loopback proxy decoded the GUI session: user-clients, user-info,
+    user-files (initial load), user-opened, user-changes, user-have and
+    user-files (Find File). No user-grep, user-review, user-reviews or service
+    function. Disabled menu entries carry no Action.
+674 strace recorded 13 connect() calls: eight to the configured
+    127.0.0.1:19521 proxy and three local UNIX sockets (single-instance guard,
+    session D-Bus, system D-Bus). No remote host, HTTP(S) port or name lookup.
+
+Checks
+------
+$ scripts/check-evidence-index.sh
+  evidence-index: ok: 675 numbered files, contiguous 1..675, all indexed
+$ ./scripts/check-original-prose.sh
+  ok (no rejected strings)
+$ cargo test -p forcecraft-gui search_boundary
+  4 passed, 0 failed (245 filtered out)
+
+No GUI defect was found, so the change is documentation and evidence only.
+
+Residual
+--------
+- Hosted search and review remain unsupported by decision 0003. The parity row
+  stays blocked for the hosted acceptance check; the local subset is verified.
+- The desktop still has no content-result view; `fcc grep` is the content path.
+- The nested compositor did not deliver synthetic XTest button events, so a
+  click on a disabled entry was not simulated. Dispatch safety is shown by the
+  menu model (action: None), the painter guard and the unit test, plus the
+  clean trace.
+- Large result sets, deleted-file ranking and revision-other-than-head content
+  were not exercised.

@@ -1,0 +1,54 @@
+GUI command trace (issue #291, P2-8)
+Date: 2026-12-06
+Build: target/debug/forcecraft-gui
+       SHA-256 ffa4fa7e156af8b543c1303442e3c20bfb76d379d7156ae072e34cd5a7240981
+       target/debug/forcecraft (server) and fcc as in 671.
+
+Method
+------
+The GUI settings pointed at 127.0.0.1:19521, where a loopback proxy forwarded
+to the disposable server on 127.0.0.1:19522 and logged every byte. The session
+opened the Search menu and ran Find File (*.txt over //depot/...). The log was
+decoded by reading each little-endian length-prefixed `func` value.
+
+Functions issued in the session, in order
+-----------------------------------------
+protocol
+user-clients
+user-info
+user-files           initial Files load
+user-opened
+user-changes         Submitted read
+user-changes
+user-have
+user-files           the Find File query
+
+Repeated client-Message, release and release2 records are framing/keepalive
+traffic, not commands.
+
+Result
+------
+- Find File used the supported name/path read (`user-files`), exactly the
+  command decision 0003 names.
+- The trace contains no `user-grep`, `user-review` or `user-reviews`, and no
+  other search or review function. Opening the Search menu and the Find dialog
+  dispatched nothing by itself.
+- No review endpoint, credential, upload or retry traffic appears.
+
+Why a disabled entry cannot dispatch
+------------------------------------
+The Search Service and Code Review Service entries are built with
+`item_disabled_reason`, which sets `enabled: false`, `action: None` and a
+reason (Gui/src/main.rs:35205-35206). The popup painter only assigns an action
+when `response.clicked() && *enabled` (Gui/src/main.rs:13619). The Find Text and
+Search Service tabs are added with `add_enabled(false, ...)` and no click
+handler (Gui/src/main.rs:58562-58567). The GUI unit test
+`service_menu_entries_have_a_reason_and_no_action` asserts enabled=false,
+action=None and the exact reason for both menu entries.
+
+Limit
+-----
+The nested kwin_wayland session accepted XWarpPointer for hover capture but did
+not deliver XTest synthetic button events to the app, so this run did not
+simulate a click on the disabled items. Dispatch safety rests on the menu model
+(no Action), the painter guard and the unit test, plus the clean trace above.

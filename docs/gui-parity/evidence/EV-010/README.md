@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 665 numbered records, contiguous 1–665, and every
+Index status (2026-12-06): 675 numbered records, contiguous 1–675, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
@@ -15,7 +15,8 @@ desktop/GUI DVCS subset records 621–630; issue #302 added the native
 administration panel records 631–640; issue #166 added the fresh-server stream
 acceptance records 641–650; issue #304 added the local search and
 review-service boundary records 651–655; issue #289 added the administration
-re-verification records 656–665.
+re-verification records 656–665; issue #291 added the search and review
+re-verification records 666–675.
 
 ## Environment
 
@@ -1732,3 +1733,30 @@ Decision 0003 records the rule: local Find File, `fcc grep` and the History
 filter are the supported search surfaces; hosted search and review stay
 disabled with reasons and no command. The desktop content-result view and every
 review action remain `[PENDING]`.
+
+### Search and review boundary live re-verification (issue #291, 2026-12-06)
+
+A fresh disposable loopback server and workspace held four head files, one at
+revision 2. The GUI ran from this worktree on a private nested kwin_wayland
+Xwayland display with an isolated settings file; the built-in screenshot hook
+captured frames and XWarp only positioned the pointer for the hover reasons.
+The CLI checks ran against the same server.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`666-gui-find-boundary.png`](666-gui-find-boundary.png) | #291 | Content-search request opens Find: Find File is the only executable tab, Find Text and Search Service are dim, the note points at `fcc grep -n -e <text> <filespec>`, and it states the hosted services have no endpoint and are never contacted. |
+| [`667-gui-find-file-live.png`](667-gui-find-file-live.png) | #291 | `*.txt` over `//depot/...` reports 3 of at most 500 rows: `notes.txt#1 add`, `src/a.txt#2 edit change 2` and `src/b.txt#1 add`. Date and size stay — because the files reply omits them. |
+| [`668-gui-search-menu-disabled.png`](668-gui-search-menu-disabled.png) | #291 | Search menu: Search Service... and Code Review Service... are dim disabled entries beside the working Find, Find File and Go To items. |
+| [`669-gui-review-disabled-reason.png`](669-gui-review-disabled-reason.png) | #291 | Hover on Code Review Service... shows the exact reason: no review endpoint, credential or upload path, no review command or content is sent, and `fcc review` only reads the submitted-change list. |
+| [`670-gui-find-text-disabled-reason.png`](670-gui-find-text-disabled-reason.png) | #291 | Hover on the disabled Find Text tab shows the exact reason: no desktop content-result view, the core supports content search through grep, and the CLI form is the supported path. |
+| [`671-live-cli-grep.txt`](671-live-cli-grep.txt) | #291 | `fcc grep`: depot-wide and single-file head-revision lines with `-n`, case-folded hits with `-i`, an empty successful no-match, and help naming `user-grep`. |
+| [`672-live-review-surface.txt`](672-live-review-surface.txt) | #291 | `fcc review` lists both submitted changes; `fcc reviews` is empty; the GUI has no review action, status, badge, link or upload path; the disabled entry carries the exact reason. |
+| [`673-live-command-trace.txt`](673-live-command-trace.txt) | #291 | Proxy decode of one GUI session: user-clients, user-info, user-files (initial load), user-opened, user-changes, user-have and user-files (Find). No grep/review/service function; disabled entries have no Action. |
+| [`674-live-outbound-check.txt`](674-live-outbound-check.txt) | #291 | `strace -f -e trace=connect`: 13 connects, all TCP to the configured 127.0.0.1 server plus three local UNIX sockets; no remote host, HTTP port or name lookup. |
+| [`675-live-search-review-summary.txt`](675-live-search-review-summary.txt) | #291 | Build hashes, display/settings isolation, seed, per-record observations, targeted test and evidence/prose checks, and the residual scope. |
+
+No GUI defect was found, so this run changed documentation and evidence only.
+The hosted search and review acceptance stays blocked under decision 0003; the
+local Find File, `fcc grep` and History filter paths are the supported surface,
+and the desktop content-result view plus every review action remain
+`[PENDING]`.

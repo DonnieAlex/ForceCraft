@@ -1,0 +1,37 @@
+Outbound-connection check (issue #291, P2-8)
+Date: 2026-12-06
+Same build and disposable server as 673.
+
+Live trace
+----------
+One GUI session (Search menu open, Find File *.txt over //depot/...) ran under
+
+  strace -f -e trace=connect -o connects.txt target/debug/forcecraft-gui
+
+The trace recorded 13 connect() calls. Unique destinations:
+
+  8x  AF_INET 127.0.0.1:19521   configured server (through the loopback proxy)
+  1x  AF_UNIX /run/user/1000/forcecraft-gui-alessio.sock   single-instance guard
+  1x  AF_UNIX /run/user/1000/bus                            session D-Bus
+  1x  AF_UNIX /run/dbus/system_bus_socket                   system D-Bus
+
+There is no second TCP destination, no remote host, no HTTP(S) port and no
+name lookup. Every ForceCraft TCP connection in the session went to the server
+the user configured.
+
+Static check
+------------
+- Gui/Cargo.toml depends on eframe, egui_extras and forcecraft-client only.
+  There is no HTTP client crate.
+- Gui/src/main.rs contains no review-service action, endpoint field,
+  credential, upload path or retry timer. The only review-named strings are the
+  disabled reason and its menu entry.
+- The Search menu's two hosted entries have no Action; the Find dialog's hosted
+  tabs are disabled and have no handler (see 673).
+- `fcc grep` and `fcc review` are client commands over the same server socket.
+  They do not add a destination.
+
+Conclusion
+----------
+The GUI did not contact a search or review service, and it cannot claim a
+hosted result: the only network peer was the configured ForceCraft server.
