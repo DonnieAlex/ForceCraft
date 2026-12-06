@@ -142,14 +142,12 @@ B. Help Contents could fail to launch the resolved manual without any visible
 
 Checks
 ------
-- cargo test -p forcecraft-gui: 212 passed, 0 failed.
+- cargo test -p forcecraft-gui: 212 passed at the run; 218 passed after
+  merging origin/master (P2-2/P2-3/P2-4/P2-9 evidence and the localisation
+  tests).
 - ./scripts/check-original-prose.sh: ok.
-- scripts/check-evidence-index.sh in this isolated worktree reports the
-  reserved 518-547 range as missing because those numbers belong to parallel
-  issues that have not been merged here. The 548-557 files themselves are
-  unique, numbered without gaps inside the allocated range, and each is named
-  by docs/gui-parity/evidence/EV-010/README.md (checked with a per-number
-  grep; the full index passes after the round merges every reserved range).
+- scripts/check-evidence-index.sh: ok, 557 numbered files, contiguous 1..557,
+  all indexed (after merging origin/master with the 518-547 ranges).
 
 [PENDING] and residual limits
 -----------------------------

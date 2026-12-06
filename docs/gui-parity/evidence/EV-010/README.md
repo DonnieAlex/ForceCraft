@@ -1203,7 +1203,6 @@ unload entry, and the filter-bar Unloaded... control always opened Streams.
 | `505-unloaded-filter-empty.png` | P2-1 | Name filter "zzz" hides the one archived row and says "No archived objects match these filters." while the section count stays "1 archived workspaces". |
 | `506-unloaded-stale-reload.png` | P2-1 | A row whose object was reloaded server-side keeps its stale entry; Reload... now shows "Error: Workspace 'old-ws': Client 'old-ws' is already loaded." and Status "failed". |
 | `507-live-unloaded.txt` | P2-1 | Environment, build hashes, seed, per-step observations, the two fixes and tests, restart persistence, [PENDING] items and residual limits. |
-
 ## Job view builder live check (2026-12-06)
 
 A disposable loopback server held four jobs with different statuses, users and
@@ -1230,6 +1229,81 @@ row; two targeted layout tests cover the split.
 | `516-gui-job-view-duplicate-name.png` | P2-2 | Invalid view: the duplicate name "Asset open" reports that it already exists and Create stays disabled. |
 | [`gui-pending-job-view-cleared.png`](gui-pending-job-view-cleared.png) | P2-2 | Support frame: `clear job view` drops the bridge and Pending returns to `3 matches` (default, change 2 and change 3). |
 | [`517-live-job-view.txt`](517-live-job-view.txt) | P2-2 | Environment, build hashes, seed, step log, server rows and fix links, settings excerpts, the clipping fix and its tests, checks and residual limits. |
+
+## Image and folder diff live check (2026-12-06)
+
+A disposable loopback server held two labelled states of one depot folder:
+unchanged, edited, added, deleted and moved paths plus a two-revision PNG and a
+20-megapixel PNG. The live debug GUI compared the two labels with every folder
+filter, opened the PNG pair in all four image modes, compared identical bytes
+against the workspace, and refused the oversized image explicitly. A second
+seed with 2,001 labelled files exposed the folder-query cap. The run found one
+rendering defect: the moved-pair label used a Unicode arrow the bundled font
+cannot draw, so it now uses an ASCII `->` relation.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `518-image-diff-side-by-side.png` | P2-3 | `logo.png` opened from a Changed folder pair as Revision #1 vs Revision #2: 96x64 red-yellow vs 96x64 blue-cyan, 454 B vs 456 B, same dimensions, "Raw bytes: differ (454 B vs 456 B)", with mode, Fit/1:1/zoom and format/limit controls. |
+| `519-image-diff-overlay.png` | P2-3 | Overlay mode at 0.50 opacity blends the two revisions into one 96x64 frame. |
+| `520-image-diff-slider.png` | P2-3 | Slider mode splits the canvas at Divider 0.50, revision #1 on the left and revision #2 on the right. |
+| `521-image-diff-tween.png` | P2-3 | Tween mode with Play and Blend; Blend 0.45 renders the crossfade and the footer reads "blend 0.45". |
+| `522-image-diff-no-difference.png` | P2-3 | Head Revision #2 vs Workspace when the workspace is synced to head: both sides 96x64/456 B, "Raw bytes: identical (content hash)" and "same dimensions". |
+| `523-image-diff-oversized.png` | P2-3 | `huge.png` #1 vs #2: both sides measured at 5000x4000 and refused with "this view refuses to decode more than 16 megapixels"; raw byte counts still compare and no partial texture is drawn. |
+| `524-folder-diff-all.png` | P2-3 | `//depot/tree/...@L1` vs `//depot/tree/...@L2`: Total 7 · Identical 1 · Changed 3 · Unique 2 (left 1 / right 1) · Moved 1, with the added/removed/moved/same rows and live revisions and actions. |
+| `525-folder-diff-changed-filter.png` | P2-3 | Changed (3) filter draws only `assets/huge.png`, `assets/logo.png` and `changed/b.txt`, each #1 add -> #2 edit. |
+| `526-folder-diff-unique-filter.png` | P2-3 | Unique (2) filter draws `added/new.txt` (right only) and `removed/old.txt` (left only), each with a missing other side. |
+| `527-folder-diff-moved-filter.png` | P2-3 | Moved (1) filter draws the single `left/move.txt -> right/move.txt` pair (#1 add -> #1 move/add) with the renderable ASCII relationship label. |
+| [`folder-diff-identical-filter.png`](folder-diff-identical-filter.png) | P2-3 | Support frame: Identical (1) filter leaves only `same/a.txt` (#1 add -> #1 add). |
+| [`folder-diff-no-difference.png`](folder-diff-no-difference.png) | P2-3 | Support frame: both sides `@L2` give Total 6 · Identical 6 and six Identical rows, an explicit no-difference comparison rather than an empty table. |
+| [`folder-diff-capped.png`](folder-diff-capped.png) | P2-3 | Support frame: both sides `@L3` (2,001 files) report Total 2000 · Identical 2000 plus "One or both queries were capped at 2000 files ... the classification and counts may be incomplete." |
+| [`live-image-folder-diff.txt`](live-image-folder-diff.txt) | P2-3 | Environment, build hashes, seed and server `@L1`/`@L2`/`@L3` output, per-frame observations, the ASCII-arrow fix and its test, checks, [PENDING] content-digest/folder-cap items and residual limits. |
+
+## File thumbnails live check (2026-12-06)
+
+A disposable loopback server and an `//depot/assets` folder of eleven image and
+non-image files exercised the Files view as List and as Small (80), Medium (120)
+and Large (160) thumbnails. The live GUI also covered a missing workspace copy,
+the exposed per-file MiB preference at 1 and 8 MiB, a 300-image folder for the
+bounded cache, and a 160 -> List switch with a retained selection. The run
+needed no product fix: the PNG tiles, the explicit reasons, the preference
+boundary and the memory plateau all matched the implementation. Only PNG
+pixels decode in this build, so the other image formats are recorded as
+unsupported rather than rendered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `528-gui-thumbs-80-assets.png` | P2-4 | Files in Thumbnails 80 over `//depot/assets/` (11 of 11 files, seven columns): blue.png, red.png, mid.png and tall.png render as images; gif/zip/binary/broken/huge/large/mega/jpg/text rows show type icons with reason lines and the live status check. |
+| `529-gui-thumbs-120-assets.png` | P2-4 | Thumbnails 120 for the same folder: five columns, the same order and the same image/icon mix. |
+| `530-gui-thumbs-160-reasons.png` | P2-4 | Thumbnails 160: four columns with the format reasons readable (GIF/JPG unsupported, broken PNG header) and the 33.0 MiB, 8.3 MiB and 5000x5000 refusals; mid.png renders. |
+| `531-gui-thumbs-not-local.png` | P2-4 | `blue.png` removed from the workspace: the depot row keeps `#1/1 · current` and its tile becomes a type icon with the reason "not local" instead of a stale or fabricated thumbnail. |
+| `532-gui-thumbs-max-mb1-refused.png` | P2-4 | `ui.files.thumbs.max_mb=1`: the 6.9 MiB mid.png is refused (`image is 6.9 MiB; thumbnails stop at 1 MiB`) while blue.png and red.png still render. |
+| `533-gui-thumbs-max-mb8-rendered.png` | P2-4 | Default `ui.files.thumbs.max_mb=8`: the same mid.png renders; large.png (8.3 MiB) and huge.png (33.0 MiB) remain refused. |
+| `534-gui-thumbs-list-selection.png` | P2-4 | Switching 160 -> List keeps the selected large.png highlighted, with its 8,655,141-byte size and the same eleven rows; the view-mode label becomes "List". |
+| `535-gui-thumbs-many-top.png` | P2-4 | `//depot/many/` (300 of 300 files) at Thumbnails 80, img001..img021 visible; GUI VmRSS 209,824 kB before scrolling. |
+| `536-gui-thumbs-many-bottom.png` | P2-4 | The end of the same folder: img274..img300 render correctly; VmRSS 363,812 kB after the first pass and 366,864 kB after two more full cycles, a plateau under the 48-megapixel cache cap. |
+| [`537-live-thumbnails.txt`](537-live-thumbnails.txt) | P2-4 | Environment, build hashes, seed sizes, exact refusal strings, cache constants and RSS measurements, the new `thumbnail_tests`, checks and [PENDING] items (Maya option, PNG-only decoding, hidden cache counters, tooltip capture, folder-address navigation). |
+## Localisation, charset and dates live check (2026-12-06)
+
+A disposable loopback server held four depot files, including a UTF-8 path and
+content, two submitted changes, a label and one archived workspace. The live
+debug GUI switched the date layout and clock controls, checked server and local
+time, exercised the invalid-value fallback, rendered non-ASCII server text, and
+read the fixed charset state in the connection surface. The run exposed and
+fixed two real defects: the Unloaded surface bypassed the shared date formatter,
+and the bundled font families had no CJK glyphs.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `538-gui-display-preferences.png` | P2-9 | Display page: date layout, time layout, seconds and server/local time zone are live controls with a formatted sample; language and encoding controls are disabled with their core reasons. |
+| `539-gui-iso-eu-submitted.png` | P2-9 | Submitted Changelists with ISO (top, `2026-12-06`) and EU (bottom, `06/12/2026`); both live changes use the selected layout. |
+| `540-gui-workspaces-vs-unloaded-before.png` | P2-9 | Before the fix: the main Workspaces view renders `2026-12-06` while the Unloaded surface renders the same server date as `2026/12/06`. |
+| `541-gui-invalid-display-settings-fallback.png` | P2-9 | Persisted `mars-42`/`warp`/`orbital` values fall back to OS default, 24-hour and Server time on load without an error dialog. |
+| `542-gui-nonascii-preview-before.png` | P2-9 | Before the font fix: accented Latin and Greek render, but Japanese text and the file name are replacement boxes. |
+| `543-gui-connection-charset.png` | P2-9 | Connection Environment reports `UTF-8 (wire charset=1)` from the fixed core; "Choose Character Encoding..." is disabled. |
+| `544-gui-unloaded-date-fixed.png` | P2-9 | After the fix: the Unloaded surface shows old-ws as `2026-12-06`, matching the main Workspaces view. |
+| `545-gui-nonascii-preview-fixed.png` | P2-9 | After the fix: the Japanese file name, tree row, log line and preview render alongside the Latin and Greek text. |
+| `546-gui-server-vs-local-time.png` | P2-9 | Left: server time with ISO and 24-hour (`2026-12-06 12:31 UTC`). Right: the same instant in local time (Europe/Rome) with US, 12-hour and seconds (`12/06/2026 01:31:15 PM`). |
+| `547-live-localisation.txt` | P2-9 | Environment, build hashes, seed, per-step observations, the two fixes and tests, [PENDING] language/charset items and residual limits. |
 
 ## Help surface live check (2026-12-06)
 

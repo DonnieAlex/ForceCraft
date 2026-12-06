@@ -9201,6 +9201,12 @@ fn folder_relative_path(path: &str, base: &str) -> String {
     path.strip_prefix(&prefix).unwrap_or(path).to_string()
 }
 
+/// Render a moved-pair relationship with ASCII, because the bundled UI font
+/// has no glyph for the Unicode arrow and painted a missing-glyph box.
+fn folder_move_pair_label(left: &str, right: &str) -> String {
+    format!("{left} -> {right}")
+}
+
 /// Parse one side's `user-files` capture into bounded entries. Label queries
 /// return files from the whole depot, so they are filtered to the folder here.
 fn parse_folder_diff_entries(
@@ -10525,6 +10531,16 @@ fn parse_unloaded_entry(line: &str) -> Option<UnloadedEntry> {
         object_type,
         description,
     })
+}
+
+/// Render an archived row date with the shared display settings. An empty
+/// server value stays a dash instead of becoming a guessed date.
+fn unloaded_date_text(date: &str, display: DateTimeDisplay) -> String {
+    if date.trim().is_empty() {
+        "—".to_string()
+    } else {
+        display.format(date)
+    }
 }
 
 /// Match one archived row against the unloaded surface's current filters.
@@ -31094,7 +31110,7 @@ impl App {
                 used_right.insert(right.rel.clone());
                 rows.push(FolderDiffRow {
                     class: FolderDiffClass::Moved,
-                    display: format!("{} → {}", left.rel, right.rel),
+                    display: folder_move_pair_label(&left.rel, &right.rel),
                     left: Some(left),
                     right: Some(right.clone()),
                 });
@@ -31229,9 +31245,9 @@ impl App {
                     return;
                 };
                 self.status = format!(
-                    "Moved pair {} → {}: different depot paths cannot be compared in the Diff \
+                    "Moved pair {}: different depot paths cannot be compared in the Diff \
                      window, which compares revisions of one file.",
-                    left.path, right.path
+                    folder_move_pair_label(&left.path, &right.path)
                 );
             }
         }
@@ -63672,6 +63688,7 @@ impl App {
         let mut open = true;
         let mut dirty = false;
         let mut confirm_reload: Option<(UnloadKind, String)> = None;
+        let date_display = self.date_display();
         let title = format!("Unloaded ({})", self.server);
         let response = egui::Window::new(title)
             .id(Id::new("unloaded-surface"))
@@ -63913,11 +63930,7 @@ impl App {
                                     } else {
                                         entry.parent.as_str()
                                     });
-                                    ui.label(if entry.date.is_empty() {
-                                        "—"
-                                    } else {
-                                        entry.date.as_str()
-                                    });
+                                    ui.label(unloaded_date_text(&entry.date, date_display));
                                     ui.label(
                                         egui::RichText::new(&entry.description)
                                             .color(TEXT_SOFT),
@@ -67420,8 +67433,63 @@ fn bold_family() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
+/// System fonts that cover the CJK scripts the bundled Latin fonts do not.
+/// The list is best-effort: a distribution without any of these files keeps
+/// the built-in fonts and shows replacement glyphs instead of failing.
+const CJK_FONT_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+];
+
+/// Return the first readable candidate so the caller can register it without
+/// probing the filesystem twice.
+fn first_available_font(
+    candidates: &'static [&'static str],
+) -> Option<(&'static str, Vec<u8>)> {
+    candidates.iter().find_map(|path| {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.is_empty() {
+            None
+        } else {
+            Some((*path, bytes))
+        }
+    })
+}
+
+/// Register an optional CJK fallback and return its font key. It is appended
+/// after the Latin fonts, so only glyphs the earlier faces lack fall through.
+fn load_cjk_fallback(fonts: &mut egui::FontDefinitions) -> Option<String> {
+    let (_path, bytes) = first_available_font(CJK_FONT_CANDIDATES)?;
+    let key = "noto-cjk".to_string();
+    fonts
+        .font_data
+        .insert(key.clone(), egui::FontData::from_owned(bytes));
+    Some(key)
+}
+
+/// Append a fallback key after the existing faces of every text family that is
+/// present. Earlier fonts stay first, so Latin text keeps its current metrics
+/// and only missing glyphs reach the fallback.
+fn append_fallback_font(fonts: &mut egui::FontDefinitions, key: &str) {
+    for family in [
+        FontFamily::Proportional,
+        FontFamily::Monospace,
+        bold_family(),
+    ] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            if !list.iter().any(|entry| entry == key) {
+                list.push(key.to_string());
+            }
+        }
+    }
+}
+
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let cjk_key = load_cjk_fallback(&mut fonts);
     let mut proportional = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -67459,6 +67527,9 @@ fn install_fonts(ctx: &egui::Context) {
         monospace.insert(0, "dejavu-mono".to_owned());
     }
     fonts.families.insert(FontFamily::Monospace, monospace);
+    if let Some(key) = &cjk_key {
+        append_fallback_font(&mut fonts, key);
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -73863,6 +73934,119 @@ mod preview_limit_tests {
 }
 
 #[cfg(test)]
+mod thumbnail_tests {
+    use super::{read_thumbnail_png, THUMB_MAX_PIXELS, THUMB_MAX_SIDE};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A valid, metadata-free 1x1 RGB PNG.
+    const ONE_PIXEL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    struct TestFile(PathBuf);
+
+    impl TestFile {
+        fn new(tag: &str, bytes: &[u8]) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "forcecraft-thumb-{}-{}-{tag}.png",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, bytes).expect("write thumbnail fixture");
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().expect("utf-8 fixture path")
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A signature plus an IHDR chunk is enough for `image_dimensions`; the
+    /// cap checks run before the decoder, so no pixel data is needed here.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn png_below_the_read_cap_loads_with_its_dimensions() {
+        let file = TestFile::new("ok", ONE_PIXEL_PNG);
+        let (bytes, dims) =
+            read_thumbnail_png(file.path(), 8 * 1024 * 1024).expect("a small PNG loads");
+        assert_eq!(dims, (1, 1));
+        assert_eq!(bytes.len(), ONE_PIXEL_PNG.len());
+    }
+
+    #[test]
+    fn oversized_and_unreadable_files_refuse_with_the_reason_the_grid_shows() {
+        let huge = TestFile::new("huge", &vec![0u8; 1024 * 1024 + 1]);
+        let reason = read_thumbnail_png(huge.path(), 1024 * 1024)
+            .expect_err("a MiB cap refuses a file one byte above it");
+        assert_eq!(reason, "image is 1.0 MiB; thumbnails stop at 1 MiB");
+
+        let broken = TestFile::new("broken", b"not a png at all\n");
+        assert_eq!(
+            read_thumbnail_png(broken.path(), 8 * 1024 * 1024)
+                .expect_err("a non-PNG payload is refused"),
+            "the PNG header could not be read"
+        );
+
+        let empty = TestFile::new("empty", &png_header(0, 10));
+        assert_eq!(
+            read_thumbnail_png(empty.path(), 8 * 1024 * 1024)
+                .expect_err("a zero dimension is refused"),
+            "the PNG has an empty size"
+        );
+    }
+
+    #[test]
+    fn side_and_pixel_caps_refuse_before_decoding() {
+        // The header-only fixtures would fail the decoder; receiving the cap
+        // message proves the bound is checked before a decode is attempted.
+        let wide = TestFile::new(
+            "wide",
+            &png_header(THUMB_MAX_SIDE + 1, 1),
+        );
+        assert_eq!(
+            read_thumbnail_png(wide.path(), 8 * 1024 * 1024)
+                .expect_err("a side above the cap is refused"),
+            format!(
+                "image is {}×1; thumbnails stop at {} px per side",
+                THUMB_MAX_SIDE + 1,
+                THUMB_MAX_SIDE
+            )
+        );
+
+        let side = (THUMB_MAX_PIXELS as f64).sqrt().ceil() as u32 + 1;
+        let mega = TestFile::new("mega", &png_header(side, side));
+        let reason = read_thumbnail_png(mega.path(), 8 * 1024 * 1024)
+            .expect_err("an image above the pixel cap is refused");
+        assert!(
+            reason.starts_with(&format!("image is {side}×{side}; thumbnails decode at most ")),
+            "{reason}"
+        );
+        assert!(reason.contains("megapixels"), "{reason}");
+    }
+}
+
+#[cfg(test)]
 mod diff_parse_tests {
     use super::{
         build_diff_view, diff_chunk_index, diff_chunk_step, empty_diff_status,
@@ -77303,6 +77487,57 @@ mod date_display_tests {
             "04/12/2026 19:32:25"
         );
     }
+
+    #[test]
+    fn unloaded_dates_use_the_configured_layout_and_keep_a_blank_marker() {
+        assert_eq!(
+            unloaded_date_text("2026/12/06", display(DateFormat::Iso)),
+            "2026-12-06"
+        );
+        assert_eq!(
+            unloaded_date_text("2026/12/06", display(DateFormat::Us)),
+            "12/06/2026"
+        );
+        assert_eq!(unloaded_date_text("", display(DateFormat::Iso)), "—");
+        assert_eq!(
+            unloaded_date_text("not a date", display(DateFormat::Iso)),
+            "not a date"
+        );
+    }
+}
+
+#[cfg(test)]
+mod font_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn cjk_fallback_is_appended_after_the_latin_faces() {
+        let Some((_path, bytes)) = first_available_font(CJK_FONT_CANDIDATES) else {
+            // A distribution without a CJK font keeps the built-in faces; the
+            // runtime path is then a no-op rather than a failure.
+            return;
+        };
+        assert!(!bytes.is_empty());
+        let mut fonts = egui::FontDefinitions::default();
+        let key = load_cjk_fallback(&mut fonts).expect("the candidate was just read");
+        fonts.families.insert(
+            bold_family(),
+            vec!["noto-sans-bold".to_string(), "noto-sans".to_string()],
+        );
+        append_fallback_font(&mut fonts, &key);
+        for family in [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            bold_family(),
+        ] {
+            let list = fonts.families.get(&family).expect("family is present");
+            assert_eq!(
+                list.last().map(String::as_str),
+                Some(key.as_str()),
+                "fallback must be last in {family:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -77695,6 +77930,18 @@ mod stream_graph_toolbar_tests {
         });
         let _ = ctx.end_pass();
         assert_eq!(clip.expect("canvas painter"), canvas);
+    }
+}
+
+#[cfg(test)]
+mod folder_diff_tests {
+    use super::*;
+
+    #[test]
+    fn moved_pair_labels_use_a_renderable_ascii_arrow() {
+        let label = folder_move_pair_label("left/move.txt", "right/move.txt");
+        assert_eq!(label, "left/move.txt -> right/move.txt");
+        assert!(!label.contains('\u{2192}'));
     }
 }
 
