@@ -723,6 +723,31 @@ fn clamp_spec_window_rect(rect: Rect, bounds: Rect) -> Rect {
     Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(width, height))
 }
 
+/// Screen area whose pointer input is not owned by the menu/toolbar strip or
+/// the bottom log panel. Dialog windows that paint under the log panel keep
+/// their action row visible but the panel receives the clicks, so every
+/// window with a persistent Save/Cancel row is clamped to this rectangle.
+fn interactive_dialog_bounds(
+    ctx: &egui::Context,
+    bottom_height: f32,
+    bottom_open: bool,
+) -> Rect {
+    let mut bounds = ctx.screen_rect().shrink(4.0);
+    bounds.min.y = bounds.min.y.max(ctx.available_rect().min.y + 4.0);
+    if bottom_open {
+        bounds.max.y = (bounds.max.y - bottom_height - 8.0).max(bounds.min.y + 120.0);
+    }
+    bounds
+}
+
+/// Default rectangle for a dialog that has no remembered geometry. The
+/// rectangle is centred on the screen and then clamped into the interactive
+/// area, which also shrinks an over-tall default size so the action row stays
+/// above the log panel.
+fn default_dialog_geometry(ctx: &egui::Context, size: Vec2, bounds: Rect) -> Rect {
+    clamp_spec_window_rect(Rect::from_center_size(ctx.screen_rect().center(), size), bounds)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpecFieldKind {
     Scalar,
@@ -32855,6 +32880,15 @@ impl App {
         }
     }
 
+    /// Index of the Preview tab in the current view's details strip, if it has
+    /// one. A double-click mapped to Preview must select that tab; loading the
+    /// preview content while leaving Details active looked like a no-op.
+    fn preview_detail_tab(&self) -> Option<usize> {
+        self.detail_labels(self.active_tab)
+            .iter()
+            .position(|label| label.starts_with("Preview"))
+    }
+
     fn show_preview_for_current_selection(&mut self) {
         let Some(target) = self.preview_target() else {
             self.status = "Preview is not available for this selection.".to_string();
@@ -32862,6 +32896,9 @@ impl App {
         };
         self.show_details = true;
         self.details_expanded[self.active_tab.index()] = true;
+        if let Some(index) = self.preview_detail_tab() {
+            self.detail_tab = index;
+        }
         let label = target.name.clone();
         self.ensure_preview(&target);
         self.status = format!("Previewing {label}");
@@ -45020,12 +45057,19 @@ impl App {
         );
     }
 
+    /// Row backing the Files details pane. It must use the same sorted and
+    /// filtered list as the table: indexing the unsorted `table_rows` model
+    /// showed a different file whenever the table was sorted.
+    fn file_details_row(&self) -> Option<TableRow> {
+        let rows = self.visible_rows(MainTab::Files);
+        self.selected_row[MainTab::Files.index()]
+            .and_then(|index| rows.get(index).cloned())
+            .or_else(|| rows.first().cloned())
+    }
+
     fn draw_file_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter();
-        let row = self
-            .selected_row[MainTab::Files.index()]
-            .and_then(|index| self.table_rows(MainTab::Files).into_iter().nth(index))
-            .or_else(|| self.table_rows(MainTab::Files).into_iter().next());
+        let row = self.file_details_row();
         let name = row
             .as_ref()
             .and_then(|row| row.cells.first())
@@ -57995,6 +58039,15 @@ impl App {
         } else {
             format!("Pending Changelist: {}", editor.target)
         };
+        // Keep the Save/Cancel row above the bottom log panel; the panel
+        // receives pointer input in the strip it owns even when the dialog
+        // paints over it.
+        let bounds = interactive_dialog_bounds(
+            ctx,
+            self.bottom_height,
+            self.show_log || self.dashboard_open,
+        );
+        let geometry = default_dialog_geometry(ctx, Vec2::new(680.0, 720.0), bounds);
         let mut open = true;
         let mut close = false;
         let mut save = false;
@@ -58007,199 +58060,212 @@ impl App {
 
         egui::Window::new(title)
             .open(&mut open)
-            .default_size([680.0, 720.0])
-            .min_size([540.0, 420.0])
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([
+                540.0_f32.min(bounds.width()),
+                420.0_f32.min(bounds.height()),
+            ])
+            .max_size(bounds.size())
+            .constrain_to(bounds)
             .resizable(true)
             .collapsible(false)
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
-                if editor.loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Loading changelist…");
-                    });
-                }
-                if let Some(error) = &editor.error {
-                    ui.label(RichText::new(error).color(RED));
-                }
-                egui::Grid::new("pending-editor-meta")
-                    .num_columns(2)
-                    .spacing([18.0, 4.0])
+                let body_max = (bounds.height() - 96.0).max(160.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("pending-editor-body")
+                    .max_height(body_max)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let number = if editor.create {
-                            "New".to_string()
-                        } else if editor.target == 0 {
-                            "default".to_string()
-                        } else {
-                            editor.target.to_string()
-                        };
-                        let spec = editor.spec.clone().unwrap_or_default();
-                        let client = if spec.client.is_empty() {
-                            self.client.clone()
-                        } else {
-                            spec.client.clone()
-                        };
-                        let user = if spec.user.is_empty() {
-                            self.user.clone()
-                        } else {
-                            spec.user.clone()
-                        };
-                        let date = if spec.date.is_empty() {
-                            "—".to_string()
-                        } else {
-                            self.display_date(&spec.date)
-                        };
-                        let status = if spec.status.is_empty() {
-                            if editor.target == 0 {
-                                "new".to_string()
-                            } else {
-                                "pending".to_string()
-                            }
-                        } else {
-                            spec.status.clone()
-                        };
-                        ui.label("Changelist:");
-                        ui.label(RichText::new(number).color(ACCENT));
-                        ui.end_row();
-                        ui.label("Workspace:");
-                        ui.label(client);
-                        ui.end_row();
-                        ui.label("User:");
-                        ui.label(user);
-                        ui.end_row();
-                        ui.label("Date:");
-                        ui.label(date);
-                        ui.end_row();
-                        ui.label("Status:");
-                        ui.label(status);
-                        ui.end_row();
-                    });
-                ui.add_space(4.0);
-                ui.label("Description:");
-                ui.add(
-                    egui::TextEdit::multiline(&mut editor.description)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(6.0);
-                ui.separator();
-                let selected = editor.selected_files.len();
-                ui.label(format!(
-                    "Files ({selected} of {} selected):{}",
-                    files.len(),
-                    if editor.create {
-                        "  (empty changelist; move files explicitly)"
-                    } else {
-                        ""
+                    if editor.loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Loading changelist…");
+                        });
                     }
-                ));
-                if !files.is_empty() {
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Select All").clicked() {
-                            editor.selected_files = present.clone();
-                        }
-                        if ui.small_button("Select None").clicked() {
-                            editor.selected_files.clear();
-                        }
-                    });
-                    egui::ScrollArea::vertical()
-                        .id_salt("pending-editor-files")
-                        .max_height(170.0)
-                        .auto_shrink([false, false])
+                    if let Some(error) = &editor.error {
+                        ui.label(RichText::new(error).color(RED));
+                    }
+                    egui::Grid::new("pending-editor-meta")
+                        .num_columns(2)
+                        .spacing([18.0, 4.0])
                         .show(ui, |ui| {
-                            for file in &files {
-                                let mut checked = editor.selected_files.contains(&file.depot);
-                                let label = format!("{}  [{}]", file.depot, file.action);
-                                if ui.checkbox(&mut checked, label).changed() {
-                                    if checked {
-                                        editor.selected_files.insert(file.depot.clone());
-                                    } else {
-                                        editor.selected_files.remove(&file.depot);
+                            let number = if editor.create {
+                                "New".to_string()
+                            } else if editor.target == 0 {
+                                "default".to_string()
+                            } else {
+                                editor.target.to_string()
+                            };
+                            let spec = editor.spec.clone().unwrap_or_default();
+                            let client = if spec.client.is_empty() {
+                                self.client.clone()
+                            } else {
+                                spec.client.clone()
+                            };
+                            let user = if spec.user.is_empty() {
+                                self.user.clone()
+                            } else {
+                                spec.user.clone()
+                            };
+                            let date = if spec.date.is_empty() {
+                                "—".to_string()
+                            } else {
+                                self.display_date(&spec.date)
+                            };
+                            let status = if spec.status.is_empty() {
+                                if editor.target == 0 {
+                                    "new".to_string()
+                                } else {
+                                    "pending".to_string()
+                                }
+                            } else {
+                                spec.status.clone()
+                            };
+                            ui.label("Changelist:");
+                            ui.label(RichText::new(number).color(ACCENT));
+                            ui.end_row();
+                            ui.label("Workspace:");
+                            ui.label(client);
+                            ui.end_row();
+                            ui.label("User:");
+                            ui.label(user);
+                            ui.end_row();
+                            ui.label("Date:");
+                            ui.label(date);
+                            ui.end_row();
+                            ui.label("Status:");
+                            ui.label(status);
+                            ui.end_row();
+                        });
+                    ui.add_space(4.0);
+                    ui.label("Description:");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut editor.description)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    ui.separator();
+                    let selected = editor.selected_files.len();
+                    ui.label(format!(
+                        "Files ({selected} of {} selected):{}",
+                        files.len(),
+                        if editor.create {
+                            "  (empty changelist; move files explicitly)"
+                        } else {
+                            ""
+                        }
+                    ));
+                    if !files.is_empty() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Select All").clicked() {
+                                editor.selected_files = present.clone();
+                            }
+                            if ui.small_button("Select None").clicked() {
+                                editor.selected_files.clear();
+                            }
+                        });
+                        egui::ScrollArea::vertical()
+                            .id_salt("pending-editor-files")
+                            .max_height(170.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for file in &files {
+                                    let mut checked = editor.selected_files.contains(&file.depot);
+                                    let label = format!("{}  [{}]", file.depot, file.action);
+                                    if ui.checkbox(&mut checked, label).changed() {
+                                        if checked {
+                                            editor.selected_files.insert(file.depot.clone());
+                                        } else {
+                                            editor.selected_files.remove(&file.depot);
+                                        }
                                     }
                                 }
+                            });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    idle && editable && !editor.selected_files.is_empty(),
+                                    egui::Button::new("Move to Changelist…"),
+                                )
+                                .clicked()
+                            {
+                                move_files = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    idle
+                                        && editable
+                                        && editor.target > 0
+                                        && !editor.selected_files.is_empty(),
+                                    egui::Button::new("Remove from Changelist (to default)"),
+                                )
+                                .clicked()
+                            {
+                                remove_files = true;
                             }
                         });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                idle && editable && !editor.selected_files.is_empty(),
-                                egui::Button::new("Move to Changelist…"),
-                            )
-                            .clicked()
-                        {
-                            move_files = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                idle
-                                    && editable
-                                    && editor.target > 0
-                                    && !editor.selected_files.is_empty(),
-                                egui::Button::new("Remove from Changelist (to default)"),
-                            )
-                            .clicked()
-                        {
-                            remove_files = true;
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-                ui.separator();
-                ui.label(format!("Jobs ({}):", editor.jobs.len()));
-                if editor.jobs.is_empty() {
-                    ui.label(RichText::new("No jobs fixed by this changelist.").color(TEXT_DIM));
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("pending-editor-jobs")
-                        .max_height(90.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for job in &editor.jobs {
-                                let selected = editor.selected_job.as_deref() == Some(job.as_str());
-                                if ui.selectable_label(selected, job.as_str()).clicked() {
-                                    editor.selected_job = if selected {
-                                        None
-                                    } else {
-                                        Some(job.clone())
-                                    };
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(format!("Jobs ({}):", editor.jobs.len()));
+                    if editor.jobs.is_empty() {
+                        ui.label(RichText::new("No jobs fixed by this changelist.").color(TEXT_DIM));
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("pending-editor-jobs")
+                            .max_height(90.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for job in &editor.jobs {
+                                    let selected = editor.selected_job.as_deref() == Some(job.as_str());
+                                    if ui.selectable_label(selected, job.as_str()).clicked() {
+                                        editor.selected_job = if selected {
+                                            None
+                                        } else {
+                                            Some(job.clone())
+                                        };
+                                    }
                                 }
-                            }
-                        });
-                }
-                let mut job_hint = None;
-                ui.horizontal(|ui| {
-                    ui.label("Job:");
-                    ui.add_sized(
-                        [180.0, 22.0],
-                        egui::TextEdit::singleline(&mut editor.job_input),
-                    );
-                    let attach_error = pending_job_attach_error(&editor, &editor.job_input);
-                    if ui
-                        .add_enabled(
-                            idle && editable && attach_error.is_none(),
-                            egui::Button::new("Add"),
-                        )
-                        .clicked()
-                    {
-                        add_job = true;
+                            });
                     }
-                    let detach_error = pending_job_detach_error(&editor);
-                    if ui
-                        .add_enabled(
-                            idle && editable && detach_error.is_none(),
-                            egui::Button::new("Remove"),
-                        )
-                        .clicked()
-                    {
-                        remove_job = true;
+                    let mut job_hint = None;
+                    ui.horizontal(|ui| {
+                        ui.label("Job:");
+                        ui.add_sized(
+                            [180.0, 22.0],
+                            egui::TextEdit::singleline(&mut editor.job_input),
+                        );
+                        let attach_error = pending_job_attach_error(&editor, &editor.job_input);
+                        if ui
+                            .add_enabled(
+                                idle && editable && attach_error.is_none(),
+                                egui::Button::new("Add"),
+                            )
+                            .clicked()
+                        {
+                            add_job = true;
+                        }
+                        let detach_error = pending_job_detach_error(&editor);
+                        if ui
+                            .add_enabled(
+                                idle && editable && detach_error.is_none(),
+                                egui::Button::new("Remove"),
+                            )
+                            .clicked()
+                        {
+                            remove_job = true;
+                        }
+                        job_hint = attach_error;
+                    });
+                    if let Some(error) = job_hint {
+                        if !editor.job_input.trim().is_empty() {
+                            ui.label(RichText::new(error).color(TEXT_DIM));
+                        }
                     }
-                    job_hint = attach_error;
                 });
-                if let Some(error) = job_hint {
-                    if !editor.job_input.trim().is_empty() {
-                        ui.label(RichText::new(error).color(TEXT_DIM));
-                    }
-                }
                 ui.add_space(8.0);
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -60519,6 +60585,15 @@ impl App {
             state.change.to_string()
         };
         let title = format!("Submit Changelist: {change_label}");
+        // Keep the Save/Submit/Cancel row above the bottom log panel; the
+        // panel receives pointer input in the strip it owns even when the
+        // dialog paints over it.
+        let bounds = interactive_dialog_bounds(
+            ctx,
+            self.bottom_height,
+            self.show_log || self.dashboard_open,
+        );
+        let geometry = default_dialog_geometry(ctx, Vec2::new(720.0, 680.0), bounds);
         let mut open = true;
         let mut do_save = false;
         let mut do_submit = false;
@@ -60526,239 +60601,252 @@ impl App {
 
         egui::Window::new(title)
             .open(&mut open)
-            .default_size([720.0, 680.0])
-            .min_size([560.0, 420.0])
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([
+                560.0_f32.min(bounds.width()),
+                420.0_f32.min(bounds.height()),
+            ])
+            .max_size(bounds.size())
+            .constrain_to(bounds)
             .resizable(true)
             .collapsible(false)
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
-                egui::Grid::new("submit-meta")
-                    .num_columns(2)
-                    .spacing([18.0, 4.0])
+                let body_max = (bounds.height() - 96.0).max(160.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("submit-editor-body")
+                    .max_height(body_max)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label("Changelist:");
-                        ui.label(RichText::new(&change_label).color(ACCENT));
-                        ui.end_row();
-                        ui.label("Client:");
-                        ui.label(state.client.as_str());
-                        ui.end_row();
-                        ui.label("User:");
-                        ui.label(state.user.as_str());
-                        ui.end_row();
-                        if state.change == 0 {
-                            ui.label("Save/Submit:");
-                            ui.label(
-                                RichText::new(
-                                    "a new numbered changelist will be created; default-changelist files move with it, but only included files are submitted",
-                                )
-                                .color(TEXT_DIM),
-                            );
-                            ui.end_row();
-                        }
-                    });
-                if let Some(change) = state.last_submitted {
-                    ui.label(
-                        RichText::new(format!("Change {change} was submitted.")).color(ACCENT),
-                    );
-                }
-                ui.add_space(4.0);
-                ui.label("Description:");
-                ui.add(
-                    egui::TextEdit::multiline(&mut state.description)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY),
-                );
-
-                ui.add_space(6.0);
-                egui::Frame::none()
-                    .fill(BG_ALT)
-                    .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
-                    .inner_margin(egui::Margin::same(8.0))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Validation").strong());
-                        for blocker in &validation.blockers {
-                            ui.label(RichText::new(format!("✖ {blocker}")).color(RED));
-                        }
-                        for warning in &validation.warnings {
-                            ui.label(
-                                RichText::new(format!("! {warning}"))
-                                    .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
-                            );
-                        }
-                        for note in &validation.notes {
-                            ui.label(RichText::new(format!("• {note}")).color(TEXT_DIM));
-                        }
-                    });
-
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new(format!(
-                    "Files ({} of {} included)",
-                    validation.included, validation.total
-                ))
-                .default_open(true)
-                .show(ui, |ui| {
-                    if state.files.is_empty() {
-                        ui.label(
-                            RichText::new("No open files are associated with this changelist.")
-                                .color(TEXT_DIM),
-                        );
-                        return;
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Select All").clicked() {
-                            state.set_all_included(true);
-                        }
-                        if ui.small_button("Select None").clicked() {
-                            state.set_all_included(false);
-                        }
-                    });
-                    egui::ScrollArea::vertical()
-                        .id_salt("submit-files")
-                        .max_height(190.0)
-                        .auto_shrink([false, false])
+                    egui::Grid::new("submit-meta")
+                        .num_columns(2)
+                        .spacing([18.0, 4.0])
                         .show(ui, |ui| {
-                            for file in &mut state.files {
-                                let mut label = format!(
-                                    "{}  [{}]",
-                                    file.depot,
-                                    if file.action.is_empty() {
-                                        "unknown"
-                                    } else {
-                                        file.action.as_str()
-                                    }
+                            ui.label("Changelist:");
+                            ui.label(RichText::new(&change_label).color(ACCENT));
+                            ui.end_row();
+                            ui.label("Client:");
+                            ui.label(state.client.as_str());
+                            ui.end_row();
+                            ui.label("User:");
+                            ui.label(state.user.as_str());
+                            ui.end_row();
+                            if state.change == 0 {
+                                ui.label("Save/Submit:");
+                                ui.label(
+                                    RichText::new(
+                                        "a new numbered changelist will be created; default-changelist files move with it, but only included files are submitted",
+                                    )
+                                    .color(TEXT_DIM),
                                 );
-                                if file.checked {
-                                    if let (Some(head), Some(have)) =
-                                        (file.head_rev, file.have_rev)
-                                    {
-                                        label.push_str(&format!("  head #{head} / have #{have}"));
-                                    }
-                                    if let Some(owner) = file.action_owner.as_ref() {
-                                        if !owner.is_empty() {
-                                            label.push_str(&format!("  opened by {owner}"));
-                                        }
-                                    }
-                                }
-                                if self.submit_sync_state(file) == Some(true) {
-                                    label.push_str("  NOT AT HEAD");
-                                }
-                                ui.checkbox(&mut file.included, label);
+                                ui.end_row();
                             }
                         });
-                });
-
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new(format!("Jobs ({})", state.jobs.len()))
+                    if let Some(change) = state.last_submitted {
+                        ui.label(
+                            RichText::new(format!("Change {change} was submitted.")).color(ACCENT),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.label("Description:");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut state.description)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    );
+    
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(BG_ALT)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+                        .inner_margin(egui::Margin::same(8.0))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Validation").strong());
+                            for blocker in &validation.blockers {
+                                ui.label(RichText::new(format!("✖ {blocker}")).color(RED));
+                            }
+                            for warning in &validation.warnings {
+                                ui.label(
+                                    RichText::new(format!("! {warning}"))
+                                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                );
+                            }
+                            for note in &validation.notes {
+                                ui.label(RichText::new(format!("• {note}")).color(TEXT_DIM));
+                            }
+                        });
+    
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new(format!(
+                        "Files ({} of {} included)",
+                        validation.included, validation.total
+                    ))
                     .default_open(true)
                     .show(ui, |ui| {
-                        if state.loading_jobs {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Loading existing jobs…");
-                            });
-                        }
-                        if state.jobs.is_empty() {
+                        if state.files.is_empty() {
                             ui.label(
-                                RichText::new("No jobs are fixed by this changelist.")
+                                RichText::new("No open files are associated with this changelist.")
                                     .color(TEXT_DIM),
                             );
-                        } else {
-                            let jobs = state.jobs.clone();
-                            for job in jobs {
-                                ui.horizontal(|ui| {
-                                    ui.monospace(job.as_str());
-                                    if ui
-                                        .add_enabled(
-                                            !busy && !state.loading_jobs,
-                                            egui::Button::new("Remove"),
-                                        )
-                                        .clicked()
-                                    {
-                                        state.jobs.retain(|candidate| candidate != &job);
-                                        if state.original_jobs.contains(&job) {
-                                            state.removed_jobs.insert(job.clone());
-                                        }
-                                    }
-                                });
-                            }
+                            return;
                         }
                         ui.horizontal(|ui| {
-                            ui.label("Job:");
-                            ui.add_sized(
-                                [180.0, 22.0],
-                                egui::TextEdit::singleline(&mut state.job_input),
-                            );
-                            if ui
-                                .add_enabled(
-                                    !busy && !state.loading_jobs && !state.job_input.trim().is_empty(),
-                                    egui::Button::new("Add"),
-                                )
-                                .clicked()
-                            {
-                                let job = state.job_input.trim().to_string();
-                                if !submit_job_name_is_valid(&job) {
-                                    state.error = Some(
-                                        "Job names must not contain whitespace.".to_string(),
-                                    );
-                                } else if !state.jobs.contains(&job) {
-                                    state.jobs.push(job.clone());
-                                    state.removed_jobs.remove(&job);
-                                    state.job_input.clear();
-                                    state.error = None;
-                                }
+                            if ui.small_button("Select All").clicked() {
+                                state.set_all_included(true);
+                            }
+                            if ui.small_button("Select None").clicked() {
+                                state.set_all_included(false);
                             }
                         });
-                    });
-
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new("Shelved (0)")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Shelved files are not exposed by the current client core; none are shown or submitted from this window.",
-                            )
-                            .color(TEXT_DIM),
-                        );
-                    });
-
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new("Options")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        egui::ComboBox::from_id_salt("submit-unchanged")
-                            .selected_text(state.unchanged.label())
-                            .show_ui(ui, |ui| {
-                                for option in SubmitUnchanged::ALL {
-                                    ui.selectable_value(
-                                        &mut state.unchanged,
-                                        option,
-                                        option.label(),
+                        egui::ScrollArea::vertical()
+                            .id_salt("submit-files")
+                            .max_height(190.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for file in &mut state.files {
+                                    let mut label = format!(
+                                        "{}  [{}]",
+                                        file.depot,
+                                        if file.action.is_empty() {
+                                            "unknown"
+                                        } else {
+                                            file.action.as_str()
+                                        }
                                     );
+                                    if file.checked {
+                                        if let (Some(head), Some(have)) =
+                                            (file.head_rev, file.have_rev)
+                                        {
+                                            label.push_str(&format!("  head #{head} / have #{have}"));
+                                        }
+                                        if let Some(owner) = file.action_owner.as_ref() {
+                                            if !owner.is_empty() {
+                                                label.push_str(&format!("  opened by {owner}"));
+                                            }
+                                        }
+                                    }
+                                    if self.submit_sync_state(file) == Some(true) {
+                                        label.push_str("  NOT AT HEAD");
+                                    }
+                                    ui.checkbox(&mut file.included, label);
                                 }
                             });
-                        ui.checkbox(
-                            &mut state.keep_open,
-                            "Keep this window open after a successful submit",
-                        );
-                        ui.label(
-                            RichText::new(
-                                "The current client core enforces reopen with submit -r; submitunchanged/revertunchanged/leaveunchanged are shown for parity but are not applied by the server.",
-                            )
-                            .color(TEXT_DIM),
-                        );
                     });
-
-                if let Some(error) = state.error.as_ref() {
+    
                     ui.add_space(4.0);
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .id_salt("submit-error")
-                        .max_height(120.0)
+                    egui::CollapsingHeader::new(format!("Jobs ({})", state.jobs.len()))
+                        .default_open(true)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(error).color(RED));
+                            if state.loading_jobs {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Loading existing jobs…");
+                                });
+                            }
+                            if state.jobs.is_empty() {
+                                ui.label(
+                                    RichText::new("No jobs are fixed by this changelist.")
+                                        .color(TEXT_DIM),
+                                );
+                            } else {
+                                let jobs = state.jobs.clone();
+                                for job in jobs {
+                                    ui.horizontal(|ui| {
+                                        ui.monospace(job.as_str());
+                                        if ui
+                                            .add_enabled(
+                                                !busy && !state.loading_jobs,
+                                                egui::Button::new("Remove"),
+                                            )
+                                            .clicked()
+                                        {
+                                            state.jobs.retain(|candidate| candidate != &job);
+                                            if state.original_jobs.contains(&job) {
+                                                state.removed_jobs.insert(job.clone());
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Job:");
+                                ui.add_sized(
+                                    [180.0, 22.0],
+                                    egui::TextEdit::singleline(&mut state.job_input),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !busy && !state.loading_jobs && !state.job_input.trim().is_empty(),
+                                        egui::Button::new("Add"),
+                                    )
+                                    .clicked()
+                                {
+                                    let job = state.job_input.trim().to_string();
+                                    if !submit_job_name_is_valid(&job) {
+                                        state.error = Some(
+                                            "Job names must not contain whitespace.".to_string(),
+                                        );
+                                    } else if !state.jobs.contains(&job) {
+                                        state.jobs.push(job.clone());
+                                        state.removed_jobs.remove(&job);
+                                        state.job_input.clear();
+                                        state.error = None;
+                                    }
+                                }
+                            });
                         });
-                }
+    
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new("Shelved (0)")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Shelved files are not exposed by the current client core; none are shown or submitted from this window.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        });
+    
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new("Options")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            egui::ComboBox::from_id_salt("submit-unchanged")
+                                .selected_text(state.unchanged.label())
+                                .show_ui(ui, |ui| {
+                                    for option in SubmitUnchanged::ALL {
+                                        ui.selectable_value(
+                                            &mut state.unchanged,
+                                            option,
+                                            option.label(),
+                                        );
+                                    }
+                                });
+                            ui.checkbox(
+                                &mut state.keep_open,
+                                "Keep this window open after a successful submit",
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "The current client core enforces reopen with submit -r; submitunchanged/revertunchanged/leaveunchanged are shown for parity but are not applied by the server.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        });
+    
+                    if let Some(error) = state.error.as_ref() {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt("submit-error")
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(error).color(RED));
+                            });
+                    }
+                });
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -61277,16 +61365,14 @@ impl App {
         // The log panel is drawn below the central area and captures pointer
         // input there even when a spec window paints over it. Clamp the window
         // to the screen area above that panel so its action row stays
-        // reachable. `available_rect` is not used here: after the side panels
-        // it can name only the table strip, which would push the dialog aside.
-        let mut bounds = ctx.screen_rect().shrink(4.0);
-        // Keep dialogs below the menu/toolbar/address strip even though the
-        // side-panel split can make `available_rect` narrower than the screen.
-        bounds.min.y = bounds.min.y.max(ctx.available_rect().min.y + 4.0);
-        if self.show_log || self.dashboard_open {
-            bounds.max.y =
-                (bounds.max.y - self.bottom_height - 8.0).max(bounds.min.y + 120.0);
-        }
+        // reachable. `available_rect` is not used for the horizontal bounds:
+        // after the side panels it can name only the table strip, which would
+        // push the dialog aside.
+        let bounds = interactive_dialog_bounds(
+            ctx,
+            self.bottom_height,
+            self.show_log || self.dashboard_open,
+        );
         let geometry = clamp_spec_window_rect(geometry, bounds);
         if !editor.loading && !editor.saving && !editor.deleting && !editor.advanced {
             let existing = self.existing_spec_names(spec_type);
@@ -73521,6 +73607,83 @@ mod spec_window_geometry_tests {
 
         let oversized = Rect::from_min_size(Pos2::new(-50.0, 400.0), Vec2::new(2000.0, 900.0));
         assert_eq!(clamp_spec_window_rect(oversized, bounds), bounds);
+    }
+
+    #[test]
+    fn pending_dialog_default_geometry_keeps_the_action_row_above_the_log() {
+        // 1500x920 window with the 273 px log panel open: the interactive
+        // area ends above the panel. The pending editor used to default to
+        // 680x720 at y=132, so its Save/Cancel row painted over the panel and
+        // the panel swallowed the clicks.
+        let bounds = Rect::from_min_max(Pos2::new(4.0, 90.0), Pos2::new(1496.0, 690.0));
+        let default = Rect::from_min_size(Pos2::new(816.0, 132.0), Vec2::new(680.0, 720.0));
+        let clamped = clamp_spec_window_rect(default, bounds);
+        assert!(clamped.max.y <= bounds.max.y);
+        assert_eq!(clamped.height(), bounds.height());
+        assert_eq!(clamped.min.y, bounds.min.y);
+    }
+}
+
+#[cfg(test)]
+mod selection_details_tests {
+    use super::*;
+
+    fn entry(depot: &str, rev: u32) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            rev,
+            change: 1,
+            action: "edit".to_string(),
+            kind: "text".to_string(),
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn file_details_follow_the_sorted_visible_rows() {        let _settings = SettingsTestGuard::new("details-sort");
+        let mut app = App::new(egui::Context::default(), None);
+        app.files = vec![entry("//depot/a.txt", 1), entry("//depot/z.txt", 2)];
+        app.pending.clear();
+        app.have.clear();
+        let slot = MainTab::Files.index();
+        app.sort_col[slot] = 0;
+        app.selected_row[slot] = Some(0);
+
+        app.sort_asc[slot] = false;
+        assert_eq!(
+            app.file_details_row()
+                .and_then(|row| row.cells.first().map(|cell| cell.text.clone()))
+                .as_deref(),
+            Some("z.txt"),
+            "descending order puts z.txt at visible index 0; details must use that row"
+        );
+
+        app.sort_asc[slot] = true;
+        assert_eq!(
+            app.file_details_row()
+                .and_then(|row| row.cells.first().map(|cell| cell.text.clone()))
+                .as_deref(),
+            Some("a.txt"),
+            "ascending order puts a.txt at visible index 0"
+        );
+    }
+
+    #[test]
+    fn double_click_preview_selects_the_preview_tab() {
+        let _settings = SettingsTestGuard::new("preview-tab");
+        let mut app = App::new(egui::Context::default(), None);
+        app.files = vec![entry("//depot/a.txt", 1)];
+        app.pending.clear();
+        app.active_tab = MainTab::Files;
+        app.selected_row[MainTab::Files.index()] = Some(0);
+
+        app.show_preview_for_current_selection();
+
+        assert_eq!(app.preview_detail_tab(), Some(2));
+        assert_eq!(
+            app.detail_tab, 2,
+            "a double-click mapped to Preview must show the Preview tab"
+        );
     }
 }
 
