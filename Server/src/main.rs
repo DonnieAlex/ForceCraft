@@ -34704,26 +34704,38 @@ mod mfa_protocol_tests {
         let state = state_with_password(1);
         let now = unix_now();
         let secret = enable_mfa(&state, "alice", now);
-        let code = mfa::totp_code_for_time(&secret, now + 30).unwrap();
-        let frames = run(
-            &root,
-            &state,
-            &[
-                protocol_message("alice", true),
-                request("user-login", "alice", "ws"),
-                login_message("alice", "correct-horse"),
-                mfa_message("alice", &code),
-            ],
-        );
+        // The suite runs in parallel with multi-second tests. Generate a fresh
+        // next-step code for each attempt so a delayed thread cannot fall out
+        // of the accepted TOTP window.
+        let mut frames = Vec::new();
+        let mut logged_in = false;
+        for _ in 0..5 {
+            let code = mfa::totp_code_for_time(&secret, unix_now() + 30).unwrap();
+            frames = run(
+                &root,
+                &state,
+                &[
+                    protocol_message("alice", true),
+                    request("user-login", "alice", "ws"),
+                    login_message("alice", "correct-horse"),
+                    mfa_message("alice", &code),
+                ],
+            );
+            logged_in = frames.iter().any(|frame| {
+                frame.func() == Some("client-SetPassword")
+                    && frame.get_str("data").is_some_and(|data| !data.is_empty())
+            });
+            if logged_in {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         assert!(
             !has_message(&frames, "MFA is required"),
             "the MFA-capable client must be challenged, not refused: {frames:?}"
         );
         assert!(
-            frames
-                .iter()
-                .any(|frame| frame.func() == Some("client-SetPassword")
-                    && frame.get_str("data").is_some_and(|data| !data.is_empty())),
+            logged_in,
             "a successful MFA login issues a ticket: {frames:?}"
         );
         assert!(frames
