@@ -293,9 +293,14 @@ const OPENWITH_BROWSE_NOTE: &str =
 const OPENWITH_OS_ASSOC_REASON: &str =
     "OS file associations cannot be changed by the running app; use Manage Associations for the \
      in-app mapping instead.";
+#[cfg(unix)]
 const OPENWITH_SINGLE_INSTANCE_REASON: &str =
-    "Single-instance reuse is not implemented: this app has no IPC listener, so a second launch \
-     starts a separate process and does not reuse this window.";
+    "Single-instance window reuse is implemented on Unix: a second launch asks the running window \
+     to focus and then exits. Launch paths are not forwarded to the running instance.";
+#[cfg(not(unix))]
+const OPENWITH_SINGLE_INSTANCE_REASON: &str =
+    "Single-instance window reuse is not implemented on this platform; a second launch starts a \
+     separate process.";
 
 const HTML_MAX_BYTES: usize = 256 * 1024;
 const HTML_MAX_LINES: usize = 5_000;
@@ -36755,7 +36760,15 @@ impl App {
                     .to_string(),
             );
         }
+        // Table and tree rows may carry the depot path in both slots. Treat a
+        // `//` value as the depot so a synced row resolves through the mapped
+        // local file instead of being rejected as "depot-only".
         let workspace = menu.workspace_path.trim();
+        let workspace = if workspace.starts_with("//") {
+            ""
+        } else {
+            workspace
+        };
         if workspace.is_empty() {
             let depot = menu.depot_path.trim();
             if !depot.is_empty() {
@@ -37058,13 +37071,33 @@ impl App {
         }
     }
 
+    /// Resolve a depot or workspace path for an OS launch. The `have` listing
+    /// is authoritative for synced files and is available before a client
+    /// spec is loaded; the mapped view is the fallback for paths it does not
+    /// report. A path is never guessed: an unmapped depot path stays `None`.
+    fn open_local_target(&self, path: &str) -> Option<String> {
+        let path = path.trim();
+        if path.starts_with("//") {
+            if let Some(local) = self.have_local.get(path) {
+                return Some(local.clone());
+            }
+        }
+        self.local_path_for(path)
+    }
+
     fn open_external(&mut self, path: &str) {
-        let Some(local) = self.local_path_for(path) else {
-            self.status = format!("File is not in this workspace: {path}");
+        let Some(local) = self.open_local_target(path) else {
+            let message = format!(
+                "File is not available locally: {path}. Sync it or check the workspace mapping."
+            );
+            self.push(format!("open: {message}"), true);
+            self.status = message;
             return;
         };
         if !std::path::Path::new(&local).is_file() {
-            self.status = format!("File is not available locally: {local}");
+            let message = format!("File is not available locally: {local}");
+            self.push(format!("open: {message}"), true);
+            self.status = message;
             return;
         }
         let path = local.as_str();
@@ -37081,7 +37114,11 @@ impl App {
         let result = std::process::Command::new("xdg-open").arg(path).spawn();
         match result {
             Ok(_) => self.status = format!("Opened {path}"),
-            Err(error) => self.status = format!("Could not open {path}: {error}"),
+            Err(error) => {
+                let message = format!("Could not open {path}: {error}");
+                self.push(format!("open: {message}"), true);
+                self.status = message;
+            }
         }
     }
 
@@ -54919,15 +54956,19 @@ impl App {
         } else {
             path.to_string()
         };
-        let Some(local) = self.local_path_for(&requested) else {
-            self.status = format!(
-                "File is not in this workspace: {requested}. Sync it or select a workspace with a local root."
+        let Some(local) = self.open_local_target(&requested) else {
+            let message = format!(
+                "File is not available locally: {requested}. Sync it or select a workspace with a local root."
             );
+            self.push(format!("show in file browser: {message}"), true);
+            self.status = message;
             return;
         };
         let target = std::path::Path::new(&local);
         if !target.exists() {
-            self.status = format!("File is not available locally: {local}");
+            let message = format!("File is not available locally: {local}");
+            self.push(format!("show in file browser: {message}"), true);
+            self.status = message;
             return;
         }
         let directory = if target.is_dir() {
@@ -54945,7 +54986,11 @@ impl App {
         let result = std::process::Command::new("xdg-open").arg(&directory).spawn();
         match result {
             Ok(_) => self.status = format!("Opened {}", directory.display()),
-            Err(error) => self.status = format!("Could not open file browser: {error}"),
+            Err(error) => {
+                let message = format!("Could not open file browser: {error}");
+                self.push(format!("show in file browser: {message}"), true);
+                self.status = message;
+            }
         }
     }
 
@@ -77640,5 +77685,101 @@ mod job_view_layout_tests {
             content <= area,
             "content needs {content}px but the expanded Jobs filter area is {area}px"
         );
+    }
+}
+
+#[cfg(test)]
+mod os_integration_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    #[test]
+    fn depot_open_uses_the_have_listing_before_a_client_spec_loads() {
+        let (mut app, _settings) = test_app("os-open-have");
+        app.client_view.clear();
+        app.have_local.insert(
+            "//depot/src/note.txt".to_string(),
+            "/tmp/forcecraft-os-open/note.txt".to_string(),
+        );
+        assert_eq!(
+            app.open_local_target("//depot/src/note.txt").as_deref(),
+            Some("/tmp/forcecraft-os-open/note.txt")
+        );
+        // An unmapped depot path stays unresolved instead of guessing a local
+        // path; the caller reports it instead of launching the wrong file.
+        assert_eq!(app.open_local_target("//depot/src/other.txt"), None);
+    }
+
+    #[test]
+    fn file_row_context_menu_resolves_open_with_from_the_depot_slot() {
+        let (mut app, _settings) = test_app("os-openwith-menu");
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-openwith-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"open with\n").expect("temp file");
+        app.client_view.clear();
+        app.have_local.insert(
+            "//depot/src/note.txt".to_string(),
+            file.display().to_string(),
+        );
+        let menu = CtxMenu {
+            pos: Pos2::ZERO,
+            kind: CtxKind::FileRow,
+            target: String::new(),
+            name: "note.txt".to_string(),
+            workspace_path: "//depot/src/note.txt".to_string(),
+            depot_path: "//depot/src/note.txt".to_string(),
+            tracked: true,
+            paths: vec!["//depot/src/note.txt".to_string()],
+            change: None,
+            submenu: Vec::new(),
+        };
+        let target = app
+            .openwith_target_from_menu(&menu)
+            .expect("synced file row resolves");
+        assert_eq!(target.local, file.display().to_string());
+        assert!(target.is_file);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_socket_delivers_focus_and_reports_a_stale_socket() {
+        let path = std::env::temp_dir().join(format!(
+            "forcecraft-instance-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let rx = start_instance_listener(path.clone()).expect("instance listener");
+        assert!(notify_existing_instance(&path));
+        let message = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("focus message");
+        assert_eq!(message, "focus");
+        std::fs::remove_file(&path).expect("remove socket");
+        assert!(!notify_existing_instance(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_instance_note_describes_the_implemented_focus_reuse() {
+        assert!(OPENWITH_SINGLE_INSTANCE_REASON.contains("implemented"));
+        assert!(OPENWITH_SINGLE_INSTANCE_REASON.contains("focus"));
+        assert!(!OPENWITH_SINGLE_INSTANCE_REASON.contains("not implemented"));
     }
 }
