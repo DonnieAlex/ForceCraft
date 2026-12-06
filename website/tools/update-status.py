@@ -62,9 +62,9 @@ DEFAULT_DETAIL = {
     ),
     "metadata": "M0–M7 done. M8 is partial: 10M accepted, parity rerun outstanding.",
     "p2": (
-        "Unblocked P2 rows are being live-verified. DVCS, administration, theme "
-        "palette, search/review and update services remain blocked on missing "
-        "core features."
+        "All P2 rows are closed: supported surfaces are live-verified, and "
+        "unsupported ones are explicit. Clone/fetch/push, hosted search/review "
+        "and OS association registration remain intentionally unsupported or partial."
     ),
 }
 
