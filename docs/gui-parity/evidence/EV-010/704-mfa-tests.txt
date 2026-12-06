@@ -1,0 +1,45 @@
+MFA and charset focused checks (issue #197)
+date: 2026-12-06T20:24:22Z
+head: ceafaaaf8d105914e8cd791f1e025087cefa8e13
+
+$ cargo test -p forcecraft-gui
+test mfa_tests::an_unsupported_client_refusal_is_recognised_as_an_mfa_failure ... ok
+test mfa_tests::mfa_code_shape_accepts_totp_and_recovery_values ... ok
+test mfa_tests::mfa_prompt_cancel_answers_cancelled_and_clears_the_code ... ok
+test mfa_tests::gui_mfa_hook_round_trips_through_the_event_channel ... ok
+test mfa_tests::mfa_prompt_rejects_a_missing_code_without_answering_the_worker ... ok
+test mfa_tests::mfa_prompt_submits_a_valid_code_once_and_clears_it ... ok
+test mfa_tests::mfa_wrong_code_moves_to_a_retry_state_and_keeps_the_refusal ... ok
+test mfa_tests::charset_and_mfa_management_controls_state_the_exact_limits ... ok
+test result: ok. 264 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.94s
+
+$ cargo test -p forcecraft-client
+     Running unittests src/lib.rs (target/debug/build/forcecraft-client/27c943aba5300dc3/out/forcecraft_client-27c943aba5300dc3)
+test session::tests::a_missing_mfa_code_is_rejected_before_any_reply_is_sent ... ok
+test session::tests::mfa_prompt_hook_is_advertised_answered_and_not_the_saved_password ... ok
+test result: ok. 98 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.51s
+     Running unittests src/main.rs (target/debug/build/forcecraft-client/984ed9d693f3cd5c/out/fcc-984ed9d693f3cd5c)
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/bin/fccload.rs (target/debug/build/forcecraft-client/81b29733e5c8af78/out/fccload-81b29733e5c8af78)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests forcecraft_client
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+$ cargo check -p forcecraft-gui
+    Checking forcecraft-gui v0.1.0 (/home/alessio/OpenCodeProjects/p4d/fc-wt-197/Gui)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.47s
+
+Focused GUI tests:
+  mfa_tests::mfa_code_shape_accepts_totp_and_recovery_values
+  mfa_tests::mfa_prompt_submits_a_valid_code_once_and_clears_it
+  mfa_tests::mfa_prompt_rejects_a_missing_code_without_answering_the_worker
+  mfa_tests::mfa_prompt_cancel_answers_cancelled_and_clears_the_code
+  mfa_tests::mfa_wrong_code_moves_to_a_retry_state_and_keeps_the_refusal
+  mfa_tests::an_unsupported_client_refusal_is_recognised_as_an_mfa_failure
+  mfa_tests::gui_mfa_hook_round_trips_through_the_event_channel
+  mfa_tests::charset_and_mfa_management_controls_state_the_exact_limits
+
+Focused client tests:
+  mfa_prompt_hook_is_advertised_answered_and_not_the_saved_password
+  a_missing_mfa_code_is_rejected_before_any_reply_is_sent
+  the_documented_unsupported_client_refusal_is_surfaced

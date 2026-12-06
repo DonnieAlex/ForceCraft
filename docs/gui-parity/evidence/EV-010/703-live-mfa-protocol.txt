@@ -1,0 +1,53 @@
+Live GUI MFA protocol trace (issue #197)
+Date: 2026-12-06
+
+Path: forcecraft-gui -> loopback protocol proxy 127.0.0.1:19767 -> server
+      127.0.0.1:19766. The proxy decoded each frame and wrote every `data`
+      field as `<redacted>`, so no password, code or ticket appears here.
+
+The GUI ran with FORCECRAFT_GUI_LOGIN=1 and the acceptance-only
+FORCECRAFT_GUI_MFA_ACTION=wrong-retry hook. The hook submitted a deliberately
+wrong code on the first prompt, waited for the failed-login backoff, then used
+Retry Login with a one-time recovery code.
+
+Attempt 1 (wrong code)
+----------------------
+C->S  func=protocol ... mfa=1 ...
+S->C  func=protocol ... mfa=1 ...
+C->S  func=user-login user=accept client=accept-ws
+S->C  func=client-Prompt confirm=dm-Login fmt0="Enter password: "
+C->S  func=dm-Login data=<redacted>
+S->C  func=client-Prompt confirm=dm-Mfa fmt0="Enter MFA code: "
+C->S  func=dm-Mfa data=<redacted>
+S->C  func=client-Message code0=819997174
+      fmt0="MFA code invalid or expired."
+S->C  func=release
+C->S  func=release2
+
+Retry (new connection, same saved connection)
+---------------------------------------------
+C->S  func=protocol ... mfa=1 ...
+S->C  func=protocol ... mfa=1 ...
+C->S  func=user-login user=accept client=accept-ws
+S->C  func=client-Prompt confirm=dm-Login fmt0="Enter password: "
+C->S  func=dm-Login data=<redacted>
+S->C  func=client-Prompt confirm=dm-Mfa fmt0="Enter MFA code: "
+C->S  func=dm-Mfa data=<redacted>
+S->C  func=client-SetPassword data=<redacted> data2=login
+S->C  func=client-Crypto ... confirm=crypto ...
+S->C  func=client-Message code0=285220165
+      fmt0="User %user% logged in."
+S->C  func=release
+C->S  func=release2
+
+Additional six-digit/replay check (same client core, CLI surface)
+-----------------------------------------------------------------
+$ fcc login                                  # current 6-digit TOTP
+User accept logged in.
+$ fcc login                                  # same code again
+That MFA code was already used. Wait for the next code.
+
+The prompt carries the server's `mangle` field for form compatibility. The
+client session now skips password mangling for `dm-Mfa` and sends the code as a
+plain value; before that fix, both TOTP and recovery codes were mangled and
+rejected. The GUI does not log or persist any `data` value.

@@ -52,29 +52,30 @@ All project text calls the vendor implementation “reference software/client/se
 
 Those strings are isolated (for example `Server/src/spec_help.rs`) and marked compatibility-only. They must never be used for ForceCraft branding, UI labels, marketing or docs prose.
 
-### Status snapshot (last refreshed 2026-12-06, issue #289)
+### Status snapshot (last refreshed 2026-12-06, issue #197)
 
 Last refreshed 2026-12-06 against merged `origin/master`. The numbered EV-010
-set is complete at 695 records, contiguous 1–695 (issue #303 added 615–620,
+set is complete at 705 records, contiguous 1–705 (issue #303 added 615–620,
 issue #288 added 621–630, issue #302 added 631–640, issue #166 added 641–650,
 issue #304 added 651–655, issue #289 added 656–665, issue #291 added 666–675,
-issue #290 added 676–685 and issue #192 added 686–695). The workspace test list
-on this branch is 832 tests (server 457 = 191 lib + 266 bin; client 119 = 95
-lib + 24 fcc; GUI 256) across nine unit targets plus two doc-test targets with
+issue #290 added 676–685, issue #192 added 686–695 and issue #197 added
+696–705). The workspace test list on this branch is 843 tests (server 457 =
+191 lib + 266 bin; client 122 = 98 lib + 24 fcc; GUI 264) across nine unit
+targets plus two doc-test targets with
 no doc tests. Parity was not re-run for this refresh: client 69/69 and server
 81/81 remain the last recorded matrix results.
 
 | Area | Implemented | Deferred/blocked | Notes |
 |---|---:|---:|---|
 | P0 | 19 / 19 | 0 | All 19 rows, including P0-0.1–P0-0.5, have live acceptance records; P0-0.3 is verified by EV-010 155–158. Residual sub-items remain `[PENDING]`: P0-5 global shelf, P0-10 sync/submit cancellation, P0-14 optional columns. |
-| P1 | 17 / 17 | 0 | P1-1 through P1-17 are live-verified. Explicit core gaps remain: P1-3 syntax highlighting/audio-video, P1-7 charset/MFA, P1-15 Get Revision, P1-17 MOTD. |
+| P1 | 17 / 17 | 0 | P1-1 through P1-17 are live-verified. Explicit core gaps remain: P1-3 syntax highlighting/audio-video, P1-7 charset (MFA now handled), P1-15 Get Revision, P1-17 MOTD. |
 | P2 | 3 full + 8 partial | 2 blocked | Full: P2-1, P2-6 (read-only native panel; writes stay CLI-only), P2-11. Partial: P2-2, P2-3, P2-4, P2-7 (theme and view/dialog/diff/TLV palette re-verified; icon scaling, font pickers and item counts `[PENDING]`, #290), P2-9, P2-10 (policy verified under decision 0002; update/analytics/MOTD `[PENDING]`), P2-12, P2-13. Blocked: P2-5 DVCS (#288; supported subset live-verified 2026-12-06 and recorded by #303; clone/fetch/push remain unsupported), P2-8 hosted search/review (#291/#304; decision 0003 keeps local Find File and CLI `grep` as the supported search paths, with the service controls disabled and no endpoint). |
 
 The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (695 numbered evidence items, contiguous 1–695). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this branch: 832 (server 457 = 191 lib + 266 bin; client 119 = 95 lib + 24 fcc; GUI 256), nine unit targets plus two empty doc-test targets.
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (705 numbered evidence items, contiguous 1–705). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this branch: 843 (server 457 = 191 lib + 266 bin; client 122 = 98 lib + 24 fcc; GUI 264), nine unit targets plus two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 
@@ -204,7 +205,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P1-4 | B | Groups, Remote Mappings, Repos, Git References views with basic actions | Verified (live, 2026-12-04) | unassigned (B) | Each view lists live server data and its primary create/edit/delete/sync action works. | EV-010 `358-gui-groups-empty.png`–`367-gui-remotes-gitrefs-unsupported.png`; EV-001 §10 P1-4; EV-001 §4 | `views/secondary.rs`, `data/parsers.rs`; now `main.rs:5502` | P0-14 |
 | P1-5 | C | Generic spec editor for Label, Job, Branch, Stream, Depot, User, Group | Done (live verified) | unassigned (C) | Create/edit one spec of each type; validation errors appear inline; save round-trips. | EV-001 §10 P1-5; EV-001 §5 specs; EV-010 368-377 | `workflows/specs.rs` | P0-7 |
 | P1-6 | C | Stream actions: create/edit/delete, copy/merge spec, populate, sparse/task, unload/reload, resolve | Done (live verified; CLI parity 2026-12-06) | unassigned (C) | Create a child stream, populate it, unload/reload it from the UI, and get the same server spec as the CLI. | EV-001 §10 P1-6; EV-010 378-387, 600-607 | `workflows/specs.rs`, `workflows/streams.rs` | P1-5 |
-| P1-7 | C | Connection manager: recent/favourite connections, environment, charset, password change, reconnect, MFA | Verified (live, 2026-12-04; charset/MFA core gaps) | unassigned (C) | Reconnect after a dropped session; switch charset; open a favourite connection. | EV-001 §10 P1-7; EV-002 `connection_dialog`; EV-010 `388`-`397` | `workflows/connection.rs`; now `main.rs:7930` | P0-1 |
+| P1-7 | C | Connection manager: recent/favourite connections, environment, charset, password change, reconnect, MFA | Verified (live, 2026-12-06; MFA login handled, charset fixed UTF-8) | unassigned (C) | Reconnect after a dropped session; answer the MFA challenge; open a favourite connection. | EV-001 §10 P1-7; EV-002 `connection_dialog`; EV-010 `388`-`397`, `696`-`705` | `workflows/connection.rs`; now `main.rs:7930` | P0-1 |
 | P1-8 | A | Multi-window/docking: tear off tabs/views, dock/undock, Window-menu registry | Done (live verified 2026-12-04) | unassigned (A) | Tear Pending into its own window, dock it back, see both in the Window menu. | EV-001 §10 P1-8; EV-002 `tear_off`; EV-010 `398`-`407` | `state/windows.rs`, `shell/tabs_ui.rs` | P0-12 |
 | P1-9 | A | Bookmarks and Go To: add/manage bookmarks, jump by form name | Verified (live, 2026-12-04) | unassigned (A) | Add a bookmark, restart, navigate to it; Go To opens a named spec. | EV-001 §10 P1-9; EV-010 `408-add-bookmark-dialog.png`–`417-bookmarks-goto-live.txt` | `state/bookmarks.rs`, `shell/address.rs`; now `main.rs:53905`, `main.rs:54611` | P0-1 |
 | P1-10 | C | Custom tools and HTML surface: tools manager, context inclusion, HTML tabs/windows/actions/alerts, import/export | Done (live verified 2026-12-04) | unassigned (C) | Add a terminal custom tool in the file context menu; add an HTML tab. | EV-010 `418-gui-custom-tools-manager.png`–`427-gui-html-subset-help.png`; EV-001 §10 P1-10 | `workflows/custom_tools.rs` | P0-13 |
@@ -228,7 +229,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P2-6 | C | Native administration panel: server info, quotas, protections, users, groups, triggers and configuration, read-only with copyable diagnostics; no reference admin tool is launched | Verified (live, 2026-12-06; read-only; writes stay CLI-only) | unassigned (C) | Tools > Administration opens the native panel on the active server; each section matches its CLI read; unavailable writes state their reason. | EV-010 656-665; EV-001 §10 P2-6 | `main.rs:AdminPanel`, `main.rs:admin_dialog`, `main.rs:fetch_admin_section` | P1-7 |
 | P2-7 | A | Theming parity: Light/Dark/system, icon scaling, app/content/log fonts, item counts | Verified (live, 2026-12-06; main views, details, dialogs, Diff/TLV accents, selection and accessibility contrast re-checked; icon scaling, font pickers and item-count toggle [PENDING]; #290/#192) | unassigned (A) | Switch theme and icon scale without unexpected restart surprises. | EV-001 §10 P2-7; EV-010 `588`–`597`, `676`–`685`, `686`–`695`, `live-gui-theme.txt`, `685-live-gui-theme.txt`; EV-002 `configure_style`, Display prefs | `theme.rs`, `workflows/preferences.rs`; now `main.rs:apply_theme`, `main.rs:configure_style`, `main.rs:pref_display_page`, `main.rs:paint_focus_ring` | P0-1 |
 | P2-8 | C | reference search and code review service/Code Review: engine chooser, review actions, status links | Blocked for the hosted service (no index or review endpoint; #291, #304); the local subset was re-verified live on 2026-12-06. Local Find File and CLI `grep` are supported; the desktop text view and every review action remain `[PENDING]`; decision 0003. | unassigned (C) | Hosted: search indexed content; open/add a changelist to a review from the UI. Local subset: Find File returns live rows, `fcc grep` returns content matches, and service/review controls are disabled with a reason and send nothing. | EV-001 §10 P2-8; EV-010 `651-gui-find-boundary.png`–`655-search-review-boundary.txt`, `666-gui-find-boundary.png`–`675-live-search-review-summary.txt` | `main.rs:search_dialog`, `main.rs:menu_defs`; `Client/src/main.rs:command_func`; decision 0003 | P1-14 |
-| P2-9 | A | Localisation/encoding/date-time parity: language, charset propagation, server/local time, date formats | Verified (live, 2026-12-06; language/charset [PENDING]) | unassigned (A) | Switch date format and time zone; dates render consistently in all views; non-ASCII server text stays readable; unsupported language/charset controls are explicit. | EV-010 `538-gui-display-preferences.png`–`547-live-localisation.txt`; EV-001 §10 P2-9; EV-002 `display_date`, Display prefs | `state/locale.rs`, `theme.rs`; now `main.rs:display_date`, `main.rs:install_fonts` | P0-1 |
+| P2-9 | A | Localisation/encoding/date-time parity: language, charset propagation, server/local time, date formats | Verified (live, 2026-12-06; language/charset controlled limits) | unassigned (A) | Switch date format and time zone; dates render consistently in all views; non-ASCII server text stays readable; unsupported language/charset controls are explicit. | EV-010 `538-gui-display-preferences.png`–`547-live-localisation.txt`, `700`; EV-001 §10 P2-9; EV-002 `display_date`, Display prefs | `state/locale.rs`, `theme.rs`; now `main.rs:display_date`, `main.rs:install_fonts` | P0-1 |
 | P2-10 | A | Update check and analytics toggles with MOTD persistence | Verified (live, 2026-12-06 under decision 0002); update check/version cap, analytics and MOTD [PENDING]; #293 | unassigned (A) | Controls are off by default and disabled with visible reasons; Check for Updates states that no service exists and contacts nothing; What's New stays local. | EV-010 578-587; EV-001 §10 P2-10; decision 0002 | `state/updates.rs`; now `main.rs:update_policy_rows`, `main.rs:pref_connections_page` | P1-17 |
 | P2-11 † | A | Help surface: System Info, Debugging Info, What's New, help links | Done (fully verified 2026-12-06) | unassigned (A) | Help menu opens System Info and Debugging Info with copyable diagnostics. | EV-001 §3.1 Help; EV-010 548-557 | `workflows/help.rs`; now `main.rs:8614` | P1-17 |
 | P2-12 † | A | OS integration: Open With, file associations, launch paths, single-instance window reuse | Verified (live 2026-12-06; OS registration/packaging explicitly not provided, launch-path forwarding [PENDING]) | unassigned (A) | Open With launches the chosen app; a second launch focuses the running window on Unix or starts a new process elsewhere; launch paths are not accepted. | EV-001 §3.1 File; EV-002 `open_external`; EV-010 `558`–`567`; `docs/os-integration.md` | `shell/os_integration.rs`; now `main.rs:open_local_target`, `main.rs:openwith_target_from_menu`, `main.rs:main`, `main.rs:instance_socket_path` | P1-8 |
@@ -443,3 +444,19 @@ had no prioritised row, or to current source that contradicts the roadmap's
   accent/warning/added-diff ink were retuned to clear 4.5:1; focus rings clear
   3:1. Seven `a11y_tests` added; `cargo test -p forcecraft-gui` 256 passed.
   A live screen-reader/AT-SPI client was not run. Evidence EV-010 686–695.
+
+- 2026-12-06: GUI MFA login and charset limits handled (issue #197). A login
+  challenged with `dm-Mfa` opens an in-window 6-digit/recovery prompt and
+  submits the code through the shared client session; a wrong or replayed code
+  shows the server reason with Retry Login and Cancel, Retry starts a fresh
+  login, and a deliberate Cancel is reported as cancellation rather than a
+  command error. The code is held in memory only and is never written to
+  settings or the log. The GUI advertises `mfa=1` exactly as the CLI does, and
+  the documented unsupported-client refusal is surfaced instead of skipped.
+  The run found and fixed a core defect: the `dm-Mfa` prompt carries the
+  password `mangle` field, and the session mangled the one-time code, so every
+  TOTP and recovery code was rejected; the session now skips mangling for
+  `dm-Mfa`. Charset stays fixed to UTF-8 with the controls disabled and the
+  exact reason, and MFA enrollment remains CLI-only (`fcc mfa ...`). Eight
+  `mfa_tests` and three session tests added; GUI suite 264 passed, client
+  98+24 passed. Evidence EV-010 696–705.

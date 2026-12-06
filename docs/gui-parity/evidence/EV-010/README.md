@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 695 numbered records, contiguous 1–695, and every
+Index status (2026-12-06): 705 numbered records, contiguous 1–705, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
@@ -17,7 +17,8 @@ acceptance records 641–650; issue #304 added the local search and
 review-service boundary records 651–655; issue #289 added the administration
 re-verification records 656–665; issue #291 added the search and review
 re-verification records 666–675; issue #290 added the theme re-verification
-records 676–685; issue #192 added the GUI accessibility records 686–695.
+records 676–685; issue #192 added the GUI accessibility records 686–695; issue
+#197 added the GUI MFA and charset records 696–705.
 
 ## Environment
 
@@ -1825,3 +1826,35 @@ silent Tab stops. The dark header gradient, muted/log text, accent, error and
 removed-diff ink and the light dim/muted/accent/warning/added-diff ink were
 retuned to clear 4.5:1. Residual: no live screen-reader/AT-SPI client was run,
 and only Linux X11/Xwayland was exercised.
+
+## GUI MFA challenge and charset limits (issue #197, 2026-12-06)
+
+A live run of the connection login against a disposable ForceCraft server with
+`security=1`, an `accept` account with confirmed TOTP MFA, and a real
+`accept-ws` workspace. The GUI ran from this worktree on a private nested
+`kwin_wayland` Xwayland display :2 at 1600x1000 with isolated settings, socket
+and ticket files. The acceptance-only `FORCECRAFT_GUI_LOGIN` hook started the
+explicit login and `FORCECRAFT_GUI_MFA_ACTION` drove the prompt; the built-in
+PPM hook captured each frame. A loopback protocol proxy decoded the live
+frames for 703 and redacted every `data` value.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`696-gui-mfa-prompt.png`](696-gui-mfa-prompt.png) | #197 | Login reaches `client-Prompt confirm=dm-Mfa`; the Multi-Factor Authentication window shows the server prompt, a code field, Continue and Cancel, and states that the code stays in memory and never enters settings or the log. |
+| [`697-gui-mfa-wrong-code.png`](697-gui-mfa-wrong-code.png) | #197 | A wrong code returns "MFA code invalid or expired."; the dialog keeps that exact reason and offers Retry Login and Cancel. No ticket is issued. |
+| [`698-gui-mfa-retry-success.png`](698-gui-mfa-retry-success.png) | #197 | Retry Login starts a new login and a one-time recovery code is accepted; the log shows "User accept logged in." and the status is connected. The earlier failure remains in the log. |
+| [`699-gui-mfa-cancel.png`](699-gui-mfa-cancel.png) | #197 | Cancel answers the pending worker with the core cancellation, logs "fcc: Operation cancelled" and shows the "MFA login cancelled" notice without counting it as a command error. The connection fields stay available. |
+| [`700-gui-charset-disabled.png`](700-gui-charset-disabled.png) | #197 | Preferences > Display keeps both charset controls disabled and states that the core is fixed to UTF-8 and the GUI cannot propagate an override. |
+| [`701-gui-mfa-management-disabled.png`](701-gui-mfa-management-disabled.png) | #197 | Connection menu: Choose Character Encoding... and Multi-Factor Authentication... are visibly disabled; login MFA works while account enrollment stays CLI-only. |
+| [`702-gui-environment-mfa-charset.png`](702-gui-environment-mfa-charset.png) | #197 | Connection Environment shows UTF-8 (wire charset=1) from the fixed core, and MFA as prompted during login with enrollment CLI-only; passwords and codes are not displayed. |
+| [`703-live-mfa-protocol.txt`](703-live-mfa-protocol.txt) | #197 | Proxy trace: `mfa=1` in greeting and echo, wrong `dm-Mfa` answer, 819997174, retry `dm-Mfa`, client-SetPassword/client-Crypto, logged in; a six-digit TOTP login succeeds and a replay is refused. All `data` values redacted. |
+| [`704-mfa-tests.txt`](704-mfa-tests.txt) | #197 | Eight focused GUI MFA/charset tests, three focused client session tests, the full GUI suite (264 passed), the client suite (98+24 passed) and `cargo check`. |
+| [`705-live-gui-mfa.txt`](705-live-gui-mfa.txt) | #197 | Build hashes, display/settings isolation, seed, per-record observations, the mangling defect and fix, tests and residual. |
+
+The run found one real core defect: the server includes the password `mangle`
+field on the `dm-Mfa` prompt, and the session mangled the one-time code as if
+it were a password, rejecting every TOTP and recovery code. The session now
+skips mangling for `dm-Mfa`; the new session test places a mangle seed on the
+prompt and asserts the code arrives unchanged. The charset stays fixed UTF-8
+with the control disabled and the exact reason; MFA enrollment remains
+CLI-only and no working override is claimed.

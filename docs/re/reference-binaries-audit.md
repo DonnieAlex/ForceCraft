@@ -111,7 +111,7 @@ runtime or decompiler work.
    mapping (see `docs/server-ldap.md`) but no SASL stack. A separate local TOTP
    gate is implemented for password/ticket login (see `docs/server-mfa.md`);
    that is a ForceCraft extension and does not claim reference directory-MFA
-   parity. The GUI MFA dialog still reports the core gap.
+   parity. The desktop client answers the same `dm-Mfa` challenge in-window.
 3. **CRL is now covered; OCSP is not.** Reference strings contain both names.
    ForceCraft implements a local, fail-closed CRL check for client certificates
    and upstream proxy/broker TLS, and explicitly does not claim OCSP. CRL

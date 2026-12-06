@@ -34,6 +34,14 @@ set, and must never be used as product features:
   path once the history loads.
 - Existing `FORCECRAFT_GUI_TAB`, `_LEFT`, `_DIALOG`, `_MENU`, `_CONTEXT`,
   `_DETAILS`, `_ACTIVITY`, `_PREF_PAGE` open views/dialogs for capture.
+- `FORCECRAFT_GUI_LOGIN=1` starts the explicit `user-login` flow instead of
+  the initial workspace load, so a capture can show the MFA prompt without a
+  prior unauthenticated command. `FORCECRAFT_GUI_MFA_ACTION=submit|cancel|
+  wrong-retry` acts on the first MFA prompt; `submit` and the second half of
+  `wrong-retry` read the one-time value from `FORCECRAFT_GUI_MFA_CODE`. The
+  value is acceptance-only, is never saved to settings and is never logged.
+- `FORCECRAFT_GUI_DIALOG=environment` opens the Connection Environment dialog
+  for capture.
 
 ## 1. Non-negotiables
 
