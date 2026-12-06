@@ -69708,11 +69708,37 @@ impl eframe::App for App {
                 self.handle_dropped_files(dropped);
             }
         }
+        // Development/acceptance hook: report when the initial load and any
+        // acceptance-hook selection have settled. A caller can wait for this
+        // marker instead of guessing a frame count. Inert unless
+        // FORCECRAFT_GUI_READY_FILE names a path.
+        let capture_ready = self.started && self.busy.is_none() && self.queued.is_empty();
+        static READY_STREAK: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        static READY_WRITTEN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if capture_ready {
+            READY_STREAK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            READY_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        let ready_for_capture = capture_ready
+            && READY_STREAK.load(std::sync::atomic::Ordering::Relaxed) >= 3;
+        if let Ok(ready_path) = std::env::var("FORCECRAFT_GUI_READY_FILE") {
+            if ready_for_capture && !READY_WRITTEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                if let Err(error) = std::fs::write(&ready_path, b"ready\n") {
+                    eprintln!("ready marker write {ready_path}: {error}");
+                }
+            }
+        }
         // Development/acceptance hook: capture the rendered frame to a PPM file
         // so a headless-ish run can record what the UI actually shows. This is
         // inert unless FORCECRAFT_GUI_SCREENSHOT names an output path.
         static SCREENSHOT_FRAME: std::sync::atomic::AtomicU32 =
             std::sync::atomic::AtomicU32::new(0);
+        static SCREENSHOT_SENT: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         if let Ok(shot_path) = std::env::var("FORCECRAFT_GUI_SCREENSHOT") {
             let frame = SCREENSHOT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let events = ctx.input(|input| input.events.clone());
@@ -69737,7 +69763,16 @@ impl eframe::App for App {
             // Keep repainting while a capture is pending even when the window
             // is unfocused; otherwise egui throttles to a few frames per second.
             ctx.request_repaint();
-            if self.started
+            // A readiness-gated capture sends the screenshot exactly once
+            // after the view settles. Without the flag the historical frame
+            // delay is kept for existing acceptance runs.
+            if std::env::var_os("FORCECRAFT_GUI_SCREENSHOT_READY").is_some() {
+                if ready_for_capture
+                    && !SCREENSHOT_SENT.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                }
+            } else if self.started
                 && frame
                     == std::env::var("FORCECRAFT_GUI_SCREENSHOT_DELAY")
                         .ok()

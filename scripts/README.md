@@ -71,6 +71,88 @@ scripts/check-evidence-index.sh --quiet
 scripts/check-evidence-index.sh --dir docs/gui-parity/evidence/EV-010
 ```
 
+# GUI screenshot evidence
+
+`gui-screenshot.sh` drives the GUI's existing acceptance capture hooks. It
+starts a disposable ForceCraft server on a free loopback port, creates a small
+real workspace with two submitted revisions and one pending edit, launches the
+GUI on the current X11/Xwayland display or a private Xvfb display, waits for the
+initial load and any selection hook to settle, and writes the rendered frame.
+
+The helper never builds and never contacts a hosted service. It stops only the
+processes it starts, and it refuses a Wayland-only session without XWayland or
+Xvfb with an explicit reason.
+
+```sh
+# One view to one file.
+scripts/gui-screenshot.sh --view files --out /tmp/opencode/files.ppm
+
+# A numbered set for EV-010 (PNG needs ImageMagick).
+scripts/gui-screenshot.sh --out-dir docs/gui-parity/evidence/EV-010 \
+  --start-number 750 --format png \
+  --view files --view pending --view submitted --view history \
+  --view workspaces --view dashboard --view branches --view labels --view jobs
+
+# Primary view set in one command.
+scripts/gui-screenshot.sh --view all --out-dir /tmp/opencode/gui-frames
+
+# Selection-driven views use //depot/src/hello.txt by default.
+scripts/gui-screenshot.sh --view history --out /tmp/opencode/history.ppm
+scripts/gui-screenshot.sh --view diff --select //depot/src/hello.txt \
+  --out /tmp/opencode/diff.ppm
+scripts/gui-screenshot.sh --view find --find '*.txt' \
+  --out /tmp/opencode/find.ppm
+
+# Prerequisites only; starts no server and no GUI.
+scripts/gui-screenshot.sh --check
+
+# Real smoke capture into the sandbox, then remove it.
+scripts/gui-screenshot.sh --smoke
+
+# Focused plumbing tests with fake server/client/GUI binaries.
+scripts/tests/test-gui-screenshot.sh
+```
+
+Views: `files`, `pending`, `submitted`, `history`, `workspaces`, `streams`,
+`branches`, `labels`, `jobs`, `groups`, `streamgraph`, `dashboard`, the
+selection-driven `history`, `revgraph`, `tlv`, `diff`, `preview`, and `find`.
+`all` expands to the primary set. `--out` is for a single view; `--out-dir`
+numbers files as `NNN-<view>.<format>`, so a caller chooses the evidence block
+and updates the index.
+
+Binaries default to `target/debug/forcecraft-gui` (then release),
+`target/release/forcecraft` and `target/release/fcc`. Override them with
+`GUI_BIN`, `SERVER_BIN` and `FCC`, or `--gui`, `--server` and `--fcc`. The
+sandbox is under `FORCECRAFT_GUI_SHOT_TMPDIR` (default `TMPDIR`, then
+`/tmp/opencode` when writable); `--keep` leaves the server log and raw PPMs for
+inspection.
+
+The GUI side is the existing PPM hook:
+`FORCECRAFT_GUI_SCREENSHOT=<path>` writes a binary PPM,
+`FORCECRAFT_GUI_SCREENSHOT_EXIT=1` closes afterwards,
+`FORCECRAFT_GUI_SCREENSHOT_READY=1` waits for a settled view, and
+`FORCECRAFT_GUI_READY_FILE=<path>` writes the `ready` marker once the load and
+any `_SELECT`/`_OPEN` work has drained. `_DELAY` remains the fallback for older
+binaries that do not know the readiness flag. All hooks are inert unless set.
+
+Limitations:
+
+- The capture needs X11 or Xvfb because egui's screenshot event is delivered by
+  the X11 windowing path. Wayland-only sessions are refused rather than
+  producing a blank or missing frame; start Xwayland or install Xvfb.
+- PNG output needs ImageMagick (`magick` or `convert`). PPM output needs only
+  the GUI and a display.
+- The seed covers files, two submitted changes and one pending edit. Label,
+  branch, job and group specs are best effort; a view whose optional spec the
+  server rejects can still be captured but may be empty. Streams and other
+  spec-only data are not seeded.
+- The frame is deterministic for a fixed window size and seed, but window
+  geometry is best effort on some compositors and live server timestamps still
+  advance. Compare content, not bytes, across runs.
+- The helper is a capture driver, not a parity gate. It does not run the full
+  GUI suite, does not validate behaviour, and must not be used to replace the
+  per-task acceptance steps.
+
 # Replication signing
 
 `repl-sign.py` (standard library only) produces or verifies the `ts`/`mac`

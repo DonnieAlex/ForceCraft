@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+#
+# Targeted smoke tests for scripts/gui-screenshot.sh.
+#
+# The tests use a fake server, a fake fcc client and a fake GUI that writes a
+# tiny valid PPM, so they never start a real server, open a port, build
+# anything, need a real display or write numbered evidence. The real capture
+# path is exercised separately as opt-in evidence.
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
+HELPER=$REPO_ROOT/scripts/gui-screenshot.sh
+
+TMP_PARENT=${TMPDIR:-/tmp/opencode}
+[[ -d $TMP_PARENT && -w $TMP_PARENT ]] || TMP_PARENT=${TMPDIR:-/tmp}
+SANDBOX=$(mktemp -d "$TMP_PARENT/gui-screenshot-test.XXXXXX")
+cleanup() {
+    rm -rf -- "$SANDBOX"
+}
+trap cleanup EXIT HUP INT TERM
+
+PASS=0
+FAIL=0
+
+ok() {
+    PASS=$((PASS + 1))
+    printf 'ok - %s\n' "$*"
+}
+
+not_ok() {
+    FAIL=$((FAIL + 1))
+    printf 'not ok - %s\n' "$*" >&2
+}
+
+expect_exit() {
+    local label=$1 expected=$2 out=$3
+    shift 3
+    local rc=0
+    "$@" >"$out" 2>&1 || rc=$?
+    if [[ $rc -eq $expected ]]; then
+        ok "$label"
+    else
+        not_ok "$label (exit $rc, expected $expected)"
+        sed 's/^/    /' "$out" >&2 || true
+    fi
+}
+
+expect_contains() {
+    local label=$1 needle=$2 file=$3
+    if grep -Fq -- "$needle" "$file"; then
+        ok "$label"
+    else
+        not_ok "$label (missing: $needle)"
+        sed 's/^/    /' "$file" >&2 || true
+    fi
+}
+
+mkdir -p "$SANDBOX/bin"
+
+cat >"$SANDBOX/bin/forcecraft" <<'EOF'
+#!/bin/sh
+echo "forcecraft: listening on 127.0.0.1:${FORCECRAFT_PORT}"
+trap 'exit 0' TERM INT
+while :; do sleep 0.2; done
+EOF
+
+cat >"$SANDBOX/bin/fcc" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+
+cat >"$SANDBOX/bin/forcecraft-gui" <<'EOF'
+#!/bin/sh
+out=${FORCECRAFT_GUI_SCREENSHOT:?}
+printf 'P6\n4 3\n255\n' >"$out"
+head -c 36 /dev/zero >>"$out"
+if [ -n "${FORCECRAFT_GUI_READY_FILE:-}" ]; then
+    printf 'ready\n' >"$FORCECRAFT_GUI_READY_FILE"
+fi
+exit 0
+EOF
+
+cat >"$SANDBOX/bin/xdpyinfo" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+
+chmod +x "$SANDBOX/bin/"*
+FAKE_PATH=$SANDBOX/bin:/usr/local/bin:/usr/bin:/bin
+
+# run_helper OUT [ARGS...]
+run_helper() {
+    local out=$1
+    shift
+    env -u WAYLAND_DISPLAY \
+        PATH="$FAKE_PATH" \
+        DISPLAY=:test \
+        SERVER_BIN="$SANDBOX/bin/forcecraft" \
+        FCC="$SANDBOX/bin/fcc" \
+        GUI_BIN="$SANDBOX/bin/forcecraft-gui" \
+        "$HELPER" "$@" >"$out" 2>&1
+}
+
+OUT=$SANDBOX/out
+
+bash -n "$HELPER" 2>"$OUT" && ok "helper passes bash -n" || not_ok "helper passes bash -n"
+expect_exit "help exits 0" 0 "$OUT" "$HELPER" --help
+expect_contains "help documents the disposable server" "disposable loopback server" "$OUT"
+expect_contains "help names the readiness hook" "FORCECRAFT_GUI_SCREENSHOT_READY" "$OUT"
+
+expect_exit "unknown view is a usage error" 2 "$OUT" run_helper "$OUT" --view nope --out "$SANDBOX/x.ppm"
+expect_contains "unknown view is named" "unknown view 'nope'" "$OUT"
+
+expect_exit "missing output is a usage error" 2 "$OUT" run_helper "$OUT" --view files
+expect_contains "missing output names the option" "specify --out PATH" "$OUT"
+
+expect_exit "one --out cannot cover two views" 2 "$OUT" \
+    run_helper "$OUT" --view files --view history --out "$SANDBOX/x.ppm"
+expect_contains "one --out explains the set case" "--out is for exactly one view" "$OUT"
+
+expect_exit "invalid size is a usage error" 2 "$OUT" \
+    run_helper "$OUT" --size 10x10 --view files --out "$SANDBOX/x.ppm"
+expect_contains "invalid size names the bounds" "outside the GUI bounds" "$OUT"
+
+expect_exit "check reports readiness" 0 "$OUT" run_helper "$OUT" --check --view files
+expect_contains "check names the readiness capture" "readiness-gated PPM" "$OUT"
+
+expect_exit "single PPM capture succeeds" 0 "$OUT" \
+    run_helper "$OUT" --view files --out "$SANDBOX/single.ppm"
+[[ -s $SANDBOX/single.ppm ]] && ok "single PPM exists" || not_ok "single PPM exists"
+if [[ $(head -n 1 "$SANDBOX/single.ppm") == P6 ]]; then
+    ok "single capture has a P6 header"
+else
+    not_ok "single capture has a P6 header"
+fi
+
+expect_exit "numbered PNG set succeeds" 0 "$OUT" \
+    run_helper "$OUT" --view files --view history --out-dir "$SANDBOX/evidence" \
+    --start-number 42 --format png
+[[ -s $SANDBOX/evidence/042-files.png ]] && ok "first numbered frame is 042-files.png" ||
+    not_ok "first numbered frame is 042-files.png"
+[[ -s $SANDBOX/evidence/043-history.png ]] && ok "second numbered frame is 043-history.png" ||
+    not_ok "second numbered frame is 043-history.png"
+
+expect_exit "smoke capture succeeds" 0 "$OUT" run_helper "$OUT" --smoke
+expect_contains "smoke reports a valid PPM" "wrote a valid PPM source" "$OUT"
+
+expect_exit "no display is refused" 2 "$OUT" \
+    env -u WAYLAND_DISPLAY DISPLAY= XVFB=/nonexistent PATH="$FAKE_PATH" \
+    SERVER_BIN="$SANDBOX/bin/forcecraft" FCC="$SANDBOX/bin/fcc" \
+    GUI_BIN="$SANDBOX/bin/forcecraft-gui" "$HELPER" --check --view files
+expect_contains "no display explains the fix" "install Xvfb" "$OUT"
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+(( FAIL == 0 ))

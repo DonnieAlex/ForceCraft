@@ -21,6 +21,15 @@ set, and must never be used as product features:
 - `FORCECRAFT_GUI_SCREENSHOT=<path>` captures the rendered frame as PPM;
   `FORCECRAFT_GUI_SCREENSHOT_EXIT=1` closes afterwards;
   `FORCECRAFT_GUI_SCREENSHOT_DELAY=<frames>` controls when to capture.
+  `FORCECRAFT_GUI_SCREENSHOT_READY=1` instead captures once the initial load
+  and any selection hook have drained; `FORCECRAFT_GUI_READY_FILE=<path>`
+  writes a `ready` marker at that point so a driver can wait without guessing
+  a frame count. Older binaries ignore the readiness flags and keep the delay.
+- `scripts/gui-screenshot.sh` is the repeatable driver for the hooks: it starts
+  a disposable loopback server, seeds a workspace, launches one view or a set,
+  and writes a PPM or PNG to a caller-selected path or numbered output
+  directory. Its prerequisites, smoke test and limitations are documented in
+  [`scripts/README.md`](../../scripts/README.md#gui-screenshot-evidence).
 - `FORCECRAFT_GUI_SELECT=<depot-or-workspace-path>` selects a path after load.
 - `FORCECRAFT_GUI_OPEN=history|revgraph|tlv|diff|preview` opens the matching
   selection-driven view.
