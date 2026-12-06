@@ -1019,3 +1019,34 @@ three-page pagination.
 | [`gui-tools-export-import.png`](gui-tools-export-import.png) | P1-11 | Custom Tools: "Round Trip Tool" exported, deleted (empty list), and re-imported; the Log records both writes. |
 | [`custom-tools-roundtrip.txt`](custom-tools-roundtrip.txt) | P1-11 | The exported `forcecraft.custom-tools/1` file that was re-imported. |
 | [`live-print-export.txt`](live-print-export.txt) | P1-11 | Environment, build hashes, seed, observations, the centering fix and tests, checks and residual limits. |
+
+## Dashboard widgets live check (2026-12-04)
+
+A disposable loopback server held six depot files, two submitted-work
+workspaces (one shelved numbered change), two jobs, a fix, an unresolved
+integrate and a deliberately out-of-sync have list. A second empty server
+provided the zero-data state. The debug GUI ran on a private kwin_wayland
+Xwayland display with isolated settings and sockets. The run checked the nine
+widgets against the corresponding client commands, removed three widgets and
+changed the column count from the live controls, waited for the timed refresh,
+killed the server, and relaunched to check the persisted layout.
+
+The run exposed four defects: the Pending widget missed shelf-only numbered
+changes because shelving flips the change status; the Resolve widget never
+queried the server and claimed no unresolved files; an empty `resolve -n`
+result was treated as a failed probe; and the offline banner claimed the last
+successful counts were visible after the probe chain had reset them. All four
+are fixed in this branch with targeted tests.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `438-dashboard-before-fix.png` | P1-12 | Pre-fix: Pending 0 despite change 7 being open and shelved, and Resolve "—" while `resolve -n` reports one file. Open 4, Shelved 1, Submitted 6, Jobs 2, Fixes 1, Have 6, Out of sync 2. |
+| `439-dashboard-live-all-widgets.png` | P1-12 | Post-fix: Pending 1, Open 4, Shelved 1, Submitted 6, Jobs 2, Fixes 1, Have 6, Out of sync 2, Resolve 1 with "user-resolve -n"; six recent submitted changes. |
+| `440-dashboard-widgets-menu.png` | P1-12 | Widgets menu with all nine checkboxes selected and the Recent changes limit. |
+| `441-dashboard-configured-3-columns.png` | P1-12 | Jobs, Fixes and Have revisions unchecked; Columns changed from 5 to 3 in the live DragValue. Six tiles in three columns; the persisted keys agree. |
+| `442-dashboard-auto-refresh.png` | P1-12 | After change 9 was created outside the GUI, the 5-second timer updated Pending 1 -> 2 and Open 4 -> 5 without Update now or F5. |
+| `443-dashboard-layout-restored.png` | P1-12 | After SIGKILL and relaunch, the six-widget, three-column layout and the current five open files returned. |
+| `444-dashboard-source-failed-before-fix.png` | P1-12 | Server stopped: explicit dashes and "Not connected" notes, layout retained, but the banner wrongly claimed the last successful counts were still shown. |
+| `445-dashboard-source-failed-fixed.png` | P1-12 | Same failure after the copy fix: counts are unavailable until the connection returns; six widgets and three columns unchanged. |
+| `446-empty-dashboard.png` | P1-12 | Empty server and workspace: every count is 0, Resolve is 0, and Out of sync is "—" with the Files-view prerequisite. |
+| `447-dashboard-live.txt` | P1-12 | Environment, build hashes, seed, server counts, defects/fixes, per-frame observations, checks and residual limits. |
