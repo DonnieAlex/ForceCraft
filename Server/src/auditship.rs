@@ -1,8 +1,9 @@
 //! Non-blocking delivery of audit JSON lines to an external collector.
 //!
-//! Set `FORCECRAFT_AUDIT_SHIP` to `udp://host:port` or `tcp://host:port`
-//! (IPv4, bracketed IPv6 or a hostname). The local `FORCECRAFT_AUDIT_LOG` file
-//! and the network collector are independent; either or both can be enabled.
+//! Set `FORCECRAFT_AUDIT_SHIP` to `udp://host:port`, `tcp://host:port` or
+//! `tls://host:port` (IPv4, bracketed IPv6 or a hostname). The local
+//! `FORCECRAFT_AUDIT_LOG` file and the network collector are independent;
+//! either or both can be enabled.
 //!
 //! Delivery is best effort. Request threads only call [`Shipper::enqueue`],
 //! which uses a bounded queue (`FORCECRAFT_AUDIT_SHIP_QUEUE`, default 8192) and
@@ -12,13 +13,26 @@
 //! backoff. Because the queue lives in memory, process exit (including a crash)
 //! can drop lines that were queued but not yet sent.
 //!
+//! `tls://` is an explicit opt-in that requires exactly one trust setting:
+//! `FORCECRAFT_AUDIT_SHIP_CA=<ca.pem>` validates the chain and the collector
+//! name, while `FORCECRAFT_AUDIT_SHIP_PIN=<sha256>` pins the leaf certificate
+//! fingerprint. A missing, unreadable or malformed setting disables shipping
+//! instead of sending plaintext. A handshake or verification failure drops the
+//! line, counts an error and retries the connection with the same bounded
+//! backoff; it never falls back to `tcp://`. TLS options set without `tls://`,
+//! or both at once, are rejected for the same reason. UDP is unchanged.
+//!
 //! The lines carry exactly what the local audit record already carries; the
 //! shipper adds no field values or secrets. An invalid or missing
 //! `FORCECRAFT_AUDIT_SHIP` disables shipping and, when invalid, logs the parse
 //! error once; local file auditing is unaffected. Configuration is read once,
 //! on the first audited request.
 
-use std::io::Write;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use sha2::{Digest, Sha256};
+use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
@@ -27,11 +41,16 @@ use std::time::Duration;
 
 const SHIP_ENV: &str = "FORCECRAFT_AUDIT_SHIP";
 const QUEUE_ENV: &str = "FORCECRAFT_AUDIT_SHIP_QUEUE";
+const CA_ENV: &str = "FORCECRAFT_AUDIT_SHIP_CA";
+const PIN_ENV: &str = "FORCECRAFT_AUDIT_SHIP_PIN";
 const DEFAULT_QUEUE: usize = 8192;
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Connection and handshake attempts per queued line before it is dropped.
+/// The worker keeps running, so the next line starts a fresh bounded attempt.
+const TLS_CONNECT_ATTEMPTS: usize = 3;
 
 static SHIPPER: OnceLock<Option<Shipper>> = OnceLock::new();
 
@@ -46,6 +65,7 @@ pub fn shipper() -> Option<&'static Shipper> {
 enum Protocol {
     Udp,
     Tcp,
+    Tls,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,17 +75,19 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    /// Parse `udp://host:port` or `tcp://host:port` without resolving the
-    /// hostname; resolution belongs to the sender thread so the request path
-    /// never performs DNS work.
+    /// Parse `udp://host:port`, `tcp://host:port` or `tls://host:port` without
+    /// resolving the hostname; resolution belongs to the sender thread so the
+    /// request path never performs DNS work.
     fn parse(spec: &str) -> Result<Self, String> {
         let spec = spec.trim();
         let (protocol, target) = if let Some(target) = spec.strip_prefix("udp://") {
             (Protocol::Udp, target)
         } else if let Some(target) = spec.strip_prefix("tcp://") {
             (Protocol::Tcp, target)
+        } else if let Some(target) = spec.strip_prefix("tls://") {
+            (Protocol::Tls, target)
         } else {
-            return Err("expected udp://host:port or tcp://host:port".to_string());
+            return Err("expected udp://, tcp:// or tls:// host:port".to_string());
         };
         let target = target.trim_end_matches('/');
         if target.is_empty() {
@@ -111,6 +133,187 @@ fn validate_host_port(target: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// TLS trust and identity for a `tls://` collector, resolved once at startup.
+///
+/// The plan owns the rustls configuration and the name presented for chain
+/// verification. It is built before the worker starts, so a bad CA file or pin
+/// disables shipping instead of surfacing after the first handshake.
+struct TlsPlan {
+    config: Arc<rustls::ClientConfig>,
+    server_name: ServerName<'static>,
+}
+
+/// Pin the exact leaf certificate by SHA-256 fingerprint.
+///
+/// The fingerprint is an explicit out-of-band pin, not a CA fallback: any other
+/// certificate is rejected even if a public CA could have signed it. Signature
+/// checks still run, so a copied public certificate cannot stand in for the
+/// collector's key.
+struct PinVerifier {
+    expected: String,
+}
+
+impl std::fmt::Debug for PinVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PinVerifier")
+    }
+}
+
+impl ServerCertVerifier for PinVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let got = cert_fingerprint(end_entity.as_ref());
+        if got == self.expected {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(format!(
+                "audit collector certificate fingerprint changed (expected {}, got {})",
+                self.expected, got
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// SHA-256 of a DER certificate as 64 lowercase hex characters.
+fn cert_fingerprint(der: &[u8]) -> String {
+    Sha256::digest(der)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Return the lowercase, separator-free form of a configured pin.
+///
+/// Only a complete 32-byte digest is a pin. Short, long or non-hex values are
+/// rejected at configuration time instead of being truncated into something
+/// that can never match.
+fn canonical_pin(value: &str) -> Option<String> {
+    let hex: String = value
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | ' ' | '\t'))
+        .collect();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Extract the host portion of an already validated `host:port` target.
+fn target_host(target: &str) -> Result<&str, String> {
+    if let Some(rest) = target.strip_prefix('[') {
+        rest.find(']')
+            .map(|end| &rest[..end])
+            .ok_or_else(|| "unclosed IPv6 bracket".to_string())
+    } else {
+        target
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .ok_or_else(|| "missing port".to_string())
+    }
+}
+
+/// Load every certificate in `path` as a trust anchor. An absent, unreadable,
+/// malformed or empty file is an error, never an empty trust store that would
+/// fail later with a less specific message.
+fn load_ca_roots(path: &str) -> Result<rustls::RootCertStore, String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("{CA_ENV} {path}: {error}"))?;
+    let mut roots = rustls::RootCertStore::empty();
+    let mut count = 0usize;
+    for cert in rustls_pemfile::certs(&mut BufReader::new(file)) {
+        let cert = cert.map_err(|error| format!("{CA_ENV} {path}: {error}"))?;
+        roots
+            .add(cert)
+            .map_err(|error| format!("{CA_ENV} {path}: {error}"))?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(format!("{CA_ENV} {path} contains no certificates"));
+    }
+    Ok(roots)
+}
+
+/// Build the TLS plan for `tls://`. Exactly one of a CA file or a pin is
+/// required; both together are ambiguous and rejected rather than ranked.
+fn tls_plan(ca: Option<&str>, pin: Option<&str>, target: &str) -> Result<TlsPlan, String> {
+    crate::relay::install_crypto();
+    let ca = ca.map(str::trim).filter(|value| !value.is_empty());
+    let pin = pin.map(str::trim).filter(|value| !value.is_empty());
+    let host = target_host(target)?;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|_| format!("invalid TLS server name {host:?}"))?;
+    match (ca, pin) {
+        (Some(_), Some(_)) => Err(format!(
+            "set only one of {CA_ENV} or {PIN_ENV} for tls://"
+        )),
+        (None, None) => Err(format!(
+            "tls:// requires {CA_ENV}=<ca.pem> or {PIN_ENV}=<sha256 fingerprint>"
+        )),
+        (Some(path), None) => {
+            let roots = load_ca_roots(path)?;
+            let config = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(TlsPlan {
+                config: Arc::new(config),
+                server_name,
+            })
+        }
+        (None, Some(value)) => {
+            let expected = canonical_pin(value)
+                .ok_or_else(|| format!("{PIN_ENV} is not a SHA-256 fingerprint"))?;
+            let config = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinVerifier { expected }))
+                .with_no_client_auth();
+            Ok(TlsPlan {
+                config: Arc::new(config),
+                server_name,
+            })
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Counters {
     enqueued: AtomicU64,
@@ -142,12 +345,32 @@ impl Shipper {
     fn from_env() -> Option<Self> {
         let spec = std::env::var(SHIP_ENV).ok();
         let queue = std::env::var(QUEUE_ENV).ok();
-        Self::from_spec(spec.as_deref(), queue.as_deref())
+        let ca = std::env::var(CA_ENV).ok();
+        let pin = std::env::var(PIN_ENV).ok();
+        Self::from_spec_with_tls(
+            spec.as_deref(),
+            queue.as_deref(),
+            ca.as_deref(),
+            pin.as_deref(),
+        )
     }
 
     /// Build a shipper from explicit settings. Split out from [`Self::from_env`]
     /// so tests can configure a collector without touching process env.
+    #[cfg(test)]
     fn from_spec(spec: Option<&str>, queue: Option<&str>) -> Option<Self> {
+        Self::from_spec_with_tls(spec, queue, None, None)
+    }
+
+    /// Build a shipper with explicit TLS trust. A TLS setting with a non-TLS
+    /// scheme is a misconfiguration: refusing to start is the only way to keep
+    /// a configured CA or pin from silently degrading to plaintext.
+    fn from_spec_with_tls(
+        spec: Option<&str>,
+        queue: Option<&str>,
+        ca: Option<&str>,
+        pin: Option<&str>,
+    ) -> Option<Self> {
         let spec = spec?.trim();
         if spec.is_empty() {
             return None;
@@ -159,20 +382,41 @@ impl Shipper {
                 return None;
             }
         };
+        let tls_options = [ca, pin]
+            .into_iter()
+            .flatten()
+            .any(|value| !value.trim().is_empty());
+        let tls = if endpoint.protocol == Protocol::Tls {
+            match tls_plan(ca, pin, &endpoint.target) {
+                Ok(plan) => Some(plan),
+                Err(error) => {
+                    crate::safe_eprintln!("forcecraft: {SHIP_ENV} ignored: {error}");
+                    return None;
+                }
+            }
+        } else {
+            if tls_options {
+                crate::safe_eprintln!(
+                    "forcecraft: {SHIP_ENV} ignored: {CA_ENV}/{PIN_ENV} require a tls:// collector"
+                );
+                return None;
+            }
+            None
+        };
         let capacity = queue
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_QUEUE);
-        Self::start(endpoint, capacity)
+        Self::start(endpoint, capacity, tls)
     }
 
-    fn start(endpoint: Endpoint, capacity: usize) -> Option<Self> {
+    fn start(endpoint: Endpoint, capacity: usize, tls: Option<TlsPlan>) -> Option<Self> {
         let (sender, receiver) = sync_channel(capacity);
         let counters = Arc::new(Counters::default());
         let worker_counters = counters.clone();
         let spawned = std::thread::Builder::new()
             .name("forcecraft-audit-ship".to_string())
-            .spawn(move || run_sender(endpoint, receiver, worker_counters));
+            .spawn(move || run_sender(endpoint, tls, receiver, worker_counters));
         match spawned {
             Ok(_) => Some(Self { sender, counters }),
             Err(error) => {
@@ -217,10 +461,15 @@ impl Shipper {
     }
 }
 
-fn run_sender(endpoint: Endpoint, receiver: Receiver<String>, counters: Arc<Counters>) {
+fn run_sender(
+    endpoint: Endpoint,
+    tls: Option<TlsPlan>,
+    receiver: Receiver<String>,
+    counters: Arc<Counters>,
+) {
     match endpoint.protocol {
         Protocol::Udp => run_udp(&endpoint.target, &receiver, &counters),
-        Protocol::Tcp => run_tcp(&endpoint.target, &receiver, &counters),
+        Protocol::Tcp | Protocol::Tls => run_tcp(&endpoint, tls.as_ref(), &receiver, &counters),
     }
 }
 
@@ -302,13 +551,41 @@ fn resolve_first(target: &str) -> std::io::Result<SocketAddr> {
     })
 }
 
-fn run_tcp(target: &str, receiver: &Receiver<String>, counters: &Counters) {
-    let mut stream: Option<TcpStream> = None;
+/// A plain or TLS connection used by the TCP/TLS sender.
+enum ShipStream {
+    Plain(TcpStream),
+    Tls(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
+}
+
+impl Write for ShipStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ShipStream::Plain(stream) => stream.write(buf),
+            ShipStream::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ShipStream::Plain(stream) => stream.flush(),
+            ShipStream::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn run_tcp(
+    endpoint: &Endpoint,
+    tls: Option<&TlsPlan>,
+    receiver: &Receiver<String>,
+    counters: &Counters,
+) {
+    let target = endpoint.target.as_str();
+    let mut stream: Option<ShipStream> = None;
     let mut backoff = MIN_BACKOFF;
     let mut reported = false;
     while let Ok(line) = receiver.recv() {
         if stream.is_none() {
-            match connect_tcp(target) {
+            match open_ship_stream(endpoint, tls) {
                 Ok(connected) => {
                     stream = Some(connected);
                     backoff = MIN_BACKOFF;
@@ -359,6 +636,69 @@ fn run_tcp(target: &str, receiver: &Receiver<String>, counters: &Counters) {
     }
 }
 
+/// Open the stream transport for one queued line. TLS never falls back to
+/// plaintext: a failed handshake returns an error and the line is dropped.
+fn open_ship_stream(endpoint: &Endpoint, tls: Option<&TlsPlan>) -> Result<ShipStream, String> {
+    match endpoint.protocol {
+        Protocol::Tcp => connect_tcp(&endpoint.target)
+            .map(ShipStream::Plain)
+            .map_err(|error| error.to_string()),
+        Protocol::Tls => {
+            let plan = tls.ok_or_else(|| "missing TLS configuration".to_string())?;
+            connect_tls_bounded(&endpoint.target, plan).map(ShipStream::Tls)
+        }
+        Protocol::Udp => Err("udp is not a stream transport".to_string()),
+    }
+}
+
+/// Retry a TLS connection a bounded number of times, then give the line up.
+/// The retries cover a transient accept/DNS race, not a wrong CA or pin; a
+/// verification failure repeats and exhausts the budget without downgrading.
+fn connect_tls_bounded(
+    target: &str,
+    plan: &TlsPlan,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+    let mut first = None;
+    for attempt in 0..TLS_CONNECT_ATTEMPTS {
+        match connect_tls_once(target, plan) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                // Keep the first failure: it is the one that explains why the
+                // collector is unreachable, while later attempts may only see
+                // a closed port. A successful retry still returns the stream.
+                first.get_or_insert(error);
+                if attempt + 1 < TLS_CONNECT_ATTEMPTS {
+                    std::thread::sleep(MIN_BACKOFF * (attempt as u32 + 1));
+                }
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| "TLS connection failed".to_string()))
+}
+
+fn connect_tls_once(
+    target: &str,
+    plan: &TlsPlan,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+    let mut tcp = connect_tcp(target).map_err(|error| error.to_string())?;
+    tcp.set_read_timeout(Some(WRITE_TIMEOUT)).ok();
+    let mut connection =
+        rustls::ClientConnection::new(plan.config.clone(), plan.server_name.clone())
+            .map_err(|error| format!("TLS setup failed: {error}"))?;
+    // Drive the handshake explicitly so a certificate or name failure is
+    // attributed to the connection, before any audit line is written.
+    while connection.is_handshaking() {
+        let (read, written) = connection
+            .complete_io(&mut tcp)
+            .map_err(|error| format!("TLS handshake failed: {error}"))?;
+        if read == 0 && written == 0 {
+            return Err("TLS handshake timed out".to_string());
+        }
+    }
+    let _ = tcp.set_read_timeout(None);
+    Ok(rustls::StreamOwned::new(connection, tcp))
+}
+
 fn connect_tcp(target: &str) -> std::io::Result<TcpStream> {
     let mut last = None;
     for address in target.to_socket_addrs()? {
@@ -382,12 +722,14 @@ fn connect_tcp(target: &str) -> std::io::Result<TcpStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::sync::Mutex;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     /// The environment is process-wide, so env-based tests run one at a time.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -476,6 +818,8 @@ mod tests {
             .unwrap_or_else(|error| error.into_inner());
         std::env::remove_var(SHIP_ENV);
         std::env::remove_var(QUEUE_ENV);
+        std::env::remove_var(CA_ENV);
+        std::env::remove_var(PIN_ENV);
         assert!(Shipper::from_env().is_none());
 
         std::env::set_var(SHIP_ENV, "udp://127.0.0.1:9");
@@ -487,6 +831,8 @@ mod tests {
 
         std::env::remove_var(SHIP_ENV);
         std::env::remove_var(QUEUE_ENV);
+        std::env::remove_var(CA_ENV);
+        std::env::remove_var(PIN_ENV);
     }
 
     #[test]
@@ -912,5 +1258,511 @@ mod tests {
     fn stats_start_at_zero() {
         let (shipper, _receiver) = Shipper::detached(1);
         assert_eq!(shipper.stats(), ShipStats::default());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fc-auditship-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn openssl_available() -> bool {
+        std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    /// A throwaway local CA and leaf certificates, built with the OpenSSL
+    /// command-line tool. Tests skip when the tool is absent; no key material
+    /// is stored in the repository.
+    struct TestPki {
+        dir: PathBuf,
+    }
+
+    struct TestLeaf {
+        cert: PathBuf,
+        key: PathBuf,
+    }
+
+    impl Drop for TestPki {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl TestPki {
+        fn new(tag: &str) -> Option<Self> {
+            if !openssl_available() {
+                eprintln!("skipping TLS audit test {tag}: openssl is not available on PATH");
+                return None;
+            }
+            let pki = Self {
+                dir: temp_dir(&format!("pki-{tag}")),
+            };
+            pki.run(&[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                &format!("/CN=ForceCraft audit test CA {tag}"),
+            ])
+            .unwrap_or_else(|error| panic!("{tag}: CA setup failed: {error}"));
+            Some(pki)
+        }
+
+        fn ca_path(&self) -> PathBuf {
+            self.dir.join("ca.pem")
+        }
+
+        fn leaf(&self, name: &str, sans: &str) -> TestLeaf {
+            let ext = format!("{name}.ext");
+            fs::write(
+                self.dir.join(&ext),
+                format!(
+                    "basicConstraints=CA:FALSE\n\
+                     keyUsage=digitalSignature,keyEncipherment\n\
+                     extendedKeyUsage=serverAuth\n\
+                     subjectAltName={sans}\n"
+                ),
+            )
+            .unwrap();
+            self.run(&[
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                &format!("{name}.key"),
+                "-out",
+                &format!("{name}.csr"),
+                "-subj",
+                &format!("/CN={name}"),
+            ])
+            .unwrap_or_else(|error| panic!("{name}: leaf request failed: {error}"));
+            self.run(&[
+                "x509",
+                "-req",
+                "-in",
+                &format!("{name}.csr"),
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-days",
+                "2",
+                "-out",
+                &format!("{name}.pem"),
+                "-extfile",
+                &ext,
+            ])
+            .unwrap_or_else(|error| panic!("{name}: leaf signing failed: {error}"));
+            TestLeaf {
+                cert: self.dir.join(format!("{name}.pem")),
+                key: self.dir.join(format!("{name}.key")),
+            }
+        }
+
+        fn run(&self, args: &[&str]) -> Result<(), String> {
+            let output = std::process::Command::new("openssl")
+                .args(args)
+                .current_dir(&self.dir)
+                .output()
+                .map_err(|error| format!("run openssl: {error}"))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "openssl {} failed: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
+            }
+        }
+    }
+
+    fn server_tls_config(leaf: &TestLeaf) -> Arc<rustls::ServerConfig> {
+        crate::relay::install_crypto();
+        let certs = rustls_pemfile::certs(&mut BufReader::new(
+            fs::File::open(&leaf.cert).expect("open test leaf certificate"),
+        ))
+        .collect::<Result<Vec<_>, _>>()
+        .expect("parse test leaf certificate");
+        let key = rustls_pemfile::private_key(&mut BufReader::new(
+            fs::File::open(&leaf.key).expect("open test leaf key"),
+        ))
+        .expect("read test leaf key")
+        .expect("test leaf key present");
+        Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server TLS configuration"),
+        )
+    }
+
+    /// Accept one TLS client, then forward each newline-terminated line.
+    fn spawn_tls_collector(
+        listener: TcpListener,
+        config: Arc<rustls::ServerConfig>,
+        lines: mpsc::Sender<String>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let Some(tcp) = accept_with_deadline(&listener, Instant::now() + TEST_TIMEOUT) else {
+                return;
+            };
+            let Ok(connection) = rustls::ServerConnection::new(config) else {
+                return;
+            };
+            let mut reader = BufReader::new(rustls::StreamOwned::new(connection, tcp));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if lines.send(line.clone()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn pem_fingerprint(path: &Path) -> String {
+        let certs = rustls_pemfile::certs(&mut BufReader::new(
+            fs::File::open(path).expect("open certificate"),
+        ))
+        .collect::<Result<Vec<_>, _>>()
+        .expect("parse certificate");
+        cert_fingerprint(certs[0].as_ref())
+    }
+
+    fn colon_pin(compact: &str) -> String {
+        compact
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| std::str::from_utf8(pair).unwrap().to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
+    fn wait_for(
+        shipper: &Shipper,
+        what: &str,
+        predicate: impl Fn(ShipStats) -> bool,
+    ) -> ShipStats {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let stats = shipper.stats();
+            if predicate(stats) {
+                return stats;
+            }
+            assert!(Instant::now() < deadline, "{what}: {stats:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn parses_tls_endpoints_and_rejects_invalid_ones() {
+        assert_eq!(
+            Endpoint::parse("tls://127.0.0.1:6514").unwrap(),
+            endpoint(Protocol::Tls, "127.0.0.1:6514")
+        );
+        assert_eq!(
+            Endpoint::parse("tls://[::1]:6514/").unwrap(),
+            endpoint(Protocol::Tls, "[::1]:6514")
+        );
+        for spec in ["tls://", "tls:///", "tls://host", "tls://host:0", "tls://::1:1"] {
+            assert!(Endpoint::parse(spec).is_err(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn pins_accept_only_complete_sha256_digests() {
+        let compact = "a".repeat(64);
+        assert_eq!(canonical_pin(&compact), Some(compact.clone()));
+        let colon = colon_pin(&compact);
+        assert_eq!(canonical_pin(&colon), Some(compact));
+        for bad in [
+            String::new(),
+            "zz".repeat(32),
+            "a".repeat(63),
+            "a".repeat(65),
+        ] {
+            assert!(canonical_pin(&bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn tls_requires_exactly_one_of_ca_or_pin() {
+        let pin = "00".repeat(32);
+        assert!(tls_plan(None, None, "127.0.0.1:6514").is_err());
+        assert!(tls_plan(Some("ca.pem"), Some(&pin), "127.0.0.1:6514").is_err());
+        assert!(tls_plan(None, Some(&pin), "127.0.0.1:6514").is_ok());
+    }
+
+    #[test]
+    fn malformed_tls_settings_disable_shipping_instead_of_plaintext() {
+        let dir = temp_dir("bad-tls-config");
+        let missing = dir.join("missing.pem");
+        let empty = dir.join("empty.pem");
+        fs::write(&empty, "").unwrap();
+        let garbage = dir.join("garbage.pem");
+        fs::write(&garbage, "not a certificate\n").unwrap();
+
+        for ca in [&missing, &empty, &garbage] {
+            let ca = ca.to_str().unwrap();
+            assert!(
+                Shipper::from_spec_with_tls(Some("tls://127.0.0.1:6514"), None, Some(ca), None)
+                    .is_none(),
+                "{ca} must not enable a plaintext or partially configured shipper"
+            );
+        }
+        for pin in ["", "abc", &"z".repeat(64)] {
+            assert!(
+                Shipper::from_spec_with_tls(Some("tls://127.0.0.1:6514"), None, None, Some(pin))
+                    .is_none(),
+                "{pin:?} must not enable a shipper"
+            );
+        }
+        // A configured TLS setting with a plaintext scheme is ambiguous. It is
+        // refused rather than silently sending the lines unencrypted.
+        assert!(
+            Shipper::from_spec_with_tls(
+                Some("tcp://127.0.0.1:6514"),
+                None,
+                Some(missing.to_str().unwrap()),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            Shipper::from_spec_with_tls(
+                Some("udp://127.0.0.1:6514"),
+                None,
+                None,
+                Some(&"0".repeat(64))
+            )
+            .is_none()
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tls_ca_ships_lines_to_a_local_collector() {
+        let Some(pki) = TestPki::new("ca-ok") else {
+            return;
+        };
+        let leaf = pki.leaf("collector", "IP:127.0.0.1,DNS:localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (lines, received) = mpsc::channel();
+        let collector = spawn_tls_collector(listener, server_tls_config(&leaf), lines);
+
+        let shipper = Shipper::from_spec_with_tls(
+            Some(&format!("tls://{address}")),
+            Some("16"),
+            Some(pki.ca_path().to_str().unwrap()),
+            None,
+        )
+        .expect("tls shipper with CA");
+
+        shipper.enqueue("{\"first\":1}");
+        shipper.enqueue("{\"second\":2}");
+        assert_eq!(
+            received.recv_timeout(TEST_TIMEOUT).unwrap(),
+            "{\"first\":1}\n"
+        );
+        assert_eq!(
+            received.recv_timeout(TEST_TIMEOUT).unwrap(),
+            "{\"second\":2}\n"
+        );
+        wait_for(&shipper, "two lines sent over TLS", |stats| {
+            stats.sent == 2
+        });
+
+        drop(shipper);
+        collector.join().unwrap();
+    }
+
+    #[test]
+    fn tls_pin_ships_lines_to_a_local_collector() {
+        let Some(pki) = TestPki::new("pin-ok") else {
+            return;
+        };
+        let leaf = pki.leaf("collector", "IP:127.0.0.1,DNS:localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (lines, received) = mpsc::channel();
+        let collector = spawn_tls_collector(listener, server_tls_config(&leaf), lines);
+        let pin = colon_pin(&pem_fingerprint(&leaf.cert));
+
+        let shipper = Shipper::from_spec_with_tls(
+            Some(&format!("tls://{address}")),
+            Some("16"),
+            None,
+            Some(&pin),
+        )
+        .expect("tls shipper with pin");
+
+        shipper.enqueue("{\"pinned\":true}");
+        assert_eq!(
+            received.recv_timeout(TEST_TIMEOUT).unwrap(),
+            "{\"pinned\":true}\n"
+        );
+        wait_for(&shipper, "one line sent over pinned TLS", |stats| {
+            stats.sent == 1
+        });
+
+        drop(shipper);
+        collector.join().unwrap();
+    }
+
+    #[test]
+    fn tls_rejects_a_collector_signed_by_another_ca() {
+        let Some(trusted) = TestPki::new("trusted") else {
+            return;
+        };
+        let Some(other) = TestPki::new("other") else {
+            return;
+        };
+        let leaf = other.leaf("collector", "IP:127.0.0.1,DNS:localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (lines, received) = mpsc::channel();
+        let collector = spawn_tls_collector(listener, server_tls_config(&leaf), lines);
+
+        let shipper = Shipper::from_spec_with_tls(
+            Some(&format!("tls://{address}")),
+            Some("4"),
+            Some(trusted.ca_path().to_str().unwrap()),
+            None,
+        )
+        .expect("tls shipper with the wrong-but-valid CA");
+
+        shipper.enqueue("secret-audit-line");
+        let stats = wait_for(&shipper, "CA mismatch reported", |stats| {
+            stats.errors >= 1
+        });
+        assert_eq!(stats.sent, 0, "{stats:?}");
+        assert!(stats.dropped >= 1, "{stats:?}");
+        assert!(
+            received.recv_timeout(Duration::from_millis(200)).is_err(),
+            "collector received a line despite the CA mismatch"
+        );
+
+        drop(shipper);
+        collector.join().unwrap();
+    }
+
+    #[test]
+    fn ca_verification_failure_names_a_certificate_error() {
+        let Some(trusted) = TestPki::new("verify-trusted") else {
+            return;
+        };
+        let Some(other) = TestPki::new("verify-other") else {
+            return;
+        };
+        let leaf = other.leaf("collector", "IP:127.0.0.1,DNS:localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (lines, _received) = mpsc::channel();
+        let collector = spawn_tls_collector(listener, server_tls_config(&leaf), lines);
+
+        let plan = tls_plan(
+            Some(trusted.ca_path().to_str().unwrap()),
+            None,
+            &address.to_string(),
+        )
+        .expect("CA plan");
+        let error = connect_tls_once(&address.to_string(), &plan)
+            .err()
+            .expect("a leaf from another CA must be rejected");
+        assert!(
+            error.to_ascii_lowercase().contains("certificate"),
+            "verification failure should name a certificate problem: {error}"
+        );
+
+        collector.join().unwrap();
+    }
+
+    #[test]
+    fn tls_handshake_failures_are_bounded_and_never_send_plaintext() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let collector = thread::spawn(move || {
+            // Read the first bytes of each connection, then close so the
+            // client cannot finish a handshake.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut seen = Vec::new();
+            while seen.len() < TLS_CONNECT_ATTEMPTS {
+                let Some(mut stream) = accept_with_deadline(&listener, deadline) else {
+                    break;
+                };
+                let mut buffer = [0u8; 4096];
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => {}
+                    Ok(size) => seen.push(buffer[..size].to_vec()),
+                }
+            }
+            seen
+        });
+
+        let shipper = Shipper::from_spec_with_tls(
+            Some(&format!("tls://{address}")),
+            Some("4"),
+            None,
+            Some(&"0".repeat(64)),
+        )
+        .expect("tls shipper with a pin");
+
+        shipper.enqueue("plaintext-marker");
+        let stats = wait_for(&shipper, "handshake failure reported", |stats| {
+            stats.errors >= 1
+        });
+        assert_eq!(stats.sent, 0, "{stats:?}");
+        assert!(stats.dropped >= 1, "{stats:?}");
+
+        let seen = collector.join().unwrap();
+        assert!(!seen.is_empty(), "the shipper never connected");
+        assert!(
+            seen.len() <= TLS_CONNECT_ATTEMPTS,
+            "connection attempts were not bounded: {}",
+            seen.len()
+        );
+        for record in &seen {
+            assert!(
+                record.len() >= 2 && record[0] == 0x16 && record[1] == 0x03,
+                "first bytes are not a TLS handshake record: {record:02x?}"
+            );
+            assert!(
+                !record
+                    .windows(b"plaintext-marker".len())
+                    .any(|window| window == b"plaintext-marker"),
+                "the shipper sent the audit line in plaintext"
+            );
+        }
+
+        drop(shipper);
     }
 }
