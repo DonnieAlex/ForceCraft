@@ -1,0 +1,151 @@
+Localisation, charset and dates live check — 2026-12-06
+
+Task
+  P2-9 (issue #292): live-verify the Display date/time controls, localisation
+  and charset surfaces on a disposable loopback server and GUI. Check every
+  exposed date layout, server/local time and consistent rendering across
+  views, readable non-ASCII server text, and the fallback path for invalid or
+  unsupported locale/charset values. Record intentionally unimplemented
+  controls as [PENDING] with the core reason.
+
+Build and environment
+  Base: origin/master e0a0d22, branch issue/292-gui-localisation.
+  GUI baseline before this run's fixes: target/debug/forcecraft-gui, SHA-256
+        5365b5fd5d8ec512964602033b9d79914733ebac08017fc8510a42c47664afaf.
+  GUI final with the two fixes below: target/debug/forcecraft-gui, SHA-256
+        a7cf091e8f48f05e1511eaf24dedfb80076aaf8ef285205776324abdebe29c50.
+  Server: target/debug/forcecraft, SHA-256
+        b214b5044d62f1c2c3616531fa3e7119dd2067db8bf9aec0d2b6102f041ac167,
+        FORCECRAFT_PORT=18592, FORCECRAFT_BIND=127.0.0.1,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-292/root,
+        FORCECRAFT_SUPERUSER=accept, loopback only.
+  Client: fcc, SHA-256
+        ce7156b515fbf22e5e5456aa0d902d678fde9e7f41ffd9b36e27e680e249f06f.
+  Workspace: accept-ws, user accept, root /tmp/opencode/fc-292/ws,
+        view //depot/... //accept-ws/...
+  Second workspace: old-ws, owner accept, root /tmp/opencode/fc-292/oldws.
+  Display: private kwin_wayland virtual session with Xwayland on DISPLAY=:2,
+        1600x1000. The shared host display was not used.
+  Settings/socket: isolated FORCECRAFT_GUI_SETTINGS and
+        FORCECRAFT_GUI_SOCKET files under /tmp/opencode/fc-292.
+  Input/capture: XTest pointer/keyboard events on the private Xwayland display
+        and ImageMagick import of the live ForceCraft window. No capture was
+        fabricated; every frame is a rendered window.
+  The final-binary frames are 538, 539, 541, 543, 544, 545 and 546. Frames 540
+  and 542 are the explicit before-fix reproductions and therefore use the
+  baseline binary. The two fixes do not touch the date/time or charset
+  formatting paths measured by the other frames.
+
+Seed
+  Change 1 "Seed localisation and dates check" added //depot/src/hello.txt,
+  //depot/src/util.rs, //depot/docs/readme.md and the UTF-8 path
+  //depot/docs/notes-日本語.txt. Change 2 edited hello.txt. Label rel-1 was
+  written with `fcc label -i`. Workspace old-ws was archived with
+  `fcc unload -c old-ws`, so the Unloaded surface had a live row with a server
+  date. The readme content carried accented Latin, Greek, Japanese and an
+  emoji sample; the Japanese file name and its log/table rows exercise the
+  same text path. No demo or sample rows were shown.
+
+Results
+  538  Display preferences. Date format, Time format, Show seconds and Time
+       zone are live controls with a formatted sample; the Language selector
+       is disabled with the English-only explanation, and the encoding
+       controls are disabled read-only with the fixed-core explanation. This
+       is the exposed P2-9 surface in one frame.
+  539  Submitted Changelists with ISO and EU selected. The two live changes
+       render `2026-12-06` under ISO and `06/12/2026` under EU; the same
+       layouts were used by the Files list, Workspaces and details panes in the
+       same run.
+  540  Before the fix, the main Workspaces view rendered the live archived
+       workspace date as `2026-12-06` (ISO) while the Unloaded surface showed
+       old-ws as `2026/12/06` with the raw server string. One row, two date
+       layouts. This is the defect fixed below.
+  541  Invalid persisted display values. The settings file contained
+       `ui.display.date_format=mars-42`, `ui.display.time_format=warp` and
+       `ui.display.timezone=orbital`. On load the controls show the built-in
+       defaults instead: OS default (dd/mm/yyyy), 24-hour, Server time. An
+       unknown value never rewrites the stored key until the user changes a
+       control; no error dialog is needed because the fallback is total.
+  542  Before the CJK fallback, the readme preview rendered `café`, `naïve`
+       and `Ελληνικά` correctly but the Japanese text and file name were
+       replacement boxes (`notes-□□□.txt`). The bytes arrived intact from the
+       UTF-8 core; the bundled font family lacked the glyphs.
+  543  Connection charset surface. The Connection Environment dialog reports
+       Character encoding `UTF-8 (wire charset=1)` with source
+       `client core (fixed; no per-connection switch)`. The Connection menu's
+       "Choose Character Encoding..." item is disabled. No unsupported charset
+       can be selected, so the effective fallback is the fixed UTF-8 core.
+  544  After the date fix, the same Unloaded surface shows old-ws as
+       `2026-12-06` under ISO, matching the main Workspaces view.
+  545  After the font fix, the same readme preview and the file/tree/log rows
+       render `日本語` correctly alongside the Latin and Greek text. No font
+       file was bundled; the runtime candidates are system fonts.
+  546  Left: Files Date Modified with Server time, ISO and 24-hour:
+       `2026-12-06 12:31 UTC`. Right: the same instant with Local time (the
+       GUI ran with TZ=Europe/Rome), US layout, 12-hour and seconds:
+       `12/06/2026 01:31:15 PM`. The local conversion uses the platform's
+       offset for that instant; server time without an offset is never
+       guessed.
+  Editable spec forms (for example the Workspaces Update/Access fields and
+  pending changelist spec text) still show the raw server value so a save
+  round-trips byte-identically. Those fields are wire data, not display
+  dates; every read-only table, details pane and export date goes through the
+  shared formatter.
+
+Defects found and fixed
+  1. The Unloaded surface bypassed the shared date service and printed
+     `entry.date` raw, so it kept the server layout while every other view
+     honoured the configured layout. `unloaded_date_text` now formats the
+     value through `DateTimeDisplay`, keeps an empty value as the dash marker,
+     and leaves unparseable values unchanged. `unloaded_dialog` passes the
+     current display settings.
+  2. The bundled proportional and monospace families had no CJK glyphs, so
+     UTF-8 server paths and content displayed as boxes even though the bytes
+     were correct. `install_fonts` now appends an optional system CJK face
+     (Noto Sans CJK or a common distribution alternative) after the Latin
+     faces for the proportional, monospace and bold families. Missing files
+     are a no-op, so a distribution without the font keeps the previous
+     behaviour instead of failing. No asset is added to the repository.
+
+Targeted tests
+  cargo test -p forcecraft-gui -> 209 passed, 0 failed.
+    date_display_tests::unloaded_dates_use_the_configured_layout_and_keep_a_blank_marker
+    font_fallback_tests::cjk_fallback_is_appended_after_the_latin_faces
+  The first pins ISO/US formatting, the empty marker and the pass-through of
+  a non-date value. The second registers the first available system CJK face
+  and asserts the key is appended last in all three text families (the test is
+  a no-op only when the host has none of the candidate fonts).
+
+Checks
+  scripts/check-evidence-index.sh -> ok: 547 numbered files, contiguous 1..547,
+    all indexed (after merging the parallel jobs, image/folder-diff and
+    thumbnail evidence).
+  ./scripts/check-original-prose.sh -> ok.
+  cargo test -p forcecraft-gui -> 215 passed after the merge (209 before the
+    parallel test additions).
+
+[PENDING]
+  - Language selection is intentionally disabled. This build ships no
+    translation catalogues and no vendor translations; only English is
+    bundled, and the control says so rather than pretending a language switch.
+  - A per-connection charset override is not implemented in the clean-room
+    core. The session is fixed to UTF-8 (wire charset=1); the GUI shows that
+    as read-only and disables "Choose Character Encoding..." with the reason.
+    A server-side non-UTF-8 charset is therefore never negotiated or decoded.
+  - Colour emoji are not rendered by the text backend even with the CJK face
+    present; the seeded rocket appears as the backend's fallback glyph. This
+    is a font/backend limitation, not a broken UTF-8 path.
+  - Date conversion for local time depends on the platform timezone database
+    through `date -d @<seconds> +%z`. When that probe is unavailable or the
+    server value has no offset, the value stays server time and is labelled
+    `(server time as reported)` instead of guessing a zone.
+
+Residual
+  - Only the X11/Xwayland backend was exercised.
+  - The local-time frame used TZ=Europe/Rome for the GUI process; the system
+    default (Europe/London in December) is UTC+0 and would not have shown a
+    clock change.
+  - Date-only server values (changes, labels, workspaces) exercise the date
+    layout but not the clock layout; the clock layout is exercised by the
+    Files Date Modified value and its details pane.
+  - The server and workspace are disposable; no system service was created.

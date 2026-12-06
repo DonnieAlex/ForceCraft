@@ -10527,6 +10527,16 @@ fn parse_unloaded_entry(line: &str) -> Option<UnloadedEntry> {
     })
 }
 
+/// Render an archived row date with the shared display settings. An empty
+/// server value stays a dash instead of becoming a guessed date.
+fn unloaded_date_text(date: &str, display: DateTimeDisplay) -> String {
+    if date.trim().is_empty() {
+        "—".to_string()
+    } else {
+        display.format(date)
+    }
+}
+
 /// Match one archived row against the unloaded surface's current filters.
 fn unloaded_entry_matches(
     entry: &UnloadedEntry,
@@ -63655,6 +63665,7 @@ impl App {
         let mut open = true;
         let mut dirty = false;
         let mut confirm_reload: Option<(UnloadKind, String)> = None;
+        let date_display = self.date_display();
         let title = format!("Unloaded ({})", self.server);
         let response = egui::Window::new(title)
             .id(Id::new("unloaded-surface"))
@@ -63896,11 +63907,7 @@ impl App {
                                     } else {
                                         entry.parent.as_str()
                                     });
-                                    ui.label(if entry.date.is_empty() {
-                                        "—"
-                                    } else {
-                                        entry.date.as_str()
-                                    });
+                                    ui.label(unloaded_date_text(&entry.date, date_display));
                                     ui.label(
                                         egui::RichText::new(&entry.description)
                                             .color(TEXT_SOFT),
@@ -67403,8 +67410,63 @@ fn bold_family() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
+/// System fonts that cover the CJK scripts the bundled Latin fonts do not.
+/// The list is best-effort: a distribution without any of these files keeps
+/// the built-in fonts and shows replacement glyphs instead of failing.
+const CJK_FONT_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+];
+
+/// Return the first readable candidate so the caller can register it without
+/// probing the filesystem twice.
+fn first_available_font(
+    candidates: &'static [&'static str],
+) -> Option<(&'static str, Vec<u8>)> {
+    candidates.iter().find_map(|path| {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.is_empty() {
+            None
+        } else {
+            Some((*path, bytes))
+        }
+    })
+}
+
+/// Register an optional CJK fallback and return its font key. It is appended
+/// after the Latin fonts, so only glyphs the earlier faces lack fall through.
+fn load_cjk_fallback(fonts: &mut egui::FontDefinitions) -> Option<String> {
+    let (_path, bytes) = first_available_font(CJK_FONT_CANDIDATES)?;
+    let key = "noto-cjk".to_string();
+    fonts
+        .font_data
+        .insert(key.clone(), egui::FontData::from_owned(bytes));
+    Some(key)
+}
+
+/// Append a fallback key after the existing faces of every text family that is
+/// present. Earlier fonts stay first, so Latin text keeps its current metrics
+/// and only missing glyphs reach the fallback.
+fn append_fallback_font(fonts: &mut egui::FontDefinitions, key: &str) {
+    for family in [
+        FontFamily::Proportional,
+        FontFamily::Monospace,
+        bold_family(),
+    ] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            if !list.iter().any(|entry| entry == key) {
+                list.push(key.to_string());
+            }
+        }
+    }
+}
+
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let cjk_key = load_cjk_fallback(&mut fonts);
     let mut proportional = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -67442,6 +67504,9 @@ fn install_fonts(ctx: &egui::Context) {
         monospace.insert(0, "dejavu-mono".to_owned());
     }
     fonts.families.insert(FontFamily::Monospace, monospace);
+    if let Some(key) = &cjk_key {
+        append_fallback_font(&mut fonts, key);
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -77306,6 +77371,57 @@ mod date_display_tests {
             format_date_time("2026-12-04T19:32:25 UTC", os),
             "04/12/2026 19:32:25"
         );
+    }
+
+    #[test]
+    fn unloaded_dates_use_the_configured_layout_and_keep_a_blank_marker() {
+        assert_eq!(
+            unloaded_date_text("2026/12/06", display(DateFormat::Iso)),
+            "2026-12-06"
+        );
+        assert_eq!(
+            unloaded_date_text("2026/12/06", display(DateFormat::Us)),
+            "12/06/2026"
+        );
+        assert_eq!(unloaded_date_text("", display(DateFormat::Iso)), "—");
+        assert_eq!(
+            unloaded_date_text("not a date", display(DateFormat::Iso)),
+            "not a date"
+        );
+    }
+}
+
+#[cfg(test)]
+mod font_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn cjk_fallback_is_appended_after_the_latin_faces() {
+        let Some((_path, bytes)) = first_available_font(CJK_FONT_CANDIDATES) else {
+            // A distribution without a CJK font keeps the built-in faces; the
+            // runtime path is then a no-op rather than a failure.
+            return;
+        };
+        assert!(!bytes.is_empty());
+        let mut fonts = egui::FontDefinitions::default();
+        let key = load_cjk_fallback(&mut fonts).expect("the candidate was just read");
+        fonts.families.insert(
+            bold_family(),
+            vec!["noto-sans-bold".to_string(), "noto-sans".to_string()],
+        );
+        append_fallback_font(&mut fonts, &key);
+        for family in [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            bold_family(),
+        ] {
+            let list = fonts.families.get(&family).expect("family is present");
+            assert_eq!(
+                list.last().map(String::as_str),
+                Some(key.as_str()),
+                "fallback must be last in {family:?}"
+            );
+        }
     }
 }
 

@@ -1282,3 +1282,26 @@ unsupported rather than rendered.
 | `535-gui-thumbs-many-top.png` | P2-4 | `//depot/many/` (300 of 300 files) at Thumbnails 80, img001..img021 visible; GUI VmRSS 209,824 kB before scrolling. |
 | `536-gui-thumbs-many-bottom.png` | P2-4 | The end of the same folder: img274..img300 render correctly; VmRSS 363,812 kB after the first pass and 366,864 kB after two more full cycles, a plateau under the 48-megapixel cache cap. |
 | [`537-live-thumbnails.txt`](537-live-thumbnails.txt) | P2-4 | Environment, build hashes, seed sizes, exact refusal strings, cache constants and RSS measurements, the new `thumbnail_tests`, checks and [PENDING] items (Maya option, PNG-only decoding, hidden cache counters, tooltip capture, folder-address navigation). |
+## Localisation, charset and dates live check (2026-12-06)
+
+A disposable loopback server held four depot files, including a UTF-8 path and
+content, two submitted changes, a label and one archived workspace. The live
+debug GUI switched the date layout and clock controls, checked server and local
+time, exercised the invalid-value fallback, rendered non-ASCII server text, and
+read the fixed charset state in the connection surface. The run exposed and
+fixed two real defects: the Unloaded surface bypassed the shared date formatter,
+and the bundled font families had no CJK glyphs.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `538-gui-display-preferences.png` | P2-9 | Display page: date layout, time layout, seconds and server/local time zone are live controls with a formatted sample; language and encoding controls are disabled with their core reasons. |
+| `539-gui-iso-eu-submitted.png` | P2-9 | Submitted Changelists with ISO (top, `2026-12-06`) and EU (bottom, `06/12/2026`); both live changes use the selected layout. |
+| `540-gui-workspaces-vs-unloaded-before.png` | P2-9 | Before the fix: the main Workspaces view renders `2026-12-06` while the Unloaded surface renders the same server date as `2026/12/06`. |
+| `541-gui-invalid-display-settings-fallback.png` | P2-9 | Persisted `mars-42`/`warp`/`orbital` values fall back to OS default, 24-hour and Server time on load without an error dialog. |
+| `542-gui-nonascii-preview-before.png` | P2-9 | Before the font fix: accented Latin and Greek render, but Japanese text and the file name are replacement boxes. |
+| `543-gui-connection-charset.png` | P2-9 | Connection Environment reports `UTF-8 (wire charset=1)` from the fixed core; "Choose Character Encoding..." is disabled. |
+| `544-gui-unloaded-date-fixed.png` | P2-9 | After the fix: the Unloaded surface shows old-ws as `2026-12-06`, matching the main Workspaces view. |
+| `545-gui-nonascii-preview-fixed.png` | P2-9 | After the fix: the Japanese file name, tree row, log line and preview render alongside the Latin and Greek text. |
+| `546-gui-server-vs-local-time.png` | P2-9 | Left: server time with ISO and 24-hour (`2026-12-06 12:31 UTC`). Right: the same instant in local time (Europe/Rome) with US, 12-hour and seconds (`12/06/2026 01:31:15 PM`). |
+| `547-live-localisation.txt` | P2-9 | Environment, build hashes, seed, per-step observations, the two fixes and tests, [PENDING] language/charset items and residual limits. |
+
