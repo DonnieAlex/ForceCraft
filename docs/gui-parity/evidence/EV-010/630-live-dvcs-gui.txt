@@ -1,0 +1,63 @@
+ForceCraft DVCS live check — GUI shape, refusals and repo-name parity (issue #288)
+Date: 2026-12-06
+
+Server: 127.0.0.1:18888, disposable root /tmp/opencode/fc-288/root.
+GUI: /home/alessio/OpenCodeProjects/p4d/fc-wt-288/target/debug/forcecraft-gui
+     (issue/288-gui-dvcs at 9222880 plus the two fixes), SHA-256
+     9c78122ea783329a16702196c71212bada5f9083b82e26dbca253f9a6af7cf34.
+Server: target/debug/forcecraft, SHA-256
+     5e63c6eded5d14c317706a9df2e647ea712030784490760324e37118b9720095.
+Client: target/debug/fcc, SHA-256
+     b9e4a7eddfb0e275ece145b8659f664d205738ee9f1aa4c09d1bb841b0041401.
+Display: private nested kwin_wayland Xwayland :1, 1600x1000, XTest input
+     and ImageMagick import frames. Isolated settings and instance socket.
+
+1. GUI surface
+Frames 621-624 show the Repos tab before and after a GUI-created spec.
+The File > New menu offers Folder, Pending Changelist, Branch Mapping,
+Label, Job, Stream, Depot, User, Group, Repo and HTML Tab; it has no
+init, clone, fetch or push entry. Actions and Connection likewise have
+no transfer item. There is no progress window or cancellation surface.
+
+The Repos details pane now keeps the DVCS note inside the visible strip
+at the default 789 px pane (before the fix it was painted at x=1680 and
+clipped). The note reads: repo specs only; clone/fetch/push unsupported.
+
+2. Git References
+Frame gui-gitrefs-unsupported.png shows the Git References tab with the
+reason: this core exposes graph log/rev-list/cat-file but no ref listing
+command. No query is sent.
+
+3. Repo-name validation parity
+GUI frame 625 shows //depot//bad refused inline; pressing Create kept the
+same error and `fcc repos` still listed only //depot/repo/live288.
+The same value is refused by the CLI before it opens a connection:
+
+$ fcc repo -o '//depot//bad'
+fcc: invalid repository name '//depot//bad'; use a // depot path with at least two components, such as //depot/repo/name
+[exit 1]
+
+$ fcc repo -o '//depot/../bad'
+fcc: invalid repository name '//depot/../bad'; use a // depot path with at least two components, such as //depot/repo/name
+[exit 1]
+
+$ fcc repo -o '//depot/bad/'
+fcc: invalid repository name '//depot/bad/'; use a // depot path with at least two components, such as //depot/repo/name
+[exit 1]
+
+$ fcc repo -o '//depot/bad\evil'
+fcc: invalid repository name '//depot/bad\evil'; use a // depot path with at least two components, such as //depot/repo/name
+[exit 1]
+
+$ fcc repo -o '//depot/bad:evil'
+fcc: invalid repository name '//depot/bad:evil'; use a // depot path with at least two components, such as //depot/repo/name
+[exit 1]
+
+The GUI uses the same component rule as fcc and the server: at least two
+components, none empty/./.., and none with backslash, colon or NUL. The
+new test repo_names_follow_the_cli_component_rule covers both lists.
+
+4. Scope
+Clone, fetch and push remain unsupported; the row is not Done. The
+supported subset is repo create/list/read, fcc graph log/rev-list/cat-file,
+and explicit local refusals.

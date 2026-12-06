@@ -1,0 +1,33 @@
+ForceCraft DVCS refusals — init, clone and fetch (issue #288)
+Date: 2026-12-06
+
+Server: 127.0.0.1:18888 (running), disposable root /tmp/opencode/fc-288/root.
+Each command below was refused locally: exit 1, stdout empty, and no
+workspace or repository record was created. The server log gained no
+request for these four commands.
+
+$ fcc init /tmp/opencode/fc-288/checkout
+fcc: init is not supported: the server can create a bare repository with `fcc repo -i`, but it has no command that builds a local worktree and workspace for it; no local workspace was created or changed; supported commands: repo, repos, graph
+[exit 1]
+checkout was not created
+
+$ fcc clone git://example.invalid/repo
+fcc: clone is not supported: the server exposes repository administration and read-only graph queries, and no command copies a repository and its history into a workspace; cannot copy 'git://example.invalid/repo'; supported commands: repo, repos, graph
+[exit 1]
+
+$ fcc fetch
+fcc: fetch is not supported: the server has no Git fetch service, so there is no remote connection, ref negotiation or object transfer to run; no remote was supplied and no default remote exists; supported commands: repo, repos, graph
+[exit 1]
+
+$ fcc fetch git://example.invalid/repo
+fcc: fetch is not supported: the server has no Git fetch service, so there is no remote connection, ref negotiation or object transfer to run; remote 'git://example.invalid/repo' was not contacted; supported commands: repo, repos, graph
+[exit 1]
+
+$ fcc repos
+//depot/repo/live288 accept  2026/12/06 17:13:58 Created by accept. 
+[exit 0]
+
+The GUI offers no init, clone or fetch command. Its File > New menu has
+Repo... (specification only); the Repos details pane says clone/fetch/push
+are unsupported. There is no transfer dialog, progress window or cancel
+surface because no transfer can start.

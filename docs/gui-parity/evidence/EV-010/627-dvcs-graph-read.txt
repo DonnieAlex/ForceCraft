@@ -1,0 +1,29 @@
+ForceCraft repository surface — graph log/rev-list live check (issue #288)
+Date: 2026-12-06
+
+Server: 127.0.0.1:18888, disposable root /tmp/opencode/fc-288/root
+Repository: //depot/repo/live288, created through the GUI in frame 622-623.
+The server stores it as /tmp/opencode/fc-288/root/graph/depot/repo/live288.git.
+A disposable seed worktree pushed two commits to refs/heads/master; the
+queries below use the public fcc graph path, not a local git shortcut.
+
+$ fcc graph log -n //depot/repo/live288
+702036a8c489319cc526c96f82ac0245d7eab551 accept accept@example.invalid 1796577411 Second graph commit
+e20db058fa072bfc76f89e2917f3e1f8b4d98bfe accept accept@example.invalid 1796577411 First graph commit[exit 0]
+
+$ fcc graph rev-list -n //depot/repo/live288
+702036a8c489319cc526c96f82ac0245d7eab551
+e20db058fa072bfc76f89e2917f3e1f8b4d98bfe
+[exit 0]
+
+$ fcc graph log -n //depot/repo/missing
+Repo '//depot/repo/missing' doesn't exist.
+[exit 1]
+
+$ fcc graph cat-file -t -n //depot/repo/live288 $(git rev-parse HEAD:readme.txt)
+blob
+[exit 0]
+
+The log lines are '<sha> <author> <email> <unix-time> <subject>' as written
+by the server's bounded git log. The GUI has no repo-history surface; it
+offers repo specs and read-only graph is reached from fcc.

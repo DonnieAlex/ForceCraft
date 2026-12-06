@@ -1,0 +1,30 @@
+ForceCraft DVCS refusals — push and pull are replica replication (issue #288)
+Date: 2026-12-06
+
+Server: 127.0.0.1:18888, disposable root /tmp/opencode/fc-288/root.
+The push/pull names map to ForceCraft server replication, not Git transfer.
+No edge (FORCECRAFT_EDGE) is configured on this server and it is not a
+replica (FORCECRAFT_MASTER is unset), so both refuse explicitly. They do
+not move commits in //depot/repo/live288; the graph read afterwards is
+unchanged and the repository worktree was not contacted.
+
+$ fcc push
+Server has not been configured to provide this service.
+[exit 1]
+
+$ fcc push 127.0.0.1:18889
+Server has not been configured to provide this service.
+[exit 1]
+
+$ fcc pull
+Pull only allowed on replica servers.
+[exit 1]
+
+$ fcc graph rev-list -n //depot/repo/live288
+702036a8c489319cc526c96f82ac0245d7eab551
+e20db058fa072bfc76f89e2917f3e1f8b4d98bfe
+[exit 0]
+
+The GUI exposes neither push nor pull. The Repos details pane's DVCS
+note names clone/fetch/push as unsupported; no menu or toolbar item
+starts replica replication from the desktop client.

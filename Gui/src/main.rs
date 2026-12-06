@@ -10715,6 +10715,28 @@ fn spec_list_lines(value: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Repository names use the same rule as the client core and the server: a
+/// `//` depot path with at least two components, none empty, `.` or `..`, and
+/// none containing a backslash, colon or NUL. Keeping the check in the GUI
+/// refuses an unsafe name inline instead of sending a save that the server
+/// answers with a generic name error.
+fn valid_repo_name(name: &str) -> bool {
+    if !name.starts_with("//") {
+        return false;
+    }
+    let rest = name.trim_start_matches('/');
+    let components: Vec<&str> = rest.split('/').collect();
+    components.len() >= 2
+        && components.iter().all(|component| {
+            !component.is_empty()
+                && *component != "."
+                && *component != ".."
+                && !component.contains('\\')
+                && !component.contains(':')
+                && !component.contains('\0')
+        })
+}
+
 fn validate_spec_form(
     spec_type: SpecType,
     form: &mut SpecForm,
@@ -10739,7 +10761,9 @@ fn validate_spec_form(
         if !form.field_errors.contains_key(name_key) {
             spec_field_error(form, name_key, format!("{} name is required.", spec_type.label()));
         }
-    } else if name.chars().any(char::is_whitespace) {
+    } else if spec_type != SpecType::Repo && name.chars().any(char::is_whitespace) {
+        // Repo names follow the client core and server path rule, which allows
+        // a space inside a component; the other spec identities do not.
         spec_field_error(
             form,
             name_key,
@@ -10772,12 +10796,11 @@ fn validate_spec_form(
                 }
             }
             SpecType::Repo => {
-                let parts = name.trim_start_matches("//").split('/').count();
-                if !name.starts_with("//") || parts < 2 {
+                if !valid_repo_name(&name) {
                     spec_field_error(
                         form,
                         name_key,
-                        "Repo name must be a depot path such as //depot/repo/name.".to_string(),
+                        "Repo name must be a safe // depot path with at least two components, such as //depot/repo/name.".to_string(),
                     );
                 }
             }
@@ -18257,6 +18280,13 @@ fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
             }
         }
     }
+}
+
+/// The details strip shows secondary fields in a right-hand column only when
+/// it is wide enough for both columns. The default 789 px pane is not, so the
+/// helper keeps notes such as the Repos DVCS limit inside the visible rect.
+fn detail_fields_use_two_columns(width: f32) -> bool {
+    width >= 1180.0
 }
 
 impl App {
@@ -45196,11 +45226,61 @@ impl App {
         let painter = ui.painter();
         let left_x = rect.left() + 20.0;
         let value_x = rect.left() + 150.0;
-        let right_label_x = rect.left() + 880.0;
-        let right_value_x = rect.left() + 1010.0;
         let mut y = rect.top() + 6.0;
-        for index in 0..left.len().max(right.len()) {
-            if let Some((label, value)) = left.get(index) {
+        if detail_fields_use_two_columns(rect.width()) {
+            let right_label_x = rect.left() + 880.0;
+            let right_value_x = rect.left() + 1010.0;
+            for index in 0..left.len().max(right.len()) {
+                if let Some((label, value)) = left.get(index) {
+                    painter.text(
+                        Pos2::new(left_x, y + 8.0),
+                        Align2::LEFT_CENTER,
+                        *label,
+                        FontId::proportional(13.0),
+                        theme_text_dim(),
+                    );
+                    painter.text(
+                        Pos2::new(value_x, y + 8.0),
+                        Align2::LEFT_CENTER,
+                        truncate_text(
+                            ui.ctx(),
+                            value,
+                            13.0,
+                            (right_label_x - value_x - 20.0).max(80.0),
+                        ),
+                        FontId::proportional(13.0),
+                        theme_text(),
+                    );
+                }
+                if let Some((label, value)) = right.get(index) {
+                    painter.text(
+                        Pos2::new(right_label_x, y + 8.0),
+                        Align2::LEFT_CENTER,
+                        *label,
+                        FontId::proportional(13.0),
+                        theme_text_dim(),
+                    );
+                    painter.text(
+                        Pos2::new(right_value_x, y + 8.0),
+                        Align2::LEFT_CENTER,
+                        truncate_text(
+                            ui.ctx(),
+                            value,
+                            13.0,
+                            (rect.right() - right_value_x - 20.0).max(80.0),
+                        ),
+                        FontId::proportional(13.0),
+                        theme_text(),
+                    );
+                }
+                y += 23.0;
+            }
+        } else {
+            // The details strip is narrower than the two-column layout, so a
+            // right-hand note would be painted outside the visible rect. The
+            // default 789 px pane made the Repos DVCS note unreachable; stack
+            // the secondary fields under the primary ones instead.
+            for (label, value) in left.iter().chain(right.iter()) {
                 painter.text(
                     Pos2::new(left_x, y + 8.0),
                     Align2::LEFT_CENTER,
@@ -45211,28 +45291,17 @@ impl App {
                 painter.text(
                     Pos2::new(value_x, y + 8.0),
                     Align2::LEFT_CENTER,
-                    truncate_text(ui.ctx(), value, 13.0, (right_label_x - value_x - 20.0).max(80.0)),
+                    truncate_text(
+                        ui.ctx(),
+                        value,
+                        13.0,
+                        (rect.right() - value_x - 20.0).max(80.0),
+                    ),
                     FontId::proportional(13.0),
                     theme_text(),
                 );
+                y += 23.0;
             }
-            if let Some((label, value)) = right.get(index) {
-                painter.text(
-                    Pos2::new(right_label_x, y + 8.0),
-                    Align2::LEFT_CENTER,
-                    *label,
-                    FontId::proportional(13.0),
-                    theme_text_dim(),
-                );
-                painter.text(
-                    Pos2::new(right_value_x, y + 8.0),
-                    Align2::LEFT_CENTER,
-                    truncate_text(ui.ctx(), value, 13.0, (rect.right() - right_value_x - 20.0).max(80.0)),
-                    FontId::proportional(13.0),
-                    theme_text(),
-                );
-            }
-            y += 23.0;
         }
     }
 
@@ -74157,6 +74226,53 @@ mod secondary_view_tests {
         let spec = queued.input_spec.as_deref().expect("repo spec input");
         assert!(spec.contains("Repo:\t//depot/repos/tools"));
         assert!(spec.contains("Options:\tlfs"));
+    }
+
+    #[test]
+    fn repo_names_follow_the_cli_component_rule() {
+        for good in [
+            "//depot/repo/alpha",
+            "//depot/alpha",
+            "//depot/repo/with space",
+        ] {
+            assert!(valid_repo_name(good), "{good:?} should be accepted");
+        }
+        for bad in [
+            "",
+            "depot/repo",
+            "//",
+            "//depot",
+            "//depot/../alpha",
+            "//depot//alpha",
+            "//depot/alpha/",
+            "//depot/alpha\\beta",
+            "//depot/alpha:beta",
+        ] {
+            assert!(!valid_repo_name(bad), "{bad:?} should be rejected");
+        }
+
+        let mut form = SpecForm::default();
+        form.values
+            .insert("Repo".to_string(), "//depot//alpha".to_string());
+        validate_spec_form(SpecType::Repo, &mut form, true, &[]);
+        assert!(
+            form.field_errors.contains_key("Repo"),
+            "an unsafe component is refused inline"
+        );
+
+        let mut form = SpecForm::default();
+        form.values
+            .insert("Repo".to_string(), "//depot/repo/alpha".to_string());
+        validate_spec_form(SpecType::Repo, &mut form, true, &[]);
+        assert!(!form.field_errors.contains_key("Repo"));
+    }
+
+    #[test]
+    fn details_notes_stack_when_the_default_pane_is_too_narrow() {
+        assert!(!detail_fields_use_two_columns(789.0));
+        assert!(!detail_fields_use_two_columns(1179.9));
+        assert!(detail_fields_use_two_columns(1180.0));
+        assert!(detail_fields_use_two_columns(1600.0));
     }
 }
 

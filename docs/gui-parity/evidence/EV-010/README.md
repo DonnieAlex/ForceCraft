@@ -5,12 +5,13 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 620 numbered records, contiguous 1–620, and every
+Index status (2026-12-06): 630 numbered records, contiguous 1–630, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
-repository/DVCS command-surface records 615–620.
+repository/DVCS command-surface records 615–620; issue #288 added the live
+desktop/GUI DVCS subset records 621–630.
 
 ## Environment
 
@@ -1553,3 +1554,51 @@ states that only repo specs are supported.
 | [`618-dvcs-invalid-repo.txt`](618-dvcs-invalid-repo.txt) | #303 | Relative and one-component names plus a bare `repo -d` were rejected with the accepted shape. |
 | [`619-dvcs-repo-delete.txt`](619-dvcs-repo-delete.txt) | #303 | The test repository was deleted and the following `repos` listing was empty. |
 | [`620-dvcs-help-and-checks.txt`](620-dvcs-help-and-checks.txt) | #303 | The help subset and command notes, client tests, `cargo check` and the original-prose check. |
+
+## Live desktop DVCS subset — GUI and CLI check (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:18888 with super-user `accept` and a
+private nested `kwin_wayland` Xwayland display :1 ran the desktop client. The
+Repos tab started empty, a `New Repo Spec` template was opened through
+File > New > Repo, `//depot/repo/live288` was created from the GUI and the list
+refreshed from `user-repos`. Selecting the row and opening it with a
+double-click read the stored spec back through `user-repo -o`. A disposable
+seed repository pushed two commits into the server's bare
+`graph/depot/repo/live288.git`; `fcc graph log` and `graph rev-list` returned
+them, while a missing name stayed a server error. `init`, `clone` and `fetch`
+failed locally with exit 1 and created no workspace; `push` and `pull` refused
+with the replica-replication messages. No GUI menu or toolbar offers a
+transfer command, and the Repos details note names clone/fetch/push as
+unsupported.
+
+The run found two GUI defects. An unsafe repo name such as `//depot//bad` was
+accepted inline because the GUI only counted components; it now uses the same
+empty/current/parent/backslash/colon/NUL component rule as `fcc` and the
+server. The Repos DVCS note was painted at x=1680 in the default 789 px details
+strip and was invisible; secondary detail fields now stack under the primary
+fields when the strip is too narrow. `cargo test -p forcecraft-gui` covers both
+with `repo_names_follow_the_cli_component_rule` and
+`details_notes_stack_when_the_default_pane_is_too_narrow`.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`621-gui-repos-empty.png`](621-gui-repos-empty.png) | #288 | The Repos tab is empty before any spec, and the shell offers only the File/Edit/Search/View/Actions/Connection/Tools/Window/Help menus and normal toolbar commands. |
+| [`622-gui-repo-new-template.png`](622-gui-repo-new-template.png) | #288 | File > New > Repo opened the server template `//depot/repo/newrepo` with Owner, Created, Description, Options and DefaultBranch fields and only Create/Cancel/Delete actions. |
+| [`623-gui-repos-list.png`](623-gui-repos-list.png) | #288 | The GUI-created `//depot/repo/live288` appears with owner `accept`, the creation time and `lfs`; the Log records `Repo //depot/repo/live288 saved.` and the matching `user-repos` row. |
+| [`624-gui-repo-details-dvcs.png`](624-gui-repo-details-dvcs.png) | #288 | The selected row's details pane shows the stored fields and the visible note `repo specs only; clone/fetch/push unsupported`. |
+| [`625-gui-repo-invalid.png`](625-gui-repo-invalid.png) | #288 | `//depot//bad` is refused inline with the safe-component message and Create does not send a save. |
+| [`626-gui-repo-open-spec.png`](626-gui-repo-open-spec.png) | #288 | Double-clicking the row loaded `Repo Spec: //depot/repo/live288` from `user-repo -o`; Repo, Owner, Created, Description, Options and DefaultBranch match the CLI read. |
+| [`627-dvcs-graph-read.txt`](627-dvcs-graph-read.txt) | #288 | `graph log` and `graph rev-list` returned the two seeded commits; a missing repository returned `Repo '//depot/repo/missing' doesn't exist.`; `cat-file -t` returned `blob`. |
+| [`628-dvcs-transfer-refusals.txt`](628-dvcs-transfer-refusals.txt) | #288 | `init`, `clone`, `fetch` (no remote) and `fetch <remote>` exited 1 with local reasons, wrote only stderr and created no checkout or repository record. |
+| [`629-dvcs-replica-push-pull.txt`](629-dvcs-replica-push-pull.txt) | #288 | `push`/`push <address>` reported the unconfigured service and `pull` reported replica-only; the graph read was unchanged. |
+| [`630-live-dvcs-gui.txt`](630-live-dvcs-gui.txt) | #288 | Records the build hashes, menu audit (no clone/fetch/push), Git References reason, CLI/GUI repo-name parity and the remaining unsupported scope. |
+
+Support frames: [`gui-file-new-menu.png`](gui-file-new-menu.png),
+[`gui-connection-menu.png`](gui-connection-menu.png),
+[`gui-gitrefs-unsupported.png`](gui-gitrefs-unsupported.png),
+[`gui-repo-new-filled.png`](gui-repo-new-filled.png) and
+[`repo-details-dvcs-before-fix.png`](repo-details-dvcs-before-fix.png). The
+before-fix frame shows the note was absent from the default details strip. The
+GUI has no repository-history surface; graph log/rev-list remain `fcc` reads
+under the #303 subset. Clone, fetch and push remain `[PENDING]`, so P2-5 is not
+Done.
