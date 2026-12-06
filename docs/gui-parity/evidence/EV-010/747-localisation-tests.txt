@@ -1,0 +1,66 @@
+Focused localisation, date and non-ASCII tests (issue #194)
+Date: 2026-12-06
+Base: origin/master d2c0b4b, branch issue/194-gui-l10n.
+
+Command
+  cargo test -p forcecraft-gui
+
+Result
+  test result: ok. 332 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
+  finished in 1.16s.
+
+New or extended cases that pin this task's boundary:
+
+  localisation_tests::every_boundary_key_returns_english_prose
+    Every l10n::TextKey returns non-empty English prose with no control
+    characters. The single bundled language is English and the read-only
+    encoding name is "Unicode (UTF-8)".
+
+  localisation_tests::language_selector_reason_names_the_missing_catalogue
+    The disabled language control states that only English is bundled, that
+    the build ships no translation catalogues, and that the selector is
+    disabled. It never claims an available alternate language.
+
+  localisation_tests::charset_control_reason_names_the_fixed_utf8_core
+    The disabled per-connection charset control states that the core is fixed
+    to UTF-8 (wire charset=1) and that the GUI does not propagate a charset
+    override to commands or decode paths.
+
+  localisation_tests::system_info_reports_the_single_bundled_language
+    Help > System Info reports "English (only bundled language)" from the same
+    boundary constant, so the info surface cannot drift from the Display page.
+
+  mfa_tests::charset_and_mfa_management_controls_state_the_exact_limits
+    The Connection menu's disabled "Choose Character Encoding..." entry and
+    the Connection Environment row use the same UTF-8 reason; MFA keeps its
+    separate prompt/CLI explanation.
+
+  date_display_tests::invalid_persisted_date_values_fall_back_to_the_builtin_defaults
+    mars-42/warp/orbital and blank keys are rejected by from_key, while the
+    documented aliases (dmy, ymd, mdy, 24/12-hour, local-time) still restore.
+    The defaults remain OS layout, 24-hour and Server time.
+
+  date_display_tests::non_ascii_values_pass_through_the_date_surface_unchanged
+    An unparseable or non-ASCII value is returned byte-for-byte; a valid
+    timestamp still honours the configured layout.
+
+  settings_persistence_tests::display_locale_preferences_persist_and_invalid_values_fall_back
+    ISO / 12-hour / seconds / local time are written as ui.display.* keys,
+    restored by a new App, and unknown values fall back to the defaults
+    without rewriting the stored keys.
+
+  non_ascii_text_tests::truncation_counts_characters_not_bytes
+    Japanese text and an emoji are truncated by scalar value, never by byte,
+    and the ellipsis does not split a code point.
+
+  non_ascii_text_tests::filter_values_round_trip_non_ascii_paths_and_delimiters
+    A depot path with Japanese characters round-trips through the filter
+    escape/unescape pair with a literal backslash and delimiter intact.
+
+  non_ascii_text_tests::csv_and_html_keep_utf8_text_intact
+    CSV/HTML export keep café and Japanese text unchanged while still
+    escaping CSV quotes and HTML metacharacters.
+
+  non_ascii_text_tests::export_slug_collapses_non_ascii_without_panicking
+    A stem with no ASCII alphanumerics falls back to the documented fixed
+    name instead of emitting raw bytes.

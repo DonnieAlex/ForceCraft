@@ -16050,15 +16050,92 @@ fn parse_pending_bridge_changes(raw: &str) -> Option<BTreeSet<u32>> {
 // ignored as a whole rather than partially reconstructing a connection.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Localisation boundary (#194)
+//
+// This build ships exactly one compiled-in English catalogue. Every string a
+// translation would replace is addressed through `TextKey`, and `text()` is
+// the single lookup that would consult a catalogue. Nothing here invents a
+// translation: the language selector and the per-connection charset override
+// stay disabled with the exact core limits, while date/time layout is the one
+// regional path that is both live and persisted (`ui.display.*`).
+// ---------------------------------------------------------------------------
+
+mod l10n {
+    /// The only language bundled with this build.
+    pub const UI_LANGUAGE: &str = "English";
+
+    /// Why the language selector accepts no other value. The wording names the
+    /// missing catalogue instead of pretending that a switch exists.
+    pub const LANGUAGE_UNAVAILABLE: &str =
+        "Only English is bundled: this build ships no translation catalogues, so the \
+         language selector is disabled and no other language is pretended.";
+
+    /// Why the encoding controls are read-only.
+    pub const CHARSET_UNAVAILABLE: &str =
+        "The client core is fixed to UTF-8 (wire charset=1) and the GUI does not \
+         propagate a charset override to commands or decode paths, so this \
+         per-connection control stays disabled.";
+
+    /// Stable identifiers for the strings a catalogue would translate. Keys are
+    /// never the English text, so a translation can change wording without
+    /// touching call sites.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TextKey {
+        LanguageSelectorLabel,
+        LanguageUnavailable,
+        EncodingSectionLabel,
+        EncodingNewConnections,
+        EncodingMergeToggle,
+        EncodingUnavailable,
+        UnicodeUtf8,
+    }
+
+    impl TextKey {
+        /// Every key, used by the catalogue test so a new entry cannot be
+        /// added without an English string. Test-only to keep the shipped
+        /// binary free of a list no runtime path reads.
+        #[cfg(test)]
+        pub const ALL: [TextKey; 7] = [
+            TextKey::LanguageSelectorLabel,
+            TextKey::LanguageUnavailable,
+            TextKey::EncodingSectionLabel,
+            TextKey::EncodingNewConnections,
+            TextKey::EncodingMergeToggle,
+            TextKey::EncodingUnavailable,
+            TextKey::UnicodeUtf8,
+        ];
+    }
+
+    /// The English catalogue. A real translation would be another match arm or
+    /// a different implementation of this function; no call site changes.
+    pub fn text(key: TextKey) -> &'static str {
+        match key {
+            TextKey::LanguageSelectorLabel => {
+                "Language used for application menus, labels and dialogs:"
+            }
+            TextKey::LanguageUnavailable => LANGUAGE_UNAVAILABLE,
+            TextKey::EncodingSectionLabel => {
+                "Set encoding for all new connections to unicode servers to:"
+            }
+            TextKey::EncodingNewConnections => {
+                "Use the following encoding for new connections:"
+            }
+            TextKey::EncodingMergeToggle => {
+                "Use the system character encoding when connected to non-unicode servers"
+            }
+            TextKey::EncodingUnavailable => CHARSET_UNAVAILABLE,
+            TextKey::UnicodeUtf8 => "Unicode (UTF-8)",
+        }
+    }
+}
+
 const RECENT_STORE_KEY: &str = "conn.recent.v1";
 const FAVORITE_STORE_KEY: &str = "conn.favorites.v1";
 const MAX_RECENT_CONNECTIONS: usize = 10;
 const MAX_FAVORITE_CONNECTIONS: usize = 30;
 const MAX_CONNECTION_NAME_CHARS: usize = 80;
 const CLIENT_CORE_CHARSET: &str = "UTF-8";
-const CHARSET_UNAVAILABLE: &str =
-    "The client core is fixed to UTF-8 (wire charset=1) and has no \
-     character-encoding override, so this control stays disabled.";
 const MFA_UNAVAILABLE: &str =
     "MFA is prompted during login with a 6-digit or recovery code. Account \
      enrollment and recovery-code management are CLI-only (`fcc mfa ...`).";
@@ -36659,7 +36736,7 @@ impl App {
             item_disabled_reason(
                 "Choose Character Encoding...",
                 "",
-                CHARSET_UNAVAILABLE,
+                l10n::text(l10n::TextKey::EncodingUnavailable),
             ),
             item_disabled_reason("SSL Settings...", "", SSL_UNAVAILABLE),
             item_disabled_reason(
@@ -59319,50 +59396,45 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new("Localization:").strong());
         ui.add_space(6.0);
+        let language = l10n::UI_LANGUAGE;
         ui.add_enabled_ui(false, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Language used for application menus, labels and dialogs:");
+                ui.label(l10n::text(l10n::TextKey::LanguageSelectorLabel));
                 egui::ComboBox::from_id_salt("pref_language")
-                    .selected_text("English")
+                    .selected_text(language)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.pref_language, 0, "English");
+                        ui.selectable_value(&mut self.pref_language, 0, language);
                     });
             });
         });
         ui.label(
-            RichText::new(
-                "Only English is bundled: this build ships no translation catalogues, so the \
-                 language selector is disabled and no other language is pretended.",
-            )
-            .color(theme_text_dim()),
+            RichText::new(l10n::text(l10n::TextKey::LanguageUnavailable))
+                .color(theme_text_dim()),
         );
         ui.add_space(8.0);
-        ui.label("Set encoding for all new connections to unicode servers to:");
+        ui.label(l10n::text(l10n::TextKey::EncodingSectionLabel));
+        let unicode_utf8 = l10n::text(l10n::TextKey::UnicodeUtf8);
         ui.add_enabled_ui(false, |ui| {
             ui.horizontal(|ui| {
                 ui.checkbox(
                     &mut self.pref_encoding,
-                    "Use the following encoding for new connections:",
+                    l10n::text(l10n::TextKey::EncodingNewConnections),
                 );
                 egui::ComboBox::from_id_salt("pref_encoding")
-                    .selected_text("Unicode (UTF-8)")
+                    .selected_text(unicode_utf8)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.pref_encoding_value, 0, "Unicode (UTF-8)");
+                        ui.selectable_value(&mut self.pref_encoding_value, 0, unicode_utf8);
                     });
             });
         });
         ui.label(
-            RichText::new(
-                "The bundled client core is fixed to UTF-8. The GUI does not propagate a charset \
-                 override to commands or decode paths, so this value is shown read-only rather \
-                 than claiming a change that cannot take effect.",
-            )
-            .color(theme_text_dim()),
+            RichText::new(l10n::text(l10n::TextKey::EncodingUnavailable))
+                .color(theme_text_dim()),
         );
         ui.add_enabled_ui(false, |ui| {
             ui.checkbox(
                 &mut self.pref_merge_encoding,
-                "Use the system character encoding when connected to non-unicode servers",
+                l10n::text(l10n::TextKey::EncodingMergeToggle),
             );
         });
         if before
@@ -65697,7 +65769,7 @@ impl App {
         ));
         rows.push((
             "UI language".to_string(),
-            "English (only bundled language)".to_string(),
+            format!("{} (only bundled language)", l10n::UI_LANGUAGE),
         ));
         rows.push((
             "Credential".to_string(),
@@ -78469,8 +78541,9 @@ mod mfa_tests {
     #[test]
     fn charset_and_mfa_management_controls_state_the_exact_limits() {
         assert_eq!(CLIENT_CORE_CHARSET, "UTF-8");
-        assert!(CHARSET_UNAVAILABLE.contains("fixed to UTF-8"));
-        assert!(CHARSET_UNAVAILABLE.contains("no character-encoding override"));
+        let charset_reason = l10n::text(l10n::TextKey::EncodingUnavailable);
+        assert!(charset_reason.contains("fixed to UTF-8"));
+        assert!(charset_reason.contains("does not propagate a charset override"));
         assert!(MFA_UNAVAILABLE.contains("prompted during login"));
         assert!(MFA_UNAVAILABLE.contains("CLI-only"));
 
@@ -78982,6 +79055,55 @@ mod settings_persistence_tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "settings file must stay owner-only");
         }
+    }
+
+    /// The only regional path a user can switch is the date/time layout. It
+    /// must persist, and an unknown persisted value must fall back instead of
+    /// leaving a half-applied locale.
+    #[test]
+    fn display_locale_preferences_persist_and_invalid_values_fall_back() {
+        let guard = SettingsTestGuard::new("persist-display-locale");
+        let mut app = App::new(egui::Context::default(), None);
+        app.pref_dates = DateFormat::Iso;
+        app.pref_time = TimeFormat::Hour12;
+        app.pref_seconds = true;
+        app.pref_time_zone = TimeZoneMode::Local;
+        app.persist_ui_state();
+
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get("ui.display.date_format").map(String::as_str),
+            Some("iso")
+        );
+        assert_eq!(
+            stored.get("ui.display.time_format").map(String::as_str),
+            Some("12h")
+        );
+        assert_eq!(
+            stored.get("ui.display.seconds").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            stored.get("ui.display.timezone").map(String::as_str),
+            Some("local")
+        );
+
+        let restored = App::new(egui::Context::default(), None);
+        assert_eq!(restored.pref_dates, DateFormat::Iso);
+        assert_eq!(restored.pref_time, TimeFormat::Hour12);
+        assert!(restored.pref_seconds);
+        assert_eq!(restored.pref_time_zone, TimeZoneMode::Local);
+
+        // Unknown keys are tolerated exactly like missing ones.
+        let mut invalid = load_settings_from(guard.path());
+        invalid.insert("ui.display.date_format".to_string(), "mars-42".to_string());
+        invalid.insert("ui.display.time_format".to_string(), "warp".to_string());
+        invalid.insert("ui.display.timezone".to_string(), "orbital".to_string());
+        save_settings(&invalid).expect("write invalid display values");
+        let fallback = App::new(egui::Context::default(), None);
+        assert_eq!(fallback.pref_dates, DateFormat::default());
+        assert_eq!(fallback.pref_time, TimeFormat::default());
+        assert_eq!(fallback.pref_time_zone, TimeZoneMode::default());
     }
 }
 
@@ -81523,6 +81645,157 @@ mod date_display_tests {
             unloaded_date_text("not a date", display(DateFormat::Iso)),
             "not a date"
         );
+    }
+
+    #[test]
+    fn invalid_persisted_date_values_fall_back_to_the_builtin_defaults() {
+        // The Display page persists stable keys; anything unrecognised must
+        // leave the in-memory default untouched instead of half-applying.
+        assert_eq!(DateFormat::from_key("mars-42"), None);
+        assert_eq!(TimeFormat::from_key("warp"), None);
+        assert_eq!(TimeZoneMode::from_key("orbital"), None);
+        assert_eq!(DateFormat::from_key("  "), None);
+        assert_eq!(DateFormat::from_key("ISO"), Some(DateFormat::Iso));
+
+        // Aliases written by older builds still restore.
+        assert_eq!(DateFormat::from_key("dmy"), Some(DateFormat::Os));
+        assert_eq!(DateFormat::from_key("ymd"), Some(DateFormat::Iso));
+        assert_eq!(DateFormat::from_key("mdy"), Some(DateFormat::Us));
+        assert_eq!(TimeFormat::from_key("12-hour"), Some(TimeFormat::Hour12));
+        assert_eq!(TimeZoneMode::from_key("local-time"), Some(TimeZoneMode::Local));
+
+        assert_eq!(DateFormat::default(), DateFormat::Os);
+        assert_eq!(TimeFormat::default(), TimeFormat::Hour24);
+        assert_eq!(TimeZoneMode::default(), TimeZoneMode::Server);
+    }
+
+    #[test]
+    fn non_ascii_values_pass_through_the_date_surface_unchanged() {
+        let display = display(DateFormat::Iso);
+        // A date the parser does not understand is never rewritten, and a
+        // non-ASCII label is not mistaken for a timestamp.
+        assert_eq!(format_date_time("not a date", display), "not a date");
+        assert_eq!(format_date_time("日本語", display), "日本語");
+        assert_eq!(
+            format_date_time("2026-12-06 日本語", display),
+            "2026-12-06 日本語"
+        );
+        // A valid timestamp still formats while its value stays UTF-8 clean.
+        assert_eq!(
+            format_date_time("2026-12-06 12:31 UTC", display),
+            "2026-12-06 12:31"
+        );
+    }
+}
+
+#[cfg(test)]
+mod localisation_tests {
+    use super::*;
+
+    #[test]
+    fn every_boundary_key_returns_english_prose() {
+        for key in l10n::TextKey::ALL {
+            let text = l10n::text(key);
+            assert!(!text.trim().is_empty(), "{key:?} must not be empty");
+            assert!(
+                !text.chars().any(char::is_control),
+                "{key:?} must not carry control characters"
+            );
+        }
+        assert_eq!(l10n::UI_LANGUAGE, "English");
+        assert_eq!(
+            l10n::text(l10n::TextKey::UnicodeUtf8),
+            "Unicode (UTF-8)"
+        );
+    }
+
+    #[test]
+    fn language_selector_reason_names_the_missing_catalogue() {
+        let reason = l10n::text(l10n::TextKey::LanguageUnavailable);
+        assert_eq!(reason, l10n::LANGUAGE_UNAVAILABLE);
+        assert!(reason.contains("Only English is bundled"));
+        assert!(reason.contains("no translation catalogues"));
+        assert!(reason.contains("disabled"));
+        // The boundary must never claim that another language is available.
+        assert!(!reason.contains("available languages"));
+        assert!(!reason.to_ascii_lowercase().contains("select a language"));
+    }
+
+    #[test]
+    fn charset_control_reason_names_the_fixed_utf8_core() {
+        let reason = l10n::text(l10n::TextKey::EncodingUnavailable);
+        assert_eq!(reason, l10n::CHARSET_UNAVAILABLE);
+        assert!(reason.contains("fixed to UTF-8"));
+        assert!(reason.contains("wire charset=1"));
+        assert!(reason.contains("does not propagate a charset override"));
+        assert!(reason.contains("per-connection control stays disabled"));
+        assert_eq!(CLIENT_CORE_CHARSET, "UTF-8");
+    }
+
+    #[test]
+    fn system_info_reports_the_single_bundled_language() {
+        let _guard = SettingsTestGuard::new("l10n-info-row");
+        let app = App::new(egui::Context::default(), None);
+        let rows = app.help_system_info_rows();
+        let language = rows
+            .iter()
+            .find(|(label, _)| label == "UI language")
+            .expect("UI language row");
+        assert_eq!(language.1, "English (only bundled language)");
+    }
+}
+
+#[cfg(test)]
+mod non_ascii_text_tests {
+    use super::*;
+
+    #[test]
+    fn truncation_counts_characters_not_bytes() {
+        // Four Japanese characters plus the ellipsis, never a split scalar.
+        let short = truncate_chars("日本語のファイル", 5);
+        assert_eq!(short, "日本語の…");
+        assert_eq!(short.chars().count(), 5);
+        assert!(std::str::from_utf8(short.as_bytes()).is_ok());
+
+        // An emoji is one scalar and must survive the boundary too.
+        assert_eq!(truncate_chars("a😀bcd", 3), "a😀…");
+        assert_eq!(truncate_chars("ab", 5), "ab");
+    }
+
+    #[test]
+    fn filter_values_round_trip_non_ascii_paths_and_delimiters() {
+        let value = "//depot/docs/notes-日本語.txt|päth\\x";
+        let escaped = escape_filter_value(value);
+        assert!(escaped.contains("日本語"));
+        assert_eq!(unescape_filter_value(&escaped), value);
+    }
+
+    #[test]
+    fn csv_and_html_keep_utf8_text_intact() {
+        assert_eq!(csv_escape("notes-日本語.txt"), "notes-日本語.txt");
+        assert_eq!(
+            html_escape("café <日本語>"),
+            "café &lt;日本語&gt;"
+        );
+        let table = ExportTable {
+            title: "日本語".to_string(),
+            headers: vec!["Path".to_string()],
+            rows: vec![vec!["café/日本語.txt".to_string()]],
+        };
+        let csv = table.to_csv();
+        assert!(csv.contains("日本語"));
+        let html = table.to_html("now");
+        assert!(html.contains("<title>日本語</title>"));
+        assert!(html.contains("café/日本語.txt"));
+    }
+
+    #[test]
+    fn export_slug_collapses_non_ascii_without_panicking() {
+        // A stem with no ASCII alphanumerics is not a path component; it falls
+        // back to the documented fixed name instead of emitting raw bytes.
+        assert_eq!(export_slug("日本語"), "export");
+        assert_eq!(export_slug("notes-日本語"), "notes");
+        assert_eq!(export_slug(""), "export");
     }
 }
 
