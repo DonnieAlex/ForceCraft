@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 749 numbered records, contiguous 1–749, and every
+Index status (2026-12-06): 759 numbered records, contiguous 1–759, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
@@ -23,7 +23,8 @@ thumbnail cache eviction records 706–715; issue #202 added the HTML tab
 sanitizer records 716–717; issue #199 added the image and folder diff edge
 case records 718–727; issue #200 added the dashboard recovery records 728–737;
 issue #203 added the context menu customization test records 738–739; issue
-#194 added the localisation, date and non-ASCII records 740–749.
+#194 added the localisation, date and non-ASCII records 740–749; issue #195
+added the repeatable screenshot driver and its capture records 750–759.
 
 ## Environment
 
@@ -2035,3 +2036,39 @@ Residual: no alternate language exists to exercise as a working path, no
 non-UTF-8 charset can be negotiated, local conversion needs a platform timezone
 probe and an offset-qualified source, colour emoji remain a text-backend
 limitation, and only X11/Xwayland was exercised.
+
+## Screenshot automation (issue #195, 2026-12-06)
+
+A single command now drives the existing PPM hook against a disposable
+loopback server and a small seeded workspace. `scripts/gui-screenshot.sh`
+starts the server, creates the client spec and files, waits for the view to
+settle through `FORCECRAFT_GUI_SCREENSHOT_READY` / `FORCECRAFT_GUI_READY_FILE`,
+and writes one frame or a numbered set. The capture below used the issue
+branch, an X11/Xwayland display, isolated settings/sockets and 1600x1000
+window geometry. The command, binary hashes, seed and per-frame observations
+are in [`759-gui-screenshot-automation.txt`](759-gui-screenshot-automation.txt).
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`750-files.png`](750-files.png) | #195 | Files lists the three seeded depot files; `hello.txt` is at #2/2 with the pending edit, and the other two are at #1/1. |
+| [`751-pending.png`](751-pending.png) | #195 | Pending Changelists lists the default change for `accept` with one file and the filter summary shows one match. |
+| [`752-submitted.png`](752-submitted.png) | #195 | Submitted Changelists lists changes 2 and 1, both submitted by `accept` through `accept-ws`, with the seed descriptions. |
+| [`753-history.png`](753-history.png) | #195 | History of `//depot/src/hello.txt` shows #2 edit and #1 add with change, date, user, filetype, action and description. |
+| [`754-workspaces.png`](754-workspaces.png) | #195 | Workspaces lists `accept-ws` with its owner, access date and live client root in the Log. |
+| [`755-dashboard.png`](755-dashboard.png) | #195 | Dashboard reports 0 pending, 1 open, 0 shelved, 2 recent submitted, 1 job, 0 fixes, 3 have revisions, 0 out of sync and 0 resolve-needed. |
+| [`756-branches.png`](756-branches.png) | #195 | Branches lists `BR-1` from the live branch spec. |
+| [`757-labels.png`](757-labels.png) | #195 | Labels lists `LAB-1` with its access date and owner. |
+| [`758-jobs.png`](758-jobs.png) | #195 | Jobs lists `JOB-001`, status `open`, user `accept` and the seed description. |
+| [`759-gui-screenshot-automation.txt`](759-gui-screenshot-automation.txt) | #195 | Run record: command, binary hashes, isolated environment, seed, per-frame observations, checks and residual limits. |
+
+The helper adds a readiness marker and a one-shot ready-gated screenshot to the
+inert acceptance hooks; the historical frame delay remains the fallback for
+older binaries. It does not build, does not use a hosted service and stops only
+the processes it starts.
+
+Residual: only X11/Xwayland was exercised; the private-Xvfb branch is covered by
+the display checks and fake-GUI tests, not by a real Xvfb run in this
+environment. PNG output needs ImageMagick, the seed leaves several spec-only
+views empty, and live timestamps plus relative age text still advance. The
+readiness gate drains the command queue plus three frames, so a view that loads
+more data later can still change.

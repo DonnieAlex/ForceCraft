@@ -203,7 +203,7 @@ fi
     die "window size is outside the GUI bounds (1000..10000 by 700..10000)"
 [[ $DELAY =~ ^[1-9][0-9]*$ ]] || die "--delay must be a positive integer"
 [[ $RUN_TIMEOUT =~ ^[1-9][0-9]*$ ]] || die "--timeout must be a positive integer"
-[[ $START_NUMBER =~ ^[0-9]+$ ]] || die "--start-number must be a non-negative integer"
+[[ $START_NUMBER =~ ^[1-9][0-9]*$ ]] || die "--start-number must be a positive integer"
 if [[ -n $PORT_OVERRIDE ]]; then
     [[ $PORT_OVERRIDE =~ ^[0-9]+$ ]] && (( PORT_OVERRIDE > 0 && PORT_OVERRIDE < 65536 )) ||
         die "--port must be 1-65535"
@@ -479,7 +479,8 @@ pick_port() {
         return 0
     fi
     if command -v python3 >/dev/null 2>&1; then
-        python3 - <<'PY'
+        local chosen
+        chosen=$(python3 - <<'PY'
 import random, socket, sys
 excluded = {1666, 1667, 1910, 1950, 1961}
 for _ in range(500):
@@ -497,6 +498,9 @@ for _ in range(500):
     sys.exit(0)
 sys.exit(1)
 PY
+        ) || return 1
+        [[ -n $chosen ]] || return 1
+        printf '%s\n' "$chosen"
         return 0
     fi
     local i port
