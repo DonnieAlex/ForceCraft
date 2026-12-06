@@ -373,7 +373,11 @@ if (-not $NoStart) {
     if ($PSCmdlet.ShouldProcess($ServiceName, 'Start the service')) {
         Start-Service -Name $ServiceName
         Start-Sleep -Milliseconds 750
-        Get-Service -Name $ServiceName | Format-Table -AutoSize
+        $started = Get-Service -Name $ServiceName
+        $started | Format-Table -AutoSize
+        if ($started.Status -ne 'Running') {
+            throw "service $ServiceName is $($started.Status) after start; check the service events and configuration."
+        }
     }
 }
 

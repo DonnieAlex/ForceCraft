@@ -29,7 +29,8 @@ installer. On an elevated Windows host it:
   the command line `"C:\Program Files\ForceCraft\forcecraft.exe" --service`;
 - optionally opens the inbound TCP port with
   `New-NetFirewallRule -DisplayName 'ForceCraft (<port>)'`;
-- starts the service unless `-NoStart` is passed.
+- starts the service unless `-NoStart` is passed, and throws if the service is
+  not `Running` afterwards.
 
 `--service` enters the Windows service dispatcher in
 `Server/src/main.rs`. The service is `WIN32_OWN_PROCESS`, accepts only the
@@ -144,9 +145,10 @@ Expected: the same step lines, `install-server-windows: installed.`, the summary
 and a service table with `Status=Running`, `Name=ForceCraft`,
 `DisplayName=ForceCraft version-control server`.
 
-If the host cannot start the service, `Start-Service` throws and the script
-stops. Do not treat that as a successful install; go to the failure-path checks
-in section 9.
+If the host cannot start the service, `Start-Service` throws, or the script
+prints the service table and then throws `service ForceCraft is <state> after
+start`. Do not treat either as a successful install; go to the failure-path
+checks in section 9.
 
 ### 5a. Service configuration
 
@@ -156,7 +158,7 @@ sc.exe qfailure ForceCraft
 sc.exe queryex ForceCraft
 ```
 
-Expected `sc.exe qc`:
+The key `sc.exe qc` lines must be:
 
 ```text
 SERVICE_NAME: ForceCraft
@@ -171,7 +173,7 @@ Your Windows build may print the account as `NT AUTHORITY\LocalSystem`; both
 spellings identify the same built-in account. `START_TYPE` must be
 `AUTO_START` unless `-NoAutoStart` was passed.
 
-Expected `sc.exe qfailure`:
+The key `sc.exe qfailure` lines must be:
 
 ```text
         RESET_PERIOD (in seconds)    : 86400
@@ -211,9 +213,10 @@ Get-ChildItem 'C:\ProgramData\ForceCraft\data'
 ```
 
 Expected: `forcecraft.exe` in the install directory; after the first successful
-start the data directory contains `metadata.db` and `blobs\` (a legacy root may
-also show `state.json`/`state.json.prev` as read-only migration input). The
-server does not create a data directory outside `FORCECRAFT_ROOT`.
+start the data directory contains `metadata.db`. `blobs\` and `blobs.manifest`
+appear when content is first stored; a legacy root may also show
+`state.json`/`state.json.prev` as read-only migration input. The server does not
+create a data directory outside `FORCECRAFT_ROOT`.
 
 ### 5c. ACLs
 
@@ -237,8 +240,10 @@ Expected:
   as `SYSTEM`, so no separate account entry is expected beyond the SYSTEM and
   Administrators entries.
 
-A custom account also needs the *Log on as a service* right; the installer
-prompts for its password unless `-Password` is supplied as a secure string.
+Repeat the file check for the TLS files when they were installed; the copied
+key keeps only the service account's `Read` right. A custom account also needs
+the *Log on as a service* right; the installer prompts for its password unless
+`-Password` is supplied as a secure string.
 
 Windows ACLs replace the Unix `0700`/`0600` mode enforcement. The server's
 per-file mode calls are Unix-only; on Windows the state files inherit the ACL
@@ -377,7 +382,7 @@ without leaving a half-installed service.
 | `.\scripts\install-server-windows.ps1 -SslCert C:\missing.pem -SslKey C:\missing.key` | Throws `TLS certificate not found: C:\missing.pem`. |
 | `.\scripts\install-server-windows.ps1` from a normal shell | Throws `Run this script from an elevated PowerShell window (Run as administrator).` |
 | `.\scripts\install-server-windows.ps1 -Source C:\missing\forcecraft.exe` | Throws `forcecraft.exe not found; pass -Source with the release binary.` |
-| Start with the configured port already occupied | `Start-Service` throws; the service is `Stopped`; the system log has `7000`/`7009`/`7011`. Free the port, then `Restart-Service ForceCraft`. |
+| Start with the configured port already occupied | `Start-Service` may throw, or the service may start and then stop; the installer prints the status table and throws `service ForceCraft is Stopped after start`. `Get-Service` is not `Running` and the system log has `7000`/`7009`/`7011`. Free the port, then `Restart-Service ForceCraft`. |
 
 ## 10. Change the paths, port or account
 
