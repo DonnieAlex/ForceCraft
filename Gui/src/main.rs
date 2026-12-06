@@ -15,7 +15,7 @@ mod file_status;
 
 use file_status::{combine, overlay_icon, FileStatus};
 use forcecraft_client::net;
-use forcecraft_client::session::{Config, Session};
+use forcecraft_client::session::{Config, MfaPromptHook, Session};
 use forcecraft_client::stream::{
     child_candidate as stream_child_candidate, child_presets as stream_child_presets,
     short_name as stream_short_name,
@@ -2837,6 +2837,12 @@ enum Action {
 enum UiEvent {
     Line { text: String, error: bool },
     Text(Vec<u8>),
+    /// The core reached the ForceCraft `dm-Mfa` challenge. The worker blocks
+    /// on `reply` while the GUI owns the one-time code.
+    MfaPrompt {
+        prompt: String,
+        reply: Sender<Result<String, String>>,
+    },
     Finished {
         job: Job,
         error: bool,
@@ -2869,6 +2875,147 @@ impl Ui for ChannelUi {
 
     fn password(&mut self, _prompt: &str) -> Result<String, String> {
         Err("enter the password in the Connection dialog".to_string())
+    }
+}
+
+/// Route the core's `dm-Mfa` challenge to the UI thread. The worker blocks
+/// until the dialog submits or cancels, so the existing client session path
+/// stays synchronous and no code is copied into command settings.
+fn gui_mfa_prompt_hook(tx: Sender<UiEvent>) -> MfaPromptHook {
+    Arc::new(move |prompt: &str| {
+        let (reply_tx, reply_rx) = channel();
+        tx.send(UiEvent::MfaPrompt {
+            prompt: prompt.to_string(),
+            reply: reply_tx,
+        })
+        .map_err(|_| "the MFA prompt could not reach the window".to_string())?;
+        match reply_rx.recv() {
+            Ok(answer) => answer,
+            Err(_) => Err("the MFA prompt was closed".to_string()),
+        }
+    })
+}
+
+/// Accept the two shapes the server documents: a six-digit time-based code or
+/// a ten-character recovery code, which may contain one separator. The raw
+/// value is returned without logging it.
+fn validate_mfa_code(raw: &str) -> Result<String, String> {
+    let code = raw.trim();
+    if code.is_empty() {
+        return Err("Enter the 6-digit code or a recovery code.".to_string());
+    }
+    let totp = code.len() == 6 && code.chars().all(|character| character.is_ascii_digit());
+    let recovery: String = code
+        .chars()
+        .filter(|character| *character != '-' && *character != ' ')
+        .collect();
+    let recovery = recovery.to_ascii_uppercase();
+    let recovery_code =
+        recovery.len() == 10 && recovery.chars().all(|character| character.is_ascii_alphanumeric());
+    if totp || recovery_code {
+        Ok(code.to_string())
+    } else {
+        Err("The code must be 6 digits or a 10-character recovery code.".to_string())
+    }
+}
+
+/// True when a login error names the MFA challenge. The server uses the short
+/// token `MFA` in the documented refusal and in wrong/replayed/expired replies;
+/// this is a compatibility token, not copied prose.
+fn line_mentions_mfa(text: &str) -> bool {
+    text.split(|character: char| !character.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("mfa"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MfaPhase {
+    AwaitingCode,
+    Checking,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MfaSubmit {
+    Sent,
+    Invalid,
+    NotReady,
+}
+
+struct MfaPromptState {
+    prompt: String,
+    code: String,
+    reply: Option<Sender<Result<String, String>>>,
+    phase: MfaPhase,
+    error: Option<String>,
+}
+
+impl MfaPromptState {
+    fn new(prompt: String, reply: Sender<Result<String, String>>) -> Self {
+        Self {
+            prompt,
+            code: String::new(),
+            reply: Some(reply),
+            phase: MfaPhase::AwaitingCode,
+            error: None,
+        }
+    }
+
+    fn failed(error: String) -> Self {
+        Self {
+            prompt: String::new(),
+            code: String::new(),
+            reply: None,
+            phase: MfaPhase::Failed,
+            error: Some(error),
+        }
+    }
+
+    fn submit(&mut self) -> MfaSubmit {
+        if self.phase != MfaPhase::AwaitingCode {
+            return MfaSubmit::NotReady;
+        }
+        let code = match validate_mfa_code(&self.code) {
+            Ok(code) => code,
+            Err(error) => {
+                self.error = Some(error);
+                return MfaSubmit::Invalid;
+            }
+        };
+        self.code.clear();
+        self.error = None;
+        self.phase = MfaPhase::Checking;
+        match self.reply.take() {
+            Some(reply) if reply.send(Ok(code)).is_ok() => MfaSubmit::Sent,
+            _ => {
+                self.phase = MfaPhase::Failed;
+                self.error = Some("The login is no longer waiting for a code.".to_string());
+                MfaSubmit::NotReady
+            }
+        }
+    }
+
+    /// Answer a pending worker with cancellation. A submitted code has already
+    /// been moved to the worker, so only the window token stops that attempt.
+    fn cancel(&mut self) -> bool {
+        self.code.clear();
+        let sent = match self.reply.take() {
+            Some(reply) => reply.send(Err(net::CANCELLED.to_string())).is_ok(),
+            None => false,
+        };
+        self.phase = MfaPhase::Cancelled;
+        sent
+    }
+
+    fn fail(&mut self, error: String) {
+        self.reply = None;
+        self.code.clear();
+        self.phase = MfaPhase::Failed;
+        self.error = Some(error);
+    }
+
+    fn can_retry(&self) -> bool {
+        self.phase == MfaPhase::Failed
     }
 }
 
@@ -15336,11 +15483,11 @@ const MAX_FAVORITE_CONNECTIONS: usize = 30;
 const MAX_CONNECTION_NAME_CHARS: usize = 80;
 const CLIENT_CORE_CHARSET: &str = "UTF-8";
 const CHARSET_UNAVAILABLE: &str =
-    "The bundled client core always negotiates UTF-8 (charset=1); it has no \
-     per-connection character-encoding switch.";
+    "The client core is fixed to UTF-8 (wire charset=1) and has no \
+     character-encoding override, so this control stays disabled.";
 const MFA_UNAVAILABLE: &str =
-    "The bundled client core has no multi-factor challenge handling; MFA \
-     prompts are not implemented rather than guessed at.";
+    "MFA is prompted during login with a 6-digit or recovery code. Account \
+     enrollment and recovery-code management are CLI-only (`fcc mfa ...`).";
 const SSL_UNAVAILABLE: &str =
     "TLS is selected by the ssl: server prefix. The core exposes certificate \
      pinning through Trust Certificate, but no other SSL settings.";
@@ -16945,6 +17092,13 @@ struct App {
     password_confirm: String,
     password_error: Option<String>,
     pending_password_new: Option<String>,
+    /// One-time MFA challenge owned by the window. The code is never saved to
+    /// settings or appended to the command log.
+    mfa_prompt: Option<MfaPromptState>,
+    mfa_challenge_seen: bool,
+    mfa_cancelled: bool,
+    mfa_login_error: Option<String>,
+    mfa_failed_job: Option<Job>,
     pending_connection_record: bool,
     reconnect_pending: bool,
     /// The last reconnect attempt reached the server but failed. Kept separate
@@ -19069,6 +19223,11 @@ impl App {
             password_confirm: String::new(),
             password_error: None,
             pending_password_new: None,
+            mfa_prompt: None,
+            mfa_challenge_seen: false,
+            mfa_cancelled: false,
+            mfa_login_error: None,
+            mfa_failed_job: None,
             pending_connection_record: false,
             reconnect_pending: false,
             reconnect_failed: false,
@@ -22347,8 +22506,9 @@ impl App {
             ("Password".to_string(), password.0, password.1),
             (
                 "Multi-factor authentication".to_string(),
-                "not supported".to_string(),
-                "client core gap (no MFA challenge handling)".to_string(),
+                "prompted during login (TOTP or recovery code)".to_string(),
+                "client core (`dm-Mfa`); enrollment is CLI-only (`fcc mfa ...`)"
+                    .to_string(),
             ),
             (
                 "Connection state".to_string(),
@@ -22664,7 +22824,7 @@ impl App {
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let tx_events = tx.clone();
-            let mut ui = ChannelUi { tx: tx_events };
+            let mut ui = ChannelUi { tx: tx_events.clone() };
             let mut error = false;
             // A non-empty current password is verified with `user-login` first.
             // The resulting ticket authenticates the `user-passwd` connection,
@@ -22674,7 +22834,11 @@ impl App {
             if login_cfg.password.is_some() && !token.is_cancelled() {
                 let outcome =
                     Session::open_with_cancel(&login_cfg, &mut ui, Some(token.clone()))
-                        .and_then(|session| session.run("user-login", &[]));
+                        .and_then(|session| {
+                            session
+                                .with_mfa_prompt(gui_mfa_prompt_hook(tx_events.clone()))
+                                .run("user-login", &[])
+                        });
                 match outcome {
                     Ok(outcome) => error = outcome.error,
                     Err(message) => {
@@ -22686,7 +22850,11 @@ impl App {
             if !error && !token.is_cancelled() {
                 let outcome =
                     Session::open_with_cancel(&passwd_cfg, &mut ui, Some(token.clone()))
-                        .and_then(|session| session.run("user-passwd", &[]));
+                        .and_then(|session| {
+                            session
+                                .with_mfa_prompt(gui_mfa_prompt_hook(tx_events.clone()))
+                                .run("user-passwd", &[])
+                        });
                 match outcome {
                     Ok(outcome) => error = outcome.error,
                     Err(message) => {
@@ -22813,6 +22981,15 @@ impl App {
             }
             return;
         }
+        if job == Job::Login {
+            // A fresh explicit login owns a new MFA challenge and a new
+            // retry/cancel decision; never carry a stale code or error over.
+            self.mfa_prompt = None;
+            self.mfa_challenge_seen = false;
+            self.mfa_cancelled = false;
+            self.mfa_login_error = None;
+            self.mfa_failed_job = None;
+        }
         let command = if func.is_empty() {
             format!("fcc {job:?}")
         } else {
@@ -22851,7 +23028,7 @@ impl App {
             let ctx = self.ctx.clone();
             std::thread::spawn(move || {
                 let tx_events = tx.clone();
-                let mut ui = ChannelUi { tx: tx_events };
+                let mut ui = ChannelUi { tx: tx_events.clone() };
                 let error = match trust_server(&cfg, Some(&token)) {
                     Ok(message) => {
                         ui.line(&message, false);
@@ -23157,9 +23334,13 @@ impl App {
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let tx_events = tx.clone();
-            let mut ui = ChannelUi { tx: tx_events };
+            let mut ui = ChannelUi { tx: tx_events.clone() };
             let outcome = Session::open_with_cancel(&cfg, &mut ui, Some(token.clone()))
-                .and_then(|session| session.run(func.as_str(), &args));
+                .and_then(|session| {
+                    session
+                        .with_mfa_prompt(gui_mfa_prompt_hook(tx_events.clone()))
+                        .run(func.as_str(), &args)
+                });
             let error = match outcome {
                 Ok(outcome) => {
                     if let Some(spec) = outcome.spec {
@@ -23241,7 +23422,7 @@ impl App {
             let mut error = false;
             for args in arg_sets {
                 let tx_events = tx.clone();
-                let mut ui = ChannelUi { tx: tx_events };
+                let mut ui = ChannelUi { tx: tx_events.clone() };
                 if token.is_cancelled() {
                     ui.line(&format!("fcc: {}", net::CANCELLED), true);
                     error = true;
@@ -23249,7 +23430,11 @@ impl App {
                 }
                 let outcome =
                     Session::open_with_cancel(&cfg, &mut ui, Some(token.clone()))
-                        .and_then(|session| session.run(func.as_str(), &args));
+                        .and_then(|session| {
+                            session
+                                .with_mfa_prompt(gui_mfa_prompt_hook(tx_events.clone()))
+                                .run(func.as_str(), &args)
+                        });
                 match outcome {
                     Ok(outcome) => {
                         if let Some(spec) = outcome.spec {
@@ -24103,6 +24288,24 @@ impl App {
         for event in events {
             match event {
                 UiEvent::Line { text, error } => {
+                    // A user cancellation of the MFA prompt is an intentional
+                    // outcome, not a command failure; keep it informational.
+                    let error = error
+                        && !(self.busy == Some(Job::Login)
+                            && self.mfa_cancelled
+                            && text.contains(net::CANCELLED));
+                    // A login error that names the MFA challenge means the
+                    // server refused the second factor (wrong, replayed or
+                    // expired code) or refused a client that did not
+                    // negotiate it. Keep the line so the retry dialog can
+                    // name the actual refusal.
+                    if error
+                        && matches!(self.busy, Some(Job::Login))
+                        && (self.mfa_challenge_seen || line_mentions_mfa(&text))
+                    {
+                        self.mfa_challenge_seen = true;
+                        self.mfa_login_error = Some(text.clone());
+                    }
                     // `user-info` reports the workspace root configured for
                     // this client. The navigation tree uses it instead of the
                     // process cwd; the cwd stays the command directory.
@@ -24787,6 +24990,16 @@ impl App {
                         self.push(String::from_utf8_lossy(&data).into_owned(), false);
                     }
                 }
+                UiEvent::MfaPrompt { prompt, reply } => {
+                    if let Some(mut previous) = self.mfa_prompt.take() {
+                        previous.cancel();
+                    }
+                    self.mfa_challenge_seen = true;
+                    self.mfa_cancelled = false;
+                    self.mfa_login_error = None;
+                    self.mfa_prompt = Some(MfaPromptState::new(prompt, reply));
+                    self.status = "MFA code required".to_string();
+                }
                 UiEvent::Finished {
                     job,
                     error,
@@ -24795,7 +25008,10 @@ impl App {
             }
         }
         if let Some((job, error, cancelled)) = finished {
-            if error && self.active_activity_errors() == 0 {
+            if error
+                && !(self.mfa_cancelled && job == Job::Login && cancelled)
+                && self.active_activity_errors() == 0
+            {
                 let command = self.active_activity_command(job);
                 self.record_error(&format!("{job:?} failed"), &command, false);
             }
@@ -24807,6 +25023,30 @@ impl App {
             self.rx = None;
             self.cancel_token = None;
             self.in_finish = true;
+            // Close the MFA window with the worker that owned it. A failed
+            // login keeps the dialog open in a retry state with the server's
+            // refusal; a successful login or a cancelled prompt closes it.
+            if self.mfa_prompt.is_some() {
+                if error && !self.mfa_cancelled {
+                    let reason = self.mfa_login_error.take().unwrap_or_else(|| {
+                        "The MFA login did not complete.".to_string()
+                    });
+                    match self.mfa_prompt.as_mut() {
+                        Some(prompt) => prompt.fail(reason),
+                        None => self.mfa_prompt = Some(MfaPromptState::failed(reason)),
+                    }
+                    self.mfa_failed_job = Some(job);
+                    self.status = "MFA login failed".to_string();
+                } else {
+                    self.mfa_prompt = None;
+                    self.mfa_failed_job = None;
+                }
+            }
+            self.mfa_challenge_seen = false;
+            self.mfa_cancelled = false;
+            if !error {
+                self.mfa_login_error = None;
+            }
             // File/opened/have replies and file-changing commands can change
             // the rows; rescan once after they finish instead of caching a
             // partially streamed list.
@@ -24837,7 +25077,15 @@ impl App {
             let mut shelf_handled = false;
             let mut rename_handled = false;
             if error {
-                if !self.connection_lost {
+                if job == Job::Login && cancelled {
+                    self.status = "MFA login cancelled".to_string();
+                } else if self
+                    .mfa_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.can_retry())
+                {
+                    self.status = "MFA login failed".to_string();
+                } else if !self.connection_lost {
                     self.status = format!("{job:?} failed");
                 }
             } else {
@@ -26664,6 +26912,92 @@ impl App {
     /// one of the selection-driven views once the initial load has settled.
     /// Inert unless FORCECRAFT_GUI_SELECT is set.
     fn run_acceptance_hooks(&mut self) {
+        static MFA_HOOK_STAGE: std::sync::atomic::AtomicU8 =
+            std::sync::atomic::AtomicU8::new(0);
+        // Acceptance hook: drive the first MFA prompt to a submit, cancel or
+        // wrong-code-then-retry state. The one-time code comes from the
+        // acceptance-only FORCECRAFT_GUI_MFA_CODE variable; it is never written
+        // to settings and never logged. Inert unless FORCECRAFT_GUI_MFA_ACTION
+        // is set.
+        if let Ok(action) = std::env::var("FORCECRAFT_GUI_MFA_ACTION") {
+            let action = action.trim().to_ascii_lowercase();
+            let stage = MFA_HOOK_STAGE.load(std::sync::atomic::Ordering::Relaxed);
+            match action.as_str() {
+                "cancel" if stage == 0 && self.mfa_prompt.is_some() => {
+                    MFA_HOOK_STAGE.store(1, std::sync::atomic::Ordering::Relaxed);
+                    self.cancel_mfa_prompt();
+                }
+                "submit" if stage == 0 => {
+                    if self
+                        .mfa_prompt
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.phase == MfaPhase::AwaitingCode)
+                    {
+                        MFA_HOOK_STAGE.store(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(prompt) = self.mfa_prompt.as_mut() {
+                            prompt.code = std::env::var("FORCECRAFT_GUI_MFA_CODE")
+                                .unwrap_or_default();
+                        }
+                        self.submit_mfa_prompt();
+                    }
+                }
+                "wrong-retry" => match stage {
+                    0 => {
+                        if self.mfa_prompt.as_ref().is_some_and(|prompt| {
+                            prompt.phase == MfaPhase::AwaitingCode
+                        }) {
+                            MFA_HOOK_STAGE
+                                .store(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(prompt) = self.mfa_prompt.as_mut() {
+                                prompt.code = "000000".to_string();
+                            }
+                            self.submit_mfa_prompt();
+                        }
+                    }
+                    1 => {
+                        if self
+                            .mfa_prompt
+                            .as_ref()
+                            .is_some_and(|prompt| prompt.can_retry())
+                        {
+                            // The server applies a short failed-login backoff.
+                            // Wait past it before the acceptance retry so the
+                            // retry exercises a second MFA challenge instead
+                            // of the backoff reply.
+                            static MFA_RETRY_AT: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|elapsed| elapsed.as_millis() as u64)
+                                .unwrap_or(0);
+                            let at = MFA_RETRY_AT.load(std::sync::atomic::Ordering::Relaxed);
+                            if at == 0 {
+                                MFA_RETRY_AT.store(now + 2_500, std::sync::atomic::Ordering::Relaxed);
+                            } else if now >= at {
+                                MFA_HOOK_STAGE
+                                    .store(2, std::sync::atomic::Ordering::Relaxed);
+                                self.retry_mfa_login();
+                            }
+                        }
+                    }
+                    2 => {
+                        if self.mfa_prompt.as_ref().is_some_and(|prompt| {
+                            prompt.phase == MfaPhase::AwaitingCode
+                        }) {
+                            MFA_HOOK_STAGE
+                                .store(3, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(prompt) = self.mfa_prompt.as_mut() {
+                                prompt.code = std::env::var("FORCECRAFT_GUI_MFA_CODE")
+                                    .unwrap_or_default();
+                            }
+                            self.submit_mfa_prompt();
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
         static APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         static TYPEMAP_SAVE_APPLIED: std::sync::atomic::AtomicBool =
@@ -34213,6 +34547,7 @@ impl App {
             || self.manage_favorites_open
             || self.environment_open
             || self.password_open
+            || self.mfa_prompt.is_some()
             || self.preferences_open
             || self.find.open
             || self.bookmarks_open
@@ -57602,6 +57937,174 @@ impl App {
         self.environment_open = open && !close;
     }
 
+    fn mfa_prompt_dialog(&mut self, ctx: &egui::Context) {
+        let (submit, cancel, retry) = {
+            let Some(prompt) = self.mfa_prompt.as_mut() else {
+                return;
+            };
+            let mut open = true;
+            let mut submit = false;
+            let mut cancel = false;
+            let mut retry = false;
+            egui::Window::new("Multi-Factor Authentication")
+                .open(&mut open)
+                .fixed_size([560.0, 280.0])
+                .resizable(false)
+                .collapsible(false)
+                .frame(dialog_frame(ctx))
+                .show(ctx, |ui| match prompt.phase {
+                    MfaPhase::AwaitingCode | MfaPhase::Checking => {
+                        let prompt_text = if prompt.prompt.trim().is_empty() {
+                            "Enter the 6-digit code or a recovery code."
+                        } else {
+                            prompt.prompt.trim()
+                        };
+                        ui.label(prompt_text);
+                        ui.add_space(8.0);
+                        ui.label("Code:");
+                        ui.add_sized(
+                            [330.0, 22.0],
+                            egui::TextEdit::singleline(&mut prompt.code)
+                                .hint_text("6 digits or recovery code"),
+                        );
+                        if prompt.phase == MfaPhase::Checking {
+                            ui.label(RichText::new("Checking the code…").color(theme_text_soft()));
+                        }
+                        if let Some(error) = &prompt.error {
+                            ui.label(RichText::new(error).color(theme_error()));
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    prompt.phase == MfaPhase::AwaitingCode,
+                                    egui::Button::new("Continue"),
+                                )
+                                .clicked()
+                            {
+                                submit = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                        if prompt.phase == MfaPhase::AwaitingCode
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            submit = true;
+                        }
+                        ui.label(
+                            RichText::new(
+                                "The code is held in memory for this login only; it is never \
+                                 written to settings or the command log.",
+                            )
+                            .size(11.0)
+                            .color(theme_text_dim()),
+                        );
+                    }
+                    MfaPhase::Failed => {
+                        ui.label("The server did not accept the MFA answer.");
+                        if let Some(error) = &prompt.error {
+                            ui.label(RichText::new(error).color(theme_error()));
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Retry starts a new login with the same saved connection. \
+                                 The previous code is not reused.",
+                            )
+                            .size(11.0)
+                            .color(theme_text_dim()),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Retry Login").clicked() {
+                                retry = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    }
+                    MfaPhase::Cancelled => {
+                        cancel = true;
+                    }
+                });
+            if !open {
+                cancel = true;
+            }
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            (submit, cancel, retry)
+        };
+        if submit {
+            self.submit_mfa_prompt();
+        } else if retry {
+            self.retry_mfa_login();
+        } else if cancel {
+            self.cancel_mfa_prompt();
+        }
+    }
+
+    fn submit_mfa_prompt(&mut self) {
+        let Some(prompt) = self.mfa_prompt.as_mut() else {
+            return;
+        };
+        if prompt.submit() == MfaSubmit::Sent {
+            self.status = "Checking MFA code…".to_string();
+        }
+    }
+
+    fn cancel_mfa_prompt(&mut self) {
+        let Some(mut prompt) = self.mfa_prompt.take() else {
+            return;
+        };
+        self.mfa_failed_job = None;
+        let waiting =
+            matches!(prompt.phase, MfaPhase::AwaitingCode | MfaPhase::Checking);
+        prompt.cancel();
+        self.status = "MFA login cancelled".to_string();
+        self.add_notification(
+            Notification::new(
+                "mfa-login-cancelled",
+                NotificationSeverity::Info,
+                "MFA login cancelled",
+                "The login was cancelled before a ticket was issued. No code was saved.",
+                NotificationAction::Connection,
+                NotificationDismiss::Session,
+            ),
+            false,
+            false,
+        );
+        if waiting {
+            self.mfa_cancelled = true;
+            if let Some(token) = &self.cancel_token {
+                token.cancel();
+            }
+        }
+    }
+
+    fn retry_mfa_login(&mut self) {
+        if self.busy.is_some() || self.rx.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        let failed_job = self.mfa_failed_job.take();
+        self.mfa_prompt = None;
+        self.mfa_challenge_seen = false;
+        self.mfa_cancelled = false;
+        self.mfa_login_error = None;
+        self.status = "Retrying login…".to_string();
+        if failed_job == Some(Job::Login) {
+            self.start(Job::Login, "user-login", vec![]);
+        } else if self.configured {
+            self.begin_initial_load();
+        } else {
+            self.connection_open = true;
+        }
+    }
+
     fn change_password_dialog(&mut self, ctx: &egui::Context) {
         if !self.password_open {
             return;
@@ -68834,6 +69337,7 @@ impl eframe::App for App {
                 match dialog.to_ascii_lowercase().as_str() {
                     "preferences" => self.preferences_open = true,
                     "connection" => self.connection_open = true,
+                    "environment" => self.environment_open = true,
                     "workspace" => self.new_workspace_open = true,
                     "pending" => self.open_pending_editor(None),
                     "add" => self.add_open = true,
@@ -68874,7 +69378,15 @@ impl eframe::App for App {
                 }
             }
             if self.configured {
-                self.begin_initial_load();
+                if std::env::var_os("FORCECRAFT_GUI_LOGIN").is_some() {
+                    // Acceptance hook: start the explicit user-login flow
+                    // instead of the initial workspace load so a capture can
+                    // show the MFA prompt without an initial unauthenticated
+                    // command. Inert unless the variable is set.
+                    self.start(Job::Login, "user-login", vec![]);
+                } else {
+                    self.begin_initial_load();
+                }
             }
         }
         // Startup/poll code above may have selected a tab that is currently
@@ -69007,6 +69519,7 @@ impl eframe::App for App {
         self.goto_dialog(ctx);
         self.environment_dialog(ctx);
         self.change_password_dialog(ctx);
+        self.mfa_prompt_dialog(ctx);
         self.preferences_dialog(ctx);
         self.search_dialog(ctx);
         self.submit_dialog(ctx);
@@ -76519,6 +77032,147 @@ mod revgraph_tests {
         assert!(!window.show_deleted);
         assert!(window.integration_only);
         assert_eq!(window.limit, 7);
+    }
+}
+
+#[cfg(test)]
+mod mfa_tests {
+    use super::*;
+
+    fn prompt_with_channel() -> (
+        MfaPromptState,
+        Receiver<Result<String, String>>,
+    ) {
+        let (tx, rx) = channel();
+        (
+            MfaPromptState::new("Enter MFA code: ".to_string(), tx),
+            rx,
+        )
+    }
+
+    #[test]
+    fn mfa_code_shape_accepts_totp_and_recovery_values() {
+        assert_eq!(validate_mfa_code("123456").unwrap(), "123456");
+        assert_eq!(validate_mfa_code(" 123456 ").unwrap(), "123456");
+        assert_eq!(
+            validate_mfa_code("abcde-fghij").unwrap(),
+            "abcde-fghij"
+        );
+        assert_eq!(validate_mfa_code("ABCDE FGHIJ").unwrap(), "ABCDE FGHIJ");
+        for bad in ["", "12345", "1234567", "!!!!!!", "12345a"] {
+            assert!(
+                validate_mfa_code(bad).is_err(),
+                "shape must be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mfa_prompt_submits_a_valid_code_once_and_clears_it() {
+        let (mut prompt, rx) = prompt_with_channel();
+        assert_eq!(prompt.phase, MfaPhase::AwaitingCode);
+        prompt.code = "123456".to_string();
+        assert_eq!(prompt.submit(), MfaSubmit::Sent);
+        assert_eq!(rx.recv().unwrap(), Ok("123456".to_string()));
+        assert_eq!(prompt.phase, MfaPhase::Checking);
+        assert!(prompt.code.is_empty(), "the code is not retained");
+        assert_eq!(prompt.submit(), MfaSubmit::NotReady);
+    }
+
+    #[test]
+    fn mfa_prompt_rejects_a_missing_code_without_answering_the_worker() {
+        let (mut prompt, rx) = prompt_with_channel();
+        prompt.code.clear();
+        assert_eq!(prompt.submit(), MfaSubmit::Invalid);
+        assert_eq!(prompt.phase, MfaPhase::AwaitingCode);
+        assert!(prompt
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("6-digit"));
+        assert!(
+            rx.try_recv().is_err(),
+            "an empty answer must not reach the protocol session"
+        );
+    }
+
+    #[test]
+    fn mfa_prompt_cancel_answers_cancelled_and_clears_the_code() {
+        let (mut prompt, rx) = prompt_with_channel();
+        prompt.code = "123456".to_string();
+        assert!(prompt.cancel());
+        assert_eq!(rx.recv().unwrap(), Err(net::CANCELLED.to_string()));
+        assert!(prompt.code.is_empty());
+        assert_eq!(prompt.phase, MfaPhase::Cancelled);
+    }
+
+    #[test]
+    fn mfa_wrong_code_moves_to_a_retry_state_and_keeps_the_refusal() {
+        let (mut prompt, rx) = prompt_with_channel();
+        prompt.code = "000000".to_string();
+        assert_eq!(prompt.submit(), MfaSubmit::Sent);
+        assert_eq!(rx.recv().unwrap(), Ok("000000".to_string()));
+        prompt.fail("MFA code invalid or expired.".to_string());
+        assert_eq!(prompt.phase, MfaPhase::Failed);
+        assert!(prompt.can_retry());
+        assert_eq!(
+            prompt.error.as_deref(),
+            Some("MFA code invalid or expired.")
+        );
+        assert!(prompt.code.is_empty());
+    }
+
+    #[test]
+    fn an_unsupported_client_refusal_is_recognised_as_an_mfa_failure() {
+        assert!(line_mentions_mfa(
+            "MFA is required for this account, but this client did not negotiate \
+             the MFA challenge. The login was not completed; use a client that \
+             supports MFA."
+        ));
+        assert!(line_mentions_mfa("That MFA code was already used."));
+        assert!(line_mentions_mfa("MFA code invalid or expired."));
+        assert!(!line_mentions_mfa("Password invalid."));
+        assert!(!line_mentions_mfa("Access denied."));
+    }
+
+    #[test]
+    fn gui_mfa_hook_round_trips_through_the_event_channel() {
+        let (tx, rx) = channel();
+        let hook = gui_mfa_prompt_hook(tx);
+        let worker = std::thread::spawn(move || hook("Enter MFA code: "));
+        match rx.recv().unwrap() {
+            UiEvent::MfaPrompt { prompt, reply } => {
+                assert_eq!(prompt, "Enter MFA code: ");
+                reply.send(Ok("123456".to_string())).unwrap();
+            }
+            _ => panic!("expected the MFA prompt event"),
+        }
+        assert_eq!(worker.join().unwrap(), Ok("123456".to_string()));
+    }
+
+    #[test]
+    fn charset_and_mfa_management_controls_state_the_exact_limits() {
+        assert_eq!(CLIENT_CORE_CHARSET, "UTF-8");
+        assert!(CHARSET_UNAVAILABLE.contains("fixed to UTF-8"));
+        assert!(CHARSET_UNAVAILABLE.contains("no character-encoding override"));
+        assert!(MFA_UNAVAILABLE.contains("prompted during login"));
+        assert!(MFA_UNAVAILABLE.contains("CLI-only"));
+
+        let _guard = SettingsTestGuard::new("mfa-connection-rows");
+        let app = App::new(egui::Context::default(), None);
+        let rows = app.connection_environment_rows();
+        let encoding = rows
+            .iter()
+            .find(|(label, _, _)| label == "Character encoding")
+            .expect("encoding row");
+        assert_eq!(encoding.1, "UTF-8 (wire charset=1)");
+        assert!(encoding.2.contains("fixed"));
+        let mfa = rows
+            .iter()
+            .find(|(label, _, _)| label == "Multi-factor authentication")
+            .expect("MFA row");
+        assert!(mfa.1.contains("prompted during login"));
+        assert!(mfa.2.contains("fcc mfa"));
     }
 }
 

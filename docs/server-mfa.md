@@ -80,7 +80,16 @@ capability and one new prompt:
 | client → server | `dm-Mfa` | `data=<code>` | the second factor |
 
 `fcc` sends `mfa=1` in its ordinary greeting. Reference clients and older
-ForceCraft clients do not, so their handshake remains unchanged.
+ForceCraft clients do not, so their handshake remains unchanged. The desktop
+client uses the same greeting and core session path: a `dm-Mfa` challenge opens
+an in-window prompt for a 6-digit TOTP or recovery code, submits it through the
+session, and offers Retry Login/Cancel on a wrong, replayed or expired answer.
+The code is held in memory only; it is never written to settings or the command
+log.
+
+The server includes its password `mangle` field on `dm-Mfa` for form
+compatibility, but the value is a one-time code, not a password. Clients must
+send it as a plain value; the core skips password mangling for `dm-Mfa`.
 
 If an account has MFA enabled and the client did not negotiate `mfa=1`, the
 server accepts the password check but refuses the login with:

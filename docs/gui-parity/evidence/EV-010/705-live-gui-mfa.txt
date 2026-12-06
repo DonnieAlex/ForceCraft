@@ -1,0 +1,100 @@
+Live GUI MFA and charset check (issue #197)
+Date: 2026-12-06
+
+Build and isolation
+-------------------
+Branch: issue/197-gui-mfa from origin/master ceafaaa
+Binaries (SHA-256):
+  forcecraft-gui  4473a9077cb832b973b8c85c12494efb11db6c983f4fec0c70c7be939d0172c6
+  fcc             0a5c575b4eb1b0118233d60006f2621a7688c63f203fa6bcb7c763a7ae9b24cd
+  forcecraft      96fa286d34fb0fbc17947fbb65f0945116bde1ff6cadbc0f54eaca0aa32252ed
+Display: private nested kwin_wayland virtual framebuffer 1600x1000 with
+         Xwayland :2; the GUI ran as an X11 client.
+Server: 127.0.0.1:19766, disposable root /tmp/opencode/fc-197/root,
+        security=1, super user accept, protections grant for //...
+Workspace: accept-ws at /tmp/opencode/fc-197/ws, view //depot/... //accept-ws/...
+Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET; the
+          settings file held server, user, client, cwd, insecure and ui.version
+          only. P4PASSWD supplied the password; P4TICKETS was a disposable file.
+Seed: change 1 added //depot/src/hello.txt; a second read showed the live file
+      row. The accept account enrolled TOTP with `fcc mfa enroll`, confirmed a
+      current code, and used single-use recovery codes for the retry captures.
+
+Capture mechanism
+-----------------
+Frames came from the built-in FORCECRAFT_GUI_SCREENSHOT PPM hook and
+ImageMagick conversion. The acceptance-only FORCECRAFT_GUI_LOGIN hook started
+the explicit user-login flow; FORCECRAFT_GUI_MFA_ACTION drove the first prompt
+to submit, cancel or wrong-code-then-retry. The one-time code came from
+FORCECRAFT_GUI_MFA_CODE and was never written to settings or the log. A
+loopback protocol proxy decoded the live frames for 703 and redacted all
+`data` fields.
+
+Observed results
+----------------
+696: Login reached `client-Prompt` `confirm=dm-Mfa`. The GUI opened
+     "Multi-Factor Authentication" with the server prompt, a code field,
+     Continue and Cancel. No code was prefilled or saved.
+697: A deliberately wrong code was submitted. The core logged
+     "MFA code invalid or expired." and the dialog changed to a retry state
+     with the exact server reason, "Retry Login" and "Cancel". The window
+     stayed usable; no ticket was issued.
+698: Retry Login started a new user-login, the second challenge accepted a
+     one-time recovery code, and the log showed "User accept logged in." with
+     the status connected. The first failure remained in the log as history.
+699: Cancel answered the pending worker with the core cancellation, showed
+     "fcc: Operation cancelled" and the "MFA login cancelled" notice, and kept
+     the connection fields for another attempt. The deliberate cancel is not
+     counted as a command error.
+700: Preferences > Display keeps both encoding controls disabled and states
+     exactly: "The bundled client core is fixed to UTF-8. The GUI does not
+     propagate a charset override to commands or decode paths, so this value
+     is shown read-only rather than claiming a change that cannot take effect."
+701: Connection menu: "Choose Character Encoding..." and "Multi-Factor
+     Authentication..." are disabled; MFA login itself works, while account
+     enrollment remains CLI-only.
+702: Connection Environment shows "UTF-8 (wire charset=1)" with source
+     "client core (fixed; no per-connection switch)" and "prompted during
+     login (TOTP or recovery code)" with source "client core (`dm-Mfa`);
+     enrollment is CLI-only (`fcc mfa ...`)". Passwords and codes are not
+     displayed.
+703: Live protocol trace: the greeting and echo both carry `mfa=1`; the
+     server sends `dm-Mfa`; the wrong answer gets code 819997174; the retry
+     answers `dm-Mfa`, receives `client-SetPassword` and `client-Crypto`, and
+     logs in. A six-digit TOTP login succeeds and a replay of the same code is
+     refused with "That MFA code was already used." The trace redacts every
+     `data` value.
+
+Defect found and fixed
+----------------------
+The server sends the password `mangle` field on both `dm-Login` and `dm-Mfa`
+prompts. The client session mangled the MFA answer as if it were a password,
+so every TOTP and recovery code was rejected before this issue. The session
+now skips mangling for `dm-Mfa` and sends the code as a plain value; the new
+session test places a mangle seed on the MFA prompt and asserts the code
+arrives unchanged. The CLI then accepted a current TOTP code and refused the
+replay as documented.
+
+Tests
+-----
+cargo test -p forcecraft-gui: 264 passed, 0 failed (eight new mfa_tests).
+cargo test -p forcecraft-client: 98 library + 24 fcc passed, 0 failed (three
+new session tests).
+cargo check -p forcecraft-gui: clean.
+./scripts/check-original-prose.sh: ok.
+scripts/check-evidence-index.sh: run after this index update.
+
+Residual
+--------
+- The charset remains fixed to UTF-8. There is no per-connection override and
+  the control is disabled with the reason instead of pretending.
+- Account enrollment, confirmation, status and disable remain CLI-only
+  (`fcc mfa ...`); the GUI only answers the login challenge.
+- MFA covers TOTP and single-use recovery codes. WebAuthn, push, hardware
+  tokens, SMS and directory-issued MFA are out of scope.
+- A ticket remains a bearer credential for its lifetime; MFA protects ticket
+  issuance, not a copied ticket.
+- Only the Linux X11/Xwayland backend was exercised. The MFA bridge is
+  front-end neutral but the GUI prompt itself was not run on macOS or Windows.
+- The password-change path installs the same MFA hook, but a live password
+  change while the account has MFA enabled was not part of this run.

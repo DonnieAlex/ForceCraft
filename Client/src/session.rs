@@ -255,6 +255,14 @@ pub struct Outcome {
     pub error: bool,
 }
 
+/// Front-end hook for the ForceCraft `dm-Mfa` login challenge.
+///
+/// The CLI leaves this unset and keeps using `FORCECRAFT_MFA_CODE` or the
+/// terminal prompt. A front end with its own event loop installs a hook so the
+/// one-time code never passes through the saved `-P` password or command
+/// settings.
+pub type MfaPromptHook = std::sync::Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
 #[derive(Default)]
 struct Download {
     path: String,
@@ -315,6 +323,8 @@ pub struct Session<'a> {
     /// Append-only sink for a non-resumable `print -o` body. A resumable open
     /// takes over through the normal download part and this file is dropped.
     print_sink: Option<fs::File>,
+    /// Optional front-end prompt for the MFA challenge.
+    mfa_prompt: Option<MfaPromptHook>,
 }
 
 
@@ -390,7 +400,16 @@ impl<'a> Session<'a> {
             cancel,
             download_resume,
             print_sink: None,
+            mfa_prompt: None,
         })
+    }
+
+    /// Install a front-end prompt for the `dm-Mfa` challenge. This is a
+    /// per-session builder method rather than a `Config` field so the CLI and
+    /// every existing caller keep their current constructors unchanged.
+    pub fn with_mfa_prompt(mut self, hook: MfaPromptHook) -> Self {
+        self.mfa_prompt = Some(hook);
+        self
     }
 
     fn cancelled(&self) -> bool {
@@ -667,12 +686,16 @@ impl<'a> Session<'a> {
         let password = if confirm == "dm-Mfa" {
             // The MFA step is not the account password: a saved `-P` value
             // must not be resent as a one-time code. A script can supply the
-            // current code through the environment; otherwise prompt.
+            // current code through the environment; a GUI supplies its own
+            // prompt; otherwise the terminal prompt handles it.
             match std::env::var("FORCECRAFT_MFA_CODE")
                 .or_else(|_| std::env::var("FCCMFA"))
             {
                 Ok(code) if !code.is_empty() => code,
-                _ => self.ui.password(&prompt)?,
+                _ => match &self.mfa_prompt {
+                    Some(hook) => hook(&prompt)?,
+                    None => self.ui.password(&prompt)?,
+                },
             }
         } else {
             match &self.cfg.password {
@@ -683,9 +706,11 @@ impl<'a> Session<'a> {
 
         // The server may ask for a mangled password. Its `mangle` field is the
         // seed, and `user` names the account whose key is used (a superuser
-        // setting someone else's password gets that other user here).
+        // setting someone else's password gets that other user here). The MFA
+        // prompt carries the same field for form compatibility, but a one-time
+        // code is a plain value and must never be mangled as a password.
         let data = match msg.get(b"mangle") {
-            Some(raw_seed) => {
+            Some(raw_seed) if confirm != "dm-Mfa" => {
                 let seed = std::str::from_utf8(raw_seed).map_err(|_| {
                     "server sent a non-UTF-8 mangle seed; refusing to send a plaintext password"
                         .to_string()
@@ -698,7 +723,7 @@ impl<'a> Session<'a> {
                 };
                 crate::mangle::mangle_bytes(bytes, &prompt_user, seed)
             }
-            None => password.clone(),
+            _ => password.clone(),
         };
 
         let mut reply = Message::new();
@@ -2939,6 +2964,204 @@ mod tests {
             .err()
             .expect("open must fail");
         assert_eq!(error, net::CANCELLED);
+    }
+
+    #[test]
+    fn mfa_prompt_hook_is_advertised_answered_and_not_the_saved_password() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(hello.func(), Some("protocol"));
+            assert_eq!(
+                hello.get_str("mfa"),
+                Some("1"),
+                "the GUI shares the CLI greeting and advertises the MFA capability"
+            );
+            let mut reply = Message::new();
+            reply.put("func", "protocol");
+            send_message(&mut stream, &reply);
+
+            let command = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(command.func(), Some("user-login"));
+
+            let mut password_prompt = Message::new();
+            password_prompt
+                .put("confirm", "dm-Login")
+                .put("fmt0", "Password: ")
+                .put("user", "tester")
+                .put("func", "client-Prompt");
+            send_message(&mut stream, &password_prompt);
+            let password_answer = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(password_answer.func(), Some("dm-Login"));
+            assert_eq!(password_answer.get_str("data"), Some("saved-secret"));
+
+            let mut mfa_prompt = Message::new();
+            mfa_prompt
+                .put("confirm", "dm-Mfa")
+                .put("fmt0", "Enter MFA code: ")
+                .put("mangle", "0011223344556677")
+                .put("user", "tester")
+                .put("func", "client-Prompt");
+            send_message(&mut stream, &mfa_prompt);
+            let mfa_answer = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(mfa_answer.func(), Some("dm-Mfa"));
+            assert_eq!(mfa_answer.get_str("data"), Some("123456"));
+
+            let mut message = Message::new();
+            message
+                .put("code0", "285220165")
+                .put("fmt0", "User %user% logged in.")
+                .put("user", "tester")
+                .put("func", "client-Message");
+            send_message(&mut stream, &message);
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let mut cfg = test_config(port);
+        cfg.password = Some("saved-secret".to_string());
+        let mut ui = RecordingUi {
+            lines: Vec::new(),
+            texts: Vec::new(),
+            debug: Vec::new(),
+        };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook_seen = seen.clone();
+        let hook: MfaPromptHook = std::sync::Arc::new(move |prompt: &str| {
+            hook_seen.lock().unwrap().push(prompt.to_string());
+            Ok("123456".to_string())
+        });
+        let outcome = {
+            let session = Session::open(&cfg, &mut ui)
+                .unwrap()
+                .with_mfa_prompt(hook);
+            session.run("user-login", &[]).unwrap()
+        };
+        server.join().unwrap();
+        assert!(!outcome.error);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["Enter MFA code: ".to_string()]
+        );
+        assert!(ui.lines.iter().any(|(line, error)| !error
+            && line.contains("logged in")));
+    }
+
+    #[test]
+    fn a_missing_mfa_code_is_rejected_before_any_reply_is_sent() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _hello = decode(&mut stream).unwrap().unwrap();
+            let mut reply = Message::new();
+            reply.put("func", "protocol");
+            send_message(&mut stream, &reply);
+            let _command = decode(&mut stream).unwrap().unwrap();
+
+            let mut password_prompt = Message::new();
+            password_prompt
+                .put("confirm", "dm-Login")
+                .put("fmt0", "Password: ")
+                .put("func", "client-Prompt");
+            send_message(&mut stream, &password_prompt);
+            let _ = decode(&mut stream).unwrap().unwrap();
+
+            let mut mfa_prompt = Message::new();
+            mfa_prompt
+                .put("confirm", "dm-Mfa")
+                .put("fmt0", "Enter MFA code: ")
+                .put("func", "client-Prompt");
+            send_message(&mut stream, &mfa_prompt);
+
+            stream
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            let mut probe = [0u8; 1];
+            let readable = stream.read(&mut probe);
+            assert!(
+                readable.is_err() || readable.unwrap() == 0,
+                "a missing code must not be sent as an empty dm-Mfa answer"
+            );
+        });
+
+        let cfg = test_config(port);
+        let mut ui = SilentUi;
+        let hook: MfaPromptHook =
+            std::sync::Arc::new(|_prompt: &str| Err("MFA code is required.".to_string()));
+        let error = Session::open(&cfg, &mut ui)
+            .unwrap()
+            .with_mfa_prompt(hook)
+            .run("user-login", &[])
+            .err()
+            .expect("a missing code stops the login");
+        assert_eq!(error, "MFA code is required.");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn the_documented_unsupported_client_refusal_is_surfaced() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let refusal = "MFA is required for this account, but this client did not \
+                       negotiate the MFA challenge. The login was not completed; use a \
+                       client that supports MFA.";
+        let server_refusal = refusal.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _hello = decode(&mut stream).unwrap().unwrap();
+            let mut reply = Message::new();
+            reply.put("func", "protocol");
+            send_message(&mut stream, &reply);
+            let _command = decode(&mut stream).unwrap().unwrap();
+
+            let mut password_prompt = Message::new();
+            password_prompt
+                .put("confirm", "dm-Login")
+                .put("fmt0", "Password: ")
+                .put("func", "client-Prompt");
+            send_message(&mut stream, &password_prompt);
+            let _ = decode(&mut stream).unwrap().unwrap();
+
+            let mut refusal = Message::new();
+            refusal
+                .put("code0", "819997171")
+                .put("fmt0", server_refusal)
+                .put("func", "client-Message");
+            send_message(&mut stream, &refusal);
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = test_config(port);
+        let mut ui = RecordingUi {
+            lines: Vec::new(),
+            texts: Vec::new(),
+            debug: Vec::new(),
+        };
+        let outcome = {
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            session.run("user-login", &[]).unwrap()
+        };
+        server.join().unwrap();
+        assert!(outcome.error, "the login is not completed");
+        assert!(
+            ui.lines
+                .iter()
+                .any(|(line, error)| *error && line.contains("did not negotiate the MFA challenge")),
+            "the documented refusal reaches the front end: {:?}",
+            ui.lines
+        );
     }
 
     #[test]
