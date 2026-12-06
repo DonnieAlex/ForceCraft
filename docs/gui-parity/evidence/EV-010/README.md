@@ -989,3 +989,36 @@ each character on its own line.
 | `427-gui-html-subset-help.png` | P1-10 | HTML API Help lists the supported subset, the disabled-by-design features (scripts, API, windows, actions, remote URLs, images, stylesheets, frames, plugins, network) and the 256 KiB/5000-line limits. |
 | [`html-table-before-fix.png`](html-table-before-fix.png) | P1-10 | Defect frame: the same table before the fix renders header text one character per line (`C/a/p/a`, `S/t/a/t`). |
 | [`live-custom-tools-html.txt`](live-custom-tools-html.txt) | P1-10 | Environment, build hashes, seed, step log, safety-boundary observations, the table fix and its tests, checks and residual limits. |
+
+## Workspace tree live check (2026-12-06)
+
+A disposable loopback server held three workspaces: a normal client root with
+tracked, pending, local, hidden, ignored, deleted and missing-local rows; an
+empty root; and a partly unmapped root whose view maps only a `mapped/`
+subtree. The live debug GUI scanned each client root, expanded the tree,
+selected a file, used the type/hidden/ignored/deleted controls, and opened the
+diff from the tree context menu. The run exposed and fixed two defects: a
+folder selection refreshed `user-files` with a bare depot path, and the tree
+filter/sort menu was dismissed by its own opening click after one frame.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `478-workspace-tree-root.png` | P1-16 | Workspace tree scans the live client root `/tmp/opencode/fc-282/ws` even though the configured cwd was `ws/src` and the process cwd was outside the workspace; footer `5 / 9 files · selected workspace root`. |
+| `479-workspace-tree-expanded-selected.png` | P1-16 | `src` expanded and `hello.txt` selected: `hello.txt #1 <text> · edit` and `util.rs #1 <text>`; the Files address follows the selection and the pending edit marker is live. |
+| `480-workspace-tree-type-text.png` | P1-16 | Text type restriction hides the binary `pixel.png` and its `assets/` folder; footer drops to `4 / 9 files`. |
+| `481-workspace-tree-hidden-toggle.png` | P1-16 | Show Hidden Files reveals `.hidden.txt` and `.p4ignore` as local text rows; footer `6 / 9 files`. |
+| `482-workspace-tree-ignored-toggle.png` | P1-16 | Show Ignored Files reveals `build/out.o` as `out.o <binary> · local · ignored` from the root `.p4ignore`; footer `8 / 9 files`. |
+| `483-depot-tree-deleted-shown.png` | P1-16 | Depot tree `old/` shows `gone.txt #2 <text> · deleted` while Show Deleted Files is on; the server reports a delete action. |
+| `484-depot-tree-deleted-hidden.png` | P1-16 | Show Deleted Files off removes the old/ folder and its only deleted child; footer drops to `4 / 5 files`. |
+| `485-empty-workspace.png` | P1-16 | A real empty client root shows only the root row and `0 / 5 files · selected workspace root`; no rows are invented. |
+| `486-unmapped-root.png` | P1-16 | `unmapped-ws` maps `//depot/...` under `mapped/`: mapped rows are tracked (`#1 <text>`) while `outside.txt` and `rootonly/` are local rows outside the mapping. |
+| `487-workspace-tree-live.txt` | P1-16 | Environment, build hashes, seed, per-frame observations, both fixes and regression tests, and residual limits. |
+| [`tree-missing-local.png`](tree-missing-local.png) | P1-16 | A tracked `docs/readme.md` removed from disk is absent from the workspace tree (no docs/ row); the depot row remains in Files. |
+| [`tree-filter-menu.png`](tree-filter-menu.png) | P1-16 | The filter menu stays open after the opening click and lists all visibility/type controls plus Refresh/Collapse/Expand/Clear. |
+| [`tree-context-menu.png`](tree-context-menu.png) | P1-16 | The selected tree file exposes Open, Get Latest, Rename/Move, Diff Files Against..., Revision Graph, Time-lapse View, Show In and the other file actions. |
+| [`tree-diff-from-tree.png`](tree-diff-from-tree.png) | P1-16 | Diff Files Against... on the selected tree row opens the in-app Diff for `hello.txt` (Head #1 vs Workspace, +1/-1). |
+| [`tree-expansion-after-refresh.png`](tree-expansion-after-refresh.png) | P1-16 | After Filter > Refresh Tree, the expanded `src` folder and its edit/tracked rows survive the refresh. |
+| [`tree-folder-refresh-error-before-fix.png`](tree-folder-refresh-error-before-fix.png) | P1-16 | Defect frame: selecting the `src` folder triggered `fcc user-files //depot/src` and the server rejected the bare folder spec. |
+| [`tree-folder-click-fixed.png`](tree-folder-click-fixed.png) | P1-16 | After the folder-address fix the same folder selection refreshes with no error. |
+| [`tree-filter-menu-before-fix-open.png`](tree-filter-menu-before-fix-open.png) | P1-16 | Defect frame: the filter menu in the frame that opened it. |
+| [`tree-filter-menu-before-fix-gone.png`](tree-filter-menu-before-fix-gone.png) | P1-16 | Defect frame: the next frame with no further click, when the menu had already vanished. |

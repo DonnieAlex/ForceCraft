@@ -13284,6 +13284,21 @@ fn tree_raw_cache_valid(
     cache.is_some_and(|cache| cache.depot == depot && cache.root == root && !dirty)
 }
 
+/// A navigation popup survives every frame until the user presses somewhere
+/// outside it. Only a press can dismiss it, so repaints and hover do not make
+/// the tree filter/sort menu flash for one frame.
+fn nav_popup_survives_press(
+    rects: &[Rect],
+    pressed: bool,
+    position: Option<Pos2>,
+    opening: bool,
+) -> bool {
+    if opening || !pressed {
+        return true;
+    }
+    position.is_some_and(|position| rects.iter().any(|rect| rect.contains(position)))
+}
+
 /// True when the only difference between two view keys is the text filter, so
 /// the typed-filter debounce can defer the re-prune. A visibility or type
 /// change always re-prunes immediately.
@@ -16016,6 +16031,9 @@ fn sample_context_menu(object: MenuObjectType) -> CtxMenu {
 struct NavPopup {
     pos: Pos2,
     entries: Vec<MenuNode>,
+    /// The click that opened the menu is still in this frame's input. Ignore
+    /// that press once so it cannot be mistaken for an outside dismissal.
+    ignore_press: bool,
 }
 
 /// A stay-open column chooser opened from a table header. The schema is locked
@@ -27312,7 +27330,13 @@ impl App {
     fn depot_target(&self) -> String {
         if let Some(selection) = &self.selected_tree {
             if !selection.depot_path.is_empty() {
-                return selection.depot_path.clone();
+                // A selected folder is an address, not a file spec. Keep the
+                // trailing slash so `files_query_pattern` appends the recursive
+                // wildcard; a bare `//depot/src` is rejected by `user-files`.
+                if selection.is_file {
+                    return selection.depot_path.clone();
+                }
+                return format!("{}/", selection.depot_path.trim_end_matches('/'));
             }
         }
         "//...".to_string()
@@ -35827,6 +35851,7 @@ impl App {
             self.nav_popup = Some(NavPopup {
                 pos: sort_rect.left_bottom(),
                 entries,
+                ignore_press: true,
             });
         }
         if filter.clicked() {
@@ -35873,6 +35898,7 @@ impl App {
             self.nav_popup = Some(NavPopup {
                 pos: filter_rect.left_bottom(),
                 entries,
+                ignore_press: true,
             });
         }
     }
@@ -54737,7 +54763,7 @@ impl App {
     }
 
     fn draw_nav_popup(&mut self, ctx: &egui::Context) {
-        let Some(popup) = self.nav_popup.take() else {
+        let Some(mut popup) = self.nav_popup.take() else {
             return;
         };
         let mut rects = Vec::new();
@@ -54756,12 +54782,17 @@ impl App {
             self.handle_action(action);
             return;
         }
-        if ctx.input(|input| input.pointer.any_pressed()) {
-            if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
-                if rects.iter().any(|rect| rect.contains(position)) {
-                    self.nav_popup = Some(popup);
-                }
-            }
+        // A repaint is not a dismissal, and the click that opened the menu is
+        // still in this frame's input. Keep the menu until a later press lands
+        // outside it (or an entry is activated above); otherwise it would
+        // flash for one frame and vanish before it can be used.
+        let (pressed, position) = ctx.input(|input| {
+            (input.pointer.any_pressed(), input.pointer.interact_pos())
+        });
+        let opening = popup.ignore_press;
+        popup.ignore_press = false;
+        if nav_popup_survives_press(&rects, pressed, position, opening) {
+            self.nav_popup = Some(popup);
         }
     }
 
@@ -72010,6 +72041,78 @@ mod workspace_tree_tests {
 
         let empty = tree_settings_patch(&std::collections::HashMap::new());
         assert_eq!(empty, TreeSettingsPatch::default(), "no tree keys means no change");
+    }
+
+    fn folder_selection(depot: &str, is_file: bool) -> TreeSelection {
+        TreeSelection {
+            id: format!("ws:{depot}"),
+            name: basename(depot).to_string(),
+            workspace_path: format!("/ws/{depot}"),
+            depot_path: depot.to_string(),
+            is_file,
+            tracked: true,
+            pending_action: String::new(),
+        }
+    }
+
+    #[test]
+    fn depot_target_keeps_folder_addresses_recursive() {
+        let _settings = SettingsTestGuard::new("tree-depot-target");
+        let mut app = App::new(egui::Context::default(), None);
+
+        app.selected_tree = Some(folder_selection("//depot/src", false));
+        assert_eq!(app.depot_target(), "//depot/src/");
+        assert_eq!(
+            files_query_pattern(&app.depot_target()),
+            "//depot/src/...",
+            "a selected folder must become a recursive user-files pattern"
+        );
+
+        app.selected_tree = Some(folder_selection("//depot/src/hello.txt", true));
+        assert_eq!(app.depot_target(), "//depot/src/hello.txt");
+        assert_eq!(
+            files_query_pattern(&app.depot_target()),
+            "//depot/src/hello.txt",
+            "a selected file stays an exact file spec"
+        );
+
+        app.selected_tree = None;
+        assert_eq!(app.depot_target(), "//...");
+    }
+
+    #[test]
+    fn nav_popup_stays_open_until_an_outside_press() {
+        let menu = Rect::from_min_size(Pos2::new(700.0, 150.0), Vec2::new(340.0, 400.0));
+        let rects = [menu];
+        assert!(
+            nav_popup_survives_press(&rects, false, Some(Pos2::new(760.0, 160.0)), false),
+            "an idle repaint keeps the menu"
+        );
+        assert!(
+            nav_popup_survives_press(&rects, false, None, false),
+            "a repaint with no pointer position keeps the menu"
+        );
+        assert!(
+            nav_popup_survives_press(&rects, true, Some(Pos2::new(760.0, 160.0)), false),
+            "a press inside the menu keeps it"
+        );
+        assert!(
+            nav_popup_survives_press(
+                &rects,
+                true,
+                Some(Pos2::new(760.0, 145.0)),
+                true
+            ),
+            "the opening press on the toolbar button is not an outside click"
+        );
+        assert!(
+            !nav_popup_survives_press(&rects, true, Some(Pos2::new(200.0, 500.0)), false),
+            "a later press outside the menu dismisses it"
+        );
+        assert!(
+            !nav_popup_survives_press(&rects, true, None, false),
+            "a press without a position dismisses rather than leaking the menu"
+        );
     }
 }
 
