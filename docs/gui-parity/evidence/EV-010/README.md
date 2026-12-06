@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 715 numbered records, contiguous 1–715, and every
+Index status (2026-12-06): 717 numbered records, contiguous 1–717, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
@@ -19,7 +19,8 @@ re-verification records 656–665; issue #291 added the search and review
 re-verification records 666–675; issue #290 added the theme re-verification
 records 676–685; issue #192 added the GUI accessibility records 686–695; issue
 #197 added the GUI MFA and charset records 696–705; issue #201 added the GUI
-thumbnail cache eviction records 706–715.
+thumbnail cache eviction records 706–715; issue #202 added the HTML tab
+sanitizer records 716–717.
 
 ## Environment
 
@@ -1893,3 +1894,25 @@ than inferred only from RSS. Residual: only X11/Xwayland was exercised; the
 64 MiB compressed-byte cap is covered by the unit test and the live total
 stayed well below it, because a folder of that size would dominate the run;
 the accounting line is not written to the log or settings.
+
+## GUI HTML tab sanitization (issue #202, 2026-12-06)
+
+Parser-level acceptance of the sandboxed HTML subset. The sanitizer never
+applies attributes and never fetches a resource, so the run used focused unit
+tests rather than a live frame; the existing egui table-cell test keeps the
+render path covered. A non-blocking loopback listener catches any connection
+attempt while http image, stylesheet and link references plus an http
+local-path request are processed.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`716-html-sanitizer-tests.txt`](716-html-sanitizer-tests.txt) | #202 | Nine new `html_tests` cover script/style/frame/plugin removal, remote image/link/stylesheet text, `javascript:`/`data:` URLs, event-handler attributes, entity-encoded tags, malformed nesting, the exact 256 KiB and 5000-line boundaries, the safe table/list/pre subset, and a loopback assertion that parsing and remote-path refusal attempt no connection. 12 tests matched the `html` filter (11 in the module plus the export-table test), all passed. |
+| [`717-html-sanitizer-checks.txt`](717-html-sanitizer-checks.txt) | #202 | `cargo test -p forcecraft-gui html`, the full GUI suite (281 passed), `cargo check -p forcecraft-gui` and `check-original-prose.sh` all exit 0. |
+
+The tests exposed one diagnostic gap: `<style>` blocks were discarded without
+a warning even though `<script>` and every other stripped element warned. The
+parser now adds "Style blocks were removed; stylesheets are not applied." The
+documented subset and rendering behavior are unchanged. Residual: the
+sanitizer is tested at parser level, not with a fresh live GUI frame; the
+egui layout is covered only by the existing table test, and the warning
+strings are asserted in code rather than captured on screen.

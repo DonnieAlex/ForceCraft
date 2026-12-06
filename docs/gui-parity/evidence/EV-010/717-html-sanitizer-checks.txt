@@ -1,0 +1,32 @@
+# HTML tab sanitizer checks (issue #202, 2026-12-06)
+
+Worktree: ../fc-wt-202
+Branch: issue/202-html-tests
+Base: 2660b2f (Merge pull request #420 from DonnieAlex/issue/201-thumb-cache)
+
+Commands and results:
+
+1. cargo test -p forcecraft-gui html -j 4
+   exit 0
+   running 12 tests; 12 passed; 0 failed; 0 ignored; 269 filtered out.
+   The html_tests module has 11 tests (2 pre-existing, 9 added).
+
+2. cargo test -p forcecraft-gui -j 4
+   exit 0
+   running 281 tests; 281 passed; 0 failed; 0 ignored; 0 measured;
+   0 filtered out.
+
+3. cargo check -p forcecraft-gui -j 4
+   exit 0
+   Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.46s
+
+4. ./scripts/check-original-prose.sh
+   exit 0
+   original-prose: ok
+
+The first test invocation of this worktree hit a transient SIGSEGV in the
+glutin_glx_sys build script while compiling dependencies at default
+parallelism; rerunning with -j 4 compiled cleanly and has been stable for all
+subsequent runs. No source workaround was added.
+
+No parity, CI or merge command was run from this worktree.
