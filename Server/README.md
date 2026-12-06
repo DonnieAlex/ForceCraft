@@ -195,7 +195,9 @@ FORCECRAFT_REPL_SECRET=change-me scripts/repl-sign.py sign --payload fc-dumpstat
 `p4 pull` fetches missing CAS blobs after the signed snapshot. `p4 push`
 includes the master's advertised address and the edge fetches missing blobs
 before applying the state; set `FORCECRAFT_ADVERTISE_ADDR` when the master is
-not reachable at its local socket address.
+not reachable at its local socket address. If missing content cannot be fetched,
+the push reports a replication error and the receiver keeps its previous state
+instead of accepting a metadata-only snapshot.
 
 ### Security settings
 

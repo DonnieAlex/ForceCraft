@@ -67,8 +67,11 @@ blob copy step.
 signed snapshot request. The edge fetches missing blobs from that address over
 `fc-fetchblob` before applying the state, so a successful push leaves content
 available. The address must be reachable from the edge; set
-`FORCECRAFT_ADVERTISE_ADDR` on the master when it is behind NAT. Without a
-reachable address the edge logs the condition and remains metadata-only.
+`FORCECRAFT_ADVERTISE_ADDR` on the master when it is behind NAT. A push whose
+content cannot be fetched — an absent or unreachable address, or a transfer that
+stops part-way — is rejected with an explicit replication error and the receiver
+keeps its previous snapshot. It never applies metadata-only state for files it
+cannot serve.
 
 ### Snapshot ordering and replay
 

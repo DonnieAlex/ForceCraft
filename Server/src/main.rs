@@ -7740,26 +7740,44 @@ fn handle_client<S: ClientIo + Send>(
                     if !missing.is_empty() {
                         let master = msg.get_str("masterAddr").unwrap_or_default();
                         if master.is_empty() {
+                            // Applying metadata whose content cannot be fetched
+                            // would leave a snapshot that disagrees with the
+                            // depot: files and revisions would be visible but
+                            // unreadable. Fail closed and keep the previous
+                            // state instead of degrading to metadata-only.
                             eprintln!(
                                 "forcecraft: fc-loadstate has missing blobs but no masterAddr; \
-                                 set FORCECRAFT_ADVERTISE_ADDR on the master or pull from it"
+                                 refusing to apply content that cannot be served"
                             );
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "%path% - replication failed: %error%",
+                                &[
+                                    ("path", "content"),
+                                    (
+                                        "error",
+                                        "the master advertised no address for the missing content; set FORCECRAFT_ADVERTISE_ADDR on the master or pull from it",
+                                    ),
+                                ],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        let master = if stream.is_tls() && !master.starts_with("ssl:") {
+                            format!("ssl:{master}")
                         } else {
-                            let master = if stream.is_tls() && !master.starts_with("ssl:") {
-                                format!("ssl:{master}")
-                            } else {
-                                master.to_string()
-                            };
-                            if let Err(error) = fetch_remote_blobs(&master, root, &missing) {
-                                send_message_line(
-                                    &mut stream,
-                                    "822220069",
-                                    "%path% - replication failed: %error%",
-                                    &[("path", &master), ("error", &error)],
-                                )?;
-                                send_release(&mut stream)?;
-                                continue;
-                            }
+                            master.to_string()
+                        };
+                        if let Err(error) = fetch_remote_blobs(&master, root, &missing) {
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "%path% - replication failed: %error%",
+                                &[("path", &master), ("error", &error)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
                         }
                     }
                     match install_replicated_state(root, state, new_state, frame_ts) {
@@ -28338,6 +28356,105 @@ mod replication_tests {
         message
     }
 
+    fn load_frame_with_master(payload: &str, timestamp: u64, master: &str) -> Message {
+        let mut message = load_frame(payload, timestamp);
+        message.put("masterAddr", master);
+        message
+    }
+
+    /// An address that is guaranteed to refuse connections: bind an ephemeral
+    /// port, learn it, then close the listener.
+    fn closed_listener_addr() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr.to_string()
+    }
+
+    /// Build a snapshot that references fresh CAS objects written to a separate
+    /// "master" root, so they are missing from the receiver. Returns the
+    /// snapshot and the object ids in file order.
+    fn snapshot_with_missing_content(
+        source_root: &Path,
+        change: u32,
+        contents: &[&[u8]],
+    ) -> (State, Vec<String>) {
+        let mut snapshot = default_state();
+        let mut ids = Vec::new();
+        for (index, content) in contents.iter().enumerate() {
+            let number = change + index as u32;
+            let depot = format!("//depot/remote{index}.txt");
+            let id = write_blob(source_root.to_str().unwrap(), content).unwrap();
+            snapshot
+                .files
+                .insert(depot.clone(), file_record(&id, number));
+            snapshot
+                .changes
+                .insert(number, change_record(number, &depot));
+            ids.push(id);
+        }
+        let last = change + contents.len() as u32 - 1;
+        snapshot
+            .counters
+            .insert("change".to_string(), last.to_string());
+        snapshot.next_change = last + 1;
+        (snapshot, ids)
+    }
+
+    /// Serve `fc-fetchblob` requests from `master_root`: publish up to
+    /// `successful` bodies, then start the next object and drop the connection
+    /// before its terminating frame. The listener runs on loopback because a
+    /// partial transfer cannot be produced from the local CAS alone.
+    fn serve_partial_blob_fetch(
+        master_root: PathBuf,
+        successful: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let hello = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(hello.func(), Some("protocol"));
+            let mut reply = Message::new();
+            reply.put("func", "protocol");
+            stream.write_all(&encode(&reply)).unwrap();
+            let mut sent = 0;
+            while let Some(request) = decode(&mut stream).unwrap() {
+                assert_eq!(request.func(), Some("fc-fetchblob"));
+                if sent < successful {
+                    let id = request.get_str("id").unwrap();
+                    forcecraft::blobtransfer::send_blob(
+                        &mut stream,
+                        master_root.to_str().unwrap(),
+                        id,
+                    )
+                    .unwrap();
+                    sent += 1;
+                    let mut release = Message::new();
+                    release.put("func", "release");
+                    stream.write_all(&encode(&release)).unwrap();
+                } else {
+                    // Start the object, then drop the connection before
+                    // `fc-blobend`: the receiver sees a genuinely partial body
+                    // rather than an error frame before any content.
+                    let id = request.get_str("id").unwrap();
+                    let mut header = Message::new();
+                    header
+                        .put("func", "fc-blob")
+                        .put("id", id)
+                        .put("size", "4096")
+                        .put("sha256", id);
+                    stream.write_all(&encode(&header)).unwrap();
+                    break;
+                }
+            }
+        });
+        (address, handle)
+    }
+
     fn change_record(number: u32, depot: &str) -> ChangeRecord {
         ChangeRecord {
             number,
@@ -28875,6 +28992,162 @@ mod replication_tests {
         assert_v2(&reload(&root));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn assert_rejected(
+        output: &[Message],
+        path: &str,
+        error_fragment: &str,
+    ) {
+        assert!(
+            output.iter().any(|message| {
+                message.func() == Some("client-Message")
+                    && message
+                        .get_str("fmt0")
+                        .is_some_and(|fmt| fmt.contains("replication failed"))
+                    && message.get_str("path") == Some(path)
+                    && message.get_str("error").is_some_and(|error| {
+                        error
+                            .to_ascii_lowercase()
+                            .contains(&error_fragment.to_ascii_lowercase())
+                    })
+            }),
+            "the receiver did not report an explicit replication error: {output:?}"
+        );
+    }
+
+    #[test]
+    fn a_push_without_a_reachable_master_keeps_the_last_good_state() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install();
+        let root = temp_root("unreachable");
+        let state = Arc::new(RwLock::new(default_state()));
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(5);
+        apply(&root, &state, &snapshot_v1(root.to_str().unwrap()), timestamp);
+        assert_v1(&state.read_ok());
+
+        let source = temp_root("unreachable-source");
+        let (incoming, _ids) =
+            snapshot_with_missing_content(&source, 9, &[b"unreachable content"]);
+        let payload = serde_json::to_string(&incoming).unwrap();
+        let master = closed_listener_addr();
+        let output = run(
+            &root,
+            &state,
+            &[load_frame_with_master(&payload, timestamp + 1, &master)],
+        );
+
+        assert_rejected(&output, &master, "connect");
+        assert_v1(&state.read_ok());
+        assert_v1(&reload(&root));
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            timestamp,
+            "a failed push must not advance the applied timestamp"
+        );
+        assert!(
+            !state.read_ok().files.contains_key("//depot/remote0.txt"),
+            "the incoming snapshot was installed despite an unreachable master"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&source);
+    }
+
+    #[test]
+    fn a_push_with_a_partial_blob_fetch_keeps_the_last_good_state() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install();
+        let root = temp_root("partial");
+        let state = Arc::new(RwLock::new(default_state()));
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(5);
+        apply(&root, &state, &snapshot_v1(root.to_str().unwrap()), timestamp);
+        assert_v1(&state.read_ok());
+        let blobs_before = blob_files(&root).len();
+
+        // The master can serve one of the two objects, then drops the
+        // connection mid-transfer, so the fetch succeeds partially before it
+        // fails.
+        let source = temp_root("partial-source");
+        let (incoming, ids) = snapshot_with_missing_content(
+            &source,
+            9,
+            &[b"partial alpha", b"partial beta"],
+        );
+        let (master, handle) = serve_partial_blob_fetch(source.clone(), 1);
+        let payload = serde_json::to_string(&incoming).unwrap();
+        let output = run(
+            &root,
+            &state,
+            &[load_frame_with_master(&payload, timestamp + 1, &master)],
+        );
+        handle.join().unwrap();
+
+        assert_rejected(&output, &master, "ended before fc-blobend");
+        assert_v1(&state.read_ok());
+        assert_v1(&reload(&root));
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            timestamp,
+            "a failed push must not advance the applied timestamp"
+        );
+        let fetched = ids
+            .iter()
+            .filter(|id| blob_path(root.to_str().unwrap(), id).is_some_and(|path| path.is_file()))
+            .count();
+        assert_eq!(
+            fetched, 1,
+            "the test needs one published object to model a partial transfer"
+        );
+        assert_eq!(
+            blob_files(&root).len(),
+            blobs_before + 1,
+            "only the verified object from the partial fetch should remain"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&source);
+    }
+
+    #[test]
+    fn a_push_without_an_advertised_address_does_not_fall_back_to_metadata_only() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install();
+        let root = temp_root("metadata-only");
+        let state = Arc::new(RwLock::new(default_state()));
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(5);
+        apply(&root, &state, &snapshot_v1(root.to_str().unwrap()), timestamp);
+        assert_v1(&state.read_ok());
+
+        let source = temp_root("metadata-only-source");
+        let (incoming, _ids) =
+            snapshot_with_missing_content(&source, 9, &[b"unfetchable content"]);
+        let payload = serde_json::to_string(&incoming).unwrap();
+        // No masterAddr: before the fix the receiver logged the condition and
+        // installed metadata for content it could never serve.
+        let output = run(&root, &state, &[load_frame(&payload, timestamp + 1)]);
+
+        assert_rejected(&output, "content", "advertised no address");
+        assert_v1(&state.read_ok());
+        assert_v1(&reload(&root));
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            timestamp,
+            "a rejected metadata-only push must not advance the applied timestamp"
+        );
+        assert!(
+            !state.read_ok().files.contains_key("//depot/remote0.txt"),
+            "the receiver installed a snapshot whose content is missing"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&source);
     }
 }
 
