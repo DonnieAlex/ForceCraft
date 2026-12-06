@@ -1,0 +1,25 @@
+1623836 execve("/home/alessio/OpenCodeProjects/p4d/fc-wt-289/target/debug/forcecraft-gui", ["/home/alessio/OpenCodeProjects/p"...], 0x7fffae44fae8 /* 16 vars */) = 0
+1623841 +++ exited with 0 +++
+1623843 execve("/home/alessio/.cargo/bin/gsettings", ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], 0x7ffdd7f85978 /* 16 vars */) = -1 ENOENT (No such file or directory)
+1623843 execve("/home/alessio/.local/bin/gsettings", ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], 0x7ffdd7f85978 /* 16 vars */) = -1 ENOENT (No such file or directory)
+1623843 execve("/home/alessio/bin/gsettings", ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], 0x7ffdd7f85978 /* 16 vars */) = -1 ENOENT (No such file or directory)
+1623843 execve("/usr/local/bin/gsettings", ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], 0x7ffdd7f85978 /* 16 vars */) = -1 ENOENT (No such file or directory)
+1623843 execve("/usr/bin/gsettings", ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], 0x7ffdd7f85978 /* 16 vars */) = 0
+1623845 +++ exited with 0 +++
+1623844 +++ exited with 0 +++
+1623846 +++ exited with 0 +++
+1623843 +++ exited with 0 +++
+1623836 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1623843, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1623847 +++ exited with 0 +++
+1623849 +++ exited with 0 +++
+1623851 +++ exited with 0 +++
+1623857 +++ exited with 0 +++
+1623859 +++ exited with 0 +++
+1623861 +++ exited with 0 +++
+1623863 +++ exited with 0 +++
+1623865 +++ exited with 0 +++
+1623838 +++ exited with 0 +++
+1623839 +++ exited with 0 +++
+1623842 +++ exited with 0 +++
+1623837 +++ exited with 0 +++
+1623836 +++ exited with 0 +++

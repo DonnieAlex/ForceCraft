@@ -1,0 +1,113 @@
+ForceCraft administration panel live check (issue #289, P2-6)
+Date: 2026-12-06
+Branch: issue/289-gui-admin-verify at base 21f0e80 (after merging the
+        #304 records), no source change under test.
+
+Binaries (SHA-256):
+  forcecraft-gui  bc1f09c46690ffb94742cca63d60957e0ffe372a2d089264406e625edbee65f3
+  forcecraft      f8cf3af256825c7809ddb59610f44b80067d6681806161af890723734ab008f8
+  fcc             b82c6ed7c575a00ab9e1d5ecaf77117d55b3a95af869a1fa2dc679d7ba4a84e1
+
+Server: 127.0.0.1:19489 (plain TCP), disposable root
+        /tmp/opencode/fc-289/root, FORCECRAFT_SUPERUSER=admin.
+Display: private nested kwin_wayland virtual framebuffer 1600x1000 with
+        Xwayland :1 (X11 backend).
+GUI settings: isolated /tmp/opencode/fc-289/gui.conf (admin) and
+        gui-alice.conf (alice; user resolved from the settings key).
+Capture: built-in FORCECRAFT_GUI_SCREENSHOT PPM hook at frame 300, then
+        ImageMagick convert to PNG. FORCECRAFT_GUI_ADMIN opened the section
+        under test through App::open_admin, the same entry point the
+        Tools > Administration items dispatch. Both hooks are acceptance-only
+        and inert unless set.
+
+Seed (fcc, user admin unless stated):
+  user alice        Email alice@example.test, FullName "Alice Example"
+                    password set over loopback; not a super user
+  group ops         Description "Operations team", Users: alice, Owners: admin
+  protections       super user admin * //...
+                    write user alice * //depot/...
+                    read user * * //...
+  triggers          change-submit //depot/... "echo submit"
+  quota user        alice max file size 1048576, max bytes 2097152
+  quota depot       //depot max file size 4194304, max bytes unlimited
+  workspace         accept-ws (admin, root /tmp/opencode/fc-289/ws)
+                    alice-ws (alice, root /tmp/opencode/fc-289/alice-ws)
+  depot content     //depot/src/seed.txt#1 submitted in change 1
+
+CLI read-back (the same commands the panel sends): see
+admin-cli-readback.txt. The panel's Server, Quotas, Protections, Users,
+Groups, Triggers and Configuration replies match those lines exactly; the
+only moving values are uptime, admission counters, access dates and the
+session-dependent client name.
+
+Issued-command proof:
+  A loopback proxy on 19500..19506 logged every byte for one GUI session per
+  section. Extracted functions (admin-command-trace.txt):
+    Server         user-admin sysinfo
+    Quotas         user-admin quota --list
+    Protections    user-protects
+    Users          user-users
+    Groups         user-groups
+    Triggers       user-triggers
+    Configuration  user-configure show
+  Each session issued exactly one administration read. No write function
+  (protect, triggers, configure set/unset, admin quota write, admin
+  restart/stop) appeared.
+
+Panel observations:
+  656 Server tab: live version/root/transport/replica/uptime/state/admission
+      in a two-column grid, the command `fcc admin sysinfo`, a "Read 4.8s ago"
+      stamp, the super-only note, and the panel statement that ForceCraft has
+      no separate administration tool.
+  657 Quotas: both quota rows plus the defaults line; matches
+      `fcc admin quota --list`.
+  658 Protections: the three live rules; matches `fcc protects`.
+  659 Users: admin and alice with email/full name/access date; matches
+      `fcc users`.
+  660 Groups: the live `ops` group; matches `fcc groups`.
+  661 Triggers: the stored trigger table and its spec help block; matches
+      `fcc triggers`.
+  662 Configuration: the five P4ROOT/P4PORT/P4JOURNAL/P4LOG/server lines from
+      `fcc configure show`.
+  663 Ordinary account alice on the Server tab: the exact server refusal
+      "You don't have permission for this operation." in red, with no data
+      rows. The same refusal appears for Quotas
+      (admin-nonsuper-quotas.png). Non-super reads of Protections still
+      render the live table (admin-alice-protections.png), matching the
+      section help.
+  664 Copy Diagnostics payload: live server fields, every section command,
+      "Not read" for unfetched sections, the super-only access note, and the
+      five unavailable-change reasons with their CLI forms. The admission
+      counter whose key is sensitive (`auth_failures`) is emitted as
+      `<redacted>`; no ticket, password, token or secret appears.
+  665 This file.
+
+Disabled writes (visible text in every frame, not hover-only):
+  Edit quota limits, Edit protections, Edit triggers, Edit server
+  configuration, and Restart or stop the server. Each button is disabled and
+  each reason names the real fcc form (`fcc admin quota --user/--depot`,
+  `fcc protect -i`, `fcc triggers -i`, `fcc configure set|unset`,
+  `fcc admin restart|stop`) and why the desktop does not run it. Users and
+  groups link to the existing spec editors instead of duplicating an editor.
+  No click handler is attached to the disabled buttons, the proxy trace above
+  recorded no write function, and the server audit log for the session held
+  no write record.
+
+No vendor/reference administration tool:
+  Source has no launch path for one (the panel text says so), an execve trace
+  over a live administration session (admin-exec-trace.txt) contains only the
+  GUI itself and the `gsettings` theme probe, and no child process was
+  spawned. The Tools > Administration items open this panel; the panel claims
+  no external tool.
+
+Scope and limits:
+  - The panel is read-only; no live write was attempted from it.
+  - Server info and quota rows require a super user. Protections, users,
+    groups, triggers and configuration are readable by any account.
+  - One section loads at a time; a section is fetched on open or Refresh.
+  - The copy report redacts a counter whose key contains "auth"
+    (auth_failures) because the shared redaction rule is deliberately broad.
+  - The admin account's email is the server-derived default because the seed
+    created it without an explicit Email field; that is server data.
+  - Only the Linux X11/Xwayland backend was exercised.
+  - No GUI defect was exposed in this run; no source change was needed.

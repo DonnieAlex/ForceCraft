@@ -1,0 +1,42 @@
+$ fcc admin sysinfo
+Server version: ForceCraft/LINUX26X86_64/0.1.0 (2026/11/22)
+Server root: /tmp/opencode/fc-289/root
+Transport: plain
+Replica: no
+Uptime: 00:00:02
+State: files=1 changes=1 clients=2 users=3
+Admission: accepted=1 rejected_global=0 rejected_per_ip=0 tls_failures=0 auth_failures=0 idle_timeouts=0 disconnects=0 active=1 backoff_activations=0 backoff_active=0 backoff_max_remaining_secs=0 backoff_resets=0
+
+$ fcc admin quota --list
+Quota depot '//depot': max file size 4194304, max bytes unlimited.
+Quota user 'alice': max file size 1048576, max bytes 2097152.
+Defaults: max file size unlimited, user bytes unlimited, depot bytes unlimited.
+
+$ fcc protects
+super user admin * //...
+write user alice * //depot/...
+read user * * //...
+
+$ fcc users
+admin <admin@alessio.donazza_almalinux-pc_O3DEMayaTools_5883> (admin) accessed 2026/12/06
+alice <alice@example.test> (Alice Example) accessed 2026/12/06
+
+$ fcc groups
+ops
+
+$ fcc triggers
+# A ForceCraft Trigger Specification.
+#
+#  Triggers:     submit and form validation triggers.
+#
+
+Triggers:
+	change-submit //depot/... "echo submit"
+
+
+$ fcc configure show
+P4ROOT=/tmp/opencode/fc-289/root (-r)
+P4PORT=0.0.0.0:19489 (-p)
+P4JOURNAL=/tmp/opencode/fc-289/root/journal (-J)
+P4LOG=/tmp/opencode/fc-289/root/log (-L)
+server: 1 (P4DEBUG)

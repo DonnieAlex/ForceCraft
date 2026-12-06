@@ -1,0 +1,30 @@
+Loopback proxy trace of one GUI session per administration section (#289).
+The GUI connected through 127.0.0.1:1950x -> 127.0.0.1:19489; the proxy logged
+every byte. Extracted wire function and arguments follow.
+
+== server ==
+sysinfo
+user-admin
+
+== quotas ==
+quota
+--list
+user-admin
+
+== protections ==
+user-protects
+
+== users ==
+user-users
+
+== groups ==
+user-groups
+
+== triggers ==
+user-triggers
+
+== configuration ==
+show
+user-configure
+
+Each session issued exactly one administration read and no write function.

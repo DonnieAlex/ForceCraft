@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 655 numbered records, contiguous 1–655, and every
+Index status (2026-12-06): 665 numbered records, contiguous 1–665, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
@@ -14,7 +14,8 @@ repository/DVCS command-surface records 615–620; issue #288 added the live
 desktop/GUI DVCS subset records 621–630; issue #302 added the native
 administration panel records 631–640; issue #166 added the fresh-server stream
 acceptance records 641–650; issue #304 added the local search and
-review-service boundary records 651–655.
+review-service boundary records 651–655; issue #289 added the administration
+re-verification records 656–665.
 
 ## Environment
 
@@ -1641,6 +1642,48 @@ the desktop does not run them; users and groups link to the existing spec
 editors. Only one section is fetched at a time, the copy report applies the
 shared defensive redaction (which also hides `auth_failures` because the key
 contains "auth"), and only Linux X11/Xwayland was exercised.
+
+## Administration live re-verification (issue #289, 2026-12-06)
+
+Independent re-run of the P2-6 acceptance on the merged administration surface.
+`forcecraft-gui` SHA-256 `bc1f09c4…`, `forcecraft` `f8cf3af2…` and `fcc`
+`b82c6ed7…`, from `issue/289-gui-admin-verify` at base `21f0e80`, against a
+disposable loopback server on 127.0.0.1:19489 (root
+`/tmp/opencode/fc-289/root`, `FORCECRAFT_SUPERUSER=admin`). Private nested
+`kwin_wayland` virtual frame 1600x1000 with Xwayland :1; isolated settings and
+instance sockets; built-in PPM screenshot hook and ImageMagick conversion.
+Seed: user `alice` (ordinary), group `ops`, three protection rules, one
+trigger, two quota rows, the workspaces `accept-ws`/`alice-ws` and one
+submitted depot file.
+
+A loopback proxy logged every byte for one GUI session per section. Extracted
+functions were `user-admin sysinfo`, `user-admin quota --list`,
+`user-protects`, `user-users`, `user-groups`, `user-triggers` and
+`user-configure show`; each session issued one administration read and no
+write function (support file `admin-command-trace.txt`). An `execve` trace over
+a live administration session contains only the GUI and the `gsettings` theme
+probe, so no separate administration tool starts (`admin-exec-trace.txt`).
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`656-gui-admin-server.png`](656-gui-admin-server.png) | #289 | Server tab: live version, root, transport, replica mode, uptime, store counts and admission counters match `fcc admin sysinfo`; the intro says no separate administration tool is launched. |
+| [`657-gui-admin-quotas.png`](657-gui-admin-quotas.png) | #289 | Quotas tab: the user and depot rows plus the defaults line match `fcc admin quota --list`. |
+| [`658-gui-admin-protections.png`](658-gui-admin-protections.png) | #289 | Protections tab: the three live rules match `fcc protects`. |
+| [`659-gui-admin-users.png`](659-gui-admin-users.png) | #289 | Users tab: both accounts with email, full name and access date. |
+| [`660-gui-admin-groups.png`](660-gui-admin-groups.png) | #289 | Groups tab: the live `ops` group. |
+| [`661-gui-admin-triggers.png`](661-gui-admin-triggers.png) | #289 | Triggers tab: the stored trigger table and its spec help block. |
+| [`662-gui-admin-configuration.png`](662-gui-admin-configuration.png) | #289 | Configuration tab: the five `P4ROOT`/`P4PORT`/`P4JOURNAL`/`P4LOG`/`server` lines match `fcc configure show`. |
+| [`663-gui-admin-non-super.png`](663-gui-admin-non-super.png) | #289 | Ordinary account `alice`: the Server tab shows the exact `You don't have permission for this operation.` in red instead of data; `admin-nonsuper-quotas.png` shows the same refusal for Quotas, while `admin-alice-protections.png` shows that the non-super protections read still works. |
+| [`664-gui-admin-diagnostics.txt`](664-gui-admin-diagnostics.txt) | #289 | Copy Diagnostics payload: live server fields, every section command, `Not read` for unfetched sections, the super-user note, and all five unavailable-change reasons with their CLI forms; `auth_failures` is `<redacted>`. |
+| [`665-live-admin-gui.txt`](665-live-admin-gui.txt) | #289 | Build hashes, environment, seed, CLI read-back, issued-command trace, per-record observations, disabled-write behavior and the read-only scope. |
+
+The disabled quota, protections, trigger, server-configuration and
+server-lifecycle writes state the exact CLI form and reason in visible text;
+their buttons have no click handler, the proxy trace recorded no write
+function, and the session audit log held no write record. No GUI defect was
+exposed, so this run changed documentation only. Support artifacts:
+`admin-command-trace.txt`, `admin-exec-trace.txt`, `admin-cli-readback.txt`,
+`admin-nonsuper-quotas.png` and `admin-alice-protections.png`.
 
 ## Fresh-server stream acceptance (issue #166, 2026-12-06)
 
