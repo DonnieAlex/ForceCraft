@@ -49,6 +49,7 @@ below are implemented and verified against the official `p4` client.
 
 - [x] `p4 clients`, `p4 client -o` / `-i` / `-d` (client spec store, auto-registration)
 - [x] Client `View:` mapping and stream-generated views
+- [x] `p4 populate` (depot path, branch view and stream forms; local trees import through `add`/`submit`)
 - [ ] Guided fresh-server stream creation (`docs/plans/streams-from-start.md`)
 - [x] `p4 add` (multiple files, `-t`/`-n`), `p4 edit`/`open`/`delete` (`-n`), `p4 move`, `p4 revert` (`-k`/`-n`), `p4 reopen` (`-t`)
 - [x] `p4 submit` (file subsets, `-c`, `-r`, depot archive + change/rev records)

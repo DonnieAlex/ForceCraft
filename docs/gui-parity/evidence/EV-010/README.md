@@ -5,10 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 609 numbered records, contiguous 1–609, and every
+Index status (2026-12-06): 614 numbered records, contiguous 1–614, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
-#210 added the server strict-WAL SIGKILL/counter records 608–609.
+#210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
+added the stream populate/import records 610–614.
 
 ## Environment
 
@@ -1502,3 +1503,31 @@ is server write-path evidence, not a GUI frame run.
 |---|---|---|
 | [`608-strict-wal-sigkill.txt`](608-strict-wal-sigkill.txt) | #210 | Opt-in flag, SIGKILL/restart procedure, strict-mode startup logs, `wal`/`FULL` pragmas, `//depot/seed.txt#1` read-back, focused tests, checks and residual limits. |
 | [`609-strict-wal-live-counter.txt`](609-strict-wal-live-counter.txt) | #210 | Several live mutating commands under strict mode; the admission line reports `strict_commits=4` and the second revision is listed. |
+
+## Stream populate and import — live CLI check (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:18762 started on an empty root. A
+`stream` depot and its default `//streams/main` mainline were created, a
+workspace was saved against that stream, and a two-file local tree was copied
+under the workspace root. `add` and `submit` stored both files in the stream,
+and `files`/`print` read them back. A development child `//streams/dev` was
+then previewed and populated with `populate -r -S`; the parent files appeared
+as branch revisions and the child spec kept `//streams/main` as its parent. A
+populate from an absent depot path reported `No files to populate.` and left
+the change list unchanged. A second child was given one sparse file with
+`-m 1`; a full populate then reported the existing target and exited 1 without
+adding a file, change or archive body.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`610-stream-import-local-tree.txt`](610-stream-import-local-tree.txt) | #162 S4 | The local tree was added and submitted through a workspace mapped to `//streams/main`; `files` and `print` returned both files with the submitted change. |
+| [`611-stream-populate-child.txt`](611-stream-populate-child.txt) | #162 S4 | A preview reported `2 files branched.` with no stored change; `populate -r -S //streams/dev` stored change 4 and `print` returned the branch revision. |
+| [`612-stream-populate-missing-source.txt`](612-stream-populate-missing-source.txt) | #162 S4 | `populate //depot/absent/... //streams/main/...` printed `No files to populate.` and exited 1; the before/after change lists are identical. |
+| [`613-stream-populate-conflict-no-partial.txt`](613-stream-populate-conflict-no-partial.txt) | #162 S4 | After a one-file sparse populate, the full populate reported `Can't populate target path when files already exist.` and exited 1; the change list gained nothing and the archive tree held only the sparse file. |
+| [`614-stream-populate-checks.txt`](614-stream-populate-checks.txt) | #162 S4 | Targeted server tests, the bin test suite, `cargo check` and the original-prose check for this branch. |
+
+The live client printed the child print line together with the mainline line
+because `print` also matches the same basename in another stream; the branch
+revision and archive body are the evidence for the populated child. The
+conflict path was exercised with a real target file rather than a synthetic
+failure, and the archive-write rollback is covered by a unit test.

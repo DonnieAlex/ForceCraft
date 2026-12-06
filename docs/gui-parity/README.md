@@ -52,14 +52,14 @@ All project text calls the vendor implementation “reference software/client/se
 
 Those strings are isolated (for example `Server/src/spec_help.rs`) and marked compatibility-only. They must never be used for ForceCraft branding, UI labels, marketing or docs prose.
 
-### Status snapshot (last refreshed 2026-12-06, issue #164)
+### Status snapshot (last refreshed 2026-12-06, issue #162)
 
-Last refreshed 2026-12-06 against merged `origin/master` `9b48969`. The numbered
-EV-010 set is complete at 607 records, contiguous 1–607. The workspace test list
-at that base plus this branch is 794 tests (server 444 = 191 lib + 253 bin;
-client 112 = 93 lib + 19 fcc; GUI 238) across nine unit targets plus two
-doc-test targets with no doc tests. Parity was not re-run for this refresh:
-client 69/69 and server 81/81 remain the last recorded matrix results.
+Last refreshed 2026-12-06 against merged `origin/master`. The numbered EV-010
+set is complete at 614 records, contiguous 1–614. The workspace test list on
+this merged branch is 809 tests (server 457 = 191 lib + 266 bin; client 114 =
+95 lib + 19 fcc; GUI 238) across nine unit targets plus two doc-test targets
+with no doc tests. Parity was not re-run for this refresh: client 69/69 and
+server 81/81 remain the last recorded matrix results.
 
 | Area | Implemented | Deferred/blocked | Notes |
 |---|---:|---:|---|
@@ -67,7 +67,7 @@ client 69/69 and server 81/81 remain the last recorded matrix results.
 | P1 | 17 / 17 | 0 | P1-1 through P1-17 are live-verified. Explicit core gaps remain: P1-3 syntax highlighting/audio-video, P1-7 charset/MFA, P1-15 Get Revision, P1-17 MOTD. |
 | P2 | 2 full + 8 partial | 3 blocked | Full: P2-1, P2-11. Partial: P2-2, P2-3, P2-4, P2-7 (theme verified; icon scaling, font pickers and item counts `[PENDING]`, #290), P2-9, P2-10 (policy verified under decision 0002; update/analytics/MOTD `[PENDING]`), P2-12, P2-13. Blocked: P2-5 DVCS (#288/#303), P2-6 administration (#289/#302), P2-8 search/review (#291/#304). |
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (607 numbered evidence items, contiguous 1–607). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests at `9b48969` plus this branch: 794 (server 444 = 191 lib + 253 bin; client 112 = 93 lib + 19 fcc; GUI 238), nine unit targets plus two empty doc-test targets.
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (614 numbered evidence items, contiguous 1–614). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this merged branch: 809 (server 457 = 191 lib + 266 bin; client 114 = 95 lib + 19 fcc; GUI 238), nine unit targets plus two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 
