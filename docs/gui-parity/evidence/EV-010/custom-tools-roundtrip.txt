@@ -1,0 +1,13 @@
+forcecraft.custom-tools/1
+tool
+id=1
+name=Round Trip Tool
+description=Print export acceptance tool
+command=/bin/echo
+arguments=round-trip
+working_dir=
+terminal=console
+applicability=none
+context_menu=1
+enabled=1
+end

@@ -1,0 +1,148 @@
+Live Stream Graph acceptance — 2026-12-04/06
+
+Task
+  P1-13 (issue #279): live-verify the Stream Graph model, picker, filters,
+  copy/merge hints, zoom/fit/pan, selection/details and navigation against a
+  disposable loopback server, including a single-stream depot and invalid
+  persisted/filter states. Fix only defects the run exposes.
+
+Environment
+  Worktree: ../fc-wt-279, branch issue/279-gui-stream-graph.
+  Base: 0cfcb74f7382392c76329dfa4c50989e6d92327b (origin/master).
+  Host: Linux, X11 client through a private nested kwin_wayland Xwayland
+        display :1 (1600x1000 virtual); GUI window 1500x950.
+  Binaries (SHA-256):
+    forcecraft-gui  4d3b306d2a85f154ec2aa42b7966643ddad313c3288666b368c75d115c193ef4
+    forcecraft      041951e584d40197d8649a24a8be7a4564be8f8d645550673b6ad81d348141c6
+    fcc             2801d42a31917fa5fa698cb1eeab341018fb91bd1af209df0411385ef4807b63
+  Server: 127.0.0.1:18579, FORCECRAFT_ROOT=/tmp/opencode/fc-279/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept.
+  Client: user accept, workspace accept-ws, root /tmp/opencode/fc-279/ws,
+          view //depot/... //accept-ws/...
+  Isolation: FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET point into the
+          disposable directory; the shared desktop session and settings file
+          were not used. Input: XTest pointer/key events; captures: the live
+          X11 window (ImageMagick import).
+
+Seed
+  Stream depots created with `fcc depot -i` (StreamDepth 1): streams,
+  streams2 and solo. The server auto-created //streams/main, //streams2/main
+  and //solo/main as mainlines. Child streams were created with `fcc stream -i`:
+    //streams/dev   development  parent //streams/main
+    //streams/rel   release      parent //streams/main
+    //streams/virt  virtual      parent //streams/main
+    //streams/feat  development  parent //streams/dev
+    //streams/task  task         parent //streams/feat
+    //streams2/dev2 development  parent //streams2/main
+  That is 9 streams in 3 depots, all read back with `fcc streams`. The
+  workspace accept-ws maps //depot/... (no graph dependency, but the GUI needs
+  a valid client on startup).
+
+Procedure and observations
+  1. Full graph. The Stream Graph tab loaded `user-streams` and drew 9 nodes:
+     three roots (//solo/main, //streams/main, //streams2/main), edges
+     //streams/main -> dev, rel, virt; //streams/dev -> feat;
+     //streams/feat -> task; //streams2/main -> dev2. The footer read
+     "9 stream(s)" and the legend listed mainline, development, release, task
+     and virtual. See 448-gui-streamgraph-live.png.
+  2. Selection. Clicking //streams/main selected the node and loaded its spec
+     lazily (`user-stream -o`). Details showed Path //streams/main, Short name
+     main, Type mainline, Parent none (root), Title (stream list) main and
+     "not reported by the core" for status. See
+     449-gui-streamgraph-selection.png. Scrolling the details pane showed
+     "Children: 3" with //streams/dev, //streams/rel, //streams/virt, plus
+     Open in Streams, Edit Spec and Reload details. See
+     450-gui-streamgraph-children.png.
+  3. Filters. The text/name filter "task" reduced the graph to the single task
+     node and reported "1 node(s) have a filtered-out parent and are shown as
+     roots." See 451-gui-streamgraph-text-filter.png. The Stream type filter
+     "development" reduced the graph to dev, feat and dev2 (3 streams), kept
+     dev -> feat, and reported two filtered-out parents. See
+     452-gui-streamgraph-type-filter.png. The Depot picker "solo" produced one
+     node with no edges (see step 5). Apply/Refresh re-read `user-streams`; the
+     filter fields themselves are applied without a server round-trip.
+  4. Hints. With "Show parent → child hints" on, edges carry direction arrows;
+     turning it off removes the arrows. The picker note and tooltip state that
+     this core reports no copy/merge source records, so the control only
+     annotates the reported Parent direction.
+  5. Single-stream / no children. A third stream depot (`solo`) contains only
+     the auto-created mainline //solo/main. Selecting that depot rendered one
+     node, no edges, "1 stream(s)" and Children: 0 in the selected details.
+     See 454-gui-streamgraph-single-stream.png.
+  6. Zoom, pan and Fit. The toolbar − and + buttons changed the zoom percentage
+     (43% -> 61% -> 74% -> ...), the mouse-wheel/drag path pans the canvas, and
+     Fit re-centred and scaled the filtered graph (single node at 160%). Fit
+     also re-centred the one-node "task" filter result. See
+     451-gui-streamgraph-text-filter.png for Fit at 160% after the fix.
+  7. Navigation. Double-clicking //solo/main switched to Streams, cleared no
+     filter (none applied), listed 9 matches and selected the //solo/main row.
+     The Log recorded the ordinary `user-streams` list.
+  8. Export. On the Stream Graph, File > Export to... is disabled; its reason
+     is "The Stream Graph is a diagram, not a table; there are no rows or
+     columns to export." P1-11 owns print/export, so this row requires no
+     graph export.
+  9. Invalid and empty states.
+     - No-match filter "zzzz": 0 nodes, the canvas reads "No streams match the
+       current filters.", the footer reads "No matching streams" and the legend
+       has no type entries.
+     - Persisted mainline //streams/missing and selected //streams/gone:
+       on launch the mainline reset to All mainlines, the graph showed all 9
+       streams, the selection prompt returned, and the saved keys were rewritten
+       empty. The one-frame "selected mainline is not in the current stream
+       list" label is not observable after the same-frame reset.
+     - A stream with no children (//solo/main) selects normally and reports
+       Children: 0; no synthetic child row is drawn.
+     - Copy/merge source records and deleted/excluded stream state are not
+       reported by this core; the deleted/excluded checkbox stays disabled with
+       its reason, so those cases were not seeded as if they existed.
+
+Defects found and fixed
+  1. Toolbar overflow hid Fit. A duplicate "Copy/Merge Hints" combo plus an
+     expanding Width slider consumed the fixed toolbar row; at the default
+     1500px window the Fit button was painted under the right-aligned Refresh
+     and could not be clicked. 455-gui-streamgraph-toolbar-before-fix.png shows
+     the pre-fix row (- 54% + Refresh, no Fit). The hints toggle remains in the
+     picker as a checkbox, the duplicate toolbar combo was removed, the slider
+     got a fixed width, and the row was extracted into
+     `draw_stream_graph_toolbar`. 456-gui-streamgraph-toolbar-fixed.png shows
+     - 160% + Fit Refresh after the fix.
+     Test: stream_graph_toolbar_tests::fit_and_refresh_stay_inside_the_default_view.
+  2. The canvas did not clip graph shapes. With the task filter active at 43%
+     the single node was painted left of the canvas edge, over the picker and
+     Text / name filter input (453-gui-streamgraph-clipping-before-fix.png).
+     The canvas now paints through a painter clipped to the canvas rect, so
+     nodes and edges cannot cross into the picker/details columns.
+     Test: stream_graph_toolbar_tests::canvas_painter_is_clipped_to_the_canvas_rect.
+  3. Empty-filter legend overlapped. When no stream types matched, the
+     "no stream types in the current filters" message and the
+     "→ parent to child" hint were drawn at the same x and overprinted each
+     other. The direction hint is now skipped when the filtered model has no
+     kinds.
+     Test: stream_graph_toolbar_tests::legend_hint_is_hidden_when_no_stream_types_match.
+
+Checks
+  cargo test -p forcecraft-gui          183 passed, 0 failed.
+  scripts/check-original-prose.sh       ok.
+  scripts/check-evidence-index.sh       our 448-457 records are contiguous and
+       indexed; the check still reports the 408-447 gap because those numbers
+       belong to parallel agents whose evidence is not on this branch yet.
+
+Residual
+  - Copy/merge source records are not reported by this core. The hints control
+    only annotates the reported parent → child direction; no merge arrows or
+    source badges can be shown.
+  - Deleted/excluded stream state is not reported; the checkbox is disabled
+    with its reason instead of inventing data.
+  - Flow/import/export of the graph is not required by P1-13 and is not added;
+    Export to... explains why a diagram has no rows.
+  - Parent cycles are handled defensively in the model but were not seeded;
+    the server did not offer a supported way to create one for this run.
+  - A persisted invalid mainline is reset silently apart from the one-frame
+    inline label; an invalid selected path is dropped on the first list read.
+  - Selection details for a stream that a later filter hides remain visible
+    (the pane still describes the selected stream) until another node is
+    selected; this is the current behaviour and was not changed.
+  - Startup logs a `user-files //...` server error because the default address
+    is not a depot; it is unrelated to the Stream Graph and was left alone.
+  - Only the X11/Xwayland backend was exercised; Wayland-native and other
+    display scales were not.

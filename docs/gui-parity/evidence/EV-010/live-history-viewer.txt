@@ -1,0 +1,88 @@
+History viewer live check (P1-15, issue #281)
+
+Environment
+- Build: branch issue/281-gui-history at base e1f58a9, with the three fixes
+  described below applied before the recorded frames.
+- Server: debug forcecraft on 127.0.0.1:19281, root
+  /tmp/opencode/fc-281/root.
+- Client: accept-ws (user accept, root /tmp/opencode/fc-281/ws, view
+  //depot/... //accept-ws/...), plus bob-ws for one revision by bob.
+- Data: src/app.txt revisions #1..#4 from changes 1, 2, 3 (bob) and 4;
+  src/util.rs added in change 1 and deleted in change 6; docs/notes.txt
+  edited in change 5; label rel-1 points at //depot/src/app.txt#2.
+- GUI: debug build, isolated FORCECRAFT_GUI_SETTINGS and _SOCKET, private
+  kwin_wayland virtual Xwayland display, XTest input and ImageMagick window
+  captures. No reference client was used.
+
+Server output used for comparison
+  $ fcc filelog //depot/src/app.txt
+  //depot/src/app.txt
+  ... #4 change 4 edit on 2026/12/06 by accept@accept-ws (text) 'Fourth app revision with typo'
+  ... #3 change 3 edit on 2026/12/06 by bob@bob-ws (text) 'Bob edits app'
+  ... #2 change 2 edit on 2026/12/06 by accept@accept-ws (text) 'Second app revision'
+  ... #1 change 1 add on 2026/12/06 by accept@accept-ws (text) 'Seed history workspace'
+
+  $ fcc changes -l -m 20 //depot/src/...
+  Change 6 ... 'Remove util' (files: src/util.rs)
+  Change 4 ... 'Fourth app revision with typo' (files: src/app.txt)
+  Change 3 ... 'Bob edits app' (files: src/app.txt)
+  Change 2 ... 'Second app revision' (files: src/app.txt)
+  Change 1 ... 'Seed history workspace' (files: src/app.txt, src/util.rs)
+
+Observed results
+- 468: File history rows #4, #3, #2 and #1 with changelist 4, 3, 2, 1;
+  date, user (accept/bob), filetype text, action edit/add and the server
+  descriptions. The header names //depot/src/app.txt, the query target.
+- 469: Selecting #2 shows revision //depot/src/app.txt#2, date, submitter
+  accept, workspace accept-ws, action edit, changelist 2, filetype text and
+  the description. Changelist and Filetype are inside the visible pane.
+- 470: The User filter "bob" reports "1 of 4 match" and draws only #3,
+  matching the one bob revision in filelog.
+- 471: Get Rev on #1 sends user-sync //depot/src/app.txt#1 and the core
+  rejects it with "//depot/src/app.txt#1 - no such file(s)." The same command
+  fails from the CLI, so this is a core revision-sync gap, not GUI parsing.
+- 472: Diff Prev on #3 opens the in-app diff with Left Revision #2, Right
+  Revision #3 and +1/-1, showing "line three" replaced by "line three bob".
+- 473: Annotate on #2 opens Time-lapse View with bounds #1-#2, two loaded
+  revisions, and per-line attribution 1, 2, 1, which matches the printed
+  contents of revisions #1 and #2.
+- 474: Folder history for //depot/src reports 5 changes and the per-change
+  file lists 1: util.rs (change 6), 1: app.txt (changes 4, 3, 2) and
+  2: app.txt, util.rs (change 1).
+- 475: Selecting change 6 shows Change 6, date, user accept, client
+  accept-ws, Files 1: util.rs and description "Remove util". The Files tab
+  count reads 1 after the fix.
+- 476: A workspace folder with no depot mapping (ws/scratch) leaves the
+  History tab explicit: "History unavailable: Select a depot folder in the
+  tree first."
+- 477: A folder with no changes (//depot/empty) reports 0 change(s) and
+  "The server returned no changes for this folder." No rows are invented.
+
+Defects fixed during the run
+1. File-history header showed the mapped workspace path even though the
+   rows were fetched and filtered by depot path. It now uses the depot target.
+2. The revision details form placed its right-hand field group at a fixed
+   window offset, so in the default split layout Changelist, Filetype and
+   File size were drawn outside the visible pane. The anchors now adapt to
+   the pane width.
+3. Folder history hard-coded the Files tab label to "Files (0)". It now uses
+   the selected change's file count.
+Tests: history_view_tests covers the depot header path, the narrow-pane
+detail anchors and the folder file count. The full GUI suite count is listed
+in the EVIDENCE row.
+
+Residual and pending
+- [PENDING] Get Revision: the core user-sync handler treats a #rev suffix as
+  part of the depot key and reports no such file. The GUI action and the CLI
+  fail the same way; supporting it needs core work outside this GUI issue.
+- [PENDING] Diff 2 (two-row selection) was not driven live because synthetic
+  modifier events were not accepted by the virtual display; Diff Prev was
+  exercised and the two-row enablement path is unchanged.
+- [PENDING] The Integrations and Labels detail tabs draw their column
+  headers only; no server query supplies revision labels or integration
+  records yet.
+- [PENDING] Switching from a file history to a folder history keeps the
+  previously selected detail tab, so a stale Diff Summary can remain
+  visible until another tab is chosen.
+- Preview was checked from a selected revision and fetched
+  user-print -q //depot/src/app.txt#2; no capture number was assigned to it.
