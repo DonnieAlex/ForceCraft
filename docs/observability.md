@@ -106,13 +106,27 @@ Network shipping is independent and best effort:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `FORCECRAFT_AUDIT_SHIP` | off | `udp://host:port` or `tcp://host:port` collector. |
+| `FORCECRAFT_AUDIT_SHIP` | off | `udp://host:port`, `tcp://host:port` or `tls://host:port` collector. |
 | `FORCECRAFT_AUDIT_SHIP_QUEUE` | 8192 | Bounded in-memory queue. |
+| `FORCECRAFT_AUDIT_SHIP_CA` | unset | CA/anchor PEM for a `tls://` collector; verifies the chain and collector name. |
+| `FORCECRAFT_AUDIT_SHIP_PIN` | unset | SHA-256 leaf-fingerprint pin for a `tls://` collector. |
 
 Shipping counters are `enqueued`, `sent`, `dropped` and `errors`. A full queue
 drops lines instead of blocking the request; TCP reconnects with a bounded
 backoff. Lines queued at process exit can be lost. The collector owns tamper
 protection, retention and clock correlation.
+
+`tls://` is an explicit opt-in and requires exactly one of
+`FORCECRAFT_AUDIT_SHIP_CA` (chain and name validation) or
+`FORCECRAFT_AUDIT_SHIP_PIN` (SHA-256 fingerprint of the leaf certificate,
+accepted with or without `:` separators). A missing, unreadable, malformed or
+ambiguous setting disables shipping and logs why; local file auditing is
+unaffected. A handshake or certificate failure drops the line and increments
+`errors` and `dropped`, then retries with the bounded backoff. It never falls
+back to plaintext `tcp://`. TLS options set without a `tls://` collector are
+rejected for the same reason. UDP and plaintext TCP behaviour is unchanged
+when no TLS setting is present.
+
 
 Audit records carry `result: state-changed|no-state-change`. This is a
 best-effort signal, not proof that a failed or refused command changed nothing.

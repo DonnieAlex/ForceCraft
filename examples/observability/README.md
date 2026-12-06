@@ -90,6 +90,14 @@ python3 examples/observability/audit-collector.py \
   short bounded backoff. It is also unauthenticated and unencrypted. For a
   remote collector, use a private network or a tunnel, or keep the local file
   as the authoritative copy.
+- TLS is available as an explicit `tls://host:port` profile. It requires
+  `FORCECRAFT_AUDIT_SHIP_CA=<ca.pem>` for chain and name validation or
+  `FORCECRAFT_AUDIT_SHIP_PIN=<sha256>` for a leaf-certificate pin, never both.
+  A bad or missing trust setting disables shipping; a failed handshake drops
+  the line and is retried with the bounded backoff, never by sending plaintext.
+  The stdlib collector in this directory listens on plain UDP/TCP only, so a
+  `tls://` deployment needs a TLS-terminating collector in front of it or a
+  collector that speaks TLS itself.
 - The server never blocks a request on delivery. A full queue
   (`FORCECRAFT_AUDIT_SHIP_QUEUE`, default `8192`) drops the line and increments
   the shipper's `dropped` counter. Lines still queued at process exit are

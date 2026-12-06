@@ -290,11 +290,21 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   attacker who can rewrite both the log and the anchor is outside what the
   chain alone can prove. The format and verification rules are in
   [`observability.md`](observability.md#optional-tamper-evident-chain).
-- `FORCECRAFT_AUDIT_SHIP=udp://host:port` or `tcp://host:port` forwards each
-  audit line to an external collector through a bounded non-blocking queue
-  (`FORCECRAFT_AUDIT_SHIP_QUEUE`, default 8192). It works with or without the
-  local file. Delivery is best effort: a full queue or process exit can drop
-  lines. Tamper protection and retention belong to the collector.
+- `FORCECRAFT_AUDIT_SHIP=udp://host:port`, `tcp://host:port` or
+  `tls://host:port` forwards each audit line to an external collector through a
+  bounded non-blocking queue (`FORCECRAFT_AUDIT_SHIP_QUEUE`, default 8192). It
+  works with or without the local file. Delivery is best effort: a full queue
+  or process exit can drop lines. Tamper protection and retention belong to
+  the collector.
+- A `tls://` collector is an explicit opt-in and needs exactly one trust
+  setting: `FORCECRAFT_AUDIT_SHIP_CA=<ca.pem>` validates the chain and collector
+  name, or `FORCECRAFT_AUDIT_SHIP_PIN=<sha256>` pins the leaf fingerprint. A
+  missing, malformed or ambiguous CA/pin disables shipping instead of sending
+  plaintext. Handshake and verification failures drop the line, increment the
+  `errors`/`dropped` counters and retry a bounded number of times; there is no
+  silent fallback to `tcp://`. TLS settings without a `tls://` collector are
+  rejected. UDP and plaintext TCP roots that set no TLS variable keep their
+  previous behaviour.
 
 ## TLS certificate rotation
 
