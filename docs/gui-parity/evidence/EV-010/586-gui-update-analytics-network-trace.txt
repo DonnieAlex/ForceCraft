@@ -1,0 +1,71 @@
+Update check and analytics — network trace and settings (P2-10, 2026-12-06)
+=========================================================================
+
+Claim: triggering the local update placeholder and opening What's New sends no
+request to any non-loopback host, and the settings store records no update or
+analytics endpoint (or toggle value at all).
+
+Environment
+-----------
+- Build base: 13e262b8ae417537d9ef46fc1226d043110349c6 (origin/master) plus
+  the P2-10 reason-label fix.
+- GUI binary: 7c3819b3ff5a9b01643532a95e0ebcba11fd944995ce30dd2273adde13de0848
+  (target/debug/forcecraft-gui, dev profile).
+- Server binary: b90004cf8d9fcf0bc029ffeb25c34b0a27152e32cc2f03b903a8863f93e0d506
+  (target/debug/forcecraft, loopback 127.0.0.1:18693).
+- Client binary: 50674ca55c1c1447777cbace6725545e736163c0b78c194c923db2d23d409ecf
+  (target/debug/fcc).
+- Display: private kwin_wayland virtual output, Xwayland display :1,
+  1600x1000; X11 winit backend; XTest input; ImageMagick window captures.
+- Settings: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-293/settings (isolated),
+  FORCECRAFT_GUI_SOCKET=/tmp/opencode/fc-293/gui.sock.
+
+Trace method
+------------
+The GUI was started under strace with only network syscalls recorded:
+
+  strace -f -e trace=%network -o net2.log ./target/debug/forcecraft-gui
+
+The session then (1) opened Preferences -> Connections and clicked the disabled
+update checkbox, (2) opened Help -> Check for Updates (local placeholder),
+(3) opened the Notification Center update notice, and (4) opened What's New
+from the notification surface.
+
+Trace result
+------------
+Every AF_INET connect in the whole session went to the configured loopback
+server; there was no DNS/UDP traffic and no other host:
+
+  39  connect(..., {sa_family=AF_INET, sin_port=htons(18693),
+                    sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+
+Remaining connect() calls are local IPC only:
+
+   1  connect(5,  {sa_family=AF_UNIX, sun_path=@"/tmp/.X11-unix/X1"}, 20)
+   1  connect(25, {sa_family=AF_UNIX, sun_path=@"/tmp/.X11-unix/X1"}, 20)
+   1  connect(37, {sa_family=AF_UNIX, sun_path="/run/user/1000/bus"}, 21)
+   1  connect(19, {sa_family=AF_UNIX, sun_path="/run/dbus/system_bus_socket"}, 29)
+   1  connect(3,  {sa_family=AF_UNIX, sun_path="/tmp/opencode/fc-293/gui.sock"}, 32)
+      = -1 ENOENT (single-instance socket not yet created)
+
+No sendto() to a resolver (port 53), no AF_INET6 connect, no TLS handshake.
+
+Settings result
+---------------
+After the run the isolated settings file contains no endpoint and no toggle
+key. `grep -inE "update|analytic|usage|endpoint|url|http" settings` returns
+nothing; the file records server/user/client/cwd, TLS flag, UI layout and the
+notification state only.
+
+Binary strings
+--------------
+`strings target/debug/forcecraft-gui | grep -E "https?://"` yields 94 lines,
+all XML/SVG namespace URIs (w3.org) or third-party dependency documentation
+links (docs.rs, github.com, a shader reference, licences). No update or
+analytics host, no release-feed URL and no default destination appears.
+
+Conclusion
+----------
+The update and analytics paths in this build are local text and local UI
+state. Under the exercised actions the only TCP peer was the operator-supplied
+loopback server.

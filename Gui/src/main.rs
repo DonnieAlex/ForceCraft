@@ -2804,6 +2804,21 @@ fn analytics_enabled() -> bool {
     ANALYTICS_ENDPOINT.is_some()
 }
 
+/// The two policy rows on Preferences -> Connections: whether the control may
+/// be enabled, and the reason text that must be drawn while it is off.
+///
+/// `egui` never reports hover for a disabled widget, so a tooltip alone leaves
+/// the reason unreachable. A disabled control therefore draws the reason as
+/// ordinary text instead of relying on `on_hover_text`.
+fn update_policy_rows() -> [(bool, Option<&'static str>); 2] {
+    let update = update_check_enabled();
+    let analytics = analytics_enabled();
+    [
+        (update, (!update).then_some(PREF_UPDATE_REASON)),
+        (analytics, (!analytics).then_some(PREF_ANALYTICS_REASON)),
+    ]
+}
+
 #[derive(Clone, Default)]
 struct FileEntry {
     depot: String,
@@ -56606,9 +56621,11 @@ impl App {
             "Don't expand Workspace and Depot trees to their previous state when opening connections",
         );
         ui.add_space(10.0);
+        let [(update_enabled, update_reason), (usage_enabled, usage_reason)] =
+            update_policy_rows();
         ui.horizontal(|ui| {
             ui.add_enabled(
-                update_check_enabled(),
+                update_enabled,
                 egui::Checkbox::new(
                     &mut self.pref_auto_updates,
                     "Automatically check for updates",
@@ -56620,14 +56637,21 @@ impl App {
                     .color(Color32::from_rgb(0xE0, 0xC3, 0x41)),
             );
         });
+        if let Some(reason) = update_reason {
+            ui.label(RichText::new(reason).color(TEXT_MUTED).size(10.0));
+        }
         ui.add_enabled(
-            analytics_enabled(),
+            usage_enabled,
             egui::Checkbox::new(
                 &mut self.pref_usage_data,
                 "Contribute your anonymous usage data to help us improve our products",
             ),
         )
         .on_hover_text(PREF_ANALYTICS_REASON);
+        if let Some(reason) = usage_reason {
+            ui.label(RichText::new(reason).color(TEXT_MUTED).size(10.0));
+        }
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut self.pref_autoreconnect,
@@ -70916,6 +70940,23 @@ mod update_policy_tests {
         assert!(PREF_UPDATE_REASON.contains("no update service"));
         assert!(PREF_ANALYTICS_REASON.contains("no analytics service"));
         assert!(NOTIFICATION_UPDATE_BODY.contains("no server was contacted"));
+    }
+
+    #[test]
+    fn disabled_update_controls_carry_a_visible_reason() {
+        // A disabled egui widget never reports hover, so the reason has to be
+        // rendered as text. The page consumes exactly these rows.
+        let [(update_enabled, update_reason), (usage_enabled, usage_reason)] =
+            update_policy_rows();
+        assert!(!update_enabled);
+        assert!(!usage_enabled);
+        let update_reason = update_reason.expect("disabled update control needs a reason");
+        let usage_reason = usage_reason.expect("disabled usage control needs a reason");
+        assert_eq!(update_reason, PREF_UPDATE_REASON);
+        assert_eq!(usage_reason, PREF_ANALYTICS_REASON);
+        assert!(update_reason.contains("no version check"));
+        assert!(update_reason.contains("no server is contacted"));
+        assert!(usage_reason.contains("no usage data is collected or sent"));
     }
 }
 

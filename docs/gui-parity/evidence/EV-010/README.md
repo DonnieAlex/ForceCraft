@@ -1357,3 +1357,29 @@ the dialog repeated a stale "single-instance not implemented" claim.
 | [`565-xdg-open-fallback.txt`](565-xdg-open-fallback.txt) | P2-12 | System-opener dispatch log: Open sends the local file `/tmp/opencode/fc-295/ws/docs/readme.md`; Show In > File Browser sends the folder `/tmp/opencode/fc-295/ws/docs`; no shell is involved. |
 | [`566-single-instance.txt`](566-single-instance.txt) | P2-12 | Second launch exits 0 in 2-3 ms with one process/window; stale socket is replaced by a 0600 Unix socket and a new window; a competing focused window keeps focus and ForceCraft gets `_NET_WM_STATE_DEMANDS_ATTENTION`; a CLI path is ignored. |
 | [`567-live-os-integration.txt`](567-live-os-integration.txt) | P2-12 | Environment, build hashes, seed, launch argv/cwd, association settings, the three fixes and their four tests, checks, [PENDING] OS registration/path forwarding/macOS/Windows items and residual limits. |
+
+## Update check and analytics policy live check (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:18693 held two depot files in change
+1. The live debug GUI on a private kwin_wayland Xwayland display opened
+Preferences -> Connections, clicked the disabled update toggle, opened Help ->
+Check for Updates (local placeholder), read the dashboard notice and the
+Notification Center row, opened What's New, killed and relaunched the client,
+and repeated the controls. The run exposed one policy defect: the "unavailable"
+reasons existed only as disabled-widget tooltips, which egui never displays, so
+the controls were disabled without a reachable reason. The page now draws both
+reasons as text. A network trace over the whole session shows the only TCP
+peer was the configured loopback server.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `578-gui-pref-update-analytics-before-fix.png` | P2-10 | Pre-fix Connections page: both toggles greyed and unchecked; no reason text is visible. |
+| `579-gui-pref-update-hover-no-reason-before-fix.png` | P2-10 | Defect frame: pointer parked on the disabled update control; no tooltip or reason appears because egui does not report hover for disabled widgets. |
+| `580-gui-pref-update-analytics-reasons-after-fix.png` | P2-10 | After the fix: both disabled controls carry their explicit "no service or endpoint" reasons as visible text. |
+| `581-gui-pref-update-analytics-after-restart.png` | P2-10 | After kill/relaunch and reconnect: both controls still off and disabled with the same reasons; nothing is persisted or re-enabled. |
+| `582-gui-help-menu-update-placeholder.png` | P2-10 | Help menu: local update placeholder; online help/support/MOTD disabled with reasons; no version claim. |
+| `583-gui-dashboard-update-placeholder.png` | P2-10 | Dashboard after the update action: local-placeholder note naming no service, no contact and no version; MOTD/What's New/update notices. |
+| `584-gui-notification-update-placeholder.png` | P2-10 | Notification Center: one unread informational update notice with the no-service body and "Open update notice" action. |
+| `585-gui-whats-new-local.png` | P2-10 | What's New renders the six shipped entries and states that no core or network feed exists. |
+| [`586-gui-update-analytics-network-trace.txt`](586-gui-update-analytics-network-trace.txt) | P2-10 | strace network trace (only 127.0.0.1:18693 over TCP), settings grep (no endpoint/toggle keys), binary URL scan and hashes. |
+| [`587-live-update-analytics-policy.txt`](587-live-update-analytics-policy.txt) | P2-10 | Environment, build hashes, seed, per-step observations, the tooltip defect and its fix/test, checks, [PENDING] update/analytics/MOTD items and residual limits. |

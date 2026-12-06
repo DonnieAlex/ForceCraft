@@ -1,0 +1,133 @@
+Update check and analytics live check (P2-10, 2026-12-06)
+========================================================
+
+Policy under test: docs/decisions/0002-update-analytics.md (merged #305).
+Both features are absent by decision: no hosted endpoint, no beacon, no
+analytics collection, controls disabled with a visible reason and off by
+default, update action is a local placeholder, What's New ships with the build.
+
+Environment
+-----------
+- Repository: ForceCraft, worktree ../fc-wt-293, branch
+  issue/293-gui-update-parity, base origin/master
+  13e262b8ae417537d9ef46fc1226d043110349c6.
+- Server: disposable `target/debug/forcecraft` on 127.0.0.1:18693,
+  FORCECRAFT_ROOT=/tmp/opencode/fc-293/root.
+- Workspace: accept-ws, owner accept, root /tmp/opencode/fc-293/ws,
+  view `//depot/... //accept-ws/...`.
+- Seed: `//depot/src/hello.txt#1` and `//depot/docs/notes.md#1`, submitted as
+  change 1 ("Seed initial import"), synced to the workspace.
+- GUI: `target/debug/forcecraft-gui` (dev), built from this branch. SHA-256
+  after the fix: 7c3819b3ff5a9b01643532a95e0ebcba11fd944995ce30dd2273adde13de0848.
+  Pre-fix binary at the run start: 4770e2aa4f232b12530bac1028ef166e82bcfb8610b7838111dcc6543ac36372.
+- Display: private kwin_wayland virtual output with Xwayland display :1,
+  1600x1000; X11 winit backend; XTest pointer input; ImageMagick `import`
+  window captures.
+- Isolation: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-293/settings and
+  FORCECRAFT_GUI_SOCKET=/tmp/opencode/fc-293/gui.sock; P4PORT/P4USER/P4CLIENT
+  from the environment. No system settings, services or network egress.
+
+Steps and observations
+----------------------
+1. Preferences -> Connections (Edit > Preferences, Connections page) shows
+   "Automatically check for updates" and "Contribute your anonymous usage data
+   ..." both greyed out and unchecked. Clicking the disabled update control
+   does nothing; the preference stays off. `578` is the pre-fix page.
+
+2. Defect found: the explicit reasons existed only as `on_hover_text` on the
+   disabled controls. `egui` 0.29.1 sets `Response::hovered` only when
+   `enabled`, so a disabled widget never reports hover and the tooltip is
+   unreachable. Parking the pointer on the update row for 1.5 s produced no
+   tooltip and no other reason text (`579`; X11 frames do not include the
+   cursor, which is why the frame matches the idle page). Decision 0002
+   requires a user-visible reason when either feature is off, so this was a
+   real policy defect rather than a cosmetic one.
+
+3. Fix: `update_policy_rows()` now returns each control's enabled flag and the
+   reason that must be drawn while it is off, and `pref_connections_page`
+   renders that reason as muted text directly under the control. The tooltip
+   is kept for a future enabled endpoint. `cargo test -p forcecraft-gui`
+   passes 224 tests, including the new
+   `disabled_update_controls_carry_a_visible_reason`.
+
+4. After rebuilding, the same page shows both reasons without any hover:
+   "Unavailable: this build has no update service or endpoint, so no version
+   check is performed and no server is contacted." and "Unavailable: this
+   build has no analytics service or endpoint, so no usage data is collected or
+   sent." (`580`).
+
+5. Kill/relaunch with the saved settings: the app reconnects to the loopback
+   server and both controls are still unchecked/disabled with the same
+   reasons (`581`). The settings file contains no update/analytics toggle and
+   no endpoint key (`586`).
+
+6. Help menu (`582`) lists "Check for Updates (local placeholder)"; Online
+   Help, Support and Show Message of the Day are disabled with their reasons
+   (no target / no core MOTD command). No entry claims an available version.
+
+7. Choosing the update item opens the Dashboard and adds the local notice:
+   "Update check: local placeholder — no update service is configured, no
+   server was contacted and no version information was retrieved." The notices
+   line also marks MOTD unavailable, What's New local and update a local
+   placeholder (`583`). No "up to date" or release result is produced.
+
+8. The Notification Center shows the same update notice as one unread
+   informational row with "No update service is configured ... no server was
+   contacted ...", an "Open update notice" action and the unavailable MOTD
+   reason (`584`). This is the documented no-backend state; there is no silent
+   failure and no fabricated success.
+
+9. What's New (opened from the notification surface) renders the shipped
+   notes: ForceCraft 0.1.0, "Release notes (local, non-authoritative) — updated
+   2026-11-27", six entries, "Core / network feed: not available. The client
+   core exposes no release-notes command or reply." and the local-placeholder
+   note (`585`). The content is complete with the server connected and does
+   not depend on a feed.
+
+10. Network trace (GUI started under `strace -f -e trace=%network`): the only
+    AF_INET connects were 39 connections to 127.0.0.1:18693, the configured
+    server. Everything else was Unix sockets (X11, D-Bus, the single-instance
+    socket). No DNS/UDP packet, no AF_INET6, no TLS. See `586` for the trace
+    excerpt, settings grep, binary-URL scan and binary hashes.
+
+Evidence
+--------
+| Artifact | Task | Observation |
+|---|---|---|
+| `578-gui-pref-update-analytics-before-fix.png` | P2-10 | Pre-fix Connections page: both toggles greyed and unchecked; no reason text is visible. |
+| `579-gui-pref-update-hover-no-reason-before-fix.png` | P2-10 | Defect frame: pointer parked on the disabled update control; no tooltip or reason appears (egui does not report hover for disabled widgets). |
+| `580-gui-pref-update-analytics-reasons-after-fix.png` | P2-10 | After the fix: both disabled controls carry their explicit "no service or endpoint" reasons as visible text. |
+| `581-gui-pref-update-analytics-after-restart.png` | P2-10 | After kill/relaunch and reconnect: both controls still off and disabled with the same reasons; nothing is persisted or re-enabled. |
+| `582-gui-help-menu-update-placeholder.png` | P2-10 | Help menu: local update placeholder; online help/support/MOTD disabled with reasons; no version claim. |
+| `583-gui-dashboard-update-placeholder.png` | P2-10 | Dashboard after the update action: local-placeholder note naming no service, no contact and no version; MOTD/What's New/update notices. |
+| `584-gui-notification-update-placeholder.png` | P2-10 | Notification Center: one unread informational update notice with the no-service body and "Open update notice" action. |
+| `585-gui-whats-new-local.png` | P2-10 | What's New renders the six shipped entries and states that no core or network feed exists. |
+| `586-gui-update-analytics-network-trace.txt` | P2-10 | strace network trace (only 127.0.0.1:18693 over TCP), settings grep (no endpoint/toggle keys), binary URL scan and hashes. |
+
+Checks
+------
+- `scripts/check-evidence-index.sh` — failed only on the reserved gap
+  568-577 (owned by other in-flight P2-13 evidence); 578-587 are unique,
+  contiguous inside the slice and named by both indexes. Re-run by the
+  orchestrator after #296 lands.
+- `./scripts/check-original-prose.sh` — ok.
+- `cargo test -p forcecraft-gui` — 224 passed, 0 failed (includes the new
+  targeted policy-reason test).
+
+[PENDING] and limits
+--------------------
+- [PENDING] Update check, version comparison, admin/server version cap and an
+  available-release notification: blocked by decision 0002, not implemented.
+- [PENDING] Analytics consent, collection, queue and reporting: blocked by the
+  same decision.
+- [PENDING] Message of the Day persistence: the core exposes no MOTD command,
+  so the control stays disabled; notification dismissal/read persistence is
+  covered by P1-17 (EV-010 488-497).
+- The Help menu label is truncated at the default width ("Check for Updates
+  (local plac...)"); the item is reachable and the full meaning is repeated on
+  the dashboard and in the notification. Cosmetic, not fixed here.
+- The enabled-endpoint path cannot be exercised because no endpoint exists by
+  policy; the fail-closed gate is covered by the source constants and the unit
+  test.
+- Only Linux X11/Xwayland was exercised. Wayland-native, Windows and macOS
+  were not.
