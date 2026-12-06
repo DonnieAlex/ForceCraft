@@ -7685,7 +7685,31 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     Err(error) => {
                         eprintln!("forcecraft: rejected fc-loadstate: {error}");
-                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        // A frame that verifies apart from its age is a clock
+                        // disagreement, not an authorization denial. Verify it
+                        // again with an unbounded window: when that succeeds,
+                        // the timestamp was the only failure, so report the
+                        // window to the peer instead of a misleading
+                        // permission error. MAC and malformed-field failures
+                        // keep the coarse denial.
+                        let expired = forcecraft::repl::verify_mac(
+                            &expected,
+                            ts,
+                            data,
+                            mac,
+                            u64::MAX,
+                        )
+                        .is_ok();
+                        if expired {
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "Replication frame timestamp is outside the accepted clock window.",
+                                &[],
+                            )?;
+                        } else {
+                            send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        }
                         send_release(&mut stream)?;
                         continue;
                     }
@@ -28201,10 +28225,21 @@ mod replication_tests {
 
     impl ReplicaEnv {
         fn install() -> Self {
+            Self::install_with_window(None)
+        }
+
+        /// Install the shared secret and, when `window` is set, pin the
+        /// accepted clock window so a test does not depend on the default.
+        fn install_with_window(window: Option<u64>) -> Self {
             std::env::set_var("FORCECRAFT_ALLOW_PLAIN_REPLICATION", "1");
             std::env::set_var("FORCECRAFT_REPL_SECRET", SECRET);
             std::env::remove_var("FORCECRAFT_REPL_ALLOW_LEGACY");
-            std::env::remove_var("FORCECRAFT_REPL_WINDOW_SECONDS");
+            match window {
+                Some(seconds) => {
+                    std::env::set_var("FORCECRAFT_REPL_WINDOW_SECONDS", seconds.to_string())
+                }
+                None => std::env::remove_var("FORCECRAFT_REPL_WINDOW_SECONDS"),
+            }
             Self
         }
     }
@@ -28610,7 +28645,8 @@ mod replication_tests {
         );
 
         // Outside the signed window the HMAC verifier rejects it even before
-        // ordering, with the same non-destructive outcome.
+        // ordering. The peer gets a window error, not a generic permission
+        // denial, and neither the state nor the applied timestamp moves.
         let outside = timestamp.saturating_sub(forcecraft::repl::DEFAULT_WINDOW_SECONDS + 5);
         let output = apply(
             &root,
@@ -28620,11 +28656,186 @@ mod replication_tests {
         );
         assert!(
             output.iter().any(|message| {
-                message_text(message).contains("permission")
+                message_text(message).contains("clock window")
             }),
-            "an out-of-window snapshot was not rejected: {output:?}"
+            "an out-of-window snapshot did not report the clock window: {output:?}"
         );
         assert_v1(&state.read_ok());
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            timestamp
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_in_window_duplicate_signed_frame_is_applied_idempotently() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install_with_window(Some(120));
+        let root = temp_root("window-duplicate");
+        let state = Arc::new(RwLock::new(default_state()));
+        let snapshot = snapshot_v1(root.to_str().unwrap());
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(5);
+        let payload = serde_json::to_string(&snapshot).unwrap();
+        let frame = load_frame(&payload, timestamp);
+
+        let first = run(&root, &state, &[frame.clone()]);
+        assert!(
+            !first
+                .iter()
+                .any(|message| message.func() == Some("client-Message")),
+            "the first frame was rejected: {first:?}"
+        );
+        assert_v1(&state.read_ok());
+
+        // Retrying the exact same signed body inside the window is accepted
+        // again: no error, no appended row, and no moved counter or stamp.
+        let retry = run(&root, &state, &[frame]);
+        assert!(
+            !retry
+                .iter()
+                .any(|message| message.func() == Some("client-Message")),
+            "an in-window duplicate was rejected: {retry:?}"
+        );
+        let current = state.read_ok();
+        assert_v1(&current);
+        assert_eq!(
+            current.counters.get("change").map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(current.next_change, 7);
+        drop(current);
+
+        assert_v1(&reload(&root));
+        assert_eq!(blob_files(&root).len(), 2);
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            timestamp
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stale_signed_frame_inside_the_configured_window_is_rejected() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install_with_window(Some(120));
+        let root = temp_root("window-stale");
+        let state = Arc::new(RwLock::new(default_state()));
+        // Both timestamps are well inside the configured window, so only the
+        // ordered replay guard can tell them apart.
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(15);
+        apply(&root, &state, &snapshot_v1(root.to_str().unwrap()), timestamp);
+        assert_v1(&state.read_ok());
+
+        let output = apply(
+            &root,
+            &state,
+            &snapshot_v2(root.to_str().unwrap()),
+            timestamp - 1,
+        );
+        assert!(
+            output.iter().any(|message| {
+                message_text(message).contains("older than the state already applied")
+            }),
+            "a stale in-window replay was not reported: {output:?}"
+        );
+        let current = state.read_ok();
+        assert_v1(&current);
+        assert_eq!(
+            current.counters.get("change").map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(current.next_change, 7);
+        drop(current);
+
+        assert_v1(&reload(&root));
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            timestamp
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_signed_frame_outside_the_configured_window_is_rejected() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install_with_window(Some(60));
+        let root = temp_root("window-outside");
+        let state = Arc::new(RwLock::new(default_state()));
+        let snapshot = snapshot_v1(root.to_str().unwrap());
+        let payload = serde_json::to_string(&snapshot).unwrap();
+        let now = forcecraft::repl::now_unix();
+        let expired = now.saturating_sub(65);
+
+        // An expired but correctly signed frame is rejected with an explicit
+        // window error, not a generic permission denial, and leaves the whole
+        // state and the applied timestamp untouched.
+        let output = run(&root, &state, &[load_frame(&payload, expired)]);
+        assert!(
+            output
+                .iter()
+                .any(|message| message_text(message).contains("clock window")),
+            "an expired frame did not get an explicit window error: {output:?}"
+        );
+        let current = state.read_ok();
+        assert!(current.files.is_empty());
+        assert_eq!(current.counters.get("change"), None);
+        assert_eq!(current.next_change, 1);
+        drop(current);
+        assert_eq!(last_applied_replication_ts(root.to_str().unwrap()), 0);
+        assert!(!replication_stamp_path(root.to_str().unwrap()).exists());
+
+        // A future-dated frame is outside the same window and is rejected the
+        // same way.
+        let output = run(&root, &state, &[load_frame(&payload, now + 65)]);
+        assert!(
+            output
+                .iter()
+                .any(|message| message_text(message).contains("clock window")),
+            "a future frame did not get an explicit window error: {output:?}"
+        );
+        assert!(state.read_ok().files.is_empty());
+        assert_eq!(last_applied_replication_ts(root.to_str().unwrap()), 0);
+
+        // The same body inside the window still applies normally afterwards,
+        // so a rejected frame did not poison the receiver.
+        let fresh = now.saturating_sub(5);
+        let output = run(&root, &state, &[load_frame(&payload, fresh)]);
+        assert!(
+            !output
+                .iter()
+                .any(|message| message.func() == Some("client-Message")),
+            "the in-window frame was rejected: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            fresh
+        );
+
+        // Replaying the now-known body with the expired timestamp is rejected
+        // again and cannot roll the applied timestamp back.
+        let output = run(&root, &state, &[load_frame(&payload, expired)]);
+        assert!(
+            output
+                .iter()
+                .any(|message| message_text(message).contains("clock window")),
+            "the expired replay did not get an explicit window error: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            fresh
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
