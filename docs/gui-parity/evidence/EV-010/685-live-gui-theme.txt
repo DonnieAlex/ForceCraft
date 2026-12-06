@@ -1,0 +1,144 @@
+P2-7 theme palette live re-verification (issue #290)
+Date: 2026-12-06
+
+Build and isolation
+-------------------
+Base/HEAD: 589f1cb021ab497c7d7cc035aac37e0210921a11 (origin/master,
+          merge of #415). No source change under test.
+Binaries (SHA-256):
+  forcecraft-gui  354296f58c22fc5f9046076cfaf4bbfc769a9d656574836192a8c1bef06c7c22
+  forcecraft      d159cbf3ffdca2b953eb7893a04b554ba4c27b55eb2d9ba0d3bcb50e92d57720
+  fcc             85e370c6f8d3a83f0196e25b10b94b8c653815d375127e3b06be82d9e7351c97
+
+Display: private nested kwin_wayland virtual framebuffer 1600x1000 with
+         Xwayland :2. The GUI ran as an X11 client on that display.
+         Frames came from the built-in FORCECRAFT_GUI_SCREENSHOT PPM hook and
+         from XGetImage on the mapped 1600x977 client window.
+Server: 127.0.0.1:19641 (plain TCP), disposable root
+        /tmp/opencode/fc-290/root, super user verify.
+Workspace: verify-ws at /tmp/opencode/fc-290/ws, user verify,
+           view //depot/... //verify-ws/...
+Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET.
+Seed: change 1 added docs/readme.md, src/lib.rs and src/main.rs; changes 2
+      and 3 rewrote src/main.rs (three revisions); src/lib.rs has a pending
+      workspace edit and docs/notes.txt is a pending add.
+
+Live switch in one process
+--------------------------
+The process opened Preferences -> Display with Dark selected. The nested
+compositor accepted XTest pointer/keyboard events but did not route them to
+the X11 client (the same XTest sequence was also delivered to a trivial X11
+listener and produced no event), so the combo could not be clicked in this
+environment. The Display combo handler's actual code path was therefore
+driven under gdb: set `self.pref_theme` to the combo value and call
+`self.apply_theme(ctx)`, the same two operations the combo performs. No
+restart, no settings rewrite and no palette force:
+
+  gdb -p <pid> -batch \
+    -ex 'break <forcecraft_gui::App as eframe::epi::App>::update' \
+    -ex continue \
+    -ex 'set var self.pref_theme = forcecraft_gui::ThemePreference::Light' \
+    -ex 'call self.apply_theme(ctx)' -ex continue
+
+Observed in that one process (window 1600x977):
+  1. Dark: dark panels, light ink; combo reads Dark.
+  2. Light: pale panels, dark ink, dark-tinted icons; combo reads Light;
+     the whole window repainted without a restart.
+  3. System with the isolated gsettings keyfile set to prefer-light: the
+     combo reads System and the palette follows the platform preference
+     (light).
+  4. System with the keyfile changed to prefer-dark: within the two-second
+     probe interval the same process repainted dark while the combo stayed
+     on System.
+  5. System with the keyfile set to default: the documented Dark fallback.
+
+The gsettings keyfile was used because the run's HOME was isolated:
+  $HOME/.config/glib-2.0/settings/keyfile
+  [org/gnome/desktop/interface]
+  color-scheme='prefer-light'   (then 'prefer-dark', then 'default')
+  GSETTINGS_BACKEND=keyfile, so the app's `gsettings get` child and the
+  test writer saw the same value.
+
+Persistence across relaunch
+---------------------------
+After the Light step, gdb also called `self.mark_ui_dirty()`. The debounced
+writer changed the settings file to `ui.display.theme=light`. The process was
+stopped, then relaunched with the same settings file and no theme override;
+the first frame was light and `ui.display.theme=light` was still present.
+
+Views checked in both palettes
+------------------------------
+Dark and Light were captured on the same live server state:
+  - Files main view with the depot tree, file table, status/log strip and
+    active-tab/accent treatment.
+  - File details pane (workspace/depot locations, revision, size, type).
+  - Preferences/Display dialog (combo, icon-scale control, item-count
+    checkbox, disabled encoding fields, OK/Apply/Cancel).
+  - Diff dialog with added/removed chunks and their gutter/background
+    accents.
+  - Time-lapse View with age-tinted line numbers and legend.
+Selection/focus: the light palette's selected tree/folder and active tab
+remain distinct (text/selection about 12.0:1); the dark selected row keeps
+the historical teal selection token and a distinct focused/unfocused fill
+(text/selection about 4.2:1). No selected-row or focused-control text became
+unreadable. The dark selection value is the historical token and was not
+changed by this verification-only issue.
+
+Remaining partial items (still unimplemented)
+---------------------------------------------
+- Icon scaling: `pref_icon_mode` / `pref_icon_scale` are only initialised and
+  drawn on Display; no painter or image size reads them. The control still
+  says "requires restart".
+- Font pickers: Preferences -> Fonts shows static "Artifakt Element / Bold /
+  10" combos whose `show_ui` closures are empty; there is no app/content/log
+  font application or persistence. See the unnumbered frame
+  `fonts-page-inert.png`.
+- Detail-tab item counts: `pref_show_item_count` is only the checkbox and the
+  Display page's change tuple; `detail_labels` still hard-codes "Files (0)"
+  for the Labels detail section. Toggling it has no rendering effect.
+These keep P2-7 partial with `[PENDING]`; no product code was changed.
+
+Frames
+------
+| Number | Frame | Observation |
+|---|---|---|
+| 676 | `676-gui-theme-dark-main.png` | Dark Files view: tree/folder selection, table, header, details tab strip and log strip on the historical dark palette. |
+| 677 | `677-gui-theme-light-main.png` | Light Files view: pale panes, dark ink, dark-tinted monochrome icons and readable live rows. |
+| 678 | `678-gui-theme-dark-details.png` | Dark file details for `//depot/src/lib.rs` after a depot folder selection: correct workspace/depot paths, revision, size and type. |
+| 679 | `679-gui-theme-light-details.png` | The same details pane in Light. |
+| 680 | `680-gui-theme-dark-dialog.png` | Display preferences in Dark: Application color scheme = Dark, icon-scale row, item-count checkbox, disabled language/charset controls, dialog buttons. |
+| 681 | `681-gui-theme-light-dialog.png` | The same Display dialog in Light: pale dialog frame, dark labels, readable disabled controls and Light selected. |
+| 682 | `682-gui-theme-dark-diff-tlv.png` | Side-by-side raw frames: dark Diff with +5/-1 add/remove accents, then dark Time-lapse View with age-tinted line numbers and legend. |
+| 683 | `683-gui-theme-light-diff-tlv.png` | The same Diff and Time-lapse View in Light: darkened add/remove ink, pale green/red chunk backgrounds, visibly darkened TLV age accents. |
+| 684 | `684-gui-theme-live-switch.png` | Two-by-two composite of four raw frames from one process: Dark, Light, System with prefer-light, and System with prefer-dark; the combo follows Dark/Light/System/System without a restart. |
+| 685 | `685-live-gui-theme.txt` | This transcript: build hashes, environment, live switch, detection, relaunch, views, residual items and checks. |
+
+Supporting unnumbered frame: `fonts-page-inert.png` shows the Fonts page with
+its static family/style/size combos and the "Application font will change the
+next time you start ForceCraft" note.
+
+Checks
+------
+$ cargo test -p forcecraft-gui
+  test result: ok. 249 passed; 0 failed; 0 ignored
+$ cargo check -p forcecraft-gui
+  clean
+$ ./scripts/check-original-prose.sh
+  original-prose: ok
+$ scripts/check-evidence-index.sh
+  evidence-index: ok (676-685 contiguous and indexed)
+
+Residual
+--------
+- The nested compositor ignored XTest input, so the live step used the combo
+  handler's own `apply_theme` call under gdb; a native pointer click was not
+  possible in this environment. The prior run 588-597 recorded real combo
+  clicks; this run re-checked the same call path and adds the per-view frames.
+  `FORCECRAFT_GUI_SELECT` is a capture hook, so its file selection leaves the
+  table row at its default; the details frames used a depot folder selection
+  to keep the workspace path exact.
+- Icon scaling, the app/content/log font pickers and the detail-tab item-count
+  toggle remain [PENDING].
+- Only Linux X11/Xwayland was exercised. macOS and Windows detection paths
+  compile conditionally and only their parsers are unit-tested.
+- No product code was changed; the only tree changes are evidence and docs.
