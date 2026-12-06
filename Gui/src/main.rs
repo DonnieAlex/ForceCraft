@@ -57108,6 +57108,10 @@ impl App {
         let folder = !whole_depot
             && !trimmed.ends_with("...")
             && !(self.find.scope_is_file || find_scope_is_file_like(&trimmed));
+        // `//depot/folder/...` is a subtree even though it is not a bare
+        // folder path. Keep that distinction from a single-file scope so both
+        // wildcard and bare-name queries narrow to the same root.
+        let subtree = !whole_depot && (folder || trimmed.ends_with("..."));
         let mut scope_filter = None;
         let spec = if pattern.is_empty() {
             if whole_depot {
@@ -57122,9 +57126,9 @@ impl App {
         } else if pattern.contains('*') {
             if whole_depot {
                 pattern.clone()
-            } else if !folder {
-                // A file scope cannot contain a wildcard subtree. Let the
-                // pattern run depot-wide instead of building `file/*.rs`.
+            } else if !subtree {
+                // A single-file scope cannot contain a wildcard subtree. Let
+                // the pattern run depot-wide instead of building `file/*.rs`.
                 return Ok((
                     pattern,
                     None,
@@ -57142,7 +57146,9 @@ impl App {
             }
         } else {
             if !whole_depot {
-                scope_filter = Some(if folder {
+                // The client-side narrowing uses the root prefix, not the
+                // literal `...` suffix, so a subtree scope keeps its matches.
+                scope_filter = Some(if subtree {
                     format!("{}/", root.trim_end_matches('/'))
                 } else {
                     trimmed.clone()
@@ -76888,6 +76894,74 @@ mod date_display_tests {
             format_date_time("2026-12-04T19:32:25 UTC", os),
             "04/12/2026 19:32:25"
         );
+    }
+}
+
+#[cfg(test)]
+mod find_query_tests {
+    use super::*;
+
+    fn app_with_find(pattern: &str, scope: &str, scope_is_file: bool) -> App {
+        let mut app = App::new(egui::Context::default(), None);
+        app.find.pattern = pattern.to_string();
+        app.find.scope = scope.to_string();
+        app.find.scope_mode = FindScopeMode::Depot;
+        app.find.scope_is_file = scope_is_file;
+        app
+    }
+
+    #[test]
+    fn a_depot_subtree_scope_narrows_a_bare_name_to_its_root() {
+        let mut app = app_with_find("hello.txt", "//depot/...", false);
+        let (spec, scope_filter, notice) = app.find_build_query().expect("query");
+        assert_eq!(spec, "hello.txt");
+        assert_eq!(scope_filter.as_deref(), Some("//depot/"));
+        assert!(notice.is_none());
+
+        app.find.results = vec![FileEntry {
+            depot: "//depot/src/hello.txt".to_string(),
+            rev: 2,
+            change: 4,
+            action: "edit".to_string(),
+            kind: "text".to_string(),
+            ..FileEntry::default()
+        }];
+        app.find.scope_filter = scope_filter;
+        assert_eq!(app.find_view_indices().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_subtree_scope_narrows_to_the_folder() {
+        let app = app_with_find("hello.txt", "//depot/src/...", false);
+        let (spec, scope_filter, _) = app.find_build_query().expect("query");
+        assert_eq!(spec, "hello.txt");
+        assert_eq!(scope_filter.as_deref(), Some("//depot/src/"));
+    }
+
+    #[test]
+    fn a_wildcard_is_combined_with_the_subtree_root() {
+        let app = app_with_find("*.rs", "//depot/src/...", false);
+        let (spec, scope_filter, _) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//depot/src/*.rs");
+        assert!(scope_filter.is_none());
+
+        let app = app_with_find("*.rs", "//depot/...", false);
+        let (spec, _, _) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//depot/*.rs");
+    }
+
+    #[test]
+    fn a_file_scope_is_not_widened_to_a_subtree() {
+        let app = app_with_find("", "//depot/src/hello.txt", true);
+        let (spec, scope_filter, _) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//depot/src/hello.txt");
+        assert!(scope_filter.is_none());
+    }
+
+    #[test]
+    fn a_depot_scope_without_slashes_is_refused() {
+        let app = app_with_find("hello.txt", "depot", false);
+        assert!(app.find_build_query().is_err());
     }
 }
 

@@ -1075,3 +1075,27 @@ states are recorded in the text log; no capture was fabricated.
 | `455-gui-streamgraph-toolbar-before-fix.png` | P1-13 | Before the toolbar fix: the row ends "- 54% + Refresh"; Fit is painted under the right-aligned Refresh and cannot be clicked. |
 | `456-gui-streamgraph-toolbar-fixed.png` | P1-13 | After the fix: "- 160% + Fit Refresh" all visible in the default 1500px window. |
 | `457-live-stream-graph.txt` | P1-13 | Environment, seed, build hashes, per-step observations, navigation and export result, invalid/no-match/single-stream cases, the three fixes and tests, and residual limits. |
+## Find File results live check (2026-12-06)
+
+A disposable loopback server held eight seeded files with one edited head and
+one deleted head. The live debug GUI searched by name, path and wildcard in
+explicit subtree scopes, checked empty and capped result sets, refused an
+invalid depot scope, compared deleted-file exclusion on and off, and activated
+a result to reach the file in the depot tree and Files view. The run exposed a
+subtree-scope defect: `//depot/...` scopes hid bare-name matches and widened
+wildcard queries to the whole depot. The query builder was fixed and covered by
+`find_query_tests`.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `458-find-name-scope-before-fix.png` | P1-14 | Before the fix, `hello.txt` in `//depot/...` shows "Showing 0 of at most 500 result(s)" and "1 loaded row(s) hidden by the scope/pattern/filter" even though the core returned the row. |
+| `459-find-name-scope-fixed.png` | P1-14 | After the fix the same query shows 1 of 500: `//depot/src/hello.txt`, Revision `#2`, Action `edit`, Change `4`, Filetype `text`, with Date/Size `—`. |
+| `460-find-path-pattern.png` | P1-14 | Pattern `src/other.rs` returns `//depot/src/other.rs #1 add change 3 text`, narrowed by the path fragment. |
+| `461-find-wildcard-scope.png` | P1-14 | `*.rs` in `//depot/src/...` returns 2 of 500 (`other.rs`, `util.rs`), combining the subtree root with the wildcard instead of searching the whole depot. |
+| `462-find-empty-result.png` | P1-14 | `nomatch-xyz` shows 0 of 500 and the empty-state line; the core's no-match message is also shown in red. |
+| `463-find-result-cap.png` | P1-14 | With `ui.find.max=2`, `*.txt` shows "Showing 2 of at most 2 result(s)" and the cap-reached notice with `guide.txt` and `notes.txt`. |
+| `464-find-invalid-scope.png` | P1-14 | Scope `depot` in Depot mode shows the inline error requiring a `//` path; no search command is recorded and the dialog says no search has run. |
+| `465-find-deleted-excluded.png` | P1-14 | `removed.txt` with Exclude deleted checked returns 0 rows and the plain empty-state line. |
+| `466-find-deleted-included.png` | P1-14 | The same query with exclusion off returns `//depot/src/removed.txt #2 delete change 5 text`. |
+| `467-find-navigation-open.png` | P1-14 | Open on the `hello.txt` result sets the address to `//depot/src/`, expands and selects the file in the depot tree, lists 1/1 in Files and shows the path in the status bar. |
+| `live-find-file-runs.txt` | P1-14 | Environment, build hashes, seed, per-step observations, the scope fix and test, and residual limits. |

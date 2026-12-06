@@ -1,0 +1,158 @@
+Find File results live check (P1-14)
+Date: 2026-12-06
+Host: Linux, private headless KWin session
+      (kwin_wayland --virtual --xwayland, Xwayland display :3,
+      1600x1000), loopback only.
+Server: forcecraft 0.1.0 debug build from issue/280-gui-find-file
+        (base b77e3ba), FORCECRAFT_PORT=19280,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-280/root,
+        binary sha256 6d5a2c742ecbc34b264dce9e010aea71c28f628d67ee05f7549aed619a1ab8b2
+Client: fcc debug build from the same source,
+        binary sha256 520c0a2244d4f382202145835b7b965e48285738e889eb1a10ed70552cba4c49
+GUI:    forcecraft-gui debug build from issue/280-gui-find-file
+        (base b77e3ba plus the scope-prefix fix),
+        binary sha256 33a9a7018a62fb1e79b405264e0b3e8c922da5504beb56f50732439e2bba011b
+        Frame 458 was taken on the same tree before the fix; 459-467 use
+        the fixed binary.
+Settings: isolated files selected with FORCECRAFT_GUI_SETTINGS, containing
+        only server, user, client and cwd unless a case says otherwise.
+        No production server, real client root or user settings file was
+        read or written.
+User:   tester
+Workspace: find-ws, root /tmp/opencode/fc-280/ws,
+        view //depot/... //find-ws/...
+
+Seed
+----
+Change 3 added eight depot files. Change 4 edited hello.txt. Change 5
+deleted removed.txt, leaving a delete head:
+
+  //depot/docs/guide.txt#1     add    change 3  text
+  //depot/docs/notes.txt#1     add    change 3  text
+  //depot/docs/readme.md#1     add    change 3  text
+  //depot/src/hello.txt#2      edit   change 4  text
+  //depot/src/nested/deep.txt#1 add   change 3  text
+  //depot/src/other.rs#1       add    change 3  text
+  //depot/src/removed.txt#2    delete change 5  text
+  //depot/src/util.rs#1        add    change 3  text
+
+`files -e //depot/...` returns the seven non-deleted paths; `files
+//depot/...` also returns removed.txt with the delete action.
+
+Capture mechanism
+-----------------
+The acceptance hook FORCECRAFT_GUI_FIND/_SCOPE runs the query after the
+initial load; FORCECRAFT_GUI_SCREENSHOT writes the rendered frame and
+FORCECRAFT_GUI_SCREENSHOT_EXIT closes the process. Navigation was driven
+by X11/XTest clicks on the live window. The window origin was (0,23) and
+its inner size 1600x977.
+
+Run
+---
+1. Name search with a subtree scope, before the fix
+   Pattern hello.txt, scope //depot/... . The core returned the matching
+   row, but the dialog reported "Showing 0 of at most 500 result(s)" and
+   "1 loaded row(s) hidden by the scope/pattern/filter." Frame 458.
+   Cause: a scope ending in /... was classified as a single-file scope, so
+   the client-side narrowing prefix was the literal string "//depot/...",
+   which no result path starts with. The same query without the client
+   narrowing would have shown the row.
+
+2. Name search with a subtree scope, after the fix
+   The same pattern/scope reports "Showing 1 of at most 500 result(s)"
+   and one row: //depot/src/hello.txt, Revision #2, Action edit, Change 4,
+   Filetype text, Date and Size "—". Frame 459. This also confirms the
+   edited file is reflected at its new head revision/change.
+
+3. Path search
+   Pattern src/other.rs against //depot/... reports 1 of 500 and the row
+   //depot/src/other.rs #1 add change 3 text. The slash-bearing pattern is
+   narrowed client-side to paths containing the fragment. Frame 460.
+
+4. Wildcard search inside a subtree scope
+   Pattern *.rs with scope //depot/src/... reports 2 of 500 rows,
+   //depot/src/other.rs and //depot/src/util.rs, both #1 add change 3.
+   The query combines the subtree root and the wildcard instead of
+   searching the whole depot. Frame 461.
+
+5. Empty result
+   Pattern nomatch-xyz against //depot/... reports 0 of 500 and "No files
+   matched this pattern/scope (deleted or inaccessible files may be
+   hidden)." The core's own no-match line is also shown in red:
+       nomatch-xyz - must refer to client 'find-ws' or a depot.
+   Frame 462. The empty state is explicit; translating that core message
+   into the empty-state wording is left as polish (see Limits).
+
+6. Result cap
+   With ui.find.max=2, pattern *.txt against //depot/... reports
+   "Showing 2 of at most 2 result(s)" plus "The result cap was reached;
+   refine the pattern or raise Max results." The two rows are
+   //depot/docs/guide.txt and //depot/docs/notes.txt. Frame 463.
+
+7. Invalid scope
+   Pattern hello.txt with scope set to depot (no leading //) and Scope
+   Depot reports the inline error "The depot scope must start with //
+   (use //... for the whole depot): depot. Switch Scope to Workspace to
+   map a local path." The dialog also says "No search has run yet." and
+   the Log shows no new search command. Frame 464.
+
+8. Deleted file excluded
+   Pattern removed.txt against //depot/... with Exclude deleted (-e)
+   reports 0 of 500 and the plain empty-state line, with no red error:
+   the core matched the path but the -e pass removed the delete head.
+   Frame 465.
+
+9. Deleted file included
+   The same pattern with Exclude deleted unchecked (ui.find.exclude=0)
+   reports 1 of 500: //depot/src/removed.txt #2 delete change 5 text.
+   Frame 466. Together with step 2 this shows result rows follow the
+   current delete/edit state.
+
+10. Navigation
+    With the fixed name search on screen, clicking the result row and then
+    Open set the address to //depot/src/, expanded depot/src in the tree,
+    selected hello.txt there, listed "1/1 files" in the Files view and put
+    //depot/src/hello.txt in the status bar. The Find dialog stays open by
+    design so another result can be activated. Frame 467.
+
+Defect and fix
+--------------
+Defect: a subtree scope written as //depot/folder/... (including the
+//depot/... example in the field hint and the acceptance hook default)
+was treated as a single-file scope whenever the pattern was not an
+absolute // path or wildcard. Bare-name and slash-bearing patterns then
+loaded the correct rows but hid all of them behind a scope prefix ending
+in "...". Wildcard patterns with the same scope were instead run across
+the whole depot with a misleading "scope names a file" notice.
+
+Fix in Gui/src/main.rs, find_build_query:
+  - classify //depot/folder/... as a subtree (subtree = folder or a
+    trailing /...);
+  - build the client-side prefix from the subtree root (//depot/folder/)
+    for non-wildcard patterns;
+  - combine a wildcard with that root instead of treating the scope as a
+    file.
+
+Regression test: find_query_tests (5 tests) covers the //depot/... prefix,
+a //depot/src/... folder prefix, wildcard combination, a single-file scope
+and the invalid depot scope; the first test also runs find_view_indices
+over a loaded row.
+
+Targeted checks:
+  cargo test -p forcecraft-gui find_query_tests  -> 5 passed
+  cargo test -p forcecraft-gui                   -> 186 passed, 0 failed
+
+Limits
+------
+- Column sort and the result-substring filter were not exercised live in
+  this pass; they are presentation-only and unchanged by the fix.
+- A truly empty core reply is surfaced both as the empty-state note and as
+  the core's "must refer to client ... or a depot" line (frame 462).
+  Mapping that specific no-match reply to the empty state only would need a
+  separate decision, because the same wire message also covers malformed
+  patterns.
+- Find Text and Search Service remain disabled: the bundled core has no
+  content search. Pattern matching is still case-sensitive and the worker
+  cannot cancel an in-flight query.
+- Date and Size remain "—" because the files reply carries no date/size.
+- Only the X11/Xwayland backend was exercised.
