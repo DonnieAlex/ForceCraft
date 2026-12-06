@@ -57,14 +57,6 @@ itself trigger the section 13 offer, but the other AGPL terms still apply.
 - **No obligation for purely internal use** that neither conveys the program nor
   lets third parties interact with a modified version over a network.
 
-## Prior Apache-2.0 releases
-
-Earlier snapshots were published under Apache-2.0. Those grants cannot be
-revoked: a recipient of an Apache-2.0 copy may continue to use and redistribute
-that copy under Apache-2.0. Releases made from this commit onward are
-AGPL-3.0-only. Apache-2.0 code is inbound-compatible with AGPL-3.0-only, so the
-combined work can be released under the project licence.
-
 ## Contributions
 
 By submitting a change to this repository, you agree that it may be distributed
