@@ -16,7 +16,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::Deref;
 use std::time::Duration;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -3978,6 +3978,7 @@ mod windows_service_mode {
         let handler = move |event| -> ServiceControlHandlerResult {
             match event {
                 ServiceControl::Stop => {
+                    super::SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = stop_tx.send(());
                     ServiceControlHandlerResult::NoError
                 }
@@ -4006,9 +4007,82 @@ mod windows_service_mode {
                 }
             }
         }
+        // Let the listener stop and drain in-flight connections before the
+        // service reports Stopped.
+        let _ = server.join();
         status_handle.set_service_status(status(ServiceState::StopPending, 0))?;
         status_handle.set_service_status(status(ServiceState::Stopped, 0))?;
         Ok(())
+    }
+}
+
+/// Set by the SIGTERM/SIGINT handler. The listener stops admitting new
+/// connections immediately. Worker threads finish the request they already
+/// read, so a committed mutation is saved and its `release` frame is written in
+/// full before the process exits; idle workers stop at their next loop turn.
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn request_shutdown_from_signal(_signal: libc::c_int) {
+    // Async-signal-safe: one atomic store, no allocation or locking.
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_shutdown_signal_handlers() -> std::io::Result<()> {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let previous = unsafe {
+            libc::signal(
+                signal,
+                request_shutdown_from_signal as *const () as libc::sighandler_t,
+            )
+        };
+        if previous == libc::SIG_ERR {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_signal_handlers() -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Default grace period for in-flight connections after a shutdown request.
+const DEFAULT_SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
+
+fn parse_shutdown_drain_secs(value: Option<&str>) -> Duration {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_SHUTDOWN_DRAIN)
+}
+
+fn shutdown_drain_timeout() -> Duration {
+    parse_shutdown_drain_secs(std::env::var("FORCECRAFT_SHUTDOWN_DRAIN_SECS").ok().as_deref())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DrainOutcome {
+    Drained,
+    TimedOut,
+}
+
+/// Wait for accepted connections to finish, up to `timeout`. A bounded wait
+/// keeps a stuck or idle peer from blocking process exit forever, while the
+/// normal case lets an in-flight `release` frame and its commit complete.
+fn drain_active_connections(active: &AtomicUsize, timeout: Duration) -> DrainOutcome {
+    let started = Instant::now();
+    loop {
+        if active.load(Ordering::SeqCst) == 0 {
+            return DrainOutcome::Drained;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            return DrainOutcome::TimedOut;
+        }
+        std::thread::sleep((timeout - elapsed).min(Duration::from_millis(20)));
     }
 }
 
@@ -4024,6 +4098,10 @@ fn run_server() -> std::io::Result<()> {
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let listener = TcpListener::bind((bind_addr.as_str(), port.parse::<u16>().unwrap_or(1666)))?;
+    // SIGTERM/SIGINT set a flag instead of killing the process mid-frame. The
+    // non-blocking listener lets the accept loop see that flag promptly.
+    install_shutdown_signal_handlers()?;
+    listener.set_nonblocking(true)?;
     let tls_config = load_tls_config(&root)?;
     set_blob_root(&root);
     clean_stale_spools(&root);
@@ -4187,9 +4265,31 @@ fn run_server() -> std::io::Result<()> {
     let ip_limiter = forcecraft::limits::IpLimiter::from_env();
     let mut conn_seq: u32 = 0;
 
-    for conn in listener.incoming() {
-        match conn {
-            Ok(stream) => {
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            eprintln!("forcecraft: shutdown requested; no longer accepting connections");
+            break;
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _peer)) => stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("forcecraft: accept error: {e}");
+                continue;
+            }
+        };
+        // The listener is non-blocking; accepted sockets must not inherit it.
+        let _ = stream.set_nonblocking(false);
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            // An accept raced the shutdown flag: refuse rather than start work.
+            let _ = stream.shutdown(Shutdown::Both);
+            break;
+        }
+        {
                 // Interactive commands exchange several small frames per
                 // request; Nagle plus delayed ACK can add ~40 ms per command.
                 let _ = stream.set_nodelay(true);
@@ -4271,8 +4371,19 @@ fn run_server() -> std::io::Result<()> {
                     }
                 }
             }
-            Err(e) => eprintln!("forcecraft: accept error: {e}"),
-        }
+    }
+    let drain_timeout = shutdown_drain_timeout();
+    let active = active_connections.load(Ordering::SeqCst);
+    eprintln!(
+        "forcecraft: draining {active} active connection(s) up to {}s",
+        drain_timeout.as_secs()
+    );
+    match drain_active_connections(&active_connections, drain_timeout) {
+        DrainOutcome::Drained => eprintln!("forcecraft: connections drained; shutting down"),
+        DrainOutcome::TimedOut => eprintln!(
+            "forcecraft: drain deadline reached with {} connection(s) still active; shutting down",
+            active_connections.load(Ordering::SeqCst)
+        ),
     }
     Ok(())
 }
@@ -7047,6 +7158,38 @@ fn is_disconnect_error(error: &std::io::Error) -> bool {
 }
 
 fn handle_client<S: ClientIo + Send>(
+    stream: S,
+    peer: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    monitors: &Arc<Mutex<Vec<MonProc>>>,
+    conn_id: u32,
+    persist: &PersistSender,
+    replica: bool,
+    cert_map: Option<Arc<ClientCertMap>>,
+    admission: &Arc<AdmissionStats>,
+) -> std::io::Result<()> {
+    handle_client_until_shutdown(
+        stream,
+        peer,
+        local,
+        root,
+        state,
+        monitors,
+        conn_id,
+        persist,
+        replica,
+        cert_map,
+        admission,
+        &SHUTDOWN_REQUESTED,
+    )
+}
+
+/// Serve one connection. `shutdown` is checked between requests only: a
+/// request that has already been read always reaches its handler and its
+/// `release` frame, so a signal cannot cut a committed reply in half.
+fn handle_client_until_shutdown<S: ClientIo + Send>(
     mut stream: S,
     peer: Option<std::net::SocketAddr>,
     local: Option<std::net::SocketAddr>,
@@ -7058,6 +7201,7 @@ fn handle_client<S: ClientIo + Send>(
     replica: bool,
     cert_map: Option<Arc<ClientCertMap>>,
     admission: &Arc<AdmissionStats>,
+    shutdown: &AtomicBool,
 ) -> std::io::Result<()> {
     let started = Instant::now();
     let _monitor_cleanup = MonitorCleanup {
@@ -7120,6 +7264,12 @@ fn handle_client<S: ClientIo + Send>(
     let mut certificate_checked = false;
     let mut mutated = false;
     'session: loop {
+        if shutdown.load(Ordering::SeqCst) {
+            if std::env::var("FORCECRAFT_DEBUG").is_ok() {
+                eprintln!("forcecraft[{}]: shutdown requested; closing after the last request", conn_id);
+            }
+            break;
+        }
         let msg = match deferred.pop() {
             Some(m) => m,
             None => match decode(&mut stream) {
@@ -32851,6 +33001,185 @@ mod admission_stats_tests {
         assert_eq!(parse_admission_stats_secs(Some("")), 60);
         assert_eq!(parse_admission_stats_secs(Some("0")), 0);
         assert_eq!(parse_admission_stats_secs(Some("15")), 15);
+    }
+}
+
+#[cfg(test)]
+mod sigterm_drain_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-sigterm-{tag}-{}",
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An in-process connection that flips the shutdown flag as the first
+    /// request is read, standing in for SIGTERM arriving just as a command is
+    /// dispatched. bytes that follow in the input are already queued.
+    struct ShutdownAfterFirstRead {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+        reads: usize,
+        shutdown: Arc<AtomicBool>,
+    }
+
+    impl Read for ShutdownAfterFirstRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.input.read(buf)?;
+            if read > 0 && self.reads == 0 {
+                self.reads = 1;
+                self.shutdown.store(true, Ordering::SeqCst);
+            }
+            Ok(read)
+        }
+    }
+
+    impl Write for ShutdownAfterFirstRead {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for ShutdownAfterFirstRead {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn drain_deadline_defaults_and_parses() {
+        assert_eq!(parse_shutdown_drain_secs(None), Duration::from_secs(10));
+        assert_eq!(parse_shutdown_drain_secs(Some("")), Duration::from_secs(10));
+        assert_eq!(parse_shutdown_drain_secs(Some("0")), Duration::ZERO);
+        assert_eq!(parse_shutdown_drain_secs(Some("25")), Duration::from_secs(25));
+    }
+
+    #[test]
+    fn drain_waits_for_active_connections_until_they_close() {
+        let active = Arc::new(AtomicUsize::new(1));
+        let worker_active = Arc::clone(&active);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            worker_active.fetch_sub(1, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        assert_eq!(
+            drain_active_connections(&active, Duration::from_secs(5)),
+            DrainOutcome::Drained
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "the drain must actually wait for the in-flight connection"
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn drain_stops_at_the_bounded_deadline() {
+        let active = AtomicUsize::new(1);
+        let started = Instant::now();
+        assert_eq!(
+            drain_active_connections(&active, Duration::from_millis(120)),
+            DrainOutcome::TimedOut
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(110),
+            "the drain returned before the deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the drain ignored its bounded deadline: {elapsed:?}"
+        );
+    }
+
+    /// A shutdown that lands while the first request is being read must still
+    /// finish that request and write a whole `release` frame; the command
+    /// queued behind it must not be processed.
+    #[test]
+    fn shutdown_mid_request_completes_the_release_and_reads_no_further_command() {
+        let root = temp_root("release");
+        let root_str = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        let (persist, _batches) = spawn_persist_writer_with_window(
+            root_str.clone(),
+            Arc::clone(&state),
+            Duration::ZERO,
+        );
+
+        let mut depots = Message::new();
+        depots.put("func", "user-depots");
+        let mut info = Message::new();
+        info.put("func", "user-info");
+        let mut input = Vec::new();
+        input.extend(encode(&depots));
+        input.extend(encode(&info));
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stream = ShutdownAfterFirstRead {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+            reads: 0,
+            shutdown: Arc::clone(&shutdown),
+        };
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client_until_shutdown(
+            stream,
+            None,
+            None,
+            &root_str,
+            &state,
+            &monitors,
+            1,
+            &persist,
+            false,
+            None,
+            &admission,
+            &shutdown,
+        )
+        .unwrap();
+
+        assert!(shutdown.load(Ordering::SeqCst));
+        let bytes = output.lock().unwrap().clone();
+        let mut reader = Cursor::new(bytes);
+        let mut frames = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            frames.push(message);
+        }
+        assert_eq!(
+            frames.iter().filter(|m| m.func() == Some("release")).count(),
+            1,
+            "the in-flight request must end with exactly one release: {frames:?}"
+        );
+        assert_eq!(
+            frames.last().and_then(|m| m.func()),
+            Some("release"),
+            "the release frame must be complete and last: {frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|m| m
+                .get_str("fmt0")
+                .map(|text| text.contains("User name:"))
+                .unwrap_or(false)),
+            "the user-info request queued behind the first must not run: {frames:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -124,6 +124,12 @@ full server-side workspace behaviour.
   UTF-8-safe `client-OutputText` frames; binary transfers are already chunked.
 - After the handshake the read timeout is 1800 seconds, so an idle client cannot
   pin a worker forever.
+- SIGTERM and SIGINT stop the accept loop. Each worker finishes the request it
+  already read before closing, so a committed mutation is saved and its
+  `release` frame is written in full. The grace window is
+  `FORCECRAFT_SHUTDOWN_DRAIN_SECS` (default 10 seconds; `0` exits immediately).
+  Idle connections close at their next loop turn, and the deadline bounds how
+  long a peer can delay exit.
 - Text-oriented commands (diff, annotate, grep, text print) refuse to
   materialize a body above `FORCECRAFT_MAX_TEXT_MATERIALIZE_BYTES` (default
   256 MiB, 0 removes the ceiling) and report the limit instead of OOMing.
