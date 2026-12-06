@@ -28125,6 +28125,511 @@ mod replication_tests {
     }
 }
 
+/// Large-blob replication coverage.
+///
+/// The fixture is a sparse zero file of [`LARGE_BLOB_SIZE`] bytes. A sparse
+/// file lets the test cross the multi-GiB boundary without holding the body in
+/// RAM or paying for a full allocation on disk until the receiver writes it.
+/// The source CAS object, the wire frames and the receiver all use fixed
+/// 64 KiB buffers, so peak memory stays flat while the transferred size grows.
+#[cfg(test)]
+mod large_blob_replication_tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::path::{Path, PathBuf};
+    use std::thread::JoinHandle;
+
+    const SECRET: &str = "replica-large-blob-secret";
+
+    /// 2 GiB + 64 KiB + 1 byte. This is unambiguously multi-GiB and ends in a
+    /// partial chunk, so the last frame differs from a full 64 KiB body.
+    const LARGE_BLOB_SIZE: u64 = 2 * 1024 * 1024 * 1024 + 64 * 1024 + 1;
+    const CHUNK: usize = forcecraft::blobtransfer::CHUNK_SIZE;
+    /// p4-style MD5 of the same zero fixture, so the snapshot metadata is
+    /// accurate instead of relying on a placeholder digest.
+    const DIGEST: &str = "8262BC65F544991830791133238EB1BF";
+
+    struct Env;
+
+    impl Env {
+        fn install() -> Self {
+            std::env::set_var("FORCECRAFT_ALLOW_PLAIN_REPLICATION", "1");
+            std::env::set_var("FORCECRAFT_REPL_SECRET", SECRET);
+            std::env::remove_var("FORCECRAFT_REPL_ALLOW_LEGACY");
+            std::env::remove_var("FORCECRAFT_REPL_WINDOW_SECONDS");
+            Self
+        }
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            std::env::remove_var("FORCECRAFT_ALLOW_PLAIN_REPLICATION");
+            std::env::remove_var("FORCECRAFT_REPL_SECRET");
+            std::env::remove_var("FORCECRAFT_REPL_ALLOW_LEGACY");
+            std::env::remove_var("FORCECRAFT_REPL_WINDOW_SECONDS");
+        }
+    }
+
+    /// A test root on the regular build filesystem, not tmpfs. A 2 GiB receive
+    /// would otherwise consume host RAM through `/tmp` on many Linux hosts.
+    struct LargeRoot {
+        path: PathBuf,
+    }
+
+    impl LargeRoot {
+        fn new(tag: &str) -> Self {
+            let base = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("..")
+                        .join("target")
+                });
+            let path = base
+                .join("fc-large-blob-tests")
+                .join(format!("{tag}-{}", random_hex(8)));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create large-blob test root");
+            Self { path }
+        }
+
+        fn root(&self) -> &str {
+            self.path.to_str().expect("UTF-8 large-blob test root")
+        }
+    }
+
+    impl Drop for LargeRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// SHA-256 of [`LARGE_BLOB_SIZE`] zero bytes, precomputed offline with
+    /// `truncate -s <size> fixture && sha256sum fixture`. Keeping the literal
+    /// here avoids hashing the fixture an extra time just to name it; `send_blob`
+    /// and `receive_blob` still verify every transferred byte against it.
+    const LARGE_BLOB_ID: &str =
+        "a4bae261e04a9f000dddab02d706d89232f6f32496e29404af29337f7b3042fa";
+
+    /// Publish the sparse fixture into a master CAS at the id it will hash to.
+    fn create_sparse_blob(root: &str, id: &str) -> PathBuf {
+        let path = forcecraft::blobtransfer::blob_path(root, id).expect("valid blob path");
+        std::fs::create_dir_all(path.parent().expect("blob shard"))
+            .expect("create blob shard");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create sparse blob");
+        file.set_len(LARGE_BLOB_SIZE).expect("size sparse blob");
+        path
+    }
+
+    fn large_snapshot(id: &str) -> State {
+        let revision = Revision {
+            rev: 1,
+            action: "add".to_string(),
+            change: 5,
+            time: 1,
+            content_id: id.to_string(),
+            content_size: LARGE_BLOB_SIZE,
+            content_digest: DIGEST.to_string(),
+            ..Default::default()
+        };
+        let record = FileRecord {
+            head_rev: 1,
+            head_action: "add".to_string(),
+            head_type: "binary".to_string(),
+            head_time: 1,
+            head_change: 5,
+            client_file: "/ws/large.bin".to_string(),
+            content_id: id.to_string(),
+            content_size: LARGE_BLOB_SIZE,
+            content_digest: DIGEST.to_string(),
+            revisions: vec![revision],
+            ..Default::default()
+        };
+        let mut snapshot = default_state();
+        snapshot
+            .files
+            .insert("//depot/large.bin".to_string(), record);
+        snapshot.changes.insert(
+            5,
+            ChangeRecord {
+                number: 5,
+                user: "alice".to_string(),
+                client: "ws".to_string(),
+                time: 1,
+                description: "large blob".to_string(),
+                files: vec!["//depot/large.bin".to_string()],
+                status: "submitted".to_string(),
+                shelved: Vec::new(),
+                unsubmitted: false,
+            },
+        );
+        snapshot
+            .counters
+            .insert("change".to_string(), "5".to_string());
+        snapshot.next_change = 6;
+        snapshot
+    }
+
+    fn load_frame_with_master(payload: &str, timestamp: u64, master: &str) -> Message {
+        let mut message = Message::new();
+        message
+            .put("func", "fc-loadstate")
+            .put("data", payload)
+            .put("ts", timestamp.to_string())
+            .put("mac", forcecraft::repl::compute_mac(SECRET, timestamp, payload))
+            .put("masterAddr", master);
+        message
+    }
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run(
+        root: &Path,
+        state: &Arc<RwLock<State>>,
+        messages: &[Message],
+    ) -> Vec<Message> {
+        let root = root.to_string_lossy().into_owned();
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream, None, None, &root, state, &monitors, 1, &persist, false, None,
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn message_text(message: &Message) -> &str {
+        message
+            .get_str("fmt0")
+            .or_else(|| message.get_str("line"))
+            .unwrap_or("")
+    }
+
+    fn protocol_reply() -> Message {
+        let mut reply = Message::new();
+        reply.put("func", "protocol").put("api", "99999");
+        reply
+    }
+
+    fn release_frame() -> Message {
+        let mut release = Message::new();
+        release.put("func", "release");
+        release
+    }
+
+    fn read_frame(stream: &mut TcpStream) -> Message {
+        decode(stream)
+            .expect("decode master frame")
+            .expect("peer closed before the expected frame")
+    }
+
+    fn write_frame(stream: &mut TcpStream, message: &Message) {
+        stream
+            .write_all(&encode(message))
+            .expect("write master frame");
+    }
+
+    enum FetchMode {
+        /// Send the whole fixture and the terminating release.
+        Full,
+        /// Send the header and eight chunks, then close without an end frame.
+        Truncate,
+    }
+
+    /// A minimal master listener. `snapshot: Some` additionally serves the
+    /// first connection as `fc-dumpstate`; every mode then serves one
+    /// `fc-fetchblob` connection.
+    fn spawn_master(
+        root: PathBuf,
+        snapshot: Option<String>,
+        id: String,
+        mode: FetchMode,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake master");
+        let addr = listener.local_addr().expect("fake master addr").to_string();
+        let handle = std::thread::spawn(move || {
+            if let Some(payload) = snapshot {
+                let (mut stream, _) = listener.accept().expect("dump connection");
+                let hello = read_frame(&mut stream);
+                assert_eq!(hello.func(), Some("protocol"), "expected protocol hello");
+                write_frame(&mut stream, &protocol_reply());
+                let request = read_frame(&mut stream);
+                assert_eq!(request.func(), Some("fc-dumpstate"));
+                let (ts, mac) = forcecraft::repl::sign_frame(SECRET, &payload);
+                let mut state = Message::new();
+                state
+                    .put("func", "fc-state")
+                    .put("data", payload.as_str())
+                    .put("ts", ts.to_string())
+                    .put("mac", mac);
+                write_frame(&mut stream, &state);
+                write_frame(&mut stream, &release_frame());
+            }
+
+            let (mut stream, _) = listener.accept().expect("blob fetch connection");
+            let hello = read_frame(&mut stream);
+            assert_eq!(hello.func(), Some("protocol"), "expected protocol hello");
+            write_frame(&mut stream, &protocol_reply());
+            let request = read_frame(&mut stream);
+            assert_eq!(request.func(), Some("fc-fetchblob"));
+            let requested = forcecraft::blobtransfer::verify_fetch_request(
+                SECRET,
+                &request,
+                300,
+            )
+            .expect("signed fetch request");
+            assert_eq!(requested, id);
+            match mode {
+                FetchMode::Full => {
+                    forcecraft::blobtransfer::send_blob(
+                        &mut stream,
+                        root.to_str().expect("UTF-8 master root"),
+                        &id,
+                    )
+                    .expect("send large blob");
+                    write_frame(&mut stream, &release_frame());
+                }
+                FetchMode::Truncate => {
+                    let mut header = Message::new();
+                    header
+                        .put("func", forcecraft::blobtransfer::BLOB_FUNC)
+                        .put("id", id.as_str())
+                        .put("size", LARGE_BLOB_SIZE.to_string())
+                        .put("sha256", id.as_str());
+                    write_frame(&mut stream, &header);
+                    let zeros = vec![0u8; CHUNK];
+                    for _ in 0..8 {
+                        let mut chunk = Message::new();
+                        chunk
+                            .put("func", forcecraft::blobtransfer::BLOB_CHUNK_FUNC)
+                            .put("size", CHUNK.to_string())
+                            .put("data", &zeros[..]);
+                        write_frame(&mut stream, &chunk);
+                    }
+                    stream.flush().expect("flush truncated blob");
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    fn assert_no_temp_files(root: &str, id: &str) {
+        let path = forcecraft::blobtransfer::blob_path(root, id).expect("valid blob path");
+        let Some(parent) = path.parent() else { return };
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp-"),
+                "temporary file was left behind: {name}"
+            );
+        }
+    }
+
+    /// Independent, streamed digest of the received object.
+    fn file_sha256(path: &Path) -> String {
+        let mut file = File::open(path).expect("open received blob");
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; CHUNK];
+        loop {
+            let read = file.read(&mut buffer).expect("read received blob");
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn replica_pull_fetches_a_multi_gib_blob_and_retries_after_interruption() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = Env::install();
+        let id = LARGE_BLOB_ID.to_string();
+        let master = LargeRoot::new("pull-master");
+        create_sparse_blob(master.root(), &id);
+        let edge = LargeRoot::new("pull-edge");
+        let payload = serde_json::to_string(&large_snapshot(&id)).unwrap();
+
+        // First attempt: the master sends the header and eight chunks then
+        // closes. The receiver must reject the truncated body and publish no
+        // object or temporary.
+        let (bad_addr, bad_master) = spawn_master(
+            PathBuf::from(master.root()),
+            Some(payload.clone()),
+            id.clone(),
+            FetchMode::Truncate,
+        );
+        let error = match pull_remote_state(&bad_addr, edge.root()) {
+            Ok(_) => panic!("truncated pull unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        bad_master.join().expect("truncated master thread");
+        assert!(
+            error.contains("fc-blobend") || error.contains("blob transfer"),
+            "truncated fetch did not report a cut body: {error}"
+        );
+        assert!(
+            !forcecraft::blobtransfer::blob_path(edge.root(), &id)
+                .unwrap()
+                .exists(),
+            "a truncated transfer published a partial object"
+        );
+        assert_no_temp_files(edge.root(), &id);
+
+        // Retry from zero on a fresh connection. The failed attempt left no
+        // resumable prefix, so this is a restart, not a byte-offset resume.
+        let (good_addr, good_master) = spawn_master(
+            PathBuf::from(master.root()),
+            Some(payload),
+            id.clone(),
+            FetchMode::Full,
+        );
+        let pulled = pull_remote_state(&good_addr, edge.root()).expect("pull large blob");
+        good_master.join().expect("full master thread");
+
+        let state = Arc::new(RwLock::new(default_state()));
+        install_replicated_state(edge.root(), &state, pulled.state, pulled.frame_ts)
+            .expect("install pulled state");
+        {
+            let current = state.read_ok();
+            let record = current
+                .files
+                .get("//depot/large.bin")
+                .expect("pulled file row");
+            assert_eq!(record.content_id, id);
+            assert_eq!(record.content_size, LARGE_BLOB_SIZE);
+        }
+
+        let path = forcecraft::blobtransfer::blob_path(edge.root(), &id)
+            .expect("received blob path");
+        assert_eq!(
+            std::fs::metadata(&path).expect("received blob metadata").len(),
+            LARGE_BLOB_SIZE,
+            "the received object is truncated"
+        );
+        assert_eq!(file_sha256(&path), id, "received checksum differs");
+        assert_no_temp_files(edge.root(), &id);
+
+        let reloaded = metadata::load(edge.root()).expect("reload pulled metadata");
+        assert!(reloaded.files.contains_key("//depot/large.bin"));
+    }
+
+    #[test]
+    fn replica_push_installs_a_multi_gib_blob_with_verified_digest() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = Env::install();
+        let id = LARGE_BLOB_ID.to_string();
+        let master = LargeRoot::new("push-master");
+        create_sparse_blob(master.root(), &id);
+        let edge = LargeRoot::new("push-edge");
+        let state = Arc::new(RwLock::new(default_state()));
+        let payload = serde_json::to_string(&large_snapshot(&id)).unwrap();
+
+        // Push carries the master's advertised address; the receiving edge
+        // fetches the missing body before applying the snapshot.
+        let (master_addr, master_thread) = spawn_master(
+            PathBuf::from(master.root()),
+            None,
+            id.clone(),
+            FetchMode::Full,
+        );
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(2);
+        let frame = load_frame_with_master(&payload, timestamp, &master_addr);
+        let output = run(&edge.path, &state, &[frame]);
+        master_thread.join().expect("push master thread");
+        assert!(
+            !output
+                .iter()
+                .any(|message| message_text(message).contains("replication failed")),
+            "push reported a content failure: {output:?}"
+        );
+
+        {
+            let current = state.read_ok();
+            let record = current
+                .files
+                .get("//depot/large.bin")
+                .expect("pushed file row");
+            assert_eq!(record.content_id, id);
+            assert_eq!(record.content_size, LARGE_BLOB_SIZE);
+        }
+        assert_eq!(
+            last_applied_replication_ts(edge.root()),
+            timestamp,
+            "the applied snapshot timestamp was not recorded"
+        );
+
+        let path = forcecraft::blobtransfer::blob_path(edge.root(), &id)
+            .expect("received blob path");
+        assert_eq!(
+            std::fs::metadata(&path).expect("received blob metadata").len(),
+            LARGE_BLOB_SIZE,
+            "the pushed object is truncated"
+        );
+        assert_eq!(file_sha256(&path), id, "pushed checksum differs");
+        assert_no_temp_files(edge.root(), &id);
+    }
+}
+
 #[cfg(test)]
 mod parity_tests {
     use super::*;

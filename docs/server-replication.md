@@ -63,6 +63,12 @@ fetches every referenced blob that is missing locally over one authenticated
 atomic publish. A pulled replica can serve `print`/`sync` without a separate
 blob copy step.
 
+Blob bodies stream in fixed 64 KiB frames, so sender and receiver memory use
+does not grow with the object size. A connection cut mid-body removes the
+receiver's private temporary and publishes nothing; the next pull or push
+restarts that object from zero. There is no byte-offset resume for replication
+blobs.
+
 `p4 push` (`FORCECRAFT_EDGE`) includes the master's advertised address in the
 signed snapshot request. The edge fetches missing blobs from that address over
 `fc-fetchblob` before applying the state, so a successful push leaves content
