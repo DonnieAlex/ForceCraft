@@ -1,0 +1,46 @@
+Review-surface check (issue #304)
+Date: 2026-12-06
+
+Same disposable server, workspace and build as 653.
+
+The core has two review-related commands, and neither is a hosted review
+service:
+
+- `user-review` (client spelling `review`) lists submitted changes in the
+  server's change table. It is the local analogue of a review list, not an
+  upload or a service call.
+- `user-reviews` (client spelling `reviews`) currently sends an empty reply.
+  No review records, statuses, comments or links are stored or fetched.
+
+$ fcc review
+Change 1 probe <probe@probe-ws> (probe)
+rc=0
+
+$ fcc reviews
+rc=0
+
+$ fcc help review
+usage: fcc [global options] review [options] [arguments]
+
+Wire command: user-review
+Run `fcc help` for global options and the command list.
+rc=0
+
+Source inspection
+-----------------
+- Client/src/main.rs maps `grep` to `user-grep`, `review` to `user-review`
+  and `reviews` to `user-reviews`.
+- Server/src/main.rs handles `user-review` by rendering the submitted-change
+  list and `user-reviews` by releasing an empty reply.
+- Gui/src/main.rs has no review-service action, endpoint, credential, HTTP
+  client or upload path. The Search menu carries disabled Search Service and
+  Code Review Service entries with reasons and no Action; the Find dialog
+  disables the same hosted tabs.
+
+Consequence
+-----------
+A review-centric team can see the local submitted-change list through the
+CLI, but there is no service to open a review, post a status, upload content
+or follow a link. The desktop never sends a review command for those
+purposes. The parity row stays blocked rather than showing placeholder
+buttons.

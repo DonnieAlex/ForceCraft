@@ -5,14 +5,15 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 640 numbered records, contiguous 1–640, and every
+Index status (2026-12-06): 655 numbered records, contiguous 1–655, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
 repository/DVCS command-surface records 615–620; issue #288 added the live
 desktop/GUI DVCS subset records 621–630; issue #302 added the native
-administration panel records 631–640.
+administration panel records 631–640; issue #304 added the local search and
+review-service boundary records 651–655.
 
 ## Environment
 
@@ -1639,3 +1640,23 @@ the desktop does not run them; users and groups link to the existing spec
 editors. Only one section is fetched at a time, the copy report applies the
 shared defensive redaction (which also hides `auth_failures` because the key
 contains "auth"), and only Linux X11/Xwayland was exercised.
+
+### Search and review-service boundary (issue #304, 2026-12-06)
+
+A disposable loopback server held three submitted text files. The GUI ran from
+this worktree on a private kwin_wayland Xwayland display; frames came from the
+built-in screenshot hook. The CLI checks ran against the same server and
+workspace.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`651-gui-find-boundary.png`](651-gui-find-boundary.png) | #304 | Find dialog opened from a content-search request: Find File stays the only executable tab; Find Text and Search Service are dim, the note points at `fcc grep -n -e <text> <filespec>`, and the service/review text says no endpoint is contacted. |
+| [`652-gui-find-file-live.png`](652-gui-find-file-live.png) | #304 | Supported desktop search: `*.txt` against `//depot/...` reports 2 of 500 and lists `//depot/src/a.txt` and `//depot/src/b.txt`. |
+| [`653-live-cli-grep.txt`](653-live-cli-grep.txt) | #304 | `fcc grep` transcript: depot and single-file hits with `-n`, case-folded hits with `-i`, and an empty successful no-match result; `fcc help grep` names `user-grep`. |
+| [`654-live-review-surface.txt`](654-live-review-surface.txt) | #304 | `fcc review` lists the submitted change; `fcc reviews` is empty; source anchors show no hosted review action, endpoint or upload path in the GUI. |
+| [`655-search-review-boundary.txt`](655-search-review-boundary.txt) | #304 | Build hashes, display/settings isolation, supported and disabled states, the four new GUI tests, the client alias test, targeted results and the remaining `[PENDING]` scope. |
+
+Decision 0003 records the rule: local Find File, `fcc grep` and the History
+filter are the supported search surfaces; hosted search and review stay
+disabled with reasons and no command. The desktop content-result view and every
+review action remain `[PENDING]`.
