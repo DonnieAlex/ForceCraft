@@ -1,0 +1,156 @@
+Custom tools and HTML surface live check — 2026-12-04
+
+Task
+  P1-10 (issue #276): configure a custom tool where the UI exposes it, run it
+  with a selected file, verify argument substitution, output display and
+  failure handling, and check that server-provided HTML text cannot execute
+  script or fetch remote content. Record the intentionally unsupported parts
+  of the HTML surface.
+
+Build and environment
+  Host: almalinux-pc, private kwin_wayland virtual output with Xwayland
+        DISPLAY=:4, isolated from the user's :0 session.
+  Base: ea9e7dcf1a90504f665b1b606c7ab369f8fed843 (origin/master) plus the
+        GUI table-rendering fix in this branch.
+  Server: target/debug/forcecraft, 127.0.0.1:18476,
+          FORCECRAFT_ROOT=/tmp/opencode/fc-276/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept,
+          SHA-256
+          0ff3b1a86e5b5ad108b3968336c9e19306f859642a1e95aac2927e9a0d9c8f56.
+  Client: target/debug/fcc, user accept, workspace accept-ws,
+          root /tmp/opencode/fc-276/ws, view //depot/... //accept-ws/...,
+          SHA-256
+          c7b27996bec95a5304cdfc723f3b290beb6b7b890e75f7817cb733ada5c7eb91.
+  GUI:    target/debug/forcecraft-gui debug build from this tree with the
+          table fix, SHA-256
+          4609e831d4f591e0158a2b4cd5804e36d972f59a404fb012886acd30b140b6ee.
+  Settings: isolated FORCECRAFT_GUI_SETTINGS and private
+          FORCECRAFT_GUI_SOCKET. No user settings file, production server or
+          system service was used.
+  Input/capture: XTest input into the private Xwayland display after
+          XTestGrabControl (without it the compositor grab discarded fake
+          input); frames read from the live window with ImageMagick import.
+          No screenshot composition was used.
+
+Seed
+  Change 1 "Seed for custom tools and HTML" added //depot/src/sample.txt and
+  //depot/docs/notes.md. The workspace held the matching files plus an
+  untracked executable /tmp/opencode/fc-276/ws/argv-tool.sh.
+
+Tool configuration and successful run
+  418  Tools > Custom Tools > Manage opened the Custom Tools window. It lists
+       Argv Tool, Broken Program and Exit Seven, each as [File selection;
+       In-app console]. The window states that arguments are passed as a
+       process argument vector, never through a shell.
+  419  The Add Custom Tool editor shows Name, Description, Program, Arguments,
+       Working directory, Terminal, Applies to, context-menu inclusion and the
+       enabled flag. Argv Tool was configured with program
+       /tmp/opencode/fc-276/ws/argv-tool.sh, arguments
+       "--file %f --root %p --user %u --server %s --folder %d", File
+       selection, in-app console and context-menu inclusion, then saved.
+  420  Right-clicking the tracked //depot/docs/notes.md row opened the file
+       context menu with a Custom Tools submenu containing all three enabled
+       File-selection tools.
+  421  Choosing Argv Tool opened the confirmation with the exact command:
+       /tmp/opencode/fc-276/ws/argv-tool.sh --file
+       /tmp/opencode/fc-276/ws/docs/notes.md --root
+       /tmp/opencode/fc-276/ws --user accept --server 127.0.0.1:18476
+       --folder /tmp/opencode/fc-276/ws/docs
+       Selection: file /tmp/opencode/fc-276/ws/docs/notes.md; working
+       directory /tmp/opencode/fc-276/ws; output streamed to the in-app
+       console.
+  422  Run produced the in-app console with the exact argv:
+         arg[1]=--file   arg[2]=/tmp/opencode/fc-276/ws/docs/notes.md
+         arg[3]=--root   arg[4]=/tmp/opencode/fc-276/ws
+         arg[5]=--user   arg[6]=accept
+         arg[7]=--server arg[8]=127.0.0.1:18476
+         arg[9]=--folder arg[10]=/tmp/opencode/fc-276/ws/docs
+         cwd=/tmp/opencode/fc-276/ws
+       The console status was "Completed" and the Log reported
+       "Tool 'Argv Tool' completed". This proves %f, %p, %u, %s and %d
+       substitution and that the arguments reached the program as separate
+       argv entries. No shell was involved in the launch.
+
+Failure handling
+  423  Broken Program used program fc-no-such-program-276. The console showed
+       the command, "Failed: No such file or directory (os error 2)" in red
+       and "Could not start: No such file or directory (os error 2)"; the Log
+       showed "fcc: tool 'Broken Program' could not start: No such file or
+       directory (os error 2)". The failure is visible, not silent.
+  424  Exit Seven used /bin/sh with arguments
+       -c 'echo failing on purpose >&2; exit 7'. The confirmation displayed
+       the quoted command. The console showed "Exited with status 7" in red,
+       the stderr line "failing on purpose" in red, and the Log reported
+       "Tool 'Exit Seven' exited with status 7". A non-zero exit code is
+       treated as a failure while the run remains reviewable.
+
+HTML surface
+  425  Tools > HTML Tools > New Sample opened the documented sample document
+       in the sandboxed HTML tab. It renders headings, paragraphs, lists,
+       emphasis, a two-column table and a preformatted path example. The
+       table renders as "Capability | Status", "Scripts | Disabled",
+       "Remote URLs | Blocked", "Post-submit URL action | Not available"
+       after the fix below.
+  426  A local /tmp/opencode/fc-276/html/safety.html containing
+       <script>document.title="PWNED"; alert("PWNED")</script>, a stylesheet
+       link and an image/iframe pointing at http://127.0.0.1:18576/, a
+       javascript: link and entity-encoded tags was opened as a local file.
+       The tab kept the document title "Safety Probe", showed no alert, and
+       listed the warnings: script blocks removed, remote/embedded resource
+       references ignored, javascript:/data: ignored, images/stylesheets/
+       frames/forms/plugins stripped and links shown as text. The rendered
+       body shows "javascript link label" as plain text and
+       "Entity test: <script>alert(1)</script>" literally. A Python HTTP
+       listener on 127.0.0.1:18576 recorded zero requests after the open
+       (only the earlier curl probe was logged before the listener log was
+       cleared), so no remote fetch happened.
+  427  HTML API Help lists the supported subset (headings, paragraphs,
+       emphasis, lists, tables, pre, blockquote, rules and link labels) and
+       the disabled by design list: script execution, scripting API, floating
+       HTML windows, HTML actions, remote http(s)/other URL schemes, images,
+       stylesheets, frames, plugins and any network fetch. It states the
+       256 KiB and 5000-line limits. Tools > HTML Tools also shows
+       Post-Submit URL Action, HTML Windows... and HTML Actions... disabled
+       with reasons; there is no JS bridge and no submit-time post-action URL
+       helper.
+
+Defect and fix
+  Before the fix, an HTML table rendered one character per line: the header
+  showed "C/a/p/a" and "S/t/a/t" instead of "Capability" and "Status"
+  (html-table-before-fix.png). The table cell used
+  egui::Ui::horizontal_wrapped inside egui::Grid; while the grid measures a
+  fresh column the available width is effectively zero, so the wrapped layout
+  put every run on its own line. draw_html_cell_runs now uses a plain
+  horizontal layout and extend-mode labels, which reports the natural cell
+  width and lets the grid size the columns. Targeted tests:
+    html_tests::table_cells_render_as_single_unwrapped_labels
+      renders the table headlessly and asserts each header/body cell is one
+      text shape on one row.
+    html_tests::script_and_remote_references_are_stripped
+      asserts script text is absent, safe text remains, and the script/remote
+      warnings are present.
+  cargo test -p forcecraft-gui: 178 passed, 0 failed.
+
+Checks
+  cargo test -p forcecraft-gui: 178 passed.
+  ./scripts/check-original-prose.sh: ok.
+  scripts/check-evidence-index.sh: the new files 418-427 are contiguous and
+    named in the index; the local branch still reports the expected gap from
+    the parallel evidence blocks (368-417) owned by other in-flight issues
+    that are not in this branch.
+
+Residual and intentionally unsupported
+  [PENDING] Tool execution is not an OS sandbox: a confirmed tool runs with
+  the user's privileges. The product mitigations are the exact-command
+  confirmation, argv-only launch, explicit working directory, saved-tool
+  validation, bounded console output and a stop control. This is documented
+  product scope, not a sandbox claim.
+  [PENDING] The HTML host is a documented safe subset, not a browser: no
+  JavaScript, DOM, scripting bridge, floating HTML windows, HTML actions,
+  remote content, images, stylesheets, frames or plugins. Unknown tags are
+  stripped and only link labels are shown.
+  [PENDING] Only the X11/Xwayland backend was exercised. The tool manager
+  Add button needed coordinate calibration in this private display; that is a
+  test-harness issue, not UI behaviour.
+  [PENDING] Syntax highlighting and richer HTML layout are out of scope for
+  P1-10; print/export of the HTML document belongs to P1-11.
