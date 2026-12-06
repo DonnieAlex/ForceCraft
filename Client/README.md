@@ -117,6 +117,37 @@ EOF
 When a spec command sends `-i`, the client reads all of stdin before opening
 the connection and supplies it when the server asks.
 
+A workspace form that names a `Stream:` is completed before it is sent. The
+client reads that stream specification, renders its `share`, `import` and
+`exclude` paths into the workspace `View:`, and keeps the `Stream:` field so a
+later `client -o` still reports the association. A missing or malformed stream
+name stops the save with an error and stores no workspace. Forms without a
+`Stream:` field keep the view exactly as supplied.
+
+```sh
+fcc stream -o //streams/main
+fcc client -i <<'EOF'
+Client:	stream-ws
+Owner:	accept
+Root:	/home/accept/stream-ws
+Stream:	//streams/main
+EOF
+fcc client -o stream-ws    # View maps //streams/main/... and Stream is retained
+```
+
+Child-stream creation uses the server template too. The terminal client asks for
+a target with `stream -o -t development -P <parent> <target>`; the desktop
+client loads a candidate and prefills Parent/Type. The desktop candidate and the
+short `Name` come from `forcecraft_client::stream`, so the proposed target keeps
+the parent's depth and matches the template the terminal client gets from the
+server. A stream depot stores all its streams at the configured depth, and the
+server rejects a child one level deeper than its parent.
+
+```sh
+# A sibling at the parent's depth, not a nested path.
+fcc stream -o -t development -P //streams/dev //streams/review
+```
+
 ## Workspace scan: status, reconcile, clean
 
 `status`, `reconcile`, and `clean` scan the client root and compare it with the

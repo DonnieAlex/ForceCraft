@@ -5,11 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06, merged `f899043`): 597 numbered records, contiguous
-1–597, and every existing record stays named below. That refresh added no new
-evidence number. A later batch adds server strict-WAL records 608–609; numbers
-598–607 are reserved for the concurrent batch, so run the full contiguity check
-after those records land.
+Index status (2026-12-06): 609 numbered records, contiguous 1–609, and every
+record stays named below. The earlier 1–597 records are unchanged. Issue #164
+added the stream workspace and CLI/GUI stream parity records 598–607; issue
+#210 added the server strict-WAL SIGKILL/counter records 608–609.
 
 ## Environment
 
@@ -1448,6 +1447,47 @@ signal it painted the documented Dark fallback.
 | [`596-gui-theme-system-dark.png`](596-gui-theme-system-dark.png) | P2-7 | System mode with `GTK_THEME=Adwaita:dark` paints dark. |
 | [`597-gui-theme-relaunch-light.png`](597-gui-theme-relaunch-light.png) | P2-7 | After the live Light choice was persisted and the window closed, a relaunch with no theme override starts light. |
 | [`live-gui-theme.txt`](live-gui-theme.txt) | P2-7 | Environment, build commit, live click sequence, settings excerpt, frames, checks, focused tests and [PENDING] icon/font/count residual. |
+
+## Stream workspace defaults — live CLI check (2026-12-06)
+
+A disposable loopback server created a `stream` depot at `//streams/1` and the
+server's default mainline `//streams/main`. The `fcc` workspace save named that
+stream with a hand-written `//depot/...` view. The client read the stream spec,
+replaced the view with the stream mapping, and the server read-back retained
+both the view and the association.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`598-stream-workspace-view.txt`](598-stream-workspace-view.txt) | #161 S3 | `client -o` after the save shows `View: //streams/main/... //stream-ws/...` and `Stream: //streams/main`; the old view is gone. |
+| [`599-stream-workspace-invalid.txt`](599-stream-workspace-invalid.txt) | #161 S3 | A non-stream workspace keeps `//depot/... //plain-ws/...` and no `Stream:`; missing `//streams/absent` and malformed `not-a-stream` both exit 1 with no workspace stored. |
+
+## CLI/GUI stream creation parity live check (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:18964 held a stream depot `streams`
+with `StreamDepth //streams/1`, mainline `//streams/main`, development child
+`//streams/dev`, and two mainline files. The terminal client created one child
+with `stream -o -t development -P //streams/dev`, and the live desktop client
+created a sibling through Streams -> Create New Stream from `//streams/dev`.
+Both then edited Description, populated from the development parent, unloaded
+and reloaded, and deleted their leaf. The read-back specs matched in parent,
+type, description, owner, options, parent view, path rules and depth; only the
+operator-chosen stream name and its derived short `Name` differed. One desktop
+defect was fixed: the child candidate was one level below its parent
+(`<parent>/newstream`), which the server refuses because parent and child must
+share the depot depth. The candidate now stays at the parent's component count
+and a new stream's `Name` follows the `Stream` path, using the shared
+`forcecraft_client::stream` helpers. Focused parity tests cover that render.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`600-cli-child-create.txt`](600-cli-child-create.txt) | S6 #164 | CLI template with `-t development -P //streams/dev`, save, read-back, and the normalized comparison with the GUI child: parent `//streams/dev`, type development, description "Created by accept.", owner accept, options `allsubmit unlocked toparent fromparent mergedown`, ParentView inherit, paths `share ...`, depth 1. Only Stream/Name differ by the chosen name. |
+| `601-gui-child-create.png` | S6 #164 | Top: the desktop child editor proposes `//streams/newstream` (sibling depth), prefills Parent `//streams/dev`, Type development and updates Name to `gui-child` as the target is typed. Bottom: Create saved it and the Streams list plus Log show `//streams/gui-child`. |
+| [`602-cli-child-edit.txt`](602-cli-child-edit.txt) | S6 #164 | CLI `stream -o` -> change only Description -> `stream -i`; the read-back keeps parent, type, owner, options, ParentView, paths and depth. The GUI read-back for the matching edit is included. |
+| `603-gui-child-edit.png` | S6 #164 | Top: Edit Stream `//streams/gui-child` with only Description changed. Bottom: after Save the Log reports `Stream '//streams/gui-child' saved.` and the list retains parent `//streams/dev` and type development. |
+| [`604-stream-populate-parity.txt`](604-stream-populate-parity.txt) | S6 #164 | CLI populated dev (change 8), then `//streams/cli-child` (change 9); `describe` shows the two branch records. GUI populate created change 10 with the same two branch records for `//streams/gui-child`. Both used the parent-to-child `-r` direction. |
+| `605-gui-populate.png` | S6 #164 | Top: Populate Stream for `//streams/gui-child`, Source `//streams/dev`, Target `//streams/gui-child`, `-r` checked. Bottom: the live Log reports `2 files branched (change 10).` and the refresh. |
+| [`606-cli-unload-reload-delete.txt`](606-cli-unload-reload-delete.txt) | S6 #164 | CLI unload archived the child with owner/date/type/parent/description intact; `fcc unloaded` listed it, `reload` restored it and emptied the unloaded list, and `stream -d` removed the leaf while dev and main stayed. |
+| `607-gui-unload-reload-delete.png` | S6 #164 | Three live frames: the Unloaded surface lists Stream `//streams/gui-child`; after Reload the Log reports `Stream '//streams/gui-child' reloaded.` and the list regains it; after Delete the Log reports `Stream '//streams/gui-child' deleted.` and only dev/main remain. |
 
 ## Server strict WAL durability (2026-12-06)
 

@@ -677,6 +677,12 @@ Expected:
 - `p4 protect -o` shows the expected table.
 - `p4 files //...` succeeds inside the ACL.
 
+If this server will host streams, continue with the
+[fresh-server stream operator runbook](../docs/streams-runbook.md) after these
+checks. It covers stream depot and mainline creation, child streams, workspace
+association, stream permissions, and the backup/restore and upgrade checks that
+apply to stream records.
+
 Server-side checks:
 
 ```sh

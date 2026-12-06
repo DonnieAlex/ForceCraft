@@ -1,0 +1,63 @@
+CLI and GUI populate parity (issue #164, S6) — 2026-12-06
+=========================================================
+
+Populate needs source files. The disposable depot seeded two files on the
+mainline; the run first branched them into //streams/dev, then populated each
+child from that development parent. The CLI used user-populate directly; the
+GUI used Streams -> Populate Stream on //streams/gui-child. Both request the
+parent -> child direction (-r) and create one branch record per source file.
+
+CLI: seed the development parent
+  $ fcc populate -S //streams/dev -r -d "Seed dev from mainline."
+2 files branched (change 8).
+
+CLI: populate //streams/cli-child
+  $ fcc populate -S //streams/cli-child -r -d "Seeded CLI child from dev."
+2 files branched (change 9).
+
+$ fcc describe 9
+Change 9 by accept@accept-ws on 2026/12/06 15:59:29
+
+	Seeded CLI child from dev.
+
+Affected files ...
+
+... //streams/cli-child/docs/readme.md#1 branch
+... //streams/cli-child/src/hello.txt#1 branch
+
+Differences ...
+
+GUI: populate //streams/gui-child
+  Streams view -> context menu on //streams/gui-child -> Populate Stream...
+  The dialog showed Source //streams/dev, Target //streams/gui-child,
+  "Populate from the parent into this stream (-r)" checked, and the description
+  "Populate //streams/gui-child from //streams/dev." See
+  605-gui-populate.png. The Log then reported:
+  (the live Log line is shown in 605-gui-populate.png)
+
+$ fcc describe 10
+Change 10 by accept@accept-ws on 2026/12/06 16:00:11
+
+	Populate //streams/gui-child from //streams/dev.
+
+Affected files ...
+
+... //streams/gui-child/docs/readme.md#1 branch
+... //streams/gui-child/src/hello.txt#1 branch
+
+Differences ...
+
+Parity result
+  Both children received the same two branch records and no content copies:
+    //streams/<child>/docs/readme.md#1 branch
+    //streams/<child>/src/hello.txt#1 branch
+  The only difference is the operator-supplied description and the change
+  number. Both used the same server command (`user-populate`) and the same
+  direction flag.
+
+Residual
+  Populate progress is a single Log line in both clients. Sparse limits and
+  the preview path were not exercised here; preview was already covered by the
+  P1-6 stream run (EV-010 383). `fcc files //streams/...` does not list branch
+  records in this build, so the run used `fcc describe <change>` as the
+  authoritative read-back.
