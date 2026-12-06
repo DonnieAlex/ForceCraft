@@ -5592,7 +5592,7 @@ impl FolderDiffClass {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct FolderDiffSide {
     path: String,
     rel: String,
@@ -5600,7 +5600,7 @@ struct FolderDiffSide {
     action: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct FolderDiffRow {
     class: FolderDiffClass,
     display: String,
@@ -5626,7 +5626,7 @@ struct FolderSpec {
     rev: Option<u32>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FolderDiffCounts {
     identical: usize,
     changed: usize,
@@ -8298,6 +8298,55 @@ fn image_bytes_hash(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Refusal reason for a fetched image payload, if the diff cannot display it.
+/// The bounds are checked before decoding so an oversized header never reaches
+/// the image loader or allocates a texture.
+fn image_side_refusal(ext: &str, dims: Option<(u32, u32)>) -> Option<String> {
+    let ext = ext.to_ascii_lowercase();
+    if ext != "png" {
+        let measured = dims
+            .map(|(width, height)| format!(" ({width}×{height} px)"))
+            .unwrap_or_default();
+        return Some(format!(
+            "{} rendering is unavailable: this build's image loader decodes PNG only.{measured}",
+            ext.to_ascii_uppercase()
+        ));
+    }
+    match dims {
+        None => Some(
+            "The PNG header could not be read; the image may be corrupt or incomplete."
+                .to_string(),
+        ),
+        Some((width, height))
+            if width == 0
+                || height == 0
+                || u64::from(width) * u64::from(height) > IMAGE_DIFF_MAX_PIXELS =>
+        {
+            Some(format!(
+                "The PNG is {width}×{height}; this view refuses to decode more than {} megapixels.",
+                IMAGE_DIFF_MAX_PIXELS / 1_000_000
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Human-readable dimension relation for the image-diff summary.
+fn image_dimension_relation(
+    left: Option<(u32, u32)>,
+    right: Option<(u32, u32)>,
+) -> Option<String> {
+    let (left, right) = left.zip(right)?;
+    if left == right {
+        Some("same dimensions".to_string())
+    } else {
+        Some(format!(
+            "dimensions differ ({}×{} vs {}×{})",
+            left.0, left.1, right.0, right.1
+        ))
+    }
+}
+
 /// Read image dimensions from the file header. This works for every listed
 /// format even when the build's image loader cannot decode it, so the pane can
 /// still report the size and an explicit unsupported message.
@@ -10410,6 +10459,20 @@ fn parse_folder_diff_spec(input: &str, side: &str) -> Result<FolderSpec, String>
     })
 }
 
+/// A folder cannot be pinned to a single file revision: `user-files` reports
+/// each path's head revision only, so the selector is refused instead of being
+/// silently ignored.
+fn folder_diff_revision_refusal(left: &FolderSpec, right: &FolderSpec) -> Option<String> {
+    if left.rev.is_none() && right.rev.is_none() {
+        return None;
+    }
+    let side = if left.rev.is_some() { "left" } else { "right" };
+    Some(format!(
+        "The {side} #revision selector cannot be applied to a folder: `user-files` reports \
+         head revisions only. Remove the #revision or compare individual files."
+    ))
+}
+
 fn folder_relative_path(path: &str, base: &str) -> String {
     let prefix = format!("{}/", base.trim_end_matches('/'));
     path.strip_prefix(&prefix).unwrap_or(path).to_string()
@@ -10419,6 +10482,165 @@ fn folder_relative_path(path: &str, base: &str) -> String {
 /// has no glyph for the Unicode arrow and painted a missing-glyph box.
 fn folder_move_pair_label(left: &str, right: &str) -> String {
     format!("{left} -> {right}")
+}
+
+/// Classify two bounded folder listings by their relative path. Pairing is
+/// deterministic: paths sort by name, a moved pair requires the same basename
+/// and revision, and each right-side row is consumed at most once.
+fn classify_folder_diff(
+    left_spec: &FolderSpec,
+    left_entries: &[FileEntry],
+    right_spec: &FolderSpec,
+    right_entries: &[FileEntry],
+) -> (Vec<FolderDiffRow>, FolderDiffCounts) {
+    let mut left_map: BTreeMap<String, FolderDiffSide> = BTreeMap::new();
+    for entry in left_entries {
+        let rel = folder_relative_path(&entry.depot, &left_spec.base);
+        left_map.insert(
+            rel.clone(),
+            FolderDiffSide {
+                path: entry.depot.clone(),
+                rel,
+                rev: entry.rev,
+                action: entry.action.clone(),
+            },
+        );
+    }
+    let mut right_map: BTreeMap<String, FolderDiffSide> = BTreeMap::new();
+    for entry in right_entries {
+        let rel = folder_relative_path(&entry.depot, &right_spec.base);
+        right_map.insert(
+            rel.clone(),
+            FolderDiffSide {
+                path: entry.depot.clone(),
+                rel,
+                rev: entry.rev,
+                action: entry.action.clone(),
+            },
+        );
+    }
+    let mut rows: Vec<FolderDiffRow> = Vec::new();
+    let mut unique_left: Vec<FolderDiffSide> = Vec::new();
+    let mut unique_right: Vec<FolderDiffSide> = Vec::new();
+    let keys: BTreeSet<String> = left_map
+        .keys()
+        .chain(right_map.keys())
+        .cloned()
+        .collect();
+    for rel in keys {
+        match (left_map.get(&rel), right_map.get(&rel)) {
+            (Some(left), Some(right)) => {
+                // A revision number identifies immutable content only within
+                // one depot path; see `folder_diff_notice` for the cross-root
+                // limitation.
+                let class = if left.rev == right.rev && left.action == right.action {
+                    FolderDiffClass::Identical
+                } else {
+                    FolderDiffClass::Changed
+                };
+                rows.push(FolderDiffRow {
+                    class,
+                    display: rel,
+                    left: Some(left.clone()),
+                    right: Some(right.clone()),
+                });
+            }
+            (Some(left), None) => unique_left.push(left.clone()),
+            (None, Some(right)) => unique_right.push(right.clone()),
+            (None, None) => {}
+        }
+    }
+    unique_left.sort_by(|a, b| a.rel.cmp(&b.rel));
+    unique_right.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let mut used_right: BTreeSet<String> = BTreeSet::new();
+    for left in unique_left {
+        let moved = unique_right.iter().find(|right| {
+            !used_right.contains(&right.rel)
+                && right.rel != left.rel
+                && right.rev == left.rev
+                && basename(&right.rel) == basename(&left.rel)
+        });
+        if let Some(right) = moved {
+            used_right.insert(right.rel.clone());
+            rows.push(FolderDiffRow {
+                class: FolderDiffClass::Moved,
+                display: folder_move_pair_label(&left.rel, &right.rel),
+                left: Some(left),
+                right: Some(right.clone()),
+            });
+        } else {
+            rows.push(FolderDiffRow {
+                class: FolderDiffClass::UniqueLeft,
+                display: left.rel.clone(),
+                left: Some(left),
+                right: None,
+            });
+        }
+    }
+    for right in unique_right {
+        if used_right.contains(&right.rel) {
+            continue;
+        }
+        rows.push(FolderDiffRow {
+            class: FolderDiffClass::UniqueRight,
+            display: right.rel.clone(),
+            left: None,
+            right: Some(right),
+        });
+    }
+    rows.sort_by(|a, b| a.display.cmp(&b.display));
+    let mut counts = FolderDiffCounts::default();
+    for row in &rows {
+        match row.class {
+            FolderDiffClass::Identical => counts.identical += 1,
+            FolderDiffClass::Changed => counts.changed += 1,
+            FolderDiffClass::UniqueLeft => counts.unique_left += 1,
+            FolderDiffClass::UniqueRight => counts.unique_right += 1,
+            FolderDiffClass::Moved => counts.moved += 1,
+        }
+    }
+    (rows, counts)
+}
+
+/// Build the single result notice. The cap warning comes first because the
+/// counts are incomplete; the cross-root clause separates revision identity
+/// from content equality when the core exposes no digest.
+fn folder_diff_notice(
+    counts: FolderDiffCounts,
+    left_truncated: bool,
+    right_truncated: bool,
+    label_query: bool,
+    cross_root: bool,
+) -> Option<String> {
+    if counts.total() == 0 {
+        return Some("Both folder queries returned no files.".to_string());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if left_truncated || right_truncated {
+        parts.push(format!(
+            "One or both queries were capped at {FOLDER_DIFF_MAX_RESULTS} files (or the \
+             capture limit); the classification and counts may be incomplete."
+        ));
+    }
+    if cross_root {
+        parts.push(
+            "Identical means the same revision number and action on both sides; `user-files` \
+             reports no content digest, so cross-folder content equality is not proven."
+                .to_string(),
+        );
+    }
+    if label_query {
+        parts.push(
+            "A label query returns every labelled file; the result was filtered to the \
+             requested folder on the client."
+                .to_string(),
+        );
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
 }
 
 /// Parse one side's `user-files` capture into bounded entries. Label queries
@@ -32101,35 +32323,18 @@ impl App {
         state.byte_len = byte_len;
         state.hash = hash;
         state.dims = dims;
-        state.error = None;
-        state.bytes = Some(Arc::from(bytes.into_boxed_slice()));
-        if ext != "png" {
-            state.bytes = None;
-            let measured = dims
-                .map(|(width, height)| format!(" ({width}×{height} px)"))
-                .unwrap_or_default();
-            state.error = Some(format!(
-                "{} rendering is unavailable: this build's image loader decodes PNG only.{measured}",
-                ext.to_ascii_uppercase()
-            ));
-        } else if dims.is_none() {
-            state.bytes = None;
-            state.error = Some(
-                "The PNG header could not be read; the image may be corrupt or incomplete."
-                    .to_string(),
-            );
-        } else if let Some((width, height)) = dims {
-            if width == 0
-                || height == 0
-                || u64::from(width) * u64::from(height) > IMAGE_DIFF_MAX_PIXELS
-            {
-                state.bytes = None;
-                state.error = Some(format!(
-                    "The PNG is {width}×{height}; this view refuses to decode more than {} megapixels.",
-                    IMAGE_DIFF_MAX_PIXELS / 1_000_000
-                ));
-            }
-        }
+        state.error = image_side_refusal(&ext, dims);
+        // Keep the measured bytes/hash/dims for the raw-byte summary, but drop
+        // the payload before the decoder whenever the side is unsupported.
+        state.bytes = if state.error.is_some() {
+            None
+        } else {
+            Some(Arc::from(bytes.into_boxed_slice()))
+        };
+        // A payload that replaces an earlier one must not leave its decoded
+        // image or GPU texture behind.
+        state.decoded = None;
+        state.texture = None;
         let decode_bytes = if state.error.is_none() {
             state.bytes.clone()
         } else {
@@ -32294,12 +32499,7 @@ impl App {
                     .size(11.0)
                     .color(theme_text_dim()),
             );
-            if let (Some((lw, lh)), Some((rw, rh))) = (left.dims, right.dims) {
-                let relation = if (lw, lh) == (rw, rh) {
-                    "same dimensions".to_string()
-                } else {
-                    format!("dimensions differ ({lw}×{lh} vs {rw}×{rh})")
-                };
+            if let Some(relation) = image_dimension_relation(left.dims, right.dims) {
                 ui.separator();
                 ui.label(RichText::new(relation).size(11.0).color(theme_text_dim()));
             }
@@ -32401,6 +32601,10 @@ impl App {
                 Some("Open a connection before comparing folders.".to_string());
             return;
         }
+        // A new attempt starts from an empty result set: a rejected path or an
+        // unsupported selector must not leave the previous run's rows and counts
+        // on screen as if they described the new input.
+        self.folder_diff.reset_run();
         let left = match parse_folder_diff_spec(&self.folder_diff.left_input, "left") {
             Ok(spec) => spec,
             Err(reason) => {
@@ -32415,15 +32619,10 @@ impl App {
                 return;
             }
         };
-        if left.rev.is_some() || right.rev.is_some() {
-            let side = if left.rev.is_some() { "left" } else { "right" };
-            self.folder_diff.error = Some(format!(
-                "The {side} #revision selector cannot be applied to a folder: `user-files` \
-                 reports head revisions only. Remove the #revision or compare individual files."
-            ));
+        if let Some(reason) = folder_diff_revision_refusal(&left, &right) {
+            self.folder_diff.error = Some(reason);
             return;
         }
-        self.folder_diff.reset_run();
         self.folder_diff.left_spec = Some(left);
         self.folder_diff.right_spec = Some(right);
         self.folder_diff.loading = true;
@@ -32598,135 +32797,22 @@ impl App {
         let Some(right_spec) = self.folder_diff.right_spec.clone() else {
             return;
         };
-        let mut left_map: BTreeMap<String, FolderDiffSide> = BTreeMap::new();
-        for entry in &self.folder_diff.left_entries {
-            let rel = folder_relative_path(&entry.depot, &left_spec.base);
-            left_map.insert(
-                rel.clone(),
-                FolderDiffSide {
-                    path: entry.depot.clone(),
-                    rel,
-                    rev: entry.rev,
-                    action: entry.action.clone(),
-                },
-            );
-        }
-        let mut right_map: BTreeMap<String, FolderDiffSide> = BTreeMap::new();
-        for entry in &self.folder_diff.right_entries {
-            let rel = folder_relative_path(&entry.depot, &right_spec.base);
-            right_map.insert(
-                rel.clone(),
-                FolderDiffSide {
-                    path: entry.depot.clone(),
-                    rel,
-                    rev: entry.rev,
-                    action: entry.action.clone(),
-                },
-            );
-        }
-        let mut rows: Vec<FolderDiffRow> = Vec::new();
-        let mut unique_left: Vec<FolderDiffSide> = Vec::new();
-        let mut unique_right: Vec<FolderDiffSide> = Vec::new();
-        let keys: BTreeSet<String> = left_map
-            .keys()
-            .chain(right_map.keys())
-            .cloned()
-            .collect();
-        for rel in keys {
-            match (left_map.get(&rel), right_map.get(&rel)) {
-                (Some(left), Some(right)) => {
-                    let class = if left.rev == right.rev && left.action == right.action {
-                        FolderDiffClass::Identical
-                    } else {
-                        FolderDiffClass::Changed
-                    };
-                    rows.push(FolderDiffRow {
-                        class,
-                        display: rel,
-                        left: Some(left.clone()),
-                        right: Some(right.clone()),
-                    });
-                }
-                (Some(left), None) => unique_left.push(left.clone()),
-                (None, Some(right)) => unique_right.push(right.clone()),
-                (None, None) => {}
-            }
-        }
-        unique_left.sort_by(|a, b| a.rel.cmp(&b.rel));
-        unique_right.sort_by(|a, b| a.rel.cmp(&b.rel));
-        let mut used_right: BTreeSet<String> = BTreeSet::new();
-        for left in unique_left {
-            let moved = unique_right.iter().find(|right| {
-                !used_right.contains(&right.rel)
-                    && right.rel != left.rel
-                    && right.rev == left.rev
-                    && basename(&right.rel) == basename(&left.rel)
-            });
-            if let Some(right) = moved {
-                used_right.insert(right.rel.clone());
-                rows.push(FolderDiffRow {
-                    class: FolderDiffClass::Moved,
-                    display: folder_move_pair_label(&left.rel, &right.rel),
-                    left: Some(left),
-                    right: Some(right.clone()),
-                });
-            } else {
-                rows.push(FolderDiffRow {
-                    class: FolderDiffClass::UniqueLeft,
-                    display: left.rel.clone(),
-                    left: Some(left),
-                    right: None,
-                });
-            }
-        }
-        for right in unique_right {
-            if used_right.contains(&right.rel) {
-                continue;
-            }
-            rows.push(FolderDiffRow {
-                class: FolderDiffClass::UniqueRight,
-                display: right.rel.clone(),
-                left: None,
-                right: Some(right),
-            });
-        }
-        rows.sort_by(|a, b| a.display.cmp(&b.display));
-        let mut counts = FolderDiffCounts::default();
-        for row in &rows {
-            match row.class {
-                FolderDiffClass::Identical => counts.identical += 1,
-                FolderDiffClass::Changed => counts.changed += 1,
-                FolderDiffClass::UniqueLeft => counts.unique_left += 1,
-                FolderDiffClass::UniqueRight => counts.unique_right += 1,
-                FolderDiffClass::Moved => counts.moved += 1,
-            }
-        }
+        let (rows, counts) = classify_folder_diff(
+            &left_spec,
+            &self.folder_diff.left_entries,
+            &right_spec,
+            &self.folder_diff.right_entries,
+        );
+        self.folder_diff.notice = folder_diff_notice(
+            counts,
+            self.folder_diff.left_truncated,
+            self.folder_diff.right_truncated,
+            left_spec.label.is_some() || right_spec.label.is_some(),
+            left_spec.base != right_spec.base,
+        );
         self.folder_diff.counts = counts;
         self.folder_diff.rows = rows;
         self.folder_diff.selected = None;
-        if counts.total() == 0 {
-            self.folder_diff.notice =
-                Some("Both folder queries returned no files.".to_string());
-        } else if self.folder_diff.left_truncated || self.folder_diff.right_truncated {
-            self.folder_diff.notice = Some(format!(
-                "One or both queries were capped at {FOLDER_DIFF_MAX_RESULTS} files (or the \
-                 capture limit); the classification and counts may be incomplete."
-            ));
-        } else if self.folder_diff.left_spec.as_ref().is_some_and(|spec| spec.label.is_some())
-            || self
-                .folder_diff
-                .right_spec
-                .as_ref()
-                .is_some_and(|spec| spec.label.is_some())
-        {
-            self.folder_diff.notice = Some(
-                "A label query returns every labelled file; the result was filtered to the \
-                 requested folder on the client."
-                    .to_string(),
-            );
-        } else {
-            self.folder_diff.notice = None;
-        }
     }
 
     fn folder_diff_visible(&self) -> Vec<usize> {
@@ -81403,11 +81489,460 @@ mod stream_graph_toolbar_tests {
 mod folder_diff_tests {
     use super::*;
 
+    fn entry(depot: &str, rev: u32, action: &str) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            rev,
+            change: 1,
+            action: action.to_string(),
+            kind: "text".to_string(),
+            locked: false,
+        }
+    }
+
+    fn folder(base: &str) -> FolderSpec {
+        FolderSpec {
+            pattern: format!("{base}/..."),
+            base: base.to_string(),
+            label: None,
+            rev: None,
+        }
+    }
+
+    fn row<'a>(rows: &'a [FolderDiffRow], needle: &str) -> &'a FolderDiffRow {
+        rows.iter()
+            .find(|row| row.display.contains(needle))
+            .unwrap_or_else(|| panic!("no row containing {needle:?}: {rows:?}"))
+    }
+
     #[test]
     fn moved_pair_labels_use_a_renderable_ascii_arrow() {
         let label = folder_move_pair_label("left/move.txt", "right/move.txt");
         assert_eq!(label, "left/move.txt -> right/move.txt");
         assert!(!label.contains('\u{2192}'));
+    }
+
+    #[test]
+    fn classification_covers_identical_changed_unique_and_moved_rows() {
+        let left = folder("//depot/a");
+        let right = folder("//depot/b");
+        let left_entries = vec![
+            entry("//depot/a/same.txt", 1, "add"),
+            entry("//depot/a/changed.txt", 1, "add"),
+            entry("//depot/a/left-only.txt", 1, "add"),
+            entry("//depot/a/old/move.txt", 1, "add"),
+        ];
+        let right_entries = vec![
+            entry("//depot/b/same.txt", 1, "add"),
+            entry("//depot/b/changed.txt", 2, "edit"),
+            entry("//depot/b/right-only.txt", 1, "add"),
+            entry("//depot/b/new/move.txt", 1, "move/add"),
+        ];
+
+        let (rows, counts) = classify_folder_diff(&left, &left_entries, &right, &right_entries);
+        assert_eq!(
+            counts,
+            FolderDiffCounts {
+                identical: 1,
+                changed: 1,
+                unique_left: 1,
+                unique_right: 1,
+                moved: 1,
+            }
+        );
+        assert_eq!(rows.len(), counts.total());
+        assert_eq!(row(&rows, "same.txt").class, FolderDiffClass::Identical);
+        assert_eq!(row(&rows, "changed.txt").class, FolderDiffClass::Changed);
+        assert_eq!(
+            row(&rows, "left-only.txt").class,
+            FolderDiffClass::UniqueLeft
+        );
+        assert_eq!(
+            row(&rows, "right-only.txt").class,
+            FolderDiffClass::UniqueRight
+        );
+        assert_eq!(
+            row(&rows, "move.txt").display,
+            "old/move.txt -> new/move.txt"
+        );
+        assert_eq!(row(&rows, "move.txt").class, FolderDiffClass::Moved);
+
+        let (again, _) = classify_folder_diff(&left, &left_entries, &right, &right_entries);
+        assert_eq!(
+            rows.iter().map(|row| &row.display).collect::<Vec<_>>(),
+            again.iter().map(|row| &row.display).collect::<Vec<_>>(),
+            "classification must be deterministic"
+        );
+    }
+
+    #[test]
+    fn moved_pairs_require_the_same_revision_and_basename() {
+        let left = folder("//depot/a");
+        let right = folder("//depot/b");
+        let (rows, counts) = classify_folder_diff(
+            &left,
+            &[entry("//depot/a/old/same.txt", 1, "add")],
+            &right,
+            &[entry("//depot/b/new/same.txt", 2, "edit")],
+        );
+        assert_eq!(counts.moved, 0);
+        assert_eq!(counts.unique_left, 1);
+        assert_eq!(counts.unique_right, 1);
+        assert!(rows.iter().all(|row| row.class != FolderDiffClass::Moved));
+
+        let (rows, counts) = classify_folder_diff(
+            &left,
+            &[entry("//depot/a/old/one.txt", 1, "add")],
+            &right,
+            &[entry("//depot/b/new/two.txt", 1, "add")],
+        );
+        assert_eq!(counts.moved, 0);
+        assert!(rows.iter().all(|row| row.class != FolderDiffClass::Moved));
+    }
+
+    #[test]
+    fn cross_root_identical_rows_are_revision_based_not_content_proof() {
+        let left = folder("//depot/left");
+        let right = folder("//depot/right");
+        let (rows, counts) = classify_folder_diff(
+            &left,
+            &[entry("//depot/left/shared.txt", 1, "add")],
+            &right,
+            &[entry("//depot/right/shared.txt", 1, "add")],
+        );
+        assert_eq!(counts.identical, 1);
+        assert_eq!(rows[0].class, FolderDiffClass::Identical);
+        assert_ne!(left.base, right.base);
+        let notice = folder_diff_notice(counts, false, false, false, true)
+            .expect("cross-root notice");
+        assert!(notice.contains("no content digest"), "{notice}");
+        assert!(notice.contains("not proven"), "{notice}");
+    }
+
+    #[test]
+    fn notice_combines_cap_cross_root_and_label_clauses() {
+        let counts = FolderDiffCounts {
+            identical: 1,
+            ..FolderDiffCounts::default()
+        };
+        let notice = folder_diff_notice(counts, true, false, true, true).expect("notice");
+        assert!(notice.contains("capped at 2000"), "{notice}");
+        assert!(notice.contains("no content digest"), "{notice}");
+        assert!(notice.contains("label query"), "{notice}");
+        assert_eq!(
+            folder_diff_notice(FolderDiffCounts::default(), false, false, false, false),
+            Some("Both folder queries returned no files.".to_string())
+        );
+        assert_eq!(
+            folder_diff_notice(counts, false, false, false, false),
+            None
+        );
+    }
+
+    fn capture_line(index: usize) -> String {
+        format!("//depot/main/f{index:04}.txt#1 - add change 1 (text)")
+    }
+
+    #[test]
+    fn folder_cap_classifies_two_thousand_entries_and_marks_the_overflow() {
+        let spec = folder("//depot/main");
+        let capture = (0..2001)
+            .map(capture_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (entries, truncated) = parse_folder_diff_entries(&capture, &spec, false);
+        assert_eq!(entries.len(), FOLDER_DIFF_MAX_RESULTS);
+        assert!(truncated);
+        assert_eq!(entries.first().map(|entry| entry.depot.as_str()), Some("//depot/main/f0000.txt"));
+        assert_eq!(entries.last().map(|entry| entry.depot.as_str()), Some("//depot/main/f1999.txt"));
+
+        let at_limit = (0..2000)
+            .map(capture_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (entries, truncated) = parse_folder_diff_entries(&at_limit, &spec, false);
+        assert_eq!(entries.len(), FOLDER_DIFF_MAX_RESULTS);
+        assert!(truncated, "an exactly-full page is still an unproven boundary");
+
+        let below = (0..1999)
+            .map(capture_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (entries, truncated) = parse_folder_diff_entries(&below, &spec, false);
+        assert_eq!(entries.len(), 1999);
+        assert!(!truncated);
+
+        let (entries, truncated) = parse_folder_diff_entries(&capture_line(0), &spec, true);
+        assert_eq!(entries.len(), 1);
+        assert!(truncated, "a truncated transport capture must stay explicit");
+    }
+
+    #[test]
+    fn label_entries_are_filtered_to_the_folder_before_the_cap() {
+        let mut spec = folder("//depot/tree");
+        spec.label = Some("L".to_string());
+        let mut lines: Vec<String> = (0..2500)
+            .map(|index| format!("//depot/other/f{index:04}.txt#1 - add change 1 (text)"))
+            .collect();
+        lines.extend(
+            (0..10)
+                .map(|index| format!("//depot/tree/keep/f{index:02}.txt#1 - add change 1 (text)")),
+        );
+        let capture = lines.join("\n");
+        let (entries, truncated) = parse_folder_diff_entries(&capture, &spec, false);
+        assert_eq!(entries.len(), 10);
+        assert!(!truncated);
+        assert!(entries
+            .iter()
+            .all(|entry| entry.depot.starts_with("//depot/tree/keep/")));
+    }
+
+    #[test]
+    fn a_rejected_run_clears_the_previous_classification() {
+        let guard = SettingsTestGuard::new("folder-diff-rejected-run");
+        let mut app = App::new(egui::Context::default(), None);
+        app.connected = true;
+        app.busy = None;
+        app.folder_diff.left_spec = Some(folder("//depot/old"));
+        app.folder_diff.right_spec = Some(folder("//depot/old"));
+        app.folder_diff.rows = vec![FolderDiffRow {
+            class: FolderDiffClass::Identical,
+            display: "stale.txt".to_string(),
+            left: None,
+            right: None,
+        }];
+        app.folder_diff.counts = FolderDiffCounts {
+            identical: 1,
+            ..FolderDiffCounts::default()
+        };
+        app.folder_diff.left_input = "//depot/tree/...#5".to_string();
+        app.folder_diff.right_input = "//depot/tree/...".to_string();
+        app.run_folder_diff();
+        assert!(app
+            .folder_diff
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("#revision")));
+        assert!(app.folder_diff.rows.is_empty(), "stale rows must be dropped");
+        assert_eq!(app.folder_diff.counts.total(), 0);
+        assert!(app.folder_diff.left_spec.is_none());
+
+        app.folder_diff.left_input = String::new();
+        app.folder_diff.error = None;
+        app.run_folder_diff();
+        assert!(app.folder_diff.error.as_deref().is_some_and(|error| !error.is_empty()));
+        assert!(app.folder_diff.rows.is_empty());
+        assert_eq!(app.folder_diff.counts.total(), 0);
+        drop(guard);
+    }
+
+    #[test]
+    fn folder_revision_selectors_are_refused_on_either_side() {
+        let left = parse_folder_diff_spec("//depot/main/...#5", "left").expect("left spec");
+        assert_eq!(left.rev, Some(5));
+        let right = folder("//depot/dev");
+        let reason = folder_diff_revision_refusal(&left, &right).expect("left refusal");
+        assert!(reason.contains("left #revision"), "{reason}");
+        assert!(reason.contains("head revisions only"), "{reason}");
+
+        let plain = folder("//depot/main");
+        let right_with_rev =
+            parse_folder_diff_spec("//depot/dev/...#2", "right").expect("right spec");
+        let reason = folder_diff_revision_refusal(&plain, &right_with_rev).expect("right refusal");
+        assert!(reason.contains("right #revision"), "{reason}");
+        assert_eq!(
+            folder_diff_revision_refusal(&plain, &right),
+            None,
+            "a plain folder pair needs no refusal"
+        );
+    }
+}
+
+#[cfg(test)]
+mod image_diff_tests {
+    use super::*;
+
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "forcecraft-image-{tag}-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ))
+    }
+
+    #[test]
+    fn dimensions_are_read_from_distinct_png_headers() {
+        let first = png_header(96, 64);
+        let second = png_header(120, 80);
+        assert_eq!(image_dimensions(&first, "png"), Some((96, 64)));
+        assert_eq!(image_dimensions(&second, "png"), Some((120, 80)));
+        assert_eq!(
+            image_dimension_relation(Some((96, 64)), Some((96, 64))).as_deref(),
+            Some("same dimensions")
+        );
+        let relation =
+            image_dimension_relation(Some((96, 64)), Some((120, 80))).expect("different dims");
+        assert!(relation.contains("dimensions differ"), "{relation}");
+        assert!(relation.contains("96×64"), "{relation}");
+        assert!(relation.contains("120×80"), "{relation}");
+        assert_eq!(image_dimension_relation(Some((96, 64)), None), None);
+    }
+
+    #[test]
+    fn pixel_cap_and_format_refusals_are_explicit() {
+        assert_eq!(
+            image_side_refusal("png", Some((4000, 4000))),
+            None,
+            "exactly 16 megapixels is allowed"
+        );
+        let reason = image_side_refusal("png", Some((4001, 4000))).expect("above cap");
+        assert!(reason.contains("16 megapixels"), "{reason}");
+        let reason = image_side_refusal("png", Some((5000, 4000))).expect("above cap");
+        assert!(reason.contains("5000×4000"), "{reason}");
+        let reason = image_side_refusal("png", Some((0, 64))).expect("zero width");
+        assert!(reason.contains("refuses to decode"), "{reason}");
+        let reason = image_side_refusal("png", None).expect("bad header");
+        assert!(reason.contains("header could not be read"), "{reason}");
+        let reason = image_side_refusal("jpg", Some((96, 64))).expect("unsupported");
+        assert!(reason.contains("PNG only"), "{reason}");
+        assert!(reason.contains("96×64"), "{reason}");
+    }
+
+    #[test]
+    fn byte_and_dimension_summaries_distinguish_identical_and_different_inputs() {
+        let same_left = ImageDiffSideState {
+            byte_len: 454,
+            hash: 7,
+            ..ImageDiffSideState::default()
+        };
+        let same_right = ImageDiffSideState {
+            byte_len: 454,
+            hash: 7,
+            ..ImageDiffSideState::default()
+        };
+        assert_eq!(
+            image_byte_relation(&same_left, &same_right),
+            "Raw bytes: identical (content hash)"
+        );
+
+        let different = ImageDiffSideState {
+            byte_len: 456,
+            hash: 9,
+            ..ImageDiffSideState::default()
+        };
+        assert!(image_byte_relation(&same_left, &different).contains("differ"));
+        assert!(image_byte_relation(&ImageDiffSideState::default(), &different)
+            .contains("not comparable"));
+    }
+
+    #[test]
+    fn same_revision_image_pair_is_refused_before_any_fetch() {
+        let guard = SettingsTestGuard::new("image-same-revision");
+        let mut app = App::new(egui::Context::default(), None);
+        app.diff.open = true;
+        app.diff.depot = "//depot/assets/logo.png".to_string();
+        app.diff.head = Some(2);
+        app.diff.selected = Some(2);
+        app.diff.left = DiffSide::Head;
+        app.diff.right = DiffSide::Selected;
+        app.begin_image_diff("png".to_string());
+        let left = &app.diff.image.left;
+        let right = &app.diff.image.right;
+        assert!(left
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Both sides are revision #2")));
+        assert!(right
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Both sides are revision #2")));
+        assert!(!left.loading && !right.loading);
+        assert!(left.bytes.is_none() && right.bytes.is_none());
+        assert!(app.diff.image.fetch_side.is_none());
+        drop(guard);
+    }
+
+    #[test]
+    fn a_failed_side_does_not_keep_a_payload_or_decoded_image() {
+        let guard = SettingsTestGuard::new("image-refusal");
+        let mut app = App::new(egui::Context::default(), None);
+        app.diff.image.left.ext = "png".to_string();
+        app.assign_image_bytes(ImageDiffSide::Left, png_header(5000, 4000));
+        let left = &app.diff.image.left;
+        assert!(left.error.as_deref().is_some_and(|error| error.contains("16 megapixels")));
+        assert!(left.bytes.is_none(), "an over-cap payload is released");
+        assert!(left.decoded.is_none(), "no decoder result may linger");
+        assert_eq!(left.dims, Some((5000, 4000)), "the measured size stays truthful");
+        drop(guard);
+    }
+
+    #[test]
+    fn fetch_failure_marks_the_side_unavailable_without_a_partial_payload() {
+        let guard = SettingsTestGuard::new("image-fetch-failure");
+        let mut app = App::new(egui::Context::default(), None);
+        app.diff.image.left.key = "//depot/a.png#1".to_string();
+        app.diff.image.left.loading = true;
+        app.diff.image.fetch_side = Some(ImageDiffSide::Left);
+        app.diff.image.fetch_key = "//depot/a.png#1".to_string();
+        app.diff.image.fetch_buf = vec![1, 2, 3];
+        app.diff.image.fetch_oversize = true;
+        app.finish_image_fetch(false);
+        let left = &app.diff.image.left;
+        assert!(!left.loading);
+        assert!(left
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("larger than")));
+        assert!(left.bytes.is_none());
+        assert!(left.decoded.is_none());
+        drop(guard);
+    }
+
+    #[test]
+    fn reset_pair_discards_stale_bytes_and_metadata() {
+        let mut state = ImageDiffState::default();
+        let generation = state.generation;
+        state.left.key = "old".to_string();
+        state.left.byte_len = 454;
+        state.left.hash = 7;
+        state.left.dims = Some((96, 64));
+        state.left.bytes = Some(Arc::from(vec![1, 2, 3, 4].into_boxed_slice()));
+        state.left.error = Some("stale".to_string());
+        state.reset_pair();
+        assert_eq!(state.generation, generation.wrapping_add(1));
+        assert!(state.left.key.is_empty());
+        assert_eq!(state.left.byte_len, 0);
+        assert_eq!(state.left.hash, 0);
+        assert_eq!(state.left.dims, None);
+        assert!(state.left.bytes.is_none());
+        assert!(state.left.decoded.is_none());
+        assert!(state.left.texture.is_none());
+        assert!(state.left.error.is_none());
+    }
+
+    #[test]
+    fn local_image_read_refuses_a_payload_above_the_limit() {
+        let path = temp_path("oversize");
+        std::fs::write(&path, b"123456789").expect("write fixture");
+        let path = path.display().to_string();
+        let error = read_local_image_bytes_with_limit(&path, 8).expect_err("over the limit");
+        assert!(error.contains("limit"), "{error}");
+        let bytes = read_local_image_bytes_with_limit(&path, 9).expect("at the limit");
+        assert_eq!(bytes.len(), 9);
+        let _ = std::fs::remove_file(&path);
     }
 }
 

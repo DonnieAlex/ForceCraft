@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 717 numbered records, contiguous 1–717, and every
+Index status (2026-12-06): 727 numbered records, contiguous 1–727, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
@@ -20,7 +20,8 @@ re-verification records 666–675; issue #290 added the theme re-verification
 records 676–685; issue #192 added the GUI accessibility records 686–695; issue
 #197 added the GUI MFA and charset records 696–705; issue #201 added the GUI
 thumbnail cache eviction records 706–715; issue #202 added the HTML tab
-sanitizer records 716–717.
+sanitizer records 716–717; issue #199 added the image and folder diff edge
+case records 718–727.
 
 ## Environment
 
@@ -1916,3 +1917,43 @@ documented subset and rendering behavior are unchanged. Residual: the
 sanitizer is tested at parser level, not with a fresh live GUI frame; the
 egui layout is covered only by the existing table test, and the warning
 strings are asserted in code rather than captured on screen.
+
+## GUI image and folder diff edge cases (issue #199, 2026-12-06)
+
+Live acceptance of the remaining P2-3 dimensions on a disposable ForceCraft
+server and workspace. The run used `//depot/shapes` for a 120x80 head revision
+against a 96x64 workspace copy, a 5000x4000 PNG for the 16-megapixel refusal,
+a mode-000 workspace image for the unreadable path, two labelled roots for the
+cross-root caveat, and the L1/L2/L3 tree for classification, missing sides,
+the 2,000-entry cap and a folder `#revision` refusal. Build hashes, the seed,
+server queries and per-frame observations are in
+[`live-image-folder-diff-edge-cases.txt`](live-image-folder-diff-edge-cases.txt).
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`718-image-diff-different-dimensions.png`](718-image-diff-different-dimensions.png) | #199 | Head #2 (120x80, 517 B) vs Workspace (96x64, 457 B): the relation line names both sizes as different and each side keeps its own fit scale. |
+| [`719-image-diff-pixel-cap-refusal.png`](719-image-diff-pixel-cap-refusal.png) | #199 | Both sides are 5000x4000; each is measured then refused above 16 megapixels, with no partial texture and "an image side is unavailable". |
+| [`720-image-diff-unreadable-workspace.png`](720-image-diff-unreadable-workspace.png) | #199 | The workspace PNG is mode 000; the right side reports the exact `Permission denied (os error 13)` path while the left side still loads. |
+| [`721-folder-diff-cross-root-caveat.png`](721-folder-diff-cross-root-caveat.png) | #199 | Two labelled roots pair x.txt at #1 add on both sides and classify Identical, with the notice that no content digest exists and cross-folder byte equality is not proven. |
+| [`722-folder-diff-classification.png`](722-folder-diff-classification.png) | #199 | L1 vs L2: Total 7 · Identical 1 · Changed 3 · Unique 2 (left 1 / right 1) · Moved 1; moved uses the ASCII `->` relation. |
+| [`723-folder-diff-moved-filter.png`](723-folder-diff-moved-filter.png) | #199 | The Moved (1) filter keeps only `left/move.txt -> right/move.txt` with both revision/action labels. |
+| [`724-folder-diff-unique-filter.png`](724-folder-diff-unique-filter.png) | #199 | The Unique (2) filter keeps `added/new.txt` (right only) and `removed/old.txt` (left only), each with a `(missing)` other side. |
+| [`725-folder-diff-no-difference.png`](725-folder-diff-no-difference.png) | #199 | L2 vs L2: Total 6 · Identical 6, all changed/unique/moved counts zero; the no-difference state is explicit. |
+| [`726-folder-diff-cap-notice.png`](726-folder-diff-cap-notice.png) | #199 | The 2,001-file L3 label yields Total 2000 and the cap/label notice; the 2,001st file is not claimed classified. |
+| [`727-folder-diff-revision-refused.png`](727-folder-diff-revision-refused.png) | #199 | A folder `#revision` is refused with the head-revisions-only reason; the counts stay zero and no previous rows remain. |
+
+The run fixed two real defects: a rejected folder run left the previous
+classification on screen (now reset before validation, covered by
+`folder_diff_tests::a_rejected_run_clears_the_previous_classification`), and
+cross-root `Identical` rows had no digest caveat (now appended whenever the
+folder bases differ, covered by
+`cross_root_identical_rows_are_revision_based_not_content_proof`). Image
+failure paths were also hardened to drop the payload/decoded image and stale
+state, with `image_diff_tests` covering the same-revision refusal, the pixel
+cap, unreadable local reads, the failed fetch and `reset_pair`.
+
+Residual: cross-root byte equality still needs a core digest; entries beyond
+the 2,000 cap are not classified; a folder `#revision` remains unsupported;
+only PNG pixels decode; the 2,000-row table at the saved 1180x1015 geometry
+did not finish a capture in this headless session (a fresh 1080x650 window
+rendered 726); and only X11/Xwayland was exercised.

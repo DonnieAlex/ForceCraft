@@ -1,0 +1,262 @@
+Image and folder diff edge cases (P2-3, issue #199)
+Date: 2026-12-06
+
+Build and environment
+---------------------
+Base commit: origin/master 8d1812a, branch issue/199-image-diff-edges,
+             worktree ../fc-wt-199.
+GUI: target/debug/forcecraft-gui, debug build from this tree after the fixes
+     below, SHA-256
+     1b02baba23385db6242900c30351d361754ce1ffb17647cfaebfaa60d268bd37.
+Server: target/debug/forcecraft, same tree, SHA-256
+        4d3d7dde7f0a3da28a06eee69b54ee06f54302ea0899ded10806778ce8d8744c,
+        FORCECRAFT_PORT=19399, FORCECRAFT_BIND=127.0.0.1,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-199/root,
+        FORCECRAFT_SUPERUSER=accept. Loopback only; disposable root.
+Client: target/debug/fcc, same tree, SHA-256
+        436b1552d0d85c0ff0b774d66e6486711bebecabaca364cd9e7b3070500584c0.
+Display: private kwin_wayland virtual output with Xwayland on :2,
+         1600x1000; the GUI client area was 1600x977.
+Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET under
+          /tmp/opencode/fc-199. No production server, real workspace, user
+          settings file or vendor asset was used.
+Capture: the built-in PPM acceptance hook captured each frame after the
+         folder queries or image reads finished. No frame was fabricated or
+         edited. The initial 718-725 frames use the 1180x1015 saved Folder
+         Diff geometry; 726-727 use a fresh 1080x650 geometry because the
+         earlier geometry did not complete a capture in this headless
+         session. The same L3/L3 query rendered normally with the smaller
+         window; the cause was not isolated and is recorded as a residual
+         below.
+
+Workspace and seed
+------------------
+accept-ws (user accept, root /tmp/opencode/fc-199/ws,
+view //depot/... //accept-ws/...).
+
+Change 1 "Folder diff label seed":
+  //depot/tree/same/a.txt          #1 add text
+  //depot/tree/changed/b.txt       #1 add text
+  //depot/tree/left/move.txt       #1 add text
+  //depot/tree/removed/old.txt     #1 add text
+  //depot/tree/assets/logo.png     #1 add binary (96x64)
+  //depot/tree/assets/huge.png     #1 add binary (5000x4000)
+Label L1 tagged the six head revisions above.
+
+Change 2 "Folder diff changed state":
+  changed/b.txt        edit #2
+  assets/logo.png      edit #2 (96x64, 456 B, different pixels)
+  assets/huge.png      edit #2 (5000x4000)
+  left/move.txt        move to right/move.txt (destination #1 move/add)
+  removed/old.txt      delete #2
+  added/new.txt        add #1
+Label L2 tagged only the six paths that still exist after change 2.
+
+Change 3 "Folder diff cap fixture" added 2,001 untracked text files under
+//depot/tree/many/. Label L3 tagged all 2,001.
+
+Change 4 "Cross root folder seed":
+  //depot/cross/left/x.txt   #1 add text "LEFT CONTENT"
+  //depot/cross/right/x.txt  #1 add text "RIGHT CONTENT"
+Label L4 tagged only cross/left/x.txt; label L5 tagged only
+cross/right/x.txt. Both files therefore pair at relative path x.txt with the
+same revision and action but unrelated content.
+
+Change 5 "Image dimension seed":
+  //depot/shapes/shape.png  #1 add binary (96x64)
+  //depot/shapes/same.png   #1 add binary (64x48)
+Change 6 "Image dimension change":
+  //depot/shapes/shape.png  #2 edit binary (120x80)
+The workspace copy of shape.png was set back to 96x64 after the sync so Head
+vs Workspace records different dimensions; same.png stays byte-identical to
+its head revision.
+
+Representative server checks
+----------------------------
+$ fcc files @L1
+  //depot/tree/assets/huge.png#1 - add change 1 (binary)
+  //depot/tree/assets/logo.png#1 - add change 1 (binary)
+  //depot/tree/changed/b.txt#1 - add change 1 (text)
+  //depot/tree/left/move.txt#1 - add change 1 (text)
+  //depot/tree/removed/old.txt#1 - add change 1 (text)
+  //depot/tree/same/a.txt#1 - add change 1 (text)
+$ fcc files @L2
+  //depot/tree/added/new.txt#1 - add change 2 (text)
+  //depot/tree/assets/huge.png#2 - edit change 2 (binary)
+  //depot/tree/assets/logo.png#2 - edit change 2 (binary)
+  //depot/tree/changed/b.txt#2 - edit change 2 (text)
+  //depot/tree/right/move.txt#1 - move/add change 2 (text)
+  //depot/tree/same/a.txt#1 - add change 1 (text)
+$ fcc files @L3 | wc -l
+  2001
+$ fcc files @L4
+  //depot/cross/left/x.txt#1 - add change 4 (text)
+$ fcc files @L5
+  //depot/cross/right/x.txt#1 - add change 4 (text)
+$ fcc files //depot/shapes/...
+  //depot/shapes/same.png#1 - add change 5 (binary)
+  //depot/shapes/shape.png#2 - edit change 6 (binary)
+$ fcc print -q //depot/shapes/shape.png#1 | wc -c   -> 457 (96x64)
+$ fcc print -q //depot/shapes/shape.png#2 | wc -c   -> 517 (120x80)
+$ fcc print -q //depot/shapes/same.png#1 | wc -c    -> 406 (64x48)
+$ fcc print -q //depot/tree/assets/logo.png#2 | wc -c -> 456 (96x64)
+$ fcc print -q //depot/tree/assets/huge.png#2 | wc -c -> 67705 (5000x4000)
+$ cat ws/cross/left/x.txt                            -> LEFT CONTENT
+$ cat ws/cross/right/x.txt                           -> RIGHT CONTENT
+
+Observed results
+----------------
+718-image-diff-different-dimensions.png
+  shapes/shape.png opened with Head Revision #2 on the left and Workspace on
+  the right. The summary reads "Left: Head Revision #2 · 120x80 px · 517 B"
+  and "Right: Workspace · 96x64 px · 457 B"; the relation line says
+  "Raw bytes: differ (517 B vs 457 B)  dimensions differ (120x80 vs 96x64)".
+  Side-by-side renders each image at its own fit scale without stretching
+  either one, and no panic or texture error appears.
+
+719-image-diff-pixel-cap-refusal.png
+  tree/assets/huge.png opened as Head Revision #2 vs Workspace (both
+  5000x4000, workspace synced to #2). Both sides are measured, then refused
+  before decoding: "The PNG is 5000x4000; this view refuses to decode more
+  than 16 megapixels." The canvas says an image side is unavailable and
+  paints no partial texture. Raw bytes still report the identical hash and
+  66.1 KiB size because the fetch and header measurement completed.
+
+720-image-diff-unreadable-workspace.png
+  The workspace copy of tree/assets/logo.png was made mode 000 and the diff
+  opened Head Revision #2 vs Workspace. The left side loads (96x64, 456 B);
+  the right side is explicitly unavailable with "Read
+  /tmp/opencode/fc-199/ws/tree/assets/logo.png: Permission denied (os error
+  13)". The relation line says the raw bytes are not comparable and no
+  stale image or spinner remains.
+
+721-folder-diff-cross-root-caveat.png
+  Folder Diff compares //depot/cross/left/...@L4 with
+  //depot/cross/right/...@L5. Both files pair at relative path x.txt with
+  #1 add on each side, so the row is Identical and the counts are Total 1 ·
+  Identical 1. The notice now states: "Identical means the same revision
+  number and action on both sides; `user-files` reports no content digest,
+  so cross-folder content equality is not proven." The two local files hold
+  different text, which is why the class is documented as version identity,
+  not a byte comparison.
+
+722-folder-diff-classification.png
+  Folder Diff compares //depot/tree/...@L1 with //depot/tree/...@L2 and
+  reports Total 7 · Identical 1 · Changed 3 · Unique 2 (left 1 / right 1) ·
+  Moved 1. Rows match the labels: same/a.txt Identical (#1 add -> #1 add);
+  changed/b.txt, assets/logo.png and assets/huge.png Changed; added/new.txt
+  Unique right (missing on the left); removed/old.txt Unique left (missing
+  on the right); left/move.txt -> right/move.txt Moved (#1 add -> #1
+  move/add) with the ASCII relation.
+
+723-folder-diff-moved-filter.png
+  The persisted Moved filter draws only the moved pair; header counts stay
+  visible and Moved (1) is selected. The row is left/move.txt ->
+  right/move.txt with its two revisions and action labels.
+
+724-folder-diff-unique-filter.png
+  The Unique (2) filter draws exactly the two unique rows: added/new.txt as
+  Unique right with "(missing)" on the left and removed/old.txt as Unique
+  left with "(missing)" on the right.
+
+725-folder-diff-no-difference.png
+  Both sides are //depot/tree/...@L2. The result is Total 6 · Identical 6 ·
+  Changed 0 · Unique 0 · Moved 0, each row showing the same revision and
+  action on both sides. A no-difference comparison is explicit rather than
+  an empty table.
+
+726-folder-diff-cap-notice.png
+  Both sides are //depot/tree/...@L3, a label with 2,001 files. The result
+  stops at Total 2000 · Identical 2000 and shows: "One or both queries were
+  capped at 2000 files (or the capture limit); the classification and counts
+  may be incomplete." It also names the client-side label filtering. The
+  2,001st file is not claimed as classified.
+
+727-folder-diff-revision-refused.png
+  The left input is //depot/tree/...#5 and the right input is
+  //depot/tree/...@L2. Run is refused with "The left #revision selector
+  cannot be applied to a folder: `user-files` reports head revisions only.
+  Remove the #revision or compare individual files." The counts are Total 0
+  and no rows are drawn; the previous run cannot remain on screen under a
+  new error.
+
+Defects found and fixed
+-----------------------
+1. A rejected folder run left the previous rows and counts visible.
+   `run_folder_diff` reset the result only after both specifications parsed,
+   so a missing path or a folder `#revision` produced an error beside a
+   stale classification. It now calls `reset_run` before validation.
+   `folder_diff_tests::a_rejected_run_clears_the_previous_classification`
+   stages an old row and asserts both the #revision refusal and an empty-left
+   refusal drop it.
+2. Cross-root Identical rows had no truthfulness caveat. `user-files`
+   exposes no content digest, and the same revision number on two different
+   roots does not prove equal bytes. `folder_diff_notice` now appends the
+   caveat whenever the two folder bases differ, and
+   `cross_root_identical_rows_are_revision_based_not_content_proof` locks
+   the wording to the class.
+3. The image failure paths are now explicit about discarded state:
+   `assign_image_bytes` drops the payload and any decoded image/texture when
+   the side is refused, and `ImageDiffState::reset_pair` is covered for stale
+   bytes, hash, dimensions and error. The live unreadable and over-cap
+   frames show no spinner, partial texture or stale image.
+
+Tests added
+-----------
+`folder_diff_tests`:
+  classification_covers_identical_changed_unique_and_moved_rows
+  moved_pairs_require_the_same_revision_and_basename
+  cross_root_identical_rows_are_revision_based_not_content_proof
+  notice_combines_cap_cross_root_and_label_clauses
+  folder_cap_classifies_two_thousand_entries_and_marks_the_overflow
+  label_entries_are_filtered_to_the_folder_before_the_cap
+  folder_revision_selectors_are_refused_on_either_side
+  a_rejected_run_clears_the_previous_classification
+  moved_pair_labels_use_a_renderable_ascii_arrow
+`image_diff_tests`:
+  dimensions_are_read_from_distinct_png_headers
+  pixel_cap_and_format_refusals_are_explicit
+  byte_and_dimension_summaries_distinguish_identical_and_different_inputs
+  same_revision_image_pair_is_refused_before_any_fetch
+  a_failed_side_does_not_keep_a_payload_or_decoded_image
+  fetch_failure_marks_the_side_unavailable_without_a_partial_payload
+  reset_pair_discards_stale_bytes_and_metadata
+  local_image_read_refuses_a_payload_above_the_limit
+
+Targeted checks
+---------------
+cargo test -p forcecraft-gui folder_diff
+  -> 9 passed, 0 failed.
+cargo test -p forcecraft-gui image_diff
+  -> 8 passed, 0 failed.
+cargo test -p forcecraft-gui
+  -> 297 passed, 0 failed, 0 ignored.
+cargo check -p forcecraft-gui
+  -> clean.
+./scripts/check-original-prose.sh
+  -> ok.
+scripts/check-evidence-index.sh
+  -> contiguous 1..727 with every file indexed on the combined tree.
+
+Residual notes
+--------------
+- The core exposes no content digest through `user-files`; cross-root rows
+  are classified by revision number and action only, and the UI now says so.
+  Proving byte equality across roots needs a digest from the core.
+- Only the first 2,000 accepted entries are classified. The notice names the
+  cap and the counts are not claimed complete; entries beyond it are not
+  inspected.
+- A folder `#revision` selector remains unsupported because `user-files`
+  reports head revisions only; the refusal is explicit.
+- Only PNG pixels decode in this build. JPG/JPEG, GIF, BMP and WebP headers
+  are measured but their pixels are not rendered; pixel-delta metrics need a
+  decoder plus core bytes.
+- With the saved 1180x1015 Folder Diff geometry, the 2,000-row L3 result did
+  not produce a capture in two attempts in this headless Xwayland session
+  (the process exited with SIGSEGV); the same query rendered and captured
+  with a fresh 1080x650 window (726). The cause was not isolated and this is
+  recorded as a residual, not claimed fixed. The folder table still
+  constructs one widget per visible row; a virtualized table remains the
+  follow-up if the large-window crash reproduces outside this session.
+- Only the X11/Xwayland backend was exercised. The unreadable case used a
+  local mode-000 file; a server-side unreadable revision was not available.
