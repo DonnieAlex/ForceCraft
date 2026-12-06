@@ -5,6 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
+Index status (2026-12-06, merged `f899043`): 597 numbered records, contiguous
+1–597, and every existing record stays named below. This refresh added no new
+evidence number.
+
 ## Environment
 
 - Server: `target/release/forcecraft` with
@@ -453,8 +457,9 @@ supervised acceptance run:
 - dismissal persistence across restarts (connection loss, timed refresh and
   reconnect are covered by the 2026-12-04 refresh/activity/error check).
 
-Statuses therefore remain `Implemented (live verification pending)` until each
-task’s own acceptance check is exercised and recorded.
+Most of these were covered by the later dated checks below; the individual
+sections name the residual `[PENDING]` items. No row here claims a check that
+was not run.
 
 ## Numbered evidence index
 
