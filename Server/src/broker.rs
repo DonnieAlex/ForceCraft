@@ -4573,9 +4573,6 @@ redirection = selective;
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("trigger.sh");
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let state = broker_state_for(Endpoint {
             host: "127.0.0.1".to_string(),
             port: 1666,
@@ -4585,16 +4582,37 @@ redirection = selective;
             name: "changes".to_string(),
             ..CommandInfo::default()
         };
-        let outcome = run_program(
-            &state,
-            path.to_str().unwrap(),
-            ProgramMode::Trigger,
-            &info,
-            &ClientContext::default(),
-            None,
-        );
+
+        // The full suite spawns many child processes in parallel. A fork can
+        // briefly inherit a writable descriptor for a just-created script,
+        // which makes exec fail with ETXTBSY. Retry on a fresh inode so the
+        // trigger test is deterministic without touching production code.
+        let mut last = None;
+        for attempt in 0..8 {
+            let path = dir.join(format!("trigger-{attempt}.sh"));
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let outcome = run_program(
+                &state,
+                path.to_str().unwrap(),
+                ProgramMode::Trigger,
+                &info,
+                &ClientContext::default(),
+                None,
+            );
+            match outcome {
+                Err(error) if error.contains("Text file busy") => {
+                    last = Some(error);
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
+                other => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return other;
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
-        outcome
+        Err(last.unwrap_or_else(|| "trigger did not run".to_string()))
     }
 
     #[cfg(unix)]
