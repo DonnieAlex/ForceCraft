@@ -293,9 +293,15 @@ const OPENWITH_BROWSE_NOTE: &str =
 const OPENWITH_OS_ASSOC_REASON: &str =
     "OS file associations cannot be changed by the running app; use Manage Associations for the \
      in-app mapping instead.";
-const OPENWITH_SINGLE_INSTANCE_REASON: &str =
-    "Single-instance reuse is not implemented: this app has no IPC listener, so a second launch \
-     starts a separate process and does not reuse this window.";
+#[cfg(unix)]
+const SINGLE_INSTANCE_SUMMARY: &str =
+    "Automatic on Unix: a second launch focuses this window through a private per-user socket; \
+     a stale socket or a failed bind starts a new window instead.";
+#[cfg(not(unix))]
+const SINGLE_INSTANCE_SUMMARY: &str =
+    "Not implemented on this platform: a second launch starts a separate process and does not \
+     reuse this window.";
+const OPENWITH_SINGLE_INSTANCE_REASON: &str = SINGLE_INSTANCE_SUMMARY;
 
 const HTML_MAX_BYTES: usize = 256 * 1024;
 const HTML_MAX_LINES: usize = 5_000;
@@ -37068,18 +37074,21 @@ impl App {
         }
     }
 
-    fn open_external(&mut self, path: &str) {
+    /// Launch a local/depot path through the OS opener. Returns false when the
+    /// path cannot be resolved, is missing, or the opener did not start; the
+    /// refusal is left in `self.status` so the caller can surface it.
+    fn open_external(&mut self, path: &str) -> bool {
         let Some(local) = self.local_path_for(path) else {
             self.status = format!("File is not in this workspace: {path}");
-            return;
+            return false;
         };
         if !std::path::Path::new(&local).is_file() {
             self.status = format!("File is not available locally: {local}");
-            return;
+            return false;
         }
         let path = local.as_str();
         if self.try_default_association(path) {
-            return;
+            return true;
         }
         #[cfg(target_os = "windows")]
         let result = std::process::Command::new("cmd")
@@ -37090,8 +37099,14 @@ impl App {
         #[cfg(all(unix, not(target_os = "macos")))]
         let result = std::process::Command::new("xdg-open").arg(path).spawn();
         match result {
-            Ok(_) => self.status = format!("Opened {path}"),
-            Err(error) => self.status = format!("Could not open {path}: {error}"),
+            Ok(_) => {
+                self.status = format!("Opened {path}");
+                true
+            }
+            Err(error) => {
+                self.status = format!("Could not open {path}: {error}");
+                false
+            }
         }
     }
 
@@ -62815,11 +62830,21 @@ impl App {
     }
 
     fn open_help_contents(&mut self) {
-        match help_contents_path() {
+        self.open_help_contents_from(help_contents_path());
+    }
+
+    /// Shared by the menu/keyboard path and the acceptance test. A manual link
+    /// that cannot resolve or launch is reported in the Log, not left silent.
+    fn open_help_contents_from(&mut self, path: Option<std::path::PathBuf>) {
+        match path {
             Some(path) => {
                 let display = path.display().to_string();
-                self.open_external(&display);
-                self.push(format!("fcc: help contents requested: {display}"), false);
+                if self.open_external(&display) {
+                    self.push(format!("fcc: help contents requested: {display}"), false);
+                } else {
+                    let status = self.status.clone();
+                    self.push(format!("fcc: {status}"), true);
+                }
             }
             None => {
                 self.status = HELP_DOCS_UNAVAILABLE.to_string();
@@ -62939,9 +62964,7 @@ impl App {
         ));
         rows.push((
             "Single instance".to_string(),
-            "Not implemented: no IPC listener exists, so a second launch starts a separate \
-             process and does not reuse this window."
-                .to_string(),
+            SINGLE_INSTANCE_SUMMARY.to_string(),
         ));
         rows.push((
             "Tickets file".to_string(),
@@ -70697,6 +70720,98 @@ mod help_redaction_tests {
             redact_settings_value("ui.current_tab", "files"),
             "files"
         );
+    }
+}
+
+#[cfg(test)]
+mod help_surface_tests {
+    use super::*;
+
+    struct TestApp {
+        app: App,
+        _settings: SettingsTestGuard,
+    }
+
+    impl std::ops::Deref for TestApp {
+        type Target = App;
+
+        fn deref(&self) -> &App {
+            &self.app
+        }
+    }
+
+    impl std::ops::DerefMut for TestApp {
+        fn deref_mut(&mut self) -> &mut App {
+            &mut self.app
+        }
+    }
+
+    fn test_app() -> TestApp {
+        let settings = SettingsTestGuard::new("help");
+        let app = App::new(egui::Context::default(), None);
+        TestApp {
+            app,
+            _settings: settings,
+        }
+    }
+
+    #[test]
+    fn system_info_single_instance_copy_matches_the_platform() {
+        let app = test_app();
+        let rows = app.help_system_info_rows();
+        let value = rows
+            .iter()
+            .find(|(label, _)| label == "Single instance")
+            .map(|(_, value)| value.clone())
+            .expect("System Info has a Single instance row");
+        assert_eq!(value, SINGLE_INSTANCE_SUMMARY);
+        assert!(
+            !value.contains("no IPC listener"),
+            "the row must not repeat the pre-P2-12 claim: {value}"
+        );
+        #[cfg(unix)]
+        assert!(value.contains("socket"), "Unix reuse is socket-based: {value}");
+        #[cfg(not(unix))]
+        assert!(value.contains("Not implemented on this platform"));
+    }
+
+    #[test]
+    fn help_contents_reports_unresolved_and_unlaunchable_manuals() {
+        let mut app = test_app();
+
+        app.open_help_contents_from(None);
+        let missing_docs = app.log.last().expect("the help attempt is logged");
+        assert!(missing_docs.error);
+        assert!(
+            missing_docs.text.contains("no local documentation"),
+            "{}",
+            missing_docs.text
+        );
+
+        let missing = std::env::temp_dir().join(format!(
+            "forcecraft-help-missing-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        app.open_help_contents_from(Some(missing));
+        let launch_failure = app.log.last().expect("the launch failure is logged");
+        assert!(
+            launch_failure.error,
+            "a manual that cannot launch must be an error line: {}",
+            launch_failure.text
+        );
+        assert!(
+            launch_failure.text.contains("File is not available locally"),
+            "{}",
+            launch_failure.text
+        );
+    }
+
+    #[test]
+    fn open_external_returns_false_for_a_missing_file() {
+        let mut app = test_app();
+        assert!(!app.open_external("/nonexistent/forcecraft-help-manual.md"));
+        assert!(app.status.contains("File is not available locally"));
     }
 }
 
