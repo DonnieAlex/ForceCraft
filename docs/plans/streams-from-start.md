@@ -1,6 +1,6 @@
 # Streams from the start — plan
 
-Issue: #21. Status: `[PENDING]` plan; S1–S3 are `[FIXED]` and the remaining
+Issue: #21. Status: `[PENDING]` plan; S1–S4 are `[FIXED]` and the remaining
 workstreams follow the ladder below.
 
 ## 1. Goal
@@ -16,9 +16,10 @@ the first-use defaults, not a stream-storage rewrite.
 - Stream depots and stream specs are stored and edited; `stream -o`/`-i`/`-d`,
   `streams`, `switch` and stream-generated client views exist.
 - Import/populate validation exists for stream paths.
-- Stream depots and mainlines (S1), child streams (S2) and stream-aware
-  workspace saves (S3) are implemented.
-- What remains is the guided GUI creation path and populate/import flow.
+- Stream depots and mainlines (S1), child streams (S2), stream-aware
+  workspace saves (S3) and depot/local-tree populate (S4) are implemented.
+- What remains is the guided GUI creation path, shared parity evidence, the
+  operator runbook and the fresh-server acceptance run.
 - A fresh workspace can be pointed at a stream from the client; the operator
   supplies the `Stream:` field and the client writes the generated view.
 
@@ -29,7 +30,7 @@ the first-use defaults, not a stream-storage rewrite.
 | S1 | Stream depot + first mainline stream creation | 3–5 d | — | `[FIXED]` |
 | S2 | Parent/child stream creation and validation | 2–4 d | S1 | `[FIXED]` |
 | S3 | Stream-aware workspace defaults and client view | 2–4 d | S1 | `[FIXED]` |
-| S4 | Populate/import an existing local tree | 3–5 d | S1, S2 | `[PENDING]` |
+| S4 | Populate/import an existing local tree | 3–5 d | S1, S2 | `[FIXED]` |
 | S5 | GUI stream creation/edit flow | 3–5 d | S1–S3 | `[PENDING]` |
 | S6 | CLI/GUI parity and evidence | 2–3 d | S1–S5 | `[PENDING]` |
 | S7 | Operator runbook and troubleshooting | 1–2 d | S1–S5 | `[PENDING]` |
@@ -68,10 +69,31 @@ the next save regenerates the view from that stream.
 
 ### S4 — populate/import
 
+Status: `[FIXED]` (issue #162, evidence EV-010 610–614).
+
 - Populate a new stream from an existing depot path or a local tree through the
   supported populate/import mechanics.
 - Report progress/errors without partial success.
 - Keep the first submitted change and stream history consistent.
+
+The server's `user-populate` handler accepts the depot-path form, a branch
+view, and the stream form (`-S stream`, optional `-P parent`, `-r` reverse,
+`-n` preview, `-m max`, `-f` for deleted sources, `-d` description). It builds
+the complete branch plan before touching metadata, rejects an existing target
+path or an unauthorized plan, and reports the file count and the submitted
+change. Archive bodies are published before the metadata commit; if any target
+cannot be written, every body already published for that plan is removed and
+no file or change record is stored. A concurrent writer is re-checked under the
+write lock and gets the same all-or-nothing treatment.
+
+A local tree is imported through the existing workspace mechanics: map the
+workspace to the stream, place the tree under the workspace root, `add` the
+files and `submit`. Tests exercise both that flow and the depot-path flow
+against a real stream depot, plus a missing source, a target collision and an
+archive-write failure. The live check recorded in EV-010 610–613 created a
+stream depot and mainline, imported two local files, previewed and populated a
+child, and confirmed that a missing source and a target collision left the
+change list and archive tree unchanged.
 
 ### S5 — GUI
 
@@ -124,8 +146,9 @@ the next save regenerates the view from that stream.
 
 - Stream path semantics are easy to get subtly wrong; validate once in a shared
   helper rather than in each handler.
-- Populate can partially copy a tree; the failure path must not leave a stream
-  that looks complete.
+- Populate can partially copy a tree. S4 publishes archive bodies before the
+  metadata commit and rolls them back on failure, so a failed copy leaves no
+  stream that looks complete.
 - The GUI must not claim stream copy/merge support that the server does not
   provide.
 

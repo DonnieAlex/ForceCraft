@@ -12716,14 +12716,27 @@ fn handle_client<S: ClientIo + Send>(
                 let (mut src_root, mut dst_root) = (String::new(), String::new());
                 if !target_stream.is_empty() {
                     let parent = {
-                        let st = state.write_ok();
-                        match st.streams.get(&target_stream) {
-                            Some(s) if s.parent.is_empty() || s.parent == "none" => None,
-                            Some(s) => Some(s.parent.clone()),
-                            None => None,
+                        let st = state.read_ok();
+                        let Some(record) = st.streams.get(&target_stream) else {
+                            drop(st);
+                            send_message_line(&mut stream, "855775267", "%type% '%name%' unknown - use '%command%' command to create it.", &[("type", "Stream"), ("name", &target_stream), ("command", "stream")])?;
+                            send_release(&mut stream)?;
+                            continue;
+                        };
+                        if !parent_arg.is_empty() && !st.streams.contains_key(&parent_arg) {
+                            drop(st);
+                            send_message_line(&mut stream, "855775267", "%type% '%name%' unknown - use '%command%' command to create it.", &[("type", "Stream"), ("name", &parent_arg), ("command", "stream")])?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        if !parent_arg.is_empty() {
+                            Some(parent_arg.clone())
+                        } else if record.parent.is_empty() || record.parent == "none" {
+                            None
+                        } else {
+                            Some(record.parent.clone())
                         }
                     };
-                    let parent = if parent_arg.is_empty() { parent } else { Some(parent_arg) };
                     let Some(parent) = parent else {
                         send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
                         send_release(&mut stream)?;
@@ -12789,12 +12802,13 @@ fn handle_client<S: ClientIo + Send>(
                     }
                 }
                 if plan.is_empty() {
-                    send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                    send_message_line(&mut stream, "805575335", "No files to populate.", &[])?;
                     send_release(&mut stream)?;
                     continue;
                 }
+                plan.sort_by(|a, b| a.0.cmp(&b.0));
                 let conflict = {
-                    let st = state.write_ok();
+                    let st = state.read_ok();
                     plan.iter().any(|(_, to, _, _)| st.files.contains_key(to))
                 };
                 if conflict {
@@ -12803,9 +12817,9 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 {
-                    let st = state.write_ok();
+                    let st = state.read_ok();
                     if !plan.iter().all(|(from, to, _, _)| {
-                        has_read_access(&st, &user, from) && has_open_access(&st, &user, to)
+                        has_read_access(&st, &user, from) && has_write_access(&st, &user, to)
                     }) {
                         drop(st);
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -12818,58 +12832,89 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                // Publish the archive mirror before touching metadata so a
+                // failure cannot leave a stream that lists files whose bodies
+                // were never written.
+                if publish_populate_archives(root, &plan).is_err() {
+                    send_message_line(&mut stream, "839061543", "Populate failed; no files were branched.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let now = unix_now();
-                let change = {
+                let commit = {
                     let mut st = state.write_ok();
-                    let n = st.next_change;
-                    st.next_change += 1;
-                    let mut names = Vec::new();
-                    for (_, to, data, ftype) in &plan {
-                        names.push(to.clone());
-                        st.files.insert(
-                            to.clone(),
-                            FileRecord {
-                                head_rev: 1,
-                                head_action: "branch".to_string(),
-                                head_type: ftype.clone(),
-                                head_time: now,
-                                head_change: n,
-                                head_mod_time: now,
-                                client_file: String::new(),
-                                content: data.content.clone(),
-                                content_id: data.content_id.clone(),
-                                content_size: data.content_size,
-                                content_digest: data.content_digest.clone(),
-                                revisions: vec![Revision {
-                                    rev: 1,
-                                    action: "branch".to_string(),
-                                    change: n,
-                                    time: now,
+                    let still_conflict = plan.iter().any(|(_, to, _, _)| st.files.contains_key(to));
+                    let still_allowed = plan.iter().all(|(from, to, _, _)| {
+                        has_read_access(&st, &user, from) && has_write_access(&st, &user, to)
+                    });
+                    if still_conflict || !still_allowed {
+                        Err(still_conflict)
+                    } else {
+                        let n = st.next_change;
+                        st.next_change += 1;
+                        let mut names = Vec::new();
+                        for (_, to, data, ftype) in &plan {
+                            names.push(to.clone());
+                            st.files.insert(
+                                to.clone(),
+                                FileRecord {
+                                    head_rev: 1,
+                                    head_action: "branch".to_string(),
+                                    head_type: ftype.clone(),
+                                    head_time: now,
+                                    head_change: n,
+                                    head_mod_time: now,
+                                    client_file: String::new(),
                                     content: data.content.clone(),
                                     content_id: data.content_id.clone(),
                                     content_size: data.content_size,
                                     content_digest: data.content_digest.clone(),
-                                }],
-                                history_lazy: false,
+                                    revisions: vec![Revision {
+                                        rev: 1,
+                                        action: "branch".to_string(),
+                                        change: n,
+                                        time: now,
+                                        content: data.content.clone(),
+                                        content_id: data.content_id.clone(),
+                                        content_size: data.content_size,
+                                        content_digest: data.content_digest.clone(),
+                                    }],
+                                    history_lazy: false,
+                                },
+                            );
+                        }
+                        st.changes.insert(
+                            n,
+                            ChangeRecord {
+                                number: n,
+                                user: user.clone(),
+                                client: client.clone(),
+                                time: now,
+                                description: desc.clone(),
+                                files: names,
+                                status: "submitted".to_string(),
+                                shelved: Vec::new(),
+                                unsubmitted: false,
                             },
                         );
-                        let _ = write_archive_snapshot(root, to, data);
+                        Ok(n)
                     }
-                    st.changes.insert(
-                        n,
-                        ChangeRecord {
-                            number: n,
-                            user: user.clone(),
-                            client: client.clone(),
-                            time: now,
-                            description: desc.clone(),
-                            files: names,
-                            status: "submitted".to_string(),
-                            shelved: Vec::new(),
-                            unsubmitted: false,
-                        },
-                    );
-                    n
+                };
+                let change = match commit {
+                    Ok(n) => n,
+                    Err(conflict) => {
+                        for (_, to, _, _) in &plan {
+                            remove_archive_snapshot(root, to);
+                        }
+                        let (code, text) = if conflict {
+                            ("805575334", "Can't populate target path when files already exist.")
+                        } else {
+                            ("805705769", "You don't have permission for this operation.")
+                        };
+                        send_message_line(&mut stream, code, text, &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                 };
                 send_message_line(
                     &mut stream,
@@ -19051,6 +19096,34 @@ fn write_archive_snapshot(root: &str, depot: &str, snapshot: &ContentSnapshot) -
     }
 }
 
+/// Remove one archive mirror file. Used to undo a partly published populate
+/// plan so a failed tree copy leaves no target tree behind.
+fn remove_archive_snapshot(root: &str, depot: &str) {
+    if let Some(rel) = safe_rel_path(depot) {
+        let _ = std::fs::remove_file(format!("{}/archive/{}", root, rel));
+    }
+}
+
+/// Publish the archive mirror for a populate plan before the metadata commit.
+/// If any target cannot be written, every file this call already published is
+/// removed and the error is returned; the caller must not mutate state.
+fn publish_populate_archives(
+    root: &str,
+    plan: &[(String, String, ContentSnapshot, String)],
+) -> std::io::Result<()> {
+    let mut written: Vec<&str> = Vec::new();
+    for (_, to, data, _) in plan {
+        if let Err(error) = write_archive_snapshot(root, to, data) {
+            for depot in written.iter().rev() {
+                remove_archive_snapshot(root, depot);
+            }
+            return Err(error);
+        }
+        written.push(to);
+    }
+    Ok(())
+}
+
 fn write_archive_record(
     root: &str,
     depot: &str,
@@ -23852,6 +23925,373 @@ mod stream_creation_tests {
             "Edited by alice."
         );
         drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn seed_source_file(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        depot: &str,
+        body: &[u8],
+        action: &str,
+    ) {
+        let root_s = root.to_string_lossy().into_owned();
+        let content_id = write_blob(&root_s, body).unwrap();
+        let digest = md5_hex(body);
+        let now = unix_now();
+        state.write_ok().files.insert(
+            depot.to_string(),
+            FileRecord {
+                head_rev: 1,
+                head_action: action.to_string(),
+                head_type: "text".to_string(),
+                head_time: now,
+                head_change: 1,
+                head_mod_time: now,
+                content: body.to_vec(),
+                content_id: content_id.clone(),
+                content_size: body.len() as u64,
+                content_digest: digest.clone(),
+                revisions: vec![Revision {
+                    rev: 1,
+                    action: action.to_string(),
+                    change: 1,
+                    time: now,
+                    content: body.to_vec(),
+                    content_id,
+                    content_size: body.len() as u64,
+                    content_digest: digest,
+                }],
+                history_lazy: false,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn cwd_args(func: &str, cwd: &str, args: &[&str]) -> Message {
+        let mut message = request(func, "alice", "wsa");
+        message.put("cwd", cwd);
+        for arg in args {
+            message.put("", *arg);
+        }
+        message
+    }
+
+    fn archive_path(root: &std::path::Path, depot: &str) -> std::path::PathBuf {
+        root.join("archive")
+            .join(depot.trim_start_matches("//"))
+    }
+
+    #[test]
+    fn populate_from_a_depot_path_branches_the_tree_into_a_stream() {
+        let root = scratch("populate-depot");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        seed_source_file(&root, &state, "//depot/legacy/a.txt", b"one", "add");
+        seed_source_file(&root, &state, "//depot/legacy/docs/b.md", b"two", "edit");
+        seed_source_file(&root, &state, "//depot/legacy/gone.txt", b"gone", "delete");
+        seed_source_file(&root, &state, "//depot/elsewhere/c.txt", b"three", "add");
+        let before = state.read_ok().next_change;
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args(
+                "user-populate",
+                &[
+                    "-d",
+                    "Import legacy tree.",
+                    "//depot/legacy/...",
+                    "//proj/main/...",
+                ],
+            )],
+        );
+        assert!(has_fmt(&frames, "files branched"), "{frames:#?}");
+        assert!(has_field(&frames, "fileCount", "2"), "{frames:#?}");
+
+        let st = state.read_ok();
+        let a = st.files.get("//proj/main/a.txt").expect("branched file");
+        assert_eq!(a.head_action, "branch");
+        assert_eq!(a.head_rev, 1);
+        assert_eq!(a.head_type, "text");
+        assert_eq!(a.content_digest, md5_hex(b"one"));
+        let b = st.files.get("//proj/main/docs/b.md").expect("nested branch");
+        assert_eq!(b.content_digest, md5_hex(b"two"));
+        assert!(!st.files.contains_key("//proj/main/gone.txt"));
+        assert!(!st.files.contains_key("//proj/elsewhere/c.txt"));
+
+        let change = st.changes.get(&before).expect("populate change");
+        assert_eq!(change.description, "Import legacy tree.");
+        assert_eq!(change.status, "submitted");
+        assert_eq!(change.files.len(), 2);
+        assert_eq!(st.next_change, before + 1);
+        drop(st);
+
+        assert_eq!(
+            std::fs::read(archive_path(&root, "//proj/main/a.txt")).unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            std::fs::read(archive_path(&root, "//proj/main/docs/b.md")).unwrap(),
+            b"two"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn populate_reverse_branches_the_parent_into_a_new_child_window() {
+        let root = scratch("populate-child");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        seed_source_file(&root, &state, "//proj/main/a.txt", b"alpha", "add");
+        seed_source_file(&root, &state, "//proj/main/dir/b.txt", b"beta", "add");
+        let before = state.read_ok().next_change;
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args(
+                "user-populate",
+                &["-r", "-S", "//proj/dev", "-d", "From main."],
+            )],
+        );
+        assert!(has_fmt(&frames, "files branched"), "{frames:#?}");
+        assert!(has_field(&frames, "fileCount", "2"), "{frames:#?}");
+
+        let st = state.read_ok();
+        assert_eq!(
+            st.files
+                .get("//proj/dev/a.txt")
+                .expect("child branch")
+                .head_action,
+            "branch"
+        );
+        assert_eq!(
+            st.files
+                .get("//proj/dev/dir/b.txt")
+                .expect("nested child branch")
+                .content_digest,
+            md5_hex(b"beta")
+        );
+        assert_eq!(
+            st.files.get("//proj/main/a.txt").expect("parent kept").head_action,
+            "add"
+        );
+        assert_eq!(st.changes.get(&before).unwrap().description, "From main.");
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn populate_missing_source_reports_without_mutating() {
+        let root = scratch("populate-missing");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let before = {
+            let st = state.read_ok();
+            (st.files.len(), st.changes.len(), st.next_change)
+        };
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args(
+                "user-populate",
+                &["//depot/absent/...", "//proj/main/..."],
+            )],
+        );
+        assert!(has_fmt(&frames, "No files to populate."), "{frames:#?}");
+
+        let st = state.read_ok();
+        assert_eq!(
+            (st.files.len(), st.changes.len(), st.next_change),
+            before
+        );
+        assert!(st
+            .files
+            .keys()
+            .all(|path| !path.starts_with("//proj/main/")));
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn populate_conflict_leaves_no_partial_stream_or_archive() {
+        let root = scratch("populate-conflict");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        seed_source_file(&root, &state, "//depot/legacy/a.txt", b"one", "add");
+        seed_source_file(&root, &state, "//depot/legacy/b.txt", b"two", "add");
+        seed_source_file(&root, &state, "//depot/legacy/c.txt", b"three", "add");
+        seed_source_file(&root, &state, "//proj/main/b.txt", b"keep", "add");
+        let before = {
+            let st = state.read_ok();
+            (st.changes.len(), st.next_change)
+        };
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args(
+                "user-populate",
+                &["//depot/legacy/...", "//proj/main/..."],
+            )],
+        );
+        assert!(
+            has_fmt(&frames, "Can't populate target path when files already exist."),
+            "{frames:#?}"
+        );
+
+        let st = state.read_ok();
+        assert!(!st.files.contains_key("//proj/main/a.txt"));
+        assert!(!st.files.contains_key("//proj/main/c.txt"));
+        assert_eq!(st.files.get("//proj/main/b.txt").unwrap().content_digest, md5_hex(b"keep"));
+        assert_eq!((st.changes.len(), st.next_change), before);
+        drop(st);
+
+        assert!(!archive_path(&root, "//proj/main/a.txt").exists());
+        assert!(!archive_path(&root, "//proj/main/c.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn populate_archive_failure_rolls_back_every_published_file() {
+        let root = scratch("populate-archive-failure");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        seed_source_file(&root, &state, "//depot/legacy/a.txt", b"one", "add");
+        // A path component the archive mirror must reject: the first file is
+        // published, the second fails, and the whole plan has to roll back.
+        seed_source_file(
+            &root,
+            &state,
+            "//depot/legacy/bad/../x.txt",
+            b"two",
+            "add",
+        );
+        let before = {
+            let st = state.read_ok();
+            (st.files.len(), st.changes.len(), st.next_change)
+        };
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args(
+                "user-populate",
+                &["//depot/legacy/...", "//proj/main/..."],
+            )],
+        );
+        assert!(
+            has_fmt(&frames, "Populate failed; no files were branched."),
+            "{frames:#?}"
+        );
+
+        let st = state.read_ok();
+        assert_eq!(
+            (st.files.len(), st.changes.len(), st.next_change),
+            before
+        );
+        assert!(!st.files.contains_key("//proj/main/a.txt"));
+        drop(st);
+        assert!(!archive_path(&root, "//proj/main/a.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_tree_import_adds_and_submits_into_a_stream() {
+        let root = scratch("import-local");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        let local = workspace.join("src/hello.txt");
+        std::fs::write(&local, b"hello from disk\n").unwrap();
+        let workspace_s = workspace.to_string_lossy().into_owned();
+        let local_s = local.to_string_lossy().into_owned();
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        state.write_ok().clients.insert(
+            "wsa".to_string(),
+            format!(
+                "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{workspace_s}\n\nView:\n\t//proj/main/... //wsa/...\n"
+            ),
+        );
+
+        let mut open = Message::new();
+        open.put("func", "dm-OpenFile")
+            .put("path", local_s.as_str())
+            .put("user", "alice")
+            .put("client", "wsa");
+        let mut lbr_open = Message::new();
+        lbr_open
+            .put("func", "dm-LbrOpen")
+            .put("path", local_s.as_str())
+            .put("user", "alice")
+            .put("client", "wsa");
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "submit")
+            .put("data", "hello from disk\n");
+        let mut submitted = Message::new();
+        submitted
+            .put("func", "dm-SubmitFile")
+            .put("handle", "submit");
+        let mut commit = Message::new();
+        commit
+            .put("func", "dm-CommitSubmit")
+            .put("path", local_s.as_str())
+            .put("user", "alice")
+            .put("client", "wsa");
+
+        run(
+            &root,
+            &state,
+            &[
+                cwd_args("user-add", &workspace_s, &[local_s.as_str()]),
+                open,
+                cwd_args("user-submit", &workspace_s, &["-d", "Import local tree."]),
+                lbr_open,
+                write,
+                submitted,
+                commit,
+            ],
+        );
+
+        let st = state.read_ok();
+        let record = st
+            .files
+            .get("//proj/main/src/hello.txt")
+            .expect("imported stream file");
+        assert_eq!(record.head_rev, 1);
+        assert_eq!(record.head_action, "add");
+        assert_eq!(record.content_digest, md5_hex(b"hello from disk\n"));
+        let change = st
+            .changes
+            .values()
+            .find(|change| change.description == "Import local tree.")
+            .expect("import change");
+        assert_eq!(change.status, "submitted");
+        assert_eq!(change.files, vec!["//proj/main/src/hello.txt".to_string()]);
+        drop(st);
+
+        assert_eq!(
+            std::fs::read(archive_path(&root, "//proj/main/src/hello.txt")).unwrap(),
+            b"hello from disk\n"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

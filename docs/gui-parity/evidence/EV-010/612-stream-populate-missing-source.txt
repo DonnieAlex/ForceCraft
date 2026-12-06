@@ -1,0 +1,21 @@
+ForceCraft stream populate/import live check (issue #162, S4)
+Date: 2026-12-06
+Server: target/debug/forcecraft (branch issue/162-stream-populate)
+Client: target/debug/fcc
+Server root: /tmp/opencode/fc-s4-162/root
+Port: 127.0.0.1:18762
+Workspace root: /tmp/opencode/fc-s4-162/ws-main
+
+The changes list is recorded before and after a populate from a depot path
+with no files. The command reports No files to populate, exits 1, and stores no
+change; the list is unchanged.
+
+== changes before missing source ==
+Change 4 on 2026/12/06 by alice@ws-main 'From main.'
+Change 2 on 2026/12/06 by alice@ws-main 'Import local tree.'
+== missing source ==
+No files to populate.
+missing-source-exit=1
+== changes after missing source ==
+Change 4 on 2026/12/06 by alice@ws-main 'From main.'
+Change 2 on 2026/12/06 by alice@ws-main 'Import local tree.'

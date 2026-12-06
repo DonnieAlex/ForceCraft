@@ -1,0 +1,51 @@
+ForceCraft stream populate/import live check (issue #162, S4)
+Date: 2026-12-06
+Server: target/debug/forcecraft (branch issue/162-stream-populate)
+Client: target/debug/fcc
+Server root: /tmp/opencode/fc-s4-162/root
+Port: 127.0.0.1:18762
+Workspace root: /tmp/opencode/fc-s4-162/ws-main
+
+A stream depot and mainline were created on an empty root. The local
+tree was copied into a workspace mapped to //streams/main, opened with add and
+submitted through the normal workspace protocol, then read back with files and
+print.
+
+== info ==
+User name: alice
+Client name: ws-main
+Client host: almalinux-pc
+Client unknown.
+Current directory: /home/alessio/OpenCodeProjects/p4d
+Peer address: 127.0.0.1:43700
+Client address: 127.0.0.1
+Server address: 127.0.0.1:18762
+Server root: /tmp/opencode/fc-s4-162/root
+== create stream depot ==
+Depot streams saved.
+== streams ==
+Stream //streams/main mainline none 'main'
+== workspace for mainline ==
+Client ws-main saved.
+Client:	ws-main
+Root:	/tmp/opencode/fc-s4-162/ws-main
+Stream:	//streams/main
+View:
+	//streams/main/... //ws-main/...
+== local import: add ==
+//streams/main/a.txt#1 - opened for add
+//streams/main/docs/b.md#1 - opened for add
+== local import: submit ==
+Submitting change 2.
+Locking 2 files ...
+add //streams/main/docs/b.md#1
+add //streams/main/a.txt#1
+Change 2 submitted.
+== mainline files ==
+//streams/main/a.txt#1 - add change 2 (text)
+//streams/main/docs/b.md#1 - add change 2 (text)
+== mainline print ==
+//streams/main/a.txt#1 - add change 2 (text)
+imported alpha
+//streams/main/docs/b.md#1 - add change 2 (text)
+imported beta

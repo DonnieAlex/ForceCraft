@@ -135,6 +135,30 @@ EOF
 fcc client -o stream-ws    # View maps //streams/main/... and Stream is retained
 ```
 
+## Populate and import a stream
+
+A new child stream can copy the parent's files without a workspace checkout:
+
+```sh
+fcc populate -n -r -S //streams/dev              # preview the file count
+fcc populate -r -S //streams/dev -d "From main." # branch parent files into dev
+```
+
+The stream form reads `-S` as the stream and copies to its parent by default;
+`-r` reverses the direction so the parent fills the new child. `-P` selects a
+different parent, `-m` limits a sparse copy, `-f` keeps deleted source files,
+and `-n` reports the plan without storing a change. The depot-path form uses
+the same mechanics:
+
+```sh
+fcc populate //depot/legacy/... //streams/main/... -d "Import legacy tree."
+```
+
+A stream is filled from a local directory through the normal workspace flow:
+save a workspace with that stream, copy the tree under the workspace root, then
+`add` and `submit`. The server stores the resulting revisions in the stream and
+archives the bodies before reporting the change.
+
 ## Workspace scan: status, reconcile, clean
 
 `status`, `reconcile`, and `clean` scan the client root and compare it with the

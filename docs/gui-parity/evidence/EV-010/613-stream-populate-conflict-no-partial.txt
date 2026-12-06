@@ -1,0 +1,46 @@
+ForceCraft stream populate/import live check (issue #162, S4)
+Date: 2026-12-06
+Server: target/debug/forcecraft (branch issue/162-stream-populate)
+Client: target/debug/fcc
+Server root: /tmp/opencode/fc-s4-162/root
+Port: 127.0.0.1:18762
+Workspace root: /tmp/opencode/fc-s4-162/ws-main
+
+//streams/conflict was populated with -m 1 so one target file already
+existed. A second full populate reports the conflict and exits 1. The changes
+list and the archive tree show only the first sparse file: no partial target
+tree and no new change were left behind.
+
+== conflict child ==
+Stream //streams/conflict saved.
+-- changes before conflict --
+Change 4 on 2026/12/06 by alice@ws-main 'From main.'
+Change 2 on 2026/12/06 by alice@ws-main 'Import local tree.'
+-- first sparse populate --
+1 files branched (change 6).
+-- changes after sparse populate --
+Change 6 on 2026/12/06 by alice@ws-main 'First file only.'
+Change 4 on 2026/12/06 by alice@ws-main 'From main.'
+Change 2 on 2026/12/06 by alice@ws-main 'Import local tree.'
+-- full populate (must fail, no partial tree) --
+Can't populate target path when files already exist.
+conflict-exit=1
+-- changes after conflict --
+Change 6 on 2026/12/06 by alice@ws-main 'First file only.'
+Change 4 on 2026/12/06 by alice@ws-main 'From main.'
+Change 2 on 2026/12/06 by alice@ws-main 'Import local tree.'
+-- archive tree --
+archive/streams/conflict/docs/b.md
+archive/streams/dev/a.txt
+archive/streams/dev/docs/b.md
+archive/streams/main/a.txt
+archive/streams/main/docs/b.md
+== stream specs ==
+Stream:	//streams/main
+Name:	main
+Parent:	none
+Type:	mainline
+Stream:	//streams/dev
+Name:	dev
+Parent:	//streams/main
+Type:	development
