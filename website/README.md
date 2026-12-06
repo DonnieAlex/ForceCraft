@@ -1,5 +1,10 @@
 # ForceCraft website mockup
 
+> **DO NOT MERGE.** This is a preview-only mockup on the `site/mockup` branch,
+> tracked by a draft pull request. The Pages workflow is manual-dispatch only;
+> no deployment happens from a push. Do not merge or enable Pages until the
+> repository is ready to publish the site.
+
 A static, dependency-free site for the project, designed for GitHub Pages.
 It is a mockup: it lives on the `site/mockup` branch and is **not** part of
 `master` yet.
@@ -95,13 +100,16 @@ without writing; `--output PATH` writes somewhere else.
 
 ## GitHub Pages
 
-The branch also adds `.github/workflows/pages.yml`. Once the site is merged to
-the default branch, the workflow publishes `website/` through the GitHub Pages
-Actions flow:
+The branch also adds `.github/workflows/pages.yml`. It is deliberately
+**`workflow_dispatch` only**: a push cannot deploy, even after the branch is
+merged. Publishing is a manual decision.
+
+When the project is ready:
 
 1. Repository **Settings → Pages → Build and deployment**.
 2. Set **Source** to **GitHub Actions**.
-3. Run the `Deploy website` workflow, or push a change under `website/`.
+3. Run the `Deploy website` workflow manually.
+4. Only then consider adding a `push` trigger.
 
 The expected URL is `https://donniealex.github.io/ForceCraft/`.
 

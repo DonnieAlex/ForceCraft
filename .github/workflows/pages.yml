@@ -1,11 +1,8 @@
 name: Deploy website
 
+# Manual only while the website is a preview mockup.
+# DO NOT add a push trigger until the repository is ready to publish the site.
 on:
-  push:
-    branches: [master]
-    paths:
-      - "website/**"
-      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
