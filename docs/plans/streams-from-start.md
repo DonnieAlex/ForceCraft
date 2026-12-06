@@ -1,6 +1,7 @@
 # Streams from the start — plan
 
-Issue: #21. Status: `[PENDING]` plan; implementation follows the ladder below.
+Issue: #21. Status: `[PENDING]` plan; S1–S3 are `[FIXED]` and the remaining
+workstreams follow the ladder below.
 
 ## 1. Goal
 
@@ -15,24 +16,24 @@ the first-use defaults, not a stream-storage rewrite.
 - Stream depots and stream specs are stored and edited; `stream -o`/`-i`/`-d`,
   `streams`, `switch` and stream-generated client views exist.
 - Import/populate validation exists for stream paths.
-- What is missing is the guided creation path: the first mainline stream, a
-  depot and stream created together, parent/child defaults, a workspace whose
-  view is generated from the stream, and a GUI surface for the same flow.
-- A fresh workspace can still be pointed at a stream, but the operator has to
-  create and edit each spec manually and choose a valid stream path.
+- Stream depots and mainlines (S1), child streams (S2) and stream-aware
+  workspace saves (S3) are implemented.
+- What remains is the guided GUI creation path and populate/import flow.
+- A fresh workspace can be pointed at a stream from the client; the operator
+  supplies the `Stream:` field and the client writes the generated view.
 
 ## 3. Workstreams
 
-| ID | Workstream | Rough effort | Depends |
-|---|---|---:|---|
-| S1 | Stream depot + first mainline stream creation | 3–5 d | — |
-| S2 | Parent/child stream creation and validation | 2–4 d | S1 |
-| S3 | Stream-aware workspace defaults and client view | 2–4 d | S1 |
-| S4 | Populate/import an existing local tree | 3–5 d | S1, S2 |
-| S5 | GUI stream creation/edit flow | 3–5 d | S1–S3 |
-| S6 | CLI/GUI parity and evidence | 2–3 d | S1–S5 |
-| S7 | Operator runbook and troubleshooting | 1–2 d | S1–S5 |
-| S8 | Fresh-server acceptance | 1–2 d | S1–S7 |
+| ID | Workstream | Rough effort | Depends | Status |
+|---|---|---:|---|---|
+| S1 | Stream depot + first mainline stream creation | 3–5 d | — | `[FIXED]` |
+| S2 | Parent/child stream creation and validation | 2–4 d | S1 | `[FIXED]` |
+| S3 | Stream-aware workspace defaults and client view | 2–4 d | S1 | `[FIXED]` |
+| S4 | Populate/import an existing local tree | 3–5 d | S1, S2 | `[PENDING]` |
+| S5 | GUI stream creation/edit flow | 3–5 d | S1–S3 | `[PENDING]` |
+| S6 | CLI/GUI parity and evidence | 2–3 d | S1–S5 | `[PENDING]` |
+| S7 | Operator runbook and troubleshooting | 1–2 d | S1–S5 | `[PENDING]` |
+| S8 | Fresh-server acceptance | 1–2 d | S1–S7 | `[PENDING]` |
 
 ### S1 — depot and mainline
 
@@ -52,10 +53,18 @@ the first-use defaults, not a stream-storage rewrite.
 
 ### S3 — workspace defaults
 
+Status: `[FIXED]` (issue #161, evidence EV-010 598–599).
+
 - A workspace created for a stream receives a generated view, not a hand-edited
   `//depot/...` view.
 - Switching or reopening the workspace keeps the stream association.
 - A non-stream workspace keeps the existing manual mapping behavior.
+
+The client reads the existing stream specification with `stream -o`, renders
+the `share`/`import`/`exclude` paths into `View:`, and sends the resulting
+`client -i` form. A missing or malformed `Stream:` aborts the save before the
+server stores a workspace. `switch` continues to update the stored association;
+the next save regenerates the view from that stream.
 
 ### S4 — populate/import
 
