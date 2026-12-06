@@ -30,6 +30,41 @@ fetch calls and no build step.
 No external fonts, trackers, cookies, CDNs or third-party scripts. The only
 outbound links are to the project repository.
 
+## Live roadmap status
+
+The four progress bars in the **Project status** section read
+`website/status.json`. The HTML carries the same values as a fallback, so the
+page still renders if the file is unavailable (for example when opened as a
+local `file://` document).
+
+```json
+{
+  "schema": 1,
+  "updated": "2026-12-06T10:30:00Z",
+  "areas": {
+    "p0":       { "percent": 100, "detail": "…" },
+    "p1":       { "percent": 94,  "detail": "…" },
+    "metadata": { "percent": 83,  "detail": "…" },
+    "p2":       { "percent": 0,   "detail": "…" }
+  }
+}
+```
+
+Update flow:
+
+1. Recalculate the round and edit `website/status.json`.
+2. Set `updated` to the calculation time in ISO 8601.
+3. Commit and push the site branch or the published branch.
+
+The page loads the file immediately, polls it every 60 seconds and refreshes
+again when the tab becomes visible. `percent` is clamped to `0..100` and
+rounded. `detail` replaces the paragraph under the bar. `updated` is shown in
+the visitor's locale and kept in the element's `title` as the raw value.
+
+The fetch uses `cache: "no-store"` and a cache-busting query. GitHub Pages may
+still serve a cached copy at its edge for a short time; a refresh after the
+next upload picks up the new values.
+
 ## GitHub Pages
 
 The branch also adds `.github/workflows/pages.yml`. Once the site is merged to

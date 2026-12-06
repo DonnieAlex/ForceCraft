@@ -293,29 +293,30 @@
           <p class="eyebrow">Project status</p>
           <h2>Honest about what is done.</h2>
           <p>ForceCraft is usable today for the core daily workflow. The advanced reference surface is still being closed row by row, and a few large features remain deliberately unimplemented.</p>
-          <p class="small">Snapshot: December 2026. Percentages are roadmap issues and milestones, not code coverage.</p>
+          <p class="small">Snapshot: <span id="status-updated">December 2026</span>. Percentages are roadmap issues and milestones, not code coverage.</p>
+          <p class="status-refresh"><span class="live-dot" id="status-live" aria-hidden="true" hidden></span> Values load from <code>status.json</code> and refresh while the page is open.</p>
         </div>
 
         <div class="status-list">
-          <div class="status-row">
-            <div class="status-top"><span>P0 — daily-use gate</span><strong>100%</strong></div>
-            <div class="bar"><span style="width:100%"></span></div>
-            <p>Submit, shelve, resolve, settings, layout, delete routing, filters and keyboard selection are live-verified.</p>
+          <div class="status-row" data-status="p0">
+            <div class="status-top"><span>P0 — daily-use gate</span><strong data-percent>100%</strong></div>
+            <div class="bar" role="progressbar" aria-label="P0 daily-use gate completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><span style="width:100%"></span></div>
+            <p data-detail>Submit, shelve, resolve, settings, layout, delete routing, filters and keyboard selection are live-verified.</p>
           </div>
-          <div class="status-row">
-            <div class="status-top"><span>P1 — core workflows</span><strong>94%</strong></div>
-            <div class="bar"><span style="width:94%"></span></div>
-            <p>Revision graph, time-lapse, preview, bookmarks, connection manager, docking and more. Notification surface remains.</p>
+          <div class="status-row" data-status="p1">
+            <div class="status-top"><span>P1 — core workflows</span><strong data-percent>94%</strong></div>
+            <div class="bar" role="progressbar" aria-label="P1 core workflow completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="94"><span style="width:94%"></span></div>
+            <p data-detail>Revision graph, time-lapse, preview, bookmarks, connection manager, docking and more. Notification surface remains.</p>
           </div>
-          <div class="status-row">
-            <div class="status-top"><span>Metadata scale M0–M8</span><strong>83%</strong></div>
-            <div class="bar"><span style="width:83%"></span></div>
-            <p>M0–M7 done. M8 is partial: 10M accepted, parity rerun outstanding.</p>
+          <div class="status-row" data-status="metadata">
+            <div class="status-top"><span>Metadata scale M0–M8</span><strong data-percent>83%</strong></div>
+            <div class="bar" role="progressbar" aria-label="Metadata scale milestone completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="83"><span style="width:83%"></span></div>
+            <p data-detail>M0–M7 done. M8 is partial: 10M accepted, parity rerun outstanding.</p>
           </div>
-          <div class="status-row">
-            <div class="status-top"><span>P2 — advanced surface</span><strong>0%</strong></div>
-            <div class="bar bar-muted"><span style="width:0%"></span></div>
-            <p>Blocked in places on LDAP/MFA, OCSP/CRL distribution points, administration, DVCS, search/review and update services.</p>
+          <div class="status-row" data-status="p2">
+            <div class="status-top"><span>P2 — advanced surface</span><strong data-percent>0%</strong></div>
+            <div class="bar bar-muted" role="progressbar" aria-label="P2 advanced surface completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span style="width:0%"></span></div>
+            <p data-detail>Blocked in places on LDAP/MFA, OCSP/CRL distribution points, administration, DVCS, search/review and update services.</p>
           </div>
         </div>
       </div>
@@ -362,7 +363,7 @@ target/release/fcc -p localhost:1666 -u alice -c myws submit -d "first change"
           <p class="eyebrow">Licence</p>
           <h2>AGPL-3.0-only.</h2>
           <p>ForceCraft’s own code is licensed under the GNU Affero General Public License, version 3 only. Commercial use is allowed. If you distribute a build, provide the corresponding source. If you modify it and let others use it over a network, offer them the source of your version.</p>
-          <p>There is no contributor licence agreement and no copyright assignment. Prior Apache-2.0 snapshots keep their Apache-2.0 grants.</p>
+          <p>There is no contributor licence agreement and no copyright assignment.</p>
         </div>
         <div class="license-card">
           <img src="assets/mark.svg" alt="" width="64" height="64">
