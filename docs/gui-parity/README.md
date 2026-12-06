@@ -55,15 +55,14 @@ Those strings are isolated (for example `Server/src/spec_help.rs`) and marked co
 ### Status snapshot (last refreshed 2026-12-06, issue #289)
 
 Last refreshed 2026-12-06 against merged `origin/master`. The numbered EV-010
-set is complete at 675 records, contiguous 1–675 (issue #303 added 615–620,
+set is complete at 695 records, contiguous 1–695 (issue #303 added 615–620,
 issue #288 added 621–630, issue #302 added 631–640, issue #166 added 641–650,
-issue #304 added 651–655, issue #289 added 656–665 and issue #291 added
-666–675). The workspace test list
-on this branch is 825 tests (server 457 =
-191 lib + 266 bin; client 119 = 95 lib + 24 fcc; GUI 249) across nine unit
-targets plus two doc-test targets with no doc tests. Parity was not re-run for
-this refresh: client 69/69 and server 81/81 remain the last recorded matrix
-results.
+issue #304 added 651–655, issue #289 added 656–665, issue #291 added 666–675,
+issue #290 added 676–685 and issue #192 added 686–695). The workspace test list
+on this branch is 832 tests (server 457 = 191 lib + 266 bin; client 119 = 95
+lib + 24 fcc; GUI 256) across nine unit targets plus two doc-test targets with
+no doc tests. Parity was not re-run for this refresh: client 69/69 and server
+81/81 remain the last recorded matrix results.
 
 | Area | Implemented | Deferred/blocked | Notes |
 |---|---:|---:|---|
@@ -75,7 +74,7 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (665 numbered evidence items, contiguous 1–665). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this branch: 825 (server 457 = 191 lib + 266 bin; client 119 = 95 lib + 24 fcc; GUI 249), nine unit targets plus two empty doc-test targets.
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (695 numbered evidence items, contiguous 1–695). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this branch: 832 (server 457 = 191 lib + 266 bin; client 119 = 95 lib + 24 fcc; GUI 256), nine unit targets plus two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 
@@ -227,7 +226,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P2-4 | B | File viewer thumbnails (list/80/120/160) and Maya thumbnail option | Verified (live, 2026-12-06; Maya option and non-PNG decoding [PENDING]) | unassigned (B) | Switch a folder to thumbnail mode and see generated thumbnails. | EV-001 §10 P2-4; EV-010 528-537; EV-002 `file_view_list` | `main.rs:draw_files_grid`, `main.rs:thumbnail_for_row`, `main.rs:read_thumbnail_png` | P1-3 |
 | P2-5 | C | DVCS: init/clone/fetch/push dialogs and progress | Blocked (no DVCS transfer commands; supported subset live-verified 2026-12-06; #288; subset recorded in [`../dvcs-surface.md`](../dvcs-surface.md) by #303) | unassigned (C) | Full: clone a repo, fetch, push a changelist from the UI. Subset: create/list/read a repo spec, see the unsupported reason, and confirm no fake clone/fetch/push. | EV-001 §10 P2-5; EV-010 621-630 | `main.rs:draw_repo_details`, `main.rs:valid_repo_name`; `workflows/dvcs.rs` | P0-10 |
 | P2-6 | C | Native administration panel: server info, quotas, protections, users, groups, triggers and configuration, read-only with copyable diagnostics; no reference admin tool is launched | Verified (live, 2026-12-06; read-only; writes stay CLI-only) | unassigned (C) | Tools > Administration opens the native panel on the active server; each section matches its CLI read; unavailable writes state their reason. | EV-010 656-665; EV-001 §10 P2-6 | `main.rs:AdminPanel`, `main.rs:admin_dialog`, `main.rs:fetch_admin_section` | P1-7 |
-| P2-7 | A | Theming parity: Light/Dark/system, icon scaling, app/content/log fonts, item counts | Verified (live, 2026-12-06; main views, details, dialogs, Diff/TLV accents and selection contrast re-checked; icon scaling, font pickers and item-count toggle [PENDING]; #290) | unassigned (A) | Switch theme and icon scale without unexpected restart surprises. | EV-001 §10 P2-7; EV-010 `588`–`597`, `676`–`685`, `live-gui-theme.txt`, `685-live-gui-theme.txt`; EV-002 `configure_style`, Display prefs | `theme.rs`, `workflows/preferences.rs`; now `main.rs:apply_theme`, `main.rs:configure_style`, `main.rs:pref_display_page` | P0-1 |
+| P2-7 | A | Theming parity: Light/Dark/system, icon scaling, app/content/log fonts, item counts | Verified (live, 2026-12-06; main views, details, dialogs, Diff/TLV accents, selection and accessibility contrast re-checked; icon scaling, font pickers and item-count toggle [PENDING]; #290/#192) | unassigned (A) | Switch theme and icon scale without unexpected restart surprises. | EV-001 §10 P2-7; EV-010 `588`–`597`, `676`–`685`, `686`–`695`, `live-gui-theme.txt`, `685-live-gui-theme.txt`; EV-002 `configure_style`, Display prefs | `theme.rs`, `workflows/preferences.rs`; now `main.rs:apply_theme`, `main.rs:configure_style`, `main.rs:pref_display_page`, `main.rs:paint_focus_ring` | P0-1 |
 | P2-8 | C | reference search and code review service/Code Review: engine chooser, review actions, status links | Blocked for the hosted service (no index or review endpoint; #291, #304); the local subset was re-verified live on 2026-12-06. Local Find File and CLI `grep` are supported; the desktop text view and every review action remain `[PENDING]`; decision 0003. | unassigned (C) | Hosted: search indexed content; open/add a changelist to a review from the UI. Local subset: Find File returns live rows, `fcc grep` returns content matches, and service/review controls are disabled with a reason and send nothing. | EV-001 §10 P2-8; EV-010 `651-gui-find-boundary.png`–`655-search-review-boundary.txt`, `666-gui-find-boundary.png`–`675-live-search-review-summary.txt` | `main.rs:search_dialog`, `main.rs:menu_defs`; `Client/src/main.rs:command_func`; decision 0003 | P1-14 |
 | P2-9 | A | Localisation/encoding/date-time parity: language, charset propagation, server/local time, date formats | Verified (live, 2026-12-06; language/charset [PENDING]) | unassigned (A) | Switch date format and time zone; dates render consistently in all views; non-ASCII server text stays readable; unsupported language/charset controls are explicit. | EV-010 `538-gui-display-preferences.png`–`547-live-localisation.txt`; EV-001 §10 P2-9; EV-002 `display_date`, Display prefs | `state/locale.rs`, `theme.rs`; now `main.rs:display_date`, `main.rs:install_fonts` | P0-1 |
 | P2-10 | A | Update check and analytics toggles with MOTD persistence | Verified (live, 2026-12-06 under decision 0002); update check/version cap, analytics and MOTD [PENDING]; #293 | unassigned (A) | Controls are off by default and disabled with visible reasons; Check for Updates states that no service exists and contacts nothing; What's New stays local. | EV-010 578-587; EV-001 §10 P2-10; decision 0002 | `state/updates.rs`; now `main.rs:update_policy_rows`, `main.rs:pref_connections_page` | P1-17 |
@@ -429,3 +428,18 @@ had no prioritised row, or to current source that contradicts the roadmap's
 - 2026-12-06: P2-7 palette re-verified across the main views (issue #290). On a new disposable server with three revisions of `//depot/src/main.rs` and pending edits, Dark and Light frames cover the Files tree/table, file details, the Display dialog, Diff add/remove accents and Time-lapse View age accents. One process painted Dark, Light and System without a restart; System followed an isolated GNOME `color-scheme` preference (`prefer-light`, then `prefer-dark`) and fell back to Dark on `default`; the Light choice persisted as `ui.display.theme=light` and a relaunch started light. The nested compositor dropped XTest input, so the live step invoked the combo handler's own `apply_theme` call under gdb; the prior 588–597 run records real clicks. No product code changed. `cargo test -p forcecraft-gui` 249 passed. Icon scaling, the app/content/log font pickers and the detail-tab item-count toggle remain `[PENDING]` and P2-7 stays partial. Evidence EV-010 676–685 and `fonts-page-inert.png`.
 
 - 2026-12-06: P2-5 supported subset live-verified under #303. The Repos tab created `//depot/repo/live288`, listed it from `user-repos` and read it back through `user-repo -o`; the details pane shows the DVCS limit and the Git References tab states the missing ref-listing command. `fcc graph log`/`rev-list` returned two commits seeded into the server's bare repository; `init`, `clone`, `fetch` and the replica `push`/`pull` forms refused explicitly. Two defects fixed: unsafe repo names such as `//depot//bad` were accepted inline, and the DVCS note was painted outside the default 789 px details strip. Tests `repo_names_follow_the_cli_component_rule` and `details_notes_stack_when_the_default_pane_is_too_narrow`; `cargo test -p forcecraft-gui` 240 passed. Clone/fetch/push remain `[PENDING]`, so the row stays blocked. Evidence EV-010 621-630.
+
+- 2026-12-06: GUI accessibility audited (issue #192) on a disposable loopback
+  server in Dark and Light. Custom-painted toolbar commands, view tabs, the tab
+  close button, view-mode/tear-off, details chevron and tabs, sortable table
+  headers, status badges, address-bar icons, tree filter clear and add-view now
+  paint a visible focus ring and publish a `WidgetInfo` label; short toolbar
+  names expand for assistive technology and tabs report their selected state.
+  Disabled toolbar commands left the Tab order and their tooltips append the
+  exact precondition, for example `Get latest revision (Ctrl+Shift+G) — Select
+  a row in the active view first.` Pointer-only splitters/column dividers and
+  the static log body no longer add silent stops. Dark header ink/gradient,
+  muted/log text, accent, error and removed-diff ink plus light dim/muted/
+  accent/warning/added-diff ink were retuned to clear 4.5:1; focus rings clear
+  3:1. Seven `a11y_tests` added; `cargo test -p forcecraft-gui` 256 passed.
+  A live screen-reader/AT-SPI client was not run. Evidence EV-010 686–695.

@@ -1,0 +1,26 @@
+GUI accessibility focused tests (issue #192)
+Date: 2026-12-06T19:48:57Z
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running unittests src/main.rs (target/debug/build/forcecraft-gui/5a3368693e7531f4/out/forcecraft_gui-5a3368693e7531f4)
+
+running 7 tests
+test a11y_tests::disabled_toolbar_commands_explain_the_missing_precondition ... ok
+test a11y_tests::body_and_secondary_text_clear_aa_on_every_panel_surface ... ok
+test a11y_tests::drag_handles_stay_out_of_the_keyboard_tab_order ... ok
+test a11y_tests::every_view_and_details_tab_has_a_distinct_accessible_label ... ok
+test a11y_tests::table_header_text_clears_aa_on_the_gradient_in_both_palettes ... ok
+test a11y_tests::focus_ring_clears_the_graphical_contrast_threshold ... ok
+test a11y_tests::toolbar_accessible_labels_expand_the_short_painted_names ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 249 filtered out; finished in 0.00s
+
+
+== full GUI suite ==
+test resolve_state_tests::accept_source_target_and_merged_update_the_record_set ... ok
+
+test result: ok. 256 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+
+== cargo check ==
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.08s

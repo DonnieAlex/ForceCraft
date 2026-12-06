@@ -1,0 +1,129 @@
+GUI accessibility: focus order, labels and contrast (issue #192)
+Date: 2026-12-06
+
+Build and isolation
+-------------------
+Branch: issue/192-gui-a11y from origin/master 66bbf83
+Binaries (SHA-256):
+  forcecraft-gui  f694e5917b3660c1b1765f2a786e050dcbb74104fa349b61bb59423cf1df8685
+  forcecraft      7a74a6e4735a63781aff36427b24401a349abafd5fd89936b0c7aad02d05cfcd
+  fcc             83131a73f5277249024fa6d97d621246dd3782be10375c1400b6f22819177ac0
+Display: private nested kwin_wayland virtual framebuffer 1600x1000 with
+         Xwayland :2; the GUI ran as an X11 client.
+Server: 127.0.0.1:19592, disposable root /tmp/opencode/fc-192/root,
+        super user accept.
+Workspace: accept-ws at /tmp/opencode/fc-192/ws, view //depot/... //accept-ws/...
+Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET.
+Seed: change 1 added src/hello.txt, src/main.rs and docs/readme.md; change 2
+      rewrote src/main.rs; src/main.rs then had a pending default-changelist
+      edit. No demo rows were used.
+
+Capture mechanism
+-----------------
+Frames came from the built-in FORCECRAFT_GUI_SCREENSHOT PPM hook and
+ImageMagick conversion. Keyboard focus was held with the new acceptance-only
+FORCECRAFT_GUI_FOCUS hook (toolbar, tab, details, status); it is inert unless
+set. The disabled-reason frame used XWarpPointer over the disabled Get Latest
+button. The dedicated accessibility tests and the contrast audit are text
+records 693 and 694.
+
+Keyboard focus order observed
+-----------------------------
+Shell controls are created in this order:
+  1. menu bar (egui built-in);
+  2. toolbar: Refresh, Get Latest, Submit, Checkout, Mark for Add, Delete,
+     Revert, Diff, Timelapse, Revgraph, Cancel;
+  3. address field and its history/bookmark/folder buttons;
+  4. status notification and error badges;
+  5. navigation tabs, workspace/default tree and tree filter;
+  6. main tab strip: add-view, each open view tab, the active-tab close button;
+  7. sortable table headers;
+  8. table body (arrow/Home/End/Page navigation, Space/Enter/Escape);
+  9. details chevron and details tabs;
+ 10. command log output (static; pointer context menu only).
+
+Changes that affect the order:
+  - Disabled toolbar commands now use a hover-only sense, so they leave the Tab
+    order instead of accepting focus with no action.
+  - Pointer-only drag handles (navigation splitter, column dividers, pane
+    splitter, log splitter, diff splitter) use a non-focusable drag sense. They
+    still drag and resize with the mouse but no longer add silent Tab stops.
+  - The log body is a non-focusable click target; it keeps the right-click
+    context menu without becoming a large inert keyboard stop.
+  - Tab, toolbar, view-mode, tear-off, details, header, badge, tree-clear and
+    close-tab controls all paint a visible focus ring.
+
+Labels and disabled reasons
+---------------------------
+Custom-painted controls now publish an egui WidgetInfo label:
+  - toolbar short names expand for assistive technology: Revgraph -> Revision
+    Graph, Timelapse -> Time-lapse View, Checkout -> Check Out, Get Latest ->
+    Get Latest Revision, Delete -> Mark for Delete, Revert -> Revert Files,
+    Diff -> Diff Files Against;
+  - view tabs: "<view> tab" plus ", selected";
+  - active-tab close: "Close <view> tab";
+  - details tabs: "<label> details tab" plus ", selected";
+  - view-mode, tear-off, details chevron, address history/bookmark/folder,
+    status badges, tree filter clear, add-view and the Job View condition
+    delete button carry explicit names.
+A disabled toolbar command keeps its normal tooltip and appends the exact
+precondition, for example:
+  "Get latest revision (Ctrl+Shift+G) — Select a row in the active view first."
+Busy, no selection, untracked item, open-for-edit, not connected and "no
+operation is running" reasons are covered by a unit test. Dialog checkboxes
+that are unavailable already print "Unavailable: ..." below the control; the
+Preferences frame confirms this remains readable in Light.
+
+Contrast fixes (both palettes)
+------------------------------
+Dark: the table-header gradient was darkened (top/middle/bottom #5F6063,
+#55565A, #505154) and header ink changed to #F2F3F4, replacing dark ink at
+2.77-3.99:1. Muted/log text rose from #888888 (3.56:1 on the panel) to #B0B0B0
+(5.82:1); dim rose to #BCBCBC (6.65:1); accent rose from #0088CC (3.24:1) to
+#5CC0F0 (6.16:1); error and removed-diff ink rose from #D43935/#E07A76
+(2.67/4.34:1) to #F49A96 (5.96:1; 5.19:1 on the removed background).
+
+Light: dim text darkened to #54595E (6.33:1), muted to #5E6368 (5.42:1),
+accent to #005E99 (6.13:1), warning to #7A4800 (6.81:1) and added-diff ink to
+#156B2D (5.92:1). Disabled ink is unchanged and exempt. The accent token is now
+also the focus-ring colour and clears 3:1 on every surface in both palettes.
+
+Result: every enabled text token used by the audited surfaces clears 4.5:1 on
+each panel surface; header text clears 4.5:1 on all three gradient stops; focus
+rings clear 3:1. See 693-contrast-audit.txt.
+
+Tests
+-----
+cargo test -p forcecraft-gui: 256 passed, 0 failed (seven new a11y tests).
+cargo check -p forcecraft-gui: clean.
+New tests: body/secondary text contrast, header gradient contrast, focus-ring
+graphical contrast, short toolbar names, disabled toolbar reasons, distinct
+view/details labels, and non-focusable drag handles. Full output in
+694-accessibility-tests.txt.
+
+Residual
+--------
+- No AT-SPI or other screen-reader client was run; labels are exercised through
+  WidgetInfo registration in code and unit tests, not through a live assistive
+  client. No external accessibility service or dependency was added.
+- Only Linux X11/Xwayland was exercised.
+- Table bodies intentionally lock arrow/Home/End/Page keys while focused; Tab
+  navigation resumes from the shell order above, but a user must leave the
+  table focus lock first.
+- Combo popups, context menus and built-in TextEdit controls keep egui's own
+  accesskit nodes and were not re-implemented.
+
+Frames
+------
+| Number | Frame | Observation |
+|---|---|---|
+| 686 | 686-toolbar-focus-dark.png | Dark Files view; Refresh toolbar button holds keyboard focus and paints the accent focus ring around its full 62x54 hit area. |
+| 687 | 687-tab-focus-dark.png | Dark Files view; the active Files in Folder tab holds focus and paints the accent ring around the tab including the close button. |
+| 688 | 688-details-focus-dark.png | Dark Files view; the details chevron holds focus, showing the ring on the 24x23 collapse control beside the readable Details/Checked Out By/Preview tabs. |
+| 689 | 689-toolbar-focus-light.png | Light Files view; the same Refresh focus ring is visible on pale panels and the darkened header gradient keeps white header ink readable. |
+| 690 | 690-tab-focus-light.png | Light Files view; the focused Files in Folder tab ring and the selected underline stay distinct. |
+| 691 | 691-preferences-light.png | Preferences/Connections dialog in Light: readable labels, default radio/checkbox states, and "Unavailable: ..." reasons under the update-check and analytics controls. |
+| 692 | 692-disabled-toolbar-reason-dark.png | Pointer over the disabled Get Latest button: the tooltip names the command and shortcut, then the exact reason "Select a row in the active view first." |
+| 693 | 693-contrast-audit.txt | Token-by-token WCAG ratio table for both palettes: enabled text 4.5:1+, header text 4.5:1+ on all gradient stops, focus ring 3:1+. |
+| 694 | 694-accessibility-tests.txt | Focused a11y tests (7 passed), full GUI suite (256 passed), cargo check, and command output. |
+| 695 | 695-live-gui-accessibility.txt | This transcript: build hashes, environment, focus order, labels, disabled reasons, contrast values, tests and residual. |
