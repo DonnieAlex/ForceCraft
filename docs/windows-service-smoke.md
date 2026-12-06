@@ -476,6 +476,7 @@ on Windows.
 | Check | Command | Result |
 |---|---|---|
 | PowerShell parse | `[System.Management.Automation.Language.Parser]::ParseFile` on `scripts/install-server-windows.ps1` | 0 errors. |
+| Service wiring | Read `Server/src/main.rs` (`--service`, `FORCECRAFT_SERVICE_NAME`) and `Server/Cargo.toml` (`windows-service` under `cfg(windows)`) | Present; the checklist's command line and service name match the source. |
 | Fresh dry run | `install-server-windows.ps1 -WhatIf -Source <dummy>` with temporary `ProgramFiles`/`ProgramData` | All nine planned actions printed, summary printed, no files or service created. |
 | Preserved-env warning | Same dry run with an existing `forcecraft.env` at port 1666 and `-Port 1777 -Bind 0.0.0.0` | Two warnings (bind and port) naming the preserved values; no write. |
 | Firewall port source | Same dry run with fake `Get-NetFirewallRule`/`New-NetFirewallRule` under `-WhatIf` | The rule name/port followed the preserved 1666, not the rejected 1777. |
