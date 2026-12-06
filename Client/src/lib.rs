@@ -8,6 +8,7 @@ pub mod mangle;
 pub mod net;
 pub mod protocol;
 pub mod session;
+pub mod stream;
 pub mod ui;
 
 /// Seconds since the Unix epoch, used by protocol follow-ups.

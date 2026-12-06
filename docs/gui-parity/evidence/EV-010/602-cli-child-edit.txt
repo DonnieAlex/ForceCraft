@@ -1,0 +1,88 @@
+CLI and GUI stream edit parity (issue #164, S6) — 2026-12-06
+============================================================
+
+The CLI read the stored child spec with `fcc stream -o`, changed only the
+Description body, and sent the whole form back with `fcc stream -i`. The GUI
+reopened `//streams/gui-child` through Edit Stream, changed only Description,
+and saved. Each read-back shows the new Description with Parent, Type, Owner,
+Options, ParentView, Paths and depth unchanged. See 603-gui-child-edit.png for
+the GUI frames.
+
+CLI edit
+  $ fcc stream -o //streams/cli-child > cli-child-readback.txt
+  $ # replace "Created by accept." with "Edited from the CLI parity run."
+  $ fcc stream -i < cli-child-edited.spec
+Stream //streams/cli-child saved.
+
+$ fcc stream -o //streams/cli-child
+# A ForceCraft Stream Specification.
+#
+
+Stream:	//streams/cli-child
+
+Update:	2026/12/06 15:57:09
+
+Access:	2026/12/06 15:57:09
+
+Owner:	accept
+
+Name:	cli-child
+
+Parent:	//streams/dev
+
+Type:	development
+
+Description:
+	Edited from the CLI parity run.
+
+Options:	allsubmit unlocked toparent fromparent mergedown
+
+ParentView:	inherit
+
+Paths:
+	share ...
+
+
+GUI edit read-back
+  $ fcc stream -o //streams/gui-child
+# A ForceCraft Stream Specification.
+#
+
+Stream:	//streams/gui-child
+
+Update:	2026/12/06 15:58:03
+
+Access:	2026/12/06 15:58:03
+
+Owner:	accept
+
+Name:	gui-child
+
+Parent:	//streams/dev
+
+Type:	development
+
+Description:
+	Edited from the GUI parity run.
+
+Options:	allsubmit unlocked toparent fromparent mergedown
+
+ParentView:	inherit
+
+Paths:
+	share ...
+
+
+Parity result
+  Both edit paths keep the same parent, type, owner, options, parent view,
+  path rules and depth. Each shows the description that operator typed:
+    CLI: Edited from the CLI parity run.
+    GUI: Edited from the GUI parity run.
+  Everything else is identical. The edit is a spec save (`user-stream -i`) in
+  both clients; no CLI-only or GUI-only field rewriting was observed.
+
+Residual
+  The GUI blocks changing the identity Stream field while editing an existing
+  spec and offers New/Copy/Merge for a new name; the CLI has no such guard and
+  relies on the server's validation. This run did not attempt an identity
+  change through the CLI edit path.

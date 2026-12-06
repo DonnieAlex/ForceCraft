@@ -16,6 +16,10 @@ mod file_status;
 use file_status::{combine, overlay_icon, FileStatus};
 use forcecraft_client::net;
 use forcecraft_client::session::{Config, Session};
+use forcecraft_client::stream::{
+    child_candidate as stream_child_candidate, child_presets as stream_child_presets,
+    short_name as stream_short_name,
+};
 use forcecraft_client::ui::Ui;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -11694,11 +11698,6 @@ fn parse_stream_entry(line: &str) -> Option<StreamEntry> {
         description,
         status,
     })
-}
-
-/// Short name for a full stream path.
-fn stream_short_name(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
 }
 
 /// Rewrite the identity fields of a stream spec while preserving comments,
@@ -61636,7 +61635,8 @@ impl App {
             self.status = "Task streams cannot have child streams".to_string();
             return;
         }
-        let base = format!("{}/newstream", parent.trim_end_matches('/'));
+        let base = stream_child_candidate(&parent)
+            .unwrap_or_else(|| format!("{}/newstream", parent.trim_end_matches('/')));
         let mut candidate = base.clone();
         let mut ordinal = 2;
         while self
@@ -61644,24 +61644,36 @@ impl App {
             .iter()
             .any(|entry| entry.root.eq_ignore_ascii_case(&candidate))
         {
-            candidate = format!("{base}{ordinal}");
+            let (stem, _) = base.rsplit_once('/').unwrap_or(("", base.as_str()));
+            candidate = format!("{stem}/newstream{ordinal}");
             ordinal += 1;
         }
-        self.open_spec_editor_with_presets(
-            SpecType::Stream,
-            Some(candidate),
-            true,
-            vec![
-                ("Parent", parent),
-                ("Type", "development".to_string()),
-            ],
-        );
+        let presets = stream_child_presets(&parent, &candidate)
+            .into_iter()
+            .collect::<Vec<_>>();
+        self.open_spec_editor_with_presets(SpecType::Stream, Some(candidate), true, presets);
         if let Some(editor) = self.spec_editor.as_mut() {
             editor.form.notice = Some(
-                "Parent and Type are prefilled for a child stream; edit Stream to choose the new name."
+                "Parent, Type and Name are prefilled for a child stream; edit Stream to choose the new name."
                     .to_string(),
             );
         }
+    }
+
+    /// Keep a new stream's short Name in step with its depot path. The server
+    /// derives the stored short name from `Stream`, while the editor's `Name`
+    /// row is only a display of that derivation. Syncing it here prevents a
+    /// stale template name from being sent after the operator renames a target.
+    fn sync_new_stream_name(editor: &mut SpecEditor) {
+        if !editor.is_new || editor.spec_type != SpecType::Stream || editor.advanced {
+            return;
+        }
+        let Some(target) = editor.form.values.get("Stream").cloned() else {
+            return;
+        };
+        let name = stream_short_name(target.trim()).to_string();
+        editor.form.values.insert("Name".to_string(), name);
+        editor.form.present.insert("Name".to_string());
     }
 
     /// True when the stream has children in the current list. The core does not
@@ -61781,6 +61793,7 @@ impl App {
             );
             return;
         }
+        Self::sync_new_stream_name(&mut editor);
         let existing = self.existing_spec_names(spec_type);
         validate_spec_form(spec_type, &mut editor.form, editor.is_new, &existing);
         let name = editor
@@ -61956,9 +61969,12 @@ impl App {
             self.show_log || self.dashboard_open,
         );
         let geometry = clamp_spec_window_rect(geometry, bounds);
-        if !editor.loading && !editor.saving && !editor.deleting && !editor.advanced {
-            let existing = self.existing_spec_names(spec_type);
-            validate_spec_form(spec_type, &mut editor.form, editor.is_new, &existing);
+        if !editor.loading && !editor.saving && !editor.deleting {
+            Self::sync_new_stream_name(&mut editor);
+            if !editor.advanced {
+                let existing = self.existing_spec_names(spec_type);
+                validate_spec_form(spec_type, &mut editor.form, editor.is_new, &existing);
+            }
         }
         let title = if editor.is_new {
             format!("New {} Spec", spec_type.label())
@@ -74270,6 +74286,82 @@ mod delete_routing_tests {
         let editor = app.spec_editor.as_ref().expect("editor stays open");
         assert!(editor.deleting);
         assert!(editor.server_error.is_none());
+    }
+}
+
+#[cfg(test)]
+mod stream_creation_parity_tests {
+    use super::*;
+
+    /// Server template for the proposed child target in a StreamDepth 1
+    /// depot. The terminal path asks for the final target with
+    /// `-t development -P <parent>`; the desktop path loads this candidate and
+    /// then applies the shared presets.
+    const GUI_TEMPLATE: &str = "# A ForceCraft Stream Specification.\n#\n\nStream:\t//streams/newstream\n\nOwner:\taccept\n\nName:\tnewstream\n\nParent:\t//streams/main\n\nType:\tdevelopment\n\nDescription:\n\tCreated by accept.\n\nOptions:\tallsubmit unlocked toparent fromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n";
+
+    /// The matching server template for the final child target requested by
+    /// the terminal client.
+    const CLI_TEMPLATE: &str = "# A ForceCraft Stream Specification.\n#\n\nStream:\t//streams/livechild\n\nOwner:\taccept\n\nName:\tlivechild\n\nParent:\t//streams/dev\n\nType:\tdevelopment\n\nDescription:\n\tCreated by accept.\n\nOptions:\tallsubmit unlocked toparent fromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n";
+
+    fn new_stream_editor(raw: &str) -> SpecEditor {
+        SpecEditor {
+            spec_type: SpecType::Stream,
+            form: parse_spec_form(raw, SpecType::Stream, true),
+            editing_name: String::new(),
+            is_new: true,
+            loading: false,
+            saving: false,
+            deleting: false,
+            confirm_delete: false,
+            load_error: None,
+            server_error: None,
+            advanced: false,
+            presets: Vec::new(),
+        }
+    }
+
+    fn field(spec: &str, key: &str) -> String {
+        spec_value(spec, key).unwrap_or_default().trim().to_string()
+    }
+
+    #[test]
+    fn gui_child_template_renders_the_same_identity_as_the_cli_template() {
+        let mut editor = new_stream_editor(GUI_TEMPLATE);
+        for (key, value) in stream_child_presets("//streams/dev", "//streams/newstream") {
+            editor.form.values.insert(key.to_string(), value);
+            editor.form.present.insert(key.to_string());
+        }
+        // The operator changes the proposed sibling target before saving.
+        editor
+            .form
+            .values
+            .insert("Stream".to_string(), "//streams/livechild".to_string());
+        editor.form.present.insert("Stream".to_string());
+        App::sync_new_stream_name(&mut editor);
+        let rendered = render_spec_form(&editor);
+
+        for key in [
+            "Stream",
+            "Name",
+            "Parent",
+            "Type",
+            "Description",
+            "Options",
+            "ParentView",
+            "Paths",
+        ] {
+            assert_eq!(field(&rendered, key), field(CLI_TEMPLATE, key), "{key}");
+        }
+    }
+
+    #[test]
+    fn proposed_child_target_keeps_the_parent_depth() {
+        let candidate = stream_child_candidate("//streams/dev").expect("candidate");
+        assert_eq!(candidate, "//streams/newstream");
+        assert_eq!(
+            candidate.matches('/').count(),
+            "//streams/dev".matches('/').count()
+        );
     }
 }
 

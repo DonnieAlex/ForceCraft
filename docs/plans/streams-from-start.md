@@ -1,7 +1,7 @@
 # Streams from the start — plan
 
-Issue: #21. Status: `[PENDING]` plan; S1–S3 and S7 are `[FIXED]`, and S4–S6 and
-S8 remain `[PENDING]`.
+Issue: #21. Status: `[PENDING]` plan; S1–S3 and S5–S7 are `[FIXED]`, and S4
+and S8 remain `[PENDING]`.
 
 ## 1. Goal
 
@@ -16,9 +16,11 @@ the first-use defaults, not a stream-storage rewrite.
 - Stream depots and stream specs are stored and edited; `stream -o`/`-i`/`-d`,
   `streams`, `switch` and stream-generated client views exist.
 - Import/populate validation exists for stream paths.
-- Stream depots and mainlines (S1), child streams (S2) and stream-aware
-  workspace saves (S3) are implemented.
-- What remains is the guided GUI creation path and populate/import flow.
+- Stream depots and mainlines (S1), child streams (S2), stream-aware workspace
+  saves (S3), the GUI stream surface (S5) and CLI/GUI creation parity (S6) are
+  implemented.
+- What remains is the populate/import follow-up (S4) and the fresh-server
+  acceptance gate (S8). The operator runbook is S7.
 - A fresh workspace can be pointed at a stream from the client; the operator
   supplies the `Stream:` field and the client writes the generated view.
 
@@ -30,8 +32,8 @@ the first-use defaults, not a stream-storage rewrite.
 | S2 | Parent/child stream creation and validation | 2–4 d | S1 | `[FIXED]` |
 | S3 | Stream-aware workspace defaults and client view | 2–4 d | S1 | `[FIXED]` |
 | S4 | Populate/import an existing local tree | 3–5 d | S1, S2 | `[PENDING]` |
-| S5 | GUI stream creation/edit flow | 3–5 d | S1–S3 | `[PENDING]` |
-| S6 | CLI/GUI parity and evidence | 2–3 d | S1–S5 | `[PENDING]` |
+| S5 | GUI stream creation/edit flow | 3–5 d | S1–S3 | `[FIXED]` |
+| S6 | CLI/GUI parity and evidence | 2–3 d | S1–S5 | `[FIXED]` |
 | S7 | Operator runbook and troubleshooting | 1–2 d | S1–S5 | `[FIXED]` |
 | S8 | Fresh-server acceptance | 1–2 d | S1–S7 | `[PENDING]` |
 
@@ -75,15 +77,38 @@ the next save regenerates the view from that stream.
 
 ### S5 — GUI
 
+Status: `[FIXED]` (issue #272, evidence EV-010 378–387).
+
 - Provide a stream creation/edit surface that mirrors S1–S3.
 - Show the generated stream path and workspace view before saving.
 - Do not fake unsupported stream operations; disable with a reason.
 
 ### S6 — parity and evidence
 
+Status: `[FIXED]` (issue #164, evidence EV-010 600–607). The full fresh-server
+acceptance gate remains S8.
+
 - CLI and GUI create the same depot/stream/workspace and submit the first file.
 - Numbered evidence covers the fresh-server flow, a child stream and populate.
 - Parity cases are added without changing existing wire messages.
+
+The two creation surfaces were compared on one disposable stream depot. The
+terminal client used `stream -o -t development -P <parent> <target>` and sent
+the server template back unchanged; the desktop client loaded a candidate
+template and applied the same Parent/Type presets before saving. Their read-back
+specs matched in parent, type, description, owner, options, parent view, path
+rules and depth; only the operator-chosen stream name and its derived short
+`Name` differed. The edit, populate, unload/reload and leaf-delete paths were
+also exercised from both clients.
+
+The desktop child candidate was one level too deep (`<parent>/newstream`), which
+the server rejects whenever parent and child must share the depot depth. It now
+comes from the shared `forcecraft_client::stream::child_candidate` helper, and
+a new stream's short `Name` follows its `Stream` path through
+`forcecraft_client::stream::short_name`. The focused parity tests are
+`gui_child_template_renders_the_same_identity_as_the_cli_template` and
+`proposed_child_target_keeps_the_parent_depth` in the GUI crate, plus the shared
+helper tests in the client crate. No wire message or field changed.
 
 ### S7 — runbook
 
@@ -93,8 +118,7 @@ Status: `[FIXED]` (issue #165). The operator procedure is
 - Document the fresh-server stream setup, parent/child naming, populate and
   common validation errors.
 - Cover permissions, backup/restore and upgrade checks for a stream server.
-- Keep S4 populate and S5 GUI details marked `[PENDING]` until those
-  workstreams are gated.
+- Keep S4 populate details marked `[PENDING]` until that workstream is gated.
 
 ### S8 — acceptance
 
