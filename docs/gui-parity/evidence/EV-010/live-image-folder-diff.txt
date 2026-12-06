@@ -1,0 +1,242 @@
+Image and folder diff live check (P2-3, issue #286)
+Date: 2026-12-06
+
+Build and environment
+---------------------
+Base commit: 471d7f6 (origin/master), branch issue/286-gui-image-diff,
+             worktree ../fc-wt-286.
+GUI: target/debug/forcecraft-gui, debug build from this tree after the fix
+     below, SHA-256
+     b4386f0e6ca8faa4a7464618f97eb7f6d5b28d135d89fe1037773a7dcbbc7a81.
+Server: target/debug/forcecraft, same tree, SHA-256
+        ec4f15b32b1908bb6710a63046967daab451b767999260871f896afd13d63f2e,
+        FORCECRAFT_PORT=19386, FORCECRAFT_BIND=127.0.0.1,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-286/root,
+        FORCECRAFT_SUPERUSER=accept. Loopback only; disposable root.
+Client: target/debug/fcc, same tree, SHA-256
+        b4e6b77c0f3ae5335ccf463d9d685693e671d83f2306584f141042ea568bee70.
+Display: private kwin_wayland virtual output with Xwayland on :4,
+         1600x1000; the GUI client area was 1600x977.
+Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET under
+          /tmp/opencode/fc-286. No production server, real workspace, user
+          settings file or vendor asset was used.
+Capture: ImageMagick `import -window <id>` X11 frames; XTest pointer events
+         for the mode/filter/row controls. The built-in PPM and folder-diff
+         hooks supplied fixed startup states. No frame was fabricated or
+         edited.
+
+Workspace and seed
+------------------
+accept-ws (user accept, root /tmp/opencode/fc-286/ws,
+view //depot/... //accept-ws/...).
+
+Change 1 "Folder diff label seed":
+  //depot/tree/same/a.txt          #1 add text
+  //depot/tree/changed/b.txt       #1 add text
+  //depot/tree/left/move.txt       #1 add text
+  //depot/tree/removed/old.txt     #1 add text
+  //depot/tree/assets/logo.png     #1 add binary (96x64, 454 B)
+  //depot/tree/assets/huge.png     #1 add binary (5000x4000, 70.2 KiB)
+
+Label L1 ("Folder diff left side") tagged the six head revisions above with
+`fcc labelsync -l L1 <files>`.
+
+Change 2 "Folder diff changed state":
+  changed/b.txt        edit  #2 (one text line changed)
+  assets/logo.png      edit  #2 (96x64, 456 B, different pixels)
+  assets/huge.png      edit  #2 (5000x4000, 66.1 KiB)
+  left/move.txt        move to right/move.txt (destination #1 move/add)
+  removed/old.txt      delete #2
+  added/new.txt        add #1
+
+Label L2 ("Folder diff right side") tagged only the six paths that still
+exist after change 2: same/a.txt, changed/b.txt, right/move.txt,
+added/new.txt, assets/logo.png and assets/huge.png. Leaving the deleted and
+moved source paths untagged is what makes the moved pair observable.
+
+Change 3 "Folder diff cap fixture" added 2,001 untracked text files under
+//depot/tree/many/. Label L3 ("Folder diff capped side") tagged all 2,001.
+
+Representative commands (ordinary fcc commands, disposable server)
+-------------------------------------------------------------------
+$ fcc client -i                 # define accept-ws
+$ fcc add tree/same/a.txt tree/changed/b.txt tree/left/move.txt \
+          tree/removed/old.txt
+$ fcc add -t binary tree/assets/logo.png tree/assets/huge.png
+$ fcc submit -d "Folder diff label seed"
+$ fcc label -i ; fcc labelsync -l L1 <six files>
+$ fcc edit tree/changed/b.txt tree/assets/logo.png tree/assets/huge.png
+$ fcc move tree/left/move.txt tree/right/move.txt
+$ fcc delete tree/removed/old.txt
+$ fcc add tree/added/new.txt
+$ fcc submit -d "Folder diff changed state"
+$ fcc label -i ; fcc labelsync -l L2 <six surviving files>
+$ fcc add tree/many/*.txt ; fcc submit -d "Folder diff cap fixture"
+$ fcc label -i ; fcc labelsync -l L3 tree/many/*.txt
+
+Server checks used for the row data
+-----------------------------------
+$ fcc files @L1
+  //depot/tree/assets/huge.png#1 - add change 1 (binary)
+  //depot/tree/assets/logo.png#1 - add change 1 (binary)
+  //depot/tree/changed/b.txt#1 - add change 1 (text)
+  //depot/tree/left/move.txt#1 - add change 1 (text)
+  //depot/tree/removed/old.txt#1 - add change 1 (text)
+  //depot/tree/same/a.txt#1 - add change 1 (text)
+$ fcc files @L2
+  //depot/tree/added/new.txt#1 - add change 2 (text)
+  //depot/tree/assets/huge.png#2 - edit change 2 (binary)
+  //depot/tree/assets/logo.png#2 - edit change 2 (binary)
+  //depot/tree/changed/b.txt#2 - edit change 2 (text)
+  //depot/tree/right/move.txt#1 - move/add change 2 (text)
+  //depot/tree/same/a.txt#1 - add change 1 (text)
+$ fcc files @L3 | wc -l
+  2001
+$ fcc print -q //depot/tree/assets/logo.png#1 | wc -c   -> 454
+$ fcc print -q //depot/tree/assets/logo.png#2 | wc -c   -> 456
+$ fcc print -q //depot/tree/assets/huge.png#1 | wc -c   -> 71841
+$ fcc print -q //depot/tree/assets/huge.png#2 | wc -c   -> 67705
+
+The GUI folder-diff label path sends a bare `@label` to `user-files` and
+filters the result to the requested folder on the client. A folder-suffixed
+form such as `fcc files //depot/tree/...@L1` is rejected by the core
+("must refer to client 'accept-ws' or a depot."), so the GUI's label/pattern
+split is required; this is a core syntax gap, not a GUI defect.
+
+Observed results
+----------------
+518-image-diff-side-by-side.png
+  logo.png opened from the Changed row of the folder diff with explicit
+  Revision #1 on the left and Revision #2 on the right. Side-by-side shows
+  the 96x64 red-yellow revision and the 96x64 blue-cyan revision, 454 B vs
+  456 B, same dimensions, "Raw bytes: differ (454 B vs 456 B)". The header,
+  mode controls, Fit/1:1/zoom, format note and 16 MiB/16-megapixel limits
+  are visible.
+
+519-image-diff-overlay.png
+  Overlay mode at opacity 0.50: the two revisions blend into a single
+  96x64 frame with the Opacity slider.
+
+520-image-diff-slider.png
+  Slider mode: the divider sits at 0.50 and the canvas shows revision #1 to
+  its left and revision #2 to its right.
+
+521-image-diff-tween.png
+  Tween mode with Play and a Blend slider; Blend 0.45 renders the
+  crossfade. The bottom-left readout reports "blend 0.45".
+
+522-image-diff-no-difference.png
+  Select logo.png and Open Diff with Head Revision #2 on the left and
+  Workspace on the right (the workspace is synced to head). Both sides are
+  96x64/456 B and the relation line reads "Raw bytes: identical (content
+  hash)" with "same dimensions"; the side-by-side pane renders the same
+  image twice.
+
+523-image-diff-oversized.png
+  huge.png opened as Revision #1 vs Revision #2. Both sides are reported as
+  5000x4000 px and the pane refuses to decode them: "The PNG is 5000x4000;
+  this view refuses to decode more than 16 megapixels." Raw bytes still
+  report 70.2 KiB vs 66.1 KiB and the canvas says an image side is
+  unavailable. No partial texture is shown.
+
+524-folder-diff-all.png
+  Folder Diff with Left //depot/tree/...@L1 and Right
+  //depot/tree/...@L2. Header: "Total 7 · Identical 1 · Changed 3 ·
+  Unique 2 (left 1 / right 1) · Moved 1". Rows: added/new.txt (Unique
+  right), assets/huge.png, assets/logo.png and changed/b.txt (Changed),
+  left/move.txt -> right/move.txt (Moved), removed/old.txt (Unique left),
+  same/a.txt (Identical). Left/right revisions and actions match @L1/@L2.
+
+525-folder-diff-changed-filter.png
+  Changed (3) filter: only assets/huge.png (#1 add -> #2 edit),
+  assets/logo.png and changed/b.txt are drawn; the counts and the All (7)
+  control stay visible.
+
+526-folder-diff-unique-filter.png
+  Unique (2) filter: added/new.txt is Unique right and removed/old.txt is
+  Unique left, each with its single-side revision and a "(missing)" other
+  side.
+
+527-folder-diff-moved-filter.png
+  Moved (1) filter: the single pair left/move.txt -> right/move.txt is
+  shown as #1 add -> #1 move/add. This frame is from the final build and
+  uses the ASCII relationship label described under "Defect found and
+  fixed".
+
+Supporting frames (unnumbered, cited here)
+------------------------------------------
+folder-diff-identical-filter.png
+  Identical (1) filter on the same L1/L2 pair: only same/a.txt remains,
+  shown as #1 add -> #1 add.
+
+folder-diff-no-difference.png
+  Left and right both //depot/tree/...@L2: "Total 6 · Identical 6 ·
+  Changed 0 · Unique 0 (left 0 / right 0) · Moved 0" and six Identical
+  rows; a no-difference folder comparison is explicit rather than empty.
+
+folder-diff-capped.png
+  Left and right both //depot/tree/...@L3 (2,001 labelled files): "Total
+  2000 · Identical 2000" with the notice "One or both queries were capped
+  at 2000 files (or the capture limit); the classification and counts may
+  be incomplete." The 2,001st file is not claimed as classified.
+
+These three support frames were captured before the moved-row label fix;
+they show Identical/Unique/capped rows only, so the moved-row string does
+not appear in them.
+
+Defect found and fixed
+----------------------
+The Moved row rendered the relationship with U+2192, and the bundled UI font
+has no glyph for it, so the live frame showed a missing-glyph box between the
+two paths ("left/move.txt [] right/move.txt"). The row and the refusal status
+now use `folder_move_pair_label`, which writes an ASCII "->" relationship.
+Test added in `folder_diff_tests`:
+  moved_pair_labels_use_a_renderable_ascii_arrow
+Before: the moved row in the pre-fix run; after: 527-folder-diff-moved-filter.png.
+Frames 518-527 were captured on the final build; the three support frames are
+from the immediately preceding build and show no moved row.
+
+Targeted checks
+---------------
+cargo test -p forcecraft-gui
+  -> 204 passed, 0 failed, 0 ignored.
+cargo test -p forcecraft-gui moved_pair_labels_use_a_renderable_ascii_arrow
+  -> 1 passed.
+./scripts/check-original-prose.sh
+  -> original-prose: ok.
+scripts/check-evidence-index.sh
+  -> expected gap 488-517 and "orphaned" for 518-527 before this section and
+     the index entry were added; 518-527 are contiguous and every file is
+     named in the EV-010 README. The 488-517 range belongs to the parallel
+     issue branches in this integration round and is not created here.
+
+Residual notes
+--------------
+- PNG is the only decoded image format in this build. JPG/JPEG, GIF, BMP and
+  WebP headers are measured and reported but their pixels are not rendered;
+  that is an explicit format limitation shown in the header, not a silent
+  fallback.
+- Pixel-delta metrics are unavailable because `user-print` returns bytes
+  only; the pane reports the content-hash/byte-length relation and dimension
+  equality instead of inventing a per-pixel delta.
+- `Identical` means the same revision and action on both sides. That is a
+  sound comparison for the same depot path at two labels (the seed used
+  here). Two unrelated folder roots can report `Identical` for unrelated
+  files that both happen to be #1 add, because the core exposes no content
+  digest through `user-files`; content equality across different paths would
+  need a core digest and is [PENDING].
+- A folder-suffixed `@label` query is not accepted by `fcc user-files`; the
+  GUI sends the bare label and filters client-side. The CLI syntax gap is a
+  core limitation, not a UI workaround to copy.
+- The folder label query is not bounded by `-m` on the server; the client
+  caps parsing at 2,000 entries and shows the cap notice (support frame
+  folder-diff-capped.png). Larger label sets were not driven beyond the
+  2,001-file fixture.
+- The folder `#revision` selector is refused with an explicit reason because
+  `user-files` reports head revisions only; it was not exercised as a
+  successful comparison.
+- The slider was exercised at its default 0.50 divider and tween at blend
+  0.45; dragging the slider divider across the canvas and the Play
+  animation were not separately recorded.
+- Only the X11/Xwayland backend was exercised. The disposable server, GUI
+  process and private display were stopped after the run.
