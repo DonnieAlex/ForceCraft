@@ -3196,7 +3196,8 @@ fn projected_usage(base: u64, delta: i64) -> i128 {
 /// without mutating state. Returns a submit-failure message on the first
 /// violation, with max-file-size checked first, then depot totals, then user
 /// totals. Accepted sizes are per depot path and already reflect add/edit/
-/// delete semantics.
+/// delete semantics. A total rejects growth past its limit; a submit that
+/// leaves an already over-limit total unchanged or reduces it is allowed.
 fn quota_violation(
     st: &State,
     submit_user: &str,
@@ -3254,8 +3255,13 @@ fn quota_violation(
             continue;
         }
         let delta = plan.depot_delta.get(root).copied().unwrap_or(0);
-        let projected = projected_usage(snapshot.depot.get(root).copied().unwrap_or(0), delta);
-        if projected > plan.max_depot_bytes as i128 {
+        let base = snapshot.depot.get(root).copied().unwrap_or(0);
+        let projected = projected_usage(base, delta);
+        // Reject growth beyond the limit, but let a submit proceed while it
+        // does not increase an already over-limit key. Otherwise lowering a
+        // quota below current usage would also refuse the deletes and
+        // shrinking edits needed to get back under it.
+        if projected > plan.max_depot_bytes as i128 && projected > base as i128 {
             return Some(format!(
                 "Submit failed: depot {} would use {} bytes; the quota is {} bytes.",
                 root, projected, plan.max_depot_bytes
@@ -3270,8 +3276,9 @@ fn quota_violation(
             continue;
         }
         let delta = plan.user_delta.get(user).copied().unwrap_or(0);
-        let projected = projected_usage(snapshot.user.get(user).copied().unwrap_or(0), delta);
-        if projected > plan.max_user_bytes as i128 {
+        let base = snapshot.user.get(user).copied().unwrap_or(0);
+        let projected = projected_usage(base, delta);
+        if projected > plan.max_user_bytes as i128 && projected > base as i128 {
             return Some(format!(
                 "Submit failed: user '{}' would use {} bytes; the quota is {} bytes.",
                 user, projected, plan.max_user_bytes
@@ -25554,6 +25561,141 @@ mod quota_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    fn quota_root(tag: &str) -> (std::path::PathBuf, String) {
+        let root = std::env::temp_dir().join(format!("fc-quota-{tag}-{}", random_hex(8)));
+        let root_s = root.to_string_lossy().into_owned();
+        (root, root_s)
+    }
+
+    fn two_heads(st: &mut State) {
+        st.files.insert("//depot/a.bin".to_string(), head(60, 1));
+        st.files.insert("//depot/b.bin".to_string(), head(60, 2));
+        st.changes.insert(1, change(1, "alice"));
+        st.changes.insert(2, change(2, "alice"));
+    }
+
+    #[test]
+    fn quota_for_sizes_enforces_overlapping_user_and_depot_bytes() {
+        if metadata::default_limits() != metadata::Limits::default() {
+            return;
+        }
+        let (root, root_s) = quota_root("overlap-bytes");
+        let st = default_state();
+        let sizes = vec![("//depot-a/file".to_string(), 120u64)];
+
+        // The user scope rejects first when it is the strictest one.
+        metadata::set_quota(&root_s, "user", "alice", 0, 100).unwrap();
+        metadata::set_quota(&root_s, "depot", "//depot-a", 0, 1000).unwrap();
+        let message = quota_for_sizes(&root_s, &st, "alice", &sizes).unwrap();
+        assert!(message.contains("user 'alice'"), "{message}");
+
+        // The depot scope still applies when the user scope is looser.
+        metadata::set_quota(&root_s, "user", "alice", 0, 1000).unwrap();
+        metadata::set_quota(&root_s, "depot", "//depot-a", 0, 100).unwrap();
+        let message = quota_for_sizes(&root_s, &st, "alice", &sizes).unwrap();
+        assert!(message.contains("depot //depot-a"), "{message}");
+
+        // Equal usage is allowed; one byte over either scope is rejected.
+        let at_limit = vec![("//depot-a/file".to_string(), 100u64)];
+        assert_eq!(quota_for_sizes(&root_s, &st, "alice", &at_limit), None);
+        let over_limit = vec![("//depot-a/file".to_string(), 101u64)];
+        assert!(quota_for_sizes(&root_s, &st, "alice", &over_limit).is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quota_for_sizes_applies_the_strictest_file_size_to_every_depot() {
+        if metadata::default_limits() != metadata::Limits::default() {
+            return;
+        }
+        let (root, root_s) = quota_root("overlap-file");
+        let st = default_state();
+        metadata::set_quota(&root_s, "user", "alice", 1000, 0).unwrap();
+        metadata::set_quota(&root_s, "depot", "//depot-a", 20, 0).unwrap();
+        metadata::set_quota(&root_s, "depot", "//depot-b", 10, 0).unwrap();
+
+        // The smallest configured file limit wins for every file in the
+        // submit, including the file in the depot with the larger limit.
+        let both_fit = vec![
+            ("//depot-a/x".to_string(), 8u64),
+            ("//depot-b/y".to_string(), 8u64),
+        ];
+        assert_eq!(quota_for_sizes(&root_s, &st, "alice", &both_fit), None);
+        let looser_depot_too_big = vec![
+            ("//depot-a/x".to_string(), 15u64),
+            ("//depot-b/y".to_string(), 8u64),
+        ];
+        let message = quota_for_sizes(&root_s, &st, "alice", &looser_depot_too_big).unwrap();
+        assert!(message.contains("//depot-a/x"));
+        assert!(message.contains("15 bytes"));
+        assert!(message.contains("10 bytes"), "{message}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quota_for_sizes_zero_rows_are_unlimited() {
+        if metadata::default_limits() != metadata::Limits::default() {
+            return;
+        }
+        let (root, root_s) = quota_root("zero");
+        metadata::set_quota(&root_s, "user", "alice", 0, 0).unwrap();
+        metadata::set_quota(&root_s, "depot", "//depot", 0, 0).unwrap();
+        assert_eq!(
+            metadata::effective_limits(&root_s, "alice", "//depot").unwrap(),
+            metadata::Limits::default()
+        );
+
+        let st = default_state();
+        let large = vec![("//depot/huge.bin".to_string(), 1u64 << 40)];
+        assert_eq!(quota_for_sizes(&root_s, &st, "alice", &large), None);
+
+        // A zero file-size cell does not disable a byte limit in the same row.
+        metadata::set_quota(&root_s, "user", "alice", 0, 10).unwrap();
+        let message = quota_for_sizes(&root_s, &st, "alice", &large).unwrap();
+        assert!(message.contains("user 'alice'"), "{message}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quota_violation_allows_reducing_submits_after_a_limit_drop() {
+        // A lowered quota can sit below current usage. Deletes and shrinking
+        // edits must still reduce the overage instead of being refused until
+        // an administrator raises the limit again.
+        let mut st = default_state();
+        two_heads(&mut st);
+
+        let delete_one = vec![("//depot/a.bin".to_string(), 0u64)];
+        assert_eq!(
+            quota_violation(&st, "alice", &delete_one, &limits(0, 50, 0)),
+            None
+        );
+        assert_eq!(
+            quota_violation(&st, "alice", &delete_one, &limits(0, 0, 50)),
+            None
+        );
+
+        let shrink = vec![("//depot/a.bin".to_string(), 20u64)];
+        assert_eq!(
+            quota_violation(&st, "alice", &shrink, &limits(0, 50, 0)),
+            None
+        );
+
+        // Growth is still refused while the key remains above its limit.
+        let grow = vec![("//depot/b.bin".to_string(), 70u64)];
+        let message = quota_violation(&st, "alice", &grow, &limits(0, 50, 0)).unwrap();
+        assert!(message.contains("user 'alice'"), "{message}");
+        assert!(message.contains("130 bytes"), "{message}");
+        let message = quota_violation(&st, "alice", &grow, &limits(0, 0, 50)).unwrap();
+        assert!(message.contains("depot //depot"), "{message}");
+
+        // A new file that pushes a key further over the limit is refused.
+        let add = vec![("//depot/new.bin".to_string(), 5u64)];
+        assert!(quota_violation(&st, "alice", &add, &limits(0, 50, 0)).is_some());
+    }
 }
 
 #[cfg(test)]
@@ -31451,6 +31593,177 @@ mod lazy_write_tests {
             assert_eq!(loaded.archives[0].rev, 1);
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    fn leftover_spool_names(root: &std::path::Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(root.join("tmp")) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("spool-") || name.starts_with("upload-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn has_message(frames: &[Message], needle: &str) -> bool {
+        frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .map(|text| text.contains(needle))
+                .unwrap_or(false)
+                || frame
+                    .get_str("message")
+                    .map(|text| text.contains(needle))
+                    .unwrap_or(false)
+        })
+    }
+
+    fn has_ack(frames: &[Message]) -> bool {
+        frames
+            .iter()
+            .any(|frame| frame.func() == Some("client-Ack"))
+    }
+
+    fn quota_add_session(local: &str) -> Vec<Message> {
+        let mut open = Message::new();
+        open.put("func", "dm-LbrOpen")
+            .put("path", local)
+            .put("user", "alice")
+            .put("client", "ws1");
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "submit")
+            .put("data", "0123456789");
+        let mut submitted = Message::new();
+        submitted.put("func", "dm-SubmitFile").put("handle", "submit");
+        let commit = message("dm-CommitSubmit", "alice", "ws1", "/ws");
+        vec![
+            message("user-submit", "alice", "ws1", "/ws"),
+            open,
+            write,
+            submitted,
+            commit,
+        ]
+    }
+
+    fn quota_add_state(root: &str, depot: &str, local: &str) -> Arc<RwLock<State>> {
+        loaded_for_write(root, false, |state| {
+            state.opened.insert(
+                local.to_string(),
+                OpenedFile {
+                    depot_file: depot.to_string(),
+                    action: "add".to_string(),
+                    local_file: local.to_string(),
+                    change: 0,
+                    locked: false,
+                    client: "ws1".to_string(),
+                    file_type: "text".to_string(),
+                },
+            );
+        })
+    }
+
+    #[test]
+    fn quota_rejection_precedes_the_submit_ack_and_leaves_no_spool() {
+        if metadata::default_limits() != metadata::Limits::default() {
+            return;
+        }
+        let root = scratch("quota-ack");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/q.bin";
+        let local = "/ws/q.bin";
+        let state = quota_add_state(&root_s, depot, local);
+        metadata::set_quota(&root_s, "user", "alice", 0, 4).unwrap();
+
+        let bytes = run(&root_s, &state, &quota_add_session(local));
+        let frames = decode_all(&bytes);
+        assert!(!has_ack(&frames), "a rejected submit must not be acknowledged");
+        assert!(has_message(&frames, "Submit failed:"));
+        assert!(has_message(&frames, "user 'alice'"));
+
+        let st = state.read_ok();
+        assert!(!st.files.contains_key(depot), "no revision may be stored");
+        drop(st);
+        assert_eq!(leftover_spool_names(&root), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quota_recheck_blocks_commit_after_a_mid_submit_limit_drop() {
+        if metadata::default_limits() != metadata::Limits::default() {
+            return;
+        }
+        let root = scratch("quota-commit");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/q.bin";
+        let local = "/ws/q.bin";
+        let state = quota_add_state(&root_s, depot, local);
+        state.write_ok().bootstrap_super = Some("alice".to_string());
+
+        // The first four messages pass the final-ACK check (no quota yet).
+        // The admin command then lowers the limit through the same session,
+        // and dm-CommitSubmit must re-check under the write lock.
+        let mut session = quota_add_session(local);
+        session.truncate(4);
+        let mut lower = message("user-admin", "alice", "ws1", "/ws");
+        for arg in ["quota", "--user", "alice", "--max-bytes", "4"] {
+            lower.put("", arg);
+        }
+        session.push(lower);
+        session.push(message("dm-CommitSubmit", "alice", "ws1", "/ws"));
+
+        let bytes = run(&root_s, &state, &session);
+        let frames = decode_all(&bytes);
+        assert!(has_ack(&frames), "the ACK precedes the reduction");
+        assert!(has_message(&frames, "user 'alice'"));
+        assert!(has_message(&frames, "the quota is 4 bytes"));
+
+        let st = state.read_ok();
+        assert!(
+            !st.files.contains_key(depot),
+            "the commit re-check must run before mutation"
+        );
+        drop(st);
+        assert_eq!(leftover_spool_names(&root), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_upload_rejection_removes_the_spool_part() {
+        if metadata::default_limits() != metadata::Limits::default() {
+            return;
+        }
+        let root = scratch("quota-spool");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/q.bin";
+        let local = "/ws/q.bin";
+        let state = quota_add_state(&root_s, depot, local);
+        metadata::set_quota(&root_s, "depot", "//depot", 4, 0).unwrap();
+
+        let bytes = run(&root_s, &state, &quota_add_session(local));
+        let frames = decode_all(&bytes);
+        assert!(!has_ack(&frames));
+        assert!(has_message(&frames, "larger than the maximum file size"));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("limit") == Some("4")),
+            "{frames:#?}"
+        );
+
+        let st = state.read_ok();
+        assert!(!st.files.contains_key(depot));
+        drop(st);
+        assert_eq!(
+            leftover_spool_names(&root),
+            Vec::<String>::new(),
+            "a rejected upload must not leave a resumable part"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

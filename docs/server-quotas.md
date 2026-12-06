@@ -76,6 +76,12 @@ performs the delete.
 4. **Read-only operations are never quota-checked.** `print`, `sync`, `files`,
    `filelog`, and other reads are unaffected. Quotas gate writes, not reads.
 
+Lowering a limit below current usage does not lock the tree. A byte total is
+refused only when the submit increases it beyond the limit; deletes and edits
+that leave an over-limit total flat or reduce it still proceed, so the overage
+can be worked down without an administrator raising the limit again. The user
+and depot totals follow the same rule.
+
 Messages are reported as normal server message lines, for example:
 
 ```
