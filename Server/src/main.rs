@@ -2621,21 +2621,48 @@ fn login_key(user: &str, peer: Option<std::net::SocketAddr>) -> String {
     )
 }
 
+/// Failed attempts needed before the exponential delay starts.
+const LOGIN_BACKOFF_THRESHOLD: u32 = 5;
+
+/// Delay for a failure count of at least the threshold: 1, 2, 4, … 64 seconds.
+fn login_backoff_delay(count: u32) -> u64 {
+    2u64.pow(count.saturating_sub(LOGIN_BACKOFF_THRESHOLD).min(6))
+}
+
+/// Remaining backoff for one failure record, or `None` when no window is open.
+/// The caller holds the failure-map lock; no key material is involved.
+fn login_backoff_remaining(last: Instant, count: u32) -> Option<u64> {
+    if count < LOGIN_BACKOFF_THRESHOLD {
+        return None;
+    }
+    let delay = login_backoff_delay(count);
+    let elapsed = last.elapsed().as_secs();
+    (elapsed < delay).then(|| delay - elapsed)
+}
+
 /// Return the remaining backoff after repeated failures for this user/host.
 fn login_backoff(user: &str, peer: Option<std::net::SocketAddr>) -> Option<u64> {
     let key = login_key(user, peer);
     let failures = login_failures().lock_ok();
     let (last, count) = failures.get(&key)?;
-    if *count < 5 {
-        return None;
+    login_backoff_remaining(*last, *count)
+}
+
+/// Aggregate the open login backoff windows: how many user/host records are
+/// currently delayed and the longest remaining delay in seconds. The map keys
+/// never leave this function, so the diagnostic carries no user name or host
+/// address.
+fn login_backoff_window() -> (usize, u64) {
+    let failures = login_failures().lock_ok();
+    let mut active = 0usize;
+    let mut max_remaining = 0u64;
+    for (last, count) in failures.values() {
+        if let Some(remaining) = login_backoff_remaining(*last, *count) {
+            active += 1;
+            max_remaining = max_remaining.max(remaining);
+        }
     }
-    let delay = 2u64.pow((*count - 5).min(6));
-    let elapsed = last.elapsed().as_secs();
-    if elapsed >= delay {
-        None
-    } else {
-        Some(delay - elapsed)
-    }
+    (active, max_remaining)
 }
 
 fn record_login_failure(user: &str, peer: Option<std::net::SocketAddr>) {
@@ -2654,8 +2681,39 @@ fn record_login_failure(user: &str, peer: Option<std::net::SocketAddr>) {
     entry.1 = entry.1.saturating_add(1);
 }
 
-fn clear_login_failures(user: &str, peer: Option<std::net::SocketAddr>) {
-    login_failures().lock_ok().remove(&login_key(user, peer));
+/// Remove the failure record for this user/host. Returns `true` when the record
+/// had reached the backoff threshold, so the caller can count one reset.
+fn clear_login_failures(user: &str, peer: Option<std::net::SocketAddr>) -> bool {
+    let removed = login_failures().lock_ok().remove(&login_key(user, peer));
+    removed
+        .map(|(_, count)| count >= LOGIN_BACKOFF_THRESHOLD)
+        .unwrap_or(false)
+}
+
+/// Count a refused attempt while a backoff window is still open, then return
+/// the remaining delay to report. Only aggregate counters change here.
+fn login_backoff_check(
+    user: &str,
+    peer: Option<std::net::SocketAddr>,
+    admission: &AdmissionStats,
+) -> Option<u64> {
+    let remaining = login_backoff(user, peer);
+    if remaining.is_some() {
+        admission.backoff_activations.fetch_add(1, Ordering::Relaxed);
+    }
+    remaining
+}
+
+/// Clear failures after a successful login and count a reset when an active
+/// backoff record was actually removed.
+fn login_reset_after_success(
+    user: &str,
+    peer: Option<std::net::SocketAddr>,
+    admission: &AdmissionStats,
+) {
+    if clear_login_failures(user, peer) {
+        admission.backoff_resets.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 static SPOOL_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -4255,9 +4313,14 @@ fn run_server() -> std::io::Result<()> {
         let active = Arc::clone(&active_connections);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(admission_secs));
+            let (backoff_active, backoff_max_remaining_secs) = login_backoff_window();
             println!(
                 "forcecraft: admission stats {} strict_commits={}",
-                stats.snapshot(active.load(Ordering::Relaxed)),
+                stats.snapshot(
+                    active.load(Ordering::Relaxed),
+                    backoff_active,
+                    backoff_max_remaining_secs,
+                ),
                 strict_wal_commit_count()
             );
         });
@@ -7076,12 +7139,22 @@ struct AdmissionStats {
     auth_failures: AtomicU64,
     idle_timeouts: AtomicU64,
     disconnects: AtomicU64,
+    backoff_activations: AtomicU64,
+    backoff_resets: AtomicU64,
 }
 
 impl AdmissionStats {
-    fn snapshot(&self, active: usize) -> String {
+    /// `backoff_active` and `backoff_max_remaining_secs` describe the login
+    /// backoff state at snapshot time; both are aggregates, never user or host
+    /// identifiers.
+    fn snapshot(
+        &self,
+        active: usize,
+        backoff_active: usize,
+        backoff_max_remaining_secs: u64,
+    ) -> String {
         format!(
-            "accepted={} rejected_global={} rejected_per_ip={} tls_failures={} auth_failures={} idle_timeouts={} disconnects={} active={active}",
+            "accepted={} rejected_global={} rejected_per_ip={} tls_failures={} auth_failures={} idle_timeouts={} disconnects={} active={active} backoff_activations={} backoff_active={backoff_active} backoff_max_remaining_secs={backoff_max_remaining_secs} backoff_resets={}",
             self.accepted.load(Ordering::Relaxed),
             self.rejected_global.load(Ordering::Relaxed),
             self.rejected_per_ip.load(Ordering::Relaxed),
@@ -7089,6 +7162,8 @@ impl AdmissionStats {
             self.auth_failures.load(Ordering::Relaxed),
             self.idle_timeouts.load(Ordering::Relaxed),
             self.disconnects.load(Ordering::Relaxed),
+            self.backoff_activations.load(Ordering::Relaxed),
+            self.backoff_resets.load(Ordering::Relaxed),
         )
     }
 }
@@ -14517,7 +14592,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .unwrap_or(0);
                         let admission = SERVER_ADMISSION
                             .get()
-                            .map(|stats| stats.snapshot(active))
+                            .map(|stats| {
+                                let (backoff_active, backoff_max_remaining_secs) =
+                                    login_backoff_window();
+                                stats.snapshot(active, backoff_active, backoff_max_remaining_secs)
+                            })
                             .unwrap_or_else(|| format!("active={active}"));
                         for line in sysinfo_lines(
                             root,
@@ -15671,7 +15750,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "dm-Login" => {
-                if let Some(seconds) = login_backoff(&user, peer) {
+                if let Some(seconds) = login_backoff_check(&user, peer, admission) {
                     admission.auth_failures.fetch_add(1, Ordering::Relaxed);
                     send_message_line(
                         &mut stream,
@@ -15692,7 +15771,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                     }
                     Some(p) if verify_password(&p, &data) => {
-                        clear_login_failures(&user, peer);
+                        login_reset_after_success(&user, peer, admission);
                         // Upgrade legacy plaintext/hash records on successful login.
                         let needs_upgrade = !p.starts_with("fc1$");
                         let server_addr = local
@@ -32986,13 +33065,66 @@ mod admission_stats_tests {
         stats.auth_failures.fetch_add(5, Ordering::Relaxed);
         stats.idle_timeouts.fetch_add(6, Ordering::Relaxed);
         stats.disconnects.fetch_add(7, Ordering::Relaxed);
+        stats.backoff_activations.fetch_add(8, Ordering::Relaxed);
+        stats.backoff_resets.fetch_add(2, Ordering::Relaxed);
 
-        let text = stats.snapshot(9);
+        let text = stats.snapshot(9, 3, 4);
         assert_eq!(
             text,
             "accepted=2 rejected_global=1 rejected_per_ip=3 tls_failures=4 \
-             auth_failures=5 idle_timeouts=6 disconnects=7 active=9"
+             auth_failures=5 idle_timeouts=6 disconnects=7 active=9 \
+             backoff_activations=8 backoff_active=3 backoff_max_remaining_secs=4 \
+             backoff_resets=2"
         );
+    }
+
+    #[test]
+    fn login_backoff_counters_report_window_and_reset() {
+        let peer: Option<std::net::SocketAddr> = Some("127.0.0.1:23456".parse().unwrap());
+        let user = format!("backoff-stats-{}", random_hex(4));
+        let admission = AdmissionStats::default();
+
+        // Twelve failures put the window at the 64-second cap, far beyond the
+        // few milliseconds this test spends between calls.
+        for _ in 0..12 {
+            record_login_failure(&user, peer);
+        }
+        assert_eq!(login_backoff_delay(12), 64);
+        assert!(login_backoff_check(&user, peer, &admission).is_some());
+        assert!(login_backoff_check(&user, peer, &admission).is_some());
+        assert_eq!(admission.backoff_activations.load(Ordering::Relaxed), 2);
+
+        // The snapshot exposes only aggregate window state, never the key.
+        let (active, remaining) = login_backoff_window();
+        assert!(active >= 1);
+        assert!((1..=64).contains(&remaining));
+        let text = admission.snapshot(1, active, remaining);
+        assert!(text.contains("backoff_activations=2"));
+        assert!(text.contains(&format!("backoff_active={active}")));
+        assert!(text.contains(&format!("backoff_max_remaining_secs={remaining}")));
+        assert!(!text.contains(&user), "{text}");
+        assert!(!text.contains("127.0.0.1"), "{text}");
+
+        // A successful login clears the record and counts exactly one reset.
+        login_reset_after_success(&user, peer, &admission);
+        assert_eq!(admission.backoff_resets.load(Ordering::Relaxed), 1);
+        assert!(login_backoff(&user, peer).is_none());
+
+        // No record left, so another success is not counted as a reset.
+        login_reset_after_success(&user, peer, &admission);
+        assert_eq!(admission.backoff_resets.load(Ordering::Relaxed), 1);
+        assert!(admission.snapshot(0, 0, 0).contains("backoff_resets=1"));
+    }
+
+    #[test]
+    fn backoff_window_expires_after_the_delay() {
+        let stale = Instant::now() - Duration::from_secs(10);
+        assert!(login_backoff_remaining(stale, 8).is_none());
+        let near = login_backoff_remaining(Instant::now(), 12).unwrap();
+        assert!((63..=64).contains(&near));
+        assert_eq!(login_backoff_delay(5), 1);
+        assert_eq!(login_backoff_delay(8), 8);
+        assert_eq!(login_backoff_delay(12), 64);
     }
 
     #[test]
