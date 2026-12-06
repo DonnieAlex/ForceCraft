@@ -477,7 +477,7 @@ on Windows.
 |---|---|---|
 | PowerShell parse | `[System.Management.Automation.Language.Parser]::ParseFile` on `scripts/install-server-windows.ps1` | 0 errors. |
 | Fresh dry run | `install-server-windows.ps1 -WhatIf -Source <dummy>` with temporary `ProgramFiles`/`ProgramData` | All nine planned actions printed, summary printed, no files or service created. |
-| Preserved-env warning | Same dry run with an existing `forcecraft.env` at port 1666 and `-Port 1777` | Two warnings (bind and port) naming the preserved values; no write. |
+| Preserved-env warning | Same dry run with an existing `forcecraft.env` at port 1666 and `-Port 1777 -Bind 0.0.0.0` | Two warnings (bind and port) naming the preserved values; no write. |
 | Firewall port source | Same dry run with fake `Get-NetFirewallRule`/`New-NetFirewallRule` under `-WhatIf` | The rule name/port followed the preserved 1666, not the rejected 1777. |
 | Uninstall rule lookup | `-WhatIf -Uninstall` with fake `Get-Service`/`Get-NetFirewallRule`, env port 1666 then 1777 | Queried `ForceCraft (1666)` then `ForceCraft (1777)`; no removal under `-WhatIf`. |
 | Windows cross-compile | `cargo check -p forcecraft --target x86_64-pc-windows-gnu` | **Blocked:** no `x86_64-w64-mingw32-gcc`; `libsqlite3-sys` build script stopped before the crate graph was checked. This is a host toolchain gap, not a source error. |
