@@ -1,0 +1,105 @@
+# P2-7 theme run — Light, Dark and System (2026-12-06)
+
+Claim: the GUI palette is a runtime model. Selecting Light, Dark or System on
+Preferences → Display repaints the main surfaces immediately, `ui.display.theme`
+persists, a relaunch restores the selection, System follows a detectable
+platform preference and falls back to Dark when none is available.
+
+## Environment
+
+- Branch `issue/193-gui-theme`, code commit `3034d86` on base `4f89e37`.
+- GUI debug build: `Gui/target/debug/forcecraft-gui` (X11/Xwayland display `:0`,
+  1600×1000 inner window).
+- Server: `target/release/forcecraft` from the main checkout,
+  `FORCECRAFT_PORT=17993`, `FORCECRAFT_ROOT=/tmp/opencode/fc-193/root`.
+- Workspace: client `accept-ws`, user `accept`, root
+  `/tmp/opencode/fc-193/ws`, view `//depot/... //accept-ws/...`.
+  `fcc files` reported `//depot/docs/readme.md#1` and
+  `//depot/src/hello.txt#1`, both from change 1.
+- Settings: isolated `FORCECRAFT_GUI_SETTINGS`; isolated
+  `FORCECRAFT_GUI_SOCKET`.
+- Input: XTest pointer events through a small ctypes helper. Captures: the
+  built-in `FORCECRAFT_GUI_SCREENSHOT` PPM hook for startup/relaunch frames and
+  ImageMagick `import -window` for the live-click frames.
+
+## Live selection without a restart
+
+One process opened Preferences → Display with Dark selected. The
+`Application color scheme` combo was opened and clicked through XTest:
+
+1. Light: the whole window repainted light without a restart; the settings
+   file gained `ui.display.theme=light` (frame 592).
+2. Dark: the window repainted dark; the file changed to
+   `ui.display.theme=dark` (frame 593).
+3. System: the combo showed System and, with no `GTK_THEME`, `COLORFGBG` or
+   platform query result available on this host, the painted palette stayed on
+   the documented Dark fallback; the file changed to
+   `ui.display.theme=system` (frame 594).
+4. Light again, then the window was closed through the title-bar close button.
+   The persisted value was `ui.display.theme=light`.
+
+A relaunch with the same settings file and no theme environment override
+started light (frame 597), proving the choice survives the process.
+
+## System detection
+
+System mode was also started with a detectable platform signal:
+
+- `GTK_THEME=Adwaita:light` painted the light palette (frame 595).
+- `GTK_THEME=Adwaita:dark` painted the dark palette (frame 596).
+
+The detection order is `GTK_THEME`, `COLORFGBG`, then the platform query
+(macOS `AppleInterfaceStyle`, Windows `AppsUseLightTheme`, Linux GNOME
+`color-scheme`), then Dark. A malformed or absent signal falls back to Dark.
+
+## Settings excerpt (live run, final)
+
+```
+ui.display.date_format=os
+ui.display.seconds=0
+ui.display.theme=light
+ui.display.time_format=24h
+ui.display.timezone=server
+ui.version=1
+```
+
+During the same run the value was observed as `light`, `dark`, `system`, then
+`light`; every write came from the debounced UI save, not a manual edit.
+
+## Frames
+
+| Number | Frame | Observation |
+|---|---|---|
+| 588 | `588-gui-theme-dark-main.png` | Historical Dark palette: dark panels, light ink, live Files rows. |
+| 589 | `589-gui-theme-light-main.png` | Light palette: pale panels, dark ink, dark-tinted monochrome icons, readable live rows. |
+| 590 | `590-gui-theme-display-dark.png` | Display page with Dark selected. |
+| 591 | `591-gui-theme-display-light.png` | Display page with Light selected. |
+| 592 | `592-gui-theme-display-light-selected-live.png` | Same process after the live click: window repainted light, combo shows Light. |
+| 593 | `593-gui-theme-display-dark-selected-live.png` | Same process after selecting Dark. |
+| 594 | `594-gui-theme-display-system-selected-live.png` | Same process after selecting System; no platform signal, so the Dark fallback painted. |
+| 595 | `595-gui-theme-system-light.png` | System started with `GTK_THEME=Adwaita:light`. |
+| 596 | `596-gui-theme-system-dark.png` | System started with `GTK_THEME=Adwaita:dark`. |
+| 597 | `597-gui-theme-relaunch-light.png` | Relaunch from the persisted `ui.display.theme=light`; no environment override. |
+
+## Checks
+
+- `cargo test -p forcecraft-gui` — 232 passed.
+- `cargo check -p forcecraft-gui` — clean.
+- `./scripts/check-original-prose.sh` — ok.
+
+Focused tests: `theme_tests` covers the dark default, light/dark key
+round-trip, WCAG contrast for the light ink/accent/error/warning, live
+`configure_style` repaint, System detection/fallback, platform parsers and the
+settings-file round trip.
+
+## Residual
+
+- Icon scaling and the separate app/content/log font pickers were not changed;
+  they remain `[PENDING]` in P2-7 and the Display page still says the icon
+  control needs a restart.
+- The detail-tab item-count toggle remains `[PENDING]`.
+- System mode samples the preference when it is applied and every two seconds
+  while it is selected; a compositor that changes theme without exposing any
+  of the documented signals is indistinguishable from the Dark fallback.
+- Only Linux X11/Xwayland was exercised. macOS and Windows detection paths
+  compile conditionally and their parsers are unit-tested, but were not run.

@@ -26,51 +26,414 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
-// Palette (docs/ui-spec/08-visual-tokens.md)
+// Theme (runtime palette)
+//
+// The palette used to be a set of compile-time constants. It is now a small
+// runtime model: one semantic token set per theme, a process-wide active theme
+// that the painters read, and a preference that is persisted in the settings
+// file. `ThemePreference::Dark` keeps the historical palette and is the
+// default. `System` samples the platform preference when it is applied and
+// falls back to `Dark` when no signal is detectable.
 // ---------------------------------------------------------------------------
 
-const BG: Color32 = Color32::from_rgb(0x33, 0x33, 0x34);
-const BG_ALT: Color32 = Color32::from_rgb(0x36, 0x36, 0x37);
-const BG_RAISED: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3B);
-const BG_POPUP: Color32 = Color32::from_rgb(0x33, 0x33, 0x34);
-const BG_PRESSED: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
-const BG_FILTER: Color32 = Color32::from_rgb(0x2E, 0x2E, 0x2F);
-const HAIRLINE: Color32 = Color32::from_rgb(0x44, 0x44, 0x44);
-const HAIRLINE_DARK: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
-const DIVIDER: Color32 = Color32::from_rgb(0x44, 0x44, 0x44);
-const HEADER_BG: Color32 = Color32::from_rgb(0x71, 0x72, 0x75);
-const HEADER_TOP: Color32 = Color32::from_rgb(0x87, 0x88, 0x8B);
-const HEADER_MID: Color32 = Color32::from_rgb(0x71, 0x72, 0x75);
-const HEADER_BOTTOM: Color32 = Color32::from_rgb(0x6D, 0x6E, 0x70);
-const HEADER_LINE_TOP: Color32 = Color32::from_rgb(0x3D, 0x3C, 0x3C);
-const HEADER_LINE_BOTTOM: Color32 = Color32::from_rgb(0x47, 0x48, 0x4A);
-const HEADER_TEXT: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
-const TEXT: Color32 = Color32::from_rgb(0xD1, 0xD3, 0xD6);
-const TEXT_SOFT: Color32 = Color32::from_rgb(0xCE, 0xCC, 0xCC);
-const TEXT_DIM: Color32 = Color32::from_rgb(0xAA, 0xAA, 0xAA);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
-const TEXT_DISABLED: Color32 = Color32::from_rgb(0x64, 0x65, 0x66);
-const ACCENT: Color32 = Color32::from_rgb(0x00, 0x88, 0xCC);
-const RED: Color32 = Color32::from_rgb(0xD4, 0x39, 0x35);
-const SELECTION: Color32 = Color32::from_rgb(0x20, 0x68, 0x83);
-const SELECTION_UNFOCUSED: Color32 = Color32::from_rgb(0x64, 0x65, 0x66);
-const SELECTION_LINE: Color32 = Color32::from_rgb(0x45, 0x49, 0x4C);
-const HOVER: Color32 = Color32::from_rgb(0x3D, 0x3D, 0x3E);
-const LOG_TEXT: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
-const TOOLTIP_BG: Color32 = Color32::from_rgb(0x4C, 0x4C, 0x4C);
-const ACTIVITY_BG: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
-const FIELD_BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
-const FIELD_BORDER: Color32 = Color32::from_rgb(0x4A, 0x4B, 0x4D);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeKind {
+    Light,
+    Dark,
+}
 
-// Integrated diff viewer (P0-4). Added/removed tints are derived from the
-// neutral panel palette and the existing red accent so the window keeps the
-// same visual language as the log/details panes.
-const DIFF_ADD: Color32 = Color32::from_rgb(0x86, 0xC0, 0x86);
-const DIFF_REMOVE: Color32 = Color32::from_rgb(0xE0, 0x7A, 0x76);
-const DIFF_ADD_BG: Color32 = Color32::from_rgb(0x2E, 0x3E, 0x2E);
-const DIFF_REMOVE_BG: Color32 = Color32::from_rgb(0x45, 0x2F, 0x2F);
-const DIFF_HUNK_BG: Color32 = Color32::from_rgb(0x2C, 0x35, 0x3A);
-const DIFF_GUTTER: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2C);
+impl ThemeKind {
+    fn from_u8(value: u8) -> Self {
+        if value == Self::Light as u8 {
+            Self::Light
+        } else {
+            Self::Dark
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemePreference {
+    Light,
+    Dark,
+    System,
+}
+
+impl ThemePreference {
+    const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::System];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::System => "System",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            "system" | "auto" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+impl Default for ThemePreference {
+    fn default() -> Self {
+        Self::Dark
+    }
+}
+
+struct Palette {
+    bg: Color32,
+    bg_alt: Color32,
+    bg_raised: Color32,
+    bg_popup: Color32,
+    bg_pressed: Color32,
+    bg_filter: Color32,
+    hairline: Color32,
+    hairline_dark: Color32,
+    divider: Color32,
+    header_bg: Color32,
+    header_top: Color32,
+    header_mid: Color32,
+    header_bottom: Color32,
+    header_line_top: Color32,
+    header_line_bottom: Color32,
+    header_text: Color32,
+    text: Color32,
+    text_soft: Color32,
+    text_dim: Color32,
+    text_muted: Color32,
+    text_disabled: Color32,
+    accent: Color32,
+    error: Color32,
+    warning: Color32,
+    selection: Color32,
+    selection_unfocused: Color32,
+    selection_line: Color32,
+    hover: Color32,
+    log_text: Color32,
+    tooltip_bg: Color32,
+    activity_bg: Color32,
+    field_bg: Color32,
+    field_border: Color32,
+    diff_add: Color32,
+    diff_remove: Color32,
+    diff_add_bg: Color32,
+    diff_remove_bg: Color32,
+    diff_hunk_bg: Color32,
+    diff_gutter: Color32,
+}
+
+/// The historical dark palette. The values are unchanged so an existing
+/// installation opens with the same appearance after the theme refactor.
+static DARK_PALETTE: Palette = Palette {
+    bg: Color32::from_rgb(0x33, 0x33, 0x34),
+    bg_alt: Color32::from_rgb(0x36, 0x36, 0x37),
+    bg_raised: Color32::from_rgb(0x3A, 0x3A, 0x3B),
+    bg_popup: Color32::from_rgb(0x33, 0x33, 0x34),
+    bg_pressed: Color32::from_rgb(0x2B, 0x2B, 0x2B),
+    bg_filter: Color32::from_rgb(0x2E, 0x2E, 0x2F),
+    hairline: Color32::from_rgb(0x44, 0x44, 0x44),
+    hairline_dark: Color32::from_rgb(0x22, 0x22, 0x22),
+    divider: Color32::from_rgb(0x44, 0x44, 0x44),
+    header_bg: Color32::from_rgb(0x71, 0x72, 0x75),
+    header_top: Color32::from_rgb(0x87, 0x88, 0x8B),
+    header_mid: Color32::from_rgb(0x71, 0x72, 0x75),
+    header_bottom: Color32::from_rgb(0x6D, 0x6E, 0x70),
+    header_line_top: Color32::from_rgb(0x3D, 0x3C, 0x3C),
+    header_line_bottom: Color32::from_rgb(0x47, 0x48, 0x4A),
+    header_text: Color32::from_rgb(0x2B, 0x2B, 0x2B),
+    text: Color32::from_rgb(0xD1, 0xD3, 0xD6),
+    text_soft: Color32::from_rgb(0xCE, 0xCC, 0xCC),
+    text_dim: Color32::from_rgb(0xAA, 0xAA, 0xAA),
+    text_muted: Color32::from_rgb(0x88, 0x88, 0x88),
+    text_disabled: Color32::from_rgb(0x64, 0x65, 0x66),
+    accent: Color32::from_rgb(0x00, 0x88, 0xCC),
+    error: Color32::from_rgb(0xD4, 0x39, 0x35),
+    warning: Color32::from_rgb(0xE8, 0xC9, 0x5A),
+    selection: Color32::from_rgb(0x20, 0x68, 0x83),
+    selection_unfocused: Color32::from_rgb(0x64, 0x65, 0x66),
+    selection_line: Color32::from_rgb(0x45, 0x49, 0x4C),
+    hover: Color32::from_rgb(0x3D, 0x3D, 0x3E),
+    log_text: Color32::from_rgb(0x88, 0x88, 0x88),
+    tooltip_bg: Color32::from_rgb(0x4C, 0x4C, 0x4C),
+    activity_bg: Color32::from_rgb(0x40, 0x40, 0x40),
+    field_bg: Color32::from_rgb(0x20, 0x20, 0x20),
+    field_border: Color32::from_rgb(0x4A, 0x4B, 0x4D),
+    diff_add: Color32::from_rgb(0x86, 0xC0, 0x86),
+    diff_remove: Color32::from_rgb(0xE0, 0x7A, 0x76),
+    diff_add_bg: Color32::from_rgb(0x2E, 0x3E, 0x2E),
+    diff_remove_bg: Color32::from_rgb(0x45, 0x2F, 0x2F),
+    diff_hunk_bg: Color32::from_rgb(0x2C, 0x35, 0x3A),
+    diff_gutter: Color32::from_rgb(0x2B, 0x2B, 0x2C),
+};
+
+/// A light token set with the same semantic keys. Text and controls use a dark
+/// ink on pale panels; the accent, error and warning colours are darkened so
+/// they keep readable contrast instead of reusing the dark-theme pastels.
+static LIGHT_PALETTE: Palette = Palette {
+    bg: Color32::from_rgb(0xF2, 0xF2, 0xF3),
+    bg_alt: Color32::from_rgb(0xE9, 0xE9, 0xEB),
+    bg_raised: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    bg_popup: Color32::from_rgb(0xFA, 0xFA, 0xFB),
+    bg_pressed: Color32::from_rgb(0xD6, 0xD6, 0xD9),
+    bg_filter: Color32::from_rgb(0xE4, 0xE4, 0xE7),
+    hairline: Color32::from_rgb(0xC3, 0xC5, 0xC8),
+    hairline_dark: Color32::from_rgb(0x9A, 0x9C, 0x9F),
+    divider: Color32::from_rgb(0xC3, 0xC5, 0xC8),
+    header_bg: Color32::from_rgb(0xD6, 0xD7, 0xD9),
+    header_top: Color32::from_rgb(0xEE, 0xEF, 0xF1),
+    header_mid: Color32::from_rgb(0xD6, 0xD7, 0xD9),
+    header_bottom: Color32::from_rgb(0xC7, 0xC9, 0xCC),
+    header_line_top: Color32::from_rgb(0xF7, 0xF8, 0xF9),
+    header_line_bottom: Color32::from_rgb(0xA9, 0xAB, 0xAE),
+    header_text: Color32::from_rgb(0x2B, 0x2B, 0x2B),
+    text: Color32::from_rgb(0x1F, 0x23, 0x28),
+    text_soft: Color32::from_rgb(0x2B, 0x2F, 0x34),
+    text_dim: Color32::from_rgb(0x5C, 0x61, 0x66),
+    text_muted: Color32::from_rgb(0x74, 0x79, 0x7E),
+    text_disabled: Color32::from_rgb(0xA0, 0xA4, 0xA9),
+    accent: Color32::from_rgb(0x00, 0x68, 0xA8),
+    error: Color32::from_rgb(0xB3, 0x26, 0x1E),
+    warning: Color32::from_rgb(0x8A, 0x52, 0x00),
+    selection: Color32::from_rgb(0xCC, 0xE4, 0xF7),
+    selection_unfocused: Color32::from_rgb(0xD8, 0xD8, 0xDC),
+    selection_line: Color32::from_rgb(0x7A, 0xA7, 0xC7),
+    hover: Color32::from_rgb(0xE2, 0xE3, 0xE6),
+    log_text: Color32::from_rgb(0x5C, 0x61, 0x66),
+    tooltip_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    activity_bg: Color32::from_rgb(0xE6, 0xE6, 0xE9),
+    field_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    field_border: Color32::from_rgb(0xB0, 0xB4, 0xB9),
+    diff_add: Color32::from_rgb(0x1A, 0x7F, 0x37),
+    diff_remove: Color32::from_rgb(0xB3, 0x26, 0x1E),
+    diff_add_bg: Color32::from_rgb(0xE6, 0xF4, 0xEA),
+    diff_remove_bg: Color32::from_rgb(0xFC, 0xE8, 0xE8),
+    diff_hunk_bg: Color32::from_rgb(0xE8, 0xF0, 0xFE),
+    diff_gutter: Color32::from_rgb(0xEF, 0xEF, 0xF1),
+};
+
+static ACTIVE_THEME: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(ThemeKind::Dark as u8);
+
+fn palette_for(kind: ThemeKind) -> &'static Palette {
+    match kind {
+        ThemeKind::Light => &LIGHT_PALETTE,
+        ThemeKind::Dark => &DARK_PALETTE,
+    }
+}
+
+fn active_theme() -> ThemeKind {
+    ThemeKind::from_u8(ACTIVE_THEME.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn set_active_theme(kind: ThemeKind) {
+    ACTIVE_THEME.store(kind.as_u8(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn current_palette() -> &'static Palette {
+    palette_for(active_theme())
+}
+
+fn theme_bg() -> Color32 { current_palette().bg }
+fn theme_bg_alt() -> Color32 { current_palette().bg_alt }
+fn theme_bg_raised() -> Color32 { current_palette().bg_raised }
+fn theme_bg_popup() -> Color32 { current_palette().bg_popup }
+fn theme_bg_pressed() -> Color32 { current_palette().bg_pressed }
+fn theme_bg_filter() -> Color32 { current_palette().bg_filter }
+fn theme_hairline() -> Color32 { current_palette().hairline }
+fn theme_hairline_dark() -> Color32 { current_palette().hairline_dark }
+fn theme_divider() -> Color32 { current_palette().divider }
+fn theme_header_bg() -> Color32 { current_palette().header_bg }
+fn theme_header_top() -> Color32 { current_palette().header_top }
+fn theme_header_mid() -> Color32 { current_palette().header_mid }
+fn theme_header_bottom() -> Color32 { current_palette().header_bottom }
+fn theme_header_line_top() -> Color32 { current_palette().header_line_top }
+fn theme_header_line_bottom() -> Color32 { current_palette().header_line_bottom }
+fn theme_header_text() -> Color32 { current_palette().header_text }
+fn theme_text() -> Color32 { current_palette().text }
+fn theme_text_soft() -> Color32 { current_palette().text_soft }
+fn theme_text_dim() -> Color32 { current_palette().text_dim }
+fn theme_text_muted() -> Color32 { current_palette().text_muted }
+fn theme_text_disabled() -> Color32 { current_palette().text_disabled }
+fn theme_accent() -> Color32 { current_palette().accent }
+fn theme_error() -> Color32 { current_palette().error }
+fn theme_warning() -> Color32 { current_palette().warning }
+fn theme_selection() -> Color32 { current_palette().selection }
+fn theme_selection_unfocused() -> Color32 { current_palette().selection_unfocused }
+fn theme_selection_line() -> Color32 { current_palette().selection_line }
+fn theme_hover() -> Color32 { current_palette().hover }
+fn theme_log_text() -> Color32 { current_palette().log_text }
+fn theme_tooltip_bg() -> Color32 { current_palette().tooltip_bg }
+fn theme_activity_bg() -> Color32 { current_palette().activity_bg }
+fn theme_field_bg() -> Color32 { current_palette().field_bg }
+fn theme_field_border() -> Color32 { current_palette().field_border }
+fn theme_diff_add() -> Color32 { current_palette().diff_add }
+fn theme_diff_remove() -> Color32 { current_palette().diff_remove }
+fn theme_diff_add_bg() -> Color32 { current_palette().diff_add_bg }
+fn theme_diff_remove_bg() -> Color32 { current_palette().diff_remove_bg }
+fn theme_diff_hunk_bg() -> Color32 { current_palette().diff_hunk_bg }
+fn theme_diff_gutter() -> Color32 { current_palette().diff_gutter }
+
+/// A palette colour is always safe to use as icon tint: the dark theme keeps
+/// the historical near-white, the light theme uses dark ink so the light SVG
+/// strokes remain visible.
+fn theme_icon_tint() -> Color32 {
+    theme_text_soft()
+}
+
+fn theme_icon_tint_disabled() -> Color32 {
+    theme_text_disabled()
+}
+
+/// Resolves a saved preference to the palette that should be painted. System
+/// mode samples the platform when the preference is applied; when no signal is
+/// available it falls back to the dark palette.
+fn resolve_theme(preference: ThemePreference) -> ThemeKind {
+    resolve_theme_from(preference, detect_system_theme())
+}
+
+fn resolve_theme_from(
+    preference: ThemePreference,
+    detected: Option<ThemeKind>,
+) -> ThemeKind {
+    match preference {
+        ThemePreference::Light => ThemeKind::Light,
+        ThemePreference::Dark => ThemeKind::Dark,
+        ThemePreference::System => detected.unwrap_or(ThemeKind::Dark),
+    }
+}
+
+fn parse_gtk_theme(value: &str) -> Option<ThemeKind> {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.contains("dark") {
+        Some(ThemeKind::Dark)
+    } else if lower.contains("light") {
+        Some(ThemeKind::Light)
+    } else {
+        None
+    }
+}
+
+fn parse_colorfgbg(value: &str) -> Option<ThemeKind> {
+    let background = value.trim().rsplit(';').next()?.trim().parse::<u8>().ok()?;
+    // ANSI 7 (white) and the bright variants 9..=15 describe a pale terminal
+    // background; 0..=6 and bright black 8 describe a dark one.
+    match background {
+        7 | 9..=15 => Some(ThemeKind::Light),
+        0..=6 | 8 => Some(ThemeKind::Dark),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_apps_use_light(value: &str) -> Option<ThemeKind> {
+    let lower = value.to_ascii_lowercase();
+    if !lower.contains("appsuselighttheme") {
+        return None;
+    }
+    match lower.split_whitespace().last()? {
+        "0x0" => Some(ThemeKind::Dark),
+        "0x1" => Some(ThemeKind::Light),
+        _ => None,
+    }
+}
+
+fn parse_gsettings_color_scheme(value: &str) -> Option<ThemeKind> {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.contains("prefer-dark") {
+        Some(ThemeKind::Dark)
+    } else if lower.contains("prefer-light") {
+        Some(ThemeKind::Light)
+    } else {
+        None
+    }
+}
+
+fn detect_system_theme() -> Option<ThemeKind> {
+    if let Ok(value) = std::env::var("GTK_THEME") {
+        if let Some(kind) = parse_gtk_theme(&value) {
+            return Some(kind);
+        }
+    }
+    if let Ok(value) = std::env::var("COLORFGBG") {
+        if let Some(kind) = parse_colorfgbg(&value) {
+            return Some(kind);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            return Some(if text.trim().eq_ignore_ascii_case("dark") {
+                ThemeKind::Dark
+            } else {
+                ThemeKind::Light
+            });
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let output = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "/v",
+                "AppsUseLightTheme",
+            ])
+            .output()
+            .ok()?;
+        if output.status.success() {
+            return parse_apps_use_light(&String::from_utf8_lossy(&output.stdout));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output()
+            .ok()?;
+        if output.status.success() {
+            return parse_gsettings_color_scheme(&String::from_utf8_lossy(&output.stdout));
+        }
+    }
+    None
+}
+
+/// Darkens a decorative colour for the light theme. These colours are not
+/// semantic tokens (user swatches, stream kinds, activity markers); multiplying
+/// them on a pale panel keeps them legible without inventing a second palette.
+fn on_theme(color: Color32) -> Color32 {
+    if active_theme() == ThemeKind::Light {
+        Color32::from_rgb(
+            (color.r() as f32 * 0.55) as u8,
+            (color.g() as f32 * 0.55) as u8,
+            (color.b() as f32 * 0.55) as u8,
+        )
+    } else {
+        color
+    }
+}
 const DIFF_MAX_LINES: usize = 50_000;
 const DIFF_DEFAULT_SIZE: (f32, f32) = (1120.0, 720.0);
 const DIFF_DEFAULT_POS: (f32, f32) = (220.0, 120.0);
@@ -2201,9 +2564,9 @@ impl NotificationSeverity {
 
     fn color(self) -> Color32 {
         match self {
-            NotificationSeverity::Info => ACCENT,
-            NotificationSeverity::Warning => Color32::from_rgb(0xE8, 0xC9, 0x5A),
-            NotificationSeverity::Error => RED,
+            NotificationSeverity::Info => theme_accent(),
+            NotificationSeverity::Warning => theme_warning(),
+            NotificationSeverity::Error => theme_error(),
         }
     }
 }
@@ -4627,11 +4990,11 @@ impl FolderDiffClass {
 
     fn color(self) -> Color32 {
         match self {
-            FolderDiffClass::Identical => DIFF_ADD,
-            FolderDiffClass::Changed => ACCENT,
+            FolderDiffClass::Identical => theme_diff_add(),
+            FolderDiffClass::Changed => theme_accent(),
             FolderDiffClass::UniqueLeft => REVGRAPH_INTEGRATION,
             FolderDiffClass::UniqueRight => REVGRAPH_MOVE,
-            FolderDiffClass::Moved => TEXT_SOFT,
+            FolderDiffClass::Moved => theme_text_soft(),
         }
     }
 }
@@ -6330,7 +6693,7 @@ fn stream_kind_rank(kind: &str) -> u8 {
 
 fn stream_kind_color(kind: &str) -> Color32 {
     let kind = stream_graph_kind(kind);
-    if kind.eq_ignore_ascii_case("mainline") {
+    let color = if kind.eq_ignore_ascii_case("mainline") {
         Color32::from_rgb(0x5A, 0xA4, 0xDB)
     } else if kind.eq_ignore_ascii_case("development") {
         Color32::from_rgb(0x6F, 0xB8, 0x7C)
@@ -6342,7 +6705,8 @@ fn stream_kind_color(kind: &str) -> Color32 {
         Color32::from_rgb(0x74, 0xB8, 0xB0)
     } else {
         Color32::from_rgb(0x9A, 0x9C, 0x9F)
-    }
+    };
+    on_theme(color)
 }
 
 fn stream_kind_glyph(kind: &str) -> &'static str {
@@ -7460,8 +7824,8 @@ fn paint_image_diff_canvas(
     image: &mut ImageDiffState,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, 0.0, BG_ALT);
-    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+    painter.rect_filled(rect, 0.0, theme_bg_alt());
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, theme_hairline_dark()));
     let view = rect.shrink(10.0);
     if view.width() < 16.0 || view.height() < 16.0 {
         return;
@@ -7484,7 +7848,7 @@ fn paint_image_diff_canvas(
                          texture limit."
                     ),
                     FontId::proportional(12.0),
-                    DIFF_REMOVE,
+                    theme_diff_remove(),
                 );
                 return;
             }
@@ -7518,7 +7882,7 @@ fn paint_image_diff_canvas(
             Align2::CENTER_CENTER,
             message,
             FontId::proportional(12.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         ui.ctx().request_repaint();
         return;
@@ -7531,7 +7895,7 @@ fn paint_image_diff_canvas(
             Align2::CENTER_CENTER,
             "The image dimensions are not usable.",
             FontId::proportional(12.0),
-            DIFF_REMOVE,
+            theme_diff_remove(),
         );
         return;
     }
@@ -7625,14 +7989,14 @@ fn paint_image_diff_canvas(
                 Align2::LEFT_TOP,
                 "Left",
                 FontId::proportional(11.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             painter.text(
                 Pos2::new(right_column.left() + 4.0, right_column.top() + 4.0),
                 Align2::LEFT_TOP,
                 "Right",
                 FontId::proportional(11.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
         }
         ImageDiffMode::Overlay | ImageDiffMode::Slider | ImageDiffMode::Tween => {
@@ -7677,9 +8041,9 @@ fn paint_image_diff_canvas(
                             Pos2::new(split, view.top()),
                             Pos2::new(split, view.bottom()),
                         ],
-                        Stroke::new(1.0_f32, TEXT),
+                        Stroke::new(1.0_f32, theme_text()),
                     );
-                    painter.circle_filled(Pos2::new(split, view.center().y), 5.0, ACCENT);
+                    painter.circle_filled(Pos2::new(split, view.center().y), 5.0, theme_accent());
                 }
                 ImageDiffMode::Tween => {
                     paint_diff_texture(&painter, &left_texture, left_rect, full_tint, view);
@@ -7696,7 +8060,7 @@ fn paint_image_diff_canvas(
                         Align2::LEFT_BOTTOM,
                         format!("blend {:.2}", image.tween),
                         FontId::monospace(10.0),
-                        TEXT_DIM,
+                        theme_text_dim(),
                     );
                 }
                 ImageDiffMode::SideBySide => {}
@@ -7716,7 +8080,7 @@ fn paint_image_diff_canvas(
             image.right.dims.map(|d| d.1).unwrap_or(0),
         ),
         FontId::monospace(10.0),
-        TEXT_MUTED,
+        theme_text_muted(),
     );
 }
 
@@ -7801,24 +8165,24 @@ fn draw_markdown_inline(ui: &mut egui::Ui, text: &str) {
         for span in markdown_inline(text) {
             match span {
                 MdSpan::Normal(text) => {
-                    ui.label(RichText::new(text).color(TEXT_SOFT));
+                    ui.label(RichText::new(text).color(theme_text_soft()));
                 }
                 MdSpan::Bold(text) => {
-                    ui.label(RichText::new(text).strong().color(TEXT));
+                    ui.label(RichText::new(text).strong().color(theme_text()));
                 }
                 MdSpan::Italic(text) => {
-                    ui.label(RichText::new(text).italics().color(TEXT_SOFT));
+                    ui.label(RichText::new(text).italics().color(theme_text_soft()));
                 }
                 MdSpan::Code(text) => {
                     ui.label(
                         RichText::new(text)
                             .monospace()
-                            .background_color(BG_ALT)
-                            .color(TEXT),
+                            .background_color(theme_bg_alt())
+                            .color(theme_text()),
                     );
                 }
                 MdSpan::Link(label, url) => {
-                    let response = ui.label(RichText::new(label).underline().color(ACCENT));
+                    let response = ui.label(RichText::new(label).underline().color(theme_accent()));
                     if !url.is_empty() {
                         response.on_hover_text(&url);
                     }
@@ -7891,14 +8255,14 @@ fn render_markdown(ui: &mut egui::Ui, lines: &[String]) {
                 index += 1;
             }
             egui::Frame::none()
-                .fill(BG_ALT)
+                .fill(theme_bg_alt())
                 .inner_margin(egui::Margin::symmetric(6.0, 4.0))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(code.trim_end_matches('\n'))
                             .monospace()
                             .size(12.0)
-                            .color(TEXT_SOFT),
+                            .color(theme_text_soft()),
                     );
                 });
             continue;
@@ -7923,7 +8287,7 @@ fn render_markdown(ui: &mut egui::Ui, lines: &[String]) {
                 _ => 13.0,
             };
             ui.add_space(3.0);
-            ui.label(RichText::new(content).strong().size(size).color(TEXT));
+            ui.label(RichText::new(content).strong().size(size).color(theme_text()));
             index += 1;
             continue;
         }
@@ -7931,7 +8295,7 @@ fn render_markdown(ui: &mut egui::Ui, lines: &[String]) {
         if let Some((marker, content)) = markdown_list_item(trimmed) {
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(indent);
-                ui.label(RichText::new(marker).color(ACCENT));
+                ui.label(RichText::new(marker).color(theme_accent()));
                 draw_markdown_inline(ui, content);
             });
             index += 1;
@@ -7939,7 +8303,7 @@ fn render_markdown(ui: &mut egui::Ui, lines: &[String]) {
         }
         if let Some(content) = trimmed.strip_prefix('>') {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("▎").color(ACCENT));
+                ui.label(RichText::new("▎").color(theme_accent()));
                 draw_markdown_inline(ui, content.trim_start());
             });
             index += 1;
@@ -7961,7 +8325,7 @@ fn draw_text_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: 
                 PREVIEW_MAX_LINES, PREVIEW_MAX_CHARS
             ))
             .size(11.0)
-            .color(TEXT_MUTED),
+            .color(theme_text_muted()),
         );
     }
     let total = lines.len().max(1);
@@ -7993,7 +8357,7 @@ fn draw_text_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: 
                     Align2::RIGHT_TOP,
                     format!("{}", index + 1),
                     FontId::monospace(11.0),
-                    TEXT_MUTED,
+                    theme_text_muted(),
                 );
                 let line = lines.get(index).map(String::as_str).unwrap_or("");
                 let display = if line.chars().count() > 2000 {
@@ -8006,7 +8370,7 @@ fn draw_text_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: 
                     Align2::LEFT_TOP,
                     display,
                     FontId::monospace(12.0),
-                    TEXT_SOFT,
+                    theme_text_soft(),
                 );
             }
         });
@@ -8020,7 +8384,7 @@ fn draw_markdown_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncat
                  Uncheck Markdown to keep raw mode.",
             )
             .size(11.0)
-            .color(TEXT_MUTED),
+            .color(theme_text_muted()),
         );
         draw_text_preview(ui, key, lines, truncated);
         return;
@@ -8029,7 +8393,7 @@ fn draw_markdown_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncat
         ui.label(
             RichText::new("Rendered from the loaded prefix; the file is truncated.")
                 .size(11.0)
-                .color(TEXT_MUTED),
+                .color(theme_text_muted()),
         );
     }
     egui::ScrollArea::vertical()
@@ -9132,8 +9496,59 @@ fn icon_image(name: &str, size: f32) -> egui::Image<'static> {
         "workspaces" => ("workspaces.svg", &include_bytes!("../../assets/icons/workspaces.svg")[..]),
         _ => ("file.svg", &include_bytes!("../../assets/icons/file.svg")[..]),
     };
-    egui::Image::from_bytes(format!("bytes://{uri}"), bytes)
-        .fit_to_exact_size(egui::vec2(size, size))
+    let image = egui::Image::from_bytes(format!("bytes://{uri}"), bytes)
+        .fit_to_exact_size(egui::vec2(size, size));
+    // The monochrome assets carry a fixed light stroke. Tinting them with the
+    // theme ink keeps the same shapes readable on a pale panel without editing
+    // the shipped assets; coloured status icons are left untouched.
+    if monochrome_icon(name) {
+        image.tint(theme_icon_tint())
+    } else {
+        image
+    }
+}
+
+fn monochrome_icon(name: &str) -> bool {
+    matches!(
+        name,
+        "add"
+            | "change"
+            | "chevron_down"
+            | "chevron_up"
+            | "clear"
+            | "connection"
+            | "copy"
+            | "delete"
+            | "diff"
+            | "file"
+            | "file_json"
+            | "file_python"
+            | "file_text"
+            | "files"
+            | "filter"
+            | "filter_apply"
+            | "filter_clear"
+            | "filter_funnel"
+            | "get_latest"
+            | "help"
+            | "job"
+            | "log"
+            | "login"
+            | "logout"
+            | "markdown"
+            | "print"
+            | "refresh"
+            | "revert"
+            | "save"
+            | "search"
+            | "settings"
+            | "submit"
+            | "sync"
+            | "tearoff"
+            | "timelapse"
+            | "view_list"
+            | "view_tree"
+    )
 }
 
 fn banner_image(width: f32) -> egui::Image<'static> {
@@ -9159,7 +9574,7 @@ fn paint_status_overlay(
             };
             let image = icon_image(overlay, 18.0);
             let image = if matches!(status, FileStatus::CheckedOut) {
-                image.tint(Color32::from_rgb(0x7F, 0xE8, 0xF0))
+                image.tint(on_theme(Color32::from_rgb(0x7F, 0xE8, 0xF0)))
             } else {
                 image
             };
@@ -9538,17 +9953,17 @@ fn revgraph_is_delete(action: &str) -> bool {
 
 fn revgraph_action_color(action: &str) -> Color32 {
     if revgraph_is_delete(action) {
-        RED
+        theme_error()
     } else if revgraph_is_integration(action) {
         REVGRAPH_INTEGRATION
     } else if action.eq_ignore_ascii_case("add") {
-        DIFF_ADD
+        theme_diff_add()
     } else if action.to_ascii_lowercase().contains("move") {
         REVGRAPH_MOVE
     } else if action.eq_ignore_ascii_case("edit") {
-        ACCENT
+        theme_accent()
     } else {
-        TEXT_DIM
+        theme_text_dim()
     }
 }
 
@@ -9661,6 +10076,7 @@ fn tlv_user_palette() -> [Color32; 8] {
         Color32::from_rgb(0x8F, 0xC6, 0xB8),
         Color32::from_rgb(0xC9, 0xA0, 0x8A),
     ]
+    .map(on_theme)
 }
 
 fn tlv_user_color(user: &str) -> Color32 {
@@ -9674,27 +10090,27 @@ fn tlv_user_color(user: &str) -> Color32 {
 
 fn tlv_age_color(days: Option<i64>) -> Color32 {
     match days {
-        Some(age) if age <= 7 => Color32::from_rgb(0x7F, 0xD1, 0xB0),
-        Some(age) if age <= 30 => Color32::from_rgb(0xD6, 0xC9, 0x7A),
-        Some(age) if age <= 180 => Color32::from_rgb(0xC9, 0x9A, 0x7B),
-        Some(_) => Color32::from_rgb(0x9C, 0x8F, 0xB8),
-        None => TEXT_MUTED,
+        Some(age) if age <= 7 => on_theme(Color32::from_rgb(0x7F, 0xD1, 0xB0)),
+        Some(age) if age <= 30 => on_theme(Color32::from_rgb(0xD6, 0xC9, 0x7A)),
+        Some(age) if age <= 180 => on_theme(Color32::from_rgb(0xC9, 0x9A, 0x7B)),
+        Some(_) => on_theme(Color32::from_rgb(0x9C, 0x8F, 0xB8)),
+        None => theme_text_muted(),
     }
 }
 
 fn tlv_lifetime_color(lifetime: u32) -> Color32 {
     match lifetime {
-        0..=0 => Color32::from_rgb(0xE2, 0x9E, 0x7D),
-        1..=5 => Color32::from_rgb(0xD3, 0xCB, 0x86),
-        6..=20 => Color32::from_rgb(0x8F, 0xC6, 0x9A),
-        _ => Color32::from_rgb(0x8F, 0xB4, 0xD9),
+        0..=0 => on_theme(Color32::from_rgb(0xE2, 0x9E, 0x7D)),
+        1..=5 => on_theme(Color32::from_rgb(0xD3, 0xCB, 0x86)),
+        6..=20 => on_theme(Color32::from_rgb(0x8F, 0xC6, 0x9A)),
+        _ => on_theme(Color32::from_rgb(0x8F, 0xB4, 0xD9)),
     }
 }
 
 fn tlv_swatch(ui: &mut egui::Ui, color: Color32, label: &str) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
     ui.painter().rect_filled(rect, 1.0, color);
-    ui.label(RichText::new(label).size(11.0).color(TEXT_DIM));
+    ui.label(RichText::new(label).size(11.0).color(theme_text_dim()));
 }
 
 fn tlv_display_text(line: &str, show_whitespace: bool, show_eol: bool, crlf: bool) -> String {
@@ -9797,19 +10213,19 @@ fn short_svg_text(text: &str, max: usize) -> String {
 }
 
 fn graph_detail(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.label(RichText::new(label).size(10.0).color(TEXT_DIM));
+    ui.label(RichText::new(label).size(10.0).color(theme_text_dim()));
     if value.is_empty() {
-        ui.label(RichText::new("—").size(12.0).color(TEXT_MUTED));
+        ui.label(RichText::new("—").size(12.0).color(theme_text_muted()));
     } else {
-        ui.label(RichText::new(value).size(12.0).color(TEXT));
+        ui.label(RichText::new(value).size(12.0).color(theme_text()));
     }
 }
 
 fn draw_revgraph_legend(painter: &egui::Painter, canvas: Rect) {
     let entries = [
-        ("add", DIFF_ADD),
-        ("edit", ACCENT),
-        ("delete", RED),
+        ("add", theme_diff_add()),
+        ("edit", theme_accent()),
+        ("delete", theme_error()),
         ("branch/integrate", REVGRAPH_INTEGRATION),
         ("move", REVGRAPH_MOVE),
     ];
@@ -9818,8 +10234,8 @@ fn draw_revgraph_legend(painter: &egui::Painter, canvas: Rect) {
         Pos2::new(canvas.left() + 10.0, canvas.bottom() - height - 10.0),
         Vec2::new(190.0, height),
     );
-    painter.rect_filled(rect, 3.0, BG_POPUP);
-    painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+    painter.rect_filled(rect, 3.0, theme_bg_popup());
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, theme_hairline_dark()));
     for (index, (label, color)) in entries.iter().enumerate() {
         let y = rect.top() + 8.0 + index as f32 * 16.0;
         painter.circle_filled(Pos2::new(rect.left() + 12.0, y + 4.0), 4.0, *color);
@@ -9828,7 +10244,7 @@ fn draw_revgraph_legend(painter: &egui::Painter, canvas: Rect) {
             Align2::LEFT_CENTER,
             *label,
             FontId::proportional(10.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
     }
 }
@@ -9926,13 +10342,13 @@ fn draw_stream_graph_legend(
     model: &StreamGraphModel,
     hints: bool,
 ) {
-    painter.rect_filled(footer, 0.0, BG);
+    painter.rect_filled(footer, 0.0, theme_bg());
     painter.line_segment(
         [
             Pos2::new(footer.left(), footer.top() + 0.5),
             Pos2::new(footer.right(), footer.top() + 0.5),
         ],
-        Stroke::new(1.0_f32, HAIRLINE),
+        Stroke::new(1.0_f32, theme_hairline()),
     );
     let y = footer.center().y;
     let mut x = footer.left() + 10.0;
@@ -9941,7 +10357,7 @@ fn draw_stream_graph_legend(
         Align2::LEFT_CENTER,
         "Legend:",
         FontId::proportional(11.0),
-        TEXT_DIM,
+        theme_text_dim(),
     );
     x += text_width(ctx, "Legend:", 11.0) + 12.0;
     if model.kinds.is_empty() {
@@ -9950,7 +10366,7 @@ fn draw_stream_graph_legend(
             Align2::LEFT_CENTER,
             "no stream types in the current filters",
             FontId::proportional(10.5),
-            TEXT_MUTED,
+            theme_text_muted(),
         );
     } else {
         for (kind, color) in &model.kinds {
@@ -9969,7 +10385,7 @@ fn draw_stream_graph_legend(
                 Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(10.5),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             x += 14.0 + width + 12.0;
         }
@@ -9980,7 +10396,7 @@ fn draw_stream_graph_legend(
             Align2::LEFT_CENTER,
             "→ parent to child",
             FontId::proportional(10.5),
-            TEXT_MUTED,
+            theme_text_muted(),
         );
     }
     let count = if model.total > model.nodes.len() {
@@ -10000,7 +10416,7 @@ fn draw_stream_graph_legend(
         Align2::RIGHT_CENTER,
         count,
         FontId::proportional(10.5),
-        TEXT_DIM,
+        theme_text_dim(),
     );
 }
 
@@ -11136,7 +11552,7 @@ fn collapsed_section(
     let was_open = state.is_open();
     let (header_response, _, _) = state
         .show_header(ui, |ui| {
-            ui.label(RichText::new(label).strong().color(TEXT));
+            ui.label(RichText::new(label).strong().color(theme_text()));
         })
         .body(contents);
     if header_response.clicked() {
@@ -12780,8 +13196,8 @@ fn paint_menu_popup(
             let (r, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
             rect = r;
             let painter = ui.painter();
-            painter.rect_filled(r, 0.0, BG_POPUP);
-            painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+            painter.rect_filled(r, 0.0, theme_bg_popup());
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, theme_hairline_dark()));
 
             let mut y = r.top() + 7.0;
             for (index, node) in entries.iter().enumerate() {
@@ -12792,7 +13208,7 @@ fn paint_menu_popup(
                                 Pos2::new(r.left() + 7.0, y + 0.5),
                                 Pos2::new(r.right() - 7.0, y + 0.5),
                             ],
-                            Stroke::new(1.0_f32, BG_RAISED),
+                            Stroke::new(1.0_f32, theme_bg_raised()),
                         );
                         y += 1.0;
                     }
@@ -12823,7 +13239,7 @@ fn paint_menu_popup(
                             painter.rect_filled(
                                 row.shrink2(Vec2::new(2.0, 1.0)),
                                 0.0,
-                                HOVER,
+                                theme_hover(),
                             );
                         }
                         if *checked {
@@ -12832,7 +13248,7 @@ fn paint_menu_popup(
                                 Align2::CENTER_CENTER,
                                 "✓",
                                 FontId::proportional(13.0),
-                                if *enabled { TEXT } else { TEXT_DISABLED },
+                                if *enabled { theme_text() } else { theme_text_disabled() },
                             );
                         } else if let Some(icon_name) = icon {
                             let icon_rect = Rect::from_center_size(
@@ -12841,13 +13257,13 @@ fn paint_menu_popup(
                             );
                             icon_image(icon_name, 16.0)
                                 .tint(if *enabled {
-                                    Color32::WHITE
+                                    theme_icon_tint()
                                 } else {
-                                    Color32::from_white_alpha(110)
+                                    theme_icon_tint_disabled()
                                 })
                                 .paint_at(ui, icon_rect);
                         }
-                        let color = if *enabled { TEXT } else { TEXT_DISABLED };
+                        let color = if *enabled { theme_text() } else { theme_text_disabled() };
                         let label_rect = Rect::from_min_max(
                             Pos2::new(row.left() + 32.0, row.top()),
                             Pos2::new(row.right() - 24.0, row.bottom()),
@@ -12866,7 +13282,7 @@ fn paint_menu_popup(
                                 Align2::RIGHT_CENTER,
                                 *shortcut,
                                 FontId::proportional(13.0),
-                                if *enabled { TEXT_DIM } else { TEXT_DISABLED },
+                                if *enabled { theme_text_dim() } else { theme_text_disabled() },
                             );
                         }
                         if response.clicked() && *enabled {
@@ -12901,7 +13317,7 @@ fn paint_menu_popup(
                             painter.rect_filled(
                                 row.shrink2(Vec2::new(2.0, 1.0)),
                                 0.0,
-                                HOVER,
+                                theme_hover(),
                             );
                             if !children.is_empty() {
                                 hovered_child = Some(index);
@@ -12912,9 +13328,9 @@ fn paint_menu_popup(
                             Align2::LEFT_CENTER,
                             truncate_text(ctx, label, 13.0, width - 60.0),
                             FontId::proportional(13.0),
-                            if *enabled { TEXT } else { TEXT_DISABLED },
+                            if *enabled { theme_text() } else { theme_text_disabled() },
                         );
-                        let arrow_color = if *enabled { TEXT_DIM } else { TEXT_DISABLED };
+                        let arrow_color = if *enabled { theme_text_dim() } else { theme_text_disabled() };
                         let arrow = [
                             Pos2::new(row.right() - 17.0, row.center().y - 4.0),
                             Pos2::new(row.right() - 12.0, row.center().y),
@@ -13154,7 +13570,7 @@ fn lock_table_focus(ui: &egui::Ui, id: egui::Id) {
 }
 
 fn empty_items_row(columns: usize) -> Vec<TableRow> {
-    let mut cells = vec![cell_colored("No Items Available", TEXT_DIM)];
+    let mut cells = vec![cell_colored("No Items Available", theme_text_dim())];
     for _ in 1..columns.max(1) {
         cells.push(cell(""));
     }
@@ -13164,7 +13580,7 @@ fn empty_items_row(columns: usize) -> Vec<TableRow> {
 /// Explicit empty state for a view the client core cannot populate. It is a
 /// spanning row, so it is never mistaken for a selectable record.
 fn unsupported_view_row(columns: usize, message: &str) -> Vec<TableRow> {
-    let mut cells = vec![cell_colored(message, TEXT_DIM)];
+    let mut cells = vec![cell_colored(message, theme_text_dim())];
     for _ in 1..columns.max(1) {
         cells.push(cell(""));
     }
@@ -13240,7 +13656,7 @@ fn compare_row_cells(
 fn cell(text: impl Into<String>) -> Cell {
     Cell {
         text: text.into(),
-        color: TEXT_SOFT,
+        color: theme_text_soft(),
         raw: None,
     }
 }
@@ -13248,7 +13664,7 @@ fn cell(text: impl Into<String>) -> Cell {
 fn cell_with_raw(text: impl Into<String>, raw: impl Into<String>) -> Cell {
     Cell {
         text: text.into(),
-        color: TEXT_SOFT,
+        color: theme_text_soft(),
         raw: Some(raw.into()),
     }
 }
@@ -16120,7 +16536,10 @@ struct App {
     pref_time_zone: TimeZoneMode,
     pref_icon_mode: u8,
     pref_icon_scale: f32,
-    pref_scheme: usize,
+    pref_theme: ThemePreference,
+    /// Last platform-theme probe while System is selected. Kept sparse so a
+    /// desktop setting change is noticed without spawning a probe per frame.
+    theme_probe_at: Instant,
     pref_language: usize,
     pref_encoding: bool,
     pref_encoding_value: usize,
@@ -17720,7 +18139,7 @@ fn draw_html_runs(ui: &mut egui::Ui, runs: &[HtmlInline], size: f32, bold: bool)
                 text = text.italics();
             }
             if run.code {
-                text = text.monospace().color(ACCENT);
+                text = text.monospace().color(theme_accent());
             }
             ui.label(text);
         }
@@ -17744,7 +18163,7 @@ fn draw_html_cell_runs(ui: &mut egui::Ui, runs: &[HtmlInline], header: bool) {
                 text = text.italics();
             }
             if run.code {
-                text = text.monospace().color(ACCENT);
+                text = text.monospace().color(theme_accent());
             }
             ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
         }
@@ -17781,7 +18200,7 @@ fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(8.0 + *depth as f32 * 18.0);
-                    ui.label(RichText::new(marker).size(14.0).color(TEXT_DIM));
+                    ui.label(RichText::new(marker).size(14.0).color(theme_text_dim()));
                     ui.add_space(6.0);
                     for run in runs {
                         let mut text = RichText::new(&run.text).size(14.0);
@@ -17792,7 +18211,7 @@ fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
                             text = text.italics();
                         }
                         if run.code {
-                            text = text.monospace().color(ACCENT);
+                            text = text.monospace().color(theme_accent());
                         }
                         ui.label(text);
                     }
@@ -17816,7 +18235,7 @@ fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
             }
             HtmlBlock::Pre(text) => {
                 egui::Frame::none()
-                    .fill(FIELD_BG)
+                    .fill(theme_field_bg())
                     .inner_margin(egui::Margin::same(8.0))
                     .show(ui, |ui| {
                         ui.add(
@@ -17830,7 +18249,7 @@ fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
                 ui.horizontal(|ui| {
                     ui.add_space(14.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(html_runs_text(runs)).italics().color(TEXT_DIM));
+                        ui.label(RichText::new(html_runs_text(runs)).italics().color(theme_text_dim()));
                     });
                 });
             }
@@ -17844,7 +18263,6 @@ fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
 impl App {
     fn new(ctx: egui::Context, instance_rx: Option<Receiver<String>>) -> Self {
         install_fonts(&ctx);
-        configure_style(&ctx);
         egui_extras::install_image_loaders(&ctx);
         let settings = load_settings();
         // UI-only keys must not make an unconfigured install look connected.
@@ -18225,7 +18643,8 @@ impl App {
             pref_time_zone: TimeZoneMode::Server,
             pref_icon_mode: 0,
             pref_icon_scale: 0.5,
-            pref_scheme: 1,
+            pref_theme: ThemePreference::default(),
+            theme_probe_at: Instant::now(),
             pref_language: 0,
             pref_encoding: false,
             pref_encoding_value: 0,
@@ -18317,6 +18736,10 @@ impl App {
         // or malformed values are ignored, leaving the defaults above intact.
         app.restore_ui_state(&settings);
         app.restore_torn_state(&settings);
+        // Resolve the persisted theme once the settings have populated the
+        // preference, before the first frame is painted.
+        let startup_ctx = app.ctx.clone();
+        app.apply_theme(&startup_ctx);
         app
     }
 
@@ -18381,6 +18804,15 @@ impl App {
     /// Applies the saved UI snapshot (see the encoding note near
     /// `load_settings`). Every lookup is optional and every parse is fallible;
     /// a corrupt value simply leaves the in-memory default in place.
+    /// Resolve the preference and repaint with the matching palette. Called at
+    /// startup, when the Display preference changes, and when a running System
+    /// preference observes a different platform theme.
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let kind = resolve_theme(self.pref_theme);
+        set_active_theme(kind);
+        configure_style(ctx);
+    }
+
     fn restore_ui_state(&mut self, settings: &std::collections::HashMap<String, String>) {
         // Saved filters have their own schema version independent of the UI
         // snapshot, so load them before the `ui.version` gate below.
@@ -18744,6 +19176,10 @@ impl App {
         self.pref_time_zone = settings
             .get("ui.display.timezone")
             .and_then(|value| TimeZoneMode::from_key(value))
+            .unwrap_or_default();
+        self.pref_theme = settings
+            .get("ui.display.theme")
+            .and_then(|value| ThemePreference::from_key(value))
             .unwrap_or_default();
         if settings.get("ui.version").map(String::as_str) != Some(UI_VERSION) {
             return;
@@ -19832,6 +20268,10 @@ impl App {
         values.insert(
             "ui.display.timezone".to_string(),
             self.pref_time_zone.key().to_string(),
+        );
+        values.insert(
+            "ui.display.theme".to_string(),
+            self.pref_theme.key().to_string(),
         );
         values.insert(
             RECENT_STORE_KEY.to_string(),
@@ -25309,16 +25749,16 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(RichText::new(format!("Stream: {}", dialog.stream)).monospace());
                 ui.label(
-                    RichText::new("This core maps `-S` and `-r` as follows:").color(TEXT_DIM),
+                    RichText::new("This core maps `-S` and `-r` as follows:").color(theme_text_dim()),
                 );
                 egui::Grid::new("stream-populate-summary")
                     .num_columns(2)
                     .spacing([12.0, 4.0])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Source:").color(TEXT_SOFT));
+                        ui.label(RichText::new("Source:").color(theme_text_soft()));
                         ui.label(RichText::new(&source).monospace());
                         ui.end_row();
-                        ui.label(RichText::new("Target:").color(TEXT_SOFT));
+                        ui.label(RichText::new("Target:").color(theme_text_soft()));
                         ui.label(RichText::new(&target).monospace());
                         ui.end_row();
                     });
@@ -25338,14 +25778,14 @@ impl App {
                         dialog.sparse,
                         egui::TextEdit::singleline(&mut dialog.max_files).desired_width(90.0),
                     );
-                    ui.label(RichText::new("max files").color(TEXT_DIM));
+                    ui.label(RichText::new("max files").color(theme_text_dim()));
                 });
                 ui.label(
                     RichText::new(
                         "Sparse populate limits the number of files branched; leave it off to \
                          populate the whole stream.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.horizontal(|ui| {
                     ui.label("Description:");
@@ -25361,7 +25801,7 @@ impl App {
                         .id_salt("stream-populate-error")
                         .max_height(90.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(error).color(RED));
+                            ui.label(RichText::new(error).color(theme_error()));
                         });
                 }
                 ui.add_space(6.0);
@@ -25369,7 +25809,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if dialog.running {
                         ui.spinner();
-                        ui.label(RichText::new("Populating…").color(TEXT_DIM));
+                        ui.label(RichText::new("Populating…").color(theme_text_dim()));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -25529,7 +25969,7 @@ impl App {
                             "Merge parent (fixed to the selected stream): {}",
                             dialog.target_parent
                         ))
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 } else {
                     ui.horizontal(|ui| {
@@ -25554,7 +25994,7 @@ impl App {
                             "The target already exists; saving replaces its stream spec. The core \
                              does not ask again.",
                         )
-                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                        .color(theme_warning()),
                     );
                 }
                 ui.label(
@@ -25569,14 +26009,14 @@ impl App {
                              and paths/options are copied."
                         }
                     })
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.add_space(4.0);
                 ui.separator();
                 if dialog.stage == StreamSpecStage::Loading {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Reading source spec…").color(TEXT_DIM));
+                        ui.label(RichText::new("Reading source spec…").color(theme_text_dim()));
                     });
                 }
                 if let Some(spec) = dialog.spec.as_mut() {
@@ -25601,7 +26041,7 @@ impl App {
                         .id_salt("stream-spec-error")
                         .max_height(90.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(error).color(RED));
+                            ui.label(RichText::new(error).color(theme_error()));
                         });
                 }
                 ui.add_space(6.0);
@@ -25609,7 +26049,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if dialog.stage == StreamSpecStage::Saving {
                         ui.spinner();
-                        ui.label(RichText::new("Saving stream spec…").color(TEXT_DIM));
+                        ui.label(RichText::new("Saving stream spec…").color(theme_text_dim()));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -27948,7 +28388,7 @@ impl App {
                         egui::CentralPanel::default()
                             .frame(
                                 egui::Frame::none()
-                                    .fill(BG)
+                                    .fill(theme_bg())
                                     .inner_margin(egui::Margin::ZERO),
                             )
                             .show(child_ctx, |ui| {
@@ -27977,7 +28417,7 @@ impl App {
     fn draw_torn_content(&mut self, ui: &mut egui::Ui, tab: MainTab) -> bool {
         if !self.torn_tabs.contains(&tab) {
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("This view was docked.").color(TEXT_DIM));
+                ui.label(RichText::new("This view was docked.").color(theme_text_dim()));
             });
             return false;
         }
@@ -27988,20 +28428,20 @@ impl App {
         let header_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), TORN_HEADER_HEIGHT));
         let painter = ui.painter();
-        painter.rect_filled(header_rect, 0.0, BG_RAISED);
+        painter.rect_filled(header_rect, 0.0, theme_bg_raised());
         painter.line_segment(
             [
                 Pos2::new(header_rect.left(), header_rect.bottom() - 0.5),
                 Pos2::new(header_rect.right(), header_rect.bottom() - 0.5),
             ],
-            Stroke::new(1.0_f32, HAIRLINE),
+            Stroke::new(1.0_f32, theme_hairline()),
         );
         painter.text(
             Pos2::new(header_rect.left() + 12.0, header_rect.center().y),
             Align2::LEFT_CENTER,
             format!("{} — torn-off view", tab.label()),
             FontId::proportional(13.0),
-            TEXT_SOFT,
+            theme_text_soft(),
         );
         let dock_rect = Rect::from_min_size(
             Pos2::new(header_rect.right() - 76.0, header_rect.top() + 4.0),
@@ -28013,15 +28453,15 @@ impl App {
             Sense::click(),
         );
         if dock_response.hovered() {
-            painter.rect_filled(dock_rect, 2.0, HOVER);
+            painter.rect_filled(dock_rect, 2.0, theme_hover());
         }
-        painter.rect_stroke(dock_rect, 2.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.rect_stroke(dock_rect, 2.0, Stroke::new(1.0_f32, theme_field_border()));
         painter.text(
             dock_rect.center(),
             Align2::CENTER_CENTER,
             "Dock",
             FontId::proportional(12.0),
-            TEXT_SOFT,
+            theme_text_soft(),
         );
         let dock_clicked = dock_response
             .on_hover_text("Return this view to the main window")
@@ -30671,7 +31111,7 @@ impl App {
 
     fn draw_image_diff(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Mode:").color(TEXT_DIM));
+            ui.label(RichText::new("Mode:").color(theme_text_dim()));
             let mut chosen = self.diff.image.mode;
             for mode in ImageDiffMode::ALL {
                 if ui
@@ -30772,7 +31212,7 @@ impl App {
                 })
                 .monospace()
                 .size(11.0)
-                .color(TEXT_DIM),
+                .color(theme_text_dim()),
             );
             if zoom != self.diff.image.zoom || fit != self.diff.image.fit {
                 self.diff.image.zoom = zoom;
@@ -30790,7 +31230,7 @@ impl App {
                     image_side_summary(&self.diff.image.left, &left_label)
                 ))
                 .size(11.0)
-                .color(TEXT_SOFT),
+                .color(theme_text_soft()),
             );
             ui.separator();
             ui.label(
@@ -30799,7 +31239,7 @@ impl App {
                     image_side_summary(&self.diff.image.right, &right_label)
                 ))
                 .size(11.0)
-                .color(TEXT_SOFT),
+                .color(theme_text_soft()),
             );
         });
         ui.horizontal_wrapped(|ui| {
@@ -30808,7 +31248,7 @@ impl App {
             ui.label(
                 RichText::new(image_byte_relation(left, right))
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
             );
             if let (Some((lw, lh)), Some((rw, rh))) = (left.dims, right.dims) {
                 let relation = if (lw, lh) == (rw, rh) {
@@ -30817,13 +31257,13 @@ impl App {
                     format!("dimensions differ ({lw}×{lh} vs {rw}×{rh})")
                 };
                 ui.separator();
-                ui.label(RichText::new(relation).size(11.0).color(TEXT_DIM));
+                ui.label(RichText::new(relation).size(11.0).color(theme_text_dim()));
             }
             ui.separator();
             ui.label(
                 RichText::new("Pixel delta metrics are unavailable: the core returns bytes only.")
                     .size(11.0)
-                    .color(TEXT_MUTED),
+                    .color(theme_text_muted()),
             );
         });
         ui.label(
@@ -30833,7 +31273,7 @@ impl App {
                  16 MiB and 16 megapixels per side.",
             )
             .size(10.0)
-            .color(TEXT_MUTED),
+            .color(theme_text_muted()),
         );
         if self.diff.image.left.error.is_some() || self.diff.image.right.error.is_some() {
             for (side, state) in [
@@ -30844,7 +31284,7 @@ impl App {
                     ui.label(
                         RichText::new(format!("{side}: {error}"))
                             .size(11.0)
-                            .color(DIFF_REMOVE),
+                            .color(theme_diff_remove()),
                     );
                 }
             }
@@ -31394,13 +31834,13 @@ impl App {
                         ui.label(
                             RichText::new("Open a connection first.")
                                 .size(11.0)
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                         );
                     } else if self.busy.is_some() {
                         ui.label(
                             RichText::new("An operation is running; Run will resume when idle.")
                                 .size(11.0)
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -31416,11 +31856,11 @@ impl App {
                          not supported by `user-files` and is refused rather than guessed.",
                     )
                     .size(10.0)
-                    .color(TEXT_MUTED),
+                    .color(theme_text_muted()),
                 );
 
                 if let Some(error) = &self.folder_diff.error {
-                    ui.label(RichText::new(error).color(DIFF_REMOVE));
+                    ui.label(RichText::new(error).color(theme_diff_remove()));
                 }
                 if let Some(notice) = &self.folder_diff.notice {
                     ui.label(
@@ -31429,9 +31869,9 @@ impl App {
                             .color(if self.folder_diff.left_truncated
                                 || self.folder_diff.right_truncated
                             {
-                                ACCENT
+                                theme_accent()
                             } else {
-                                TEXT_DIM
+                                theme_text_dim()
                             }),
                     );
                 }
@@ -31450,7 +31890,7 @@ impl App {
                             counts.moved
                         ))
                         .size(11.0)
-                        .color(TEXT_SOFT),
+                        .color(theme_text_soft()),
                     );
                 });
                 let mut chosen = self.folder_diff.filter;
@@ -31527,7 +31967,7 @@ impl App {
                         } else {
                             "Enter two depot folders and press Run."
                         })
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 } else {
                     ui.separator();
@@ -31538,7 +31978,7 @@ impl App {
                              identical and moved rows explain why they cannot be opened.",
                         )
                         .size(10.0)
-                        .color(TEXT_MUTED),
+                        .color(theme_text_muted()),
                     );
                 }
             });
@@ -31580,7 +32020,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 *title,
                 FontId::new(12.0, bold_family()),
-                HEADER_TEXT,
+                theme_header_text(),
             );
             x += *width;
         }
@@ -31614,9 +32054,9 @@ impl App {
                             );
                             let response = response.interact(Sense::click());
                             if selected == Some(index) {
-                                ui.painter().rect_filled(row_rect, 0.0, SELECTION);
+                                ui.painter().rect_filled(row_rect, 0.0, theme_selection());
                             } else if response.hovered() {
-                                ui.painter().rect_filled(row_rect, 0.0, HOVER);
+                                ui.painter().rect_filled(row_rect, 0.0, theme_hover());
                             }
                             let cells = [
                                 row.display.clone(),
@@ -31624,7 +32064,7 @@ impl App {
                                 folder_side_revision(row.right.as_ref()),
                                 row.class.label().to_string(),
                             ];
-                            let colors = [TEXT, TEXT_SOFT, TEXT_SOFT, row.class.color()];
+                            let colors = [theme_text(), theme_text_soft(), theme_text_soft(), row.class.color()];
                             let mut cx = row_rect.left();
                             for (cell_index, (cell, width)) in
                                 cells.iter().zip(widths.iter()).enumerate()
@@ -35210,7 +35650,7 @@ impl App {
             .exact_height(24.0)
             .frame(
                 egui::Frame::none()
-                    .fill(BG)
+                    .fill(theme_bg())
                     .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
@@ -35228,7 +35668,7 @@ impl App {
                         Sense::click(),
                     );
                     if response.hovered() {
-                        ui.painter().rect_filled(rect, 0.0, BG_ALT);
+                        ui.painter().rect_filled(rect, 0.0, theme_bg_alt());
                     }
                     ui.painter().text(
                         rect.center(),
@@ -35236,9 +35676,9 @@ impl App {
                         *label,
                         FontId::proportional(13.0),
                         if self.open_menu == Some(index) {
-                            TEXT
+                            theme_text()
                         } else {
-                            TEXT_SOFT
+                            theme_text_soft()
                         },
                     );
                     if response.clicked() {
@@ -35265,7 +35705,7 @@ impl App {
                         Vec2::new(ui.max_rect().width(), 1.0),
                     ),
                     0.0,
-                    HAIRLINE,
+                    theme_hairline(),
                 );
             });
         self.menu_title_rects = rects;
@@ -35455,7 +35895,7 @@ impl App {
             .exact_height(66.0)
             .frame(
                 egui::Frame::none()
-                    .fill(BG)
+                    .fill(theme_bg())
                     .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
@@ -35467,7 +35907,7 @@ impl App {
                         Vec2::new(rect.width(), 2.0),
                     ),
                     0.0,
-                    DIVIDER,
+                    theme_divider(),
                 );
                 // Drag handle: 2 x 6 dots.
                 for column in 0..2 {
@@ -35477,7 +35917,7 @@ impl App {
                         painter.rect_filled(
                             Rect::from_min_size(Pos2::new(x, y), Vec2::splat(2.0)),
                             0.0,
-                            DIVIDER,
+                            theme_divider(),
                         );
                     }
                 }
@@ -35589,7 +36029,7 @@ impl App {
                             Pos2::new(x, y),
                             Vec2::new(2.0, 54.0),
                         );
-                        painter.rect_filled(separator_rect, 0.0, HAIRLINE_DARK);
+                        painter.rect_filled(separator_rect, 0.0, theme_hairline_dark());
                         x += 20.0;
                     }
                     let button_rect =
@@ -35604,16 +36044,16 @@ impl App {
                             button_rect,
                             0.0,
                             if response.is_pointer_button_down_on() {
-                                BG_PRESSED
+                                theme_bg_pressed()
                             } else {
-                                HOVER
+                                theme_hover()
                             },
                         );
                     }
                     let tint = if *enabled {
-                        Color32::WHITE
+                        theme_icon_tint()
                     } else {
-                        Color32::from_white_alpha(105)
+                        theme_icon_tint_disabled()
                     };
                     let icon_rect = Rect::from_center_size(
                         Pos2::new(button_rect.center().x, button_rect.top() + 16.0),
@@ -35621,9 +36061,9 @@ impl App {
                     );
                     icon_image(icon, 20.0).tint(tint).paint_at(ui, icon_rect);
                     let color = if *enabled {
-                        TEXT_SOFT
+                        theme_text_soft()
                     } else {
-                        TEXT_DISABLED
+                        theme_text_disabled()
                     };
                     painter.text(
                         Pos2::new(button_rect.center().x, button_rect.top() + 31.0),
@@ -35661,7 +36101,7 @@ impl App {
             .exact_height(39.0)
             .frame(
                 egui::Frame::none()
-                    .fill(BG)
+                    .fill(theme_bg())
                     .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
@@ -35679,14 +36119,14 @@ impl App {
                     Vec2::new(32.0, 25.0),
                 );
                 let painter = ui.painter().clone();
-                painter.rect_filled(field_rect, 0.0, BG_PRESSED);
-                painter.rect_stroke(field_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+                painter.rect_filled(field_rect, 0.0, theme_bg_pressed());
+                painter.rect_stroke(field_rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
                 painter.line_segment(
                     [
                         Pos2::new(rect.left(), rect.bottom() - 0.5),
                         Pos2::new(rect.right(), rect.bottom() - 0.5),
                     ],
-                    Stroke::new(1.0_f32, HAIRLINE),
+                    Stroke::new(1.0_f32, theme_hairline()),
                 );
                 self.address_field_rect = field_rect;
                 self.bookmark_rect = bookmark_rect;
@@ -35697,7 +36137,7 @@ impl App {
                         .frame(false)
                         .font(FontId::proportional(13.0))
                         .margin(egui::Margin::ZERO)
-                        .text_color(TEXT_SOFT),
+                        .text_color(theme_text_soft()),
                 );
                 if response.lost_focus()
                     && ui.input(|input| input.key_pressed(egui::Key::Enter))
@@ -35715,7 +36155,7 @@ impl App {
                         Pos2::new(field_rect.right() - 9.0, field_rect.center().y - 2.0),
                         Pos2::new(field_rect.right() - 14.0, field_rect.center().y + 3.0),
                     ],
-                    TEXT_DIM,
+                    theme_text_dim(),
                     Stroke::NONE,
                 ));
                 let combo_response = ui.interact(
@@ -35736,7 +36176,7 @@ impl App {
                     Sense::click(),
                 );
                 if bookmark_response.hovered() {
-                    painter.rect_filled(bookmark_rect, 0.0, HOVER);
+                    painter.rect_filled(bookmark_rect, 0.0, theme_hover());
                 }
                 icon_image("bookmark", 17.0).paint_at(
                     ui,
@@ -35754,7 +36194,7 @@ impl App {
                     Sense::click(),
                 );
                 if folder_response.hovered() {
-                    painter.rect_filled(folder_rect, 0.0, HOVER);
+                    painter.rect_filled(folder_rect, 0.0, theme_hover());
                 }
                 icon_image("folder_open", 18.0).paint_at(
                     ui,
@@ -35773,7 +36213,7 @@ impl App {
             .exact_height(24.0)
             .frame(
                 egui::Frame::none()
-                    .fill(BG)
+                    .fill(theme_bg())
                     .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
@@ -35785,7 +36225,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     truncate_text(ctx, &path, 12.0, (rect.width() - 540.0).max(80.0)),
                     FontId::proportional(12.0),
-                    TEXT_DIM,
+                    theme_text_dim(),
                 );
 
                 // Connection state is always visible: a lost link is the one
@@ -35797,12 +36237,12 @@ impl App {
                     self.connection_lost,
                     self.reconnect_failed,
                 ) {
-                    ConnectionState::LinkLost => ("Connection lost", RED),
-                    ConnectionState::Reconnecting => ("Reconnecting", TEXT_DIM),
-                    ConnectionState::Connected => ("Connected", TEXT_SOFT),
-                    ConnectionState::ReconnectFailed => ("Reconnect failed", RED),
-                    ConnectionState::Disconnected => ("Not connected", TEXT_MUTED),
-                    ConnectionState::NotConfigured => ("No connection", TEXT_MUTED),
+                    ConnectionState::LinkLost => ("Connection lost", theme_error()),
+                    ConnectionState::Reconnecting => ("Reconnecting", theme_text_dim()),
+                    ConnectionState::Connected => ("Connected", theme_text_soft()),
+                    ConnectionState::ReconnectFailed => ("Reconnect failed", theme_error()),
+                    ConnectionState::Disconnected => ("Not connected", theme_text_muted()),
+                    ConnectionState::NotConfigured => ("No connection", theme_text_muted()),
                 };
                 painter.text(
                     Pos2::new(rect.right() - 320.0, rect.center().y),
@@ -35828,7 +36268,7 @@ impl App {
                     Align2::RIGHT_CENTER,
                     truncate_text(ctx, &refresh_text, 11.0, 150.0),
                     FontId::proportional(11.0),
-                    TEXT_MUTED,
+                    theme_text_muted(),
                 );
 
                 // Notification badge: unread count, tinted by the highest
@@ -35843,7 +36283,7 @@ impl App {
                     Sense::click(),
                 );
                 if notification.hovered() {
-                    painter.rect_filled(notification_rect, 1.0, HOVER);
+                    painter.rect_filled(notification_rect, 1.0, theme_hover());
                 }
                 let (notification_unread, notification_severity) = self.notification_unread();
                 let mut notification_counts = [0usize; 3];
@@ -35862,13 +36302,13 @@ impl App {
                     if notification_unread > 0 {
                         notification_severity.color()
                     } else {
-                        BG_RAISED
+                        theme_bg_raised()
                     },
                 );
                 painter.rect_stroke(
                     notification_badge,
                     3.0,
-                    Stroke::new(1.0_f32, HAIRLINE_DARK),
+                    Stroke::new(1.0_f32, theme_hairline_dark()),
                 );
                 painter.text(
                     notification_badge.center(),
@@ -35882,7 +36322,7 @@ impl App {
                     if notification_unread > 0 {
                         Color32::WHITE
                     } else {
-                        TEXT_DIM
+                        theme_text_dim()
                     },
                 );
                 let notification = notification.on_hover_text(format!(
@@ -35909,18 +36349,18 @@ impl App {
                         Sense::click(),
                     );
                     if error.hovered() {
-                        painter.rect_filled(error_rect, 1.0, HOVER);
+                        painter.rect_filled(error_rect, 1.0, theme_hover());
                     }
                     let badge = Rect::from_center_size(
                         error_rect.center(),
                         Vec2::splat(15.0),
                     );
-                    let fill = if unread > 0 { RED } else { BG_RAISED };
+                    let fill = if unread > 0 { theme_error() } else { theme_bg_raised() };
                     painter.circle_filled(badge.center(), 7.5, fill);
                     painter.circle_stroke(
                         badge.center(),
                         7.5,
-                        Stroke::new(1.0_f32, HAIRLINE_DARK),
+                        Stroke::new(1.0_f32, theme_hairline_dark()),
                     );
                     painter.text(
                         badge.center(),
@@ -35931,7 +36371,7 @@ impl App {
                             "!".to_string()
                         },
                         FontId::proportional(10.0),
-                        if unread > 0 { Color32::WHITE } else { TEXT_DIM },
+                        if unread > 0 { Color32::WHITE } else { theme_text_dim() },
                     );
                     let warnings = self
                         .errors
@@ -35962,7 +36402,7 @@ impl App {
                     Sense::click(),
                 );
                 if activity.hovered() {
-                    painter.rect_filled(activity_rect, 1.0, HOVER);
+                    painter.rect_filled(activity_rect, 1.0, theme_hover());
                 }
                 icon_image("activity", 16.0).paint_at(
                     ui,
@@ -35973,7 +36413,7 @@ impl App {
                         activity_rect.right() - 3.0,
                         activity_rect.top() + 3.0,
                     );
-                    painter.circle_filled(badge, 5.0, ACCENT);
+                    painter.circle_filled(badge, 5.0, theme_accent());
                     let label = if self.busy.is_some() {
                         "·".to_string()
                     } else {
@@ -36001,7 +36441,7 @@ impl App {
                     Sense::click(),
                 );
                 if update.hovered() {
-                    painter.rect_filled(update_rect, 1.0, HOVER);
+                    painter.rect_filled(update_rect, 1.0, theme_hover());
                 }
                 icon_image("update", 16.0).paint_at(
                     ui,
@@ -36036,7 +36476,7 @@ impl App {
             .resizable(false)
             .frame(
                 egui::Frame::none()
-                    .fill(BG)
+                    .fill(theme_bg())
                     .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
@@ -36065,7 +36505,7 @@ impl App {
                     Pos2::new(content.right(), rect.top()),
                     Pos2::new(rect.right(), rect.bottom()),
                 );
-                ui.painter().rect_filled(splitter, 0.0, DIVIDER);
+                ui.painter().rect_filled(splitter, 0.0, theme_divider());
                 let center = splitter.center();
                 for index in 0..6 {
                     ui.painter().rect_filled(
@@ -36074,7 +36514,7 @@ impl App {
                             Vec2::new(3.0, 2.0),
                         ),
                         0.0,
-                        Color32::from_rgb(0x80, 0x80, 0x80),
+                        theme_text_muted(),
                     );
                 }
                 let response =
@@ -36113,14 +36553,14 @@ impl App {
             ),
         ] {
             if active {
-                painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                painter.rect_filled(tab_rect, 0.0, theme_bg_raised());
                 painter.rect_filled(
                     Rect::from_min_size(
                         Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
                         Vec2::new(tab_rect.width(), 2.0),
                     ),
                     0.0,
-                    ACCENT,
+                    theme_accent(),
                 );
             }
             icon_image(icon, 16.0).paint_at(
@@ -36135,7 +36575,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(13.0),
-                if active { TEXT } else { TEXT_DIM },
+                if active { theme_text() } else { theme_text_dim() },
             );
         }
         painter.line_segment(
@@ -36143,7 +36583,7 @@ impl App {
                 Pos2::new(strip.left(), strip.bottom() - 0.5),
                 Pos2::new(strip.right(), strip.bottom() - 0.5),
             ],
-            Stroke::new(1.0_f32, HAIRLINE),
+            Stroke::new(1.0_f32, theme_hairline()),
         );
         let sort_rect = Rect::from_min_size(
             Pos2::new(rect.right() - 67.0, rect.top() + 6.0),
@@ -36160,7 +36600,7 @@ impl App {
             (&filter, filter_rect, "filter_funnel", "Filter workspace"),
         ] {
             if response.hovered() {
-                painter.rect_filled(button, 2.0, HOVER);
+                painter.rect_filled(button, 2.0, theme_hover());
             }
             icon_image(icon, 18.0).paint_at(
                 ui,
@@ -36236,12 +36676,12 @@ impl App {
 
     fn draw_workspace_combo(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, BG_ALT);
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.rect_filled(rect, 0.0, theme_bg_alt());
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
         self.workspace_combo_rect = rect;
         let response = ui.interact(rect, Id::new("workspace-combo"), Sense::click());
         if response.hovered() {
-            painter.rect_filled(rect, 0.0, HOVER);
+            painter.rect_filled(rect, 0.0, theme_hover());
         }
         icon_image("stream", 16.0).paint_at(
             ui,
@@ -36255,7 +36695,7 @@ impl App {
             Align2::LEFT_CENTER,
             truncate_text(ctx(ui), &self.workspace_choice, 13.0, rect.width() - 60.0),
             FontId::proportional(13.0),
-            TEXT_SOFT,
+            theme_text_soft(),
         );
         painter.add(egui::Shape::convex_polygon(
             vec![
@@ -36263,7 +36703,7 @@ impl App {
                 Pos2::new(rect.right() - 10.0, rect.center().y - 2.0),
                 Pos2::new(rect.right() - 15.0, rect.center().y + 3.0),
             ],
-            TEXT_DIM,
+            theme_text_dim(),
             Stroke::NONE,
         ));
         if response.clicked() {
@@ -36273,8 +36713,8 @@ impl App {
 
     fn draw_tree_toolbar(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, 0.0, BG_ALT);
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.rect_filled(rect, 0.0, theme_bg_alt());
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
         icon_image("filter_funnel", 14.0).paint_at(
             ui,
             Rect::from_center_size(
@@ -36297,7 +36737,7 @@ impl App {
                 .frame(false)
                 .font(FontId::proportional(12.0))
                 .margin(egui::Margin::ZERO)
-                .text_color(TEXT_SOFT)
+                .text_color(theme_text_soft())
                 .hint_text("Filter tree by name or path"),
         );
         if response.changed() {
@@ -36321,14 +36761,14 @@ impl App {
             );
             let clear = ui.interact(clear_rect, Id::new("tree-filter-clear"), Sense::click());
             if clear.hovered() {
-                painter.rect_filled(clear_rect, 2.0, HOVER);
+                painter.rect_filled(clear_rect, 2.0, theme_hover());
             }
             painter.text(
                 clear_rect.center(),
                 Align2::CENTER_CENTER,
                 "×",
                 FontId::proportional(13.0),
-                if clear.hovered() { TEXT } else { TEXT_DIM },
+                if clear.hovered() { theme_text() } else { theme_text_dim() },
             );
             if clear.clicked() {
                 self.tree_filter.clear();
@@ -36347,7 +36787,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 "No workspace selected or its root is not on this machine.",
                 FontId::proportional(12.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             return;
         }
@@ -36398,13 +36838,13 @@ impl App {
                                 let selected = selected_id.as_deref() == Some(node.id.as_str());
                                 let painter = ui.painter();
                                 if response.hovered() && !selected {
-                                    painter.rect_filled(row_rect, 0.0, HOVER);
+                                    painter.rect_filled(row_rect, 0.0, theme_hover());
                                 }
                                 if selected {
                                     let fill = if response.has_focus() {
-                                        SELECTION
+                                        theme_selection()
                                     } else {
-                                        SELECTION_UNFOCUSED
+                                        theme_selection_unfocused()
                                     };
                                     painter.rect_filled(row_rect, 0.0, fill);
                                 }
@@ -36451,7 +36891,7 @@ impl App {
                                     };
                                     painter.add(egui::Shape::convex_polygon(
                                         triangle,
-                                        TEXT_DIM,
+                                        theme_text_dim(),
                                         Stroke::NONE,
                                     ));
                                 }
@@ -36470,7 +36910,7 @@ impl App {
                                     node.status,
                                     node.stale,
                                 );
-                                let name_color = if selected { TEXT } else { TEXT_SOFT };
+                                let name_color = if selected { theme_text() } else { theme_text_soft() };
                                 let name_x = base_x + 20.0;
                                 let suffix_width = if node.suffix.is_empty() {
                                     0.0
@@ -36502,7 +36942,7 @@ impl App {
                                         Align2::LEFT_CENTER,
                                         &node.suffix,
                                         FontId::proportional(13.0),
-                                        TEXT_MUTED,
+                                        theme_text_muted(),
                                     );
                                 }
                                 if response.clicked() {
@@ -36623,9 +37063,9 @@ impl App {
             truncate_text(ctx(ui), &summary, 11.0, footer.width()),
             FontId::proportional(11.0),
             if stats.truncated || stats.error.is_some() {
-                TEXT_DIM
+                theme_text_dim()
             } else {
-                TEXT_MUTED
+                theme_text_muted()
             },
         );
         let mut details = format!(
@@ -37395,7 +37835,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(BG)
+                    .fill(theme_bg())
                     .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
@@ -37441,13 +37881,13 @@ impl App {
 
     fn draw_tab_strip(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, 0.0, BG);
+        painter.rect_filled(rect, 0.0, theme_bg());
         painter.line_segment(
             [
                 Pos2::new(rect.left(), rect.bottom() - 0.5),
                 Pos2::new(rect.right(), rect.bottom() - 0.5),
             ],
-            Stroke::new(1.0_f32, HAIRLINE),
+            Stroke::new(1.0_f32, theme_hairline()),
         );
         // Keep tabs out from under the view-mode control. Reserve the exact
         // width of the control this frame so the default tab set still fits
@@ -37488,14 +37928,14 @@ impl App {
         );
         let add_response = ui.interact(add_rect, Id::new("add-tab"), Sense::click());
         if add_enabled && add_response.hovered() {
-            painter.rect_filled(add_rect, 2.0, HOVER);
+            painter.rect_filled(add_rect, 2.0, theme_hover());
         }
         painter.text(
             Pos2::new(add_rect.center().x - 2.0, add_rect.center().y),
             Align2::CENTER_CENTER,
             "+",
             FontId::proportional(14.0),
-            if add_enabled { TEXT_SOFT } else { TEXT_DIM },
+            if add_enabled { theme_text_soft() } else { theme_text_dim() },
         );
         painter.add(egui::Shape::convex_polygon(
             vec![
@@ -37503,7 +37943,7 @@ impl App {
                 Pos2::new(add_rect.right() - 4.0, add_rect.center().y + 2.0),
                 Pos2::new(add_rect.right() - 6.0, add_rect.center().y + 5.0),
             ],
-            TEXT_DIM,
+            theme_text_dim(),
             Stroke::NONE,
         ));
         self.add_tab_rect = add_rect;
@@ -37557,14 +37997,14 @@ impl App {
                 Sense::click(),
             );
             if active {
-                tab_painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                tab_painter.rect_filled(tab_rect, 0.0, theme_bg_raised());
                 tab_painter.rect_filled(
                     Rect::from_min_size(
                         Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
                         Vec2::new(tab_rect.width(), 2.0),
                     ),
                     0.0,
-                    ACCENT,
+                    theme_accent(),
                 );
             }
             tab_painter.line_segment(
@@ -37572,7 +38012,7 @@ impl App {
                     Pos2::new(tab_rect.right() - 0.5, tab_rect.top() + 6.0),
                     Pos2::new(tab_rect.right() - 0.5, tab_rect.bottom() - 6.0),
                 ],
-                Stroke::new(1.0_f32, HAIRLINE),
+                Stroke::new(1.0_f32, theme_hairline()),
             );
             icon_image(tab.icon(), 16.0).paint_at(
                 ui,
@@ -37586,7 +38026,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 tab.label(),
                 FontId::proportional(13.0),
-                if active { TEXT } else { TEXT_DIM },
+                if active { theme_text() } else { theme_text_dim() },
             );
             if active {
                 let close_rect = Rect::from_center_size(
@@ -37598,13 +38038,13 @@ impl App {
                 } else {
                     Rect::NOTHING
                 };
-                tab_painter.circle_filled(close_rect.center(), 7.0, DIVIDER);
+                tab_painter.circle_filled(close_rect.center(), 7.0, theme_divider());
                 tab_painter.text(
                     close_rect.center(),
                     Align2::CENTER_CENTER,
                     "×",
                     FontId::proportional(11.0),
-                    TEXT_SOFT,
+                    theme_text_soft(),
                 );
                 let close_response = ui.interact(
                     close_hit,
@@ -37659,21 +38099,21 @@ impl App {
                 Vec2::new(24.0, 23.0),
             );
             self.view_mode_rect = control_rect;
-            painter.rect_filled(control_rect, 0.0, BG);
-            painter.rect_stroke(control_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+            painter.rect_filled(control_rect, 0.0, theme_bg());
+            painter.rect_stroke(control_rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
             painter.line_segment(
                 [
                     Pos2::new(tear_rect.left() - 0.5, tear_rect.top() - 1.0),
                     Pos2::new(tear_rect.left() - 0.5, tear_rect.bottom() + 1.0),
                 ],
-                Stroke::new(1.0_f32, FIELD_BORDER),
+                Stroke::new(1.0_f32, theme_field_border()),
             );
             let main_response =
                 ui.interact(main_rect, Id::new("view-mode"), Sense::click());
             let tear_response =
                 ui.interact(tear_rect, Id::new("view-tear"), Sense::click());
             if main_response.hovered() || tear_response.hovered() {
-                painter.rect_filled(control_rect, 0.0, HOVER);
+                painter.rect_filled(control_rect, 0.0, theme_hover());
             }
             icon_image(icon, 16.0).paint_at(
                 ui,
@@ -37687,7 +38127,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(13.0),
-                TEXT_SOFT,
+                theme_text_soft(),
             );
             painter.add(egui::Shape::convex_polygon(
                 vec![
@@ -37695,7 +38135,7 @@ impl App {
                     Pos2::new(main_rect.right() - 10.0, main_rect.center().y - 2.0),
                     Pos2::new(main_rect.right() - 14.0, main_rect.center().y + 3.0),
                 ],
-                TEXT_DIM,
+                theme_text_dim(),
                 Stroke::NONE,
             ));
             icon_image("tearoff", 16.0).paint_at(
@@ -37769,11 +38209,11 @@ impl App {
             self.history_sync();
             let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 26.0));
             let painter = ui.painter();
-            painter.rect_filled(header, 0.0, BG);
+            painter.rect_filled(header, 0.0, theme_bg());
             painter.rect_filled(
                 Rect::from_min_size(header.min, Vec2::new(header.width(), 2.0)),
                 0.0,
-                HEADER_LINE_TOP,
+                theme_header_line_top(),
             );
             let is_file = self.history_is_file();
             let path = self.history_header_path();
@@ -37836,13 +38276,13 @@ impl App {
         let toolbar_height = 40.0;
         let footer_height = 26.0;
         let toolbar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), toolbar_height));
-        painter.rect_filled(toolbar, 0.0, BG);
+        painter.rect_filled(toolbar, 0.0, theme_bg());
         painter.line_segment(
             [
                 Pos2::new(toolbar.left(), toolbar.bottom() - 0.5),
                 Pos2::new(toolbar.right(), toolbar.bottom() - 0.5),
             ],
-            Stroke::new(1.0_f32, HAIRLINE),
+            Stroke::new(1.0_f32, theme_hairline()),
         );
 
         let panel_width = (rect.width() * 0.42)
@@ -37860,13 +38300,13 @@ impl App {
             Pos2::new(rect.left(), canvas.bottom()),
             rect.right_bottom(),
         );
-        painter.rect_filled(panel, 0.0, BG);
+        painter.rect_filled(panel, 0.0, theme_bg());
         painter.line_segment(
             [
                 Pos2::new(panel.right() - 0.5, panel.top()),
                 Pos2::new(panel.right() - 0.5, panel.bottom()),
             ],
-            Stroke::new(1.0_f32, HAIRLINE),
+            Stroke::new(1.0_f32, theme_hairline()),
         );
 
         let before = (
@@ -38063,7 +38503,7 @@ impl App {
                     ui.label(
                         RichText::new("The selected mainline is not in the current stream list.")
                             .size(10.0)
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                     );
                 }
             },
@@ -38127,7 +38567,7 @@ impl App {
                     .max_height(details_rect.height().max(40.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Stream details").strong().color(TEXT_SOFT));
+                        ui.label(RichText::new("Stream details").strong().color(theme_text_soft()));
                         ui.separator();
                         if let Some(entry) = &selected_entry {
                             graph_detail(ui, "Path", &entry.root);
@@ -38178,7 +38618,7 @@ impl App {
                                 ui.label(
                                     RichText::new("Reading the stream spec…")
                                         .size(10.0)
-                                        .color(TEXT_DIM),
+                                        .color(theme_text_dim()),
                                 );
                             } else {
                                 ui.label(
@@ -38186,20 +38626,20 @@ impl App {
                                         "Description, options and paths load from the stream spec when the node is selected.",
                                     )
                                     .size(10.0)
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                                 );
                             }
                             ui.separator();
                             ui.label(
                                 RichText::new(format!("Children: {}", children.len()))
                                     .size(11.0)
-                                    .color(TEXT_SOFT),
+                                    .color(theme_text_soft()),
                             );
                             for child in children.iter().take(8) {
                                 ui.label(
                                     RichText::new(format!("• {child}"))
                                         .size(10.0)
-                                        .color(TEXT_DIM),
+                                        .color(theme_text_dim()),
                                 );
                             }
                             if children.len() > 8 {
@@ -38209,7 +38649,7 @@ impl App {
                                         children.len() - 8
                                     ))
                                     .size(10.0)
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                                 );
                             }
                             ui.add_space(6.0);
@@ -38273,7 +38713,7 @@ impl App {
                             ui.label(
                                 RichText::new("Select a stream node to see its details.")
                                     .size(11.0)
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                             );
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
@@ -38284,21 +38724,21 @@ impl App {
                             });
                         }
                         if let Some(error) = &self.stream_graph.spec_error {
-                            ui.label(RichText::new(error).size(10.0).color(DIFF_REMOVE));
+                            ui.label(RichText::new(error).size(10.0).color(theme_diff_remove()));
                         }
                         ui.separator();
                         if !self.connected {
                             ui.label(
                                 RichText::new("Not connected to a server; showing loaded stream data.")
                                     .size(10.0)
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                             );
                         }
                         if let Some(error) = &self.stream_graph.error {
-                            ui.label(RichText::new(error).size(10.0).color(DIFF_REMOVE));
+                            ui.label(RichText::new(error).size(10.0).color(theme_diff_remove()));
                         }
                         if let Some(note) = &self.stream_graph.note {
-                            ui.label(RichText::new(note).size(10.0).color(TEXT_DIM));
+                            ui.label(RichText::new(note).size(10.0).color(theme_text_dim()));
                         }
                         if model.total > model.nodes.len() {
                             ui.label(
@@ -38309,7 +38749,7 @@ impl App {
                                     SG_MAX_NODES
                                 ))
                                 .size(10.0)
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                         if model.filtered_parent > 0 {
@@ -38319,7 +38759,7 @@ impl App {
                                     model.filtered_parent
                                 ))
                                 .size(10.0)
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                         if model.cycles > 0 {
@@ -38329,7 +38769,7 @@ impl App {
                                     model.cycles
                                 ))
                                 .size(10.0)
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                         ui.label(
@@ -38337,7 +38777,7 @@ impl App {
                                 "This core reports no copy/merge source records; the hints control only annotates parent → child direction.",
                             )
                             .size(10.0)
-                            .color(TEXT_MUTED),
+                            .color(theme_text_muted()),
                         );
                     });
             },
@@ -38347,8 +38787,8 @@ impl App {
         // edge panned past the canvas edge paints over the picker/details
         // panel and its controls.
         let canvas_painter = stream_graph_canvas_painter(ui, canvas);
-        canvas_painter.rect_filled(canvas, 0.0, BG_PRESSED);
-        canvas_painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+        canvas_painter.rect_filled(canvas, 0.0, theme_bg_pressed());
+        canvas_painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, theme_hairline_dark()));
         let canvas_response = ui.interact(
             canvas,
             Id::new("sg-canvas"),
@@ -38433,7 +38873,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 message,
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
         } else {
             for &(parent, child) in &model.edges {
@@ -38499,7 +38939,7 @@ impl App {
                 canvas_painter.rect_filled(
                     node_rect,
                     radius,
-                    if selected { SELECTION_UNFOCUSED } else { BG_RAISED },
+                    if selected { theme_selection_unfocused() } else { theme_bg_raised() },
                 );
                 canvas_painter.rect_stroke(
                     node_rect,
@@ -38512,7 +38952,7 @@ impl App {
                         } else {
                             1.0_f32
                         },
-                        if selected { ACCENT } else { kind_color },
+                        if selected { theme_accent() } else { kind_color },
                     ),
                 );
                 canvas_painter.rect_filled(
@@ -38580,7 +39020,7 @@ impl App {
                         Align2::LEFT_CENTER,
                         truncate_text(ui.ctx(), &primary, size, text_width),
                         FontId::proportional(size),
-                        TEXT,
+                        theme_text(),
                     );
                     canvas_painter.text(
                         Pos2::new(
@@ -38590,7 +39030,7 @@ impl App {
                         Align2::LEFT_CENTER,
                         truncate_text(ui.ctx(), &secondary, detail_size, text_width),
                         FontId::proportional(detail_size),
-                        TEXT_DIM,
+                        theme_text_dim(),
                     );
                     canvas_painter.text(
                         Pos2::new(
@@ -38616,12 +39056,12 @@ impl App {
                             }
                         ));
                         if !node.title.trim().is_empty() {
-                            ui.label(RichText::new(&node.title).color(TEXT_DIM));
+                            ui.label(RichText::new(&node.title).color(theme_text_dim()));
                         }
                         ui.label(
                             RichText::new("Double-click to open in the Streams view.")
                                 .size(10.0)
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                         );
                     });
                 }
@@ -38868,14 +39308,14 @@ impl App {
                 if enabled { Sense::click() } else { Sense::hover() },
             );
             if response.hovered() && enabled {
-                painter.rect_filled(button, 2.0, HOVER);
+                painter.rect_filled(button, 2.0, theme_hover());
             }
             painter.text(
                 button.center(),
                 Align2::CENTER_CENTER,
                 *label,
                 FontId::proportional(12.0),
-                if enabled { TEXT_SOFT } else { TEXT_DISABLED },
+                if enabled { theme_text_soft() } else { theme_text_disabled() },
             );
             let tip = reason.clone().unwrap_or_else(|| (*label).to_string());
             response.clone().on_hover_text(tip);
@@ -38902,7 +39342,7 @@ impl App {
                 (right - header.left() - 14.0).max(80.0),
             ),
             FontId::proportional(13.0),
-            TEXT_SOFT,
+            theme_text_soft(),
         );
         if let Some(action) = clicked {
             self.handle_action(action);
@@ -38917,14 +39357,14 @@ impl App {
         hint: &str,
     ) -> bool {
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, BG_PRESSED);
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.rect_filled(rect, 0.0, theme_bg_pressed());
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
         painter.text(
             Pos2::new(rect.left() + 5.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(12.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         let label_width = text_width(ui.ctx(), label, 12.0) + 10.0;
         let field = Rect::from_min_max(
@@ -38937,7 +39377,7 @@ impl App {
                 .frame(false)
                 .font(FontId::proportional(12.0))
                 .margin(egui::Margin::ZERO)
-                .text_color(TEXT)
+                .text_color(theme_text())
                 .hint_text(hint),
         )
         .changed()
@@ -38945,7 +39385,7 @@ impl App {
 
     fn draw_history_filter_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, 0.0, BG_FILTER);
+        painter.rect_filled(rect, 0.0, theme_bg_filter());
         let header_y = rect.top() + 4.0;
         let header_height = 22.0;
         let mut filters = self.history.filters.clone();
@@ -38974,7 +39414,7 @@ impl App {
         };
         painter.add(egui::Shape::convex_polygon(
             triangle,
-            TEXT_DIM,
+            theme_text_dim(),
             Stroke::NONE,
         ));
         let disclosure = ui.interact(
@@ -38990,7 +39430,7 @@ impl App {
             Align2::LEFT_CENTER,
             "Filter:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
 
         let (visible, total) = self.history_counts();
@@ -39013,9 +39453,9 @@ impl App {
                 } else {
                     "none applied"
                 },
-                if filters.is_active() { ACCENT } else { TEXT_MUTED },
+                if filters.is_active() { theme_accent() } else { theme_text_muted() },
             ),
-            (count_text.as_str(), TEXT_DIM),
+            (count_text.as_str(), theme_text_dim()),
         ] {
             painter.text(
                 Pos2::new(x, header_y + header_height / 2.0),
@@ -39047,7 +39487,7 @@ impl App {
                     (rect.right() - 300.0 - x).max(20.0),
                 ),
                 FontId::proportional(11.0),
-                TEXT_MUTED,
+                theme_text_muted(),
             );
         }
 
@@ -39060,10 +39500,10 @@ impl App {
             Align2::RIGHT_CENTER,
             "Limit",
             FontId::proportional(11.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
-        painter.rect_filled(limit_rect, 0.0, BG_PRESSED);
-        painter.rect_stroke(limit_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.rect_filled(limit_rect, 0.0, theme_bg_pressed());
+        painter.rect_stroke(limit_rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
         limit_changed = ui
             .put(
                 limit_rect.shrink2(Vec2::new(4.0, 1.0)),
@@ -39071,7 +39511,7 @@ impl App {
                     .frame(false)
                     .font(FontId::proportional(11.0))
                     .margin(egui::Margin::ZERO)
-                    .text_color(TEXT),
+                    .text_color(theme_text()),
             )
             .changed();
         let clear_rect = Rect::from_min_size(
@@ -39096,14 +39536,14 @@ impl App {
         ] {
             let response = ui.interact(button, Id::new(("history-filter-button", label)), Sense::click());
             if response.hovered() {
-                painter.rect_filled(button, 2.0, HOVER);
+                painter.rect_filled(button, 2.0, theme_hover());
             }
             painter.text(
                 button.center(),
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(11.0),
-                TEXT_SOFT,
+                theme_text_soft(),
             );
             let clicked = response.clicked();
             response.on_hover_text(tip);
@@ -39246,7 +39686,7 @@ impl App {
         };
         painter.add(egui::Shape::convex_polygon(
             triangle,
-            TEXT_DIM,
+            theme_text_dim(),
             Stroke::NONE,
         ));
         let disclosure = ui.interact(
@@ -39263,7 +39703,7 @@ impl App {
             Align2::LEFT_CENTER,
             "Filter:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         let summary = self.filter_summary(tab);
         let mut x = rect.left() + 76.0;
@@ -39296,7 +39736,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 link_text,
                 FontId::proportional(12.0),
-                if response.hovered() { ACCENT } else { TEXT_DIM },
+                if response.hovered() { theme_accent() } else { theme_text_dim() },
             );
             if response.clicked() {
                 pending_clear_clicked = true;
@@ -39315,7 +39755,7 @@ impl App {
             Align2::RIGHT_CENTER,
             count_text,
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         let saved_supported = saved_filters_supported(tab);
         let saved_available = saved_supported
@@ -39354,12 +39794,12 @@ impl App {
                 if enabled { Sense::click() } else { Sense::hover() },
             );
             if response.hovered() && enabled {
-                painter.rect_filled(button, 2.0, HOVER);
+                painter.rect_filled(button, 2.0, theme_hover());
             }
             let tint = if enabled {
-                Color32::WHITE
+                theme_icon_tint()
             } else {
-                Color32::from_white_alpha(100)
+                theme_icon_tint_disabled()
             };
             icon_image(icon, 18.0)
                 .tint(tint)
@@ -39395,7 +39835,7 @@ impl App {
             if tab == MainTab::Jobs {
                 self.draw_jobs_filter_fields(ui, area);
             } else {
-                painter.rect_filled(area, 0.0, BG_FILTER);
+                painter.rect_filled(area, 0.0, theme_bg_filter());
                 self.draw_condition_rows(ui, tab, index, area);
             }
         }
@@ -39424,7 +39864,7 @@ impl App {
                 // the combined control set is wider than the default right
                 // panel and the bridge buttons were clipped off-screen.
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Job view:").color(TEXT_DIM));
+                    ui.label(RichText::new("Job view:").color(theme_text_dim()));
                     let selected_text = choice
                         .clone()
                         .unwrap_or_else(|| "Default (all jobs)".to_string());
@@ -39454,7 +39894,7 @@ impl App {
                             if names.is_empty() {
                                 ui.label(
                                     RichText::new("No saved job views for this connection")
-                                        .color(TEXT_DIM),
+                                        .color(theme_text_dim()),
                                 );
                             }
                         });
@@ -39538,7 +39978,7 @@ impl App {
                     self.handle_action(Action::JobViewSelect(choice));
                 }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Quick filter:").color(TEXT_DIM));
+                    ui.label(RichText::new("Quick filter:").color(theme_text_dim()));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.jobs_keyword)
                             .hint_text("Job, status, user or description")
@@ -39553,12 +39993,12 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Query (applied):").color(TEXT_DIM));
+                    ui.label(RichText::new("Query (applied):").color(theme_text_dim()));
                     let width = (ui.available_width() - 70.0).max(120.0);
                     ui.label(
                         RichText::new(truncate_text(ui.ctx(), &query, 12.0, width))
                             .monospace()
-                            .color(TEXT_SOFT),
+                            .color(theme_text_soft()),
                     )
                     .on_hover_text(query.clone());
                     if ui.small_button("Copy").clicked() {
@@ -39572,14 +40012,14 @@ impl App {
                          predicates are applied to the reply. -m 2000 bounds the result.",
                     )
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.label(
                     RichText::new(
                         "File-path filtering is unavailable: user-jobs returns no file data.",
                     )
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
             },
         );
@@ -39676,11 +40116,11 @@ impl App {
                 Vec2::new(24.0, 25.0),
             );
             let mut value = row.value.clone();
-            ui.painter().rect_filled(value_rect, 0.0, FIELD_BG);
+            ui.painter().rect_filled(value_rect, 0.0, theme_field_bg());
             ui.painter().rect_stroke(
                 value_rect,
                 0.0,
-                Stroke::new(1.0_f32, FIELD_BORDER),
+                Stroke::new(1.0_f32, theme_field_border()),
             );
             let placeholder = if tab == MainTab::Pending {
                 match row.field {
@@ -39701,7 +40141,7 @@ impl App {
                     .frame(false)
                     .font(FontId::proportional(13.0))
                     .margin(egui::Margin::ZERO)
-                    .text_color(TEXT)
+                    .text_color(theme_text())
                     .hint_text(placeholder),
             );
             if value_response.changed() {
@@ -39714,7 +40154,7 @@ impl App {
                     Pos2::new(value_rect.right() - 8.0, value_rect.center().y - 2.0),
                     Pos2::new(value_rect.right() - 12.0, value_rect.center().y + 3.0),
                 ],
-                TEXT_DIM,
+                theme_text_dim(),
                 Stroke::NONE,
             ));
             draw_square_button(ui, remove_rect, "−", true, "Remove condition");
@@ -39838,7 +40278,7 @@ impl App {
             Align2::LEFT_CENTER,
             "a stream",
             FontId::proportional(13.0),
-            TEXT_SOFT,
+            theme_text_soft(),
         );
         let response = ui.interact(combo_rect, Id::new(("stream-op-click", index)), Sense::click());
         if response.clicked() {
@@ -39855,18 +40295,18 @@ impl App {
         id: Id,
     ) {
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, BG_ALT);
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.rect_filled(rect, 0.0, theme_bg_alt());
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
         let response = ui.interact(rect, id, Sense::click());
         if response.hovered() {
-            painter.rect_filled(rect, 0.0, HOVER);
+            painter.rect_filled(rect, 0.0, theme_hover());
         }
         painter.text(
             Pos2::new(rect.left() + 7.0, rect.center().y),
             Align2::LEFT_CENTER,
             truncate_text(ui.ctx(), text, 13.0, rect.width() - 24.0),
             FontId::proportional(13.0),
-            TEXT_SOFT,
+            theme_text_soft(),
         );
         painter.add(egui::Shape::convex_polygon(
             vec![
@@ -39874,7 +40314,7 @@ impl App {
                 Pos2::new(rect.right() - 7.0, rect.center().y - 2.0),
                 Pos2::new(rect.right() - 11.0, rect.center().y + 3.0),
             ],
-            TEXT_DIM,
+            theme_text_dim(),
             Stroke::NONE,
         ));
     }
@@ -40910,20 +41350,20 @@ impl App {
         if tab == MainTab::Jobs {
             let mut parts = Vec::new();
             match self.active_job_view() {
-                Some(view) => parts.push((format!("job view \"{}\"", view.name), TEXT_MUTED)),
-                None => parts.push(("Default (all jobs)".to_string(), TEXT_MUTED)),
+                Some(view) => parts.push((format!("job view \"{}\"", view.name), theme_text_muted())),
+                None => parts.push(("Default (all jobs)".to_string(), theme_text_muted())),
             }
             if !self.jobs_keyword.trim().is_empty() {
-                parts.push((" and quick filter ".to_string(), TEXT_MUTED));
+                parts.push((" and quick filter ".to_string(), theme_text_muted()));
                 parts.push((
                     format!("\"{}\"", self.jobs_keyword.trim()),
-                    TEXT_MUTED,
+                    theme_text_muted(),
                 ));
             }
             if self.job_view_loading {
-                parts.push((" (loading…)".to_string(), TEXT_MUTED));
+                parts.push((" (loading…)".to_string(), theme_text_muted()));
             } else if let Some(error) = &self.job_view_error {
-                parts.push((format!(" ({})", truncate_chars(error, 90)), RED));
+                parts.push((format!(" ({})", truncate_chars(error, 90)), theme_error()));
             }
             return parts;
         }
@@ -40949,9 +41389,9 @@ impl App {
                 parts.push((
                     format!("job view \"{}\"{detail}{note}", bridge.view),
                     if bridge.stage == PendingJobBridgeStage::Error {
-                        RED
+                        theme_error()
                     } else {
-                        TEXT_MUTED
+                        theme_text_muted()
                     },
                 ));
                 shown += 1;
@@ -40964,7 +41404,7 @@ impl App {
                 continue;
             }
             if shown > 0 {
-                parts.push((" and ".to_string(), TEXT_MUTED));
+                parts.push((" and ".to_string(), theme_text_muted()));
             }
             let field = fields_for(tab).get(row.field).copied().unwrap_or("");
             let suffix = if filter_field_supported(tab, row.field) {
@@ -40973,11 +41413,11 @@ impl App {
                 " (ignored: no data)"
             };
             if value.is_empty() {
-                parts.push((format!("{field} {op}{suffix}"), TEXT_MUTED));
+                parts.push((format!("{field} {op}{suffix}"), theme_text_muted()));
             } else {
                 parts.push((
                     format!("{field} {op} \"{value}\"{suffix}"),
-                    TEXT_MUTED,
+                    theme_text_muted(),
                 ));
             }
             shown += 1;
@@ -41001,13 +41441,13 @@ impl App {
                 continue;
             }
             if shown > 0 {
-                parts.push((" and ".to_string(), TEXT_MUTED));
+                parts.push((" and ".to_string(), theme_text_muted()));
             }
-            parts.push((label.to_string(), TEXT_MUTED));
+            parts.push((label.to_string(), theme_text_muted()));
             shown += 1;
         }
         if shown == 0 {
-            parts.push(("none applied".to_string(), TEXT_MUTED));
+            parts.push(("none applied".to_string(), theme_text_muted()));
         }
         parts
     }
@@ -41366,7 +41806,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 message,
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             return;
         }
@@ -41471,13 +41911,13 @@ impl App {
                                     cell_rect,
                                     3.0,
                                     if table_focused || response.has_focus() {
-                                        SELECTION
+                                        theme_selection()
                                     } else {
-                                        SELECTION_UNFOCUSED
+                                        theme_selection_unfocused()
                                     },
                                 );
                             } else if response.hovered() {
-                                ui.painter().rect_filled(cell_rect, 3.0, HOVER);
+                                ui.painter().rect_filled(cell_rect, 3.0, theme_hover());
                             }
                             let area_rect = Rect::from_min_size(
                                 Pos2::new(
@@ -41489,12 +41929,12 @@ impl App {
                             ui.painter().rect_filled(
                                 area_rect.expand(1.0),
                                 2.0,
-                                FIELD_BG,
+                                theme_field_bg(),
                             );
                             ui.painter().rect_stroke(
                                 area_rect.expand(1.0),
                                 2.0,
-                                Stroke::new(1.0_f32, HAIRLINE),
+                                Stroke::new(1.0_f32, theme_hairline()),
                             );
                             let mut reason_text: Option<String> = None;
                             match self.thumbnail_for_row(row) {
@@ -41529,7 +41969,7 @@ impl App {
                                         Align2::CENTER_CENTER,
                                         "Loading…",
                                         FontId::proportional(10.5),
-                                        TEXT_MUTED,
+                                        theme_text_muted(),
                                     );
                                 }
                                 ThumbView::Icon { icon, reason } => {
@@ -41584,7 +42024,7 @@ impl App {
                                 Align2::LEFT_TOP,
                                 truncate_text(ui.ctx(), &name, 12.0, text_width),
                                 FontId::proportional(12.0),
-                                if selected { TEXT } else { TEXT_SOFT },
+                                if selected { theme_text() } else { theme_text_soft() },
                             );
                             if !caption.is_empty() {
                                 painter.text(
@@ -41597,7 +42037,7 @@ impl App {
                                         text_width,
                                     ),
                                     FontId::proportional(10.5),
-                                    TEXT_DIM,
+                                    theme_text_dim(),
                                 );
                             }
                             if let Some(reason) = &reason_text {
@@ -41606,7 +42046,7 @@ impl App {
                                     Align2::LEFT_TOP,
                                     truncate_text(ui.ctx(), reason, 10.0, text_width),
                                     FontId::proportional(10.0),
-                                    TEXT_MUTED,
+                                    theme_text_muted(),
                                 );
                             }
                             if let Some(click) = resolve_row_click(
@@ -41758,20 +42198,20 @@ impl App {
                                 response.scroll_to_me(Some(Align::Center));
                             }
                             if row.toggle == RowToggle::HistoryRoot {
-                                ui.painter().rect_filled(row_rect, 0.0, BG_ALT);
+                                ui.painter().rect_filled(row_rect, 0.0, theme_bg_alt());
                             }
                             let selected = (selected_set.contains(&index)
                                 || (selected_set.is_empty() && selected_row == Some(index)))
                                 && !(row.span_all && row.toggle == RowToggle::HistoryRoot);
                             if selected {
                                 let fill = if table_focused || response.has_focus() {
-                                    SELECTION
+                                    theme_selection()
                                 } else {
-                                    SELECTION_UNFOCUSED
+                                    theme_selection_unfocused()
                                 };
                                 ui.painter().rect_filled(row_rect, 0.0, fill);
                             } else if response.hovered() {
-                                ui.painter().rect_filled(row_rect, 0.0, HOVER);
+                                ui.painter().rect_filled(row_rect, 0.0, theme_hover());
                             }
                             if row.span_all {
                                 let mut text_x =
@@ -41781,7 +42221,7 @@ impl App {
                                         ui,
                                         Pos2::new(text_x + 3.0, row_rect.center().y),
                                         row.expanded,
-                                        TEXT_DIM,
+                                        theme_text_dim(),
                                     );
                                     text_x += 16.0;
                                 }
@@ -41805,7 +42245,7 @@ impl App {
                                             (row_rect.right() - text_x - 8.0).max(10.0),
                                         ),
                                         FontId::proportional(13.0),
-                                        if selected { TEXT } else { cell.color },
+                                        if selected { theme_text() } else { cell.color },
                                     );
                                 }
                             } else {
@@ -41834,7 +42274,7 @@ impl App {
                                                         cell_rect.center().y,
                                                     ),
                                                     row.expanded,
-                                                    TEXT_DIM,
+                                                    theme_text_dim(),
                                                 );
                                                 text_x += 14.0;
                                             }
@@ -41864,7 +42304,7 @@ impl App {
                                                     .max(10.0),
                                             ),
                                             FontId::proportional(13.0),
-                                            if selected { TEXT } else { cell.color },
+                                            if selected { theme_text() } else { cell.color },
                                         );
                                     }
                                     x += widths[visible_index];
@@ -42277,7 +42717,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 truncate_text(ui.ctx(), column.title, 12.0, label_width),
                 FontId::new(12.0, bold_family()),
-                HEADER_TEXT,
+                theme_header_text(),
             );
             if sort {
                 let center = Pos2::new(cell_rect.right() - 12.0, cell_rect.center().y);
@@ -42296,7 +42736,7 @@ impl App {
                 };
                 ui.painter().add(egui::Shape::convex_polygon(
                     triangle,
-                    HEADER_TEXT,
+                    theme_header_text(),
                     Stroke::NONE,
                 ));
             }
@@ -42306,7 +42746,7 @@ impl App {
                         Pos2::new(cell_rect.right() - 0.5, cell_rect.top() + 3.0),
                         Pos2::new(cell_rect.right() - 0.5, cell_rect.bottom() - 3.0),
                     ],
-                    Stroke::new(1.0_f32, HEADER_LINE_BOTTOM),
+                    Stroke::new(1.0_f32, theme_header_line_bottom()),
                 );
                 let divider_rect = Rect::from_min_max(
                     Pos2::new(cell_rect.right() - 3.0, cell_rect.top()),
@@ -42834,7 +43274,7 @@ impl App {
                             ("user", cell(DEMO_USER)),
                             (
                                 "description",
-                                cell_colored("<enter description here>", ACCENT),
+                                cell_colored("<enter description here>", theme_accent()),
                             ),
                             ("files", cell("0")),
                         ],
@@ -43890,7 +44330,7 @@ impl App {
                 Align2::LEFT_TOP,
                 "Select a single file to preview.",
                 FontId::proportional(13.0),
-                TEXT_MUTED,
+                theme_text_muted(),
             );
             return;
         };
@@ -43908,11 +44348,11 @@ impl App {
             |ui| {
                 ui.set_width(inner.width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&target.name).strong().color(TEXT));
+                    ui.label(RichText::new(&target.name).strong().color(theme_text()));
                     ui.label(
                         RichText::new(target.source_label())
                             .size(11.0)
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                     );
                     if target.kind == PreviewKind::Markdown
                         && ui.checkbox(&mut markdown, "Markdown").changed()
@@ -43950,14 +44390,14 @@ impl App {
                             RichText::new(format!("{:.0}%", zoom * 100.0))
                                 .monospace()
                                 .size(11.0)
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                         );
                         if let Some((width, height)) = self.preview.dimensions {
                             ui.label(
                                 RichText::new(format!("{width}×{height} px"))
                                     .monospace()
                                     .size(11.0)
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                             );
                         }
                     }
@@ -43967,7 +44407,7 @@ impl App {
                 });
                 ui.separator();
                 if let Some(error) = &self.preview.error {
-                    ui.label(RichText::new(error).color(DIFF_REMOVE));
+                    ui.label(RichText::new(error).color(theme_diff_remove()));
                 } else if self.preview.loading || self.preview.pending_fetch {
                     ui.label(
                         RichText::new(if self.busy.is_some() {
@@ -43975,7 +44415,7 @@ impl App {
                         } else {
                             "Loading preview…"
                         })
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 } else if target.kind == PreviewKind::Image {
                     if let Some(bytes) = &self.preview.bytes {
@@ -44015,7 +44455,7 @@ impl App {
                 } else if target.kind == PreviewKind::Binary {
                     ui.label(
                         RichText::new("No text preview is available for this file type.")
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                     );
                 } else if target.kind == PreviewKind::Markdown && markdown {
                     draw_markdown_preview(
@@ -44320,13 +44760,13 @@ impl App {
             Vec2::new(rect.width(), strip_height),
         );
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, BG);
+        painter.rect_filled(rect, 0.0, theme_bg());
         painter.line_segment(
             [
                 Pos2::new(rect.left(), strip.top() + 0.5),
                 Pos2::new(rect.right(), strip.top() + 0.5),
             ],
-            Stroke::new(1.0_f32, HAIRLINE),
+            Stroke::new(1.0_f32, theme_hairline()),
         );
         let chevron = Rect::from_min_size(
             Pos2::new(strip.left(), strip.top() + 7.0),
@@ -44338,7 +44778,7 @@ impl App {
             Sense::click(),
         );
         if chevron_response.hovered() {
-            painter.rect_filled(chevron, 2.0, HOVER);
+            painter.rect_filled(chevron, 2.0, theme_hover());
         }
         icon_image(
             if self.details_expanded[self.active_tab.index()] {
@@ -44376,14 +44816,14 @@ impl App {
             );
             let active = self.detail_tab == index;
             if active {
-                painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                painter.rect_filled(tab_rect, 0.0, theme_bg_raised());
                 painter.rect_filled(
                     Rect::from_min_size(
                         Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
                         Vec2::new(tab_rect.width(), 2.0),
                     ),
                     0.0,
-                    ACCENT,
+                    theme_accent(),
                 );
             }
             painter.text(
@@ -44395,7 +44835,7 @@ impl App {
                 } else {
                     FontId::proportional(13.0)
                 },
-                if active { TEXT } else { TEXT_DIM },
+                if active { theme_text() } else { theme_text_dim() },
             );
             if response.clicked() {
                 self.detail_tab = index;
@@ -44407,7 +44847,7 @@ impl App {
                 Pos2::new(strip.left(), strip.bottom() - 0.5),
                 Pos2::new(strip.right(), strip.bottom() - 0.5),
             ],
-            Stroke::new(1.0_f32, HAIRLINE),
+            Stroke::new(1.0_f32, theme_hairline()),
         );
         if self.details_expanded[self.active_tab.index()] {
             let content = Rect::from_min_max(
@@ -44420,7 +44860,7 @@ impl App {
 
     fn draw_details_content(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, BG);
+        painter.rect_filled(rect, 0.0, theme_bg());
         if self.detail_tab == 0 {
             match self.active_tab {
                 MainTab::Pending => self.draw_pending_details(ui, rect),
@@ -44471,7 +44911,7 @@ impl App {
                     Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
                     Vec2::new(rect.width() - 20.0, 23.0),
                 );
-                ui.painter().rect_filled(header, 0.0, HEADER_BG);
+                ui.painter().rect_filled(header, 0.0, theme_header_bg());
                 let mut x = header.left();
                 let width = header.width() / columns.len().max(1) as f32;
                 for column in columns {
@@ -44480,7 +44920,7 @@ impl App {
                         Align2::LEFT_CENTER,
                         *column,
                         FontId::new(12.0, bold_family()),
-                        HEADER_TEXT,
+                        theme_header_text(),
                     );
                     x += width;
                 }
@@ -44496,7 +44936,7 @@ impl App {
                 Align2::LEFT_TOP,
                 "Select a pending changelist.",
                 FontId::proportional(13.0),
-                TEXT_MUTED,
+                theme_text_muted(),
             );
             return;
         };
@@ -44506,7 +44946,7 @@ impl App {
             change.to_string()
         };
         let (user, description, raw_date, client) = self.pending_change_meta(change);
-        let description_color = if change == 0 { ACCENT } else { TEXT_SOFT };
+        let description_color = if change == 0 { theme_accent() } else { theme_text_soft() };
         let changelist = label.as_str();
         let user = user.as_str();
         let description = description.as_str();
@@ -44523,29 +44963,29 @@ impl App {
             Align2::LEFT_CENTER,
             "Changelist:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         painter.text(
             Pos2::new(value_x, y + 8.0),
             Align2::LEFT_CENTER,
             changelist,
             FontId::proportional(13.0),
-            ACCENT,
+            theme_accent(),
         );
-        painter.circle_filled(Pos2::new(value_x + text_width(ui.ctx(), changelist, 13.0) + 14.0, y + 8.0), 6.0, TEXT_MUTED);
+        painter.circle_filled(Pos2::new(value_x + text_width(ui.ctx(), changelist, 13.0) + 14.0, y + 8.0), 6.0, theme_text_muted());
         painter.text(
             Pos2::new(right_label_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Workspace:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         painter.text(
             Pos2::new(right_value_x, y + 8.0),
             Align2::LEFT_CENTER,
             client,
             FontId::proportional(13.0),
-            TEXT,
+            theme_text(),
         );
         y += 23.0;
         painter.text(
@@ -44553,28 +44993,28 @@ impl App {
             Align2::LEFT_CENTER,
             "Date:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         painter.text(
             Pos2::new(value_x, y + 8.0),
             Align2::LEFT_CENTER,
             date,
             FontId::proportional(13.0),
-            TEXT,
+            theme_text(),
         );
         painter.text(
             Pos2::new(right_label_x, y + 8.0),
             Align2::LEFT_CENTER,
             "User:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         painter.text(
             Pos2::new(right_value_x, y + 8.0),
             Align2::LEFT_CENTER,
             user,
             FontId::proportional(13.0),
-            TEXT,
+            theme_text(),
         );
         y += 23.0;
         painter.text(
@@ -44582,7 +45022,7 @@ impl App {
             Align2::LEFT_CENTER,
             "Status:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         let shelf_count = self.shelf_file_count(change);
         let status_text = if change == 0 {
@@ -44600,21 +45040,21 @@ impl App {
             Align2::LEFT_CENTER,
             status_text,
             FontId::proportional(13.0),
-            TEXT,
+            theme_text(),
         );
         painter.text(
             Pos2::new(right_label_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Stream:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         painter.text(
             Pos2::new(right_value_x, y + 8.0),
             Align2::LEFT_CENTER,
             "",
             FontId::proportional(13.0),
-            TEXT,
+            theme_text(),
         );
         y += 23.0;
         painter.text(
@@ -44622,14 +45062,14 @@ impl App {
             Align2::LEFT_CENTER,
             "Description:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         let box_rect = Rect::from_min_size(
             Pos2::new(value_x, y),
             Vec2::new((rect.right() - value_x - 20.0).max(200.0), 50.0),
         );
-        painter.rect_filled(box_rect, 0.0, BG_PRESSED);
-        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.rect_filled(box_rect, 0.0, theme_bg_pressed());
+        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
         painter.text(
             Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
             Align2::LEFT_TOP,
@@ -44643,7 +45083,7 @@ impl App {
         );
         let md_response = ui.interact(md_rect, Id::new("pending-markdown"), Sense::click());
         if md_response.hovered() {
-            painter.rect_filled(md_rect, 2.0, HOVER);
+            painter.rect_filled(md_rect, 2.0, theme_hover());
         }
         icon_image("markdown", 16.0)
             .paint_at(ui, Rect::from_center_size(md_rect.center(), Vec2::splat(16.0)));
@@ -44672,7 +45112,7 @@ impl App {
                 Align2::LEFT_TOP,
                 "Select a changelist.",
                 FontId::proportional(13.0),
-                TEXT_MUTED,
+                theme_text_muted(),
             );
             return;
         };
@@ -44695,28 +45135,28 @@ impl App {
                 Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             painter.text(
                 Pos2::new(value_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 value,
                 FontId::proportional(13.0),
-                if label == "Changelist:" { ACCENT } else { TEXT },
+                if label == "Changelist:" { theme_accent() } else { theme_text() },
             );
             painter.text(
                 Pos2::new(right_label_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 right_label,
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             painter.text(
                 Pos2::new(right_value_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 truncate_text(ui.ctx(), right_value, 13.0, rect.right() - right_value_x - 20.0),
                 FontId::proportional(13.0),
-                TEXT,
+                theme_text(),
             );
             y += 23.0;
         }
@@ -44725,20 +45165,20 @@ impl App {
             Align2::LEFT_CENTER,
             "Description:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         let box_rect = Rect::from_min_size(
             Pos2::new(value_x, y),
             Vec2::new((rect.right() - value_x - 20.0).max(200.0), 50.0),
         );
-        painter.rect_filled(box_rect, 0.0, BG_PRESSED);
-        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.rect_filled(box_rect, 0.0, theme_bg_pressed());
+        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
         painter.text(
             Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
             Align2::LEFT_TOP,
             truncate_text(ui.ctx(), description, 13.0, box_rect.width() - 16.0),
             FontId::proportional(13.0),
-            TEXT_SOFT,
+            theme_text_soft(),
         );
         let edit_rect = Rect::from_min_size(
             Pos2::new(rect.right() - 95.0, rect.bottom() - 37.0),
@@ -44767,14 +45207,14 @@ impl App {
                     Align2::LEFT_CENTER,
                     *label,
                     FontId::proportional(13.0),
-                    TEXT_DIM,
+                    theme_text_dim(),
                 );
                 painter.text(
                     Pos2::new(value_x, y + 8.0),
                     Align2::LEFT_CENTER,
                     truncate_text(ui.ctx(), value, 13.0, (right_label_x - value_x - 20.0).max(80.0)),
                     FontId::proportional(13.0),
-                    TEXT,
+                    theme_text(),
                 );
             }
             if let Some((label, value)) = right.get(index) {
@@ -44783,14 +45223,14 @@ impl App {
                     Align2::LEFT_CENTER,
                     *label,
                     FontId::proportional(13.0),
-                    TEXT_DIM,
+                    theme_text_dim(),
                 );
                 painter.text(
                     Pos2::new(right_value_x, y + 8.0),
                     Align2::LEFT_CENTER,
                     truncate_text(ui.ctx(), value, 13.0, (rect.right() - right_value_x - 20.0).max(80.0)),
                     FontId::proportional(13.0),
-                    TEXT,
+                    theme_text(),
                 );
             }
             y += 23.0;
@@ -44873,7 +45313,7 @@ impl App {
             Align2::LEFT_TOP,
             message,
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
     }
 
@@ -44938,7 +45378,7 @@ impl App {
                 Align2::LEFT_TOP,
                 "Select a revision row to see revision details.",
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             return;
         };
@@ -44987,14 +45427,14 @@ impl App {
                 Align2::LEFT_CENTER,
                 left[index].0,
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             painter.text(
                 Pos2::new(value_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 truncate_text(ui.ctx(), left[index].1, 13.0, right_label_x - value_x - 20.0),
                 FontId::proportional(13.0),
-                TEXT,
+                theme_text(),
             );
             if index < right.len() {
                 painter.text(
@@ -45002,12 +45442,12 @@ impl App {
                     Align2::LEFT_CENTER,
                     right[index].0,
                     FontId::proportional(13.0),
-                    TEXT_DIM,
+                    theme_text_dim(),
                 );
                 let (color, text) = if index == 0 {
-                    (ACCENT, right[index].1)
+                    (theme_accent(), right[index].1)
                 } else {
-                    (TEXT, right[index].1)
+                    (theme_text(), right[index].1)
                 };
                 painter.text(
                     Pos2::new(right_value_x, y + 8.0),
@@ -45025,7 +45465,7 @@ impl App {
                             y + 8.0,
                         ),
                         6.0,
-                        TEXT_MUTED,
+                        theme_text_muted(),
                     );
                 }
             }
@@ -45036,20 +45476,20 @@ impl App {
             Align2::LEFT_CENTER,
             "Description:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         let box_rect = Rect::from_min_size(
             Pos2::new(value_x, y),
             Vec2::new((rect.right() - value_x - 20.0).max(200.0), 50.0),
         );
-        painter.rect_filled(box_rect, 0.0, BG_PRESSED);
-        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.rect_filled(box_rect, 0.0, theme_bg_pressed());
+        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
         painter.text(
             Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
             Align2::LEFT_TOP,
             &description,
             FontId::proportional(13.0),
-            TEXT_SOFT,
+            theme_text_soft(),
         );
         let md_rect = Rect::from_min_size(
             Pos2::new(box_rect.right() - 28.0, box_rect.top() + 6.0),
@@ -45057,7 +45497,7 @@ impl App {
         );
         let md_response = ui.interact(md_rect, Id::new("history-markdown"), Sense::click());
         if md_response.hovered() {
-            painter.rect_filled(md_rect, 2.0, HOVER);
+            painter.rect_filled(md_rect, 2.0, theme_hover());
         }
         icon_image("markdown", 16.0)
             .paint_at(ui, Rect::from_center_size(md_rect.center(), Vec2::splat(16.0)));
@@ -45078,7 +45518,7 @@ impl App {
                 Align2::LEFT_TOP,
                 "Select a change row to see its details.",
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             return;
         };
@@ -45101,14 +45541,14 @@ impl App {
                 Align2::LEFT_CENTER,
                 *label,
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             painter.text(
                 Pos2::new(value_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 truncate_text(ui.ctx(), value, 13.0, right_label_x - value_x - 20.0),
                 FontId::proportional(13.0),
-                TEXT,
+                theme_text(),
             );
             if index == 0 {
                 painter.text(
@@ -45116,7 +45556,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     right[0].0,
                     FontId::proportional(13.0),
-                    TEXT_DIM,
+                    theme_text_dim(),
                 );
                 painter.text(
                     Pos2::new(right_value_x, y + 8.0),
@@ -45128,7 +45568,7 @@ impl App {
                         (rect.right() - right_value_x - 20.0).max(100.0),
                     ),
                     FontId::proportional(13.0),
-                    TEXT,
+                    theme_text(),
                 );
             }
             y += 23.0;
@@ -45138,14 +45578,14 @@ impl App {
             Align2::LEFT_CENTER,
             "Description:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         let box_rect = Rect::from_min_size(
             Pos2::new(value_x, y),
             Vec2::new((rect.right() - value_x - 20.0).max(200.0), 50.0),
         );
-        painter.rect_filled(box_rect, 0.0, BG_PRESSED);
-        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.rect_filled(box_rect, 0.0, theme_bg_pressed());
+        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
         painter.text(
             Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
             Align2::LEFT_TOP,
@@ -45155,7 +45595,7 @@ impl App {
                 change.description.as_str()
             },
             FontId::proportional(13.0),
-            TEXT_SOFT,
+            theme_text_soft(),
         );
     }
 
@@ -45234,7 +45674,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             painter.text(
                 Pos2::new(value_x, y + 8.0),
@@ -45246,7 +45686,7 @@ impl App {
                     (rect.right() - value_x - 20.0).max(80.0),
                 ),
                 FontId::proportional(13.0),
-                TEXT,
+                theme_text(),
             );
             y += 27.0;
         }
@@ -45256,7 +45696,7 @@ impl App {
         );
         let md_response = ui.interact(md_rect, Id::new("file-markdown"), Sense::click());
         if md_response.hovered() {
-            painter.rect_filled(md_rect, 2.0, HOVER);
+            painter.rect_filled(md_rect, 2.0, theme_hover());
         }
         icon_image("markdown", 16.0)
             .paint_at(ui, Rect::from_center_size(md_rect.center(), Vec2::splat(16.0)));
@@ -45308,7 +45748,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 left[index].0,
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             painter.text(
                 Pos2::new(value_x, y + 8.0),
@@ -45320,14 +45760,14 @@ impl App {
                     (right_label_x - value_x - 20.0).max(80.0),
                 ),
                 FontId::proportional(13.0),
-                TEXT,
+                theme_text(),
             );
             painter.text(
                 Pos2::new(right_label_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 right[index].0,
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             painter.text(
                 Pos2::new(right_value_x, y + 8.0),
@@ -45339,7 +45779,7 @@ impl App {
                     (rect.right() - right_value_x - 20.0).max(80.0),
                 ),
                 FontId::proportional(13.0),
-                TEXT,
+                theme_text(),
             );
             y += 23.0;
         }
@@ -45389,7 +45829,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 left[index].0,
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             painter.text(
                 Pos2::new(value_x, y + 8.0),
@@ -45401,7 +45841,7 @@ impl App {
                     (right_label_x - value_x - 20.0).max(80.0),
                 ),
                 FontId::proportional(13.0),
-                TEXT,
+                theme_text(),
             );
             if index < right.len() {
                 painter.text(
@@ -45409,7 +45849,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     right[index].0,
                     FontId::proportional(13.0),
-                    TEXT_DIM,
+                    theme_text_dim(),
                 );
                 painter.text(
                     Pos2::new(right_value_x, y + 8.0),
@@ -45421,7 +45861,7 @@ impl App {
                         (rect.right() - right_value_x - 20.0).max(80.0),
                     ),
                     FontId::proportional(13.0),
-                    TEXT,
+                    theme_text(),
                 );
             }
             y += 23.0;
@@ -45849,10 +46289,10 @@ impl App {
         let response = window.open(&mut open).show(ctx, |ui| {
             ui.set_min_width(620.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Export").strong().size(15.0).color(TEXT));
-                ui.label(RichText::new(&view_label).color(TEXT_DIM));
+                ui.label(RichText::new("Export").strong().size(15.0).color(theme_text()));
+                ui.label(RichText::new(&view_label).color(theme_text_dim()));
             });
-            ui.label(RichText::new(&summary).size(11.0).color(TEXT_DIM));
+            ui.label(RichText::new(&summary).size(11.0).color(theme_text_dim()));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Format:");
@@ -45914,13 +46354,13 @@ impl App {
             ui.label(
                 RichText::new(format!("Safe directory: {safe_dir}"))
                     .size(10.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
             );
             if path_exists {
                 ui.label(
                     RichText::new("The file already exists; exporting will ask for confirmation.")
                         .size(10.0)
-                        .color(ACCENT),
+                        .color(theme_accent()),
                 );
             }
             ui.add_space(6.0);
@@ -45949,7 +46389,7 @@ impl App {
                 ui.label(
                     RichText::new(message)
                         .size(10.0)
-                        .color(if *ok { DIFF_ADD } else { DIFF_REMOVE }),
+                        .color(if *ok { theme_diff_add() } else { theme_diff_remove() }),
                 );
             }
         });
@@ -46065,8 +46505,8 @@ impl App {
         let response = window.open(&mut open).show(ctx, |ui| {
             ui.set_min_width(860.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Print preview").strong().size(15.0).color(TEXT));
-                ui.label(RichText::new(&view_label).color(TEXT_DIM));
+                ui.label(RichText::new("Print preview").strong().size(15.0).color(theme_text()));
+                ui.label(RichText::new(&view_label).color(theme_text_dim()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Close").clicked() {
                         close_requested = true;
@@ -46111,7 +46551,7 @@ impl App {
                 ui.label(
                     RichText::new(format!("{row_count} row(s)"))
                         .size(10.0)
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                 );
             });
             egui::Grid::new("print-preview-text")
@@ -46195,7 +46635,7 @@ impl App {
                 }
             });
             if backend.is_none() {
-                ui.label(RichText::new(PRINT_NO_BACKEND).size(10.0).color(DIFF_REMOVE));
+                ui.label(RichText::new(PRINT_NO_BACKEND).size(10.0).color(theme_diff_remove()));
             } else {
                 ui.label(
                     RichText::new(format!(
@@ -46204,7 +46644,7 @@ impl App {
                         print_temp
                     ))
                     .size(10.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
             }
             if confirm_print && backend.is_some() && !printing {
@@ -46214,7 +46654,7 @@ impl App {
                             "Send {row_count} row(s), {page_count} page(s) to the system printer with {}?",
                             backend.map(|backend| backend.program()).unwrap_or("the backend")
                         ))
-                        .color(ACCENT),
+                        .color(theme_accent()),
                     );
                     if ui.button("Print now").clicked() {
                         request_print = true;
@@ -46335,14 +46775,14 @@ impl App {
                         });
                 }
                 Err(message) => {
-                    ui.label(RichText::new(message).color(DIFF_REMOVE));
+                    ui.label(RichText::new(message).color(theme_diff_remove()));
                 }
             }
             if let Some((ok, message)) = &status {
                 ui.label(
                     RichText::new(message)
                         .size(10.0)
-                        .color(if *ok { DIFF_ADD } else { DIFF_REMOVE }),
+                        .color(if *ok { theme_diff_add() } else { theme_diff_remove() }),
                 );
             }
         });
@@ -46583,12 +47023,12 @@ impl App {
         let file_name = basename(&self.diff.depot).to_string();
         let depot = self.diff.depot.clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(file_name).strong().size(15.0).color(TEXT));
+            ui.label(RichText::new(file_name).strong().size(15.0).color(theme_text()));
             ui.label(
                 RichText::new(depot.as_str())
                     .monospace()
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Close").clicked() {
@@ -46617,13 +47057,13 @@ impl App {
                 ui.label(
                     RichText::new(format!("+{} / −{}", self.diff.added, self.diff.removed))
                         .monospace()
-                        .color(TEXT_SOFT),
+                        .color(theme_text_soft()),
                 );
             } else {
                 ui.label(
                     RichText::new("Image diff")
                         .monospace()
-                        .color(TEXT_SOFT),
+                        .color(theme_text_soft()),
                 );
             }
             if self.diff.right == DiffSide::Workspace {
@@ -46634,7 +47074,7 @@ impl App {
                                 "(workspace has #{have}; user-diff compares with head #{head})"
                             ))
                             .size(11.0)
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     }
                 }
@@ -46802,7 +47242,7 @@ impl App {
             ui.label(
                 RichText::new(message)
                     .size(10.0)
-                    .color(if *ok { DIFF_ADD } else { DIFF_REMOVE }),
+                    .color(if *ok { theme_diff_add() } else { theme_diff_remove() }),
             );
         }
 
@@ -46813,7 +47253,7 @@ impl App {
             });
         }
         if let Some(error) = &self.diff.error {
-            ui.label(RichText::new(error).color(DIFF_REMOVE));
+            ui.label(RichText::new(error).color(theme_diff_remove()));
         }
         if self.diff.truncated {
             ui.label(
@@ -46821,11 +47261,11 @@ impl App {
                     "Output truncated at {} lines; only the first part is shown.",
                     DIFF_MAX_LINES
                 ))
-                .color(ACCENT),
+                .color(theme_accent()),
             );
         } else if let Some(note) = &self.diff.note {
             if !self.diff.binary {
-                ui.label(RichText::new(note).color(TEXT_DIM));
+                ui.label(RichText::new(note).color(theme_text_dim()));
             }
         }
 
@@ -46836,13 +47276,13 @@ impl App {
                     .note
                     .as_deref()
                     .unwrap_or("Binary file: a text diff is not available."),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             return close;
         }
         if self.diff.rows.is_empty() {
             if !self.diff.loading {
-                diff_message(ui, "No differences to show.", TEXT_DIM);
+                diff_message(ui, "No differences to show.", theme_text_dim());
             }
             return close;
         }
@@ -46863,13 +47303,13 @@ impl App {
                     Vec2::new(238.0, content_height),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        ui.label(RichText::new("Chunks").strong().color(TEXT_SOFT));
+                        ui.label(RichText::new("Chunks").strong().color(theme_text_soft()));
                         egui::ScrollArea::vertical()
                             .id_salt("diff-chunk-list")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 if chunks.is_empty() {
-                                    ui.label(RichText::new("No differences").color(TEXT_DIM));
+                                    ui.label(RichText::new("No differences").color(theme_text_dim()));
                                 }
                                 for (index, chunk) in chunks.iter().enumerate() {
                                     let label = format!(
@@ -48238,7 +48678,7 @@ impl App {
             let rect = layout.rects[index];
             let selected = self.revision_graph.selected_rev == Some(node.rev);
             let stroke = if selected {
-                ACCENT
+                theme_accent()
             } else {
                 revgraph_action_color(&node.action)
             };
@@ -48286,9 +48726,9 @@ impl App {
         svg.push_str("</g>\n");
         let legend_y = header_h + layout.height + 14.0;
         let legend = [
-            ("add", DIFF_ADD),
-            ("edit", ACCENT),
-            ("delete", RED),
+            ("add", theme_diff_add()),
+            ("edit", theme_accent()),
+            ("delete", theme_error()),
             ("branch/integrate", REVGRAPH_INTEGRATION),
             ("move", REVGRAPH_MOVE),
         ];
@@ -48411,8 +48851,8 @@ impl App {
         let busy = self.busy.is_some();
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new(file_name).strong().size(15.0).color(TEXT));
-            ui.label(RichText::new(depot).monospace().size(11.0).color(TEXT_DIM));
+            ui.label(RichText::new(file_name).strong().size(15.0).color(theme_text()));
+            ui.label(RichText::new(depot).monospace().size(11.0).color(theme_text_dim()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Close").clicked() {
                     close = true;
@@ -48445,7 +48885,7 @@ impl App {
                         total
                     ))
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
             });
         });
@@ -48571,7 +49011,7 @@ impl App {
             ui.label(
                 RichText::new("From date must be YYYY/MM/DD.")
                     .size(10.0)
-                    .color(RED),
+                    .color(theme_error()),
             );
         }
         if !self.revision_graph.date_to.trim().is_empty()
@@ -48580,7 +49020,7 @@ impl App {
             ui.label(
                 RichText::new("To date must be YYYY/MM/DD.")
                     .size(10.0)
-                    .color(RED),
+                    .color(theme_error()),
             );
         }
         if !self.revision_graph.change_filter.trim().is_empty()
@@ -48589,7 +49029,7 @@ impl App {
             ui.label(
                 RichText::new("Change must be a numeric changelist.")
                     .size(10.0)
-                    .color(RED),
+                    .color(theme_error()),
             );
         }
 
@@ -48623,14 +49063,14 @@ impl App {
             ui.label(
                 RichText::new("PNG/PDF need an in-process renderer; SVG is available.")
                     .size(10.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
             );
         });
         if let Some((ok, message)) = &self.revision_graph.export_status {
             ui.label(
                 RichText::new(message)
                     .size(10.0)
-                    .color(if *ok { DIFF_ADD } else { DIFF_REMOVE }),
+                    .color(if *ok { theme_diff_add() } else { theme_diff_remove() }),
             );
         }
 
@@ -48641,10 +49081,10 @@ impl App {
             });
         }
         if let Some(error) = &self.revision_graph.error {
-            ui.label(RichText::new(error).color(DIFF_REMOVE));
+            ui.label(RichText::new(error).color(theme_diff_remove()));
         }
         if let Some(note) = &self.revision_graph.note {
-            ui.label(RichText::new(note).color(TEXT_DIM));
+            ui.label(RichText::new(note).color(theme_text_dim()));
         }
 
         let content_height = (ui.available_height() - 4.0).max(240.0);
@@ -48695,8 +49135,8 @@ impl App {
         );
         let (canvas, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(canvas);
-        painter.rect_filled(canvas, 0.0, BG_PRESSED);
-        painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+        painter.rect_filled(canvas, 0.0, theme_bg_pressed());
+        painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, theme_hairline_dark()));
         if nodes.is_empty() {
             painter.text(
                 canvas.center(),
@@ -48706,7 +49146,7 @@ impl App {
                     self.revision_graph.error.is_some(),
                 ),
                 FontId::proportional(13.0),
-                TEXT_DIM,
+                theme_text_dim(),
             );
             return false;
         }
@@ -48767,7 +49207,7 @@ impl App {
             let y1 = origin.y + last.bottom() * zoom;
             painter.line_segment(
                 [Pos2::new(x, y0), Pos2::new(x, y1)],
-                Stroke::new(1.0_f32, HAIRLINE_DARK),
+                Stroke::new(1.0_f32, theme_hairline_dark()),
             );
         }
 
@@ -48778,7 +49218,7 @@ impl App {
             let color = if integration {
                 REVGRAPH_INTEGRATION
             } else {
-                Color32::from_rgb(0x70, 0x70, 0x70)
+                theme_text_muted()
             };
             let width = (if integration { 2.0 } else { 1.2 }) * zoom.clamp(0.5, 1.5);
             painter.line_segment([from, to], Stroke::new(width, color));
@@ -48786,7 +49226,7 @@ impl App {
                 painter.circle_filled(
                     Pos2::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5),
                     (3.0 * zoom).max(1.5),
-                    TEXT_MUTED,
+                    theme_text_muted(),
                 );
             }
         }
@@ -48812,9 +49252,9 @@ impl App {
                 rect,
                 4.0,
                 if selected {
-                    SELECTION_UNFOCUSED
+                    theme_selection_unfocused()
                 } else {
-                    BG_RAISED
+                    theme_bg_raised()
                 },
             );
             painter.rect_stroke(
@@ -48822,7 +49262,7 @@ impl App {
                 4.0,
                 Stroke::new(
                     if selected { 2.0_f32 } else { 1.0_f32 },
-                    if selected { ACCENT } else { action_color },
+                    if selected { theme_accent() } else { action_color },
                 ),
             );
             painter.rect_filled(
@@ -48846,7 +49286,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     format!("#{}  {}", node.rev, node.action),
                     FontId::proportional(size),
-                    TEXT,
+                    theme_text(),
                 );
                 let detail_size = (size * 0.82).max(6.5);
                 let detail = truncate_text(
@@ -48863,7 +49303,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     detail,
                     FontId::proportional(detail_size),
-                    TEXT_DIM,
+                    theme_text_dim(),
                 );
             }
             if node.integration {
@@ -48892,7 +49332,7 @@ impl App {
                         ui.label(format!("FileType: {}", node.filetype));
                     }
                     if !node.description.is_empty() {
-                        ui.label(RichText::new(&node.description).color(TEXT_DIM));
+                        ui.label(RichText::new(&node.description).color(theme_text_dim()));
                     }
                     if node.integration {
                         ui.label(
@@ -48900,7 +49340,7 @@ impl App {
                                 "Integration source/target is not reported by this core's filelog reply.",
                             )
                             .size(10.0)
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     }
                 });
@@ -48920,7 +49360,7 @@ impl App {
         nodes: &[RevisionNode],
     ) {
         ui.set_max_width(292.0);
-        ui.label(RichText::new("Revision details").strong().color(TEXT_SOFT));
+        ui.label(RichText::new("Revision details").strong().color(theme_text_soft()));
         ui.separator();
         let selected = self
             .revision_graph
@@ -48930,7 +49370,7 @@ impl App {
             ui.label(
                 RichText::new("Select a revision node to see its details.")
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
             );
             ui.add_space(6.0);
             ui.label(
@@ -48938,7 +49378,7 @@ impl App {
                     "The core reports a linear file history with no branch/integration source, so the graph uses one lane and marks integration actions.",
                 )
                 .size(10.0)
-                .color(TEXT_MUTED),
+                .color(theme_text_muted()),
             );
             return;
         };
@@ -48970,7 +49410,7 @@ impl App {
                     "The revision is a branch/integrate action; its source path and revision are not present in the filelog reply.",
                 )
                 .size(10.0)
-                .color(TEXT_DIM),
+                .color(theme_text_dim()),
             );
         }
     }
@@ -48984,7 +49424,7 @@ impl App {
             Align2::LEFT_CENTER,
             "Whitespace:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         let combo = Rect::from_min_size(Pos2::new(left + 90.0, y), Vec2::new(190.0, 25.0));
         let whitespace = [
@@ -48999,7 +49439,7 @@ impl App {
             Align2::LEFT_CENTER,
             "Lines of Context:",
             FontId::proportional(13.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         let context = Rect::from_min_size(
             Pos2::new(combo.right() + 160.0, y),
@@ -49021,7 +49461,7 @@ impl App {
                         target.depot.clone()
                     }
                 ),
-                TEXT,
+                theme_text(),
             ));
             let model_ready = self.diff.open
                 && self.diff.depot == target.depot
@@ -49039,23 +49479,23 @@ impl App {
                         self.diff_side_label(self.diff.left),
                         self.diff_side_label(self.diff.right)
                     ),
-                    TEXT_SOFT,
+                    theme_text_soft(),
                 ));
                 if let Some(note) = &self.diff.note {
-                    summary_lines.push((note.clone(), TEXT_DIM));
+                    summary_lines.push((note.clone(), theme_text_dim()));
                 }
             } else if self.diff_summary.loading {
                 summary_lines
-                    .push(("Computing differences against head…".to_string(), TEXT_DIM));
+                    .push(("Computing differences against head…".to_string(), theme_text_dim()));
             } else if let Some(error) = &self.diff_summary.error {
-                summary_lines.push((error.clone(), DIFF_REMOVE));
+                summary_lines.push((error.clone(), theme_diff_remove()));
             } else if self.diff_summary.requested {
                 if self.diff_summary.binary {
                     summary_lines.push((
                         self.diff_summary.note.clone().unwrap_or_else(|| {
                             "Binary file: text differences are not available.".to_string()
                         }),
-                        TEXT_DIM,
+                        theme_text_dim(),
                     ));
                 } else {
                     let (added, removed) = self.summary_counts(mode);
@@ -49064,30 +49504,30 @@ impl App {
                             "+{added}   −{removed}   ({})",
                             self.diff_summary.revision_note
                         ),
-                        TEXT_SOFT,
+                        theme_text_soft(),
                     ));
                     if let Some(note) = &self.diff_summary.note {
-                        summary_lines.push((note.clone(), TEXT_DIM));
+                        summary_lines.push((note.clone(), theme_text_dim()));
                     }
                     if self.diff_summary.truncated {
                         summary_lines.push((
                             "Summary output was truncated; counts cover the loaded prefix."
                                 .to_string(),
-                            TEXT_DIM,
+                            theme_text_dim(),
                         ));
                     }
                 }
             } else {
                 summary_lines.push((
                     "Waiting for the current operation before summarizing…".to_string(),
-                    TEXT_DIM,
+                    theme_text_dim(),
                 ));
             }
             let selected = self.selected_rows[self.active_tab.index()].len();
             if selected > 1 {
                 summary_lines.push((
                     format!("{selected} files selected; showing the lead file."),
-                    TEXT_DIM,
+                    theme_text_dim(),
                 ));
             }
         } else if !self.diff.depot.is_empty() {
@@ -49100,12 +49540,12 @@ impl App {
                     self.diff_side_label(self.diff.left),
                     self.diff_side_label(self.diff.right)
                 ),
-                TEXT_SOFT,
+                theme_text_soft(),
             ));
         } else {
             summary_lines.push((
                 "Select a file, or use Diff to open the in-app viewer.".to_string(),
-                TEXT_DIM,
+                theme_text_dim(),
             ));
         }
         let mut line_y = y + 46.0;
@@ -49197,12 +49637,12 @@ impl App {
         };
         let depot = self.tlv.depot.clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(file_name).strong().size(15.0).color(TEXT));
+            ui.label(RichText::new(file_name).strong().size(15.0).color(theme_text()));
             ui.label(
                 RichText::new(depot.as_str())
                     .monospace()
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Close").clicked() {
@@ -49403,7 +49843,7 @@ impl App {
             ui.label(
                 RichText::new(format!("#{rev}"))
                     .monospace()
-                    .color(ACCENT),
+                    .color(theme_accent()),
             );
         });
         if rev != previous_rev {
@@ -49415,10 +49855,10 @@ impl App {
         }
 
         if let Some(error) = &self.tlv.error {
-            ui.label(RichText::new(error).color(DIFF_REMOVE));
+            ui.label(RichText::new(error).color(theme_diff_remove()));
         }
         if let Some(note) = &self.tlv.note {
-            ui.label(RichText::new(note).size(11.0).color(TEXT_DIM));
+            ui.label(RichText::new(note).size(11.0).color(theme_text_dim()));
         }
 
         let selected_rev = self.tlv.selected_rev.clamp(low, high);
@@ -49464,7 +49904,7 @@ impl App {
                             ui.spinner();
                             ui.label(
                                 RichText::new(format!("Loading revision #{selected_rev}…"))
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                             );
                         });
                     } else if self.tlv.stopped {
@@ -49472,14 +49912,14 @@ impl App {
                             RichText::new(
                                 "Image loading stopped at a configured limit; adjust the bounds or reload.",
                             )
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     } else {
                         ui.label(
                             RichText::new(format!(
                                 "No image is loaded for revision #{selected_rev}."
                             ))
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     }
                 } else if let Some(content) = self.tlv.contents.get(&selected_rev) {
@@ -49543,9 +49983,9 @@ impl App {
                             let is_selected = selected_line == Some(index);
                             let is_hovered = response.hovered();
                             if is_selected {
-                                painter.rect_filled(row, 0.0, SELECTION);
+                                painter.rect_filled(row, 0.0, theme_selection());
                             } else if is_hovered {
-                                painter.rect_filled(row, 0.0, HOVER);
+                                painter.rect_filled(row, 0.0, theme_hover());
                             }
                             let line = content.lines.get(index).map(String::as_str).unwrap_or("");
                             let crlf = content.crlf.get(index).copied().unwrap_or(false);
@@ -49569,7 +50009,7 @@ impl App {
                                     Align2::RIGHT_CENTER,
                                     format!("{}", index + 1),
                                     FontId::monospace(12.0),
-                                    if is_selected { TEXT } else { TEXT_MUTED },
+                                    if is_selected { theme_text() } else { theme_text_muted() },
                                 );
                             }
                             painter.text(
@@ -49596,7 +50036,7 @@ impl App {
                                 Align2::LEFT_CENTER,
                                 display,
                                 FontId::monospace(12.5),
-                                if is_selected { TEXT } else { TEXT_SOFT },
+                                if is_selected { theme_text() } else { theme_text_soft() },
                             );
                             if response.clicked() {
                                 clicked_line = Some(index);
@@ -49609,7 +50049,7 @@ impl App {
                                 "Revision #{selected_rev} has no text content (empty file, delete, or an unreadable rename source)."
                             ))
                             .size(11.0)
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     }
                     if content.truncated {
@@ -49618,7 +50058,7 @@ impl App {
                                 "Only the first {TLV_MAX_LINES} lines of revision #{selected_rev} are shown."
                             ))
                             .size(11.0)
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     }
                 } else {
@@ -49632,7 +50072,7 @@ impl App {
                             selected_rev,
                             self.tlv.contents.len(),
                         );
-                        ui.label(RichText::new(message).color(TEXT_DIM));
+                        ui.label(RichText::new(message).color(theme_text_dim()));
                     });
                 }
             },
@@ -49648,14 +50088,14 @@ impl App {
             Sense::drag(),
         );
         ui.painter()
-            .rect_filled(splitter_rect, 0.0, DIVIDER);
+            .rect_filled(splitter_rect, 0.0, theme_divider());
         let mid = splitter_rect.center();
         ui.painter().line_segment(
             [
                 Pos2::new(mid.x - 26.0, mid.y),
                 Pos2::new(mid.x + 26.0, mid.y),
             ],
-            Stroke::new(2.0_f32, TEXT_MUTED),
+            Stroke::new(2.0_f32, theme_text_muted()),
         );
         if splitter_response.hovered() || splitter_response.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
@@ -49673,7 +50113,7 @@ impl App {
     fn draw_tlv_details(&mut self, ui: &mut egui::Ui, selected_rev: u32) {
         self.draw_tlv_legend(ui);
         let Some(node) = self.tlv_node(selected_rev).cloned() else {
-            ui.label(RichText::new("Revision metadata is not loaded.").color(TEXT_DIM));
+            ui.label(RichText::new("Revision metadata is not loaded.").color(theme_text_dim()));
             return;
         };
         ui.horizontal_wrapped(|ui| {
@@ -49687,7 +50127,7 @@ impl App {
                 ))
                 .monospace()
                 .size(11.0)
-                .color(TEXT_DIM),
+                .color(theme_text_dim()),
             );
         });
         if self.tlv.image_mode {
@@ -49700,7 +50140,7 @@ impl App {
                     ),
                     None => format!("PNG image · {} bytes", bytes.len()),
                 };
-                ui.label(RichText::new(text).color(TEXT_SOFT));
+                ui.label(RichText::new(text).color(theme_text_soft()));
             }
             return;
         }
@@ -49713,7 +50153,7 @@ impl App {
                 RichText::new(
                     "Select a line to see its change, user, date, revision and lifetime.",
                 )
-                .color(TEXT_DIM),
+                .color(theme_text_dim()),
             );
             return;
         };
@@ -49735,7 +50175,7 @@ impl App {
             ui.label(
                 RichText::new(format!("Line {}", index + 1))
                     .strong()
-                    .color(TEXT),
+                    .color(theme_text()),
             );
             ui.label(
                 RichText::new(format!("#{attr_rev}"))
@@ -49753,7 +50193,7 @@ impl App {
                     ))
                     .monospace()
                     .size(11.5)
-                    .color(TEXT_SOFT),
+                    .color(theme_text_soft()),
                 );
             }
             let age_text = age
@@ -49762,10 +50202,10 @@ impl App {
             ui.label(
                 RichText::new(format!("{age_text} · lifetime {lifetime} revision(s)"))
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
             );
         });
-        ui.label(RichText::new(preview).monospace().size(12.0).color(TEXT_SOFT));
+        ui.label(RichText::new(preview).monospace().size(12.0).color(theme_text_soft()));
         if attr_rev > 1 {
             let previous = self
                 .tlv
@@ -49796,7 +50236,7 @@ impl App {
 
     fn draw_tlv_legend(&self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Legend:").size(11.0).color(TEXT_DIM));
+            ui.label(RichText::new("Legend:").size(11.0).color(theme_text_dim()));
             match self.tlv.color {
                 TlvColorMode::Age => {
                     for (color, label) in [
@@ -49831,7 +50271,7 @@ impl App {
                         tlv_swatch(ui, tlv_user_color(&node.user), &node.user);
                     }
                     if seen.is_empty() {
-                        ui.label(RichText::new("no users loaded").size(11.0).color(TEXT_DIM));
+                        ui.label(RichText::new("no users loaded").size(11.0).color(theme_text_dim()));
                     }
                 }
             }
@@ -49902,7 +50342,7 @@ impl App {
                     }
                     if window.previewing {
                         ui.spinner();
-                        ui.label(RichText::new("Listing unresolved files…").color(TEXT_DIM));
+                        ui.label(RichText::new("Listing unresolved files…").color(theme_text_dim()));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Close").clicked() {
@@ -49925,13 +50365,13 @@ impl App {
                 ui.separator();
 
                 if let Some(error) = &window.error {
-                    ui.label(RichText::new(error).color(DIFF_REMOVE));
+                    ui.label(RichText::new(error).color(theme_diff_remove()));
                 }
                 if let Some(note) = &window.preview_note {
                     let color = if window.core_unsupported {
-                        Color32::from_rgb(0xE0, 0xB0, 0x40)
+                        theme_warning()
                     } else {
-                        TEXT_DIM
+                        theme_text_dim()
                     };
                     ui.label(RichText::new(note).color(color));
                 }
@@ -49954,7 +50394,7 @@ impl App {
                             RichText::new(format!(
                                 "{unresolved} unresolved; {selected} selected for auto resolve"
                             ))
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     });
                     if window.records.is_empty() {
@@ -49963,7 +50403,7 @@ impl App {
                                 "No unresolved files are listed. Preview after merging, \
                                  integrating or syncing a changed file.",
                             )
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     } else {
                         let list_height = (ui.available_height() * 0.36).clamp(120.0, 280.0);
@@ -49989,19 +50429,19 @@ impl App {
                                                 .monospace()
                                                 .size(11.0)
                                                 .color(if record.resolved {
-                                                    DIFF_ADD
+                                                    theme_diff_add()
                                                 } else {
-                                                    TEXT_SOFT
+                                                    theme_text_soft()
                                                 }),
                                         );
                                         ui.label(
                                             RichText::new(format!("[{status}]")).size(11.0).color(
                                                 if record.resolved {
-                                                    DIFF_ADD
+                                                    theme_diff_add()
                                                 } else if record.synthetic {
-                                                    ACCENT
+                                                    theme_accent()
                                                 } else {
-                                                    TEXT_DIM
+                                                    theme_text_dim()
                                                 },
                                             ),
                                         );
@@ -50010,7 +50450,7 @@ impl App {
                                                 RichText::new(format!("from {}", record.source))
                                                     .monospace()
                                                     .size(10.0)
-                                                    .color(TEXT_MUTED),
+                                                    .color(theme_text_muted()),
                                             );
                                         }
                                     });
@@ -50019,9 +50459,9 @@ impl App {
                                             RichText::new(format!("    {result}"))
                                                 .size(10.0)
                                                 .color(if record.resolved {
-                                                    DIFF_ADD
+                                                    theme_diff_add()
                                                 } else {
-                                                    TEXT_DIM
+                                                    theme_text_dim()
                                                 }),
                                         );
                                     }
@@ -50030,7 +50470,7 @@ impl App {
                                             ui.label(
                                                 RichText::new(format!("    {}", record.reason))
                                                     .size(10.0)
-                                                    .color(TEXT_DIM),
+                                                    .color(theme_text_dim()),
                                             );
                                         }
                                     } else {
@@ -50039,7 +50479,7 @@ impl App {
                                                 RichText::new(format!("    {line}"))
                                                     .monospace()
                                                     .size(9.0)
-                                                    .color(TEXT_MUTED),
+                                                    .color(theme_text_muted()),
                                             );
                                         }
                                     }
@@ -50070,7 +50510,7 @@ impl App {
                                  the Interactive page.",
                                 RESOLVE_AUTO_LIMIT
                             ))
-                            .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                            .color(theme_warning()),
                         );
                     }
                     let idle = self.busy.is_none() && !window.previewing && !window.applying;
@@ -50086,7 +50526,7 @@ impl App {
                                 "Some selected files are branches/integrates or pending adds; \
                                  resolving may re-add them to the changelist.",
                             )
-                            .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                            .color(theme_warning()),
                         );
                     }
                     if !window.resolved.is_empty() {
@@ -50104,7 +50544,7 @@ impl App {
                                 ))
                                 .monospace()
                                 .size(10.0)
-                                .color(DIFF_ADD),
+                                .color(theme_diff_add()),
                             );
                         }
                     }
@@ -50199,10 +50639,10 @@ impl App {
                                 unresolved_indices.len()
                             ));
                         } else if window.records.is_empty() {
-                            ui.label(RichText::new("No resolve records").color(TEXT_DIM));
+                            ui.label(RichText::new("No resolve records").color(theme_text_dim()));
                         } else {
                             ui.label(
-                                RichText::new("All listed files are resolved").color(DIFF_ADD),
+                                RichText::new("All listed files are resolved").color(theme_diff_add()),
                             );
                         }
                         ui.separator();
@@ -50267,7 +50707,7 @@ impl App {
                                                 RichText::new(
                                                     "No records. Preview or merge a file first.",
                                                 )
-                                                .color(TEXT_DIM),
+                                                .color(theme_text_dim()),
                                             );
                                         }
                                         for (index, record) in
@@ -50294,7 +50734,7 @@ impl App {
                                                 ui.label(
                                                     RichText::new("  candidate from pending list")
                                                         .size(9.0)
-                                                        .color(ACCENT),
+                                                        .color(theme_accent()),
                                                 );
                                             }
                                             if let Some(result) = &record.result {
@@ -50302,9 +50742,9 @@ impl App {
                                                     RichText::new(format!("  {result}"))
                                                         .size(9.0)
                                                         .color(if record.resolved {
-                                                            DIFF_ADD
+                                                            theme_diff_add()
                                                         } else {
-                                                            TEXT_DIM
+                                                            theme_text_dim()
                                                         }),
                                                 );
                                             }
@@ -50323,7 +50763,7 @@ impl App {
                                                     RichText::new(&record.depot)
                                                         .monospace()
                                                         .size(9.0)
-                                                        .color(DIFF_ADD),
+                                                        .color(theme_diff_add()),
                                                 );
                                             }
                                         }
@@ -50334,7 +50774,7 @@ impl App {
                             Vec2::new(6.0, height),
                             Sense::drag(),
                         );
-                        ui.painter().rect_filled(divider, 0.0, DIVIDER);
+                        ui.painter().rect_filled(divider, 0.0, theme_divider());
                         if divider_response.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                         }
@@ -50359,7 +50799,7 @@ impl App {
                                         RichText::new(
                                             "Select a resolve record to see its diff and actions.",
                                         )
-                                        .color(TEXT_DIM),
+                                        .color(theme_text_dim()),
                                     );
                                     return;
                                 };
@@ -50382,7 +50822,7 @@ impl App {
                                             RichText::new(&record.depot)
                                                 .monospace()
                                                 .size(12.0)
-                                                .color(TEXT),
+                                                .color(theme_text()),
                                         );
                                         if record.resolved {
                                             ui.label(
@@ -50390,7 +50830,7 @@ impl App {
                                                     "resolved ({})",
                                                     record.resolved_by
                                                 ))
-                                                .color(DIFF_ADD),
+                                                .color(theme_diff_add()),
                                             );
                                         }
                                     });
@@ -50403,21 +50843,21 @@ impl App {
                                                 record.source
                                             ))
                                             .size(10.0)
-                                            .color(TEXT_DIM),
+                                            .color(theme_text_dim()),
                                         );
                                     }
                                     if record.preview_lines.len() > 1 {
                                         ui.label(
                                             RichText::new("Skipped source revisions:")
                                                 .size(10.0)
-                                                .color(TEXT_DIM),
+                                                .color(theme_text_dim()),
                                         );
                                         for line in &record.preview_lines {
                                             ui.label(
                                                 RichText::new(line)
                                                     .monospace()
                                                     .size(9.0)
-                                                    .color(TEXT_MUTED),
+                                                    .color(theme_text_muted()),
                                             );
                                         }
                                     }
@@ -50574,7 +51014,7 @@ impl App {
                                                 "This file is a branch/integrate or pending add; \
                                                  resolving may re-add it to the changelist.",
                                             )
-                                            .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                            .color(theme_warning()),
                                         );
                                     }
                                     if record.diff_loading {
@@ -50582,12 +51022,12 @@ impl App {
                                             ui.spinner();
                                             ui.label(
                                                 RichText::new("Loading source/target diff…")
-                                                    .color(TEXT_DIM),
+                                                    .color(theme_text_dim()),
                                             );
                                         });
                                     }
                                     if let Some(error) = &record.diff_error {
-                                        ui.label(RichText::new(error).color(DIFF_REMOVE));
+                                        ui.label(RichText::new(error).color(theme_diff_remove()));
                                     }
                                     if record.diff_truncated {
                                         ui.label(
@@ -50595,17 +51035,17 @@ impl App {
                                                 "Diff truncated at {} lines.",
                                                 DIFF_MAX_LINES
                                             ))
-                                            .color(ACCENT),
+                                            .color(theme_accent()),
                                         );
                                     } else if let Some(note) = &record.diff_note {
-                                        ui.label(RichText::new(note).color(TEXT_DIM));
+                                        ui.label(RichText::new(note).color(theme_text_dim()));
                                     }
                                     if record.diff_binary {
                                         ui.label(
                                             RichText::new(
                                                 "Binary file: a text resolve diff is not available.",
                                             )
-                                            .color(TEXT_DIM),
+                                            .color(theme_text_dim()),
                                         );
                                     }
                                     if !record.diff_rows.is_empty() {
@@ -50615,7 +51055,7 @@ impl App {
                                                 record.diff_added, record.diff_removed
                                             ))
                                             .size(10.0)
-                                            .color(TEXT_DIM),
+                                            .color(theme_text_dim()),
                                         );
                                         let diff_height =
                                             (ui.available_height() * 0.48).clamp(120.0, 360.0);
@@ -50644,7 +51084,7 @@ impl App {
                                                  workspace",
                                             )
                                             .size(10.0)
-                                            .color(TEXT_DIM),
+                                            .color(theme_text_dim()),
                                         );
                                     });
                                     if record.merged_binary {
@@ -50657,10 +51097,10 @@ impl App {
                                                         "Merged editing is disabled for this file.",
                                                     ),
                                             )
-                                            .color(TEXT_DIM),
+                                            .color(theme_text_dim()),
                                         );
                                     } else if let Some(note) = record.merged_note.clone() {
-                                        ui.label(RichText::new(note).color(TEXT_DIM));
+                                        ui.label(RichText::new(note).color(theme_text_dim()));
                                         ui.add(
                                             egui::TextEdit::multiline(&mut record.merged)
                                                 .code_editor()
@@ -50670,7 +51110,7 @@ impl App {
                                         if record.merged_dirty {
                                             ui.label(
                                                 RichText::new("Unsaved merged edits")
-                                                    .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                                    .color(theme_warning()),
                                             );
                                         }
                                     } else {
@@ -50761,7 +51201,7 @@ impl App {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(warning)
-                                .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                .color(theme_warning()),
                         );
                     }
                     ui.add_space(8.0);
@@ -50856,7 +51296,7 @@ impl App {
             .exact_height(self.bottom_height.clamp(120.0, 620.0))
             .frame(
                 egui::Frame::none()
-                    .fill(BG)
+                    .fill(theme_bg())
                     .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
@@ -50871,14 +51311,14 @@ impl App {
                         ui.interact(tab_rect, Id::new("log-tab"), Sense::click());
                     let active = self.bottom_tab == BottomTab::Log;
                     if active {
-                        painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                        painter.rect_filled(tab_rect, 0.0, theme_bg_raised());
                         painter.rect_filled(
                             Rect::from_min_size(
                                 Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
                                 Vec2::new(tab_rect.width(), 2.0),
                             ),
                             0.0,
-                            ACCENT,
+                            theme_accent(),
                         );
                     }
                     icon_image("log", 16.0).paint_at(
@@ -50893,20 +51333,20 @@ impl App {
                         Align2::LEFT_CENTER,
                         "Log",
                         FontId::proportional(13.0),
-                        if active { TEXT } else { TEXT_DIM },
+                        if active { theme_text() } else { theme_text_dim() },
                     );
                     if active {
                         let close_rect = Rect::from_center_size(
                             Pos2::new(tab_rect.right() - 16.0, tab_rect.center().y),
                             Vec2::splat(16.0),
                         );
-                        painter.circle_filled(close_rect.center(), 7.0, DIVIDER);
+                        painter.circle_filled(close_rect.center(), 7.0, theme_divider());
                         painter.text(
                             close_rect.center(),
                             Align2::CENTER_CENTER,
                             "×",
                             FontId::proportional(11.0),
-                            TEXT_SOFT,
+                            theme_text_soft(),
                         );
                         let close_response =
                             ui.interact(close_rect, Id::new("log-close"), Sense::click());
@@ -50947,14 +51387,14 @@ impl App {
                         ui.interact(tab_rect, Id::new("dashboard-tab"), Sense::click());
                     let active = self.bottom_tab == BottomTab::Dashboard;
                     if active {
-                        painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                        painter.rect_filled(tab_rect, 0.0, theme_bg_raised());
                         painter.rect_filled(
                             Rect::from_min_size(
                                 Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
                                 Vec2::new(tab_rect.width(), 2.0),
                             ),
                             0.0,
-                            ACCENT,
+                            theme_accent(),
                         );
                     }
                     icon_image("dashboard", 16.0).paint_at(
@@ -50969,20 +51409,20 @@ impl App {
                         Align2::LEFT_CENTER,
                         "Dashboard",
                         FontId::proportional(13.0),
-                        if active { TEXT } else { TEXT_DIM },
+                        if active { theme_text() } else { theme_text_dim() },
                     );
                     if active {
                         let close_rect = Rect::from_center_size(
                             Pos2::new(tab_rect.right() - 16.0, tab_rect.center().y),
                             Vec2::splat(16.0),
                         );
-                        painter.circle_filled(close_rect.center(), 7.0, DIVIDER);
+                        painter.circle_filled(close_rect.center(), 7.0, theme_divider());
                         painter.text(
                             close_rect.center(),
                             Align2::CENTER_CENTER,
                             "×",
                             FontId::proportional(11.0),
-                            TEXT_SOFT,
+                            theme_text_soft(),
                         );
                         let close_response = ui.interact(
                             close_rect,
@@ -51009,7 +51449,7 @@ impl App {
                         Pos2::new(strip.left(), strip.bottom() - 0.5),
                         Pos2::new(strip.right(), strip.bottom() - 0.5),
                     ],
-                    Stroke::new(1.0_f32, HAIRLINE),
+                    Stroke::new(1.0_f32, theme_hairline()),
                 );
                 let body = Rect::from_min_max(
                     Pos2::new(rect.left(), strip.bottom()),
@@ -51029,10 +51469,10 @@ impl App {
         }
         egui::TopBottomPanel::bottom("log_splitter")
             .exact_height(8.0)
-            .frame(egui::Frame::none().fill(DIVIDER).inner_margin(egui::Margin::ZERO))
+            .frame(egui::Frame::none().fill(theme_divider()).inner_margin(egui::Margin::ZERO))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                ui.painter().rect_filled(rect, 0.0, DIVIDER);
+                ui.painter().rect_filled(rect, 0.0, theme_divider());
                 let center = rect.center();
                 for index in 0..6 {
                     ui.painter().rect_filled(
@@ -51041,7 +51481,7 @@ impl App {
                             Vec2::new(2.0, 2.0),
                         ),
                         0.0,
-                        Color32::from_rgb(0x9A, 0x9A, 0x9A),
+                        theme_text_muted(),
                     );
                 }
                 let response = ui.interact(
@@ -51079,7 +51519,7 @@ impl App {
             });
         }
         let filter = self.log_filter.to_lowercase();
-        ui.painter().rect_filled(body, 0.0, BG);
+        ui.painter().rect_filled(body, 0.0, theme_bg());
         let child = ui.allocate_new_ui(
             egui::UiBuilder::new()
                 .max_rect(body.shrink2(Vec2::new(14.0, 6.0)))
@@ -51103,7 +51543,7 @@ impl App {
                             ui.label(egui::RichText::new("").font(FontId::monospace(12.0)));
                         }
                         for line in lines {
-                            let color = if line.error { RED } else { LOG_TEXT };
+                            let color = if line.error { theme_error() } else { theme_log_text() };
                             ui.label(
                                 egui::RichText::new(&line.text)
                                     .font(FontId::monospace(12.0))
@@ -51117,7 +51557,7 @@ impl App {
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui, body: Rect) {
-        ui.painter().rect_filled(body, 0.0, BG);
+        ui.painter().rect_filled(body, 0.0, theme_bg());
         let mut update_now = false;
         let mut local_update_check = false;
         let mut open_whats_new = false;
@@ -51141,7 +51581,7 @@ impl App {
                                     "Workspace folder: {}",
                                     if self.demo_mode() { DEMO_ROOT } else { &self.cwd }
                                 ))
-                                .color(TEXT_SOFT)
+                                .color(theme_text_soft())
                                 .size(12.5),
                             );
                             ui.label(
@@ -51149,7 +51589,7 @@ impl App {
                                     "{} · user {} · workspace {}",
                                     self.server, self.user, self.client
                                 ))
-                                .color(TEXT_DIM)
+                                .color(theme_text_dim())
                                 .size(11.0),
                             );
                         });
@@ -51164,7 +51604,7 @@ impl App {
                             } else {
                                 last
                             };
-                            ui.label(RichText::new(last).color(TEXT_DIM).size(11.0));
+                            ui.label(RichText::new(last).color(theme_text_dim()).size(11.0));
                             if ui
                                 .add_enabled(
                                     self.connected,
@@ -51179,7 +51619,7 @@ impl App {
                             {
                                 update_now = true;
                             }
-                            ui.label(RichText::new("Columns:").color(TEXT_DIM).size(10.5));
+                            ui.label(RichText::new("Columns:").color(theme_text_dim()).size(10.5));
                             if ui
                                 .add(
                                     egui::DragValue::new(&mut self.dashboard_columns)
@@ -51208,7 +51648,7 @@ impl App {
                                     RichText::new(
                                         "At least one widget must stay selected; changes apply immediately.",
                                     )
-                                    .color(TEXT_MUTED)
+                                    .color(theme_text_muted())
                                     .size(10.0),
                                 );
                             });
@@ -51232,7 +51672,7 @@ impl App {
                                 .on_hover_text(DASH_MOTD_NOTE);
                                 ui.label(
                                     RichText::new(DASH_MOTD_NOTE)
-                                        .color(TEXT_MUTED)
+                                        .color(theme_text_muted())
                                         .size(10.0),
                                 );
                                 ui.add_space(4.0);
@@ -51245,7 +51685,7 @@ impl App {
                                 }
                                 ui.label(
                                     RichText::new(DASH_WHATS_NEW_NOTE)
-                                        .color(TEXT_MUTED)
+                                        .color(theme_text_muted())
                                         .size(10.0),
                                 );
                                 ui.separator();
@@ -51260,14 +51700,14 @@ impl App {
                                         "Local placeholder only: no update service is configured, \
                                          so no server is contacted and no version is claimed.",
                                     )
-                                    .color(TEXT_MUTED)
+                                    .color(theme_text_muted())
                                     .size(10.0),
                                 );
                             });
                         });
 
                         if let Some(error) = &self.dashboard.error {
-                            ui.label(RichText::new(error.as_str()).color(RED).size(10.5));
+                            ui.label(RichText::new(error.as_str()).color(theme_error()).size(10.5));
                         }
                         ui.label(
                             RichText::new(
@@ -51275,11 +51715,11 @@ impl App {
                                  command) · What's New is local (Help > What's New) · Update \
                                  check is a local placeholder, not an authoritative server notice.",
                             )
-                            .color(TEXT_MUTED)
+                            .color(theme_text_muted())
                             .size(9.5),
                         );
                         if let Some(note) = &self.dashboard.update_note {
-                            ui.label(RichText::new(note.as_str()).color(TEXT_MUTED).size(10.0));
+                            ui.label(RichText::new(note.as_str()).color(theme_text_muted()).size(10.0));
                         }
 
                         let visible: Vec<DashWidget> = DashWidget::ALL
@@ -51353,7 +51793,7 @@ impl App {
                                     metric_text(DashWidget::Have),
                                     metric_text(DashWidget::OutOfSync),
                                 ))
-                                .color(TEXT_DIM)
+                                .color(theme_text_dim())
                                 .size(10.5),
                             );
                         });
@@ -51415,7 +51855,7 @@ impl App {
                                 Align2::LEFT_CENTER,
                                 truncate_text(ui.ctx(), title, 11.0, width - 14.0),
                                 FontId::new(11.0, bold_family()),
-                                HEADER_TEXT,
+                                theme_header_text(),
                             );
                             cx += width;
                         }
@@ -51444,9 +51884,9 @@ impl App {
                                 },
                             );
                             if clickable && response.hovered() {
-                                painter.rect_filled(row, 0.0, HOVER);
+                                painter.rect_filled(row, 0.0, theme_hover());
                             } else if index % 2 == 1 {
-                                painter.rect_filled(row, 0.0, BG_ALT);
+                                painter.rect_filled(row, 0.0, theme_bg_alt());
                             }
                             let cells = [number, conflicts, date, who, description];
                             let widths = [change_w, conflicts_w, date_w, user_w, description_w];
@@ -51457,7 +51897,7 @@ impl App {
                                     Align2::LEFT_CENTER,
                                     truncate_text(ui.ctx(), cell, 10.5, cell_width - 14.0),
                                     FontId::proportional(10.5),
-                                    TEXT_SOFT,
+                                    theme_text_soft(),
                                 );
                                 cx += cell_width;
                             }
@@ -51537,7 +51977,7 @@ impl App {
                         {
                             ui.label(
                                 RichText::new(self.dashboard.recent_note.as_str())
-                                    .color(TEXT_MUTED)
+                                    .color(theme_text_muted())
                                     .size(9.5),
                             );
                         }
@@ -51546,7 +51986,7 @@ impl App {
                                 "Potential conflicts are not reported by this core; the column \
                                  remains empty instead of showing a fabricated count.",
                             )
-                            .color(TEXT_MUTED)
+                            .color(theme_text_muted())
                             .size(9.5),
                         );
                     });
@@ -51605,22 +52045,22 @@ impl App {
                 let (area, _) = ui.allocate_exact_size(Vec2::new(398.0, height), Sense::hover());
                 rect = area;
                 let painter = ui.painter().clone();
-                painter.rect_filled(area, 0.0, ACTIVITY_BG);
-                painter.rect_stroke(area, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+                painter.rect_filled(area, 0.0, theme_activity_bg());
+                painter.rect_stroke(area, 0.0, Stroke::new(1.0_f32, theme_hairline_dark()));
 
                 painter.text(
                     Pos2::new(area.left() + 10.0, area.top() + 15.0),
                     Align2::LEFT_CENTER,
                     "Activity",
                     FontId::new(12.0, bold_family()),
-                    TEXT,
+                    theme_text(),
                 );
                 painter.text(
                     Pos2::new(area.right() - 60.0, area.top() + 15.0),
                     Align2::RIGHT_CENTER,
                     format!("{total} command(s)"),
                     FontId::proportional(10.5),
-                    TEXT_MUTED,
+                    theme_text_muted(),
                 );
                 let clear_rect = Rect::from_min_size(
                     Pos2::new(area.right() - 52.0, area.top() + 5.0),
@@ -51632,14 +52072,14 @@ impl App {
                     Sense::click(),
                 );
                 if clear.hovered() && !busy {
-                    painter.rect_filled(clear_rect, 1.0, HOVER);
+                    painter.rect_filled(clear_rect, 1.0, theme_hover());
                 }
                 painter.text(
                     clear_rect.center(),
                     Align2::CENTER_CENTER,
                     "Clear",
                     FontId::proportional(10.5),
-                    if busy { TEXT_DISABLED } else { TEXT_DIM },
+                    if busy { theme_text_disabled() } else { theme_text_dim() },
                 );
                 let clear = clear.on_hover_text(if busy {
                     "Clear the activity history after the running command finishes."
@@ -51657,14 +52097,14 @@ impl App {
                         Align2::LEFT_CENTER,
                         "No command activity yet.",
                         FontId::proportional(13.0),
-                        TEXT_DIM,
+                        theme_text_dim(),
                     );
                     painter.text(
                         Pos2::new(area.left() + 12.0, y + 29.0),
                         Align2::LEFT_CENTER,
                         "Commands appear here with status, duration and item counts.",
                         FontId::proportional(10.5),
-                        TEXT_MUTED,
+                        theme_text_muted(),
                     );
                 } else {
                     let spinner = ["|", "/", "-", "\\"];
@@ -51680,7 +52120,7 @@ impl App {
                             Sense::click(),
                         );
                         if response.hovered() {
-                            painter.rect_filled(row, 1.0, HOVER);
+                            painter.rect_filled(row, 1.0, theme_hover());
                         }
                         let icon = Pos2::new(row.left() + 12.0, row.center().y);
                         match entry.state {
@@ -51691,7 +52131,7 @@ impl App {
                                     Align2::CENTER_CENTER,
                                     spinner[frame],
                                     FontId::proportional(11.0),
-                                    ACCENT,
+                                    theme_accent(),
                                 );
                             }
                             ActivityState::Ok if entry.warnings > 0 => {
@@ -51701,7 +52141,7 @@ impl App {
                                     Align2::CENTER_CENTER,
                                     "!",
                                     FontId::proportional(10.0),
-                                    Color32::from_rgb(0xE8, 0xC9, 0x5A),
+                                    theme_warning(),
                                 );
                             }
                             ActivityState::Ok => {
@@ -51721,7 +52161,7 @@ impl App {
                                     Align2::CENTER_CENTER,
                                     "×",
                                     FontId::proportional(11.0),
-                                    Color32::from_rgb(0xE8, 0xC9, 0x5A),
+                                    theme_warning(),
                                 );
                             }
                             ActivityState::Error => {
@@ -51731,7 +52171,7 @@ impl App {
                                     Align2::CENTER_CENTER,
                                     "!",
                                     FontId::proportional(10.0),
-                                    RED,
+                                    theme_error(),
                                 );
                             }
                         }
@@ -51740,7 +52180,7 @@ impl App {
                             Align2::LEFT_CENTER,
                             truncate_text(ctx, &entry.command, 12.5, row.width() - 34.0),
                             FontId::proportional(12.5),
-                            TEXT,
+                            theme_text(),
                         );
                         let state = match entry.state {
                             ActivityState::Running => "running",
@@ -51756,15 +52196,15 @@ impl App {
                             truncate_text(ctx, &detail, 10.0, row.width() - 34.0),
                             FontId::proportional(10.0),
                             match entry.state {
-                                ActivityState::Running => ACCENT,
+                                ActivityState::Running => theme_accent(),
                                 ActivityState::Ok if entry.warnings > 0 => {
-                                    Color32::from_rgb(0xE8, 0xC9, 0x5A)
+                                    theme_warning()
                                 }
-                                ActivityState::Ok => TEXT_MUTED,
+                                ActivityState::Ok => theme_text_muted(),
                                 ActivityState::Cancelled => {
-                                    Color32::from_rgb(0xE8, 0xC9, 0x5A)
+                                    theme_warning()
                                 }
-                                ActivityState::Error => RED,
+                                ActivityState::Error => theme_error(),
                             },
                         );
                         let tooltip = if entry.last_output.is_empty() {
@@ -51784,7 +52224,7 @@ impl App {
                         Vec2::new(10.0, area.height() - 6.0),
                     ),
                     0.0,
-                    Color32::from_rgb(0x3A, 0x3A, 0x3B),
+                    theme_bg_raised(),
                 );
 
                 let footer_y = area.bottom() - 32.0;
@@ -51793,7 +52233,7 @@ impl App {
                         Pos2::new(area.left(), footer_y),
                         Pos2::new(area.right(), footer_y),
                     ],
-                    Stroke::new(1.0_f32, HAIRLINE_DARK),
+                    Stroke::new(1.0_f32, theme_hairline_dark()),
                 );
                 let refresh_text = match last_refresh {
                     Some(at) => format!("Last refresh: {}", format_age(at)),
@@ -51804,7 +52244,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     truncate_text(ctx, &refresh_text, 10.5, 175.0),
                     FontId::proportional(10.5),
-                    TEXT_MUTED,
+                    theme_text_muted(),
                 );
                 if queued > 0 {
                     painter.text(
@@ -51812,7 +52252,7 @@ impl App {
                         Align2::RIGHT_CENTER,
                         format!("{queued} queued"),
                         FontId::proportional(10.5),
-                        ACCENT,
+                        theme_accent(),
                     );
                 }
                 let cancel_rect = Rect::from_min_size(
@@ -51822,7 +52262,7 @@ impl App {
                 painter.rect_stroke(
                     cancel_rect,
                     1.0,
-                    Stroke::new(1.0_f32, HAIRLINE_DARK),
+                    Stroke::new(1.0_f32, theme_hairline_dark()),
                 );
                 let cancel = ui.interact(
                     cancel_rect,
@@ -51830,14 +52270,14 @@ impl App {
                     if busy { Sense::click() } else { Sense::hover() },
                 );
                 if cancel.hovered() && busy {
-                    painter.rect_filled(cancel_rect, 1.0, HOVER);
+                    painter.rect_filled(cancel_rect, 1.0, theme_hover());
                 }
                 painter.text(
                     cancel_rect.center(),
                     Align2::CENTER_CENTER,
                     "Cancel",
                     FontId::proportional(10.5),
-                    if busy { ACCENT } else { TEXT_DISABLED },
+                    if busy { theme_accent() } else { theme_text_disabled() },
                 );
                 let cancel = cancel.on_hover_text(if busy {
                     "Stop the running command and drop the queued commands."
@@ -51908,14 +52348,14 @@ impl App {
                     } else {
                         format!("{} of {}", selected + 1, total)
                     };
-                    ui.label(RichText::new(position).strong().color(TEXT));
+                    ui.label(RichText::new(position).strong().color(theme_text()));
                     ui.label(
                         RichText::new(format!(
                             "{} error(s), {} warning(s)",
                             total.saturating_sub(warnings),
                             warnings
                         ))
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -51966,9 +52406,9 @@ impl App {
                 if let Some(entry) = &entry {
                     ui.horizontal(|ui| {
                         let (label, color) = if entry.warning {
-                            ("Warning", Color32::from_rgb(0xE8, 0xC9, 0x5A))
+                            ("Warning", theme_warning())
                         } else {
-                            ("Error", RED)
+                            ("Error", theme_error())
                         };
                         ui.label(RichText::new(label).strong().color(color));
                         ui.label(
@@ -51977,7 +52417,7 @@ impl App {
                                 entry.count,
                                 format_age(entry.at)
                             ))
-                            .color(TEXT_MUTED),
+                            .color(theme_text_muted()),
                         );
                     });
                     ui.add_space(6.0);
@@ -51985,20 +52425,20 @@ impl App {
                         RichText::new("Command")
                             .strong()
                             .size(11.0)
-                            .color(TEXT_MUTED),
+                            .color(theme_text_muted()),
                     );
                     ui.label(
                         RichText::new(&entry.command)
                             .monospace()
                             .size(11.5)
-                            .color(TEXT_SOFT),
+                            .color(theme_text_soft()),
                     );
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new("Message")
                             .strong()
                             .size(11.0)
-                            .color(TEXT_MUTED),
+                            .color(theme_text_muted()),
                     );
                     egui::ScrollArea::vertical()
                         .max_height(220.0)
@@ -52009,7 +52449,7 @@ impl App {
                                     RichText::new(&entry.message)
                                         .monospace()
                                         .size(12.0)
-                                        .color(TEXT),
+                                        .color(theme_text()),
                                 )
                                 .wrap(),
                             );
@@ -52022,7 +52462,7 @@ impl App {
                              warnings appear here and remain available after the window is \
                              closed.",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 }
             });
@@ -52097,11 +52537,11 @@ impl App {
                     ui.label(
                         RichText::new(format!("{total} notification(s) · {unread} unread"))
                             .strong()
-                            .color(TEXT),
+                            .color(theme_text()),
                     );
                     ui.label(
                         RichText::new(format!("profile: {profile}"))
-                            .color(TEXT_MUTED)
+                            .color(theme_text_muted())
                             .size(10.0),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -52148,7 +52588,7 @@ impl App {
                     });
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Filter:").color(TEXT_DIM).size(10.5));
+                    ui.label(RichText::new("Filter:").color(theme_text_dim()).size(10.5));
                     if ui
                         .selectable_label(filter.is_none(), format!("All ({total})"))
                         .clicked()
@@ -52191,7 +52631,7 @@ impl App {
                         } else {
                             "No notifications match the selected severity filter."
                         })
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                     ui.add_space(10.0);
                 } else {
@@ -52201,8 +52641,8 @@ impl App {
                         .show(ui, |ui| {
                             for notification in &filtered {
                                 egui::Frame::none()
-                                    .fill(if notification.read { BG } else { BG_ALT })
-                                    .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+                                    .fill(if notification.read { theme_bg() } else { theme_bg_alt() })
+                                    .stroke(Stroke::new(1.0_f32, theme_hairline_dark()))
                                     .inner_margin(egui::Margin::symmetric(6.0, 5.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
@@ -52214,13 +52654,13 @@ impl App {
                                             );
                                             ui.label(
                                                 RichText::new(format_age(notification.created))
-                                                    .color(TEXT_MUTED)
+                                                    .color(theme_text_muted())
                                                     .size(10.0),
                                             );
                                             if !notification.read {
                                                 ui.label(
                                                     RichText::new("unread")
-                                                        .color(ACCENT)
+                                                        .color(theme_accent())
                                                         .size(9.5),
                                                 );
                                             }
@@ -52230,7 +52670,7 @@ impl App {
                                                         "×{}",
                                                         notification.count
                                                     ))
-                                                    .color(TEXT_MUTED)
+                                                    .color(theme_text_muted())
                                                     .size(9.5),
                                                 );
                                             }
@@ -52269,9 +52709,9 @@ impl App {
                                             RichText::new(&notification.title)
                                                 .strong()
                                                 .color(if notification.read {
-                                                    TEXT_SOFT
+                                                    theme_text_soft()
                                                 } else {
-                                                    TEXT
+                                                    theme_text()
                                                 })
                                                 .size(12.0),
                                         );
@@ -52285,7 +52725,7 @@ impl App {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(truncate_chars(flat.trim(), 190))
-                                                    .color(TEXT_DIM)
+                                                    .color(theme_text_dim())
                                                     .size(10.5),
                                             )
                                             .wrap(),
@@ -52293,7 +52733,7 @@ impl App {
                                         .on_hover_text(&notification.body);
                                         ui.label(
                                             RichText::new(notification.action.detail())
-                                                .color(TEXT_MUTED)
+                                                .color(theme_text_muted())
                                                 .size(9.5),
                                         );
                                     });
@@ -52305,7 +52745,7 @@ impl App {
                 ui.label(
                     RichText::new("Other sources")
                         .strong()
-                        .color(TEXT_SOFT)
+                        .color(theme_text_soft())
                         .size(10.5),
                 );
                 ui.label(
@@ -52313,7 +52753,7 @@ impl App {
                         "Nothing here is fabricated as a server message. What's New is local; \
                          Message of the Day has no core command.",
                     )
-                    .color(TEXT_MUTED)
+                    .color(theme_text_muted())
                     .size(9.5),
                 );
                 if ui
@@ -52323,10 +52763,10 @@ impl App {
                 {
                     open_whats_new = true;
                 }
-                ui.label(RichText::new(NOTIFICATION_WHATS_NEW_REASON).color(TEXT_MUTED).size(9.5));
+                ui.label(RichText::new(NOTIFICATION_WHATS_NEW_REASON).color(theme_text_muted()).size(9.5));
                 ui.add_enabled(false, egui::Button::new("Message of the Day"))
                     .on_hover_text(NOTIFICATION_MOTD_REASON);
-                ui.label(RichText::new(NOTIFICATION_MOTD_REASON).color(TEXT_MUTED).size(9.5));
+                ui.label(RichText::new(NOTIFICATION_MOTD_REASON).color(theme_text_muted()).size(9.5));
                 if ui.link("Open the dashboard").clicked() {
                     open_dashboard = true;
                 }
@@ -52384,7 +52824,7 @@ impl App {
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(BG_RAISED)
+                    .fill(theme_bg_raised())
                     .stroke(Stroke::new(1.0_f32, notification.severity.color()))
                     .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                     .show(ui, |ui| {
@@ -52398,7 +52838,7 @@ impl App {
                             );
                             ui.label(
                                 RichText::new(format_age(notification.created))
-                                    .color(TEXT_MUTED)
+                                    .color(theme_text_muted())
                                     .size(10.0),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -52427,14 +52867,14 @@ impl App {
                         ui.label(
                             RichText::new(truncate_chars(&notification.title, 100))
                                 .strong()
-                                .color(TEXT)
+                                .color(theme_text())
                                 .size(12.0),
                         );
                         let flat = notification.body.replace('\n', " ");
                         ui.add(
                             egui::Label::new(
                                 RichText::new(truncate_chars(flat.trim(), 170))
-                                    .color(TEXT_DIM)
+                                    .color(theme_text_dim())
                                     .size(10.5),
                             )
                             .wrap(),
@@ -55385,15 +55825,15 @@ impl App {
             .collapsible(false)
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
-                ui.style_mut().visuals.window_fill = Color32::from_rgb(0x22, 0x22, 0x22);
-                ui.style_mut().visuals.window_stroke = Stroke::new(1.0_f32, HAIRLINE_DARK);
+                ui.style_mut().visuals.window_fill = theme_bg();
+                ui.style_mut().visuals.window_stroke = Stroke::new(1.0_f32, theme_hairline_dark());
                 ui.horizontal(|ui| {
                     ui.add(icon_image("logo", 26.0));
                     ui.label(egui::RichText::new("ForceCraft").size(15.0).strong());
                     ui.label(
                         egui::RichText::new("version control, forged")
                             .size(12.0)
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                     );
                 });
                 ui.add_space(4.0);
@@ -55404,7 +55844,7 @@ impl App {
                         .selected_text("Choose recent connection")
                         .show_ui(ui, |ui| {
                             if self.recents.is_empty() {
-                                ui.label(RichText::new("No recent connections").color(TEXT_DIM));
+                                ui.label(RichText::new("No recent connections").color(theme_text_dim()));
                             }
                             for (index, profile) in self.recents.iter().enumerate() {
                                 if ui.selectable_label(false, profile.label()).clicked() {
@@ -55424,7 +55864,7 @@ impl App {
                         .selected_text("Choose favorite connection")
                         .show_ui(ui, |ui| {
                             if self.favorites.is_empty() {
-                                ui.label(RichText::new("No favorite connections").color(TEXT_DIM));
+                                ui.label(RichText::new("No favorite connections").color(theme_text_dim()));
                             }
                             for (index, favorite) in self.favorites.iter().enumerate() {
                                 if ui.selectable_label(false, favorite.name.clone()).clicked() {
@@ -55463,8 +55903,8 @@ impl App {
                 });
                 ui.add_space(6.0);
                 egui::Frame::none()
-                    .fill(BG)
-                    .stroke(Stroke::new(1.0_f32, FIELD_BORDER))
+                    .fill(theme_bg())
+                    .stroke(Stroke::new(1.0_f32, theme_field_border()))
                     .inner_margin(egui::Margin::same(10.0))
                     .show(ui, |ui| {
                         ui.label(
@@ -55522,9 +55962,9 @@ impl App {
                         );
                     });
                 ui.add_space(4.0);
-                ui.label(RichText::new(source_summary).size(11.0).color(TEXT_DIM));
+                ui.label(RichText::new(source_summary).size(11.0).color(theme_text_dim()));
                 if let Some(error) = &self.connection_error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -55544,7 +55984,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("Version:   ForceCraft/0.1.0")
-                        .color(TEXT_SOFT),
+                        .color(theme_text_soft()),
                 );
             });
         self.connection_open = open && !close;
@@ -55640,7 +56080,7 @@ impl App {
                                     if favorites.is_empty() {
                                         ui.label(
                                             RichText::new("No favorite connections yet.")
-                                                .color(TEXT_DIM),
+                                                .color(theme_text_dim()),
                                         );
                                     }
                                     for (index, favorite) in favorites.iter().enumerate() {
@@ -55654,7 +56094,7 @@ impl App {
                                         ui.label(
                                             RichText::new(favorite.label())
                                                 .size(10.0)
-                                                .color(TEXT_DIM),
+                                                .color(theme_text_dim()),
                                         );
                                     }
                                 });
@@ -55698,7 +56138,7 @@ impl App {
                                     "Select a favorite to rename, remove or open it, or add the \
                                      current connection settings under the name above.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                         ui.add_space(6.0);
@@ -55737,7 +56177,7 @@ impl App {
                     });
                 });
                 if let Some(error) = &self.favorite_error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 ui.add_space(4.0);
                 ui.separator();
@@ -55798,7 +56238,7 @@ impl App {
                         "Bookmarks keep a label and the connection they were captured from. \
                          Stale targets stay in the list and report why they cannot be opened.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.add_space(6.0);
                 ui.horizontal_top(|ui| {
@@ -55814,7 +56254,7 @@ impl App {
                                 .show(ui, |ui| {
                                     if bookmarks.is_empty() {
                                         ui.label(
-                                            RichText::new("No bookmarks yet.").color(TEXT_DIM),
+                                            RichText::new("No bookmarks yet.").color(theme_text_dim()),
                                         );
                                     }
                                     for (index, bookmark) in bookmarks.iter().enumerate() {
@@ -55837,11 +56277,11 @@ impl App {
                                                 bookmark.target
                                             ))
                                             .size(10.0)
-                                            .color(TEXT_DIM),
+                                            .color(theme_text_dim()),
                                         );
                                         if let Some(note) = note {
                                             ui.label(
-                                                RichText::new(note).size(10.0).color(RED),
+                                                RichText::new(note).size(10.0).color(theme_error()),
                                             );
                                         }
                                     }
@@ -55906,7 +56346,7 @@ impl App {
                                         ui.end_row();
                                     });
                                 if let Some(note) = self.bookmark_scope_note(bookmark) {
-                                    ui.label(RichText::new(note).color(RED));
+                                    ui.label(RichText::new(note).color(theme_error()));
                                 }
                                 ui.add_space(6.0);
                                 if ui.button("Open").clicked() {
@@ -55918,7 +56358,7 @@ impl App {
                                 RichText::new(
                                     "Select a bookmark to rename, remove, reorder or open it.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                         ui.add_space(8.0);
@@ -55928,7 +56368,7 @@ impl App {
                     });
                 });
                 if let Some(error) = &self.bookmark_error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 ui.add_space(4.0);
                 ui.separator();
@@ -55941,7 +56381,7 @@ impl App {
                             "Bookmarks are stored in ui.bookmarks.v1 in the GUI settings file.",
                         )
                         .size(10.0)
-                        .color(TEXT_MUTED),
+                        .color(theme_text_muted()),
                     );
                 });
             });
@@ -56042,7 +56482,7 @@ impl App {
                         ui.end_row();
                     });
                 if let Some(error) = &draft.error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -56106,7 +56546,7 @@ impl App {
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
                 ui.label("Parent folder:");
-                ui.label(RichText::new(dialog.parent.as_str()).color(TEXT_DIM));
+                ui.label(RichText::new(dialog.parent.as_str()).color(theme_text_dim()));
                 ui.add_space(4.0);
                 ui.label("Folder name:");
                 let response =
@@ -56117,7 +56557,7 @@ impl App {
                     create = true;
                 }
                 if let Some(error) = &dialog.error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -56205,7 +56645,7 @@ impl App {
                     RichText::new(
                         "Resolve a name by opening its spec editor, or navigate to a change or file.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -56242,18 +56682,18 @@ impl App {
                 ui.label(
                     RichText::new(dialog.kind.hint())
                         .size(10.0)
-                        .color(TEXT_MUTED),
+                        .color(theme_text_muted()),
                 );
                 if !connected {
                     ui.label(
                         RichText::new(
                             "Not connected: Go To needs the server to resolve specs, changes and paths.",
                         )
-                        .color(RED),
+                        .color(theme_error()),
                     );
                 }
                 if let Some(error) = &dialog.error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 ui.add_space(4.0);
                 ui.separator();
@@ -56346,7 +56786,7 @@ impl App {
                                     ui.label(name.as_str());
                                     ui.label(value.as_str());
                                     ui.label(
-                                        RichText::new(source.as_str()).color(TEXT_DIM),
+                                        RichText::new(source.as_str()).color(theme_text_dim()),
                                     );
                                     ui.end_row();
                                 }
@@ -56410,10 +56850,10 @@ impl App {
                          session and is never written to settings.",
                     )
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 if let Some(error) = &self.password_error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -56501,8 +56941,8 @@ impl App {
             .collapsible(false)
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
-                ui.style_mut().visuals.window_fill = Color32::from_rgb(0x22, 0x22, 0x22);
-                ui.style_mut().visuals.window_stroke = Stroke::new(1.0_f32, HAIRLINE_DARK);
+                ui.style_mut().visuals.window_fill = theme_bg();
+                ui.style_mut().visuals.window_stroke = Stroke::new(1.0_f32, theme_hairline_dark());
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
                         Vec2::new(224.0, 590.0),
@@ -56541,7 +56981,7 @@ impl App {
                                     ui.label(
                                         RichText::new(*label)
                                             .strong()
-                                            .color(TEXT_SOFT),
+                                            .color(theme_text_soft()),
                                     );
                                     continue;
                                 }
@@ -56568,7 +57008,7 @@ impl App {
                         Vec2::new(1.0, 590.0),
                         Sense::hover(),
                     );
-                    ui.painter().rect_filled(line_rect, 0.0, HAIRLINE_DARK);
+                    ui.painter().rect_filled(line_rect, 0.0, theme_hairline_dark());
                     ui.add_space(14.0);
                     ui.allocate_ui_with_layout(
                         Vec2::new(1000.0, 590.0),
@@ -56596,7 +57036,7 @@ impl App {
                                         "{} settings are not available in this build.",
                                         titles.get(page).copied().unwrap_or("These")
                                     ))
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                                 );
                             }
                         }
@@ -56678,11 +57118,11 @@ impl App {
             .on_hover_text(PREF_UPDATE_REASON);
             ui.label(
                 RichText::new("◈")
-                    .color(Color32::from_rgb(0xE0, 0xC3, 0x41)),
+                    .color(theme_warning()),
             );
         });
         if let Some(reason) = update_reason {
-            ui.label(RichText::new(reason).color(TEXT_MUTED).size(10.0));
+            ui.label(RichText::new(reason).color(theme_text_muted()).size(10.0));
         }
         ui.add_enabled(
             usage_enabled,
@@ -56693,7 +57133,7 @@ impl App {
         )
         .on_hover_text(PREF_ANALYTICS_REASON);
         if let Some(reason) = usage_reason {
-            ui.label(RichText::new(reason).color(TEXT_MUTED).size(10.0));
+            ui.label(RichText::new(reason).color(theme_text_muted()).size(10.0));
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -56737,14 +57177,14 @@ impl App {
                  pauses while a command is running, a dialog is open, or the connection is not \
                  established.",
             )
-            .color(TEXT_DIM),
+            .color(theme_text_dim()),
         );
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(8.0);
         ui.label(RichText::new("Command activity").strong());
         ui.add_space(6.0);
-        ui.label(RichText::new(ACTIVITY_CANCEL_NOTE).color(TEXT_DIM));
+        ui.label(RichText::new(ACTIVITY_CANCEL_NOTE).color(theme_text_dim()));
     }
 
     fn pref_drag_drop_page(&mut self, ui: &mut egui::Ui) {
@@ -56757,7 +57197,7 @@ impl App {
                  workspace. A tracked file is selected in the Files view; an untracked file is \
                  queued for add. Directories and paths outside the workspace are ignored.",
             )
-            .color(TEXT_DIM),
+            .color(theme_text_dim()),
         );
         ui.add_space(10.0);
         if ui
@@ -56777,7 +57217,7 @@ impl App {
                  internal drag source would replace that gesture. No internal drag changes \
                  server state.",
             )
-            .color(TEXT_DIM),
+            .color(theme_text_dim()),
         );
         ui.add_space(10.0);
         let mut disabled = false;
@@ -56808,7 +57248,7 @@ impl App {
                  current view can perform are offered; unavailable actions are called out below \
                  each row. Changes are saved automatically and apply to the next double-click.",
             )
-            .color(TEXT_DIM),
+            .color(theme_text_dim()),
         );
         ui.add_space(8.0);
         let all_actions = [
@@ -56872,7 +57312,7 @@ impl App {
                             kind.label(),
                             unavailable.join(", ")
                         ))
-                        .color(TEXT_MUTED)
+                        .color(theme_text_muted())
                         .size(10.5),
                     );
                 }
@@ -56888,7 +57328,7 @@ impl App {
                 RichText::new(
                     "Default: files open, folders stay unchanged, rows keep their existing handler.",
                 )
-                .color(TEXT_DIM),
+                .color(theme_text_dim()),
             );
         });
         if reset {
@@ -56944,7 +57384,7 @@ impl App {
                  ends or when the neighbouring items belong to the same group. Entries generated \
                  at runtime (custom tools, bookmarks) are appended in their built-in order.",
             )
-            .color(TEXT_DIM),
+            .color(theme_text_dim()),
         );
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
@@ -56964,7 +57404,7 @@ impl App {
                         }
                         ui.label(
                             RichText::new(item_key.as_str())
-                                .color(TEXT_MUTED)
+                                .color(theme_text_muted())
                                 .size(9.5),
                         )
                         .on_hover_text(
@@ -57018,7 +57458,7 @@ impl App {
             } else {
                 preview.as_str()
             })
-            .color(TEXT_DIM),
+            .color(theme_text_dim()),
         );
         if changed {
             self.context_menu_prefs[kind.index()] = ContextMenuPref {
@@ -57041,6 +57481,7 @@ impl App {
             self.pref_time,
             self.pref_seconds,
             self.pref_time_zone,
+            self.pref_theme,
         );
         ui.add_space(2.0);
         ui.label(RichText::new("Application:").strong());
@@ -57101,7 +57542,7 @@ impl App {
                 });
         });
         let sample = self.display_date("17/09/2026 15:32:07");
-        ui.label(RichText::new(format!("Preview: {sample}")).color(TEXT_DIM));
+        ui.label(RichText::new(format!("Preview: {sample}")).color(theme_text_dim()));
         ui.label(
             RichText::new(
                 "Local time converts only timestamps that include a timezone offset. Server \
@@ -57109,7 +57550,7 @@ impl App {
                  never guesses a timezone. Changes apply immediately to views, details panes, \
                  tooltips and exports.",
             )
-            .color(TEXT_DIM),
+            .color(theme_text_dim()),
         );
         ui.add_space(8.0);
         ui.label("Scale application icons based on (requires restart):");
@@ -57128,14 +57569,23 @@ impl App {
             ui.label("L");
         });
         ui.horizontal(|ui| {
-            ui.label("Application color scheme (requires restart):");
-            egui::ComboBox::from_id_salt("pref_scheme")
-                .selected_text(["Light", "Dark"][self.pref_scheme.min(1)])
+            ui.label("Application color scheme:");
+            egui::ComboBox::from_id_salt("pref_theme")
+                .selected_text(self.pref_theme.label())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.pref_scheme, 0, "Light");
-                    ui.selectable_value(&mut self.pref_scheme, 1, "Dark");
+                    for theme in ThemePreference::ALL {
+                        ui.selectable_value(&mut self.pref_theme, theme, theme.label());
+                    }
                 });
         });
+        ui.label(
+            RichText::new(
+                "Changes apply immediately. System follows the desktop preference when \
+                 it can be detected (GTK_THEME, COLORFGBG, the macOS appearance or the \
+                 Windows app-theme registry value); otherwise it uses Dark.",
+            )
+            .color(theme_text_dim()),
+        );
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(8.0);
@@ -57156,7 +57606,7 @@ impl App {
                 "Only English is bundled: this build ships no translation catalogues, so the \
                  language selector is disabled and no other language is pretended.",
             )
-            .color(TEXT_DIM),
+            .color(theme_text_dim()),
         );
         ui.add_space(8.0);
         ui.label("Set encoding for all new connections to unicode servers to:");
@@ -57179,7 +57629,7 @@ impl App {
                  override to commands or decode paths, so this value is shown read-only rather \
                  than claiming a change that cannot take effect.",
             )
-            .color(TEXT_DIM),
+            .color(theme_text_dim()),
         );
         ui.add_enabled_ui(false, |ui| {
             ui.checkbox(
@@ -57194,8 +57644,13 @@ impl App {
                 self.pref_time,
                 self.pref_seconds,
                 self.pref_time_zone,
+                self.pref_theme,
             )
         {
+            if before.5 != self.pref_theme {
+                let ctx = ui.ctx().clone();
+                self.apply_theme(&ctx);
+            }
             self.mark_ui_dirty();
         }
     }
@@ -57224,8 +57679,8 @@ impl App {
         ui.add_space(8.0);
         ui.label("Sample:");
         egui::Frame::none()
-            .fill(BG)
-            .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+            .fill(theme_bg())
+            .stroke(Stroke::new(1.0_f32, theme_hairline_dark()))
             .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
                 ui.label("abcdefghijklmnopqrstuvwxyz");
@@ -57258,8 +57713,8 @@ impl App {
         ui.add_space(8.0);
         ui.label("Sample:");
         egui::Frame::none()
-            .fill(BG)
-            .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+            .fill(theme_bg())
+            .stroke(Stroke::new(1.0_f32, theme_hairline_dark()))
             .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
                 ui.label("abcdefghijklmnopqrstuvwxyz");
@@ -57642,7 +58097,7 @@ impl App {
                     ui.add_enabled(false, egui::SelectableLabel::new(false, "Search Service"))
                         .on_disabled_hover_text(FIND_SERVICE_UNAVAILABLE);
                 });
-                ui.label(RichText::new("Find Text / Search Service are disabled: no grep, content index or server-side search backend exists in the bundled core.").color(TEXT_DIM));
+                ui.label(RichText::new("Find Text / Search Service are disabled: no grep, content index or server-side search backend exists in the bundled core.").color(theme_text_dim()));
 
                 ui.add_space(4.0);
                 egui::Grid::new("find-query-grid")
@@ -57739,7 +58194,7 @@ impl App {
                         });
                         ui.end_row();
                     });
-                ui.label(RichText::new(FIND_CASE_NOTE).color(TEXT_DIM));
+                ui.label(RichText::new(FIND_CASE_NOTE).color(theme_text_dim()));
 
                 ui.add_space(4.0);
                 let open_reason = if find_active {
@@ -57831,18 +58286,18 @@ impl App {
                                 "Searching… (this build runs one command at a time and cannot \
                                  cancel it)",
                             )
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     } else if queued_find {
-                        ui.label(RichText::new("Queued behind the current command.").color(TEXT_DIM));
+                        ui.label(RichText::new("Queued behind the current command.").color(theme_text_dim()));
                     }
                 });
 
                 if let Some(error) = &self.find.error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 if let Some(notice) = &self.find.notice {
-                    ui.label(RichText::new(notice).color(TEXT_DIM));
+                    ui.label(RichText::new(notice).color(theme_text_dim()));
                 }
                 ui.add_space(2.0);
 
@@ -57873,7 +58328,7 @@ impl App {
                                     "{} loaded row(s) hidden by the scope/pattern/filter.",
                                     self.find.results.len() - shown
                                 ))
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                         if self.find.cap > 0
@@ -57884,12 +58339,12 @@ impl App {
                                 RichText::new(
                                     "The result cap was reached; refine the pattern or raise Max results.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                     } else if !find_active {
                         ui.label(
-                            RichText::new("No search has run yet.").color(TEXT_DIM),
+                            RichText::new("No search has run yet.").color(theme_text_dim()),
                         );
                     }
                 });
@@ -57921,21 +58376,21 @@ impl App {
                                 RichText::new(
                                     "No files matched this pattern/scope (deleted or inaccessible files may be hidden).",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         } else {
                             ui.label(
                                 RichText::new(
                                     "The loaded results do not match the current filter/scope.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                     }
                 } else if !any_visible {
                     ui.label(
                         RichText::new("No result columns are visible; use Columns to enable one.")
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                     );
                 } else {
                     let mut sort_clicked: Option<FindColumn> = None;
@@ -58030,7 +58485,7 @@ impl App {
                     }
                 }
 
-                ui.label(RichText::new(FIND_DATE_SIZE_NOTE).color(TEXT_DIM));
+                ui.label(RichText::new(FIND_DATE_SIZE_NOTE).color(theme_text_dim()));
                 let pattern_id = Id::new("find-pattern");
                 let filter_id = Id::new("find-filter");
                 let text_focus = ui.memory(|memory| {
@@ -58112,7 +58567,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("Relative paths are resolved from the workspace root.")
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -58212,7 +58667,7 @@ impl App {
                         });
                     }
                     if let Some(error) = &editor.error {
-                        ui.label(RichText::new(error).color(RED));
+                        ui.label(RichText::new(error).color(theme_error()));
                     }
                     egui::Grid::new("pending-editor-meta")
                         .num_columns(2)
@@ -58251,7 +58706,7 @@ impl App {
                                 spec.status.clone()
                             };
                             ui.label("Changelist:");
-                            ui.label(RichText::new(number).color(ACCENT));
+                            ui.label(RichText::new(number).color(theme_accent()));
                             ui.end_row();
                             ui.label("Workspace:");
                             ui.label(client);
@@ -58339,7 +58794,7 @@ impl App {
                     ui.separator();
                     ui.label(format!("Jobs ({}):", editor.jobs.len()));
                     if editor.jobs.is_empty() {
-                        ui.label(RichText::new("No jobs fixed by this changelist.").color(TEXT_DIM));
+                        ui.label(RichText::new("No jobs fixed by this changelist.").color(theme_text_dim()));
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("pending-editor-jobs")
@@ -58389,7 +58844,7 @@ impl App {
                     });
                     if let Some(error) = job_hint {
                         if !editor.job_input.trim().is_empty() {
-                            ui.label(RichText::new(error).color(TEXT_DIM));
+                            ui.label(RichText::new(error).color(theme_text_dim()));
                         }
                     }
                 });
@@ -58425,7 +58880,7 @@ impl App {
                 if editor.target > 0 && !owned {
                     ui.label(
                         RichText::new("Only the changelist owner can modify or delete this changelist.")
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                     );
                 }
                 if editor.target == 0 && !editor.create {
@@ -58433,7 +58888,7 @@ impl App {
                         RichText::new(
                             "The default changelist is read-only; create a numbered changelist to submit files.",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 }
             });
@@ -58621,11 +59076,11 @@ impl App {
                 if let Some(error) =
                     pending_move_target_error(&mv.target, mv.source, &mv.description)
                 {
-                    ui.label(RichText::new(error).color(TEXT_DIM));
+                    ui.label(RichText::new(error).color(theme_text_dim()));
                 } else if mv.target == "0" {
                     ui.label(
                         RichText::new("The default changelist has no description.")
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                     );
                 }
                 ui.add_space(8.0);
@@ -58696,7 +59151,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&dialog.from_depot).monospace().color(TEXT),
+                            RichText::new(&dialog.from_depot).monospace().color(theme_text()),
                         )
                         .wrap(),
                     );
@@ -58707,7 +59162,7 @@ impl App {
                 ui.label(
                     RichText::new(format!("Workspace file: {}", dialog.from_local))
                         .monospace()
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                 );
                 ui.add_space(8.0);
                 egui::Grid::new("rename-fields")
@@ -58740,7 +59195,7 @@ impl App {
                                 preview.to_depot.as_str()
                             })
                             .monospace()
-                            .color(TEXT),
+                            .color(theme_text()),
                         )
                         .wrap(),
                     );
@@ -58752,7 +59207,7 @@ impl App {
                     ui.label(
                         RichText::new(format!("Workspace file: {}", preview.to_local))
                             .monospace()
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                     );
                 }
                 if preview.destination_exists {
@@ -58767,7 +59222,7 @@ impl App {
                         RichText::new(
                             "The old workspace file is kept until the move is submitted; the client core reads it during submit.",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                     let is_open = self
                         .pending
@@ -58778,19 +59233,19 @@ impl App {
                             RichText::new(
                                 "The source is not open; Apply checks it out into the default changelist first.",
                             )
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     }
                 }
                 if dialog.submitting {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Moving…").color(TEXT_DIM));
+                        ui.label(RichText::new("Moving…").color(theme_text_dim()));
                     });
                 }
                 if let Some(error) = preview.error.as_ref() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(error).color(Color32::from_rgb(0xE0, 0xB0, 0x40)));
+                    ui.label(RichText::new(error).color(theme_warning()));
                 }
                 if let Some(error) = dialog.error.as_ref() {
                     ui.add_space(4.0);
@@ -58799,7 +59254,7 @@ impl App {
                         .id_salt("rename-error")
                         .max_height(100.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(error).color(RED));
+                            ui.label(RichText::new(error).color(theme_error()));
                         });
                 }
                 ui.add_space(8.0);
@@ -58920,11 +59375,11 @@ impl App {
                              Existing submitted files keep their recorded type. The server allows \
                              reads for any user and refuses saves without admin/super permission.",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if editor.is_dirty() {
-                            ui.label(RichText::new("Unsaved changes").color(RED));
+                            ui.label(RichText::new("Unsaved changes").color(theme_error()));
                         }
                     });
                 });
@@ -58937,29 +59392,29 @@ impl App {
                          +X exclusive variant.",
                     )
                     .small()
-                    .color(TEXT_MUTED),
+                    .color(theme_text_muted()),
                 );
                 ui.add_space(4.0);
                 if editor.loading {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Reading the server typemap…").color(TEXT_DIM));
+                        ui.label(RichText::new("Reading the server typemap…").color(theme_text_dim()));
                     });
                 }
                 if let Some(error) = editor.load_error.as_ref() {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 if let Some(error) = editor.server_error.as_ref() {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 if let Some(notice) = editor.notice.as_ref() {
-                    ui.label(RichText::new(notice).color(ACCENT));
+                    ui.label(RichText::new(notice).color(theme_accent()));
                 }
                 if let Some(error) = editor.io_error.as_ref() {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 if let Some(notice) = editor.io_notice.as_ref() {
-                    ui.label(RichText::new(notice).color(TEXT_DIM));
+                    ui.label(RichText::new(notice).color(theme_text_dim()));
                 }
                 if !editor.messages.is_empty() {
                     egui::ScrollArea::vertical()
@@ -58967,7 +59422,7 @@ impl App {
                         .max_height(80.0)
                         .show(ui, |ui| {
                             for line in &editor.messages {
-                                ui.label(RichText::new(line.as_str()).monospace().color(TEXT_DIM));
+                                ui.label(RichText::new(line.as_str()).monospace().color(theme_text_dim()));
                             }
                         });
                 }
@@ -59015,11 +59470,11 @@ impl App {
                             .spacing([8.0, 4.0])
                             .striped(true)
                             .show(ui, |ui| {
-                                ui.label(RichText::new("#").strong().color(TEXT_DIM));
-                                ui.label(RichText::new("File type").strong().color(TEXT_DIM));
-                                ui.label(RichText::new("Path pattern").strong().color(TEXT_DIM));
-                                ui.label(RichText::new("Effective example").strong().color(TEXT_DIM));
-                                ui.label(RichText::new("Actions").strong().color(TEXT_DIM));
+                                ui.label(RichText::new("#").strong().color(theme_text_dim()));
+                                ui.label(RichText::new("File type").strong().color(theme_text_dim()));
+                                ui.label(RichText::new("Path pattern").strong().color(theme_text_dim()));
+                                ui.label(RichText::new("Effective example").strong().color(theme_text_dim()));
+                                ui.label(RichText::new("Actions").strong().color(theme_text_dim()));
                                 ui.end_row();
                                 for index in 0..editor.rows.len() {
                                     if ui
@@ -59056,10 +59511,10 @@ impl App {
                                                     .desired_width(130.0)
                                                     .font(egui::TextStyle::Monospace),
                                             );
-                                            ui.label(RichText::new("comment").color(TEXT_MUTED));
+                                            ui.label(RichText::new("comment").color(theme_text_muted()));
                                         }
                                         TypemapLine::Blank => {
-                                            ui.label(RichText::new("(blank)").color(TEXT_MUTED));
+                                            ui.label(RichText::new("(blank)").color(theme_text_muted()));
                                             ui.label("");
                                         }
                                         TypemapLine::Raw(text) => {
@@ -59069,7 +59524,7 @@ impl App {
                                                     .desired_width(130.0)
                                                     .font(egui::TextStyle::Monospace),
                                             );
-                                            ui.label(RichText::new("unrecognised").color(RED));
+                                            ui.label(RichText::new("unrecognised").color(theme_error()));
                                         }
                                     }
                                     ui.vertical(|ui| {
@@ -59078,12 +59533,12 @@ impl App {
                                             ui.label(
                                                 RichText::new(example)
                                                     .monospace()
-                                                    .color(TEXT_DIM),
+                                                    .color(theme_text_dim()),
                                             );
                                         }
                                         for error in validation.row_errors(index) {
                                             ui.add(
-                                                egui::Label::new(RichText::new(error).color(RED))
+                                                egui::Label::new(RichText::new(error).color(theme_error()))
                                                     .wrap(),
                                             );
                                         }
@@ -59091,7 +59546,7 @@ impl App {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(warning).color(
-                                                        Color32::from_rgb(0xE0, 0xB0, 0x40),
+                                                        theme_warning(),
                                                     ),
                                                 )
                                                 .wrap(),
@@ -59147,7 +59602,7 @@ impl App {
                                     "No TypeMap rows. New files use the default type text until a \
                                      row is added.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         } else if !editor.rows.iter().any(|row| matches!(row, TypemapLine::Entry { .. }))
                             && !editor.loading
@@ -59156,7 +59611,7 @@ impl App {
                                 RichText::new(
                                     "No mapping rows; new files use the default type text.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                     });
@@ -59242,7 +59697,7 @@ impl App {
                     if !test.starts_with("//") {
                         ui.label(
                             RichText::new("Enter a depot path starting with //.").color(
-                                Color32::from_rgb(0xE0, 0xB0, 0x40),
+                                theme_warning(),
                             ),
                         );
                     } else {
@@ -59253,7 +59708,7 @@ impl App {
                                         "Row {} matches: effective filetype {filetype}.",
                                         index + 1
                                     ))
-                                    .color(ACCENT),
+                                    .color(theme_accent()),
                                 );
                                 ui.label(
                                     RichText::new(format!(
@@ -59262,7 +59717,7 @@ impl App {
                                         filetype
                                     ))
                                     .monospace()
-                                    .color(TEXT),
+                                    .color(theme_text()),
                                 );
                             }
                             None => {
@@ -59271,7 +59726,7 @@ impl App {
                                         "No match (add default: text). The server applies the same \
                                          first-match rule.",
                                     )
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                                 );
                             }
                         }
@@ -59283,7 +59738,7 @@ impl App {
                          this table on add/open.",
                     )
                     .small()
-                    .color(TEXT_MUTED),
+                    .color(theme_text_muted()),
                 );
                 ui.add_space(4.0);
                 let current_preview = render_typemap_form(&editor.rows);
@@ -59294,7 +59749,7 @@ impl App {
                     "Preview / diff before saving",
                     &mut editor.show_diff,
                     |ui| {
-                        ui.label(RichText::new("Rendered TypeMap form:").color(TEXT_SOFT));
+                        ui.label(RichText::new("Rendered TypeMap form:").color(theme_text_soft()));
                         let mut preview_text = current_preview.clone();
                         egui::ScrollArea::vertical()
                             .id_salt("typemap-preview-text")
@@ -59308,7 +59763,7 @@ impl App {
                                         .interactive(false),
                                 );
                             });
-                        ui.label(RichText::new("Changed rows:").color(TEXT_SOFT));
+                        ui.label(RichText::new("Changed rows:").color(theme_text_soft()));
                         egui::ScrollArea::vertical()
                             .id_salt("typemap-preview-diff")
                             .max_height(100.0)
@@ -59316,9 +59771,9 @@ impl App {
                                 let mut changed = false;
                                 for (marker, line) in &current_diff {
                                     let (color, text) = match *marker {
-                                        '-' => (DIFF_REMOVE, format!("- {line}")),
-                                        '+' => (DIFF_ADD, format!("+ {line}")),
-                                        _ => (TEXT_DIM, format!("  {line}")),
+                                        '-' => (theme_diff_remove(), format!("- {line}")),
+                                        '+' => (theme_diff_add(), format!("+ {line}")),
+                                        _ => (theme_text_dim(), format!("  {line}")),
                                     };
                                     if *marker != ' ' {
                                         changed = true;
@@ -59328,7 +59783,7 @@ impl App {
                                 if !changed {
                                     ui.label(
                                         RichText::new("The edited table matches the loaded table.")
-                                            .color(TEXT_DIM),
+                                            .color(theme_text_dim()),
                                     );
                                 }
                             });
@@ -59378,13 +59833,13 @@ impl App {
                         ),
                     };
                     egui::Frame::none()
-                        .fill(BG_RAISED)
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xE0, 0xB0, 0x40)))
+                        .fill(theme_bg_raised())
+                        .stroke(Stroke::new(1.0_f32, theme_warning()))
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(message)
-                                    .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                    .color(theme_warning()),
                             );
                             ui.horizontal(|ui| {
                                 if ui.button(accept).clicked() {
@@ -59402,14 +59857,14 @@ impl App {
                 ui.horizontal(|ui| {
                     if editor.loading || editor.saving {
                         ui.spinner();
-                        ui.label(RichText::new("Working…").color(TEXT_DIM));
+                        ui.label(RichText::new("Working…").color(theme_text_dim()));
                     }
                     if live_validation.has_errors() {
                         ui.label(
                             RichText::new(
                                 "Save is disabled until the highlighted rows are fixed.",
                             )
-                            .color(RED),
+                            .color(theme_error()),
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -59601,7 +60056,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.label("Depot path");
                 ui.add(
-                    egui::Label::new(RichText::new(&dialog.depot).monospace().color(TEXT))
+                    egui::Label::new(RichText::new(&dialog.depot).monospace().color(theme_text()))
                         .wrap(),
                 );
                 ui.add_space(6.0);
@@ -59609,7 +60064,7 @@ impl App {
                     ui.label("Current filetype:");
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&dialog.current_type).monospace().color(TEXT),
+                            RichText::new(&dialog.current_type).monospace().color(theme_text()),
                         ),
                     );
                 });
@@ -59648,7 +60103,7 @@ impl App {
                     ui.label("New filetype:");
                     ui.add(
                         egui::Label::new(
-                            RichText::new(new_type.as_str()).monospace().color(ACCENT),
+                            RichText::new(new_type.as_str()).monospace().color(theme_accent()),
                         ),
                     );
                 });
@@ -59656,17 +60111,17 @@ impl App {
                     RichText::new(
                         "The new type is applied to the open file; it is stored by the depot when the pending change is submitted.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 if dialog.submitting {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Applying…").color(TEXT_DIM));
+                        ui.label(RichText::new("Applying…").color(theme_text_dim()));
                     });
                 }
                 if let Some(error) = validation_error.as_ref() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(error).color(Color32::from_rgb(0xE0, 0xB0, 0x40)));
+                    ui.label(RichText::new(error).color(theme_warning()));
                 }
                 if let Some(error) = dialog.error.as_ref() {
                     ui.add_space(4.0);
@@ -59675,7 +60130,7 @@ impl App {
                         .id_salt("filetype-error")
                         .max_height(100.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(error).color(RED));
+                            ui.label(RichText::new(error).color(theme_error()));
                         });
                 }
                 ui.add_space(8.0);
@@ -59797,15 +60252,15 @@ impl App {
                 if dialog.loading {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Reading fstat…").color(TEXT_DIM));
+                        ui.label(RichText::new("Reading fstat…").color(theme_text_dim()));
                     });
                 }
                 if let Some(note) = dialog.note.as_ref() {
-                    ui.label(RichText::new(note).color(TEXT_DIM));
+                    ui.label(RichText::new(note).color(theme_text_dim()));
                     ui.add_space(4.0);
                 }
                 if let Some(error) = dialog.error.as_ref() {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                     ui.add_space(4.0);
                 }
                 egui::ScrollArea::vertical()
@@ -59822,7 +60277,7 @@ impl App {
                                 ui.label(
                                     RichText::new(label.as_str())
                                         .strong()
-                                        .color(TEXT_SOFT),
+                                        .color(theme_text_soft()),
                                 );
                                 if ui.small_button("Copy").clicked() {
                                     ui.ctx().copy_text(value.clone());
@@ -59830,14 +60285,14 @@ impl App {
                             });
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(value.as_str()).monospace().color(TEXT),
+                                    RichText::new(value.as_str()).monospace().color(theme_text()),
                                 )
                                 .wrap(),
                             );
                             ui.add_space(4.0);
                         }
                         if dialog.rows.is_empty() && !dialog.loading {
-                            ui.label(RichText::new("No properties are available.").color(TEXT_DIM));
+                            ui.label(RichText::new("No properties are available.").color(theme_text_dim()));
                         }
                     });
                 ui.add_space(6.0);
@@ -60017,7 +60472,7 @@ impl App {
                         RichText::new(
                             "Shelving from the default changelist first saves a new numbered changelist.",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 }
                 let (_, description, _, _) = self.pending_change_meta(dialog.target);
@@ -60029,7 +60484,7 @@ impl App {
                             13.0,
                             ui.available_width(),
                         ))
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 }
                 ui.add_space(4.0);
@@ -60040,7 +60495,7 @@ impl App {
                 ));
                 if files.is_empty() {
                     ui.label(
-                        RichText::new("No open files remain in this changelist.").color(TEXT_DIM),
+                        RichText::new("No open files remain in this changelist.").color(theme_text_dim()),
                     );
                 } else {
                     ui.horizontal(|ui| {
@@ -60092,20 +60547,20 @@ impl App {
                     RichText::new(
                         "The client core shelves every open file in the selected changelist; a per-file subset cannot be honoured. Skip-unchanged and revert+delete options are not exposed by this core.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 if !all.is_empty() && dialog.included != all {
                     ui.label(
                         RichText::new(
                             "Include all files in the changelist to enable Shelve, or move the others first.",
                         )
-                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                        .color(theme_warning()),
                     );
                 }
                 if shelf_exists && !dialog.overwrite {
                     ui.label(
                         RichText::new("The existing shelf would be kept, which this core cannot do.")
-                            .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                            .color(theme_warning()),
                     );
                 }
                 if dialog.completed {
@@ -60113,7 +60568,7 @@ impl App {
                         RichText::new(
                             "The shelf was created. Correct the reported post-shelve error, then close this window.",
                         )
-                        .color(RED),
+                        .color(theme_error()),
                     );
                 }
                 if let Some(error) = dialog.error.as_ref() {
@@ -60123,7 +60578,7 @@ impl App {
                         .id_salt("shelve-error")
                         .max_height(100.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(error).color(RED));
+                            ui.label(RichText::new(error).color(theme_error()));
                         });
                 }
                 ui.add_space(8.0);
@@ -60131,7 +60586,7 @@ impl App {
                 if self.busy.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(&progress_text).color(TEXT_DIM));
+                        ui.label(RichText::new(&progress_text).color(theme_text_dim()));
                     });
                 }
                 let can_shelve = idle
@@ -60314,7 +60769,7 @@ impl App {
                                 &shelf.client
                             }
                         ))
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 }
                 ui.horizontal(|ui| {
@@ -60344,7 +60799,7 @@ impl App {
                         RichText::new(
                             "This client core does not enumerate the shelf; the server will unshelve every shelved file.",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 } else {
                     ui.horizontal(|ui| {
@@ -60389,7 +60844,7 @@ impl App {
                         RichText::new(format!(
                             "{target_conflicts} file(s) are already open in the target changelist and will be overwritten.",
                         ))
-                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                        .color(theme_warning()),
                     );
                 }
                 if local_overwrites > 0 {
@@ -60397,14 +60852,14 @@ impl App {
                         RichText::new(format!(
                             "{local_overwrites} local workspace file(s) already exist and will be overwritten.",
                         ))
-                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                        .color(theme_warning()),
                     );
                 }
                 ui.label(
                     RichText::new(
                         "Conflict detection is limited: the client core has no shelf-revision query. Unshelve writes the shelf contents over the workspace files and opens them in the target changelist.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.separator();
                 ui.label(RichText::new("Options").strong());
@@ -60430,14 +60885,14 @@ impl App {
                     RichText::new(
                         "Per-file subsets and revert-before-unshelve are not supported by this client core.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 if !all.is_empty() && dialog.included != all {
                     ui.label(
                         RichText::new(
                             "Include all shelved files to enable Unshelve, or split the shelf first.",
                         )
-                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                        .color(theme_warning()),
                     );
                 }
                 if dialog.completed {
@@ -60445,7 +60900,7 @@ impl App {
                         RichText::new(
                             "The unshelve completed. Correct the reported post-unshelve error, then close this window.",
                         )
-                        .color(RED),
+                        .color(theme_error()),
                     );
                 }
                 if let Some(error) = dialog.error.as_ref() {
@@ -60455,7 +60910,7 @@ impl App {
                         .id_salt("unshelve-error")
                         .max_height(100.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(error).color(RED));
+                            ui.label(RichText::new(error).color(theme_error()));
                         });
                 }
                 ui.add_space(8.0);
@@ -60463,7 +60918,7 @@ impl App {
                 if self.busy.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(&progress_text).color(TEXT_DIM));
+                        ui.label(RichText::new(&progress_text).color(theme_text_dim()));
                     });
                 }
                 let can_unshelve = idle
@@ -60556,25 +61011,25 @@ impl App {
                             RichText::new(
                                 "The shelf is present but the client core did not list its files.",
                             )
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     }
                     Some(count) => {
                         ui.label(
                             RichText::new(format!("{count} shelved file(s) will be removed."))
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                         );
                     }
                     None => {
                         ui.label(
                             RichText::new("No shelf is loaded for this changelist.")
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                         );
                     }
                 }
                 if let Some(error) = confirm.error.as_ref() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -60633,7 +61088,7 @@ impl App {
                     RichText::new(
                         "Only empty numbered changelists owned by you can be deleted; the default changelist is never deletable.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -60751,7 +61206,7 @@ impl App {
                         .spacing([18.0, 4.0])
                         .show(ui, |ui| {
                             ui.label("Changelist:");
-                            ui.label(RichText::new(&change_label).color(ACCENT));
+                            ui.label(RichText::new(&change_label).color(theme_accent()));
                             ui.end_row();
                             ui.label("Client:");
                             ui.label(state.client.as_str());
@@ -60765,14 +61220,14 @@ impl App {
                                     RichText::new(
                                         "a new numbered changelist will be created; default-changelist files move with it, but only included files are submitted",
                                     )
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                                 );
                                 ui.end_row();
                             }
                         });
                     if let Some(change) = state.last_submitted {
                         ui.label(
-                            RichText::new(format!("Change {change} was submitted.")).color(ACCENT),
+                            RichText::new(format!("Change {change} was submitted.")).color(theme_accent()),
                         );
                     }
                     ui.add_space(4.0);
@@ -60782,28 +61237,28 @@ impl App {
                             .desired_rows(4)
                             .desired_width(f32::INFINITY),
                     );
-    
+
                     ui.add_space(6.0);
                     egui::Frame::none()
-                        .fill(BG_ALT)
-                        .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+                        .fill(theme_bg_alt())
+                        .stroke(Stroke::new(1.0_f32, theme_hairline_dark()))
                         .inner_margin(egui::Margin::same(8.0))
                         .show(ui, |ui| {
                             ui.label(RichText::new("Validation").strong());
                             for blocker in &validation.blockers {
-                                ui.label(RichText::new(format!("✖ {blocker}")).color(RED));
+                                ui.label(RichText::new(format!("✖ {blocker}")).color(theme_error()));
                             }
                             for warning in &validation.warnings {
                                 ui.label(
                                     RichText::new(format!("! {warning}"))
-                                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                        .color(theme_warning()),
                                 );
                             }
                             for note in &validation.notes {
-                                ui.label(RichText::new(format!("• {note}")).color(TEXT_DIM));
+                                ui.label(RichText::new(format!("• {note}")).color(theme_text_dim()));
                             }
                         });
-    
+
                     ui.add_space(6.0);
                     egui::CollapsingHeader::new(format!(
                         "Files ({} of {} included)",
@@ -60814,7 +61269,7 @@ impl App {
                         if state.files.is_empty() {
                             ui.label(
                                 RichText::new("No open files are associated with this changelist.")
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                             );
                             return;
                         }
@@ -60860,7 +61315,7 @@ impl App {
                                 }
                             });
                     });
-    
+
                     ui.add_space(4.0);
                     egui::CollapsingHeader::new(format!("Jobs ({})", state.jobs.len()))
                         .default_open(true)
@@ -60874,7 +61329,7 @@ impl App {
                             if state.jobs.is_empty() {
                                 ui.label(
                                     RichText::new("No jobs are fixed by this changelist.")
-                                        .color(TEXT_DIM),
+                                        .color(theme_text_dim()),
                                 );
                             } else {
                                 let jobs = state.jobs.clone();
@@ -60923,7 +61378,7 @@ impl App {
                                 }
                             });
                         });
-    
+
                     ui.add_space(4.0);
                     egui::CollapsingHeader::new("Shelved (0)")
                         .default_open(false)
@@ -60932,10 +61387,10 @@ impl App {
                                 RichText::new(
                                     "Shelved files are not exposed by the current client core; none are shown or submitted from this window.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         });
-    
+
                     ui.add_space(4.0);
                     egui::CollapsingHeader::new("Options")
                         .default_open(true)
@@ -60959,10 +61414,10 @@ impl App {
                                 RichText::new(
                                     "The current client core enforces reopen with submit -r; submitunchanged/revertunchanged/leaveunchanged are shown for parity but are not applied by the server.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         });
-    
+
                     if let Some(error) = state.error.as_ref() {
                         ui.add_space(4.0);
                         ui.separator();
@@ -60970,7 +61425,7 @@ impl App {
                             .id_salt("submit-error")
                             .max_height(120.0)
                             .show(ui, |ui| {
-                                ui.label(RichText::new(error).color(RED));
+                                ui.label(RichText::new(error).color(theme_error()));
                             });
                     }
                 });
@@ -60980,7 +61435,7 @@ impl App {
                 if busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(&stage_text).color(TEXT_DIM));
+                        ui.label(RichText::new(&stage_text).color(theme_text_dim()));
                     });
                 }
                 ui.horizontal(|ui| {
@@ -61429,7 +61884,7 @@ impl App {
                         spec_type.label().to_lowercase(),
                         spec_type.command()
                     ))
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut dialog.name)
@@ -61442,7 +61897,7 @@ impl App {
                     submit = true;
                 }
                 if let Some(error) = &dialog.error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Open").clicked() {
@@ -61539,7 +61994,7 @@ impl App {
                         } else {
                             "Loaded from the server; unedited and unknown fields are preserved on save."
                         })
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -61572,20 +62027,20 @@ impl App {
                                 "Loading {} spec…",
                                 spec_type.label().to_lowercase()
                             ))
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     });
                 }
                 if let Some(error) = &editor.load_error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 if let Some(error) = &editor.server_error {
                     egui::Frame::none()
-                        .fill(BG_RAISED)
-                        .stroke(Stroke::new(1.0_f32, RED))
+                        .fill(theme_bg_raised())
+                        .stroke(Stroke::new(1.0_f32, theme_error()))
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(error).color(RED));
+                            ui.label(RichText::new(error).color(theme_error()));
                         });
                 }
                 ui.add_space(4.0);
@@ -61626,7 +62081,7 @@ impl App {
                                                 field.label.to_string()
                                             };
                                             let label_response = ui.label(
-                                                RichText::new(label).color(TEXT_SOFT),
+                                                RichText::new(label).color(theme_text_soft()),
                                             );
                                             if !field.help.is_empty() {
                                                 label_response.on_hover_text(field.help);
@@ -61642,7 +62097,7 @@ impl App {
                                             {
                                                 ui.label(
                                                     RichText::new(value.as_str())
-                                                        .color(TEXT_DIM),
+                                                        .color(theme_text_dim()),
                                                 );
                                             } else if field.kind == SpecFieldKind::Text {
                                                 ui.add(
@@ -61659,7 +62114,7 @@ impl App {
                                             if let Some(error) =
                                                 editor.form.field_errors.get(field.key)
                                             {
-                                                ui.label(RichText::new(error).color(RED));
+                                                ui.label(RichText::new(error).color(theme_error()));
                                             } else {
                                                 ui.label("");
                                             }
@@ -61688,18 +62143,18 @@ impl App {
                                                 ui.label(
                                                     RichText::new(field.label)
                                                         .strong()
-                                                        .color(TEXT),
+                                                        .color(theme_text()),
                                                 );
                                                 if field.required {
                                                     ui.label(
                                                         RichText::new("* required")
-                                                            .color(TEXT_MUTED),
+                                                            .color(theme_text_muted()),
                                                     );
                                                 }
                                                 if !field.help.is_empty() {
                                                     ui.label(
                                                         RichText::new(field.help)
-                                                            .color(TEXT_MUTED),
+                                                            .color(theme_text_muted()),
                                                     );
                                                 }
                                             });
@@ -61729,7 +62184,7 @@ impl App {
                                                             "{}.",
                                                             index + 1
                                                         ))
-                                                        .color(TEXT_MUTED),
+                                                        .color(theme_text_muted()),
                                                     );
                                                     ui.add(
                                                         egui::TextEdit::singleline(row)
@@ -61773,7 +62228,7 @@ impl App {
                                                 editor.form.field_errors.get(field.key)
                                             {
                                                 ui.label(
-                                                    RichText::new(error).color(RED),
+                                                    RichText::new(error).color(theme_error()),
                                                 );
                                             }
                                             ui.separator();
@@ -61811,7 +62266,7 @@ impl App {
                                     RichText::new(
                                         "Raw mode saves this text as-is. Switching back parses the descriptor fields above.",
                                     )
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                                 );
                                 ui.add(
                                     egui::TextEdit::multiline(&mut editor.form.raw)
@@ -61825,24 +62280,24 @@ impl App {
                 ui.separator();
                 if !editor.form.errors.is_empty() {
                     egui::Frame::none()
-                        .fill(BG_RAISED)
-                        .stroke(Stroke::new(1.0_f32, RED))
+                        .fill(theme_bg_raised())
+                        .stroke(Stroke::new(1.0_f32, theme_error()))
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
                             for error in &editor.form.errors {
-                                ui.label(RichText::new(format!("✖ {error}")).color(RED));
+                                ui.label(RichText::new(format!("✖ {error}")).color(theme_error()));
                             }
                         });
                 }
                 if let Some(notice) = &editor.form.notice {
-                    ui.label(RichText::new(notice).color(TEXT_DIM));
+                    ui.label(RichText::new(notice).color(theme_text_dim()));
                 }
                 if editor.confirm_delete {
                     egui::Frame::none()
-                        .fill(BG_RAISED)
+                        .fill(theme_bg_raised())
                         .stroke(Stroke::new(
                             1.0_f32,
-                            Color32::from_rgb(0xE0, 0xB0, 0x40),
+                            theme_warning(),
                         ))
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
@@ -61852,14 +62307,14 @@ impl App {
                                     spec_type.label().to_lowercase(),
                                     editor.editing_name
                                 ))
-                                .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                .color(theme_warning()),
                             );
                             if spec_type == SpecType::Stream {
                                 ui.label(
                                     RichText::new(
                                         "The core deletes only the stream spec; it does not check for stream files or children. The UI refuses a parent that still has children.",
                                     )
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                                 );
                             }
                             ui.horizontal(|ui| {
@@ -61902,10 +62357,10 @@ impl App {
                         }
                         if editor.deleting {
                             ui.spinner();
-                            ui.label(RichText::new("Deleting…").color(TEXT_DIM));
+                            ui.label(RichText::new("Deleting…").color(theme_text_dim()));
                         } else if editor.saving {
                             ui.spinner();
-                            ui.label(RichText::new("Saving…").color(TEXT_DIM));
+                            ui.label(RichText::new("Saving…").color(theme_text_dim()));
                         }
                     });
                 });
@@ -62346,7 +62801,7 @@ impl App {
                     RichText::new(
                         "The workspace spec is removed. Files already on disk are not deleted.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -62405,7 +62860,7 @@ impl App {
                     RichText::new(
                         "The spec and its view mappings are rewritten; the old workspace is deleted.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -62521,14 +62976,14 @@ impl App {
                             RichText::new(
                                 "Create a workspace with an explicit client view. No mapping is assumed.",
                             )
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     } else {
                         ui.label(
                             RichText::new(format!(
                                 "Loaded from the server; unedited fields are preserved on save."
                             ))
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -62547,11 +63002,11 @@ impl App {
                 if editor.loading {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Loading workspace spec…").color(TEXT_DIM));
+                        ui.label(RichText::new("Loading workspace spec…").color(theme_text_dim()));
                     });
                 }
                 if let Some(error) = &editor.load_error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
@@ -62573,7 +63028,7 @@ impl App {
                                         } else {
                                             ui.label(
                                                 RichText::new(editor.form.client.clone())
-                                                    .color(TEXT_SOFT),
+                                                    .color(theme_text_soft()),
                                             );
                                         }
                                         ui.end_row();
@@ -62680,7 +63135,7 @@ impl App {
                                 };
                                 ui.label(
                                     RichText::new(warning)
-                                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                        .color(theme_warning()),
                                 );
                             }
 
@@ -62690,7 +63145,7 @@ impl App {
                                         RichText::new(
                                             "No mappings. Add a depot/client pair, or set a Stream above.",
                                         )
-                                        .color(TEXT_DIM),
+                                        .color(theme_text_dim()),
                                     );
                                 } else {
                                     egui::Grid::new("workspace-view-rows")
@@ -62761,7 +63216,7 @@ impl App {
                                         RichText::new(
                                             "Exclude rows are saved as -//depot/... ; '...' is allowed.",
                                         )
-                                        .color(TEXT_DIM),
+                                        .color(theme_text_dim()),
                                     );
                                 });
                                 ui.separator();
@@ -62802,7 +63257,7 @@ impl App {
                                         RichText::new(text).color(if *ok {
                                             Color32::from_rgb(0x7F, 0xC8, 0x7F)
                                         } else {
-                                            RED
+                                            theme_error()
                                         }),
                                     );
                                 }
@@ -62810,14 +63265,14 @@ impl App {
                                     RichText::new(
                                         "The mapping test is evaluated locally from this edited view without saving. The core has no non-mutating server-side mapping test; server validation happens on save.",
                                     )
-                                    .color(TEXT_MUTED),
+                                    .color(theme_text_muted()),
                                 );
                                 if !editor.form.stream.trim().is_empty() {
                                     ui.label(
                                         RichText::new(
                                             "This test covers explicit View lines only; a stream workspace's view is generated by the server.",
                                         )
-                                        .color(TEXT_MUTED),
+                                        .color(theme_text_muted()),
                                     );
                                 }
                             });
@@ -62845,7 +63300,7 @@ impl App {
                                     RichText::new(
                                         "Raw mode saves this text exactly. Switching back parses the fields above.",
                                     )
-                                    .color(TEXT_DIM),
+                                    .color(theme_text_dim()),
                                 );
                                 ui.add(
                                     egui::TextEdit::multiline(&mut editor.form.raw)
@@ -62859,22 +63314,22 @@ impl App {
                 ui.separator();
                 if !editor.form.errors.is_empty() {
                     egui::Frame::none()
-                        .fill(BG_RAISED)
-                        .stroke(Stroke::new(1.0_f32, RED))
+                        .fill(theme_bg_raised())
+                        .stroke(Stroke::new(1.0_f32, theme_error()))
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
                             for error in &editor.form.errors {
-                                ui.label(RichText::new(format!("✖ {error}")).color(RED));
+                                ui.label(RichText::new(format!("✖ {error}")).color(theme_error()));
                             }
                         });
                 }
                 if let Some(notice) = &editor.form.notice {
-                    ui.label(RichText::new(notice).color(TEXT_DIM));
+                    ui.label(RichText::new(notice).color(theme_text_dim()));
                 }
                 if editor.confirm_stream_save {
                     egui::Frame::none()
-                        .fill(BG_RAISED)
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xE0, 0xB0, 0x40)))
+                        .fill(theme_bg_raised())
+                        .stroke(Stroke::new(1.0_f32, theme_warning()))
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
                             ui.label(
@@ -62882,7 +63337,7 @@ impl App {
                                     "Stream '{}' is set. The server generates/replaces the workspace view. Save anyway and let it replace the custom mapping(s)?",
                                     editor.form.stream.trim()
                                 ))
-                                .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                .color(theme_warning()),
                             );
                             ui.horizontal(|ui| {
                                 if ui.button("Save anyway").clicked() {
@@ -63561,12 +64016,12 @@ impl App {
                                 Some(at) => format!("user-info reply: {}", format_age(at)),
                                 None => "user-info reply: not read yet".to_string(),
                             };
-                            ui.label(RichText::new(reply).color(TEXT_DIM).size(10.5));
+                            ui.label(RichText::new(reply).color(theme_text_dim()).size(10.5));
                         });
                         if let Some(error) = &info_error {
                             ui.label(
                                 RichText::new(format!("Last info error: {error}"))
-                                    .color(RED)
+                                    .color(theme_error())
                                     .size(10.5),
                             );
                         }
@@ -63583,14 +64038,14 @@ impl App {
                                             ui.label(
                                                 RichText::new(label)
                                                     .strong()
-                                                    .color(TEXT_MUTED)
+                                                    .color(theme_text_muted())
                                                     .size(11.0),
                                             );
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(value)
                                                         .monospace()
-                                                        .color(TEXT)
+                                                        .color(theme_text())
                                                         .size(11.5),
                                                 )
                                                 .wrap(),
@@ -63602,12 +64057,12 @@ impl App {
                     }
                     HelpTab::DebuggingInfo => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Log lines:").color(TEXT_DIM));
+                            ui.label(RichText::new("Log lines:").color(theme_text_dim()));
                             ui.add(
                                 egui::DragValue::new(&mut self.help_debug_lines)
                                     .range(HELP_DEBUG_LINES_MIN..=HELP_DEBUG_LINES_MAX),
                             );
-                            ui.label(RichText::new("Filter:").color(TEXT_DIM));
+                            ui.label(RichText::new("Filter:").color(theme_text_dim()));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.help_debug_filter)
                                     .hint_text("case-insensitive substring")
@@ -63624,7 +64079,7 @@ impl App {
                             {
                                 copy_debug = true;
                             }
-                            ui.label(RichText::new("Save to:").color(TEXT_DIM));
+                            ui.label(RichText::new("Save to:").color(theme_text_dim()));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.help_debug_path)
                                     .desired_width(320.0),
@@ -63650,7 +64105,7 @@ impl App {
                                 RichText::new(
                                     "The target file exists; tick Overwrite to replace it.",
                                 )
-                                .color(Color32::from_rgb(0xE8, 0xC9, 0x5A))
+                                .color(theme_warning())
                                 .size(10.5),
                             );
                         }
@@ -63662,7 +64117,7 @@ impl App {
                                     egui::Label::new(
                                         RichText::new(&debug_text)
                                             .monospace()
-                                            .color(TEXT)
+                                            .color(theme_text())
                                             .size(11.0),
                                     )
                                     .wrap(),
@@ -63676,14 +64131,14 @@ impl App {
                                 "Release notes (local, non-authoritative) — updated {}",
                                 HELP_WHATS_NEW_UPDATED
                             ))
-                            .color(TEXT_SOFT),
+                            .color(theme_text_soft()),
                         );
                         ui.label(
                             RichText::new(
                                 "These notes ship with the desktop build. There is no network \
                                  update feed, no release-notes service and no version check.",
                             )
-                            .color(TEXT_DIM)
+                            .color(theme_text_dim())
                             .size(10.5),
                         );
                         ui.separator();
@@ -63692,10 +64147,10 @@ impl App {
                             .show(ui, |ui| {
                                 for entry in HELP_WHATS_NEW_ENTRIES {
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new("•").color(ACCENT));
+                                        ui.label(RichText::new("•").color(theme_accent()));
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(*entry).color(TEXT).size(12.0),
+                                                RichText::new(*entry).color(theme_text()).size(12.0),
                                             )
                                             .wrap(),
                                         );
@@ -63708,9 +64163,9 @@ impl App {
                                         ui.label(
                                             RichText::new("Core-provided release notes:")
                                                 .strong()
-                                                .color(TEXT_SOFT),
+                                                .color(theme_text_soft()),
                                         );
-                                        ui.label(RichText::new(feed).monospace().color(TEXT));
+                                        ui.label(RichText::new(feed).monospace().color(theme_text()));
                                     }
                                     None => {
                                         ui.label(
@@ -63718,7 +64173,7 @@ impl App {
                                                 "Core / network feed: not available. The client \
                                                  core exposes no release-notes command or reply.",
                                             )
-                                            .color(TEXT_DIM)
+                                            .color(theme_text_dim())
                                             .size(10.5),
                                         );
                                     }
@@ -63729,7 +64184,7 @@ impl App {
                                         "The dashboard update notice remains a local placeholder; \
                                          no version information is authoritative.",
                                     )
-                                    .color(TEXT_MUTED)
+                                    .color(theme_text_muted())
                                     .size(10.0),
                                 );
                             });
@@ -63810,42 +64265,42 @@ impl App {
                     Align2::LEFT_CENTER,
                     "ForceCraft",
                     FontId::new(18.0, bold_family()),
-                    TEXT,
+                    theme_text(),
                 );
                 painter.text(
                     Pos2::new(area.left() + 116.0, area.top() + 46.0),
                     Align2::LEFT_CENTER,
                     format!("Version {}", env!("CARGO_PKG_VERSION")),
                     FontId::proportional(13.0),
-                    TEXT_SOFT,
+                    theme_text_soft(),
                 );
                 painter.text(
                     Pos2::new(area.left() + 116.0, area.top() + 66.0),
                     Align2::LEFT_CENTER,
                     "Clean-room version control tooling",
                     FontId::proportional(13.0),
-                    TEXT_SOFT,
+                    theme_text_soft(),
                 );
                 painter.line_segment(
                     [
                         Pos2::new(area.left() + 116.0, area.top() + 92.0),
                         Pos2::new(area.right() - 14.0, area.top() + 92.0),
                     ],
-                    Stroke::new(1.0_f32, HAIRLINE_DARK),
+                    Stroke::new(1.0_f32, theme_hairline_dark()),
                 );
                 painter.text(
                     Pos2::new(area.left() + 116.0, area.top() + 112.0),
                     Align2::LEFT_CENTER,
                     "© 2026 ForceCraft contributors",
                     FontId::proportional(13.0),
-                    TEXT_SOFT,
+                    theme_text_soft(),
                 );
                 painter.text(
                     Pos2::new(area.left() + 116.0, area.top() + 146.0),
                     Align2::LEFT_CENTER,
                     concat!("Rev. ForceCraft/", env!("CARGO_PKG_VERSION")),
                     FontId::proportional(13.0),
-                    TEXT_SOFT,
+                    theme_text_soft(),
                 );
             });
         self.about_open = open;
@@ -63910,7 +64365,7 @@ impl App {
                         .count();
                     ui.label(
                         RichText::new(format!("{count} archived {}", surface.section.plural().to_lowercase()))
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                     );
                     if surface.loading || busy {
                         ui.spinner();
@@ -64002,13 +64457,13 @@ impl App {
                         RichText::new(
                             "Not connected to a server; the last archived list is shown.",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 }
                 if let Some(error) = &surface.error {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Error:").strong().color(RED));
+                        ui.label(RichText::new("Error:").strong().color(theme_error()));
                         if let Some((kind, name)) = &surface.error_for {
                             ui.label(
                                 RichText::new(format!(
@@ -64016,17 +64471,17 @@ impl App {
                                     kind.label(),
                                     name
                                 ))
-                                .color(RED),
+                                .color(theme_error()),
                             );
                         }
-                        ui.label(RichText::new(error).color(RED));
+                        ui.label(RichText::new(error).color(theme_error()));
                     });
                 }
                 if let Some((kind, name)) = surface.confirm.clone() {
                     ui.add_space(4.0);
                     egui::Frame::none()
-                        .fill(BG_ALT)
-                        .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+                        .fill(theme_bg_alt())
+                        .stroke(Stroke::new(1.0_f32, theme_hairline_dark()))
                         .inner_margin(egui::Margin::same(8.0))
                         .show(ui, |ui| {
                             ui.label(format!(
@@ -64121,7 +64576,7 @@ impl App {
                                     ui.label(unloaded_date_text(&entry.date, date_display));
                                     ui.label(
                                         egui::RichText::new(&entry.description)
-                                            .color(TEXT_SOFT),
+                                            .color(theme_text_soft()),
                                     );
                                     let failed = surface
                                         .error_for
@@ -64130,7 +64585,7 @@ impl App {
                                             *kind == entry.kind && name == &entry.name
                                         });
                                     if failed {
-                                        ui.label(RichText::new("failed").color(RED))
+                                        ui.label(RichText::new("failed").color(theme_error()))
                                             .on_hover_text(
                                                 surface
                                                     .error
@@ -64163,7 +64618,7 @@ impl App {
                                 } else {
                                     "No archived objects match these filters."
                                 })
-                                .color(TEXT_SOFT),
+                                .color(theme_text_soft()),
                             );
                         }
                     });
@@ -64212,7 +64667,7 @@ impl App {
                          the Unloaded surface. Depot files, label contents and revisions are not \
                          deleted.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -64300,7 +64755,7 @@ impl App {
                         RichText::new(
                             "A filter with this name already exists; saving replaces it.",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 }
                 if !supported {
@@ -64308,7 +64763,7 @@ impl App {
                         RichText::new(
                             "This view cannot save filters yet (only the filter rows are stored).",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 }
                 ui.add_space(8.0);
@@ -64339,7 +64794,7 @@ impl App {
                         Some(name) => format!("Last applied for {tab_label}: {name}"),
                         None => format!("No saved filter has been applied for {tab_label} yet."),
                     })
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.checkbox(&mut dialog.all_views, "Show filters for all views");
                 ui.separator();
@@ -64367,7 +64822,7 @@ impl App {
                                         dialog.delete_confirm = None;
                                     }
                                     ui.label(
-                                        RichText::new(description).color(TEXT_DIM),
+                                        RichText::new(description).color(theme_text_dim()),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -64460,7 +64915,7 @@ impl App {
                     });
                 } else {
                     ui.label(
-                        RichText::new("Select a filter above to rename it.").color(TEXT_DIM),
+                        RichText::new("Select a filter above to rename it.").color(theme_text_dim()),
                     );
                 }
                 ui.separator();
@@ -64490,7 +64945,7 @@ impl App {
                         RichText::new(
                             "Jobs use the Job Views selector and builder; these saved filters do not cover Jobs.",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 }
                 if !builtins.is_empty() {
@@ -64509,7 +64964,7 @@ impl App {
             }
             if let Some(message) = &dialog.message {
                 ui.separator();
-                ui.label(RichText::new(message).color(ACCENT));
+                ui.label(RichText::new(message).color(theme_accent()));
             }
             if !save_mode && ui.button("Close").clicked() {
                 close = true;
@@ -64569,7 +65024,7 @@ impl App {
                                 RichText::new(
                                     "This view is the active Pending bridge; deleting it also clears that filter.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                     }
@@ -64606,7 +65061,7 @@ impl App {
                             RichText::new(
                                 "Each row is a condition. Rows are ANDed; leave none to match every job.",
                             )
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                         ui.add_space(4.0);
                         let mut remove_row = None;
@@ -64655,7 +65110,7 @@ impl App {
                                         }
                                     });
                                 if op == JobViewOp::NotEmpty {
-                                    ui.label(RichText::new("(no value)").color(TEXT_DIM));
+                                    ui.label(RichText::new("(no value)").color(theme_text_dim()));
                                 } else {
                                     ui.add(
                                         egui::TextEdit::singleline(
@@ -64685,8 +65140,8 @@ impl App {
                         ui.add_space(6.0);
                         let query = job_view_query_text(&dialog.rows);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Query:").color(TEXT_DIM));
-                            ui.label(RichText::new(&query).monospace().color(TEXT_SOFT));
+                            ui.label(RichText::new("Query:").color(theme_text_dim()));
+                            ui.label(RichText::new(&query).monospace().color(theme_text_soft()));
                             if ui.small_button("Copy").clicked() {
                                 self.ctx.copy_text(query.clone());
                             }
@@ -64698,7 +65153,7 @@ impl App {
                                  bounds the query.",
                             )
                             .size(11.0)
-                            .color(TEXT_DIM),
+                            .color(theme_text_dim()),
                         );
                     }
                     let row_error = builder
@@ -64715,7 +65170,7 @@ impl App {
                     };
                     if let Some(error) = name_error.as_ref().or(row_error.as_ref()) {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(error).color(RED));
+                        ui.label(RichText::new(error).color(theme_error()));
                     }
                     let same_name = dialog.original.as_deref() == Some(candidate.as_str());
                     let can_commit = name_error.is_none()
@@ -64745,7 +65200,7 @@ impl App {
                                 RichText::new(
                                     "Saving applies the view to the live Jobs list.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                     });
@@ -64754,9 +65209,9 @@ impl App {
                     ui.separator();
                     ui.label(
                         RichText::new(message).color(if dialog.message_error {
-                            RED
+                            theme_error()
                         } else {
-                            ACCENT
+                            theme_accent()
                         }),
                     );
                 }
@@ -65592,11 +66047,11 @@ impl App {
                         RichText::new(
                             "Output will appear in an external terminal window.",
                         )
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                 } else {
                     ui.label(
-                        RichText::new("Output will stream into the in-app console.").color(TEXT_DIM),
+                        RichText::new("Output will stream into the in-app console.").color(theme_text_dim()),
                     );
                 }
                 ui.add_space(6.0);
@@ -65659,21 +66114,21 @@ impl App {
                                 )
                                 .as_secs_f32()
                         ))
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                     ui.horizontal(|ui| {
                         let status = if let Some(failure) = &run.failure {
-                            RichText::new(format!("Failed: {failure}")).color(RED)
+                            RichText::new(format!("Failed: {failure}")).color(theme_error())
                         } else if run.stop_requested && run.status.is_none() {
-                            RichText::new("Stopping…").color(TEXT_DIM)
+                            RichText::new("Stopping…").color(theme_text_dim())
                         } else {
                             match run.status {
-                                None => RichText::new("Running…").color(ACCENT),
-                                Some(Some(0)) => RichText::new("Completed").color(TEXT_SOFT),
+                                None => RichText::new("Running…").color(theme_accent()),
+                                Some(Some(0)) => RichText::new("Completed").color(theme_text_soft()),
                                 Some(Some(code)) => {
-                                    RichText::new(format!("Exited with status {code}")).color(RED)
+                                    RichText::new(format!("Exited with status {code}")).color(theme_error())
                                 }
-                                Some(None) => RichText::new("Finished").color(TEXT_DIM),
+                                Some(None) => RichText::new("Finished").color(theme_text_dim()),
                             }
                         };
                         ui.label(status);
@@ -65691,7 +66146,7 @@ impl App {
                                     RichText::new(&line.text)
                                         .monospace()
                                         .size(12.5)
-                                        .color(if line.error { RED } else { TEXT_SOFT }),
+                                        .color(if line.error { theme_error() } else { theme_text_soft() }),
                                 );
                             }
                         });
@@ -65713,7 +66168,7 @@ impl App {
                             close = true;
                         }
                         if running {
-                            ui.label(RichText::new("Stop the tool before closing.").color(TEXT_DIM));
+                            ui.label(RichText::new("Stop the tool before closing.").color(theme_text_dim()));
                         }
                     });
                 })
@@ -65799,11 +66254,11 @@ impl App {
                         "Tools run only when you invoke them and confirm the exact command. \
                          Arguments are passed as a process argument vector, never through a shell.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.add_space(4.0);
                 if tools.is_empty() {
-                    ui.label(RichText::new("No custom tools are defined.").color(TEXT_DIM));
+                    ui.label(RichText::new("No custom tools are defined.").color(theme_text_dim()));
                 } else {
                     egui::ScrollArea::vertical()
                         .id_salt("custom-tools-list")
@@ -65874,7 +66329,7 @@ impl App {
                 if let Some(index) = delete_confirm {
                     if let Some(tool) = tools.get(index) {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(format!("Delete '{}'?", tool.name)).color(RED));
+                        ui.label(RichText::new(format!("Delete '{}'?", tool.name)).color(theme_error()));
                         ui.horizontal(|ui| {
                             if ui.button("Delete Tool").clicked() {
                                 delete_confirmed = true;
@@ -65894,7 +66349,7 @@ impl App {
                         ToolsIoMode::Export => "Choose a file, then press Export.",
                         ToolsIoMode::None => "Enter a file path, then Import or Export.",
                     })
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.horizontal(|ui| {
                     ui.label("File:");
@@ -65909,10 +66364,10 @@ impl App {
                     }
                 });
                 if let Some(message) = &notice {
-                    ui.label(RichText::new(message).color(ACCENT));
+                    ui.label(RichText::new(message).color(theme_accent()));
                 }
                 if let Some(message) = &io_error {
-                    ui.label(RichText::new(message).color(RED));
+                    ui.label(RichText::new(message).color(theme_error()));
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -65924,7 +66379,7 @@ impl App {
                                 .map(|terminal| terminal.program.as_str())
                                 .unwrap_or("not detected")
                         ))
-                        .color(TEXT_DIM),
+                        .color(theme_text_dim()),
                     );
                     if ui.button("Close").clicked() {
                         open = false;
@@ -66093,7 +66548,7 @@ impl App {
                                 RichText::new(
                                     "No terminal emulator was found in PATH; only the in-app console is available.",
                                 )
-                                .color(TEXT_DIM),
+                                .color(theme_text_dim()),
                             );
                         }
                     });
@@ -66125,10 +66580,10 @@ impl App {
                      %d selected folder, %D depot path, %c change number, %p workspace root, \
                      %u user, %s server. Unknown variables are rejected.",
                 )
-                .color(TEXT_DIM),
+                .color(theme_text_dim()),
             );
             if let Some(error) = &editor.error {
-                ui.label(RichText::new(error).color(RED));
+                ui.label(RichText::new(error).color(theme_error()));
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -66255,9 +66710,9 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(RichText::new("Target").strong());
                 if let Some(error) = &dialog.target_error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 } else {
-                    ui.label(RichText::new(&dialog.target.local).monospace().color(TEXT));
+                    ui.label(RichText::new(&dialog.target.local).monospace().color(theme_text()));
                     let kind = if dialog.target.is_file { "file" } else { "folder" };
                     let ext = extension
                         .as_ref()
@@ -66265,12 +66720,12 @@ impl App {
                         .unwrap_or_else(|| "no usable extension".to_string());
                     ui.label(
                         RichText::new(format!("{kind}; association key: {ext}"))
-                            .color(TEXT_DIM)
+                            .color(theme_text_dim())
                             .size(10.5),
                     );
                     ui.label(
                         RichText::new(format!("Folder for %d: {}", dialog.target.folder()))
-                            .color(TEXT_DIM)
+                            .color(theme_text_dim())
                             .size(10.5),
                     );
                 }
@@ -66291,7 +66746,7 @@ impl App {
                     }
                 });
                 if dialog.browse_note {
-                    ui.label(RichText::new(OPENWITH_BROWSE_NOTE).color(TEXT_DIM).size(10.5));
+                    ui.label(RichText::new(OPENWITH_BROWSE_NOTE).color(theme_text_dim()).size(10.5));
                 }
                 ui.add_space(4.0);
                 ui.label(RichText::new("Arguments (optional)").strong());
@@ -66305,7 +66760,7 @@ impl App {
                         "%f is the target path, %d is the target folder. Arguments are passed as \
                          an argv vector; no shell or sh -c is used.",
                     )
-                    .color(TEXT_DIM)
+                    .color(theme_text_dim())
                     .size(10.5),
                 );
                 ui.add_space(4.0);
@@ -66339,26 +66794,26 @@ impl App {
                         RichText::new(
                             "The target has no usable extension; it can be launched but not remembered.",
                         )
-                        .color(TEXT_DIM)
+                        .color(theme_text_dim())
                         .size(10.5),
                     );
                 }
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(OPENWITH_OS_ASSOC_REASON)
-                        .color(TEXT_DIM)
+                        .color(theme_text_dim())
                         .size(10.5),
                 );
                 ui.label(
                     RichText::new(OPENWITH_SINGLE_INSTANCE_REASON)
-                        .color(TEXT_DIM)
+                        .color(theme_text_dim())
                         .size(10.5),
                 );
                 if let Some(error) = &dialog.error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 if let Some(notice) = &dialog.notice {
-                    ui.label(RichText::new(notice).color(ACCENT));
+                    ui.label(RichText::new(notice).color(theme_accent()));
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -66530,12 +66985,12 @@ impl App {
                         "Remembered in-app associations. The UI stores program and argument \
                          template per extension; nothing is registered with the operating system.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.add_space(4.0);
                 if keys.is_empty() {
                     ui.label(
-                        RichText::new("No associations are remembered.").color(TEXT_DIM),
+                        RichText::new("No associations are remembered.").color(theme_text_dim()),
                     );
                 } else {
                     egui::ScrollArea::vertical()
@@ -66581,7 +67036,7 @@ impl App {
                                             association.args.as_str()
                                         }
                                     ))
-                                    .color(TEXT_DIM)
+                                    .color(theme_text_dim())
                                     .size(10.5),
                                 );
                             }
@@ -66621,10 +67076,10 @@ impl App {
                      launched with it instead of the system opener.",
                 );
                 if let Some(error) = &dialog.error {
-                    ui.label(RichText::new(error).color(RED));
+                    ui.label(RichText::new(error).color(theme_error()));
                 }
                 if let Some(notice) = &dialog.notice {
-                    ui.label(RichText::new(notice).color(ACCENT));
+                    ui.label(RichText::new(notice).color(theme_accent()));
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -66671,12 +67126,12 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(OPENWITH_OS_ASSOC_REASON)
-                        .color(TEXT_DIM)
+                        .color(theme_text_dim())
                         .size(10.5),
                 );
                 ui.label(
                     RichText::new(OPENWITH_SINGLE_INSTANCE_REASON)
-                        .color(TEXT_DIM)
+                        .color(theme_text_dim())
                         .size(10.5),
                 );
             });
@@ -66791,7 +67246,7 @@ impl App {
                         "Only a local .html or .htm file is supported. Remote http(s) URLs and \
                          other URL schemes are refused; nothing is fetched over the network.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -66803,7 +67258,7 @@ impl App {
                     );
                 });
                 if let Some(message) = &error {
-                    ui.label(RichText::new(message).color(RED));
+                    ui.label(RichText::new(message).color(theme_error()));
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -66870,7 +67325,7 @@ impl App {
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.label(RichText::new(HTML_HELP_TEXT).color(TEXT_SOFT));
+                    ui.label(RichText::new(HTML_HELP_TEXT).color(theme_text_soft()));
                 });
             });
         self.html_help_open = open;
@@ -66924,11 +67379,11 @@ impl App {
                         ),
                         HtmlDocMode::Inline => "Inline document".to_string(),
                     })
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
             });
             egui::Frame::none()
-                .fill(ACTIVITY_BG)
+                .fill(theme_activity_bg())
                 .inner_margin(egui::Margin::symmetric(6.0, 3.0))
                 .show(ui, |ui| {
                     ui.label(
@@ -66936,19 +67391,19 @@ impl App {
                             "Sandboxed subset · Scripts disabled · Scripting API unavailable · \
                              Remote content blocked",
                         )
-                        .color(TEXT_SOFT)
+                        .color(theme_text_soft())
                         .size(12.5),
                     );
                 });
             if let Some(error) = &self.html.error {
-                ui.label(RichText::new(error).color(RED));
+                ui.label(RichText::new(error).color(theme_error()));
             }
             if self.html.editing {
                 ui.label(
                     RichText::new(
                         "Editable inline document. It is rendered locally and never written to disk.",
                     )
-                    .color(TEXT_DIM),
+                    .color(theme_text_dim()),
                 );
                 let available = (ui.available_height() - 34.0).max(80.0);
                 let mut text = self.html.inline.clone();
@@ -66975,12 +67430,12 @@ impl App {
                         render = true;
                     }
                     if self.html.dirty {
-                        ui.label(RichText::new("Unrendered changes").color(ACCENT));
+                        ui.label(RichText::new("Unrendered changes").color(theme_accent()));
                     }
                 });
             } else if self.html.source.trim().is_empty() {
                 ui.add_space(10.0);
-                ui.label(RichText::new(HTML_HELP_TEXT).color(TEXT_DIM));
+                ui.label(RichText::new(HTML_HELP_TEXT).color(theme_text_dim()));
                 if ui.button("Create Sample Document").clicked() {
                     sample = true;
                 }
@@ -66988,7 +67443,7 @@ impl App {
                 let doc = self.html.doc.clone();
                 if !doc.warnings.is_empty() {
                     for warning in &doc.warnings {
-                        ui.label(RichText::new(warning).color(TEXT_DIM).size(12.0));
+                        ui.label(RichText::new(warning).color(theme_text_dim()).size(12.0));
                     }
                 }
                 let mut area = egui::ScrollArea::vertical()
@@ -67056,6 +67511,18 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Follow a desktop theme change while System is selected. The probe is
+        // throttled because the platform query can spawn a small process.
+        if self.pref_theme == ThemePreference::System
+            && self.theme_probe_at.elapsed() >= Duration::from_secs(2)
+        {
+            self.theme_probe_at = Instant::now();
+            let kind = detect_system_theme().unwrap_or(ThemeKind::Dark);
+            if kind != active_theme() {
+                set_active_theme(kind);
+                configure_style(ctx);
+            }
+        }
         if self.refresh_status_after_sync && self.busy.is_none() && self.queued.is_empty() {
             self.refresh_status_after_sync = false;
             self.tree_dirty = true;
@@ -67722,36 +68189,39 @@ fn install_fonts(ctx: &egui::Context) {
 }
 
 fn configure_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = TOOLTIP_BG;
-    visuals.extreme_bg_color = FIELD_BG;
-    visuals.faint_bg_color = BG_ALT;
-    visuals.selection.bg_fill = SELECTION;
-    visuals.selection.stroke = Stroke::new(1.0_f32, SELECTION_LINE);
-    visuals.hyperlink_color = ACCENT;
-    visuals.override_text_color = Some(TEXT_SOFT);
+    let mut visuals = match active_theme() {
+        ThemeKind::Light => egui::Visuals::light(),
+        ThemeKind::Dark => egui::Visuals::dark(),
+    };
+    visuals.panel_fill = theme_bg();
+    visuals.window_fill = theme_tooltip_bg();
+    visuals.extreme_bg_color = theme_field_bg();
+    visuals.faint_bg_color = theme_bg_alt();
+    visuals.selection.bg_fill = theme_selection();
+    visuals.selection.stroke = Stroke::new(1.0_f32, theme_selection_line());
+    visuals.hyperlink_color = theme_accent();
+    visuals.override_text_color = Some(theme_text_soft());
     visuals.window_rounding = egui::Rounding::ZERO;
-    visuals.window_stroke = Stroke::new(1.0_f32, HAIRLINE_DARK);
+    visuals.window_stroke = Stroke::new(1.0_f32, theme_hairline_dark());
     visuals.menu_rounding = egui::Rounding::ZERO;
-    visuals.widgets.noninteractive.bg_fill = BG;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SOFT);
-    visuals.widgets.inactive.bg_fill = DIVIDER;
-    visuals.widgets.inactive.weak_bg_fill = DIVIDER;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, FIELD_BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_SOFT);
-    visuals.widgets.hovered.bg_fill = HOVER;
-    visuals.widgets.hovered.weak_bg_fill = HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, DIVIDER);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    visuals.widgets.active.bg_fill = BG_PRESSED;
-    visuals.widgets.active.weak_bg_fill = BG_PRESSED;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, DIVIDER);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    visuals.widgets.open.bg_fill = BG_POPUP;
-    visuals.widgets.open.weak_bg_fill = BG_POPUP;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, FIELD_BORDER);
+    visuals.widgets.noninteractive.bg_fill = theme_bg();
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, theme_hairline());
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, theme_text_soft());
+    visuals.widgets.inactive.bg_fill = theme_divider();
+    visuals.widgets.inactive.weak_bg_fill = theme_divider();
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, theme_field_border());
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, theme_text_soft());
+    visuals.widgets.hovered.bg_fill = theme_hover();
+    visuals.widgets.hovered.weak_bg_fill = theme_hover();
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, theme_divider());
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, theme_text());
+    visuals.widgets.active.bg_fill = theme_bg_pressed();
+    visuals.widgets.active.weak_bg_fill = theme_bg_pressed();
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, theme_divider());
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, theme_text());
+    visuals.widgets.open.bg_fill = theme_bg_popup();
+    visuals.widgets.open.weak_bg_fill = theme_bg_popup();
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, theme_field_border());
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
@@ -67803,19 +68273,19 @@ fn ctx(ui: &egui::Ui) -> &egui::Context {
 
 fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::window(&ctx.style())
-        .fill(BG)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+        .fill(theme_bg())
+        .stroke(Stroke::new(1.0_f32, theme_hairline_dark()))
         .inner_margin(egui::Margin::same(10.0))
         .rounding(egui::Rounding::ZERO)
 }
 
 fn dashboard_metric_color(state: DashState) -> Color32 {
     match state {
-        DashState::Idle => TEXT_DIM,
-        DashState::Loading => ACCENT,
-        DashState::Ready => TEXT,
-        DashState::Error => RED,
-        DashState::Unsupported => TEXT_MUTED,
+        DashState::Idle => theme_text_dim(),
+        DashState::Loading => theme_accent(),
+        DashState::Ready => theme_text(),
+        DashState::Error => theme_error(),
+        DashState::Unsupported => theme_text_muted(),
     }
 }
 
@@ -67846,18 +68316,18 @@ fn paint_dashboard_tile(
     );
     let painter = ui.painter();
     let fill = if clickable && response.hovered() {
-        HOVER
+        theme_hover()
     } else {
-        BG_ALT
+        theme_bg_alt()
     };
     painter.rect_filled(rect, 2.0, fill);
-    painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, theme_hairline_dark()));
     painter.text(
         Pos2::new(rect.left() + 8.0, rect.top() + 10.0),
         Align2::LEFT_CENTER,
         truncate_text(ui.ctx(), widget.title(), 10.5, rect.width() - 16.0),
         FontId::new(10.5, bold_family()),
-        TEXT_DIM,
+        theme_text_dim(),
     );
     painter.text(
         Pos2::new(rect.left() + 9.0, rect.top() + 29.0),
@@ -67888,7 +68358,7 @@ fn paint_dashboard_tile(
 fn paint_table_header(painter: &egui::Painter, rect: Rect) {    painter.rect_filled(
         Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)),
         0.0,
-        HEADER_LINE_TOP,
+        theme_header_line_top(),
     );
     let gradient = Rect::from_min_max(
         Pos2::new(rect.left(), rect.top() + 2.0),
@@ -67900,16 +68370,16 @@ fn paint_table_header(painter: &egui::Painter, rect: Rect) {    painter.rect_fil
         let color = if t < 0.5 {
             let u = t * 2.0;
             Color32::from_rgb(
-                (HEADER_TOP.r() as f32 * (1.0 - u) + HEADER_MID.r() as f32 * u) as u8,
-                (HEADER_TOP.g() as f32 * (1.0 - u) + HEADER_MID.g() as f32 * u) as u8,
-                (HEADER_TOP.b() as f32 * (1.0 - u) + HEADER_MID.b() as f32 * u) as u8,
+                (theme_header_top().r() as f32 * (1.0 - u) + theme_header_mid().r() as f32 * u) as u8,
+                (theme_header_top().g() as f32 * (1.0 - u) + theme_header_mid().g() as f32 * u) as u8,
+                (theme_header_top().b() as f32 * (1.0 - u) + theme_header_mid().b() as f32 * u) as u8,
             )
         } else {
             let u = (t - 0.5) * 2.0;
             Color32::from_rgb(
-                (HEADER_MID.r() as f32 * (1.0 - u) + HEADER_BOTTOM.r() as f32 * u) as u8,
-                (HEADER_MID.g() as f32 * (1.0 - u) + HEADER_BOTTOM.g() as f32 * u) as u8,
-                (HEADER_MID.b() as f32 * (1.0 - u) + HEADER_BOTTOM.b() as f32 * u) as u8,
+                (theme_header_mid().r() as f32 * (1.0 - u) + theme_header_bottom().r() as f32 * u) as u8,
+                (theme_header_mid().g() as f32 * (1.0 - u) + theme_header_bottom().g() as f32 * u) as u8,
+                (theme_header_mid().b() as f32 * (1.0 - u) + theme_header_bottom().b() as f32 * u) as u8,
             )
         };
         let step_rect = Rect::from_min_max(
@@ -67930,7 +68400,7 @@ fn paint_table_header(painter: &egui::Painter, rect: Rect) {    painter.rect_fil
             Vec2::new(rect.width(), 1.0),
         ),
         0.0,
-        HEADER_LINE_BOTTOM,
+        theme_header_line_bottom(),
     );
 }
 
@@ -68010,7 +68480,7 @@ fn paint_diff_combined(ui: &mut egui::Ui, row: &DiffRow, row_height: f32) {
     painter.rect_filled(
         Rect::from_min_size(rect.min, Vec2::new(gutter, row_height)),
         0.0,
-        DIFF_GUTTER,
+        theme_diff_gutter(),
     );
     let font = FontId::monospace(12.0);
     let left = row.left_no.map(|value| value.to_string()).unwrap_or_default();
@@ -68020,14 +68490,14 @@ fn paint_diff_combined(ui: &mut egui::Ui, row: &DiffRow, row_height: f32) {
         Align2::RIGHT_CENTER,
         left,
         font.clone(),
-        TEXT_MUTED,
+        theme_text_muted(),
     );
     painter.text(
         Pos2::new(rect.left() + 96.0, rect.center().y),
         Align2::RIGHT_CENTER,
         right,
         font.clone(),
-        TEXT_MUTED,
+        theme_text_muted(),
     );
     let marker = match row.kind {
         DiffLineKind::Add => "+",
@@ -68055,13 +68525,13 @@ fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
     if row.kind == DiffLineKind::Hunk {
-        painter.rect_filled(rect, 0.0, DIFF_HUNK_BG);
+        painter.rect_filled(rect, 0.0, theme_diff_hunk_bg());
         painter.text(
             Pos2::new(rect.left() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             diff_display_text(row),
             FontId::monospace(12.0),
-            TEXT_DIM,
+            theme_text_dim(),
         );
         return;
     }
@@ -68078,18 +68548,18 @@ fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32
         left_rect,
         0.0,
         if row.kind == DiffLineKind::Remove {
-            DIFF_REMOVE_BG
+            theme_diff_remove_bg()
         } else {
-            BG
+            theme_bg()
         },
     );
     painter.rect_filled(
         right_rect,
         0.0,
         if row.kind == DiffLineKind::Add {
-            DIFF_ADD_BG
+            theme_diff_add_bg()
         } else {
-            BG_ALT
+            theme_bg_alt()
         },
     );
     painter.line_segment(
@@ -68097,7 +68567,7 @@ fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32
             Pos2::new(divider_x, rect.top()),
             Pos2::new(divider_x, rect.bottom()),
         ],
-        Stroke::new(1.0_f32, HAIRLINE),
+        Stroke::new(1.0_f32, theme_hairline()),
     );
 
     let font = FontId::monospace(12.0);
@@ -68119,14 +68589,14 @@ fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32
                 Vec2::new(52.0, row_height),
             ),
             0.0,
-            DIFF_GUTTER,
+            theme_diff_gutter(),
         );
         painter.text(
             Pos2::new(left_rect.left() + 44.0, left_rect.center().y),
             Align2::RIGHT_CENTER,
             number.to_string(),
             font.clone(),
-            TEXT_MUTED,
+            theme_text_muted(),
         );
         painter.text(
             Pos2::new(left_rect.left() + 56.0, left_rect.center().y),
@@ -68134,7 +68604,7 @@ fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32
             if row.kind == DiffLineKind::Remove { "-" } else { " " },
             font.clone(),
             if row.kind == DiffLineKind::Remove {
-                DIFF_REMOVE
+                theme_diff_remove()
             } else {
                 foreground_for_side(row.kind)
             },
@@ -68162,14 +68632,14 @@ fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32
                 Vec2::new(52.0, row_height),
             ),
             0.0,
-            DIFF_GUTTER,
+            theme_diff_gutter(),
         );
         painter.text(
             Pos2::new(gutter_left + 44.0, right_rect.center().y),
             Align2::RIGHT_CENTER,
             number.to_string(),
             font.clone(),
-            TEXT_MUTED,
+            theme_text_muted(),
         );
         painter.text(
             Pos2::new(gutter_left + 56.0, right_rect.center().y),
@@ -68177,7 +68647,7 @@ fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32
             if row.kind == DiffLineKind::Add { "+" } else { " " },
             font.clone(),
             if row.kind == DiffLineKind::Add {
-                DIFF_ADD
+                theme_diff_add()
             } else {
                 foreground_for_side(row.kind)
             },
@@ -68200,18 +68670,18 @@ fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32
 
 fn diff_row_colors(kind: DiffLineKind) -> (Color32, Color32) {
     match kind {
-        DiffLineKind::Add => (DIFF_ADD_BG, DIFF_ADD),
-        DiffLineKind::Remove => (DIFF_REMOVE_BG, DIFF_REMOVE),
-        DiffLineKind::Hunk => (DIFF_HUNK_BG, TEXT_DIM),
-        DiffLineKind::Context => (BG, TEXT_SOFT),
+        DiffLineKind::Add => (theme_diff_add_bg(), theme_diff_add()),
+        DiffLineKind::Remove => (theme_diff_remove_bg(), theme_diff_remove()),
+        DiffLineKind::Hunk => (theme_diff_hunk_bg(), theme_text_dim()),
+        DiffLineKind::Context => (theme_bg(), theme_text_soft()),
     }
 }
 
 fn foreground_for_side(kind: DiffLineKind) -> Color32 {
     match kind {
-        DiffLineKind::Add => DIFF_ADD,
-        DiffLineKind::Remove => DIFF_REMOVE,
-        _ => TEXT_SOFT,
+        DiffLineKind::Add => theme_diff_add(),
+        DiffLineKind::Remove => theme_diff_remove(),
+        _ => theme_text_soft(),
     }
 }
 
@@ -68242,14 +68712,14 @@ fn draw_disclosure(ui: &egui::Ui, center: Pos2, expanded: bool, color: Color32) 
 
 fn paint_button(ui: &mut egui::Ui, rect: Rect, label: &str, enabled: bool, hovered: bool) {
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, if hovered && enabled { HOVER } else { BG_ALT });
-    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+    painter.rect_filled(rect, 0.0, if hovered && enabled { theme_hover() } else { theme_bg_alt() });
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(13.0),
-        if enabled { TEXT_SOFT } else { TEXT_DISABLED },
+        if enabled { theme_text_soft() } else { theme_text_disabled() },
     );
 }
 
@@ -68288,11 +68758,11 @@ fn checkbox(ui: &mut egui::Ui, rect: Rect, checked: bool, label: &str) -> bool {
         Pos2::new(rect.left() + 8.0, rect.center().y),
         Vec2::splat(13.0),
     );
-    painter.rect_filled(box_rect, 0.0, BG_ALT);
-    painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0x6A, 0x6B, 0x6D)));
+    painter.rect_filled(box_rect, 0.0, theme_bg_alt());
+    painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, theme_hairline()));
     if checked {
         for (start, end) in check_mark_segments(box_rect) {
-            painter.line_segment([start, end], Stroke::new(1.6_f32, TEXT_SOFT));
+            painter.line_segment([start, end], Stroke::new(1.6_f32, theme_text_soft()));
         }
     }
     painter.text(
@@ -68300,7 +68770,7 @@ fn checkbox(ui: &mut egui::Ui, rect: Rect, checked: bool, label: &str) -> bool {
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
-        TEXT_SOFT,
+        theme_text_soft(),
     );
     let response = ui.interact(
         Rect::from_min_size(rect.min, Vec2::new(rect.width(), rect.height().max(17.0))),
@@ -68308,7 +68778,7 @@ fn checkbox(ui: &mut egui::Ui, rect: Rect, checked: bool, label: &str) -> bool {
         Sense::click(),
     );
     if response.hovered() {
-        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, TEXT_DIM));
+        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, theme_text_dim()));
     }
     response.clicked()
 }
@@ -78438,5 +78908,187 @@ mod instance_socket_tests {
             !notify_existing_instance(&path),
             "no listener must not report an existing instance"
         );
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    /// Serializes the two tests that swap the process-wide active palette.
+    static THEME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn channel_luminance(value: u8) -> f32 {
+        let channel = value as f32 / 255.0;
+        if channel <= 0.040_45 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let a = 0.2126 * channel_luminance(a.r())
+            + 0.7152 * channel_luminance(a.g())
+            + 0.0722 * channel_luminance(a.b());
+        let b = 0.2126 * channel_luminance(b.r())
+            + 0.7152 * channel_luminance(b.g())
+            + 0.0722 * channel_luminance(b.b());
+        let (light, dark) = if a > b { (a, b) } else { (b, a) };
+        (light + 0.05) / (dark + 0.05)
+    }
+
+    #[test]
+    fn default_preference_keeps_the_historical_dark_palette() {
+        assert_eq!(ThemePreference::default(), ThemePreference::Dark);
+        assert_eq!(palette_for(ThemeKind::Dark).bg, Color32::from_rgb(0x33, 0x33, 0x34));
+        assert_eq!(palette_for(ThemeKind::Dark).text, Color32::from_rgb(0xD1, 0xD3, 0xD6));
+    }
+
+    #[test]
+    fn preference_keys_round_trip_and_reject_unknown_values() {
+        for preference in ThemePreference::ALL {
+            assert_eq!(ThemePreference::from_key(preference.key()), Some(preference));
+        }
+        assert_eq!(
+            ThemePreference::from_key("  AUTO "),
+            Some(ThemePreference::System)
+        );
+        assert_eq!(ThemePreference::from_key("sepia"), None);
+        assert_eq!(ThemePreference::from_key(""), None);
+    }
+
+    #[test]
+    fn light_palette_is_readable_and_distinct_from_dark() {
+        let light = palette_for(ThemeKind::Light);
+        let dark = palette_for(ThemeKind::Dark);
+        assert_ne!(light.bg, dark.bg);
+        assert_ne!(light.text, dark.text);
+        assert!(
+            contrast(light.text, light.bg) >= 7.0,
+            "light body text must clear AAA contrast on the pale panel"
+        );
+        assert!(
+            contrast(light.text_dim, light.bg) >= 4.5,
+            "muted light text must still clear AA contrast"
+        );
+        assert!(
+            contrast(light.accent, light.bg) >= 4.5,
+            "the light accent must stay readable"
+        );
+        assert!(
+            contrast(light.error, light.bg) >= 4.5,
+            "the light error colour must stay readable"
+        );
+        assert!(
+            contrast(light.warning, light.bg) >= 4.0,
+            "the light warning colour must stay readable"
+        );
+        assert!(
+            contrast(dark.text, dark.bg) >= 7.0,
+            "the historical dark palette remains readable"
+        );
+    }
+
+    #[test]
+    fn runtime_selection_repaints_with_the_chosen_palette() {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous = active_theme();
+        let ctx = egui::Context::default();
+
+        set_active_theme(ThemeKind::Light);
+        configure_style(&ctx);
+        assert_eq!(active_theme(), ThemeKind::Light);
+        assert_eq!(theme_bg(), palette_for(ThemeKind::Light).bg);
+        assert_eq!(
+            ctx.style().visuals.panel_fill,
+            palette_for(ThemeKind::Light).bg,
+            "the egui visuals follow the active palette without a restart"
+        );
+
+        set_active_theme(ThemeKind::Dark);
+        configure_style(&ctx);
+        assert_eq!(theme_bg(), palette_for(ThemeKind::Dark).bg);
+        assert_eq!(ctx.style().visuals.panel_fill, palette_for(ThemeKind::Dark).bg);
+        set_active_theme(previous);
+    }
+
+    #[test]
+    fn system_mode_uses_a_detected_value_and_falls_back_to_dark() {
+        assert_eq!(
+            resolve_theme_from(ThemePreference::System, None),
+            ThemeKind::Dark,
+            "an undetectable platform preference falls back to dark"
+        );
+        assert_eq!(
+            resolve_theme_from(ThemePreference::System, Some(ThemeKind::Light)),
+            ThemeKind::Light
+        );
+        assert_eq!(
+            resolve_theme_from(ThemePreference::System, Some(ThemeKind::Dark)),
+            ThemeKind::Dark
+        );
+        assert_eq!(
+            resolve_theme_from(ThemePreference::Light, Some(ThemeKind::Dark)),
+            ThemeKind::Light,
+            "an explicit Light choice ignores the platform"
+        );
+    }
+
+    #[test]
+    fn platform_theme_parsers_are_conservative() {
+        assert_eq!(parse_gtk_theme("Adwaita:dark"), Some(ThemeKind::Dark));
+        assert_eq!(parse_gtk_theme("Adwaita:light"), Some(ThemeKind::Light));
+        assert_eq!(parse_gtk_theme("Adwaita"), None);
+
+        assert_eq!(parse_colorfgbg("15;0"), Some(ThemeKind::Dark));
+        assert_eq!(parse_colorfgbg("0;15"), Some(ThemeKind::Light));
+        assert_eq!(parse_colorfgbg("0;7"), Some(ThemeKind::Light));
+        assert_eq!(parse_colorfgbg("0;8"), Some(ThemeKind::Dark));
+        assert_eq!(parse_colorfgbg("garbage"), None);
+
+        let windows = "HKEY_CURRENT_USER\r\n    AppsUseLightTheme    REG_DWORD    0x1\r\n";
+        assert_eq!(parse_apps_use_light(windows), Some(ThemeKind::Light));
+        let windows = "    AppsUseLightTheme    REG_DWORD    0x0\r\n";
+        assert_eq!(parse_apps_use_light(windows), Some(ThemeKind::Dark));
+        assert_eq!(parse_apps_use_light("something else"), None);
+
+        assert_eq!(
+            parse_gsettings_color_scheme("'prefer-dark'\n"),
+            Some(ThemeKind::Dark)
+        );
+        assert_eq!(
+            parse_gsettings_color_scheme("'prefer-light'\n"),
+            Some(ThemeKind::Light)
+        );
+        assert_eq!(parse_gsettings_color_scheme("'default'\n"), None);
+    }
+
+    #[test]
+    fn theme_preference_is_written_and_restored_through_the_settings_file() {
+        let path = std::env::temp_dir().join(format!(
+            "forcecraft-gui-theme-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let mut values = std::collections::HashMap::new();
+        values.insert(
+            "ui.display.theme".to_string(),
+            ThemePreference::Light.key().to_string(),
+        );
+        save_settings_to(&path, &values).expect("write theme setting");
+        let loaded = load_settings_from(&path);
+        assert_eq!(
+            loaded
+                .get("ui.display.theme")
+                .and_then(|value| ThemePreference::from_key(value)),
+            Some(ThemePreference::Light)
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
