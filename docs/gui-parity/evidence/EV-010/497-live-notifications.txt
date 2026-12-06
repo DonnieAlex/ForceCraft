@@ -1,0 +1,187 @@
+Notification surface live check
+Date: 2026-12-06
+Task: #283 / P1-17, issue branch issue/283-gui-notifications
+
+Build and environment
+---------------------
+Base commit: c94212b (origin/master), worktree ../fc-wt-283.
+GUI: target/debug/forcecraft-gui, debug build from this tree,
+     SHA-256 30f7f654fa3f99d56f68d98e108d90b8983791280720f9585d1a2ba2a26f02eb.
+Server: target/debug/forcecraft, same tree,
+     SHA-256 e01919f1909d266cccfdd97afb01fd55fe03b5659678f4d83d0c6fdf331d5495.
+Client: target/debug/fcc, same tree,
+     SHA-256 665bdb0f5c7eaa7c96355a79954ae1a3efb714fa24c9abdabae207c17333761f.
+Server: FORCECRAFT_PORT=18883, FORCECRAFT_BIND=127.0.0.1,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-283/server, FORCECRAFT_SUPERUSER=tester,
+        FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP=1.
+Workspace: accept-ws, user tester, root /tmp/opencode/fc-283/ws,
+        view //depot/... //accept-ws/....
+Settings: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-283/gui.conf and a private
+        FORCECRAFT_GUI_SOCKET. No production server, real workspace or user
+        settings file was touched.
+Window:   X11 backend on the session Xwayland display, 1600x977, activated and
+        raised before each click. A private kwin_wayland virtual output was
+        started first, but its Xwayland did not deliver XTest fake button or
+        key events to any X client (only XWarpPointer moved the X pointer), so
+        the run used the display where XTest is functional. Input was injected
+        with XTest; frames were read from the live window with XGetImage and
+        stored as PNG. No frame was composed, recreated or edited.
+
+Seed
+----
+Change 1 "Initial import for notification check" added and submitted
+//depot/src/hello.txt, //depot/docs/readme.md and //depot/src/util.rs; the
+workspace held the three matching files. An untracked scratch.txt was created
+during the run for the destructive-confirmation check. Notification sources
+were driven only through real product paths:
+  info     Connection > Log Off, then Connection > Reconnect
+  warning  Connection > Reconnect with the server field cleared
+  error    timed/manual refresh against an invalid server address, then the
+           server process stopped and Refresh pressed repeatedly
+
+Observed results
+----------------
+488  The Notification Center opened from the status-bar badge on a fresh
+     connection. It held the one locally generated update notice, marked
+     read, with 0 unread; the filter row read All (1), Info (1), Warning (0),
+     Error (0). The body states that no update service is configured and that
+     no server was contacted. "Other sources" lists What's New (local) and a
+     disabled Message of the Day with the reason that the core exposes no MOTD
+     command.
+
+489  Dismiss All removed that persistent notice and wrote the per-connection
+     store. After killing the GUI and relaunching with
+     FORCECRAFT_GUI_DIALOG=notifications, the centre opened with 0
+     notifications, 0 unread, every filter counter at 0, the explicit message
+     "No notifications. Connection events, command errors and local notices
+     appear here.", a disabled Dismiss All/Copy Details and badge 0. The
+     update notice did not return, so the dismissal survived the restart; the
+     settings line at that point was
+     ui.notifications.v1.tester%20%40%20127.0.0.1:18883%20/%20accept-ws=d=update-check-placeholder;r=
+
+490  Individual dismissal and aggregation. With the server stopped, three
+     Refresh presses produced three command-error notifications that
+     aggregated per command family: user-files x4, user-have x3 and
+     user-opened x8, plus connection-lost x13. Clicking Dismiss on the first
+     error row removed exactly that row: the header dropped from 8
+     notifications/8 unread to 7/7, Error went from 4 to 3 and the status-bar
+     badge changed from 8 to 7. The remaining rows and their xN counters were
+     untouched.
+
+491  Informational stacking. Log Off, Reconnect attempt and Reconnected
+     produced three separate info notifications with distinct ids and their
+     own age, unread marker, body and Connection... action; the header read
+     "3 notification(s) - 3 unread", Info (3), and the badge was blue 3.
+
+492  Warning. Clearing the server field and choosing Connection > Reconnect
+     did not start a command; it produced the session warning "Reconnect not
+     started - The connection fields are invalid: Server address is required."
+     in the centre and as the top-right non-modal banner (Warning, Open,
+     Dismiss). The badge turned amber and counted the warning with the three
+     info rows. No command was sent and the existing connection stayed up.
+
+493  Error filter. Errors on the invalid server address were recorded per
+     command family: "Command error: fcc user-files" and "Command error: fcc
+     user-opened", each carrying the exact core message and a Show Errors
+     action. Selecting the Error filter showed exactly those rows with
+     Error (2), while Warnings and Info stayed outside the filtered list.
+
+494  Error banner. A later refresh failure surfaced the top-right banner with
+     a red Error border, the newest error title/body and Open/Dismiss controls,
+     over the unchanged Files view. The banner is anchored at the top right
+     and does not take focus or block the shell; the status-bar badge stayed
+     at the unread count.
+
+495  Required confirmation. With an unread error banner still eligible (badge
+     6), scratch.txt was selected in the Workspace tree and Delete Local File
+     was chosen from its context menu. The "Delete Local File - Delete this
+     untracked local file? /tmp/opencode/fc-283/ws/scratch.txt" confirmation
+     stayed complete and clickable, and no notification or banner was painted
+     over it: the banner is suppressed while any modal surface is open. Cancel
+     kept the file on disk.
+
+496  Many notifications and a long-running condition. While automatic
+     reconnect kept retrying a stopped server, the centre held 8 notifications
+     (All 8, Info 3, Warning 1, Error 4) with per-family x4, x3 and x8
+     aggregation and connection-lost x13, in a scrolling list. The list, the
+     filter row, the badge and the Dismiss/Dismiss All controls stayed
+     responsive during the retry loop; no refresh or notification blocked the
+     other.
+
+History and clear
+-----------------
+Dismiss All cleared every row (0 notifications, badge 0, explicit empty text)
+while the Errors window kept its recorded history: the status-bar error badge
+remained 15 and the dashboard tiles still reported the failure states. The
+help:notification-clear-errors-retained.png frame records that split between
+the dismissible notification list and the retained error log. Dismiss All
+honours the documented behaviour that it also clears rows hidden by the active
+severity filter; the tooltip states this.
+
+Non-blocking startup
+--------------------
+The update notice is seeded read, so a fresh launch shows no banner and no
+unread badge. The relaunch in 489 reached the live Files view and ran its
+normal user-info/user-files/user-opened queries before the capture; the
+notification centre was only opened by the acceptance hook. No notification
+was ever a startup-blocking modal. The banner is also skipped while a modal is
+open (495).
+
+Defects and code changes
+------------------------
+No product defect required a code change. Informational, warning and error
+sources, aggregation, dismissal, read state, persistent dismissal, filtering,
+the empty state, the non-modal banner and the modal-suppression rule all
+behaved as documented.
+
+Residual notes
+--------------
+- [PENDING] Message of the Day stays explicitly unavailable: the client core
+  exposes no MOTD command, so no server text exists to show. It is disabled
+  with that reason rather than fabricated (488).
+- [PENDING] What's New is local, non-authoritative release notes; there is no
+  server release-note or update feed, and update checking stays the P2-10
+  blocked placeholder.
+- The 60-item notification cap was not reached live; the run produced 8
+  distinct/aggregated rows, which is the practical maximum from the available
+  real sources in one session. The cap and its trimming are covered by the
+  source bounds rather than by this live run.
+- Read-state persistence is only defined for persistent notices; session
+  notifications (info/warning/error from connection and command events) are
+  intentionally not restored after a restart, as 489 shows.
+- The disposable server, workspace and settings file remain under
+  /tmp/opencode/fc-283 for inspection only.
+
+Artifacts
+---------
+488-gui-notification-center-seeded.png
+489-gui-notification-center-empty-after-relaunch.png
+490-gui-notification-dismiss-aggregation.png
+491-gui-notification-info-stack.png
+492-gui-notification-warning-banner.png
+493-gui-notification-error-filter.png
+494-gui-notification-error-banner.png
+495-gui-notification-confirmation-unobstructed.png
+496-gui-notification-many-unread.png
+497-live-notifications.txt
+notification-clear-errors-retained.png (support frame)
+
+Checks
+------
+scripts/check-original-prose.sh: original-prose: ok.
+No product file changed, so cargo test -p forcecraft-gui was not required.
+
+scripts/check-evidence-index.sh on this branch reports only the reserved gap
+428-487. Those sixty numbers belong to the parallel GUI PRs #277-#282, whose
+branches hold exactly those blocks:
+  428-437 issue/277-gui-print-export
+  438-447 issue/278-gui-dashboard
+  448-457 issue/279-gui-stream-graph
+  458-467 issue/280-gui-find-file
+  468-477 issue/281-gui-history
+  478-487 issue/282-gui-workspace-tree
+This branch adds 488-497. To confirm that its own block is contiguous and
+indexed, the same check was run against a temporary copy of EV-010 that also
+contained empty stand-ins for 428-487: "evidence-index: ok: 497 numbered
+files, contiguous 1..497, all indexed". The gap therefore closes when the
+parallel blocks land; no file was renumbered or fabricated in the branch.
