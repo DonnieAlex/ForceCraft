@@ -1357,3 +1357,27 @@ the dialog repeated a stale "single-instance not implemented" claim.
 | [`565-xdg-open-fallback.txt`](565-xdg-open-fallback.txt) | P2-12 | System-opener dispatch log: Open sends the local file `/tmp/opencode/fc-295/ws/docs/readme.md`; Show In > File Browser sends the folder `/tmp/opencode/fc-295/ws/docs`; no shell is involved. |
 | [`566-single-instance.txt`](566-single-instance.txt) | P2-12 | Second launch exits 0 in 2-3 ms with one process/window; stale socket is replaced by a 0600 Unix socket and a new window; a competing focused window keeps focus and ForceCraft gets `_NET_WM_STATE_DEMANDS_ATTENTION`; a CLI path is ignored. |
 | [`567-live-os-integration.txt`](567-live-os-integration.txt) | P2-12 | Environment, build hashes, seed, launch argv/cwd, association settings, the three fixes and their four tests, checks, [PENDING] OS registration/path forwarding/macOS/Windows items and residual limits. |
+
+## Theme live check — Light/Dark/System (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:17993 served a two-file workspace.
+The live debug GUI opened Preferences → Display, switched the application
+colour scheme through the combo without restarting, watched the persisted
+`ui.display.theme` value change with each choice, and was closed and relaunched
+to confirm the last choice survived. System mode was also started with
+`GTK_THEME=Adwaita:light` and `:dark`; on a host with no detectable platform
+signal it painted the documented Dark fallback.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`588-gui-theme-dark-main.png`](588-gui-theme-dark-main.png) | P2-7 | Historical Dark palette on the live Files view: the saved default opens with the same dark panels and light ink. |
+| [`589-gui-theme-light-main.png`](589-gui-theme-light-main.png) | P2-7 | Light palette: pale panels, dark ink, dark-tinted monochrome icons and readable live rows. |
+| [`590-gui-theme-display-dark.png`](590-gui-theme-display-dark.png) | P2-7 | Display page with Dark selected. |
+| [`591-gui-theme-display-light.png`](591-gui-theme-display-light.png) | P2-7 | Display page with Light selected; the control says the change applies immediately. |
+| [`592-gui-theme-display-light-selected-live.png`](592-gui-theme-display-light-selected-live.png) | P2-7 | Same process after a live click on Light: the window repaints light, the combo reads Light and the settings file becomes `ui.display.theme=light`. |
+| [`593-gui-theme-display-dark-selected-live.png`](593-gui-theme-display-dark-selected-live.png) | P2-7 | Same process after a live click on Dark: the window repaints dark and the key becomes `dark`. |
+| [`594-gui-theme-display-system-selected-live.png`](594-gui-theme-display-system-selected-live.png) | P2-7 | Same process after a live click on System: the combo reads System and, with no platform signal, the documented Dark fallback paints; the key becomes `system`. |
+| [`595-gui-theme-system-light.png`](595-gui-theme-system-light.png) | P2-7 | System mode with `GTK_THEME=Adwaita:light` follows the detectable platform preference and paints light. |
+| [`596-gui-theme-system-dark.png`](596-gui-theme-system-dark.png) | P2-7 | System mode with `GTK_THEME=Adwaita:dark` paints dark. |
+| [`597-gui-theme-relaunch-light.png`](597-gui-theme-relaunch-light.png) | P2-7 | After the live Light choice was persisted and the window closed, a relaunch with no theme override starts light. |
+| [`live-gui-theme.txt`](live-gui-theme.txt) | P2-7 | Environment, build commit, live click sequence, settings excerpt, frames, checks, focused tests and [PENDING] icon/font/count residual. |
