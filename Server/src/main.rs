@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLoc
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod metadata;
+mod mfa;
 mod spec_help;
 mod store;
 
@@ -2448,6 +2449,11 @@ struct State {
     counters: DirtyMap<String, String>,
     #[serde(default)]
     passwords: DirtyMap<String, String>, // user name -> hashed password
+    /// Opt-in TOTP enrollment and replay state. The map stays in the meta row
+    /// with the other scalars, so an older snapshot simply has no record and
+    /// keeps the unchanged password path.
+    #[serde(default)]
+    mfa: DirtyMap<String, mfa::MfaRecord>,
     #[serde(default)]
     labels: DirtyMap<String, Vec<String>>, // label name -> depot files
     #[serde(default)]
@@ -3710,6 +3716,54 @@ fn validate_ticket_response(
     constant_time_eq(legacy.as_bytes(), response.as_bytes())
 }
 
+/// Issue a ticket and a fresh proof-of-possession challenge after the password
+/// and any MFA factor have been accepted. The caller owns persistence and audit
+/// bookkeeping; this only updates the ticket maps and writes the two frames.
+fn issue_ticket_challenge(
+    stream: &mut impl Write,
+    fseq: &mut u32,
+    state: &Arc<RwLock<State>>,
+    user: &str,
+    client: &str,
+    server_addr: &str,
+    ldap_enabled: bool,
+) -> std::io::Result<String> {
+    let ticket = random_hex(16);
+    let expires = unix_now() + TICKET_LIFETIME_SECS;
+    let challenge = random_hex(16);
+    {
+        let mut st = state.write_ok();
+        if ldap_enabled {
+            st.users
+                .entry(user.to_string())
+                .or_insert_with(|| format!("{user}@{client}"));
+        }
+        st.tickets.insert(user.to_string(), ticket.clone());
+        st.ticket_expiry.insert(user.to_string(), expires);
+        st.ticket_checks.remove(user);
+    }
+
+    let mut sp = Message::new();
+    sp.put("serverAddress", server_addr)
+        .put("data", ticket.as_str())
+        .put("user", user)
+        .put("data2", "login")
+        .put("func", "client-SetPassword");
+    send(stream, &sp)?;
+    let mut ck = Message::new();
+    ck.put("serverAddress", server_addr)
+        .put("token", challenge.as_str())
+        .put("confirm", "crypto")
+        .put("user", user)
+        .put("func", "client-Crypto");
+    send(stream, &ck)?;
+    *fseq += 1;
+    let mut fl = Message::new();
+    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+    send(stream, &fl)?;
+    Ok(challenge)
+}
+
 /// Public address advertised to clients (for reverse-proxy deployments).
 fn advertised_addr(local: &Option<std::net::SocketAddr>) -> String {
     if let Ok(v) = std::env::var("FORCECRAFT_ADVERTISE_ADDR") {
@@ -4471,6 +4525,7 @@ fn default_state() -> State {
         provisioned_users: DirtySet::new(),
         counters,
         passwords: DirtyMap::new(),
+        mfa: DirtyMap::new(),
         labels: DirtyMap::new(),
         jobs: DirtyMap::new(),
         fixes: DirtyMap::new(),
@@ -7316,6 +7371,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut conn_challenge: Option<String> = None;
     let mut login_challenge: Option<String> = None;
     let mut login_crypto_pending = false;
+    // A password was accepted but an MFA code is still required. The pending
+    // values are applied only after the challenge succeeds.
+    let mut mfa_supported = false;
+    let mut mfa_pending = false;
+    let mut mfa_pending_groups: Vec<String> = Vec::new();
+    let mut mfa_pending_ldap = false;
     let mut deferred: Vec<Message> = Vec::new();
     let mut reconcile_mode = false;
     let mut reconcile_seen: Vec<(String, String)> = Vec::new(); // local path -> status
@@ -7590,7 +7651,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             && metadata_store_reads()
             && !matches!(
                 fname.as_str(),
-                "user-login" | "user-logout" | "dm-Login" | "user-passwd"
+                "user-login" | "user-logout" | "dm-Login" | "dm-Mfa" | "user-passwd"
             )
         {
             ensure_snapshot_files(state, root);
@@ -7600,7 +7661,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
         let replica_allowed = read_only
             || matches!(
                 fname.as_str(),
-                "user-login" | "dm-Login" | "user-logout" | "crypto" | "client-Crypto"
+                "user-login" | "dm-Login" | "dm-Mfa" | "user-logout" | "crypto" | "client-Crypto"
             );
         if replica && !replica_allowed {
             send_message_line(
@@ -7649,6 +7710,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 | "crypto"
                 | "user-login"
                 | "dm-Login"
+                | "dm-Mfa"
                 | "user-info"
                 | "user-discover"
                 | "client-Stats"
@@ -7756,7 +7818,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
         // ticket issuance is persisted by the following authenticated crypto
         // frame's release, or at connection end.
         let login_without_auth =
-            matches!(fname.as_str(), "user-login" | "dm-Login") && !auth_ok;
+            matches!(fname.as_str(), "user-login" | "dm-Login" | "dm-Mfa") && !auth_ok;
         let auth_handshake = matches!(fname.as_str(), "crypto" | "fc-loadstate");
         // One audit record per mutating-classified request. The guard writes the
         // line when this iteration ends (after the handler, including an early
@@ -8048,6 +8110,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 };
                 if msg.get_str("downloadResume") == Some("1") {
                     download_resume = true;
+                }
+                if msg.get_str("mfa") == Some("1") {
+                    mfa_supported = true;
                 }
                 send_protocol_reply(&mut stream, &msg, sec)?;
             }
@@ -8447,6 +8512,229 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                 }
                 send_release(&mut stream)?;
+            }
+
+            "user-mfa" => {
+                let args = msg.args();
+                let positional: Vec<String> = args
+                    .iter()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .filter(|arg| !arg.starts_with('-'))
+                    .collect();
+                let sub = positional.first().map(String::as_str).unwrap_or("status");
+                let target = flag_value(&args, "-u").unwrap_or_else(|| user.clone());
+                let code = flag_value(&args, "-c");
+                let code = code.or_else(|| {
+                    (sub == "confirm")
+                        .then(|| positional.get(1).cloned())
+                        .flatten()
+                });
+
+                if target != user && !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
+
+                match sub {
+                    "status" => {
+                        let (enabled, pending, remaining) = {
+                            let st = state.read_ok();
+                            (
+                                mfa::is_enabled(&st, &target),
+                                mfa::is_pending(&st, &target),
+                                mfa::remaining_recovery_codes(&st, &target),
+                            )
+                        };
+                        let text = if enabled {
+                            format!(
+                                "MFA status for {target}: enabled.\nRecovery codes remaining: {remaining}\n"
+                            )
+                        } else if pending {
+                            format!(
+                                "MFA status for {target}: enrollment is pending. Run `fcc mfa confirm CODE` with a current code to activate it.\n"
+                            )
+                        } else {
+                            format!("MFA status for {target}: disabled.\n")
+                        };
+                        send_output_text(&mut stream, &text)?;
+                        send_release(&mut stream)?;
+                    }
+                    "enroll" => {
+                        let enabled = {
+                            let st = state.read_ok();
+                            mfa::is_enabled(&st, &target)
+                        };
+                        if enabled {
+                            send_message_line(
+                                &mut stream,
+                                "819997175",
+                                "MFA is already enabled for %user%. Disable it before enrolling again.",
+                                &[("user", &target)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        let enrollment = {
+                            let mut st = state.write_ok();
+                            mfa::start_enrollment(&mut st, &target, unix_now())
+                        };
+                        mutated = true;
+                        mark_persist_dirty();
+                        let uri = format!(
+                            "otpauth://totp/ForceCraft:{target}?secret={}&issuer=ForceCraft&algorithm=SHA1&digits=6&period=30",
+                            enrollment.secret
+                        );
+                        let mut text = format!(
+                            "MFA enrollment for {target}\n\nSecret: {}\nAlgorithm: SHA1\nDigits: 6\nPeriod: 30 seconds\nURI: {uri}\n\nRecovery codes (each works once):\n",
+                            enrollment.secret
+                        );
+                        for code in &enrollment.recovery_codes {
+                            text.push_str("  ");
+                            text.push_str(code);
+                            text.push('\n');
+                        }
+                        text.push_str(
+                            "\nStore the secret and recovery codes now. Run `fcc mfa confirm CODE` with a current code to activate MFA; until then the account logs in with its password only.\n",
+                        );
+                        send_output_text(&mut stream, &text)?;
+                        send_release(&mut stream)?;
+                    }
+                    "confirm" => {
+                        let Some(code) = code else {
+                            send_message_line(
+                                &mut stream,
+                                "819997176",
+                                "Usage: fcc mfa confirm CODE [-u USER]",
+                                &[],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        };
+                        let (pending, enabled) = {
+                            let st = state.read_ok();
+                            (mfa::is_pending(&st, &target), mfa::is_enabled(&st, &target))
+                        };
+                        if enabled {
+                            send_message_line(
+                                &mut stream,
+                                "819997177",
+                                "MFA is already enabled for %user%.",
+                                &[("user", &target)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        if !pending {
+                            send_message_line(
+                                &mut stream,
+                                "819997178",
+                                "No MFA enrollment is pending for %user%.",
+                                &[("user", &target)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        let confirmed = {
+                            let mut st = state.write_ok();
+                            mfa::confirm_enrollment(&mut st, &target, &code, unix_now())
+                        };
+                        if confirmed {
+                            {
+                                let mut st = state.write_ok();
+                                st.tickets.remove(&target);
+                                st.ticket_checks.remove(&target);
+                                st.ticket_expiry.remove(&target);
+                            }
+                            mutated = true;
+                            mark_persist_dirty();
+                            send_message_line(
+                                &mut stream,
+                                "819997179",
+                                "MFA enabled for %user%.",
+                                &[("user", &target)],
+                            )?;
+                        } else {
+                            send_message_line(
+                                &mut stream,
+                                "819997174",
+                                "MFA code invalid or expired.",
+                                &[],
+                            )?;
+                        }
+                        send_release(&mut stream)?;
+                    }
+                    "disable" => {
+                        let exists = {
+                            let st = state.read_ok();
+                            st.mfa.contains_key(&target)
+                        };
+                        if !exists {
+                            send_message_line(
+                                &mut stream,
+                                "819997180",
+                                "MFA is not enabled for %user%.",
+                                &[("user", &target)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        let self_service = target == user;
+                        let super_user = {
+                            let st = state.read_ok();
+                            is_super_user(&st, &user)
+                        };
+                        if self_service && !super_user {
+                            let Some(code) = code else {
+                                send_message_line(
+                                    &mut stream,
+                                    "819997181",
+                                    "A current MFA code is required to disable your own MFA; pass -c CODE.",
+                                    &[],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue;
+                            };
+                            let outcome = {
+                                let mut st = state.write_ok();
+                                mfa::verify_login_code(&mut st, &target, &code, unix_now())
+                            };
+                            if outcome != mfa::MfaOutcome::Accepted {
+                                send_message_line(
+                                    &mut stream,
+                                    "819997174",
+                                    "MFA code invalid or expired.",
+                                    &[],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                        }
+                        {
+                            let mut st = state.write_ok();
+                            mfa::disable(&mut st, &target);
+                            st.tickets.remove(&target);
+                            st.ticket_checks.remove(&target);
+                            st.ticket_expiry.remove(&target);
+                        }
+                        mutated = true;
+                        mark_persist_dirty();
+                        send_message_line(
+                            &mut stream,
+                            "819997182",
+                            "MFA disabled for %user%.",
+                            &[("user", &target)],
+                        )?;
+                        send_release(&mut stream)?;
+                    }
+                    other => {
+                        send_message_line(
+                            &mut stream,
+                            "819997183",
+                            "Usage: fcc mfa [status|enroll|confirm|disable] [-u USER] [-c CODE] (unknown subcommand %command%)",
+                            &[("command", other)],
+                        )?;
+                        send_release(&mut stream)?;
+                    }
+                }
             }
 
             "user-groups" => {
@@ -15750,6 +16038,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "dm-Login" => {
+                // A new password attempt replaces any half-finished MFA
+                // challenge; a code from an earlier attempt must not complete a
+                // later, unverified password step.
+                mfa_pending = false;
+                mfa_pending_groups.clear();
+                mfa_pending_ldap = false;
                 if let Some(seconds) = login_backoff_check(&user, peer, admission) {
                     admission.auth_failures.fetch_add(1, Ordering::Relaxed);
                     send_message_line(
@@ -15809,6 +16103,57 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                let server_addr = local
+                    .map(|l| l.to_string())
+                    .unwrap_or_else(|| "127.0.0.1:1666".to_string());
+                let mfa_enabled = {
+                    let st = state.read_ok();
+                    mfa::is_enabled(&st, &user)
+                };
+                if mfa_enabled {
+                    // The password is accepted, but no ticket may be issued
+                    // until the second factor is answered. A client that did
+                    // not negotiate `mfa=1` gets an explicit refusal instead of
+                    // a silent password-only login.
+                    if !mfa_supported {
+                        admission.auth_failures.fetch_add(1, Ordering::Relaxed);
+                        send_message_line(
+                            &mut stream,
+                            "819997171",
+                            "MFA is required for this account, but this client did not negotiate the MFA challenge. The login was not completed; use a client that supports MFA.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let needs_upgrade = !ldap_enabled
+                        && state
+                            .read_ok()
+                            .passwords
+                            .get(&user)
+                            .map(|stored| !stored.starts_with("fc1$"))
+                            .unwrap_or(false);
+                    if needs_upgrade {
+                        state
+                            .write_ok()
+                            .passwords
+                            .insert(user.clone(), hash_password(&data));
+                    }
+                    mfa_pending = true;
+                    mfa_pending_groups = ldap_groups;
+                    mfa_pending_ldap = ldap_enabled;
+                    send_prompt(
+                        &mut stream,
+                        &mut fseq,
+                        "268443529",
+                        "Enter MFA code: ",
+                        "32",
+                        None,
+                        &user,
+                        "dm-Mfa",
+                    )?;
+                    continue;
+                }
                 login_reset_after_success(&user, peer, admission);
                 // Upgrade legacy plaintext/hash records on a successful local
                 // login. Directory logins never touch the local password map.
@@ -15819,30 +16164,24 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .get(&user)
                         .map(|stored| !stored.starts_with("fc1$"))
                         .unwrap_or(false);
+                if needs_upgrade {
+                    state
+                        .write_ok()
+                        .passwords
+                        .insert(user.clone(), hash_password(&data));
+                }
                 if !ldap_groups.is_empty() {
                     apply_ldap_group_memberships(state, &user, &ldap_groups);
                 }
-                let server_addr = local
-                    .map(|l| l.to_string())
-                    .unwrap_or_else(|| "127.0.0.1:1666".to_string());
-                let ticket = random_hex(16);
-                let expires = unix_now() + TICKET_LIFETIME_SECS;
-                // Fresh challenge for the post-login proof of possession.
-                let challenge = random_hex(16);
-                {
-                    let mut st = state.write_ok();
-                    if ldap_enabled {
-                        st.users
-                            .entry(user.clone())
-                            .or_insert_with(|| format!("{}@{}", user, client));
-                    }
-                    if needs_upgrade {
-                        st.passwords.insert(user.clone(), hash_password(&data));
-                    }
-                    st.tickets.insert(user.clone(), ticket.clone());
-                    st.ticket_expiry.insert(user.clone(), expires);
-                    st.ticket_checks.remove(&user);
-                }
+                let challenge = issue_ticket_challenge(
+                    &mut stream,
+                    &mut fseq,
+                    state,
+                    &user,
+                    &client,
+                    &server_addr,
+                    ldap_enabled,
+                )?;
                 // An unauthenticated login frame is exempt from the
                 // generic request guard, so record it directly. A
                 // re-login on an authenticated connection is already
@@ -15863,27 +16202,98 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // No dispatch-time wake: the crypto frame's release
                 // commits the issued ticket, and a connection that
                 // ends earlier is saved at connection end.
-                let mut sp = Message::new();
-                sp.put("serverAddress", server_addr.as_str())
-                    .put("data", ticket.as_str())
-                    .put("user", user.as_str())
-                    .put("data2", "login")
-                    .put("func", "client-SetPassword");
-                send(&mut stream, &sp)?;
-                let mut ck = Message::new();
-                ck.put("serverAddress", server_addr.as_str())
-                    .put("token", challenge.as_str())
-                    .put("confirm", "crypto")
-                    .put("user", user.as_str())
-                    .put("func", "client-Crypto");
-                send(&mut stream, &ck)?;
-                fseq += 1;
-                let mut fl = Message::new();
-                fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
-                send(&mut stream, &fl)?;
                 login_challenge = Some(challenge);
                 login_crypto_pending = true;
                 continue;
+            }
+
+            "dm-Mfa" => {
+                if !mfa_pending {
+                    send_message_line(
+                        &mut stream,
+                        "819997172",
+                        "No MFA challenge is pending on this connection. Log in again.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if let Some(seconds) = login_backoff_check(&user, peer, admission) {
+                    admission.auth_failures.fetch_add(1, Ordering::Relaxed);
+                    send_message_line(
+                        &mut stream,
+                        "819997170",
+                        "Too many failed login attempts; try again in %seconds% seconds.",
+                        &[("seconds", &seconds.to_string())],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let data = msg.get_str("data").unwrap_or_default().to_string();
+                let outcome = {
+                    let mut st = state.write_ok();
+                    mfa::verify_login_code(&mut st, &user, &data, unix_now())
+                };
+                match outcome {
+                    mfa::MfaOutcome::Accepted => {
+                        login_reset_after_success(&user, peer, admission);
+                        let groups = std::mem::take(&mut mfa_pending_groups);
+                        if !groups.is_empty() {
+                            apply_ldap_group_memberships(state, &user, &groups);
+                        }
+                        let server_addr = local
+                            .map(|l| l.to_string())
+                            .unwrap_or_else(|| "127.0.0.1:1666".to_string());
+                        let challenge = issue_ticket_challenge(
+                            &mut stream,
+                            &mut fseq,
+                            state,
+                            &user,
+                            &client,
+                            &server_addr,
+                            mfa_pending_ldap,
+                        )?;
+                        mfa_pending = false;
+                        mfa_pending_ldap = false;
+                        audit_command(
+                            &user,
+                            &client,
+                            "login",
+                            &Message::new(),
+                            peer,
+                            AUDIT_STATE_CHANGED,
+                        );
+                        mutated = true;
+                        mark_persist_dirty();
+                        login_challenge = Some(challenge);
+                        login_crypto_pending = true;
+                        continue;
+                    }
+                    mfa::MfaOutcome::Replay => {
+                        admission.auth_failures.fetch_add(1, Ordering::Relaxed);
+                        record_login_failure(&user, peer);
+                        send_message_line(
+                            &mut stream,
+                            "819997173",
+                            "That MFA code was already used. Wait for the next code.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    mfa::MfaOutcome::Invalid => {
+                        admission.auth_failures.fetch_add(1, Ordering::Relaxed);
+                        record_login_failure(&user, peer);
+                        send_message_line(
+                            &mut stream,
+                            "819997174",
+                            "MFA code invalid or expired.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
             }
 
             "crypto" => {
@@ -15934,6 +16344,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     st.ticket_checks.remove(&user);
                     st.ticket_expiry.remove(&user);
                 }
+                mfa_pending = false;
+                mfa_pending_groups.clear();
+                mfa_pending_ldap = false;
                 auth_ok = false;
                 auth_user = None;
                 send_message_line(&mut stream, "301997371", "User %user% logged out[ on host %target%].", &[("user", &user), ("target", "")])?;
@@ -17332,6 +17745,11 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
             has("-n") || !(has("-ay") || has("-at") || has("-am") || has("-as") || has("-af"))
         }
         "user-config" | "user-configure" => args.first().map(String::as_str) == Some("show"),
+        "user-mfa" => args
+            .first()
+            .map(String::as_str)
+            .map(|sub| sub == "status")
+            .unwrap_or(true),
         "user-monitor" => args.first().map(String::as_str) == Some("show"),
         "user-key" => {
             let positional = args.iter().filter(|arg| !arg.starts_with('-')).count();
@@ -17458,6 +17876,11 @@ fn send_protocol_reply(stream: &mut impl Write, req: &Message, security: u32) ->
     // reference handshake stays byte-compatible.
     if req.get_str("downloadResume") == Some("1") {
         m.put("downloadResume", "1");
+    }
+    // `mfa=1` means the client can answer the `dm-Mfa` login prompt. A client
+    // that does not send it is never silently exempted from an enabled gate.
+    if req.get_str("mfa") == Some("1") {
+        m.put("mfa", "1");
     }
     // Echo the client's socket-buffer preferences so it can size its buffers.
     for key in ["sndbuf", "rcvbuf", "autoTune"] {
@@ -33966,6 +34389,298 @@ mod download_resume_tests {
             "a terminal print never waits for an offset"
         );
         assert_eq!(output_binary_body(&frames), content);
+    }
+}
+
+#[cfg(test)]
+mod mfa_protocol_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-mfa-{tag}-{}",
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn state_with_password(security: u32) -> Arc<RwLock<State>> {
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.config
+                .insert("security".to_string(), security.to_string());
+            st.passwords
+                .insert("alice".to_string(), hash_password("correct-horse"));
+            st.users
+                .insert("alice".to_string(), "alice@example.test".to_string());
+        }
+        state
+    }
+
+    fn run(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        messages: &[Message],
+    ) -> Vec<Message> {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = root.to_string_lossy().into_owned();
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream,
+            None,
+            None,
+            &root,
+            state,
+            &monitors,
+            1,
+            &persist,
+            false,
+            None,
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        let mut reader = Cursor::new(bytes);
+        let mut frames = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            frames.push(message);
+        }
+        frames
+    }
+
+    fn request(func: &str, user: &str, client: &str) -> Message {
+        let mut message = Message::new();
+        message
+            .put("func", func)
+            .put("user", user)
+            .put("client", client)
+            .put("cwd", "");
+        message
+    }
+
+    fn with_args(func: &str, user: &str, args: &[&str]) -> Message {
+        let mut message = request(func, user, "ws");
+        for arg in args {
+            message.put("", *arg);
+        }
+        message
+    }
+
+    fn login_message(user: &str, password: &str) -> Message {
+        let mut message = request("dm-Login", user, "ws");
+        message.put("data", password);
+        message
+    }
+
+    fn mfa_message(user: &str, code: &str) -> Message {
+        let mut message = request("dm-Mfa", user, "ws");
+        message.put("data", code);
+        message
+    }
+
+    fn protocol_message(user: &str, mfa_supported: bool) -> Message {
+        let mut message = request("protocol", user, "ws");
+        if mfa_supported {
+            message.put("mfa", "1");
+        }
+        message
+    }
+
+    fn text_output(frames: &[Message]) -> String {
+        frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-OutputText"))
+            .filter_map(|frame| frame.get_str("data"))
+            .collect()
+    }
+
+    fn field(text: &str, prefix: &str) -> Option<String> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(prefix).map(|value| value.trim().to_string()))
+    }
+
+    fn has_message(frames: &[Message], needle: &str) -> bool {
+        frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .map(|text| text.contains(needle))
+                .unwrap_or(false)
+        })
+    }
+
+    fn enable_mfa(state: &Arc<RwLock<State>>, user: &str, now: i64) -> String {
+        let (secret, code) = {
+            let mut st = state.write_ok();
+            let enrollment = mfa::start_enrollment(&mut st, user, now);
+            let code = mfa::totp_code_for_time(&enrollment.secret, now).unwrap();
+            assert!(mfa::confirm_enrollment(&mut st, user, &code, now));
+            (enrollment.secret, code)
+        };
+        let _ = code;
+        secret
+    }
+
+    #[test]
+    fn enrollment_command_prints_a_secret_and_confirms_with_a_code() {
+        let root = temp_root("enroll");
+        let state = state_with_password(0);
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-mfa", "alice", &["enroll"])],
+        );
+        let text = text_output(&frames);
+        assert!(text.contains("MFA enrollment for alice"), "{text}");
+        assert!(text.contains("Recovery codes"), "{text}");
+        let secret = field(&text, "Secret:").expect("secret line");
+        assert_eq!(secret.len(), 32, "{secret}");
+
+        let code = mfa::totp_code_for_time(&secret, unix_now()).unwrap();
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-mfa", "alice", &["confirm", &code])],
+        );
+        assert!(has_message(&frames, "MFA enabled for"), "{frames:?}");
+        let st = state.read_ok();
+        assert!(mfa::is_enabled(&st, "alice"));
+        assert_eq!(mfa::remaining_recovery_codes(&st, "alice"), 10);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unsupported_client_is_refused_and_never_gets_a_ticket() {
+        let root = temp_root("unsupported");
+        let state = state_with_password(1);
+        let now = unix_now();
+        enable_mfa(&state, "alice", now);
+        let frames = run(
+            &root,
+            &state,
+            &[
+                protocol_message("alice", false),
+                request("user-login", "alice", "ws"),
+                login_message("alice", "correct-horse"),
+            ],
+        );
+        assert!(
+            has_message(&frames, "MFA is required for this account"),
+            "{frames:?}"
+        );
+        assert!(
+            has_message(&frames, "did not negotiate the MFA challenge"),
+            "{frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-SetPassword")),
+            "an unsupported client must not receive a ticket: {frames:?}"
+        );
+        assert!(!state.read_ok().tickets.contains_key("alice"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supported_client_logs_in_with_a_totp_code() {
+        let root = temp_root("login");
+        let state = state_with_password(1);
+        let now = unix_now();
+        let secret = enable_mfa(&state, "alice", now);
+        let code = mfa::totp_code_for_time(&secret, now + 30).unwrap();
+        let frames = run(
+            &root,
+            &state,
+            &[
+                protocol_message("alice", true),
+                request("user-login", "alice", "ws"),
+                login_message("alice", "correct-horse"),
+                mfa_message("alice", &code),
+            ],
+        );
+        assert!(
+            !has_message(&frames, "MFA is required"),
+            "the MFA-capable client must be challenged, not refused: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-SetPassword")
+                    && frame.get_str("data").is_some_and(|data| !data.is_empty())),
+            "a successful MFA login issues a ticket: {frames:?}"
+        );
+        assert!(frames
+            .iter()
+            .any(|frame| frame.func() == Some("client-Crypto")));
+        assert!(state.read_ok().tickets.contains_key("alice"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_wrong_password_is_reported_before_any_mfa_prompt() {
+        let root = temp_root("wrong-password");
+        let state = state_with_password(1);
+        enable_mfa(&state, "alice", unix_now());
+        let frames = run(
+            &root,
+            &state,
+            &[
+                protocol_message("alice", true),
+                request("user-login", "alice", "ws"),
+                login_message("alice", "not-the-password"),
+            ],
+        );
+        assert!(has_message(&frames, "Password invalid."), "{frames:?}");
+        assert!(!has_message(&frames, "Enter MFA code"), "{frames:?}");
+        assert!(!has_message(&frames, "MFA is required"), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

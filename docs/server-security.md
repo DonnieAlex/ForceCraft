@@ -25,6 +25,12 @@ intentionally degrades for remote clients.
   journals and other server configuration are gated.
 - Passwords are stored as one-way hashes; tickets are validated against a
   connection challenge, not against a client-supplied replay value.
+- Server-side TOTP MFA is opt-in per account (`fcc mfa enroll` / `confirm`).
+  When active it gates password and ticket issuance, keeps a replay floor,
+  supports single-use recovery codes, and follows the login backoff. A client
+  that does not negotiate the `mfa=1` capability is refused with an explicit
+  message instead of being logged in without the second factor. See
+  [`server-mfa.md`](server-mfa.md).
 - LDAP simple bind is an explicit opt-in (`FORCECRAFT_LDAP_URL` and related
   variables, documented in [`server-ldap.md`](server-ldap.md)). When enabled it
   replaces the local password check: a denied, empty, expired, malformed or
@@ -383,6 +389,10 @@ or shared snapshot; it never decides locks locally.
 - LDAP group membership is additive and has no directory-side revocation or
   nested-group expansion; group-object searches and SASL are out of scope. See
   [`server-ldap.md`](server-ldap.md).
+- TOTP MFA is local to ForceCraft and opt-in per account. Directory MFA
+  attributes are not read, there is no server-wide MFA policy, and a ticket
+  remains a bearer credential for its lifetime. See
+  [`server-mfa.md`](server-mfa.md).
 - Trust-on-first-use pins a certificate, but the first connection is trust on
   first use by definition. Distribute the expected fingerprint out of band.
 - The client defaults to fingerprint pinning. CA-chain validation is an

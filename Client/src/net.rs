@@ -1402,6 +1402,10 @@ pub fn greet(conn: &mut Conn, addr: &ServerAddr, user: &str, client: &str, cwd: 
         // ForceCraft-only capability: ask the server to negotiate a byte
         // offset for interrupted downloads. Reference clients never send it.
         .put("downloadResume", "1")
+        // ForceCraft-only capability: the client can answer the `dm-Mfa`
+        // login prompt. A client that omits it is refused by an MFA account
+        // rather than being logged in without the second factor.
+        .put("mfa", "1")
         .put("host", hostname())
         .put("port", addr.key())
         .put("sndbuf", "0")

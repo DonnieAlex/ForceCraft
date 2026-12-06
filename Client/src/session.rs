@@ -664,9 +664,21 @@ impl<'a> Session<'a> {
             .get_str("user")
             .unwrap_or(&self.cfg.user)
             .to_string();
-        let password = match &self.cfg.password {
-            Some(p) => p.clone(),
-            None => self.ui.password(&prompt)?,
+        let password = if confirm == "dm-Mfa" {
+            // The MFA step is not the account password: a saved `-P` value
+            // must not be resent as a one-time code. A script can supply the
+            // current code through the environment; otherwise prompt.
+            match std::env::var("FORCECRAFT_MFA_CODE")
+                .or_else(|_| std::env::var("FCCMFA"))
+            {
+                Ok(code) if !code.is_empty() => code,
+                _ => self.ui.password(&prompt)?,
+            }
+        } else {
+            match &self.cfg.password {
+                Some(p) => p.clone(),
+                None => self.ui.password(&prompt)?,
+            }
         };
 
         // The server may ask for a mangled password. Its `mangle` field is the
