@@ -83,7 +83,7 @@ runtime or decompiler work.
 | `unsubmit` / `quota` | 80 / 33 | 65 / 3 | 22 / 2 | 22 / 2 | implemented |
 | `typemap` / `protect` | 42 / 303 | 24 / 218 | 6 / 56 | 6 / 57 | implemented |
 | `triggers` | 159 | 103 | 20 | 20 | server triggers and broker filters |
-| `ldap` | 503 | 187 | 95 | 85 | **not implemented** as an LDAP bind/SASL stack |
+| `ldap` | 503 | 187 | 95 | 85 | simple bind implemented opt-in; **SASL/MFA not** |
 | `mfa` | 25 | 2 | 0 | 0 | **not implemented** |
 | `crl` / `ocsp` | 129 / 79 | 90 / 68 | 84 / 68 | 84 / 68 | CRL implemented; **OCSP not** |
 | `resume` | 53 | 43 | 16 | 16 | fcc-only download and upload resume; official clients restart |
@@ -105,11 +105,12 @@ runtime or decompiler work.
    Rocky 9 tarball requires GLIBC 2.34. This is a distribution-reach difference,
    not a protocol difference. A second portable build on an older base would be
    needed to match the reference's old-host range.
-2. **LDAP/SASL and MFA are the clearest feature-name gaps.** The reference
-   binaries contain extensive `ldap` material and `mfa` names; ForceCraft has
-   no LDAP bind/SASL stack and no MFA flow. ForceCraft should not claim either.
-   The new backlog covers GUI MFA only; a server-side LDAP/MFA design issue is
-   still needed.
+2. **LDAP simple bind is covered; SASL and MFA are not.** The reference
+   binaries contain extensive `ldap` material and `mfa` names. ForceCraft has an
+   opt-in server-side simple-bind authenticator with group mapping (see
+   `docs/server-ldap.md`) but no SASL stack and no MFA flow. ForceCraft should
+   not claim SASL or MFA. The backlog covers GUI MFA only; a server-side MFA
+   design issue is still needed.
 3. **CRL is now covered; OCSP is not.** Reference strings contain both names.
    ForceCraft implements a local, fail-closed CRL check for client certificates
    and upstream proxy/broker TLS, and explicitly does not claim OCSP. CRL
@@ -145,7 +146,7 @@ runtime or decompiler work.
 ## 7. How this updates the existing documents
 
 - The client method document now links this server/proxy/broker companion.
-- The CRL/OCSP and LDAP/MFA gaps are stated here and remain tracked by the
-  relevant issues.
+- The CRL/OCSP and SASL/MFA gaps are stated here and remain tracked by the
+  relevant issues; LDAP simple bind itself is now implemented opt-in.
 - The old-glibc note is relevant to the release-target discussion; ForceCraft's
   current tarball is Rocky 9 / GLIBC 2.34.

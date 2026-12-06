@@ -10,6 +10,7 @@ pub mod auditship;
 pub mod blobtransfer;
 pub mod broker;
 pub mod cache;
+pub mod ldap;
 pub mod limits;
 pub mod merge;
 pub mod protocol;

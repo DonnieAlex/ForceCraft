@@ -25,6 +25,14 @@ intentionally degrades for remote clients.
   journals and other server configuration are gated.
 - Passwords are stored as one-way hashes; tickets are validated against a
   connection challenge, not against a client-supplied replay value.
+- LDAP simple bind is an explicit opt-in (`FORCECRAFT_LDAP_URL` and related
+  variables, documented in [`server-ldap.md`](server-ldap.md)). When enabled it
+  replaces the local password check: a denied, empty, expired, malformed or
+  unreachable bind fails closed with no fallback. `ldaps://` requires a private
+  CA file; `ldap://` is limited to loopback unless the operator explicitly
+  accepts a cleartext network path. The configured group attribute is mapped to
+  ForceCraft group membership additively; directory-side removal and nested
+  groups are not synchronized.
 - Protections, ownership checks and `+l` exclusive locks are enforced in the
   handlers that open, edit, delete, move, integrate and submit.
 - Initial-password bootstrap is off by default. For a local-only server set
@@ -372,6 +380,9 @@ or shared snapshot; it never decides locks locally.
   request, no CRL distribution-point fetch and no certificate-transparency check;
   the local-file decision and its fail-closed rules are in
   [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
+- LDAP group membership is additive and has no directory-side revocation or
+  nested-group expansion; group-object searches and SASL are out of scope. See
+  [`server-ldap.md`](server-ldap.md).
 - Trust-on-first-use pins a certificate, but the first connection is trust on
   first use by definition. Distribute the expected fingerprint out of band.
 - The client defaults to fingerprint pinning. CA-chain validation is an
