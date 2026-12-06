@@ -5266,10 +5266,11 @@ fn pad_print_text(text: &str, width: usize) -> String {
 }
 
 fn center_print_text(text: &str, width: usize) -> String {
-    let text = pad_print_text(text, width);
-    let length = text.chars().count().min(width);
+    let text: String = text.chars().take(width).collect();
+    let length = text.chars().count();
     let left = width.saturating_sub(length) / 2;
-    format!("{}{}", " ".repeat(left), text)
+    let right = width.saturating_sub(left + length);
+    format!("{}{}{}", " ".repeat(left), text, " ".repeat(right))
 }
 
 fn print_row_line(values: &[String], widths: &[usize]) -> String {
@@ -15537,6 +15538,8 @@ struct App {
     selected_change: Option<u32>,
     selected_change_row: Option<usize>,
     pending_reselect: Option<u32>,
+    /// Changelist to reveal once an outstanding Submitted listing arrives.
+    submitted_reselect: Option<u32>,
     selected_tree: Option<TreeSelection>,
 
     active_tab: MainTab,
@@ -17473,6 +17476,30 @@ fn draw_html_runs(ui: &mut egui::Ui, runs: &[HtmlInline], size: f32, bold: bool)
     });
 }
 
+fn draw_html_cell_runs(ui: &mut egui::Ui, runs: &[HtmlInline], header: bool) {
+    // A grid cell must report its natural width. `horizontal_wrapped` asks
+    // for the remaining row width, which is zero while the grid is measuring
+    // columns, so every run ends up wrapped one character per line. A plain
+    // horizontal layout with extend-mode labels keeps a table cell on one
+    // line and lets the grid size the column from the header and body text.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for run in runs {
+            let mut text = RichText::new(&run.text).size(13.5);
+            if header || run.bold {
+                text = text.strong();
+            }
+            if run.italic {
+                text = text.italics();
+            }
+            if run.code {
+                text = text.monospace().color(ACCENT);
+            }
+            ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
+        }
+    });
+}
+
 fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
     if !doc.title.is_empty() {
         ui.label(RichText::new(&doc.title).size(20.0).strong());
@@ -17529,22 +17556,7 @@ fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
                     for (row_index, row) in rows.iter().enumerate() {
                         for cell in row {
                             let is_header = *header && row_index == 0;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                for run in cell {
-                                    let mut text = RichText::new(&run.text).size(13.5);
-                                    if is_header || run.bold {
-                                        text = text.strong();
-                                    }
-                                    if run.italic {
-                                        text = text.italics();
-                                    }
-                                    if run.code {
-                                        text = text.monospace().color(ACCENT);
-                                    }
-                                    ui.label(text);
-                                }
-                            });
+                            draw_html_cell_runs(ui, cell, is_header);
                         }
                         ui.end_row();
                     }
@@ -17682,6 +17694,7 @@ impl App {
             selected_change: None,
             selected_change_row: None,
             pending_reselect: None,
+            submitted_reselect: None,
             selected_tree: None,
             active_tab: initial,
             open_tabs,
@@ -23942,6 +23955,9 @@ impl App {
                     .collect();
                 self.start_batch(Job::RepoSpecs, "user-repo", arg_sets);
             }
+            if job == Job::Changes && !error {
+                self.restore_submitted_reselection();
+            }
             if job == Job::PendingChanges && !error {
                 // Leave an unresolved reselect for the shelf fetch: a
                 // shelf-only change appears in `changes -s shelved`, not in
@@ -25749,6 +25765,25 @@ impl App {
             self.pending_reselect = None;
         }
         present
+    }
+
+    /// Reapply the Submitted selection queued by Go To once the changelist
+    /// listing arrives. Without this the target tab opens empty and no row is
+    /// highlighted when it had not been loaded before.
+    fn restore_submitted_reselection(&mut self) -> bool {
+        let Some(change) = self.submitted_reselect else {
+            return false;
+        };
+        let rows = self.visible_rows(MainTab::Submitted);
+        let Some(index) = rows.iter().position(|row| row.change == Some(change)) else {
+            return false;
+        };
+        if let Some(row) = rows.get(index).cloned() {
+            self.select_single(MainTab::Submitted, index);
+            self.on_row_selected(MainTab::Submitted, index, &row);
+        }
+        self.submitted_reselect = None;
+        true
     }
 
     fn open_pending_editor(&mut self, target: Option<u32>) {
@@ -42257,6 +42292,7 @@ impl App {
                             ),
                             Some("changeset"),
                         )
+                        .with_change(change.number)
                     })
                     .collect()
             }
@@ -54676,6 +54712,16 @@ impl App {
         self.selected_change = Some(number);
         if pending {
             self.pending_reselect = Some(number);
+            if self.pending_changes.is_empty() && self.pending.is_empty() {
+                self.refresh_pending(Some(number));
+            }
+        } else {
+            self.submitted_reselect = Some(number);
+            if self.changes.is_empty() {
+                self.start(Job::Changes, "user-changes", vec![]);
+            } else {
+                self.restore_submitted_reselection();
+            }
         }
         let rows = self.visible_rows(tab);
         if let Some(index) = rows.iter().position(|row| row.change == Some(number)) {
@@ -71013,6 +71059,31 @@ mod pending_changelist_tests {
     }
 
     #[test]
+    fn submitted_reselection_waits_for_the_loaded_changelists() {
+        let (mut app, _settings) = test_app("submitted-reselect");
+        app.submitted_reselect = Some(2);
+        app.selected_change = Some(9);
+
+        // Go To opened the view before the changelist listing arrived: keep
+        // the request pending and do not fabricate a selection.
+        assert!(!app.restore_submitted_reselection());
+        assert_eq!(app.selected_change, Some(9));
+        assert_eq!(app.submitted_reselect, Some(2));
+
+        app.changes = vec![
+            change_entry(1, "alice", "first"),
+            change_entry(2, "alice", "second"),
+        ];
+        assert!(app.restore_submitted_reselection());
+        assert_eq!(app.selected_change, Some(2));
+        assert_eq!(app.submitted_reselect, None);
+        let index = app.selected_row[MainTab::Submitted.index()]
+            .expect("the requested changelist row is selected");
+        let rows = app.visible_rows(MainTab::Submitted);
+        assert_eq!(rows[index].change, Some(2));
+    }
+
+    #[test]
     fn pending_rows_and_selection_follow_a_move_and_a_removal() {
         let (mut app, _settings) = test_app("pending-rows");
         app.connected = true;
@@ -72377,6 +72448,83 @@ mod export_table_tests {
         assert!(text.contains("Charlie"));
         assert!(text.contains("Alpha"));
         assert!(!text.contains("Hidden"));
+    }
+
+    #[test]
+    fn print_title_and_footer_are_centered_within_the_page_width() {
+        assert_eq!(center_print_text("Title", 21), "        Title        ");
+        assert_eq!(center_print_text("Wide title", 6), "Wide t");
+
+        let table = ExportTable {
+            title: "View".to_string(),
+            headers: vec!["Header".to_string()],
+            rows: vec![vec!["value".to_string()]],
+        };
+        let text = render_print_table_text(
+            &table,
+            "My Title",
+            "Footer",
+            PrintPageSize::A4,
+            PrintOrientation::Portrait,
+        );
+        let width = print_text_width(PrintPageSize::A4, PrintOrientation::Portrait);
+        let first = text.lines().next().expect("title line");
+        assert_eq!(first.chars().count(), width);
+        assert!(first.starts_with(' '));
+        assert!(first.contains("My Title"));
+        let footer = text
+            .lines()
+            .find(|line| line.contains("Page 1/1"))
+            .expect("footer line");
+        assert_eq!(footer.chars().count(), width);
+        assert!(footer.starts_with(' '));
+        assert!(footer.contains("Footer — Page 1/1"));
+    }
+
+    #[test]
+    fn print_renderer_paginates_a_large_listing_and_centers_every_page() {
+        let table = ExportTable {
+            title: "Files in Folder".to_string(),
+            headers: vec![
+                "File".to_string(),
+                "Revision".to_string(),
+                "Size".to_string(),
+            ],
+            rows: (1..=120)
+                .map(|index| {
+                    vec![
+                        format!("file{index:03}.txt"),
+                        "#1/1".to_string(),
+                        "14 bytes".to_string(),
+                    ]
+                })
+                .collect(),
+        };
+        let text = render_print_table_text(
+            &table,
+            "ForceCraft — Files in Folder",
+            "Files in Folder — 120 row(s)",
+            PrintPageSize::A4,
+            PrintOrientation::Portrait,
+        );
+        assert_eq!(text.matches('\x0c').count(), 2);
+        assert!(text.contains("Page 3/3"));
+        let width = print_text_width(PrintPageSize::A4, PrintOrientation::Portrait);
+        let first = text.lines().next().expect("title line");
+        assert_eq!(first.chars().count(), width);
+        assert!(first.starts_with(' '));
+        assert!(first.contains("ForceCraft — Files in Folder"));
+        let footer = text
+            .lines()
+            .find(|line| line.contains("Page 1/1"))
+            .or_else(|| text.lines().find(|line| line.contains("Page 1/3")))
+            .expect("first footer line");
+        assert_eq!(footer.chars().count(), width);
+        assert!(footer.starts_with(' '));
+        assert!(text.contains("file120.txt"));
+        if let Ok(path) = std::env::var("FORCECRAFT_PRINT_RENDER_OUT") {
+            std::fs::write(path, &text).expect("write print render");
+        }
     }
 
     #[test]
@@ -76787,6 +76935,94 @@ mod dashboard_tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].depot, "/ws/src/tgt.txt");
         assert_eq!(records[0].preview_lines.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod html_tests {
+    use super::*;
+
+    fn collect_text_shapes(shape: &egui::Shape, out: &mut Vec<(String, usize)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                out.push((text.galley.text().to_string(), text.galley.rows.len()));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_shapes(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn table_cells_render_as_single_unwrapped_labels() {
+        let doc = parse_html_document(
+            "<table><tr><th>Capability</th><th>Status</th></tr>\
+             <tr><td>Script</td><td>blocked</td></tr></table>",
+        )
+        .expect("table parses");
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            shapes.clear();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_html_document(ui, &doc);
+                });
+            });
+            for clipped in output.shapes {
+                collect_text_shapes(&clipped.shape, &mut shapes);
+            }
+        }
+        for expected in ["Capability", "Status", "Script", "blocked"] {
+            let found = shapes
+                .iter()
+                .find(|(text, _)| text == expected)
+                .unwrap_or_else(|| panic!("cell text {expected:?} missing from {shapes:?}"));
+            assert_eq!(
+                found.1, 1,
+                "cell text {expected:?} wrapped over {} rows",
+                found.1
+            );
+        }
+    }
+
+    #[test]
+    fn script_and_remote_references_are_stripped() {
+        let doc = parse_html_document(
+            "<script>alert('pwn')</script><p>safe text</p>\
+             <img src=\"http://127.0.0.1/probe\"><a href=\"javascript:alert(1)\">label</a>",
+        )
+        .expect("document parses");
+        let rendered = doc
+            .blocks
+            .iter()
+            .map(|block| match block {
+                HtmlBlock::Heading(_, runs)
+                | HtmlBlock::Paragraph(runs)
+                | HtmlBlock::Quote(runs) => html_runs_text(runs),
+                HtmlBlock::ListItem { runs, .. } => html_runs_text(runs),
+                HtmlBlock::Table { rows, .. } => rows
+                    .iter()
+                    .flatten()
+                    .map(|cell| html_runs_text(cell))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                HtmlBlock::Pre(text) => text.clone(),
+                HtmlBlock::Rule => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(rendered.contains("safe text"));
+        assert!(rendered.contains("label"));
+        assert!(!rendered.contains("alert"));
+        assert!(doc.warnings.iter().any(|warning| warning.contains("Script")));
+        assert!(doc
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Remote")));
     }
 }
 

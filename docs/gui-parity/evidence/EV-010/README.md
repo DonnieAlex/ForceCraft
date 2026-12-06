@@ -434,37 +434,6 @@ date/change/client/lane/deleted composition is tested directly.
 | `336-revision-graph-main-export.svg` | P1-1 | Exported main lane: 3 of 4 revisions, nodes #1-#3, two edges, no #4; valid XML, 2,932 bytes. |
 | `337-live-revgraph.txt` | P1-1 | Build hashes, seed, environment, filter/export steps, server `filelog` output, the defect and fix, tests and residual limits. |
 
-## Dashboard widgets live check (2026-12-04)
-
-A disposable loopback server held six depot files, two submitted-work
-workspaces (one shelved numbered change), two jobs, a fix, an unresolved
-integrate and a deliberately out-of-sync have list. A second empty server
-provided the zero-data state. The debug GUI ran on a private kwin_wayland
-Xwayland display with isolated settings and sockets. The run checked the nine
-widgets against the corresponding client commands, removed three widgets and
-changed the column count from the live controls, waited for the timed refresh,
-killed the server, and relaunched to check the persisted layout.
-
-The run exposed four defects: the Pending widget missed shelf-only numbered
-changes because shelving flips the change status; the Resolve widget never
-queried the server and claimed no unresolved files; an empty `resolve -n`
-result was treated as a failed probe; and the offline banner claimed the last
-successful counts were visible after the probe chain had reset them. All four
-are fixed in this branch with targeted tests.
-
-| Artifact | Task | Observation |
-|---|---|---|
-| `438-dashboard-before-fix.png` | P1-12 | Pre-fix: Pending 0 despite change 7 being open and shelved, and Resolve "—" while `resolve -n` reports one file. Open 4, Shelved 1, Submitted 6, Jobs 2, Fixes 1, Have 6, Out of sync 2. |
-| `439-dashboard-live-all-widgets.png` | P1-12 | Post-fix: Pending 1, Open 4, Shelved 1, Submitted 6, Jobs 2, Fixes 1, Have 6, Out of sync 2, Resolve 1 with "user-resolve -n"; six recent submitted changes. |
-| `440-dashboard-widgets-menu.png` | P1-12 | Widgets menu with all nine checkboxes selected and the Recent changes limit. |
-| `441-dashboard-configured-3-columns.png` | P1-12 | Jobs, Fixes and Have revisions unchecked; Columns changed from 5 to 3 in the live DragValue. Six tiles in three columns; the persisted keys agree. |
-| `442-dashboard-auto-refresh.png` | P1-12 | After change 9 was created outside the GUI, the 5-second timer updated Pending 1 -> 2 and Open 4 -> 5 without Update now or F5. |
-| `443-dashboard-layout-restored.png` | P1-12 | After SIGKILL and relaunch, the six-widget, three-column layout and the current five open files returned. |
-| `444-dashboard-source-failed-before-fix.png` | P1-12 | Server stopped: explicit dashes and "Not connected" notes, layout retained, but the banner wrongly claimed the last successful counts were still shown. |
-| `445-dashboard-source-failed-fixed.png` | P1-12 | Same failure after the copy fix: counts are unavailable until the connection returns; six widgets and three columns unchanged. |
-| `446-empty-dashboard.png` | P1-12 | Empty server and workspace: every count is 0, Resolve is 0, and Out of sync is "—" with the Files-view prerequisite. |
-| `447-dashboard-live.txt` | P1-12 | Environment, build hashes, seed, server counts, defects/fixes, per-frame observations, checks and residual limits. |
-
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -970,13 +939,114 @@ A disposable loopback server held five pending changelists across one workspace.
 | `405-gui-streamgraph-tearoff-disabled.png` | P1-8 | Stream Graph active: Tear Off Current Tab stays disabled because that view is not tearable. |
 | `406-gui-docked-from-window-menu.png` | P1-8 | Window > Dock Window > Pending Changelists returns Pending to the main strip with its five rows and filter state. |
 | `407-gui-docking-live.txt` | P1-8 | Environment, build hashes, seed, step log, independent close results, the [PENDING] child-refresh limit and residual notes. |
-| `438-dashboard-before-fix.png` | P1-12 | Pre-fix dashboard: Pending 0 with an open shelved change and Resolve "—" with one unresolved file. |
-| `439-dashboard-live-all-widgets.png` | P1-12 | All nine widgets after the fix; counts match `changes`, `opened`, `have`, `jobs`, `fixes` and `resolve -n`. |
-| `440-dashboard-widgets-menu.png` | P1-12 | Widgets menu with all nine checkboxes and the recent-changes limit. |
-| `441-dashboard-configured-3-columns.png` | P1-12 | Three widgets removed and Columns set to 3 from the live controls; persisted keys agree. |
-| `442-dashboard-auto-refresh.png` | P1-12 | Timer refresh changed Pending 1 -> 2 and Open 4 -> 5 with no manual refresh. |
-| `443-dashboard-layout-restored.png` | P1-12 | Six-widget, three-column layout and current counts after SIGKILL/relaunch. |
-| `444-dashboard-source-failed-before-fix.png` | P1-12 | Server stopped: explicit unavailable tiles, layout retained, stale-count banner before the copy fix. |
-| `445-dashboard-source-failed-fixed.png` | P1-12 | Same failure with the corrected "no counts are available" banner and unchanged layout. |
-| `446-empty-dashboard.png` | P1-12 | Empty server/workspace: all counts 0, Resolve 0, Out of sync explicitly unsupported. |
-| `447-dashboard-live.txt` | P1-12 | Dashboard environment, seed, server counts, four fixes, tests and residual limits. |
+
+## Bookmarks and Go To live check (2026-12-04)
+
+A disposable loopback server held two submitted changes, a three-file depot, a
+stream depot with mainline and development streams, and a label. The live debug
+GUI added depot and workspace bookmarks, renamed one, reopened both, exercised
+Go To for a depot file, a change and a stream, checked empty and stale targets,
+removed a bookmark, and kept the remaining records across a kill/relaunch. The
+run exposed one defect in Go To change: the Submitted listing was not loaded
+and its rows did not carry the changelist number, so the tab opened empty and
+unselected. The row model, the load request and the post-load reselection were
+fixed and covered by a GUI test.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `408-add-bookmark-dialog.png` | P1-9 | Add Bookmark for the depot folder `//depot/src`; the label is edited to `Source files` and the connection scope is `127.0.0.1:18701 / tester / bookmark-ws`. |
+| `409-manage-bookmarks-renamed.png` | P1-9 | Manage Bookmarks lists the depot folder and the workspace folder `/tmp/opencode/fc-275/ws/src`; the second entry was renamed to `WS source` and its details are shown. |
+| `410-bookmark-open-depot.png` | P1-9 | Opening `Source files` switches to Depot, reveals and selects `//depot/src`, sets the address and lists `app.txt #2/2` and `util.txt #1/1`. |
+| `411-goto-depot-file.png` | P1-9 | Go To Depot `//depot/src/app.txt` expands the tree, selects `app.txt`, lists 1/1 file and shows the path in the status bar. |
+| `412-goto-change.png` | P1-9 | Go To Change 2 after the fix: Submitted Changelists shows five matches, change 2 is selected, and the editor reports submitted with the live description. |
+| `413-goto-stream.png` | P1-9 | Go To Stream `//main/dev` opens the Streams view and `Stream Spec: //main/dev` with owner, parent, type and options from the server. |
+| `414-goto-empty-target.png` | P1-9 | An empty Change name stays in the dialog with `Enter a change name.`; the selected change row is unchanged behind it. |
+| `415-bookmark-removed.png` | P1-9 | After Remove, the list holds only `WS source`; the removed depot entry is gone from the settings store. |
+| `416-bookmarks-after-relaunch.png` | P1-9 | After a kill/relaunch both bookmarks return with the same labels, targets, server, user and workspace. |
+| `417-bookmarks-goto-live.txt` | P1-9 | Environment, seed, per-step observations, empty/stale target checks, the Go To change fix and test, persistence/removal settings excerpts and residual limits. |
+
+## Custom tools and HTML surface live check (2026-12-04)
+
+A disposable loopback server and workspace with one selected tracked file
+exercised the tools manager, the tool editor, a file context-menu entry, the
+exact-command confirmation, a successful argv run and two failure paths. A
+local HTML document with script, remote-resource and `javascript:` content was
+opened in the sandboxed tab while an HTTP listener confirmed that nothing was
+fetched. The run exposed and fixed one rendering defect: HTML table cells put
+each character on its own line.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `418-gui-custom-tools-manager.png` | P1-10 | Custom Tools manager lists Argv Tool, Broken Program and Exit Seven as File-selection in-app-console tools; the window states arguments are an argv vector, never a shell. |
+| `419-gui-custom-tool-editor.png` | P1-10 | Add Custom Tool with name, description, program, `%f %F %d %D %c %p %u %s` argument template, working directory, terminal, applicability and context-menu inclusion; saved as a File-selection tool. |
+| `420-gui-file-context-custom-tools.png` | P1-10 | The tracked notes.md context menu exposes a Custom Tools submenu with all three enabled file tools. |
+| `421-gui-custom-tool-confirm.png` | P1-10 | Confirmation shows the exact substituted command for `%f`, `%p`, `%u`, `%s` and `%d`, the selected file and the working directory. |
+| `422-gui-custom-tool-console-argv.png` | P1-10 | In-app console lists the ten argv entries, the substituted values and `cwd`; status Completed and Log "Tool 'Argv Tool' completed". |
+| `423-gui-custom-tool-bad-program.png` | P1-10 | Missing program: red "Could not start: No such file or directory (os error 2)" in the console and the Log. |
+| `424-gui-custom-tool-exit-code.png` | P1-10 | Non-zero exit: "Exited with status 7", the red stderr line "failing on purpose" and the Log status line. |
+| `425-gui-html-tab-sample.png` | P1-10 | The documented sample renders headings, lists, a two-column table and a preformatted local-path example. |
+| `426-gui-html-injection-blocked.png` | P1-10 | A local document with script, stylesheet, image, iframe, `javascript:` link and entity-encoded tags renders only safe text; warnings list every removed construct and the HTTP listener recorded no request. |
+| `427-gui-html-subset-help.png` | P1-10 | HTML API Help lists the supported subset, the disabled-by-design features (scripts, API, windows, actions, remote URLs, images, stylesheets, frames, plugins, network) and the 256 KiB/5000-line limits. |
+| [`html-table-before-fix.png`](html-table-before-fix.png) | P1-10 | Defect frame: the same table before the fix renders header text one character per line (`C/a/p/a`, `S/t/a/t`). |
+| [`live-custom-tools-html.txt`](live-custom-tools-html.txt) | P1-10 | Environment, build hashes, seed, step log, safety-boundary observations, the table fix and its tests, checks and residual limits. |
+
+## Print and export live check (2026-12-06)
+
+A disposable loopback server held a 125-path Files listing (five seed files and
+120 bulk files), three submitted revisions of `hello.txt` and an open workspace
+edit. The live debug GUI exported the listing as CSV and HTML, opened the
+print preview with empty fields hidden, exported the current diff and the
+revision graph as SVG, and exercised the empty and unsupported surfaces. A
+fake `lp` executable was first in `PATH` so the print path could be observed
+without a printer. The run exposed one defect: printed titles and footers were
+left-aligned even though the preview centered them; `center_print_text` now
+computes the real leading margin and two targeted tests cover centering and
+three-page pagination.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `428-gui-export-dialog.png` | P1-11 | Export View for Files in Folder: 125 row(s), 14 column(s), CSV/HTML formats, hidden/empty options and a workspace-relative safe path. |
+| `429-export-files.csv` | P1-11 | 125 data rows plus header, 14 columns in saved order, CRLF and quoted values. |
+| `430-export-files.html` | P1-11 | 125 data rows plus header, 14 escaped `<th>` cells, title and generated-at note; no script or remote resource. |
+| `431-gui-print-preview-hide-empty.png` | P1-11 | 120-row bulk listing in Print Preview with Hide empty fields on: 11 of 14 columns remain, Page 1 of 3, and the explicit "Send 120 row(s), 3 page(s) to the system printer with lp?" confirmation. |
+| `432-print-files-output.txt` | P1-11 | Product renderer output for the same 120-row model: three pages, two form feeds, centered title and footer; generated by the targeted pagination test after the shared `/tmp` reset removed the temporary print file. |
+| `433-gui-diff-export.png` | P1-11 | In-app Diff for `hello.txt`, head #3 vs workspace, +2/-1, with the export result naming `hello-txt.diff`. |
+| `434-diff-export.diff` | P1-11 | Text diff with the ForceCraft header, side labels, whitespace mode, +2/-1 and the `@@` hunk. |
+| `435-gui-revgraph-export.png` | P1-11 | Revision Graph with #1 add, #2 edit and #3 edit; SVG export succeeded and PNG/PDF are disabled with their renderer reason. |
+| `436-revision-graph.svg` | P1-11 | 700x400 SVG document with the title, depot path, 3/3 summary, nodes, edges and legend. |
+| `437-gui-empty-selection.png` | P1-11 | Empty Repos view: Print Preview and Export are disabled with "This view has no rows to export."; nothing is written. |
+| [`gui-unsupported-streamgraph.png`](gui-unsupported-streamgraph.png) | P1-11 | Stream Graph selected: Export is disabled with "The Stream Graph is a diagram, not a table; there are no rows or columns to export." |
+| [`gui-tools-export-import.png`](gui-tools-export-import.png) | P1-11 | Custom Tools: "Round Trip Tool" exported, deleted (empty list), and re-imported; the Log records both writes. |
+| [`custom-tools-roundtrip.txt`](custom-tools-roundtrip.txt) | P1-11 | The exported `forcecraft.custom-tools/1` file that was re-imported. |
+| [`live-print-export.txt`](live-print-export.txt) | P1-11 | Environment, build hashes, seed, observations, the centering fix and tests, checks and residual limits. |
+
+## Dashboard widgets live check (2026-12-04)
+
+A disposable loopback server held six depot files, two submitted-work
+workspaces (one shelved numbered change), two jobs, a fix, an unresolved
+integrate and a deliberately out-of-sync have list. A second empty server
+provided the zero-data state. The debug GUI ran on a private kwin_wayland
+Xwayland display with isolated settings and sockets. The run checked the nine
+widgets against the corresponding client commands, removed three widgets and
+changed the column count from the live controls, waited for the timed refresh,
+killed the server, and relaunched to check the persisted layout.
+
+The run exposed four defects: the Pending widget missed shelf-only numbered
+changes because shelving flips the change status; the Resolve widget never
+queried the server and claimed no unresolved files; an empty `resolve -n`
+result was treated as a failed probe; and the offline banner claimed the last
+successful counts were visible after the probe chain had reset them. All four
+are fixed in this branch with targeted tests.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `438-dashboard-before-fix.png` | P1-12 | Pre-fix: Pending 0 despite change 7 being open and shelved, and Resolve "—" while `resolve -n` reports one file. Open 4, Shelved 1, Submitted 6, Jobs 2, Fixes 1, Have 6, Out of sync 2. |
+| `439-dashboard-live-all-widgets.png` | P1-12 | Post-fix: Pending 1, Open 4, Shelved 1, Submitted 6, Jobs 2, Fixes 1, Have 6, Out of sync 2, Resolve 1 with "user-resolve -n"; six recent submitted changes. |
+| `440-dashboard-widgets-menu.png` | P1-12 | Widgets menu with all nine checkboxes selected and the Recent changes limit. |
+| `441-dashboard-configured-3-columns.png` | P1-12 | Jobs, Fixes and Have revisions unchecked; Columns changed from 5 to 3 in the live DragValue. Six tiles in three columns; the persisted keys agree. |
+| `442-dashboard-auto-refresh.png` | P1-12 | After change 9 was created outside the GUI, the 5-second timer updated Pending 1 -> 2 and Open 4 -> 5 without Update now or F5. |
+| `443-dashboard-layout-restored.png` | P1-12 | After SIGKILL and relaunch, the six-widget, three-column layout and the current five open files returned. |
+| `444-dashboard-source-failed-before-fix.png` | P1-12 | Server stopped: explicit dashes and "Not connected" notes, layout retained, but the banner wrongly claimed the last successful counts were still shown. |
+| `445-dashboard-source-failed-fixed.png` | P1-12 | Same failure after the copy fix: counts are unavailable until the connection returns; six widgets and three columns unchanged. |
+| `446-empty-dashboard.png` | P1-12 | Empty server and workspace: every count is 0, Resolve is 0, and Out of sync is "—" with the Files-view prerequisite. |
+| `447-dashboard-live.txt` | P1-12 | Environment, build hashes, seed, server counts, defects/fixes, per-frame observations, checks and residual limits. |
