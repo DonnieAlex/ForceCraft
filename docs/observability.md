@@ -39,7 +39,8 @@ The server logs a periodic admission line:
 ```text
 forcecraft: admission stats accepted=... rejected_global=... rejected_per_ip=...
   tls_failures=... auth_failures=... idle_timeouts=... disconnects=... active=...
-  strict_commits=...
+  backoff_activations=... backoff_active=... backoff_max_remaining_secs=...
+  backoff_resets=... strict_commits=...
 ```
 
 | Field | Meaning |
@@ -52,10 +53,18 @@ forcecraft: admission stats accepted=... rejected_global=... rejected_per_ip=...
 | `idle_timeouts` | Reads that ended at the idle timeout. |
 | `disconnects` | Clean peer closes and reset/broken-pipe endings. |
 | `active` | Current admitted connections. |
+| `backoff_activations` | Login attempts refused because a backoff window was still open. |
+| `backoff_active` | User/host failure records currently inside a backoff window. |
+| `backoff_max_remaining_secs` | Longest remaining backoff window in seconds, or `0` when none is open. |
+| `backoff_resets` | Active backoff records removed by a successful login. |
 | `strict_commits` | Successful per-command commits while `FORCECRAFT_STRICT_WAL=1`; zero otherwise. |
 
 Set `FORCECRAFT_ADMISSION_STATS_SECS` to another interval or `0` to disable the
-line. Immediate per-rejection log messages still appear.
+line. Immediate per-rejection log messages still appear. The backoff fields are
+aggregates only: the failure-map key (user name plus peer address) never reaches
+the line or `admin sysinfo`. `backoff_active` and `backoff_max_remaining_secs`
+are gauge values sampled when the line is written; `backoff_activations` and
+`backoff_resets` are cumulative since process start.
 
 `FORCECRAFT_STRICT_WAL=1` is an opt-in, off by default. It commits each
 mutating command before its `release` and reports a commit failure to the

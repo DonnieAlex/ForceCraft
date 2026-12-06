@@ -213,7 +213,9 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
 - Login failures are counted per user+host; after five failures the server
   applies an exponential delay (1–64 s) before another attempt. The failure map
   is capped and pruned; account existence is not disclosed beyond the existing
-  reference messages.
+  reference messages. The periodic admission line reports aggregate backoff
+  activations, the number of open windows, the longest remaining delay and
+  successful-login resets, without user names or host addresses.
 - Git graph output is bounded (`log -n 1000`, `rev-list --max-count=10000`) and
   a `cat-file` blob larger than the text materialization ceiling is refused
   before reading it.
