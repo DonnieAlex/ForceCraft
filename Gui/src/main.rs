@@ -77986,3 +77986,53 @@ mod job_view_layout_tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+mod instance_socket_tests {
+    use super::{notify_existing_instance, start_instance_listener};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    fn test_socket_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "forcecraft-instance-test-{}-{name}.sock",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn focus_message_round_trips_and_socket_is_private() {
+        let path = test_socket_path("focus");
+        let _ = std::fs::remove_file(&path);
+        let rx = start_instance_listener(path.clone()).expect("the listener binds");
+
+        let mode = std::fs::metadata(&path)
+            .expect("the socket exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the instance socket must stay private");
+
+        assert!(
+            notify_existing_instance(&path),
+            "a bound listener accepts the second launch"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("the focus line reaches the running instance"),
+            "focus"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn missing_socket_starts_a_new_instance() {
+        let path = test_socket_path("missing");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !notify_existing_instance(&path),
+            "no listener must not report an existing instance"
+        );
+    }
+}

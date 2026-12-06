@@ -2,19 +2,33 @@
 
 This guide takes a clean server host to a ForceCraft server that is:
 
-- running under systemd (Linux) or as a native Windows service,
+- running under systemd on Linux, the supported deployment target,
 - protected by TLS,
 - administered by an explicit super user,
 - populated with real users/groups and an access-control table,
 - ready to sit behind a TCP/SNI reverse proxy for Internet access.
 
+### Supported platforms
+
+| Target | Status |
+|---|---|
+| Linux x86_64 | **Supported.** The only platform with a published artifact and a supported installer. |
+| Windows x86_64 | **Build groundwork only.** The PowerShell installer and service code exist in the tree, but no Windows release archive is published, the installer is not in the release tarball, and no CI job builds or runs it. Do not treat a Windows install as supported. |
+| macOS | **Not supported.** There is no build, package, installer or service integration. |
+
+The desktop client follows the same boundary. Its file associations, Open With
+and single-instance behaviour are documented in
+[`docs/os-integration.md`](../docs/os-integration.md).
+
 ## Automated installation
 
-The repository ships installers for both service managers. They create the
-service account (Linux), directories, environment file, and autostart service.
-Both support a dry-run mode that changes nothing. They expect the release
-binary: build it with `cargo build --release -p forcecraft` (the Linux release
-tarball also includes it; Windows releases are not published).
+The repository ships the supported Linux systemd installer and a Windows
+PowerShell script kept as unsupported build groundwork. The Linux installer
+creates the service account, directories, environment file and autostart
+service. Both scripts support a dry-run mode that changes nothing. They expect
+the release binary: build it with
+`cargo build --release -p forcecraft` (the Linux release tarball also includes
+it; Windows releases are not published).
 
 ### Verify the release download
 
@@ -62,8 +76,8 @@ share one host.
 `--open-firewall` adds the TCP port through firewalld or ufw when available.
 Omit it if another firewall manager owns the host.
 
-Windows (from a source checkout with the release binary built, then use an
-elevated PowerShell):
+Windows (unsupported build groundwork: from a source checkout with the release
+binary built, then use an elevated PowerShell):
 
 ```powershell
 .\scripts\install-server-windows.ps1 -WhatIf
@@ -90,8 +104,9 @@ where you prefer to install the unit/service by hand.
 
 | Component | Notes |
 |---|---|
-| Linux | x86_64. CI builds and tests in a Rocky Linux 9 container; the released tarball targets Rocky 9 / glibc 2.34 or newer. |
-| Windows | Windows 10/Server 2016 or newer, PowerShell 5.1, x86_64. |
+| Linux | x86_64, supported target. CI builds and tests in a Rocky Linux 9 container; the released tarball targets Rocky 9 / glibc 2.34 or newer. |
+| Windows | Build groundwork only, not a supported target. The native service script and Windows source branches are unverified work in progress; no release archive is published. |
+| macOS | Not supported: no build, package, installer or service integration. |
 | Rust toolchain | Only when building from source (`cargo`, `rustc`). |
 | Official `p4` client | Needed on the admin workstation for every administrative command. |
 | OpenSSL | To create certificates or inspect them. |
@@ -331,11 +346,13 @@ or, in proxy-terminates-TLS mode, without `, TLS`.
 
 ---
 
-### 5a. Windows native service
+### 5a. Windows native service (unsupported build groundwork)
 
-On Windows, from a source checkout with the release binary built, use a directory such as
-`C:\ForceCraft`, open an elevated PowerShell, and run the installer from the
-repository or the extracted package:
+Windows is not a supported deployment target and no Windows release archive is
+published. The following is source-checkout material for ongoing Windows work,
+not an installation promise. From a source checkout with the release binary
+built, use a directory such as `C:\ForceCraft`, open an elevated PowerShell, and
+run the installer from the repository:
 
 ```powershell
 .\install-server-windows.ps1 -WhatIf                 # inspect actions only

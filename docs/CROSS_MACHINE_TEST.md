@@ -24,8 +24,9 @@ sudo scripts/install-server-linux.sh \
 servers share a host (for example a container series). `--config-dir` likewise
 defaults to `/etc/forcecraft`.
 
-Windows (from a source checkout, elevated PowerShell; Windows release archives
-are not published):
+Windows is not a supported target: the following is unsupported build
+groundwork from a source checkout, run in an elevated PowerShell. No Windows
+release archive is published.
 
 ```powershell
 cargo build --release -p forcecraft
@@ -54,7 +55,8 @@ The default depot named `depot` is created by the server on first use.
 The single `forcecraft-linux-x86_64.tar.gz` release contains the server,
 proxy, broker, fcc and `forcecraft-gui`, plus the installer and installation
 guide. Unpack it on each machine and use the binaries for that host. To build
-the desktop client from source instead (required on Windows):
+the desktop client from source instead (Linux is the supported target; a
+Windows source build is unsupported):
 
 ```sh
 cargo build --release -p forcecraft-gui
