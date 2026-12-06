@@ -1,0 +1,47 @@
+738 — Context menu customization tests (#203)
+
+Worktree: ../fc-wt-203
+Branch: issue/203-context-tests
+Date: 2026-12-06
+
+Command:
+  cargo test -p forcecraft-gui context
+
+Result:
+  running 14 tests
+  test diff_parse_tests::unified_hunk_ranges_additions_deletions_and_context ... ok
+  test context_menu_tests::built_in_keys_are_stable_and_round_trip_at_the_store_limit ... ok
+  test context_menu_tests::context_menu_and_double_click_preferences_survive_a_restart ... ok
+  test context_menu_tests::custom_tools_are_appended_filtered_and_individually_removable ... ok
+  test context_menu_tests::double_click_preference_changes_the_folder_action ... ok
+  test context_menu_tests::hiding_one_item_works_in_each_named_context ... ok
+  test context_menu_tests::hiding_every_item_shows_a_disabled_note_without_dispatch ... ok
+  test context_menu_tests::removed_custom_tool_targets_are_reported_not_dispatched ... ok
+  test context_menu_tests::saved_visibility_and_order_change_the_live_menu ... ok
+  test context_menu_tests::unsupported_double_click_actions_fall_back_to_default ... ok
+  test context_menu_tests::unsupported_items_keep_a_reason_and_never_yield_a_click_action ... ok
+  test context_menu_tests::supported_contexts_expose_built_in_items_and_round_trip_their_samples ... ok
+  test os_integration_tests::file_row_context_menu_resolves_open_with_from_the_depot_slot ... ok
+  test unloaded_surface_tests::workspace_context_menu_offers_unload_and_open_unloaded ... ok
+
+  test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 300 filtered out; finished in 0.20s
+
+Coverage added by context_menu_tests:
+  - Built-in items for every object type, including the file (tree file and
+    file row), folder, pending changelist, stream and workspace contexts, and
+    the runtime-only menus that stay outside the preference model.
+  - Stable preference keys for an action plus its label, including a live name
+    inside quotes, and an encode/decode round-trip at the store limit.
+  - Show/hide per named context, reordering, hidden-slot retention, and the
+    all-hidden explanatory row.
+  - Custom-tool inclusion and applicability filtering, an unknown saved key
+    ignored instead of rendered, the top-level removal of the whole submenu,
+    and the stale-target report after a tool is removed.
+  - Unsupported entries stay disabled with a reason and carry no action; the
+    click gate returns no action for disabled state as well.
+  - Visibility/order and double-click actions survive a restart; Reset removes
+    the stored model and the built-in menu returns.
+  - Unsupported double-click choices and unknown keys fall back to Default; a
+    changed folder action takes effect without opening a file.
+
+Note: this is a focused unit run, not a live server-backed customization run.
