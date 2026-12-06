@@ -15762,83 +15762,128 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue;
                 }
                 let data = msg.get_str("data").unwrap_or_default().to_string();
-                let stored = { state.write_ok().passwords.get(&user).cloned() };
-                match stored {
-                    None => {
-                        admission.auth_failures.fetch_add(1, Ordering::Relaxed);
-                        record_login_failure(&user, peer);
-                        send_message_line(&mut stream, "805379379", "Password must be set before access can be granted.", &[])?;
-                        send_release(&mut stream)?;
-                    }
-                    Some(p) if verify_password(&p, &data) => {
-                        login_reset_after_success(&user, peer, admission);
-                        // Upgrade legacy plaintext/hash records on successful login.
-                        let needs_upgrade = !p.starts_with("fc1$");
-                        let server_addr = local
-                            .map(|l| l.to_string())
-                            .unwrap_or_else(|| "127.0.0.1:1666".to_string());
-                        let ticket = random_hex(16);
-                        let expires = unix_now() + TICKET_LIFETIME_SECS;
-                        // Fresh challenge for the post-login proof of possession.
-                        let challenge = random_hex(16);
-                        {
-                            let mut st = state.write_ok();
-                            if needs_upgrade {
-                                st.passwords.insert(user.clone(), hash_password(&data));
-                            }
-                            st.tickets.insert(user.clone(), ticket.clone());
-                            st.ticket_expiry.insert(user.clone(), expires);
-                            st.ticket_checks.remove(&user);
-                        }
-                        // An unauthenticated login frame is exempt from the
-                        // generic request guard, so record it directly. A
-                        // re-login on an authenticated connection is already
-                        // covered by that guard; recording it again would write
-                        // two lines for one request.
-                        if audit_guard.is_none() {
-                            audit_command(
-                                &user,
-                                &client,
-                                "login",
-                                &Message::new(),
-                                peer,
-                                AUDIT_STATE_CHANGED,
-                            );
-                        }
-                        mutated = true;
-                        mark_persist_dirty();
-                        // No dispatch-time wake: the crypto frame's release
-                        // commits the issued ticket, and a connection that
-                        // ends earlier is saved at connection end.
-                        let mut sp = Message::new();
-                        sp.put("serverAddress", server_addr.as_str())
-                            .put("data", ticket.as_str())
-                            .put("user", user.as_str())
-                            .put("data2", "login")
-                            .put("func", "client-SetPassword");
-                        send(&mut stream, &sp)?;
-                        let mut ck = Message::new();
-                        ck.put("serverAddress", server_addr.as_str())
-                            .put("token", challenge.as_str())
-                            .put("confirm", "crypto")
-                            .put("user", user.as_str())
-                            .put("func", "client-Crypto");
-                        send(&mut stream, &ck)?;
-                        fseq += 1;
-                        let mut fl = Message::new();
-                        fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
-                        send(&mut stream, &fl)?;
-                        login_challenge = Some(challenge);
-                        login_crypto_pending = true;
-                        continue;
-                    }
-                    Some(_) => {
+                let ldap_config = match forcecraft::ldap::LdapConfig::from_env() {
+                    Ok(config) => config,
+                    Err(error) => {
+                        eprintln!("forcecraft: LDAP authentication is misconfigured: {error}");
                         admission.auth_failures.fetch_add(1, Ordering::Relaxed);
                         record_login_failure(&user, peer);
                         send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
                         send_release(&mut stream)?;
+                        continue;
                     }
+                };
+                // When LDAP is configured it is the only password authority:
+                // a directory denial, timeout or configuration error never
+                // falls through to a stored local password.
+                let ldap_enabled = ldap_config.is_some();
+                let (authenticated, ldap_groups) = if let Some(config) = ldap_config {
+                    match config.authenticate(&user, &data) {
+                        Ok(identity) => (true, identity.groups),
+                        Err(error) => {
+                            eprintln!(
+                                "forcecraft: LDAP login rejected for '{}': {error}",
+                                user
+                            );
+                            (false, Vec::new())
+                        }
+                    }
+                } else {
+                    let stored = { state.write_ok().passwords.get(&user).cloned() };
+                    match stored {
+                        None => {
+                            admission.auth_failures.fetch_add(1, Ordering::Relaxed);
+                            record_login_failure(&user, peer);
+                            send_message_line(&mut stream, "805379379", "Password must be set before access can be granted.", &[])?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        Some(p) if verify_password(&p, &data) => (true, Vec::new()),
+                        Some(_) => (false, Vec::new()),
+                    }
+                };
+                if !authenticated {
+                    admission.auth_failures.fetch_add(1, Ordering::Relaxed);
+                    record_login_failure(&user, peer);
+                    send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
                 }
+                login_reset_after_success(&user, peer, admission);
+                // Upgrade legacy plaintext/hash records on a successful local
+                // login. Directory logins never touch the local password map.
+                let needs_upgrade = !ldap_enabled
+                    && state
+                        .read_ok()
+                        .passwords
+                        .get(&user)
+                        .map(|stored| !stored.starts_with("fc1$"))
+                        .unwrap_or(false);
+                if !ldap_groups.is_empty() {
+                    apply_ldap_group_memberships(state, &user, &ldap_groups);
+                }
+                let server_addr = local
+                    .map(|l| l.to_string())
+                    .unwrap_or_else(|| "127.0.0.1:1666".to_string());
+                let ticket = random_hex(16);
+                let expires = unix_now() + TICKET_LIFETIME_SECS;
+                // Fresh challenge for the post-login proof of possession.
+                let challenge = random_hex(16);
+                {
+                    let mut st = state.write_ok();
+                    if ldap_enabled {
+                        st.users
+                            .entry(user.clone())
+                            .or_insert_with(|| format!("{}@{}", user, client));
+                    }
+                    if needs_upgrade {
+                        st.passwords.insert(user.clone(), hash_password(&data));
+                    }
+                    st.tickets.insert(user.clone(), ticket.clone());
+                    st.ticket_expiry.insert(user.clone(), expires);
+                    st.ticket_checks.remove(&user);
+                }
+                // An unauthenticated login frame is exempt from the
+                // generic request guard, so record it directly. A
+                // re-login on an authenticated connection is already
+                // covered by that guard; recording it again would write
+                // two lines for one request.
+                if audit_guard.is_none() {
+                    audit_command(
+                        &user,
+                        &client,
+                        "login",
+                        &Message::new(),
+                        peer,
+                        AUDIT_STATE_CHANGED,
+                    );
+                }
+                mutated = true;
+                mark_persist_dirty();
+                // No dispatch-time wake: the crypto frame's release
+                // commits the issued ticket, and a connection that
+                // ends earlier is saved at connection end.
+                let mut sp = Message::new();
+                sp.put("serverAddress", server_addr.as_str())
+                    .put("data", ticket.as_str())
+                    .put("user", user.as_str())
+                    .put("data2", "login")
+                    .put("func", "client-SetPassword");
+                send(&mut stream, &sp)?;
+                let mut ck = Message::new();
+                ck.put("serverAddress", server_addr.as_str())
+                    .put("token", challenge.as_str())
+                    .put("confirm", "crypto")
+                    .put("user", user.as_str())
+                    .put("func", "client-Crypto");
+                send(&mut stream, &ck)?;
+                fseq += 1;
+                let mut fl = Message::new();
+                fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                send(&mut stream, &fl)?;
+                login_challenge = Some(challenge);
+                login_crypto_pending = true;
+                continue;
             }
 
             "crypto" => {
@@ -22557,6 +22602,39 @@ fn depot_path(file: &str) -> String {
     }
 }
 
+/// Apply the group attribute returned by a successful directory bind.
+///
+/// The existing group model stores members as a flat user list, so a mapped
+/// group is created when absent and the user is added without disturbing other
+/// members, owners or subgroups. Membership is additive: a later directory
+/// change does not remove a member (see `docs/server-ldap.md`).
+fn apply_ldap_group_memberships(
+    state: &Arc<RwLock<State>>,
+    user: &str,
+    groups: &[String],
+) {
+    if groups.is_empty() || user.trim().is_empty() {
+        return;
+    }
+    let mut st = state.write_ok();
+    for group in groups {
+        let name = group.trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            continue;
+        }
+        let record = st
+            .groups
+            .entry(name.to_string())
+            .or_insert_with(|| GroupRecord {
+                name: name.to_string(),
+                ..GroupRecord::default()
+            });
+        if !record.users.iter().any(|member| member == user) {
+            record.users.push(user.to_string());
+        }
+    }
+}
+
 /// Whether a protection rule's user/group field matches `user`.
 fn who_matches(st: &State, isgroup: &str, who: &str, user: &str) -> bool {
     if who == "*" || who == user {
@@ -27855,6 +27933,44 @@ mod security_tests {
     }
 
     #[test]
+    fn ldap_groups_create_forcecraft_groups_and_extend_protection() {
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.groups.insert(
+                "ops".to_string(),
+                GroupRecord {
+                    name: "ops".to_string(),
+                    description: "existing".to_string(),
+                    owners: vec!["owner".to_string()],
+                    users: vec!["bob".to_string()],
+                    ..GroupRecord::default()
+                },
+            );
+        }
+        apply_ldap_group_memberships(
+            &state,
+            "alice",
+            &[
+                "ops".to_string(),
+                "developers".to_string(),
+                "developers".to_string(),
+                String::new(),
+            ],
+        );
+        {
+            let mut st = state.write_ok();
+            assert_eq!(st.groups["ops"].users, vec!["bob", "alice"]);
+            assert_eq!(st.groups["ops"].owners, vec!["owner"]);
+            assert_eq!(st.groups["developers"].users, vec!["alice"]);
+            st.protects = "write group developers * //...\n".to_string();
+        }
+        let st = state.read_ok();
+        assert!(has_write_access(&st, "alice", "//depot/file.txt"));
+        assert!(!has_write_access(&st, "bob", "//depot/file.txt"));
+    }
+
+    #[test]
     fn password_hash_roundtrips_and_rejects_wrong_secret() {
         let stored = hash_password("secret-value");
         assert!(stored.starts_with("fc1$"));
@@ -28443,6 +28559,62 @@ mod audit_tests {
         std::env::remove_var("FORCECRAFT_ALLOW_PLAIN_REPLICATION");
         std::env::remove_var("FORCECRAFT_REPL_SECRET");
         std::env::remove_var("FORCECRAFT_REPL_ALLOW_LEGACY");
+    }
+
+    struct LdapEnvGuard(Vec<&'static str>);
+
+    impl Drop for LdapEnvGuard {
+        fn drop(&mut self) {
+            for name in &self.0 {
+                std::env::remove_var(name);
+            }
+        }
+    }
+
+    #[test]
+    fn ldap_enabled_does_not_fall_back_to_a_local_password() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let names = [
+            "FORCECRAFT_LDAP_URL",
+            "FORCECRAFT_LDAP_BIND_DN",
+            "FORCECRAFT_LDAP_BIND_PASSWORD",
+            "FORCECRAFT_LDAP_BASE_DN",
+            "FORCECRAFT_LDAP_USER_FILTER",
+            "FORCECRAFT_LDAP_USER_ATTRIBUTE",
+            "FORCECRAFT_LDAP_GROUP_ATTRIBUTE",
+        ];
+        let _guard = LdapEnvGuard(names.to_vec());
+        std::env::set_var("FORCECRAFT_LDAP_URL", format!("ldap://{address}"));
+        std::env::set_var(
+            "FORCECRAFT_LDAP_BIND_DN",
+            "cn=svc,dc=example,dc=com",
+        );
+        std::env::set_var("FORCECRAFT_LDAP_BIND_PASSWORD", "service-secret");
+        std::env::set_var("FORCECRAFT_LDAP_BASE_DN", "dc=example,dc=com");
+        std::env::set_var("FORCECRAFT_LDAP_USER_FILTER", "(uid={user})");
+
+        let root = temp_root("ldap-no-fallback");
+        let state = Arc::new(RwLock::new(default_state()));
+        state
+            .write_ok()
+            .passwords
+            .insert("alice".to_string(), "local-secret".to_string());
+
+        let mut login = request("dm-Login", "alice", "wsa");
+        login.put("data", "local-secret");
+        run(&root, &state, &[login]);
+
+        let st = state.read_ok();
+        assert!(
+            st.tickets.is_empty() && st.ticket_expiry.is_empty(),
+            "an unreachable directory must not issue a ticket from the local password"
+        );
+        assert_eq!(st.passwords["alice"], "local-secret");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
