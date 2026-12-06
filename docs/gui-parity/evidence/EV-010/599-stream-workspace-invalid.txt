@@ -1,0 +1,54 @@
+Stream-aware workspace defaults: non-stream regression and refusals
+Issue #161 (S3), 2026-12-06
+Implementation: branch issue/161-stream-workspace, commit 2b5b99f
+
+Environment
+- Server: target/debug/forcecraft (this branch), FORCECRAFT_PORT=18762,
+  FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_ROOT=/tmp/opencode/fc-161-live2/root,
+  FORCECRAFT_SUPERUSER=accept.
+- Client: target/debug/fcc with P4PORT=127.0.0.1:18762, P4USER=accept,
+  P4CLIENT=plain-ws, isolated P4TRUST.
+
+Non-stream regression
+  Saved a workspace form with
+    View:
+    	//depot/... //plain-ws/...
+    (no Stream field)
+  Read-back still contains
+    View:
+    	//depot/... //plain-ws/...
+  and has no Stream: field. The save is unchanged by the stream-aware path.
+
+Missing stream
+  Saved the same form with Stream: //streams/absent. The client first reads the
+  stream spec; the server returns its unsaved template, which has no Update
+  field, so the client refuses the save.
+  stderr:
+    fcc: Stream '//streams/absent' doesn't exist.
+  exit status: 1
+
+Malformed stream
+  Saved with Stream: not-a-stream.
+  stderr:
+    fcc: Stream 'not-a-stream' is not a depot path such as //depot/main.
+  exit status: 1
+
+Post-failure state
+  fcc clients listed only
+    Client plain-ws 2026/12/06 root /tmp/opencode/fc-161-live2/ws ''
+  so neither refused save created a workspace record.
+
+Checks
+- invalid_and_missing_streams_are_refused_before_save covers the malformed and
+  missing branches and asserts the lookup is not attempted for a malformed name.
+- missing_stream_save_aborts_without_writing_a_workspace drives the live wire
+  path and asserts dm-AbortCommand instead of dm-UpdateClientSpec.
+- cargo test -p forcecraft-client: 93 lib tests + 19 fcc tests passed.
+- cargo check -p forcecraft-client clean.
+- ./scripts/check-original-prose.sh ok.
+
+Limits
+- A stream name that exists but has no share/import path is refused by the same
+  view-generation helper; that branch is unit-tested but not exercised live.
+- The server still accepts a Stream field from another client implementation;
+  this validation lives in fcc, so S3 is a CLI/client guarantee.

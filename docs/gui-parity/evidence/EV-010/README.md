@@ -5,9 +5,9 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06, merged `f899043`): 597 numbered records, contiguous
-1–597, and every existing record stays named below. This refresh added no new
-evidence number.
+Index status (2026-12-06, issue #161): 599 numbered records, contiguous 1–599,
+and every existing record stays named below. This refresh added the stream
+workspace records 598–599.
 
 ## Environment
 
@@ -1446,3 +1446,16 @@ signal it painted the documented Dark fallback.
 | [`596-gui-theme-system-dark.png`](596-gui-theme-system-dark.png) | P2-7 | System mode with `GTK_THEME=Adwaita:dark` paints dark. |
 | [`597-gui-theme-relaunch-light.png`](597-gui-theme-relaunch-light.png) | P2-7 | After the live Light choice was persisted and the window closed, a relaunch with no theme override starts light. |
 | [`live-gui-theme.txt`](live-gui-theme.txt) | P2-7 | Environment, build commit, live click sequence, settings excerpt, frames, checks, focused tests and [PENDING] icon/font/count residual. |
+
+## Stream workspace defaults — live CLI check (2026-12-06)
+
+A disposable loopback server created a `stream` depot at `//streams/1` and the
+server's default mainline `//streams/main`. The `fcc` workspace save named that
+stream with a hand-written `//depot/...` view. The client read the stream spec,
+replaced the view with the stream mapping, and the server read-back retained
+both the view and the association.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`598-stream-workspace-view.txt`](598-stream-workspace-view.txt) | #161 S3 | `client -o` after the save shows `View: //streams/main/... //stream-ws/...` and `Stream: //streams/main`; the old view is gone. |
+| [`599-stream-workspace-invalid.txt`](599-stream-workspace-invalid.txt) | #161 S3 | A non-stream workspace keeps `//depot/... //plain-ws/...` and no `Stream:`; missing `//streams/absent` and malformed `not-a-stream` both exit 1 with no workspace stored. |

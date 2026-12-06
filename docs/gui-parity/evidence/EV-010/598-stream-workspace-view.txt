@@ -1,0 +1,58 @@
+Stream-aware workspace defaults: generated view and association
+Issue #161 (S3), 2026-12-06
+Implementation: branch issue/161-stream-workspace, commit 2b5b99f
+
+Environment
+- Server: target/debug/forcecraft (this branch), FORCECRAFT_PORT=18761,
+  FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_ROOT=/tmp/opencode/fc-161-live/root,
+  FORCECRAFT_SUPERUSER=accept.
+- Client: target/debug/fcc (this branch), P4PORT=127.0.0.1:18761,
+  P4USER=accept, P4CLIENT=stream-ws, isolated P4TRUST and workspace root
+  /tmp/opencode/fc-161-live/ws.
+
+Setup
+  fcc depot -i
+    Depot:	streams
+    Type:	stream
+    StreamDepth:	//streams/1
+    Map:	streams/...
+  The server created the default mainline //streams/main with Paths: share ...
+
+Saved form (client -i on stdin; Client, Owner and Root fields omitted here)
+  View:
+  	//depot/... //stream-ws/...
+  Stream:	//streams/main
+
+Read-back (client -o, comment header removed)
+  Client:	stream-ws
+  Update:	2026/12/06 15:38:59
+  Access:	2026/12/06 15:38:59
+  Owner:	accept
+  Root:	/tmp/opencode/fc-161-live/ws
+  Options:	noallwrite noclobber nocompress unlocked nomodtime normdir noaltsync
+  SubmitOptions:	submitunchanged
+  View:
+  	//streams/main/... //stream-ws/...
+  Stream:	//streams/main
+
+Observed
+- The hand-written //depot/... mapping is absent; the generated
+  //streams/main/... -> //stream-ws/... line is stored.
+- Stream: //streams/main round-trips unchanged, so reopening the workspace
+  keeps the association and a later save regenerates the same view.
+- Re-saving the read-back form produced the same View and Stream fields.
+
+Checks
+- cargo test -p forcecraft-client: 93 lib tests + 19 fcc tests passed,
+  including stream_view_maps_share_import_and_exclude_paths,
+  stream_workspace_replaces_the_hand_written_view,
+  non_stream_workspace_keeps_its_bytes, and
+  stream_workspace_save_reads_the_stream_then_round_trips.
+- cargo check -p forcecraft-client clean.
+- ./scripts/check-original-prose.sh ok.
+
+Limits
+- Live run used only a mainline stream with Paths: share ...; the unit tests
+  cover share subpaths, imports and excludes.
+- Switch updates the stored Stream association; the view is regenerated on the
+  next workspace save rather than by the switch command itself.

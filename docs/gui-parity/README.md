@@ -55,7 +55,7 @@ Those strings are isolated (for example `Server/src/spec_help.rs`) and marked co
 ### Status snapshot (last refreshed 2026-12-06, commit `f899043`)
 
 Last refreshed 2026-12-06 against merged `origin/master` `f899043`. The numbered
-EV-010 set is complete at 597 records, contiguous 1–597. The workspace test list
+EV-010 set is complete at 599 records, contiguous 1–599. The workspace test list
 at that commit is 786 tests (server 444 = 191 lib + 253 bin; client 106 =
 87 lib + 19 fcc; GUI 236) across nine unit targets plus two doc-test targets
 with no doc tests. Parity was not re-run for this refresh: client 69/69 and
@@ -67,7 +67,7 @@ server 81/81 remain the last recorded matrix results.
 | P1 | 17 / 17 | 0 | P1-1 through P1-17 are live-verified. Explicit core gaps remain: P1-3 syntax highlighting/audio-video, P1-7 charset/MFA, P1-15 Get Revision, P1-17 MOTD. |
 | P2 | 2 full + 8 partial | 3 blocked | Full: P2-1, P2-11. Partial: P2-2, P2-3, P2-4, P2-7 (theme verified; icon scaling, font pickers and item counts `[PENDING]`, #290), P2-9, P2-10 (policy verified under decision 0002; update/analytics/MOTD `[PENDING]`), P2-12, P2-13. Blocked: P2-5 DVCS (#288/#303), P2-6 administration (#289/#302), P2-8 search/review (#291/#304). |
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (597 numbered evidence items, contiguous 1–597). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests at `f899043`: 786 (server 444 = 191 lib + 253 bin; client 106 = 87 lib + 19 fcc; GUI 236), nine unit targets plus two empty doc-test targets.
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (599 numbered evidence items, contiguous 1–599). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests at `f899043`: 786 (server 444 = 191 lib + 253 bin; client 106 = 87 lib + 19 fcc; GUI 236), nine unit targets plus two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 

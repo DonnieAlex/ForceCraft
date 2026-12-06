@@ -117,6 +117,24 @@ EOF
 When a spec command sends `-i`, the client reads all of stdin before opening
 the connection and supplies it when the server asks.
 
+A workspace form that names a `Stream:` is completed before it is sent. The
+client reads that stream specification, renders its `share`, `import` and
+`exclude` paths into the workspace `View:`, and keeps the `Stream:` field so a
+later `client -o` still reports the association. A missing or malformed stream
+name stops the save with an error and stores no workspace. Forms without a
+`Stream:` field keep the view exactly as supplied.
+
+```sh
+fcc stream -o //streams/main
+fcc client -i <<'EOF'
+Client:	stream-ws
+Owner:	accept
+Root:	/home/accept/stream-ws
+Stream:	//streams/main
+EOF
+fcc client -o stream-ws    # View maps //streams/main/... and Stream is retained
+```
+
 ## Workspace scan: status, reconcile, clean
 
 `status`, `reconcile`, and `clean` scan the client root and compare it with the

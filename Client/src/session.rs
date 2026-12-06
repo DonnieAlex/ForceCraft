@@ -300,6 +300,10 @@ pub struct Session<'a> {
     conn: Conn,
     ticket: Option<String>,
     spec: Option<String>,
+    /// Connection path used only for a nested stream-spec lookup when a
+    /// workspace save names a stream. Keeping it here means the lookup uses
+    /// the same proxy as the command it supports.
+    proxy: Option<ProxyConfig>,
     downloads: HashMap<String, Download>,
     deferred: VecDeque<Message>,
     error: bool,
@@ -377,6 +381,7 @@ impl<'a> Session<'a> {
             conn: link.conn,
             ticket,
             spec: None,
+            proxy: proxy.cloned(),
             downloads: HashMap::new(),
             deferred: VecDeque::new(),
             error: false,
@@ -746,6 +751,23 @@ impl<'a> Session<'a> {
             return self.send(&reply);
         };
         let confirm = msg.get_str("confirm").unwrap_or("client-InputData").to_string();
+        // A workspace save that names a stream gets the stream-derived view.
+        // The stream must already exist; an invalid or unknown name aborts
+        // before the server can store a half-configured workspace.
+        let spec = if confirm == "dm-UpdateClientSpec" {
+            match self.stream_client_spec(&spec) {
+                Ok(spec) => spec,
+                Err(error) => {
+                    self.error = true;
+                    self.ui.line(&format!("fcc: {error}"), true);
+                    let mut reply = Message::new();
+                    reply.put("func", "dm-AbortCommand");
+                    return self.send(&reply);
+                }
+            }
+        } else {
+            spec
+        };
         let mut reply = Message::new();
         reply
             .put("data", spec.as_str())
@@ -756,6 +778,31 @@ impl<'a> Session<'a> {
             .put("os", "UNIX")
             .put("func", confirm.as_str());
         self.send(&reply)
+    }
+
+    /// Replace the view in a workspace save with the view generated from its
+    /// `Stream:` field. A spec without a stream keeps its bytes unchanged.
+    fn stream_client_spec(&self, spec: &str) -> Result<String, String> {
+        stream_aware_input(spec, &self.cfg.client, |stream| {
+            self.fetch_stream_spec(stream)
+        })
+    }
+
+    fn fetch_stream_spec(&self, stream: &str) -> Result<String, String> {
+        let mut cfg = self.cfg.clone();
+        cfg.input_spec = None;
+        let mut ui = NullUi;
+        let session = Session::open_with_proxy(&cfg, &mut ui, self.proxy.as_ref())?;
+        let outcome = session.run(
+            "user-stream",
+            &["-o".to_string(), stream.to_string()],
+        )?;
+        if outcome.error {
+            return Err(format!("Stream '{stream}' doesn't exist."));
+        }
+        outcome
+            .spec
+            .ok_or_else(|| format!("Stream '{stream}' returned no specification."))
     }
 
     fn safe_workspace_path(&self, path: &str) -> Option<PathBuf> {
@@ -2014,6 +2061,279 @@ fn unified_hunks(script: &[Edit<'_>]) -> String {
         }
     }
     out
+}
+
+/// Sink for the short-lived nested session that reads a stream specification.
+struct NullUi;
+
+impl Ui for NullUi {
+    fn line(&mut self, _text: &str, _error: bool) {}
+    fn text(&mut self, _data: &[u8]) {}
+    fn debug(&mut self, _text: &str) {}
+    fn password(&mut self, _prompt: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+/// Apply the stream defaults to a workspace save. The lookup is injected so
+/// the validation branches stay testable without a server.
+fn stream_aware_input<F>(spec: &str, client: &str, mut fetch: F) -> Result<String, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let Some(stream) = spec_field(spec, "Stream") else {
+        return Ok(spec.to_string());
+    };
+    let stream = stream.trim();
+    if stream.is_empty() {
+        return Ok(spec.to_string());
+    }
+    if !valid_stream_name(stream) {
+        return Err(format!(
+            "Stream '{stream}' is not a depot path such as //depot/main."
+        ));
+    }
+    let stream_spec = fetch(stream)?;
+    // `stream -o` renders a template for a name it does not know. A saved
+    // stream always carries Update; the template does not.
+    if spec_field(&stream_spec, "Update").is_none() {
+        return Err(format!("Stream '{stream}' doesn't exist."));
+    }
+    apply_stream_view(client, spec, &stream_spec)
+        .map_err(|error| format!("Stream '{stream}' cannot supply a workspace view: {error}"))
+}
+
+/// One field from a spec form, including indented continuation lines.
+fn spec_field(data: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}:");
+    let mut lines = data.lines();
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let first = rest.trim();
+            if !first.is_empty() {
+                return Some(first.to_string());
+            }
+            let mut parts = Vec::new();
+            for next in lines.by_ref() {
+                if next.starts_with('\t') || next.starts_with("    ") {
+                    parts.push(next.trim().to_string());
+                } else if next.trim().is_empty() {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+/// A stream name is a depot path with at least one component below it.
+fn valid_stream_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("//") else {
+        return false;
+    };
+    let components: Vec<&str> = rest.split('/').collect();
+    components.len() >= 2
+        && components.iter().all(|component| {
+            !component.is_empty()
+                && *component != "."
+                && *component != ".."
+                && *component != "..."
+                && !component.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '@' | '#' | '*' | '%' | '"' | '\\')
+                })
+        })
+}
+
+fn trim_dots(path: &str) -> &str {
+    path.trim_matches(|c| c == '.' || c == '/')
+}
+
+/// Build workspace view lines from a stream specification. The mapping follows
+/// the same share/import/exclude meaning the server uses when it rebuilds a
+/// stream client view at run time, so the saved view and the live view agree.
+fn stream_view_lines(client: &str, stream_spec: &str) -> Result<Vec<String>, String> {
+    let stream = spec_field(stream_spec, "Stream").unwrap_or_default();
+    if stream.is_empty() {
+        return Err("the stream specification has no Stream field".to_string());
+    }
+    let parent = spec_field(stream_spec, "Parent").unwrap_or_else(|| "none".to_string());
+    let paths = spec_field(stream_spec, "Paths")
+        .ok_or_else(|| "the stream specification has no Paths field".to_string())?;
+    let mut view = Vec::new();
+    let mut mapped = false;
+    for line in paths.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let kind = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        match kind {
+            "share" | "isolate" => {
+                let sub = trim_dots(path);
+                let depot = if sub.is_empty() {
+                    format!("{stream}/...")
+                } else {
+                    format!("{stream}/{sub}/...")
+                };
+                let client_path = if sub.is_empty() {
+                    format!("//{client}/...")
+                } else {
+                    format!("//{client}/{sub}/...")
+                };
+                view.push(format!("{depot} {client_path}"));
+                mapped = true;
+            }
+            "import" | "import+" => {
+                let source = if path == "..." || path.is_empty() {
+                    let base = if parent.is_empty() || parent == "none" {
+                        stream.clone()
+                    } else {
+                        parent.clone()
+                    };
+                    format!("{base}/...")
+                } else {
+                    path.to_string()
+                };
+                let source = if source.ends_with("...") {
+                    source
+                } else {
+                    format!("{source}/...")
+                };
+                let explicit = trim_dots(target);
+                let sub = if explicit.is_empty() {
+                    source
+                        .trim_start_matches("//")
+                        .split_once('/')
+                        .map(|(_, rest)| trim_dots(rest).to_string())
+                        .unwrap_or_default()
+                } else {
+                    explicit.to_string()
+                };
+                let client_path = if sub.is_empty() {
+                    format!("//{client}/...")
+                } else {
+                    format!("//{client}/{sub}/...")
+                };
+                view.push(format!("{source} {client_path}"));
+                mapped = true;
+            }
+            "exclude" => {
+                let sub = trim_dots(path);
+                let depot = if sub.is_empty() {
+                    format!("{stream}/...")
+                } else {
+                    format!("{stream}/{sub}/...")
+                };
+                let client_path = if sub.is_empty() {
+                    format!("//{client}/...")
+                } else {
+                    format!("//{client}/{sub}/...")
+                };
+                view.push(format!("-{depot} {client_path}"));
+            }
+            _ => {}
+        }
+    }
+    if !mapped {
+        return Err("the stream has no share or import paths".to_string());
+    }
+    Ok(view)
+}
+
+fn is_spec_field_start(line: &str) -> bool {
+    !line.starts_with('\t')
+        && !line.starts_with(' ')
+        && !line.starts_with('#')
+        && line.find(':').is_some_and(|colon| colon > 0)
+}
+
+/// Split a form into its header comments and ordered fields. A field keeps its
+/// header line and indented continuation lines; blank separator lines are not
+/// part of either.
+fn split_spec(spec: &str) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let mut preamble = Vec::new();
+    let mut fields: Vec<(String, Vec<String>)> = Vec::new();
+    let mut in_preamble = true;
+    for line in spec.lines() {
+        if is_spec_field_start(line) {
+            in_preamble = false;
+            fields.push((line.to_string(), Vec::new()));
+        } else if in_preamble {
+            preamble.push(line.to_string());
+        } else if let Some((_, body)) = fields.last_mut() {
+            if !line.trim().is_empty() {
+                body.push(line.to_string());
+            }
+        }
+    }
+    while preamble.last().is_some_and(|line| line.trim().is_empty()) {
+        preamble.pop();
+    }
+    (preamble, fields)
+}
+
+fn render_spec(preamble: &[String], fields: &[(String, Vec<String>)]) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    if !preamble.is_empty() {
+        out.push_str(&preamble.join("\n"));
+        out.push('\n');
+        first = false;
+    }
+    for (head, body) in fields {
+        if !first {
+            out.push('\n');
+        }
+        out.push_str(head);
+        out.push('\n');
+        for line in body {
+            out.push_str(line);
+            out.push('\n');
+        }
+        first = false;
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Replace the workspace `View:` block, or insert one after `Stream:` when the
+/// form has no view yet.
+fn set_spec_view(spec: &str, view: &[String]) -> String {
+    let (preamble, mut fields) = split_spec(spec);
+    let body: Vec<String> = view.iter().map(|line| format!("\t{line}")).collect();
+    if let Some((head, current)) = fields
+        .iter_mut()
+        .find(|(head, _)| head.starts_with("View:"))
+    {
+        *head = "View:".to_string();
+        *current = body;
+    } else {
+        let at = fields
+            .iter()
+            .position(|(head, _)| head.starts_with("Stream:"))
+            .map(|index| index + 1)
+            .unwrap_or(fields.len());
+        fields.insert(at, ("View:".to_string(), body));
+    }
+    render_spec(&preamble, &fields)
+}
+
+fn apply_stream_view(client: &str, spec: &str, stream_spec: &str) -> Result<String, String> {
+    let view = stream_view_lines(client, stream_spec)?;
+    Ok(set_spec_view(spec, &view))
 }
 
 #[cfg(test)]
@@ -3445,5 +3765,228 @@ mod tests {
         assert!(!outcome.error);
         assert_eq!(fs::read(&target).unwrap(), data);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    const MAIN_STREAM_SPEC: &str = concat!(
+        "# A ForceCraft Stream Specification.\n#\n\n",
+        "Stream:\t//depot/main\n\n",
+        "Update:\t2026/12/06 12:00:00\n\n",
+        "Owner:\talice\n\n",
+        "Name:\tmain\n\n",
+        "Parent:\tnone\n\n",
+        "Type:\tmainline\n\n",
+        "Description:\n\tMainline.\n\n",
+        "Options:\tallsubmit unlocked notoparent nofromparent mergedown\n\n",
+        "ParentView:\tinherit\n\n",
+        "Paths:\n\tshare ...\n",
+    );
+
+    fn stream_template(stream: &str) -> String {
+        format!(
+            "# A ForceCraft Stream Specification.\n#\n\nStream:\t{stream}\n\nOwner:\ttester\n\nName:\t{}\n\nParent:\tnone\n\nType:\tmainline\n\nDescription:\n\tCreated by tester.\n\nOptions:\tallsubmit unlocked notoparent nofromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n",
+            stream.rsplit('/').next().unwrap_or("main")
+        )
+    }
+
+    fn client_spec_with_stream(stream: &str) -> String {
+        format!(
+            "# A ForceCraft Client Specification.\n#\n\nClient:\tws\n\nOwner:\talice\n\nRoot:\t/tmp/ws\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir noaltsync\n\nSubmitOptions:\tsubmitunchanged\n\nView:\n\t//depot/... //ws/...\n\nStream:\t{stream}\n"
+        )
+    }
+
+    #[test]
+    fn stream_view_maps_share_import_and_exclude_paths() {
+        let spec = concat!(
+            "Stream:\t//depot/dev\n\n",
+            "Parent:\t//depot/main\n\n",
+            "Paths:\n",
+            "\tshare ...\n",
+            "\tshare src/...\n",
+            "\timport //depot/lib/... shared/lib\n",
+            "\timport ...\n",
+            "\texclude secret/...\n",
+        );
+        assert_eq!(
+            stream_view_lines("ws", spec).unwrap(),
+            vec![
+                "//depot/dev/... //ws/...".to_string(),
+                "//depot/dev/src/... //ws/src/...".to_string(),
+                "//depot/lib/... //ws/shared/lib/...".to_string(),
+                "//depot/main/... //ws/main/...".to_string(),
+                "-//depot/dev/secret/... //ws/secret/...".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_workspace_replaces_the_hand_written_view() {
+        let updated = stream_aware_input(
+            &client_spec_with_stream("//depot/main"),
+            "ws",
+            |_| Ok(MAIN_STREAM_SPEC.to_string()),
+        )
+        .unwrap();
+        assert!(updated.contains("Stream:\t//depot/main\n"));
+        assert!(updated.contains("View:\n\t//depot/main/... //ws/...\n"));
+        assert!(!updated.contains("//depot/... //ws/..."));
+        assert!(updated.contains("Owner:\talice\n"));
+        assert!(updated.contains("SubmitOptions:\tsubmitunchanged\n"));
+        // Saving the read-back form again is stable.
+        assert_eq!(
+            stream_aware_input(&updated, "ws", |_| Ok(MAIN_STREAM_SPEC.to_string())).unwrap(),
+            updated
+        );
+    }
+
+    #[test]
+    fn non_stream_workspace_keeps_its_bytes() {
+        let spec = "# A ForceCraft Client Specification.\n#\n\nClient:\tws\n\nRoot:\t/tmp/ws\n\nView:\n\t//depot/... //ws/...\n";
+        let updated = stream_aware_input(spec, "ws", |_| {
+            panic!("a non-stream save must not query a stream")
+        })
+        .unwrap();
+        assert_eq!(updated, spec);
+    }
+
+    #[test]
+    fn invalid_and_missing_streams_are_refused_before_save() {
+        let invalid = client_spec_with_stream("not-a-depot-path");
+        let error = stream_aware_input(&invalid, "ws", |_| {
+            panic!("an invalid name must not query a stream")
+        })
+        .unwrap_err();
+        assert!(error.contains("not a depot path"), "{error}");
+
+        let missing = client_spec_with_stream("//depot/missing");
+        let error = stream_aware_input(&missing, "ws", |_| {
+            Ok(stream_template("//depot/missing"))
+        })
+        .unwrap_err();
+        assert!(error.contains("doesn't exist"), "{error}");
+    }
+
+    #[test]
+    fn stream_workspace_save_reads_the_stream_then_round_trips() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            // First connection: the workspace save. The client answers the
+            // input request by fetching the stream on a second connection.
+            let (mut save, _) = listener.accept().unwrap();
+            greeting_for(&mut save, true, "user-client");
+            let mut input = Message::new();
+            input
+                .put("confirm", "dm-UpdateClientSpec")
+                .put("func2", "token")
+                .put("func", "client-InputData");
+            send_message(&mut save, &input);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let command = greeting_for(&mut stream, true, "user-stream");
+            let args: Vec<String> = command
+                .args()
+                .iter()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect();
+            assert_eq!(args, vec!["-o", "//depot/main"]);
+            let mut spec = Message::new();
+            spec.put("data", MAIN_STREAM_SPEC)
+                .put("func", "client-OutputData");
+            send_message(&mut stream, &spec);
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+
+            let reply = decode(&mut save).unwrap().unwrap();
+            assert_eq!(reply.func(), Some("dm-UpdateClientSpec"));
+            let saved = reply.get_str("data").unwrap().to_string();
+            tx.send(saved.clone()).unwrap();
+            assert!(saved.contains("Stream:\t//depot/main\n"));
+            assert!(saved.contains("View:\n\t//depot/main/... //ws/...\n"));
+            let mut message = Message::new();
+            message
+                .put("code0", "301996258")
+                .put("fmt0", "%domainType% %domainName% saved.")
+                .put("domainType", "Client")
+                .put("domainName", "ws")
+                .put("func", "client-Message");
+            send_message(&mut save, &message);
+            send_message(&mut save, &release_message());
+            let _ = decode(&mut save);
+        });
+
+        let mut cfg = test_config(port);
+        cfg.client = "ws".to_string();
+        cfg.input_spec = Some(client_spec_with_stream("//depot/main"));
+        let mut ui = RecordingUi {
+            lines: Vec::new(),
+            texts: Vec::new(),
+            debug: Vec::new(),
+        };
+        let outcome = {
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            session.run("user-client", &["-i".to_string()]).unwrap()
+        };
+        assert!(!outcome.error);
+        let saved = rx.recv().unwrap();
+        assert!(saved.contains("Stream:\t//depot/main\n"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn missing_stream_save_aborts_without_writing_a_workspace() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            // The save connection receives the workspace form request, then an
+            // abort instead of an update after the lookup shows no saved stream.
+            let (mut save, _) = listener.accept().unwrap();
+            greeting_for(&mut save, true, "user-client");
+            let mut input = Message::new();
+            input
+                .put("confirm", "dm-UpdateClientSpec")
+                .put("func2", "token")
+                .put("func", "client-InputData");
+            send_message(&mut save, &input);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting_for(&mut stream, true, "user-stream");
+            let mut spec = Message::new();
+            spec.put("data", stream_template("//depot/missing"))
+                .put("func", "client-OutputData");
+            send_message(&mut stream, &spec);
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+
+            let reply = decode(&mut save).unwrap().unwrap();
+            assert_eq!(reply.func(), Some("dm-AbortCommand"));
+            send_message(&mut save, &release_message());
+            let _ = decode(&mut save);
+        });
+
+        let mut cfg = test_config(port);
+        cfg.client = "ws".to_string();
+        cfg.input_spec = Some(client_spec_with_stream("//depot/missing"));
+        let mut ui = RecordingUi {
+            lines: Vec::new(),
+            texts: Vec::new(),
+            debug: Vec::new(),
+        };
+        let outcome = {
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            session.run("user-client", &["-i".to_string()]).unwrap()
+        };
+        assert!(outcome.error);
+        assert!(
+            ui.lines.iter().any(|(line, error)| *error
+                && line.contains("Stream '//depot/missing' doesn't exist.")),
+            "{:?}",
+            ui.lines
+        );
+        server.join().unwrap();
     }
 }
