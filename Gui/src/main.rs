@@ -1076,6 +1076,17 @@ impl UnloadKind {
     }
 }
 
+/// Pick the unloaded section that matches the view the entry point was used
+/// from, so the generic "Unloaded..." control does not always land on streams.
+fn unloaded_section_for_tab(tab: MainTab) -> UnloadKind {
+    match tab {
+        MainTab::Workspaces => UnloadKind::Workspace,
+        MainTab::Labels => UnloadKind::Label,
+        MainTab::Streams | MainTab::StreamGraph => UnloadKind::Stream,
+        _ => UnloadKind::Stream,
+    }
+}
+
 #[derive(Clone)]
 struct UnloadedEntry {
     kind: UnloadKind,
@@ -39185,7 +39196,7 @@ impl App {
                 filter_action = Some(match slot {
                     0 => Action::ClearFilter,
                     1 => Action::ManageFilters,
-                    2 => Action::ShowUnloaded(UnloadKind::Stream),
+                    2 => Action::ShowUnloaded(unloaded_section_for_tab(tab)),
                     3 => Action::RefreshFilter,
                     _ => Action::RefreshFilter,
                 });
@@ -53349,6 +53360,16 @@ impl App {
                 item(
                     format!("Delete Workspace '{}'...", menu.name),
                     Action::DeleteWorkspace,
+                ),
+                item_sc_reason(
+                    format!("Unload Workspace '{}'...", menu.name),
+                    "",
+                    Action::UnloadObject(UnloadKind::Workspace),
+                    self.unload_blocker(UnloadKind::Workspace, &menu.name),
+                ),
+                item(
+                    "Open Unloaded Workspaces...",
+                    Action::ShowUnloaded(UnloadKind::Workspace),
                 ),
                 separator(),
                 item("Refresh All Workspaces", Action::Refresh),
@@ -73330,6 +73351,117 @@ mod delete_routing_tests {
         let editor = app.spec_editor.as_ref().expect("editor stays open");
         assert!(editor.deleting);
         assert!(editor.server_error.is_none());
+    }
+}
+
+#[cfg(test)]
+mod unloaded_surface_tests {
+    use super::*;
+
+    fn workspace_menu(name: &str) -> CtxMenu {
+        CtxMenu {
+            pos: Pos2::ZERO,
+            kind: CtxKind::WorkspaceRow,
+            target: name.to_string(),
+            name: name.to_string(),
+            workspace_path: String::new(),
+            depot_path: String::new(),
+            tracked: false,
+            paths: Vec::new(),
+            change: None,
+            submenu: Vec::new(),
+        }
+    }
+
+    fn find_item<'a>(entries: &'a [MenuNode], label: &str) -> &'a MenuNode {
+        entries
+            .iter()
+            .find(|node| matches!(node, MenuNode::Item { label: text, .. } if text == label))
+            .unwrap_or_else(|| panic!("missing context entry {label}"))
+    }
+
+    #[test]
+    fn workspace_context_menu_offers_unload_and_open_unloaded() {
+        let _settings = SettingsTestGuard::new("unloaded-workspace-menu");
+        let mut app = App::new(egui::Context::default(), None);
+        app.connected = true;
+        let entries = app.context_entries(&workspace_menu("old-ws"));
+        match find_item(&entries, "Unload Workspace 'old-ws'...") {
+            MenuNode::Item {
+                action,
+                enabled,
+                reason,
+                ..
+            } => {
+                assert_eq!(*action, Some(Action::UnloadObject(UnloadKind::Workspace)));
+                assert!(*enabled);
+                assert!(reason.is_none());
+            }
+            _ => unreachable!(),
+        }
+        match find_item(&entries, "Open Unloaded Workspaces...") {
+            MenuNode::Item { action, enabled, .. } => {
+                assert_eq!(*action, Some(Action::ShowUnloaded(UnloadKind::Workspace)));
+                assert!(*enabled);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn filter_bar_unloaded_button_follows_the_active_view() {
+        assert_eq!(
+            unloaded_section_for_tab(MainTab::Workspaces),
+            UnloadKind::Workspace
+        );
+        assert_eq!(unloaded_section_for_tab(MainTab::Labels), UnloadKind::Label);
+        assert_eq!(unloaded_section_for_tab(MainTab::Streams), UnloadKind::Stream);
+        assert_eq!(
+            unloaded_section_for_tab(MainTab::StreamGraph),
+            UnloadKind::Stream
+        );
+        assert_eq!(unloaded_section_for_tab(MainTab::Files), UnloadKind::Stream);
+    }
+
+    #[test]
+    fn unload_action_without_a_workspace_selection_reports_it() {
+        let _settings = SettingsTestGuard::new("unloaded-workspace-none-selected");
+        let mut app = App::new(egui::Context::default(), None);
+        app.connected = true;
+        app.active_tab = MainTab::Workspaces;
+        app.selected_row[MainTab::Workspaces.index()] = None;
+        app.handle_action(Action::UnloadObject(UnloadKind::Workspace));
+        assert!(app.unloaded.unload_confirm.is_none());
+        assert_eq!(app.status, "Select a workspace row first.");
+    }
+
+    #[test]
+    fn workspace_unload_entry_is_disabled_for_an_archived_workspace() {
+        let _settings = SettingsTestGuard::new("unloaded-workspace-archived");
+        let mut app = App::new(egui::Context::default(), None);
+        app.connected = true;
+        app.unloaded.entries.push(UnloadedEntry {
+            kind: UnloadKind::Workspace,
+            name: "old-ws".to_string(),
+            owner: "accept".to_string(),
+            date: String::new(),
+            parent: String::new(),
+            object_type: "workspace".to_string(),
+            description: String::new(),
+        });
+        let entries = app.context_entries(&workspace_menu("old-ws"));
+        match find_item(&entries, "Unload Workspace 'old-ws'...") {
+            MenuNode::Item {
+                enabled, reason, ..
+            } => {
+                assert!(!enabled);
+                assert!(reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("already unloaded"));
+            }
+            _ => unreachable!(),
+        }
     }
 }
 
