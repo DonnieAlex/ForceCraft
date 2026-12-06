@@ -1957,3 +1957,40 @@ the 2,000 cap are not classified; a folder `#revision` remains unsupported;
 only PNG pixels decode; the 2,000-row table at the saved 1180x1015 geometry
 did not finish a capture in this headless session (a fresh 1080x650 window
 rendered 726); and only X11/Xwayland was exercised.
+
+## Dashboard refresh recovery (issue #200, 2026-12-06)
+
+Live acceptance of the dashboard per-widget failure, stale-marking, retry and
+reconnect recovery paths. A disposable loopback server held `accept-ws` with
+three depot files, JOB-001 and one open edited file. A private kwin_wayland
+Xwayland display ran the GUI; the built-in PPM hook captured the frames. A
+small loopback proxy forwarded the unchanged framing but injected one server
+error record before the `release` of the second `user-jobs` request, so only
+that dashboard probe failed while the rest succeeded. Environment, build
+hashes, seed, proxy sequence and reproduce steps are in
+[`737-live-dashboard-recovery.txt`](737-live-dashboard-recovery.txt) and
+[`730-dashboard-partial-failure.txt`](730-dashboard-partial-failure.txt).
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`728-dashboard-live-baseline.png`](728-dashboard-live-baseline.png) | #200 | Clean live dashboard before any fault: Pending 0, Open files 1, Shelved 0, Submitted 1, Jobs 1, Fixes 0, Have 3, Out of sync 0, Resolve 0, with the last-update age. |
+| [`729-dashboard-partial-failure-stale.png`](729-dashboard-partial-failure-stale.png) | #200 | Only `user-jobs` failed: Jobs shows `1?` in warning colour with "Stale: user-jobs failed. Last good count kept; retrying on the next refresh."; the other tiles stay fresh and the banner reports one failed probe. |
+| [`730-dashboard-partial-failure.txt`](730-dashboard-partial-failure.txt) | #200 | Proxy sequence and environment. `user-fixes` and `user-resolve` still run after the injected `user-jobs` error, proving the chain no longer aborts; the next chain retries without the injection. |
+| [`731-dashboard-retry-recovered.png`](731-dashboard-retry-recovered.png) | #200 | The next chain in the same process succeeds: Jobs `1` with no `?`, no dashboard banner, and a newer "Last updated" age. |
+| [`732-dashboard-server-stopped-unavailable.png`](732-dashboard-server-stopped-unavailable.png) | #200 | The server stopped: every tile becomes "Not connected; no refresh was attempted", the header returns to "Last updated: never", and the banner says no counts are available. No stale count survives. |
+| [`733-dashboard-server-restart-recovered.png`](733-dashboard-server-restart-recovered.png) | #200 | The same GUI process reconnected after the server restarted: all nine live counts return, "Last updated: 2.9s ago" and Connected, with no relaunch; the earlier command-error notification is no longer on screen. |
+| [`734-dashboard-state-tests.txt`](734-dashboard-state-tests.txt) | #200 | `cargo test -p forcecraft-gui dashboard`: 11 passed, including partial failure, unavailable without a previous count, stale retry/recovery, offline reset then recovery, the shelf union and the submitted list. |
+| [`735-dashboard-full-suite.txt`](735-dashboard-full-suite.txt) | #200 | `cargo test -p forcecraft-gui`: 303 passed, 0 failed. |
+| [`736-dashboard-checks.txt`](736-dashboard-checks.txt) | #200 | `cargo check -p forcecraft-gui`, `check-original-prose.sh` and `check-evidence-index.sh` all exit 0; command transcript and test-count movement. |
+| [`737-live-dashboard-recovery.txt`](737-live-dashboard-recovery.txt) | #200 | Run summary: build hashes, isolated environment, seed, each frame's observed values, tests and residual limits. |
+
+The change fixed three real behaviours: a failed probe used to abort the whole
+chain and blank the remaining tiles, a partial cycle had no per-widget stale
+marker, and a reconnect did not start a dashboard refresh until the next timer
+tick. New `dashboard_tests` cover the state helpers; the full suite moved from
+297 to 303 tests.
+
+Residual: the live single-probe failure is proxy-injected, not produced by a
+naturally failing command; probes are still sequential on the one worker; the
+stale marker is a trailing `?` plus the note text rather than an icon; the
+submitted stale list is memory-only; and only X11/Xwayland was exercised.

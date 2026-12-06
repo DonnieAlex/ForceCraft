@@ -1,0 +1,22 @@
+Focused dashboard state tests (issue #200)
+Date: 2026-12-06
+Command: cargo test -p forcecraft-gui dashboard
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src/main.rs (target/debug/build/forcecraft-gui/5a3368693e7531f4/out/forcecraft_gui-5a3368693e7531f4)
+
+running 11 tests
+test dashboard_tests::empty_resolve_message_is_recognised_as_a_zero_result ... ok
+test dashboard_tests::recovered_connection_returns_live_counts_without_a_relaunch ... ok
+test dashboard_tests::a_failed_shelves_probe_keeps_the_pending_union_stale ... ok
+test dashboard_tests::a_stale_widget_retries_and_returns_to_a_live_count ... ok
+test dashboard_tests::offline_reset_clears_ready_widget_values_and_notes ... ok
+test dashboard_tests::offline_note_does_not_claim_stale_counts_are_visible ... ok
+test dashboard_tests::a_failed_widget_with_no_previous_count_is_unavailable_not_zero ... ok
+test dashboard_tests::pending_count_merges_shelf_only_changes_without_double_counting ... ok
+test dashboard_tests::a_failed_submitted_probe_keeps_the_last_list_with_a_stale_marker ... ok
+test dashboard_tests::partial_failure_keeps_the_failed_count_stale_and_others_fresh ... ok
+test dashboard_tests::resolve_preview_collapses_repeated_lines_for_one_file ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 292 filtered out; finished in 0.00s
+

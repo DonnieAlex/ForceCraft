@@ -55,13 +55,14 @@ Those strings are isolated (for example `Server/src/spec_help.rs`) and marked co
 ### Status snapshot (last refreshed 2026-12-06, issue #199)
 
 Last refreshed 2026-12-06 against merged `origin/master`. The numbered EV-010
-set is complete at 727 records, contiguous 1–727 (issue #303 added 615–620,
+set is complete at 737 records, contiguous 1–737 (issue #303 added 615–620,
 issue #288 added 621–630, issue #302 added 631–640, issue #166 added 641–650,
 issue #304 added 651–655, issue #289 added 656–665, issue #291 added 666–675,
 issue #290 added 676–685, issue #192 added 686–695, issue #197 added
-696–705, issue #201 added 706–715, issue #202 added 716–717 and issue #199
-added 718–727). The workspace test list on this branch is 876 tests (server
-457 = 191 lib + 266 bin; client 122 = 98 lib + 24 fcc; GUI 297) across nine
+696–705, issue #201 added 706–715, issue #202 added 716–717, issue #199
+added 718–727 and issue #200 added 728–737). The workspace test list on this
+branch is 882 tests (server 457 = 191 lib + 266 bin; client 122 = 98 lib + 24
+fcc; GUI 303) across nine
 unit targets plus two doc-test targets with
 no doc tests. Parity was not re-run for this refresh: client 69/69 and server
 81/81 remain the last recorded matrix results.
@@ -76,7 +77,7 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (727 numbered evidence items, contiguous 1–727). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this branch: 876 (server 457 = 191 lib + 266 bin; client 122 = 98 lib + 24 fcc; GUI 297), nine unit targets plus two empty doc-test targets.
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (737 numbered evidence items, contiguous 1–737). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this branch: 882 (server 457 = 191 lib + 266 bin; client 122 = 98 lib + 24 fcc; GUI 303), nine unit targets plus two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 
@@ -211,7 +212,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P1-9 | A | Bookmarks and Go To: add/manage bookmarks, jump by form name | Verified (live, 2026-12-04) | unassigned (A) | Add a bookmark, restart, navigate to it; Go To opens a named spec. | EV-001 §10 P1-9; EV-010 `408-add-bookmark-dialog.png`–`417-bookmarks-goto-live.txt` | `state/bookmarks.rs`, `shell/address.rs`; now `main.rs:53905`, `main.rs:54611` | P0-1 |
 | P1-10 | C | Custom tools and HTML surface: tools manager, context inclusion, HTML tabs/windows/actions/alerts, import/export | Done (live verified 2026-12-04) | unassigned (C) | Add a terminal custom tool in the file context menu; add an HTML tab. | EV-010 `418-gui-custom-tools-manager.png`–`427-gui-html-subset-help.png`; EV-001 §10 P1-10 | `workflows/custom_tools.rs` | P0-13 |
 | P1-11 | C | Print/export: preview and field options, save graph, export tools/HTML, diff export | Done (live verified 2026-12-06) | unassigned (C) | Print a file list with empty fields hidden; export a graph; re-import a tool set. | EV-001 §10 P1-11; EV-010 `428`-`437` | `workflows/print_export.rs`; now `main.rs:4608` | P1-1, P1-10 |
-| P1-12 | B | Dashboard live widgets: pending/sync/resolve/conflicts/jobs/changelists counts, refresh interval | Verified (live, 2026-12-04) | unassigned (B) | Dashboard counts match the server and refresh on the configured interval. | EV-001 §10 P1-12; EV-002 `draw_dashboard`; EV-010 `438`-`447` | `views/dashboard.rs`; now `main.rs:7110` | P0-14 |
+| P1-12 | B | Dashboard live widgets: pending/sync/resolve/conflicts/jobs/changelists counts, refresh interval | Verified (live, 2026-12-04; per-widget failure/retry/reconnect recovery verified 2026-12-06, #200) | unassigned (B) | Dashboard counts match the server and refresh on the configured interval. | EV-001 §10 P1-12; EV-002 `draw_dashboard`; EV-010 `438`-`447`, `728`-`737` | `views/dashboard.rs`; now `main.rs:7110` | P0-14 |
 | P1-13 † | B | Stream Graph: graph model, picker, filters, copy-merge hints, zoom, navigation | Implemented and live-verified (2026-12-04/06) | unassigned (B) | A depot's stream graph renders from live data; filter and zoom change the graph. | EV-010 §Stream Graph `448`–`457`; EV-001 §4 item 6; EV-002 `draw_stream_graph` | `views/stream_graph.rs`; now `main.rs:draw_stream_graph` | P0-14 |
 | P1-14 † | B | Search and Find File results: query view, result columns, jump to item | Done (live verified 2026-12-06) | unassigned (B) | Search returns live matching paths/revisions; activating a result navigates to it. | EV-001 §4 item 2; EV-002 `search_dialog`; EV-010 `458-find-name-scope-before-fix.png`–`467-find-navigation-open.png` | `views/search.rs`; now `main.rs:8418` | P0-14 |
 | P1-15 † | B | History viewer parity: file/folder history, filters, revision actions, annotate | Verified (live 2026-12-06; Get Revision core gap) | unassigned (B) | Open a file and a folder history, filter it, get/diff a revision, annotate a file. | EV-001 §4 item 18; EV-002 `history_file_rows`; EV-010 `468`-`477` | `views/history.rs`; now `main.rs:5681` | P0-14 |
@@ -464,3 +465,18 @@ had no prioritised row, or to current source that contradicts the roadmap's
   exact reason, and MFA enrollment remains CLI-only (`fcc mfa ...`). Eight
   `mfa_tests` and three session tests added; GUI suite 264 passed, client
   98+24 passed. Evidence EV-010 696–705.
+
+- 2026-12-06: P1-12 dashboard refresh recovery verified live (#200). A failed
+  probe now keeps the widget's last good count with a `?` marker and a
+  stale/retry note, or shows an explicit unavailable tile when it never loaded,
+  and the chain continues instead of aborting. The next timer tick retries; a
+  stopped server clears every tile to the "Not connected" state, and a
+  reconnecting process restores all live counts without a relaunch. The live
+  run used a loopback proxy that failed only the second `user-jobs` probe: Jobs
+  showed `1?` while the other eight tiles stayed fresh, `user-fixes` and
+  `user-resolve` still ran, and the next chain returned Jobs `1`. After a
+  server stop/restart in the same GUI process the full dashboard returned with
+  "Last updated: 2.9s ago". Six new `dashboard_tests` and one updated
+  offline-reset test; `cargo test -p forcecraft-gui dashboard` 11 passed, full
+  GUI suite 303 passed, `cargo check` clean, prose and evidence-index checks
+  ok. Evidence EV-010 728–737.
