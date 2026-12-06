@@ -1,0 +1,42 @@
+CLI unload/reload/delete parity (issue #164, S6) — 2026-12-06
+==============================================================
+
+CLI lifecycle for //streams/cli-child
+$ fcc unload -s //streams/cli-child
+Stream //streams/cli-child unloaded.
+$ fcc unloaded
+Unloaded Stream //streams/cli-child owner=accept date=2026/12/06 type=development parent=//streams/dev description='Edited from the CLI parity run.'
+$ fcc streams
+Stream //streams/dev development //streams/main 'dev'
+Stream //streams/gui-child development //streams/dev 'gui-child'
+Stream //streams/main mainline none 'main'
+$ fcc reload -s //streams/cli-child
+Stream //streams/cli-child reloaded.
+$ fcc unloaded
+$ fcc streams
+Stream //streams/cli-child development //streams/dev 'cli-child'
+Stream //streams/dev development //streams/main 'dev'
+Stream //streams/gui-child development //streams/dev 'gui-child'
+Stream //streams/main mainline none 'main'
+
+CLI leaf delete
+$ fcc stream -d //streams/cli-child
+Stream //streams/cli-child deleted.
+$ fcc streams
+Stream //streams/dev development //streams/main 'dev'
+Stream //streams/gui-child development //streams/dev 'gui-child'
+Stream //streams/main mainline none 'main'
+
+  The unloaded row retained owner, date, type, parent and description, matching
+  the stored spec. Reload restored the same stream and left the unloaded list
+  empty. The leaf delete removed only the spec; the parent //streams/dev and
+  mainline //streams/main stayed.
+
+  A later `fcc stream -o //streams/cli-child` prints a fresh template because
+  the name is gone; the authoritative deleted check is the `fcc streams` list,
+  which no longer contains it.
+
+Residual
+  `fcc stream -o <missing>` returns a template rather than an error, so a
+  script must use `fcc streams` to prove absence. This is unchanged by the
+  parity work.

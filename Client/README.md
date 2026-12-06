@@ -135,6 +135,19 @@ EOF
 fcc client -o stream-ws    # View maps //streams/main/... and Stream is retained
 ```
 
+Child-stream creation uses the server template too. The terminal client asks for
+a target with `stream -o -t development -P <parent> <target>`; the desktop
+client loads a candidate and prefills Parent/Type. The desktop candidate and the
+short `Name` come from `forcecraft_client::stream`, so the proposed target keeps
+the parent's depth and matches the template the terminal client gets from the
+server. A stream depot stores all its streams at the configured depth, and the
+server rejects a child one level deeper than its parent.
+
+```sh
+# A sibling at the parent's depth, not a nested path.
+fcc stream -o -t development -P //streams/dev //streams/review
+```
+
 ## Workspace scan: status, reconcile, clean
 
 `status`, `reconcile`, and `clean` scan the client root and compare it with the
