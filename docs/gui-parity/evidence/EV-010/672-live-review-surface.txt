@@ -1,0 +1,48 @@
+Live review-surface check (issue #291, P2-8)
+Date: 2026-12-06
+Same disposable server, workspace and binaries as 671.
+
+The core has two review-named commands. Neither is a hosted review service:
+
+- `user-review` (client spelling `review`) lists the submitted changes in the
+  server's change table. It is a local read of the same records the Submitted
+  tab shows.
+- `user-reviews` (client spelling `reviews`) sends an empty reply because the
+  server stores no review records, statuses, comments or links.
+
+$ fcc review
+Change 1 probe <probe@example.test> (Probe Account)
+Change 2 probe <probe@example.test> (Probe Account)
+rc=0
+
+$ fcc reviews
+rc=0
+
+$ fcc help review
+usage: fcc [global options] review [options] [arguments]
+
+Wire command: user-review
+Run `fcc help` for global options and the command list.
+rc=0
+
+GUI review surface
+------------------
+There is no review action in the GUI: no open/add-to-review command, no review
+status, no badge, no link and no upload path. The Search menu's Code Review
+Service entry is disabled, has no Action and carries this exact reason:
+
+  Code Review Service is unavailable: no review endpoint, credential or upload
+  path is configured or bundled, so the desktop never sends a review command
+  or content. `fcc review` only asks the server for the submitted-change list.
+
+Source anchors: Gui/src/main.rs REVIEW_SERVICE_UNAVAILABLE (line 941),
+menu_defs Code Review Service entry (line 35206), and the search-boundary test
+that asserts disabled and action-less state (line 79360). The GUI has no
+review action variant in its Action enum.
+
+Consequence
+-----------
+A review-centric team can read the local submitted-change list through the
+CLI or the Submitted tab, but there is no service to open a review, post a
+status, upload content or follow a link. The desktop does not pretend one
+exists.

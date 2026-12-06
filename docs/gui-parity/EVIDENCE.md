@@ -33,11 +33,11 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 | **EV-007** | Settings persistence inspection: only `server`, `user`, `client`, `cwd`, `insecure` are saved; layout/tabs/columns/filters are not | Implementation source | Available | `Gui/src/main.rs` anchors `settings_path`, `load_settings`, `save_settings`, `App::new`, `persist_settings` | Direct source |
 | **EV-008** | Command/menu coverage inspection: `Action::Noop` remains; 161 `Noop` references in menu definitions; many commands are shells | Implementation source | Available | `Gui/src/main.rs` anchors `Action`, `handle_action`, `menu_defs` | Direct source |
 | **EV-009** | Build/check of the GUI after the P0-0 safety gate | Build | Available | `cargo build -p forcecraft-gui` clean at commit `3c7fb86` | Direct build |
-| **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-06): disposable server/workspace, 665 numbered records across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary, and the P0/P1/P2 acceptance checks | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
+| **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-06): disposable server/workspace, 675 numbered records across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary (re-verified), and the P0/P1/P2 acceptance checks | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
 | **EV-011** | Companion source audit: per-action wiring matrix, view/dialog states, filter facade, persistence surface, destructive-action risks, ownership hotspots. Includes `action-inventory.csv` (338 action rows) and `dialog-view-inventory.csv` (82 rows). | Implementation source audit | Available | [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md), [`action-inventory.csv`](action-inventory.csv), [`dialog-view-inventory.csv`](dialog-view-inventory.csv) | High for source anchors; medium for "live" semantics (command fired, reply not asserted) |
 
-> Index refresh (2026-12-06): the EV-010 numbered set is complete at 665
-> records, contiguous 1–665, and every record is named here or in
+> Index refresh (2026-12-06): the EV-010 numbered set is complete at 675
+> records, contiguous 1–675, and every record is named here or in
 > `evidence/EV-010/README.md`. Issue #164 added the stream workspace and
 > CLI/GUI stream parity records 598–607; issue #210 added the strict-WAL
 > SIGKILL/counter records 608–609; issue #162 added the stream populate/import
@@ -46,7 +46,8 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > issue #302 added the native administration panel records 631–640; issue #166
 > added the fresh-server stream acceptance records 641–650; issue #304 added
 > the local search and review-service boundary records 651–655; issue #289
-> added the administration re-verification records 656–665. The
+> added the administration re-verification records 656–665; issue #291 added
+> the search and review boundary re-verification records 666–675. The
 > workspace test list on this branch is 825 tests (server 457 = 191 lib + 266
 > bin; client 119 = 95 lib + 24 fcc; GUI 249) across nine unit targets plus two
 > empty doc-test targets. Parity was not re-run for this refresh; 69/69 client

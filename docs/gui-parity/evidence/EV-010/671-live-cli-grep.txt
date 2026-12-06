@@ -1,0 +1,55 @@
+Live CLI content-search check (issue #291, P2-8)
+Date: 2026-12-06
+Build: current worktree HEAD ace76f5 (origin/master) plus no source change.
+Server: target/debug/forcecraft, 127.0.0.1:19522, disposable root
+        /tmp/opencode/fc-291/root, super user probe.
+Client: target/debug/fcc
+        SHA-256 9d8ee1314a625307a04247443f6c2163517495997716f8b34852c060be9daf19.
+Workspace: probe-ws at /tmp/opencode/fc-291/ws, view //depot/... //probe-ws/...
+Seed: change 1 added src/a.txt, src/b.txt, docs/readme.md and notes.txt;
+      change 2 rewrote src/a.txt (a second revision).
+
+The supported content search is the core's user-grep, spelled `fcc grep`.
+It scans head-revision text under the filespec. It is not a local index and
+not a hosted service. -n prints the line number; -i folds case.
+
+$ fcc grep -n -e needle //depot/...
+//depot/src/a.txt#2:2:needle one
+//depot/src/b.txt#1:3:needle lower
+rc=0
+
+$ fcc grep -n -i -e NEEDLE //depot/...
+//depot/src/a.txt#2:2:needle one
+//depot/src/b.txt#1:1:NEEDLE upper
+//depot/src/b.txt#1:3:needle lower
+rc=0
+
+$ fcc grep -n -e absent //depot/...
+rc=0
+
+$ fcc grep -n -e needle //depot/src/a.txt
+//depot/src/a.txt#2:2:needle one
+rc=0
+
+$ fcc help grep
+usage: fcc [global options] grep [options] [arguments]
+
+Wire command: user-grep
+Run `fcc help` for global options and the command list.
+rc=0
+
+Observations
+------------
+- The depot-wide query returns the two matching files and the head revision
+  numbers, matching `fcc files //depot/...` on the same server.
+- Case folding is opt-in with -i; the case-sensitive form returns only the two
+  lower-case matches.
+- A pattern with no hit ends with rc=0 and no output, so an empty result is a
+  successful no-match rather than an error.
+- The single-file filespec narrows the same search to that head revision.
+- No destination other than the configured loopback server was contacted.
+
+Limit
+-----
+This checks head-revision text only. The GUI still has no content-result view;
+it points at this command rather than presenting a second result table.
