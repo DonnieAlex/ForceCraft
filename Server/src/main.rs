@@ -27110,6 +27110,7 @@ mod legacy_open_tests {
 #[cfg(test)]
 mod cert_map_tests {
     use super::*;
+    use std::io::Cursor;
 
     fn map_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -27117,6 +27118,20 @@ mod cert_map_tests {
             std::process::id(),
             random_hex(4)
         ))
+    }
+
+    fn entry(fingerprint: &str, user: &str) -> String {
+        format!("{fingerprint} {user}\n")
+    }
+
+    fn set_modified(path: &std::path::Path, when: SystemTime) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(when))
+            .unwrap();
+    }
+
+    fn user_for(map: &Arc<ClientCertMap>, fingerprint: &str) -> Option<String> {
+        map.current().get(fingerprint).cloned()
     }
 
     #[test]
@@ -27146,6 +27161,348 @@ mod cert_map_tests {
             map.current().get(&"bb".repeat(32)).map(String::as_str),
             Some("bob")
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A replacement that keeps the byte length but gets a newer mtime is a
+    /// rotation, not a same-file check; it must be re-read.
+    #[test]
+    fn cert_map_reloads_when_only_mtime_changes() {
+        let path = map_path("mtime");
+        let old = "aa".repeat(32);
+        let new = "bb".repeat(32);
+        let first = entry(&old, "alice");
+        // Same user length keeps the byte length identical; only mtime moves.
+        let second = entry(&new, "bobby");
+        assert_eq!(first.len(), second.len());
+        std::fs::write(&path, &first).unwrap();
+        let map = ClientCertMap::from_env_for_test(&path).unwrap();
+        assert_eq!(user_for(&map, &old).as_deref(), Some("alice"));
+
+        std::fs::write(&path, &second).unwrap();
+        let moved = std::fs::metadata(&path).unwrap().modified().unwrap()
+            + Duration::from_secs(30);
+        set_modified(&path, moved);
+        assert_eq!(user_for(&map, &old).as_deref(), Some("alice"));
+
+        map.force_reload();
+        assert_eq!(user_for(&map, &new).as_deref(), Some("bobby"));
+        assert!(user_for(&map, &old).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A replacement that only changes the byte length is detected even when
+    /// the mtime is restored to the value the loader recorded.
+    #[test]
+    fn cert_map_reloads_when_only_length_changes() {
+        let path = map_path("length");
+        let old = "aa".repeat(32);
+        let new = "bb".repeat(32);
+        let first = entry(&old, "alice");
+        std::fs::write(&path, &first).unwrap();
+        let original = std::fs::metadata(&path).unwrap();
+        let map = ClientCertMap::from_env_for_test(&path).unwrap();
+        assert_eq!(user_for(&map, &old).as_deref(), Some("alice"));
+
+        // The comment line makes the replacement longer without changing the
+        // fingerprint spelling.
+        let second = format!("# rotation 2\n{}", entry(&new, "bob"));
+        assert_ne!(first.len(), second.len());
+        std::fs::write(&path, &second).unwrap();
+        set_modified(&path, original.modified().unwrap());
+        let replaced = std::fs::metadata(&path).unwrap();
+        assert_eq!(replaced.len(), second.len() as u64);
+        assert_eq!(replaced.modified().unwrap(), original.modified().unwrap());
+
+        map.force_reload();
+        assert_eq!(user_for(&map, &new).as_deref(), Some("bob"));
+        assert!(user_for(&map, &old).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A malformed replacement keeps the last good map, and the failed attempt
+    /// must not latch: a later valid file still reloads. Deleting the file is
+    /// also a failed reload, not an empty map.
+    #[test]
+    fn cert_map_bad_reload_keeps_the_last_good_map_and_recovers() {
+        let path = map_path("recover");
+        let old = "cc".repeat(32);
+        let new = "dd".repeat(32);
+        std::fs::write(&path, entry(&old, "alice")).unwrap();
+        let map = ClientCertMap::from_env_for_test(&path).unwrap();
+        assert_eq!(user_for(&map, &old).as_deref(), Some("alice"));
+
+        // Comment-only content parses to an empty map, which is a reload error.
+        std::fs::write(&path, "# fingerprints are being prepared\n").unwrap();
+        map.force_reload();
+        assert_eq!(user_for(&map, &old).as_deref(), Some("alice"));
+
+        // The failed attempt does not block a subsequent good replacement.
+        std::fs::write(&path, entry(&new, "bob")).unwrap();
+        map.force_reload();
+        assert_eq!(user_for(&map, &new).as_deref(), Some("bob"));
+        assert!(user_for(&map, &old).is_none());
+
+        // A missing file is another failed reload; keep what we have.
+        std::fs::remove_file(&path).unwrap();
+        map.force_reload();
+        assert_eq!(user_for(&map, &new).as_deref(), Some("bob"));
+    }
+
+    /// A stream over a fixed request buffer that can run a reload hook once the
+    /// first frame has been consumed, so a single connection spans a map
+    /// replacement.
+    struct CertStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+        certificate: Option<Vec<u8>>,
+        reload_at: Option<usize>,
+        reload: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl Read for CertStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(offset) = self.reload_at {
+                if self.input.position() as usize >= offset {
+                    self.reload_at = None;
+                    if let Some(reload) = self.reload.take() {
+                        reload();
+                    }
+                }
+            }
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for CertStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for CertStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn peer_certificate(&self) -> Option<Vec<u8>> {
+            self.certificate.clone()
+        }
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn changes_request(user: &str) -> Message {
+        let mut message = Message::new();
+        message
+            .put("func", "user-changes")
+            .put("user", user)
+            .put("client", "cert-map-ws")
+            .put("cwd", "/tmp")
+            .put("host", "localhost");
+        message
+    }
+
+    fn bogus_crypto(user: &str) -> Message {
+        let mut message = Message::new();
+        message
+            .put("func", "crypto")
+            .put("user", user)
+            .put("token", "not-the-challenge");
+        message
+    }
+
+    fn frame_count(frames: &[Message], code: &str) -> usize {
+        frames
+            .iter()
+            .filter(|message| message.get_str("code0") == Some(code))
+            .count()
+    }
+
+    fn has_func(frames: &[Message], func: &str) -> bool {
+        frames
+            .iter()
+            .any(|message| message.get_str("func") == Some(func))
+    }
+
+    fn secured_state() -> Arc<RwLock<State>> {
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.config
+                .insert("security".to_string(), "2".to_string());
+            st.changes.insert(
+                1,
+                ChangeRecord {
+                    number: 1,
+                    user: "alice".to_string(),
+                    client: "cert-map-ws".to_string(),
+                    time: unix_now(),
+                    description: "mapped client change".to_string(),
+                    files: vec!["//depot/a.txt".to_string()],
+                    status: "submitted".to_string(),
+                    shelved: Vec::new(),
+                    unsubmitted: false,
+                },
+            );
+        }
+        state
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fc-certmap-conn-{tag}-{}-{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_connection(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        persist: &PersistSender,
+        map: &Arc<ClientCertMap>,
+        certificate: Option<Vec<u8>>,
+        messages: &[Message],
+        reload_after_first: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Vec<Message> {
+        let root = root.to_string_lossy().into_owned();
+        let mut input = Vec::new();
+        let mut first_len = 0;
+        for (index, message) in messages.iter().enumerate() {
+            let encoded = encode(message);
+            if index == 0 {
+                first_len = encoded.len();
+            }
+            input.extend(encoded);
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let reload_at = reload_after_first.as_ref().map(|_| first_len);
+        let stream = CertStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+            certificate,
+            reload_at,
+            reload: reload_after_first,
+        };
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream,
+            None,
+            None,
+            &root,
+            state,
+            &monitors,
+            1,
+            persist,
+            false,
+            Some(Arc::clone(map)),
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        decode_all(&bytes)
+    }
+
+    /// Removing a fingerprint is a revocation for connections that start
+    /// afterwards. A connection that already captured its identity when its
+    /// first frame arrived keeps it until it closes, so a live session is not
+    /// retroactively killed by a map reload.
+    #[test]
+    fn cert_map_revocation_applies_to_new_connections_only() {
+        let root = scratch("revoke");
+        let path = map_path("revoke");
+
+        let alice_cert = b"leaf-certificate-alice".to_vec();
+        let bob_cert = b"leaf-certificate-bob".to_vec();
+        let alice_fp = sha256_hex(&alice_cert);
+        let bob_fp = sha256_hex(&bob_cert);
+        std::fs::write(
+            &path,
+            format!("{alice_fp} alice\n{bob_fp} bob\n"),
+        )
+        .unwrap();
+        let map = ClientCertMap::from_env_for_test(&path).unwrap();
+        let state = secured_state();
+        let (persist, _batches) =
+            spawn_persist_writer(root.to_string_lossy().into_owned(), Arc::clone(&state));
+
+        // The first connection sends two commands. Between them, the map is
+        // rewritten to drop alice's fingerprint and the reload is forced.
+        let reload_path = path.clone();
+        let reload_map = Arc::clone(&map);
+        let dropped = alice_fp.clone();
+        let kept = bob_fp.clone();
+        let existing = run_connection(
+            &root,
+            &state,
+            &persist,
+            &map,
+            Some(alice_cert.clone()),
+            &[changes_request("alice"), changes_request("alice")],
+            Some(Box::new(move || {
+                std::fs::write(&reload_path, format!("{kept} bob\n")).unwrap();
+                reload_map.force_reload();
+                assert!(
+                    reload_map.current().get(&dropped).is_none(),
+                    "the removed fingerprint must be gone from the reloaded map"
+                );
+            })),
+        );
+        assert_eq!(frame_count(&existing, "352327886"), 2);
+        assert!(!has_func(&existing, "client-Crypto"));
+
+        // A new connection with the same certificate is no longer bound: it
+        // gets the ticket challenge, and a wrong response leaves the deferred
+        // command refused.
+        let revoked = run_connection(
+            &root,
+            &state,
+            &persist,
+            &map,
+            Some(alice_cert),
+            &[
+                changes_request("alice"),
+                bogus_crypto("alice"),
+                changes_request("alice"),
+            ],
+            None,
+        );
+        assert!(has_func(&revoked, "client-Crypto"));
+        assert_eq!(frame_count(&revoked, "352327886"), 0);
+        assert!(frame_count(&revoked, "822286363") >= 1);
+
+        // The fingerprint that stayed in the map still binds a new connection.
+        let still_mapped = run_connection(
+            &root,
+            &state,
+            &persist,
+            &map,
+            Some(bob_cert),
+            &[changes_request("bob")],
+            None,
+        );
+        assert_eq!(frame_count(&still_mapped, "352327886"), 1);
+        assert!(!has_func(&still_mapped, "client-Crypto"));
+
+        drop(persist);
+        let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_file(&path);
     }
 }
