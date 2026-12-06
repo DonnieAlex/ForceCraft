@@ -128,9 +128,9 @@ Targeted tests
     merging the parallel P1-15/P1-16 tests.
 
 Checks
-  scripts/check-evidence-index.sh (see the repository check output for the
-    exact count; this branch reserves 498-507 while 468-497 belong to parallel
-    agents).
+  scripts/check-evidence-index.sh -> all 1-487 and 498-507 files are present
+    and indexed; the only reported gaps are 488-497, which belong to a
+    parallel agent run that had not merged when this branch was prepared.
   ./scripts/check-original-prose.sh -> ok.
 
 [PENDING]
