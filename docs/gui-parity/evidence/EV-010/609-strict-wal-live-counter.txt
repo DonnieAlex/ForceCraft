@@ -1,0 +1,38 @@
+Strict per-command WAL: live counter smoke (2026-12-06)
+Issue: #210, branch issue/210-strict-wal
+Binaries: target/debug/forcecraft and target/debug/fcc from the branch worktree.
+
+Purpose
+-------
+Exercise more than one mutating command under FORCECRAFT_STRICT_WAL=1 and read
+the process-local strict_commits counter from the periodic admission line. The
+counter increments once per successful strict commit and is reported as
+described in docs/observability.md.
+
+Procedure
+---------
+1. Start a disposable loopback server with FORCECRAFT_STRICT_WAL=1,
+   FORCECRAFT_SUPERUSER=admin and FORCECRAFT_ADMISSION_STATS_SECS=1.
+2. Register client strict-smoke and run: add a.txt, submit change 1, edit
+   a.txt, submit change 2, and save a label spec.
+3. Read `fcc files //depot/...`.
+4. Wait 1.4 s so at least one admission line is printed.
+5. Require no "could not be persisted" line, the strict-mode startup line, a
+   non-zero strict_commits counter and //depot/a.txt#2 in the listing.
+
+Observed
+--------
+  PASS: mutations committed; strict_commits=4
+  files: //depot/a.txt#2 - edit change 2 (text)
+
+The server log contained the strict-mode startup line and no persistence
+failure. Four mutating commands committed strictly; client registration and the
+label write are counted the same way as add/submit when they change state.
+
+Residual
+--------
+- Debug profile, loopback, one short run.
+- The counter is process-local and resets on restart; it is intentionally not
+  persisted.
+- This smoke checks the counter and command success, not the write ordering
+  under concurrent clients.

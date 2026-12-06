@@ -183,6 +183,17 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   written. If persistence fails, the client receives an error and the server
   fails stop rather than allowing a later save to commit a change the client
   was told failed.
+- `FORCECRAFT_STRICT_WAL=1` is an explicit opt-in for deployments that prefer
+  per-command durability over group-commit throughput. The default is off and
+  keeps the coalescing writer described above. In strict mode each mutating
+  command commits its state on the connection thread before the `release`
+  frame, without the group-commit window and without a deferred background
+  retry. Strict mode forces SQLite `synchronous=FULL` even if
+  `FORCECRAFT_SYNC` asks for `normal` or `off`. A failed or blocked commit
+  sends `The command could not be persisted` with strict-mode wording and
+  ends the connection, so there is no silent fallback to batched mode; the
+  command is not reported as committed. Successful strict commits increment
+  the process-local `strict_commits` counter on the periodic admission line.
 - Checkpoint databases, backup bundles and manifest files are mode `0600`; the
   root is `0700`.
 

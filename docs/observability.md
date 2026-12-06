@@ -39,6 +39,7 @@ The server logs a periodic admission line:
 ```text
 forcecraft: admission stats accepted=... rejected_global=... rejected_per_ip=...
   tls_failures=... auth_failures=... idle_timeouts=... disconnects=... active=...
+  strict_commits=...
 ```
 
 | Field | Meaning |
@@ -51,9 +52,17 @@ forcecraft: admission stats accepted=... rejected_global=... rejected_per_ip=...
 | `idle_timeouts` | Reads that ended at the idle timeout. |
 | `disconnects` | Clean peer closes and reset/broken-pipe endings. |
 | `active` | Current admitted connections. |
+| `strict_commits` | Successful per-command commits while `FORCECRAFT_STRICT_WAL=1`; zero otherwise. |
 
 Set `FORCECRAFT_ADMISSION_STATS_SECS` to another interval or `0` to disable the
 line. Immediate per-rejection log messages still appear.
+
+`FORCECRAFT_STRICT_WAL=1` is an opt-in, off by default. It commits each
+mutating command before its `release` and reports a commit failure to the
+client instead of deferring to the coalescing writer. It forces SQLite
+`synchronous=FULL` and is intended for low-throughput roots where per-command
+durability matters more than group-commit throughput. See
+[`server-security.md`](server-security.md#spools-quotas-and-submit-durability).
 
 The caps are `FORCECRAFT_MAX_CONNECTIONS` (default 4096) and
 `FORCECRAFT_MAX_CONNECTIONS_PER_IP` (default 256, 0 disables). Proxy and broker

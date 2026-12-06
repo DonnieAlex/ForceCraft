@@ -127,15 +127,30 @@ fn io_err(error: impl std::fmt::Display) -> io::Error {
 /// old fsync-per-save behaviour. `NORMAL` only syncs the WAL at checkpoints: a
 /// power loss can lose recent commits but not corrupt the database. `OFF`
 /// skips syncs entirely and is intended only for disposable test stores.
+///
+/// The opt-in strict WAL mode always wins: a per-command commit is only as
+/// durable as its sync, so it forces `FULL` even when `FORCECRAFT_SYNC` asks
+/// for a weaker mode.
+fn strict_wal_requested() -> bool {
+    std::env::var("FORCECRAFT_STRICT_WAL")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 fn sync_mode() -> &'static str {
     static MODE: OnceLock<&'static str> = OnceLock::new();
-    MODE.get_or_init(|| match std::env::var("FORCECRAFT_SYNC") {
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "normal" => "NORMAL",
-            "off" | "none" => "OFF",
-            _ => "FULL",
-        },
-        Err(_) => "FULL",
+    MODE.get_or_init(|| {
+        if strict_wal_requested() {
+            return "FULL";
+        }
+        match std::env::var("FORCECRAFT_SYNC") {
+            Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "normal" => "NORMAL",
+                "off" | "none" => "OFF",
+                _ => "FULL",
+            },
+            Err(_) => "FULL",
+        }
     })
 }
 

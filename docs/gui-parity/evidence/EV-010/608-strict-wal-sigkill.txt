@@ -1,0 +1,89 @@
+Strict per-command WAL: SIGKILL durability check (2026-12-06)
+Issue: #210, branch issue/210-strict-wal
+Base: 5ca5313 (origin/master at branch creation)
+Binaries: target/debug/forcecraft and target/debug/fcc built from the branch
+worktree; debug profile, same write path as release.
+
+Opt-in setting
+--------------
+FORCECRAFT_STRICT_WAL=1 commits each mutating command on the connection thread
+before the release frame. It is off by default. Strict mode forces SQLite
+synchronous=FULL even when FORCECRAFT_SYNC requests normal/off, uses no
+group-commit window and has no deferred background retry. A failed or blocked
+commit sends the persistence error and ends the connection instead of falling
+back to the coalescing writer.
+
+Procedure
+---------
+1. Start a disposable loopback server on 127.0.0.1:56445 with
+   FORCECRAFT_ROOT=<sandbox>/root, FORCECRAFT_SUPERUSER=admin and
+   FORCECRAFT_STRICT_WAL=1.
+2. Register client strict-ws, add seed.txt in a disposable workspace and run
+   `fcc submit -d "strict wal sigkill"`; the submit returned normally.
+3. Immediately `kill -KILL` the server process; no graceful shutdown, no final
+   connection save and no further command.
+4. Restart the same root with the same flag on the same port.
+5. Run `fcc files //depot/seed.txt` and `fcc print -q //depot/seed.txt`, then
+   compare the printed bytes with the submitted file.
+
+Observed
+--------
+First server log:
+
+  forcecraft: strict WAL mode enabled: each mutating command commits before
+    release (synchronous=FULL, no group commit, no deferred retry)
+  forcecraft: listening on 127.0.0.1:56445 (root .../root)
+
+Submit ACK, then SIGKILL.
+
+Restart log:
+
+  forcecraft: metadata loaded rows=1 revisions=1 deferred=false in 1 ms
+
+Read-back:
+
+  //depot/seed.txt#1 - add change 1 (text)
+
+  cmp of `print -q` against the submitted bytes: identical
+
+SQLite state from the restarted root:
+
+  PRAGMA journal_mode  -> wal
+  PRAGMA synchronous   -> 2 (FULL)
+  files                -> ('//depot/seed.txt', 1)
+  revisions            -> ('//depot/seed.txt', 1, 1)
+
+Focused tests
+-------------
+CARGO_TARGET_DIR=<repo>/target cargo test -p forcecraft wal
+
+  persistence_commit_tests::strict_wal_commits_dirty_state_before_release_and_counts_it
+  persistence_commit_tests::strict_wal_commit_failure_is_surfaced_and_fails_the_command
+  persistence_commit_tests::strict_wal_off_keeps_the_batched_commit_path
+  metadata::tests::wal_mode_survives_reopen_and_integrity_is_ok
+
+CARGO_TARGET_DIR=<repo>/target cargo test -p forcecraft --bin forcecraft
+
+  260 passed; 0 failed
+
+CARGO_TARGET_DIR=<repo>/target cargo check -p forcecraft
+
+  clean
+
+./scripts/check-original-prose.sh
+
+  ok
+
+Residual
+--------
+- One local debug-profile SIGKILL run on loopback; it is not a long soak and
+  does not cover power loss, disk write caches or a remote host.
+- The live run did not wait for a periodic admission line, so the process-local
+  strict_commits counter was exercised by the unit test rather than read from
+  the killed process. The restarted process starts that counter at zero.
+- A command that mutates in memory and whose strict commit fails still leaves
+  the in-memory state changed. The connection is ended without a batched save
+  and the client receives an error, but rollback of that in-memory mutation is
+  not implemented; a later successful command can commit the shared state.
+- The sandbox is disposable and was removed after recording these fields; no
+  system service, package install or outbound network was used.

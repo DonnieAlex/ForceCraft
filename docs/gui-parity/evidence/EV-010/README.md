@@ -5,9 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06, issue #161): 599 numbered records, contiguous 1–599,
-and every existing record stays named below. This refresh added the stream
-workspace records 598–599.
+Index status (2026-12-06): 609 numbered records, contiguous 1–609, and every
+record stays named below. The earlier 1–597 records are unchanged. Issue #164
+added the stream workspace and CLI/GUI stream parity records 598–607; issue
+#210 added the server strict-WAL SIGKILL/counter records 608–609.
 
 ## Environment
 
@@ -1487,3 +1488,17 @@ and a new stream's `Name` follows the `Stream` path, using the shared
 | `605-gui-populate.png` | S6 #164 | Top: Populate Stream for `//streams/gui-child`, Source `//streams/dev`, Target `//streams/gui-child`, `-r` checked. Bottom: the live Log reports `2 files branched (change 10).` and the refresh. |
 | [`606-cli-unload-reload-delete.txt`](606-cli-unload-reload-delete.txt) | S6 #164 | CLI unload archived the child with owner/date/type/parent/description intact; `fcc unloaded` listed it, `reload` restored it and emptied the unloaded list, and `stream -d` removed the leaf while dev and main stayed. |
 | `607-gui-unload-reload-delete.png` | S6 #164 | Three live frames: the Unloaded surface lists Stream `//streams/gui-child`; after Reload the Log reports `Stream '//streams/gui-child' reloaded.` and the list regains it; after Delete the Log reports `Stream '//streams/gui-child' deleted.` and only dev/main remain. |
+
+## Server strict WAL durability (2026-12-06)
+
+A disposable loopback server ran with `FORCECRAFT_STRICT_WAL=1`, accepted one
+submitted file and was killed with SIGKILL immediately after the submit ACK.
+The restarted server loaded the change and `print -q` matched the submitted
+bytes. The record also lists the committed SQLite journal/synchronous state,
+the focused strict-WAL tests and the remaining in-memory rollback limit. This
+is server write-path evidence, not a GUI frame run.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`608-strict-wal-sigkill.txt`](608-strict-wal-sigkill.txt) | #210 | Opt-in flag, SIGKILL/restart procedure, strict-mode startup logs, `wal`/`FULL` pragmas, `//depot/seed.txt#1` read-back, focused tests, checks and residual limits. |
+| [`609-strict-wal-live-counter.txt`](609-strict-wal-live-counter.txt) | #210 | Several live mutating commands under strict mode; the admission line reports `strict_commits=4` and the second revision is listed. |
