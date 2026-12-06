@@ -1,7 +1,7 @@
 # Streams from the start — plan
 
-Issue: #21. Status: `[PENDING]` plan; S1–S4 are `[FIXED]` and the remaining
-workstreams follow the ladder below.
+Issue: #21. Status: `[PENDING]` plan; S1–S4 and S7 are `[FIXED]`, and S5, S6
+and S8 remain `[PENDING]`.
 
 ## 1. Goal
 
@@ -33,7 +33,7 @@ the first-use defaults, not a stream-storage rewrite.
 | S4 | Populate/import an existing local tree | 3–5 d | S1, S2 | `[FIXED]` |
 | S5 | GUI stream creation/edit flow | 3–5 d | S1–S3 | `[PENDING]` |
 | S6 | CLI/GUI parity and evidence | 2–3 d | S1–S5 | `[PENDING]` |
-| S7 | Operator runbook and troubleshooting | 1–2 d | S1–S5 | `[PENDING]` |
+| S7 | Operator runbook and troubleshooting | 1–2 d | S1–S5 | `[FIXED]` |
 | S8 | Fresh-server acceptance | 1–2 d | S1–S7 | `[PENDING]` |
 
 ### S1 — depot and mainline
@@ -109,8 +109,13 @@ change list and archive tree unchanged.
 
 ### S7 — runbook
 
+Status: `[FIXED]` (issue #165). The operator procedure is
+[`../streams-runbook.md`](../streams-runbook.md).
+
 - Document the fresh-server stream setup, parent/child naming, populate and
   common validation errors.
+- Cover permissions, backup/restore and upgrade checks for a stream server.
+- Keep S5 GUI details marked `[PENDING]` until that workstream is gated.
 
 ### S8 — acceptance
 
