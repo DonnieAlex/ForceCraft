@@ -1503,9 +1503,52 @@ fn map_pattern(src: &str, dst: &str, path: &str) -> Option<String> {
     None
 }
 
+/// Number of path components a view pattern pins before its recursive tail.
+/// `//depot/...` is depth one, `//depot/secret/...` is depth two, and a `*`
+/// component counts because it still names one level.
+fn view_pattern_depth(pattern: &str) -> usize {
+    let pattern = pattern.trim_end_matches('/');
+    let base = pattern.strip_suffix("...").unwrap_or(pattern);
+    base.split('/').filter(|part| !part.is_empty()).count()
+}
+
 impl ViewCtx {
-    fn excluded(&self, depot: &str) -> bool {
-        self.excludes.iter().any(|e| depot_matches(e, depot))
+    /// The include rule that owns `depot`, unless an exclude at the same or a
+    /// deeper match removes it. Longest include wins; ties within includes keep
+    /// the first line so views without excludes keep their historical order.
+    fn matching_rule(&self, depot: &str) -> Option<&ViewRule> {
+        let first = self.rules.iter().find(|rule| depot_matches(&rule.depot, depot))?;
+        let exclude_depth = self
+            .excludes
+            .iter()
+            .filter(|exclude| depot_matches(exclude, depot))
+            .map(|exclude| view_pattern_depth(exclude))
+            .max();
+        let Some(exclude_depth) = exclude_depth else {
+            return Some(first);
+        };
+        let mut best: Option<(&ViewRule, usize)> = None;
+        for rule in &self.rules {
+            if !depot_matches(&rule.depot, depot) {
+                continue;
+            }
+            let depth = view_pattern_depth(&rule.depot);
+            if best.map(|(_, best_depth)| depth > best_depth).unwrap_or(true) {
+                best = Some((rule, depth));
+            }
+        }
+        let (rule, include_depth) = best?;
+        (include_depth > exclude_depth).then_some(rule)
+    }
+
+    fn in_view(&self, depot: &str) -> bool {
+        if self.rules.is_empty() {
+            return self
+                .excludes
+                .iter()
+                .all(|exclude| !depot_matches(exclude, depot));
+        }
+        self.matching_rule(depot).is_some()
     }
 
     fn allows_local(&self, arg: &str, cwd: &str) -> bool {
@@ -1517,7 +1560,7 @@ impl ViewCtx {
         };
         for r in &self.rules {
             if let Some(d) = map_pattern(&r.client, &r.depot, &cp) {
-                if !self.excluded(&d) {
+                if self.in_view(&d) {
                     return true;
                 }
             }
@@ -1546,7 +1589,7 @@ impl ViewCtx {
         if arg.starts_with("//") {
             for r in &self.rules {
                 if let Some(d) = map_pattern(&r.client, &r.depot, arg) {
-                    if !self.excluded(&d) {
+                    if self.in_view(&d) {
                         return Some(d);
                     }
                 }
@@ -1556,7 +1599,7 @@ impl ViewCtx {
         let client_path = self.client_path(arg, cwd)?;
         for r in &self.rules {
             if let Some(d) = map_pattern(&r.client, &r.depot, &client_path) {
-                if !self.excluded(&d) {
+                if self.in_view(&d) {
                     return Some(d);
                 }
             }
@@ -1565,31 +1608,19 @@ impl ViewCtx {
     }
 
     fn depot_to_client(&self, depot: &str) -> Option<String> {
-        if self.excluded(depot) {
-            return None;
-        }
-        for r in &self.rules {
-            if let Some(cp) = map_pattern(&r.depot, &r.client, depot) {
-                return Some(cp);
-            }
-        }
-        None
+        let rule = self.matching_rule(depot)?;
+        map_pattern(&rule.depot, &rule.client, depot)
     }
 
     fn depot_to_local(&self, depot: &str) -> Option<String> {
-        if self.excluded(depot) {
-            return None;
+        let rule = self.matching_rule(depot)?;
+        let cp = map_pattern(&rule.depot, &rule.client, depot)?;
+        let prefix = format!("//{}/", self.client);
+        if let Some(rest) = cp.strip_prefix(&prefix) {
+            return Some(format!("{}/{}", self.root, rest));
         }
-        for r in &self.rules {
-            if let Some(cp) = map_pattern(&r.depot, &r.client, depot) {
-                let prefix = format!("//{}/", self.client);
-                if let Some(rest) = cp.strip_prefix(&prefix) {
-                    return Some(format!("{}/{}", self.root, rest));
-                }
-                if cp == format!("//{}", self.client) {
-                    return Some(self.root.clone());
-                }
-            }
+        if cp == format!("//{}", self.client) {
+            return Some(self.root.clone());
         }
         None
     }
@@ -1688,7 +1719,11 @@ fn refresh_view_ctx(state: &Arc<RwLock<State>>, client: &str, cwd: &str) {
                     let mut parts = line.split_whitespace();
                     let a = parts.next().unwrap_or("").trim_matches('"');
                     let b = parts.next().unwrap_or("").trim_matches('"');
-                    if a.starts_with("//") && b.starts_with("//") && !a.starts_with('-') {
+                    if let Some(depot) = a.strip_prefix('-') {
+                        if depot.starts_with("//") {
+                            excludes.push(depot.to_string());
+                        }
+                    } else if a.starts_with("//") && b.starts_with("//") {
                         rules.push(ViewRule { depot: a.to_string(), client: b.to_string() });
                     }
                 }
@@ -19345,7 +19380,7 @@ fn for_each_store_listing_row(
             let st = state.read_ok();
             has_list_access(&st, user, &depot)
         };
-        if !visible {
+        if !visible || !VIEW_CTX.with(|view| view.borrow().in_view(&depot)) {
             continue;
         }
         stats.matched = true;
@@ -19383,10 +19418,11 @@ fn for_each_snapshot_listing_row(
 ) -> std::io::Result<ListingStats> {
     let st = state.read_ok();
     let matches = |depot: &str| {
-        patterns.is_empty()
+        (patterns.is_empty()
             || patterns
                 .iter()
-                .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+                .any(|p| depot_matches(p, depot) || basename(p) == basename(depot)))
+            && VIEW_CTX.with(|view| view.borrow().in_view(depot))
     };
     let mut stats = ListingStats::default();
     if max == 0 {
@@ -19592,7 +19628,7 @@ fn send_files(
                     let st = state.read_ok();
                     has_list_access(&st, user, &depot)
                 };
-                if !visible {
+                if !visible || !VIEW_CTX.with(|view| view.borrow().in_view(&depot)) {
                     continue;
                 }
                 let Some(rec) = files.get(&depot) else { continue };
@@ -28113,6 +28149,74 @@ mod parity_tests {
         );
     }
 
+    fn view_ctx(rules: &[(&str, &str)], excludes: &[&str]) -> ViewCtx {
+        ViewCtx {
+            client: "ws".to_string(),
+            root: "/ws".to_string(),
+            rules: rules
+                .iter()
+                .map(|(depot, client)| ViewRule {
+                    depot: depot.to_string(),
+                    client: client.to_string(),
+                })
+                .collect(),
+            excludes: excludes.iter().map(|value| value.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn view_exclude_removes_a_subtree_from_an_included_tree() {
+        let view = view_ctx(&[("//depot/...", "//ws/...")], &["//depot/secret/..."]);
+        assert!(view.in_view("//depot/src/a.txt"));
+        assert_eq!(
+            view.depot_to_local("//depot/src/a.txt"),
+            Some("/ws/src/a.txt".to_string())
+        );
+        assert!(!view.in_view("//depot/secret/b.txt"));
+        assert_eq!(view.depot_to_local("//depot/secret/b.txt"), None);
+        assert_eq!(view.depot_to_client("//depot/secret/b.txt"), None);
+    }
+
+    #[test]
+    fn view_longest_match_reincludes_a_deeper_tree() {
+        let view = view_ctx(
+            &[
+                ("//depot/...", "//ws/..."),
+                ("//depot/secret/public/...", "//ws/open/..."),
+            ],
+            &["//depot/secret/..."],
+        );
+        assert!(view.in_view("//depot/secret/public/a.txt"));
+        assert_eq!(
+            view.depot_to_local("//depot/secret/public/a.txt"),
+            Some("/ws/open/a.txt".to_string())
+        );
+        assert!(!view.in_view("//depot/secret/private/b.txt"));
+        assert_eq!(view.depot_to_local("//depot/secret/private/b.txt"), None);
+    }
+
+    #[test]
+    fn view_exclude_wins_ties_and_plain_views_keep_first_match() {
+        let tied = view_ctx(
+            &[("//depot/secret/...", "//ws/secret/...")],
+            &["//depot/secret/..."],
+        );
+        assert!(!tied.in_view("//depot/secret/a.txt"));
+
+        let plain = view_ctx(
+            &[
+                ("//depot/...", "//ws/first/..."),
+                ("//depot/src/...", "//ws/second/..."),
+            ],
+            &[],
+        );
+        assert_eq!(
+            plain.depot_to_local("//depot/src/a.txt"),
+            Some("/ws/first/src/a.txt".to_string()),
+            "without excludes the first matching line still wins"
+        );
+    }
+
     fn fstat_record(content: &[u8]) -> FileRecord {
         FileRecord {
             head_rev: 3,
@@ -29481,6 +29585,53 @@ mod lazy_write_tests {
             !loaded.opened.contains_key("/ws/a.txt"),
             "the client root basename is not the workspace file"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_excludes_are_not_listed_or_synced() {
+        let root = scratch("view-exclude");
+        let root_s = root.to_string_lossy().into_owned();
+        let spec = "# A ForceCraft Client Specification.\n\nClient:\tws1\n\nOwner:\talice\n\nRoot:\t/ws\n\nView:\n\t//depot/... //ws1/...\n\t-//depot/secret/... //ws1/secret/...\n";
+        let state = loaded_for_write(&root_s, false, |state| {
+            state.files.insert(
+                "//depot/src/a.txt".to_string(),
+                file_with_blob(&root_s, "one", "add", 1),
+            );
+            state.files.insert(
+                "//depot/secret/b.txt".to_string(),
+                file_with_blob(&root_s, "two", "add", 1),
+            );
+            state.clients.insert("ws1".to_string(), spec.to_string());
+        });
+
+        let mut list = message("user-files", "alice", "ws1", "/ws");
+        list.put("", "//depot/...");
+        let frames = decode_all(&run(&root_s, &state, &[list]));
+        let listed: Vec<String> = frames
+            .iter()
+            .filter_map(|frame| frame.get_str("depotFile"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(listed, vec!["//depot/src/a.txt".to_string()]);
+
+        let mut sync = message("user-sync", "alice", "ws1", "/ws");
+        sync.put("", "//depot/...");
+        let frames = decode_all(&run(&root_s, &state, &[sync]));
+        let paths: Vec<String> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-OpenFile"))
+            .filter_map(|frame| frame.get_str("path"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(paths, vec!["/ws/src/a.txt".to_string()]);
+        let st = state.read_ok();
+        assert!(st.have.contains_key(&have_key("ws1", "//depot/src/a.txt")));
+        assert!(
+            !st.have.contains_key(&have_key("ws1", "//depot/secret/b.txt")),
+            "the excluded path must not be recorded as synced"
+        );
+        drop(st);
         let _ = std::fs::remove_dir_all(&root);
     }
 

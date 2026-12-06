@@ -138,6 +138,23 @@ workspace root. The check canonicalizes the nearest existing ancestor, rejects
 compromised or plaintext server cannot use the client to read or overwrite
 arbitrary local files.
 
+## Client view matching
+
+Workspace `View:` rows are applied by depth, not by file order. An include row
+maps a depot pattern to a client/local pattern; an exclude row starts with `-`
+and removes the matching depot subtree. For a depot path, the most specific
+(largest number of fixed path components) matching include row supplies the
+mapping. If any exclude row matches at least as deep as that include, the path
+is outside the view. Therefore a deeper include can re-open a subtree under an
+excluded parent, while an exclude wins a tie at the same depth. A workspace
+with no exclude rows keeps the historical first-match order for overlapping
+include rows.
+
+Sync, `files`/`user-files` listing and client-path conversion use this matcher,
+so an excluded path is neither returned nor materialized. If the view has no
+rows at all, the server keeps the implicit `//depot/...` mapping to the client
+root.
+
 ## Metadata authority and fallback
 
 An existing `metadata.db` is authoritative. If it fails the integrity check or
