@@ -15685,10 +15685,30 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
-                    let removed = {
+                    let outcome: Result<bool, String> = {
                         let mut st = state.write_ok();
-                        let existed = st.streams.contains_key(&name);
-                        if existed {
+                        if !st.streams.contains_key(&name) {
+                            Ok(false)
+                        } else if let Some(child) = st
+                            .streams
+                            .values()
+                            .find(|record| record.parent == name && record.name != name)
+                            .map(|record| record.name.clone())
+                            .or_else(|| {
+                                st.archived_streams
+                                    .values()
+                                    .find(|archived| {
+                                        archived.record.parent == name
+                                            && archived.record.name != name
+                                    })
+                                    .map(|archived| archived.record.name.clone())
+                            })
+                        {
+                            Err(format!(
+                                "Stream '{}' is the parent of '{}'; delete the child stream first.",
+                                name, child
+                            ))
+                        } else {
                             st.streams.remove(&name);
                             let n = st.next_change;
                             st.next_change += 1;
@@ -15706,23 +15726,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     unsubmitted: false,
                                 },
                             );
+                            Ok(true)
                         }
-                        existed
                     };
-                    if removed {
-                        send_message_line(
+                    match outcome {
+                        Ok(true) => send_message_line(
                             &mut stream,
                             "301996260",
                             "%domainType% %domainName% deleted.",
                             &[("domainType", "Stream"), ("domainName", &name)],
-                        )?;
-                    } else {
-                        send_message_line(
+                        )?,
+                        Ok(false) => send_message_line(
                             &mut stream,
                             "838998050",
                             "%type% '%name%' doesn't exist.",
                             &[("type", "Stream"), ("name", &name)],
-                        )?;
+                        )?,
+                        Err(message) => {
+                            send_message_line(&mut stream, "822220069", &message, &[])?
+                        }
                     }
                     send_release(&mut stream)?;
                 } else {
@@ -24566,6 +24588,54 @@ mod stream_creation_tests {
         assert_eq!(child.paths, "share ...");
         assert!(st.changes.contains_key(&child.change));
         drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stream_delete_refuses_a_parent_with_children() {
+        let root = scratch("stream-delete-parent");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+
+        let before_changes = state.read_ok().changes.len();
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-stream", &["-d", "//proj/main"])],
+        );
+        assert!(has_fmt(&frames, "is the parent of"), "{frames:#?}");
+        {
+            let st = state.read_ok();
+            assert!(st.streams.contains_key("//proj/main"));
+            assert!(st.streams.contains_key("//proj/dev"));
+            assert_eq!(st.changes.len(), before_changes);
+        }
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-stream", &["-d", "//proj/dev"])],
+        );
+        assert!(has_fmt(&frames, "deleted."), "{frames:#?}");
+        assert!(!state.read_ok().streams.contains_key("//proj/dev"));
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-stream", &["-d", "//proj/main"])],
+        );
+        assert!(has_fmt(&frames, "deleted."), "{frames:#?}");
+        assert!(!state.read_ok().streams.contains_key("//proj/main"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

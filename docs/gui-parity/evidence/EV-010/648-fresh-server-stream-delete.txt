@@ -1,0 +1,40 @@
+Fresh-server stream acceptance: stream deletion
+Issue #166 (S8), 2026-12-06
+Server/client: target/debug builds from branch issue/166-stream-acceptance
+(code fix commit c8e6e52), FORCECRAFT_PORT=18766, FORCECRAFT_BIND=127.0.0.1,
+FORCECRAFT_ROOT=/tmp/opencode/fc-s8-166/root, FORCECRAFT_SUPERUSER=admin.
+Client user admin; workspaces proj-dev, proj-main and proj-rel under
+/tmp/opencode/fc-s8-166.
+
+Before the fix, `fcc stream -d //proj/main` removed the mainline while
+//proj/dev and //proj/rel still named it as Parent, leaving two child records
+with a missing parent. The post-fix run below refuses that delete, reports the
+reason, and leaves the stream list unchanged. Deleting the leaves first then
+the mainline succeeds.
+
+$ fcc stream -d //proj/main (parent with children)
+Stream '//proj/main' is the parent of '//proj/rel'; delete the child stream first.
+
+$ fcc streams //proj/... (after refusal)
+Stream //proj/dev development //proj/main 'dev'
+Stream //proj/main mainline none 'main'
+Stream //proj/rel release //proj/main 'rel'
+
+$ fcc stream -d //proj/rel (leaf)
+Stream //proj/rel deleted.
+
+$ fcc streams //proj/... (after leaf delete)
+Stream //proj/dev development //proj/main 'dev'
+Stream //proj/main mainline none 'main'
+
+$ fcc stream -d //proj/dev (remaining leaf)
+Stream //proj/dev deleted.
+
+$ fcc streams //proj/... (children gone)
+Stream //proj/main mainline none 'main'
+
+$ fcc stream -d //proj/main (now a leaf)
+Stream //proj/main deleted.
+
+$ fcc streams //proj/... (mainline gone)
+//proj/... - no such stream.
