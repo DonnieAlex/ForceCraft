@@ -355,8 +355,8 @@ built, use a directory such as `C:\ForceCraft`, open an elevated PowerShell, and
 run the installer from the repository:
 
 ```powershell
-.\install-server-windows.ps1 -WhatIf                 # inspect actions only
-.\install-server-windows.ps1 -Bind 0.0.0.0 `
+.\scripts\install-server-windows.ps1 -WhatIf                 # inspect actions only
+.\scripts\install-server-windows.ps1 -Bind 0.0.0.0 `
     -SuperUser admin -OpenFirewall
 ```
 
@@ -371,7 +371,11 @@ Defaults:
 The service runs the binary with `--service`, which uses the Windows service
 dispatcher. The installer stores `FORCECRAFT_*` values in the service's
 environment registry and also writes `forcecraft.env` for reference. Use
-`-Force` to rebuild the environment file after changing options.
+`-Force` to rebuild the environment file after changing options. Without
+`-Force` a reinstall keeps the existing file and warns when `-Bind`, `-Port` or
+`-DataDir` differs from the preserved value; the firewall rule follows the port
+recorded in the preserved file, and `-Uninstall` reads that port back so the
+rule is removed without repeating `-Port`.
 
 For a dedicated account, pass `-Account 'DOMAIN\svc-forcecraft'`; the account
 needs the *Log on as a service* right and you will be prompted for its password.
@@ -382,15 +386,21 @@ Operate it with `Get-Service ForceCraft`, `Restart-Service ForceCraft`, and
 `Stop-Service ForceCraft`. Remove it with:
 
 ```powershell
-.\install-server-windows.ps1 -Uninstall
+.\scripts\install-server-windows.ps1 -Uninstall
 # also delete state and config:
-.\install-server-windows.ps1 -Uninstall -Purge
+.\scripts\install-server-windows.ps1 -Uninstall -Purge
 ```
 
 A native Windows service has no console attached to it. For startup
 diagnostics, run `forcecraft.exe` with the same environment from an elevated
 console; use your normal Windows log collector or a wrapper if you need durable
 service logs.
+
+The operator-run install/start/stop/uninstall checklist, including exact
+commands, expected output and the current off-Windows validation record, is in
+[`docs/windows-service-smoke.md`](../docs/windows-service-smoke.md). The live
+Windows run is still `[PENDING]`: no Windows host was available for this tree,
+so treat every Windows result as unverified.
 
 ## 6. First super user
 

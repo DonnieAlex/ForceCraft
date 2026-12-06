@@ -137,6 +137,20 @@ function Read-EnvironmentFile {
     return $values
 }
 
+function Get-EnvironmentValue {
+    param(
+        [string[]]$Values,
+        [string]$Key
+    )
+    $prefix = "$Key="
+    foreach ($value in $Values) {
+        if ($value.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $value.Substring($prefix.Length)
+        }
+    }
+    return $null
+}
+
 function Invoke-Sc {
     param([string[]]$Arguments)
     & sc.exe @Arguments | Out-Null
@@ -170,13 +184,23 @@ Assert-Administrator
 
 $ExePath = Join-Path $InstallDir 'forcecraft.exe'
 $EnvPath = Join-Path $ConfigDir 'forcecraft.env'
-$FirewallName = "ForceCraft ($Port)"
+$FirewallPort = $Port
+$FirewallName = "ForceCraft ($FirewallPort)"
 
 if ($Purge -and -not $Uninstall) {
     throw '-Purge is only valid with -Uninstall.'
 }
 
 if ($Uninstall) {
+    # Remove the firewall rule for the port the installed service actually used,
+    # even when the operator does not repeat -Port on the uninstall command.
+    if (Test-Path -LiteralPath $EnvPath -PathType Leaf) {
+        $savedPort = Get-EnvironmentValue -Values (Read-EnvironmentFile $EnvPath) -Key 'FORCECRAFT_PORT'
+        if ($savedPort -match '^\d+$' -and [int]$savedPort -ge 1 -and [int]$savedPort -le 65535) {
+            $FirewallPort = [int]$savedPort
+            $FirewallName = "ForceCraft ($FirewallPort)"
+        }
+    }
     Remove-ServiceIfPresent
     if ($FirewallName -and (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) -and
         (Get-NetFirewallRule -DisplayName $FirewallName -ErrorAction SilentlyContinue)) {
@@ -286,6 +310,25 @@ if (-not ($envValues | Where-Object { $_ -like 'FORCECRAFT_SERVICE_NAME=*' })) {
     $envValues += "FORCECRAFT_SERVICE_NAME=$ServiceName"
 }
 
+if (-not $writeEnvironment) {
+    foreach ($pair in @(
+        @('FORCECRAFT_BIND', $Bind),
+        @('FORCECRAFT_PORT', "$Port"),
+        @('FORCECRAFT_ROOT', $DataDir)
+    )) {
+        $have = Get-EnvironmentValue -Values $envValues -Key $pair[0]
+        if ($have -and $have -ne $pair[1]) {
+            Write-Warning "keeping existing $($pair[0])=$have in $EnvPath; requested '$($pair[1])' is NOT applied without -Force"
+        }
+    }
+}
+
+$effectivePort = Get-EnvironmentValue -Values $envValues -Key 'FORCECRAFT_PORT'
+if ($effectivePort -match '^\d+$' -and [int]$effectivePort -ge 1 -and [int]$effectivePort -le 65535) {
+    $FirewallPort = [int]$effectivePort
+    $FirewallName = "ForceCraft ($FirewallPort)"
+}
+
 if ($writeEnvironment -and $PSCmdlet.ShouldProcess($EnvPath, 'Write the environment file')) {
     $envValues | Set-Content -LiteralPath $EnvPath -Encoding UTF8
     Set-RestrictedAcl -Path $EnvPath
@@ -320,9 +363,9 @@ if ($PSCmdlet.ShouldProcess($ServiceName, 'Create or replace the Windows service
 
 if ($OpenFirewall) {
     $existingRule = Get-NetFirewallRule -DisplayName $FirewallName -ErrorAction SilentlyContinue
-    if (-not $existingRule -and $PSCmdlet.ShouldProcess($FirewallName, "Allow TCP port $Port")) {
+    if (-not $existingRule -and $PSCmdlet.ShouldProcess($FirewallName, "Allow TCP port $FirewallPort")) {
         New-NetFirewallRule -DisplayName $FirewallName -Direction Inbound -Protocol TCP `
-            -LocalPort $Port -Action Allow | Out-Null
+            -LocalPort $FirewallPort -Action Allow | Out-Null
     }
 }
 
@@ -330,7 +373,11 @@ if (-not $NoStart) {
     if ($PSCmdlet.ShouldProcess($ServiceName, 'Start the service')) {
         Start-Service -Name $ServiceName
         Start-Sleep -Milliseconds 750
-        Get-Service -Name $ServiceName | Format-Table -AutoSize
+        $started = Get-Service -Name $ServiceName
+        $started | Format-Table -AutoSize
+        if ($started.Status -ne 'Running') {
+            throw "service $ServiceName is $($started.Status) after start; check the service events and configuration."
+        }
     }
 }
 

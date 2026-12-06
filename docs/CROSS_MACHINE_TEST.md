@@ -26,7 +26,9 @@ defaults to `/etc/forcecraft`.
 
 Windows is not a supported target: the following is unsupported build
 groundwork from a source checkout, run in an elevated PowerShell. No Windows
-release archive is published.
+release archive is published. The full service checklist, including expected
+results and the current `[PENDING]` live status, is
+[`windows-service-smoke.md`](windows-service-smoke.md).
 
 ```powershell
 cargo build --release -p forcecraft
