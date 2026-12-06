@@ -1,0 +1,38 @@
+Fresh-server stream acceptance: populate source content
+Issue #166 (S8), 2026-12-06
+Server/client: target/debug builds from branch issue/166-stream-acceptance
+(code fix commit c8e6e52), FORCECRAFT_PORT=18766, FORCECRAFT_BIND=127.0.0.1,
+FORCECRAFT_ROOT=/tmp/opencode/fc-s8-166/root, FORCECRAFT_SUPERUSER=admin.
+Client user admin; workspaces proj-dev, proj-main and proj-rel under
+/tmp/opencode/fc-s8-166. Transcript commands and output follow.
+
+===== populate =====
+
+$ fcc -c proj-main client -o > proj-main.client
+
+$ append Stream: //proj/main
+
+$ fcc -c proj-main client -i < proj-main.client
+Client proj-main saved.
+
+$ fcc -c proj-main client -o (view)
+View:
+	//proj/main/... //proj-main/...
+
+Stream:	//proj/main
+
+
+$ fcc -c proj-main add alpha.txt docs/beta.txt
+//proj/main/alpha.txt#1 - opened for add
+//proj/main/docs/beta.txt#1 - opened for add
+
+$ fcc -c proj-main submit -d 'seed mainline'
+Submitting change 4.
+Locking 2 files ...
+add //proj/main/docs/beta.txt#1
+add //proj/main/alpha.txt#1
+Change 4 submitted.
+
+$ fcc -c proj-main files //proj/main/...
+//proj/main/alpha.txt#1 - add change 4 (text)
+//proj/main/docs/beta.txt#1 - add change 4 (text)

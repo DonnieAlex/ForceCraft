@@ -1,0 +1,67 @@
+Fresh-server stream acceptance: stream-aware workspace view
+Issue #166 (S8), 2026-12-06
+Server/client: target/debug builds from branch issue/166-stream-acceptance
+(code fix commit c8e6e52), FORCECRAFT_PORT=18766, FORCECRAFT_BIND=127.0.0.1,
+FORCECRAFT_ROOT=/tmp/opencode/fc-s8-166/root, FORCECRAFT_SUPERUSER=admin.
+Client user admin; workspaces proj-dev, proj-main and proj-rel under
+/tmp/opencode/fc-s8-166. Transcript commands and output follow.
+
+===== workspace view =====
+
+$ fcc -c proj-dev client -o > proj-dev.client (before)
+Client:	proj-dev
+
+Owner:	admin
+
+Host:	almalinux-pc
+
+Description:
+	Created by admin.
+
+Root:	/tmp/opencode/fc-s8-166/ws
+
+Options:	noallwrite noclobber nocompress unlocked nomodtime normdir noaltsync
+
+SubmitOptions:	submitunchanged
+
+LineEnd:	local
+
+View:
+	//depot/... //proj-dev/...
+
+
+$ append Stream: //proj/dev
+
+$ fcc -c proj-dev client -i < proj-dev.client
+Client proj-dev saved.
+
+$ fcc -c proj-dev client -o (after)
+Client:	proj-dev
+
+Update:	2026/12/06 17:55:50
+
+Access:	2026/12/06 17:55:50
+
+Owner:	admin
+
+Host:	almalinux-pc
+
+Description:
+	Created by admin.
+
+Root:	/tmp/opencode/fc-s8-166/ws
+
+Options:	noallwrite noclobber nocompress unlocked nomodtime normdir noaltsync
+
+SubmitOptions:	submitunchanged
+
+LineEnd:	local
+
+View:
+	//proj/dev/... //proj-dev/...
+
+Stream:	//proj/dev
+
+
+$ fcc -c proj-dev where //proj/dev/...
+//proj/dev/... - no such file(s).

@@ -1,0 +1,72 @@
+Fresh-server stream acceptance: summary and checks
+Issue #166 (S8), 2026-12-06
+Server/client: target/debug builds from branch issue/166-stream-acceptance
+(code fix commit c8e6e52), FORCECRAFT_PORT=18766, FORCECRAFT_BIND=127.0.0.1,
+FORCECRAFT_ROOT=/tmp/opencode/fc-s8-166/root, FORCECRAFT_SUPERUSER=admin.
+Host Linux 6.12.0-264.22.1.el10_3.x86_64. The root, workspaces and server
+process were disposable; the server was stopped and the root removed after the
+run.
+
+Sequence and result
+1. Depot and mainline: `fcc depot -o -t stream proj`, `fcc depot -i`, then
+   `fcc streams` produced exactly one mainline, `//proj/main` (641).
+2. Child stream: `fcc stream -o -t development -P //proj/main //proj/dev`,
+   `fcc stream -i`, then `fcc streams //proj/...` produced `//proj/dev` with
+   parent `//proj/main` and type `development` (642).
+3. Workspace: `fcc -c proj-dev client -o`, added `Stream: //proj/dev`,
+   `fcc -c proj-dev client -i`, and a second read-back replaced the
+   `//depot/...` view with `//proj/dev/... //proj-dev/...` (643).
+4. First content: `sync`, `add`, `submit -d`, `files`, `print` and `where`
+   all succeeded on `//proj/dev`; `print` returned the submitted text and the
+   workspace kept its Stream association (644).
+5. Populate: a second workspace put two files in `//proj/main`; `populate -n
+   -r -S //proj/rel -P //proj/main` previewed 2 files, the populate branched
+   them in change 6, and `print`, `files` and `sync` on a `//proj/rel`
+   workspace read both files back (645, 646).
+6. Unload and reload: `fcc unload -s //proj/rel` removed the stream from
+   `streams`, `fcc unloaded -s` listed it, and `fcc reload -s //proj/rel`
+   restored the same parent and type (647).
+7. Delete: deleting the mainline while children existed was refused and the
+   list stayed intact; deleting both leaves and then the mainline succeeded
+   (648).
+
+Failure and fix
+The first run exposed that `stream -d` removed a parent stream while child
+streams still named it. `//proj/main` disappeared and `//proj/dev` and
+`//proj/rel` kept `Parent: //proj/main`, so the stream list could show children
+with no parent. The delete handler now checks active and unloaded streams for a
+child of the target, refusing with
+`Stream '<parent>' is the parent of '<child>'; delete the child stream first.`
+The target, the children and the change counter are unchanged on refusal. The
+fix is commit c8e6e52 with the regression test
+`stream_delete_refuses_a_parent_with_children`.
+
+GUI
+`cargo build -p forcecraft-gui` completed clean. The GUI was started with
+settings `server=127.0.0.1:18766`, `user=admin`, `client=proj-dev`,
+`cwd=/tmp/opencode/fc-s8-166/ws`, `insecure=true` and
+`FORCECRAFT_GUI_TAB=streams`, with the acceptance screenshot hook:
+
+  FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-s8-166/gui.conf \
+  FORCECRAFT_GUI_TAB=streams \
+  FORCECRAFT_GUI_SCREENSHOT=.../gui-streams.ppm \
+  FORCECRAFT_GUI_SCREENSHOT_EXIT=1 \
+  FORCECRAFT_GUI_SCREENSHOT_DELAY=120 \
+  ./target/debug/forcecraft-gui
+
+The Streams tab showed `//ui/dev` (development, parent `//ui/main`) and
+`//ui/main` (mainline), matching `fcc streams //ui/...` on the same server
+(649). The GUI create/edit and CLI/GUI parity surfaces were already exercised
+under S5 and S6 (records 378-387 and 600-607); this run re-used the same
+server-side stream state and found no GUI-only gap.
+
+Checks
+- cargo test -p forcecraft stream_creation_tests: 23 passed, including the new
+  delete-refusal test.
+- ./scripts/check-original-prose.sh: pass.
+- ./scripts/check-evidence-index.sh: pass for the 650-record set.
+
+Residual
+- The runbook sequence in section 10 now includes populate, unload/reload and
+  the delete pair; S8 is marked fixed there and in the plan.
+- No code or behavior outside the parent-delete guard changed.

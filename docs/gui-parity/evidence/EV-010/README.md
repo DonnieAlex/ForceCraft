@@ -12,7 +12,8 @@ added the stream workspace and CLI/GUI stream parity records 598–607; issue
 added the stream populate/import records 610–614; issue #303 added the
 repository/DVCS command-surface records 615–620; issue #288 added the live
 desktop/GUI DVCS subset records 621–630; issue #302 added the native
-administration panel records 631–640; issue #304 added the local search and
+administration panel records 631–640; issue #166 added the fresh-server stream
+acceptance records 641–650; issue #304 added the local search and
 review-service boundary records 651–655.
 
 ## Environment
@@ -1640,6 +1641,34 @@ the desktop does not run them; users and groups link to the existing spec
 editors. Only one section is fetched at a time, the copy report applies the
 shared defensive redaction (which also hides `auth_failures` because the key
 contains "auth"), and only Linux X11/Xwayland was exercised.
+
+## Fresh-server stream acceptance (issue #166, 2026-12-06)
+
+Disposable loopback server on 127.0.0.1:18766 with root
+`/tmp/opencode/fc-s8-166/root`, super user `admin`, and debug `forcecraft`,
+`fcc` and `forcecraft-gui` from branch `issue/166-stream-acceptance`. The run
+covered depot/mainline creation, a child stream, the stream-aware workspace
+view, first submit, populate, unload/reload, leaf deletion and a parent-delete
+refusal. The first pass exposed that `stream -d` removed a parent while child
+streams still named it; the delete handler now refuses that case (commit
+`c8e6e52`).
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`641-fresh-server-stream-depot.txt`](641-fresh-server-stream-depot.txt) | #166 S8 | `depot -o -t stream proj`, `depot -i` and `streams` created exactly one mainline `//proj/main`; its spec read back with `Parent: none` and `Paths: share ...`. |
+| [`642-fresh-server-child-stream.txt`](642-fresh-server-child-stream.txt) | #166 S8 | The development template and save produced `//proj/dev` with parent `//proj/main` at the same depth, and `streams //proj/...` listed both. |
+| [`643-fresh-server-workspace-view.txt`](643-fresh-server-workspace-view.txt) | #166 S8 | Adding `Stream: //proj/dev` replaced the hand-written `//depot/...` view with `//proj/dev/... //proj-dev/...` and a second read-back kept both fields. |
+| [`644-fresh-server-seed-submit.txt`](644-fresh-server-seed-submit.txt) | #166 S8 | `sync`, `add`, `submit`, `files`, `print` and `where` succeeded on the child; `print` returned the submitted text and the workspace kept its association. |
+| [`645-fresh-server-populate-mainline.txt`](645-fresh-server-populate-mainline.txt) | #166 S8 | A second stream workspace imported two local files into `//proj/main` (change 4) and read them back with `files`. |
+| [`646-fresh-server-populate-child.txt`](646-fresh-server-populate-child.txt) | #166 S8 | The release child `//proj/rel` was created, `populate -n` previewed 2 files, the populate branched them in change 6, and a `//proj/rel` workspace synced and read both. |
+| [`647-fresh-server-unload-reload.txt`](647-fresh-server-unload-reload.txt) | #166 S8 | `unload -s //proj/rel` removed it from `streams`, `unloaded -s` listed its parent and type, and `reload -s` restored the same record. |
+| [`648-fresh-server-stream-delete.txt`](648-fresh-server-stream-delete.txt) | #166 S8 | Deleting `//proj/main` while children existed was refused with the parent named and the list unchanged; deleting both leaves and then the mainline succeeded. The pre-fix run removed the parent and orphaned the children. |
+| [`649-fresh-server-gui-streams.png`](649-fresh-server-gui-streams.png) | #166 S8 | The desktop Streams tab showed `//ui/dev` (development, parent `//ui/main`) and `//ui/main` (mainline), matching `fcc streams //ui/...` on the same server. |
+| [`650-fresh-server-acceptance-summary.txt`](650-fresh-server-acceptance-summary.txt) | #166 S8 | Environment, sequence, failure/fix, GUI capture command, checks and residual for the run. |
+
+The CLI is the acceptance gate; the GUI read-back confirms the same server
+state in the stream list. GUI create/edit and CLI/GUI creation parity stay
+covered by records 378–387 and 600–607.
 
 ### Search and review-service boundary (issue #304, 2026-12-06)
 

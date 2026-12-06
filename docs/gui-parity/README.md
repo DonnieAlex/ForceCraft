@@ -52,12 +52,13 @@ All project text calls the vendor implementation “reference software/client/se
 
 Those strings are isolated (for example `Server/src/spec_help.rs`) and marked compatibility-only. They must never be used for ForceCraft branding, UI labels, marketing or docs prose.
 
-### Status snapshot (last refreshed 2026-12-06, issue #302)
+### Status snapshot (last refreshed 2026-12-06, issue #304)
 
 Last refreshed 2026-12-06 against merged `origin/master`. The numbered EV-010
 set is complete at 655 records, contiguous 1–655 (issue #303 added 615–620,
-issue #288 added 621–630, issue #302 added 631–640 and issue #304 added
-651–655). The workspace test list on this branch is 825 tests (server 457 =
+issue #288 added 621–630, issue #302 added 631–640, issue #166 added 641–650
+and issue #304 added 651–655). The workspace test list on this branch is 825
+tests (server 457 =
 191 lib + 266 bin; client 119 = 95 lib + 24 fcc; GUI 249) across nine unit
 targets plus two doc-test targets with no doc tests. Parity was not re-run for
 this refresh: client 69/69 and server 81/81 remain the last recorded matrix

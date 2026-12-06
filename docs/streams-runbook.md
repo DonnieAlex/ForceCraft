@@ -6,9 +6,8 @@ restore and upgrade checks. It is the operator procedure for the stream plan in
 [`plans/streams-from-start.md`](plans/streams-from-start.md); remaining gaps
 are marked `[PENDING]`.
 
-Status: S4 populate/import and S7 `[FIXED]` for the CLI and server behavior
-present in this tree. S5 GUI creation, S6 parity evidence and S8 fresh-server
-acceptance remain `[PENDING]`.
+Status: S1–S8 `[FIXED]` for the CLI, server and GUI behavior present in this
+tree. The fresh-server acceptance run is recorded in EV-010 641–650.
 
 Examples use `fcc`, the client in this repository. Every `FCC*` environment
 name has a `P4*` spelling; the server treats both clients the same on the wire.
@@ -588,13 +587,60 @@ fcc -c proj-dev print //proj/dev/seed.txt
 Expected: `seed.txt` is at revision 1 in `//proj/dev`, `print` returns
 `fresh stream`, and the workspace still reports `Stream: //proj/dev`.
 
+Populate a second child from the mainline, then verify it from a workspace
+mapped to that child:
+
+```sh
+mkdir -p /tmp/fc-s7-accept/ws-main
+cd /tmp/fc-s7-accept/ws-main
+fcc -c proj-main client -o > /tmp/fc-s7-accept/proj-main.client
+printf '\nStream:\t//proj/main\n' >> /tmp/fc-s7-accept/proj-main.client
+fcc -c proj-main client -i < /tmp/fc-s7-accept/proj-main.client
+printf 'mainline seed\n' > alpha.txt
+fcc -c proj-main add alpha.txt
+fcc -c proj-main submit -d "seed mainline"
+
+cd /tmp/fc-s7-accept/ws
+fcc stream -o -t release -P //proj/main //proj/rel \
+  > /tmp/fc-s7-accept/rel.stream
+fcc stream -i < /tmp/fc-s7-accept/rel.stream
+fcc populate -n -r -S //proj/rel -P //proj/main
+fcc populate -r -S //proj/rel -P //proj/main
+```
+
+Expected: the preview reports the source file count, the populate names a new
+change, and `print //proj/rel/alpha.txt` shows the mainline revision plus the
+branch revision.
+
+Unload and reload the new child, then delete the leaves before the parent:
+
+```sh
+fcc unload -s //proj/rel
+fcc unloaded -s
+fcc reload -s //proj/rel
+fcc streams //proj/...
+
+fcc stream -d //proj/main
+fcc stream -d //proj/rel
+fcc stream -d //proj/dev
+fcc stream -d //proj/main
+```
+
+Expected: unload removes `//proj/rel` from `streams`, `unloaded -s` names its
+parent and type, and reload restores it. The first `stream -d //proj/main`
+is refused because children still name it; after the two leaf deletes, the
+mainline delete succeeds.
+
 The acceptance passes when:
 
 - the depot save created exactly one mainline;
 - the child save kept the parent and depth;
 - the workspace save replaced the hand-written view with the stream view;
 - `sync`, `add`, `submit`, `files` and `print` all succeed on the child;
-- a second `client -o` still shows the same `Stream:` and `View:`.
+- a second `client -o` still shows the same `Stream:` and `View:`;
+- populate previews and branches the expected file count;
+- unload/reload preserves the stream record;
+- a parent delete is refused while a child names it, and leaf deletes succeed.
 
 Stop the server with Ctrl-C and remove `/tmp/fc-s7-accept`. Never use this
 teardown command on a production state root.
@@ -628,6 +674,7 @@ teardown command on a production state root.
 | `Path '...' is not under client's root '...'.` | `switch` was run from outside the workspace root. | Run it from the root or a child directory. |
 | `You don't have permission for this operation.` | Missing `super`, `open`, `write` or workspace ownership. | Check `fcc protects` and the user's level on the depot path. |
 | `Depot 'proj' is the location of existing streams; cannot delete until they are removed.` | `depot -d` was attempted while streams remain. | Delete child streams, then the mainline, then the depot, or keep the depot. |
+| `Stream '//proj/main' is the parent of '//proj/dev'; delete the child stream first.` | `stream -d` was attempted on a stream that another stream names as `Parent:`. | Delete the leaf streams first, then the parent. The refusal leaves the stream list and change counter unchanged. |
 | `Can't populate target path when files already exist.` | Populate target already has files. | Choose an empty target or use `-n` to preview first. Do not delete production revisions to force it. |
 | `No files to populate.` | The source path has no files to branch, after deleted sources are skipped unless `-f` is set. | Check the source path and use `-n` to preview. |
 | `Populate failed; no files were branched.` | An archive body could not be published; the plan rolled back. | Check the server root and file permissions, then retry with `-n` first. No partial change was stored. |
@@ -635,16 +682,16 @@ teardown command on a production state root.
 
 ## 12. Known gaps
 
-- S4 populate/import is fixed for the CLI and server paths above. The GUI
-  populate route is S5 and a reference-client parity run remains S6 work.
-- S5 GUI stream creation/editing is still `[PENDING]`. This runbook covers the
-  CLI and server configuration only.
-- S6 parity and numbered evidence for the fresh-server flow are still
-  `[PENDING]`.
-- S8 fresh-server acceptance is still the gate; the sequence in section 10 is
-  the operator-run check, not a claim that the gate has passed.
+- S1–S8 are implemented and the fresh-server acceptance run passed; the
+  evidence is EV-010 641–650. The sequence in section 10 remains the
+  operator-run check.
+- Populate is covered for the CLI and server paths above. The GUI populate
+  route remains the validated stream surface from S5, not a separate bulk-copy
+  control.
 - Stream copy and merge UI actions must not be advertised until the server and
   GUI support them.
+- A reference-client parity run for this fresh-server flow is still a separate
+  optional check; it is not part of the S8 gate.
 
 ## 13. References
 

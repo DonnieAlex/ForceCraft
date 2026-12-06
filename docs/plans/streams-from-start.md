@@ -1,7 +1,7 @@
 # Streams from the start — plan
 
-Issue: #21. Status: `[PENDING]` plan; S1–S7 are `[FIXED]`, and S8 remains
-`[PENDING]`.
+Issue: #21. Status: `[FIXED]` plan; S1–S8 are implemented, gated and recorded
+in evidence.
 
 ## 1. Goal
 
@@ -34,7 +34,7 @@ the first-use defaults, not a stream-storage rewrite.
 | S5 | GUI stream creation/edit flow | 3–5 d | S1–S3 | `[FIXED]` |
 | S6 | CLI/GUI parity and evidence | 2–3 d | S1–S5 | `[FIXED]` |
 | S7 | Operator runbook and troubleshooting | 1–2 d | S1–S5 | `[FIXED]` |
-| S8 | Fresh-server acceptance | 1–2 d | S1–S7 | `[PENDING]` |
+| S8 | Fresh-server acceptance | 1–2 d | S1–S7 | `[FIXED]` |
 
 ### S1 — depot and mainline
 
@@ -138,13 +138,27 @@ Status: `[FIXED]` (issue #165). The operator procedure is
 - Document the fresh-server stream setup, parent/child naming, populate and
   common validation errors.
 - Cover permissions, backup/restore and upgrade checks for a stream server.
-- Keep S8 acceptance details marked `[PENDING]` until that workstream is gated.
+- Keep S8 acceptance details marked `[PENDING]` until that workstream is gated;
+  the gate now passes (S8).
 
 ### S8 — acceptance
+
+Status: `[FIXED]` (issue #166, evidence EV-010 641–650).
 
 - A disposable server starts empty; the operator creates a stream depot,
   mainline and child, maps a workspace, submits one file and reads it back.
 - The same flow works from the client and the GUI.
+
+The acceptance run created the depot and mainline, a development child, a
+stream-aware workspace and a first submit, then populated a release child from
+the mainline, unloaded and reloaded a stream, deleted the leaves and refused a
+parent delete. The first pass exposed that `stream -d` removed a parent while
+child streams still named it; the delete handler now checks active and unloaded
+children and refuses with the parent and child named, leaving the stream list
+and change counter unchanged (commit `c8e6e52`, test
+`stream_delete_refuses_a_parent_with_children`). The desktop Streams tab read
+the same live stream list; GUI creation and CLI/GUI parity remain covered by
+S5 and S6.
 
 ## 4. Ownership and hotspots
 
