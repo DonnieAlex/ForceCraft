@@ -51,7 +51,9 @@ the user's identity.
 3. It opens a second connection and performs a simple bind as that entry's DN
    with the password the client sent.
 4. Only a successful user bind issues a ForceCraft ticket. The ticket flow
-   after the prompt is unchanged.
+   after the prompt is unchanged, apart from the local MFA gate described in
+   [`server-mfa.md`](server-mfa.md): a user with a confirmed local TOTP record
+   must also answer the MFA prompt before a ticket is issued.
 
 The directory is the only password authority while it is configured. A
 directory denial, an expired or disabled account, an empty password, an
@@ -108,8 +110,10 @@ What is not mapped:
 This is a simple-bind authenticator, not a SASL stack. `ldap://` and `ldaps://`
 are supported. StartTLS, SASL binds, referrals, paged results, client
 certificate authentication to the directory, password changes back to the
-directory, MFA and multiple directory URLs are out of scope. A password change
-in ForceCraft is local and does not update the directory.
+directory, directory-issued MFA and multiple directory URLs are out of scope. A
+locally enrolled ForceCraft TOTP record still gates ticket issuance after a
+successful bind; it is not a directory MFA integration. A password change in
+ForceCraft is local and does not update the directory.
 
 ## Test coverage
 

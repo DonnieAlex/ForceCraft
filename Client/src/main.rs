@@ -1033,6 +1033,7 @@ fn command_func(cmd: &str) -> Option<&'static str> {
         "login2" => "user-login2",
         "logout" => "user-logout",
         "passwd" => "user-passwd",
+        "mfa" => "user-mfa",
         "streamlog" => "user-streamlog",
         "streamspec" => "user-streamspec",
         "labelsync" => "user-labelsync",
@@ -1088,7 +1089,7 @@ fn help_text(topic: Option<&str>) -> String {
             let _ = writeln!(text, "Print the client version.");
             return text;
         }
-        if let Some(func) = command_func(topic) {
+        if let Some(func) = command_func(topic).filter(|_| topic != "mfa") {
             let _ = writeln!(text, "usage: fcc [global options] {topic} [options] [arguments]");
             let _ = writeln!(text);
             let _ = writeln!(text, "Wire command: {func}");
@@ -1116,6 +1117,39 @@ fn help_text(topic: Option<&str>) -> String {
             let _ = writeln!(text, "  -y, --yes      accept and pin the server certificate");
             let _ = writeln!(text, "  -l, --list     list pinned certificates");
             let _ = writeln!(text, "  -d, --delete   remove the pin for this server");
+            return text;
+        }
+        if topic == "mfa" {
+            let _ = writeln!(
+                text,
+                "usage: fcc [global options] mfa [status|enroll|confirm|disable] [-u USER] [-c CODE]"
+            );
+            let _ = writeln!(text);
+            let _ = writeln!(
+                text,
+                "  status      show whether MFA is enabled and how many recovery codes remain"
+            );
+            let _ = writeln!(
+                text,
+                "  enroll      print a new TOTP secret and recovery codes; confirm before it is active"
+            );
+            let _ = writeln!(
+                text,
+                "  confirm     activate a pending enrollment with a current TOTP code"
+            );
+            let _ = writeln!(
+                text,
+                "  disable     remove MFA; your own account needs -c CODE unless you are a super user"
+            );
+            let _ = writeln!(text);
+            let _ = writeln!(
+                text,
+                "-u USER names another account and requires a super user. At login, set"
+            );
+            let _ = writeln!(
+                text,
+                "FORCECRAFT_MFA_CODE (or FCCMFA) for a non-interactive TOTP answer."
+            );
             return text;
         }
     }
@@ -1172,6 +1206,10 @@ fn help_text(topic: Option<&str>) -> String {
     let _ = writeln!(
         text,
         "  passwd [user]         set a password (super user may set another's)"
+    );
+    let _ = writeln!(
+        text,
+        "  mfa [status|enroll|confirm|disable]  manage server MFA and recovery codes"
     );
     let _ = writeln!(
         text,
@@ -1479,6 +1517,7 @@ mod tests {
         assert_eq!(command_func("move"), Some("user-move"));
         assert_eq!(command_func("client"), Some("user-client"));
         assert_eq!(command_func("clients"), Some("user-clients"));
+        assert_eq!(command_func("mfa"), Some("user-mfa"));
     }
 
     #[test]
@@ -1873,6 +1912,10 @@ mod tests {
 
         let push = help_text(Some("push"));
         assert!(push.contains("not a Git repository push"), "{push}");
+
+        let mfa = help_text(Some("mfa"));
+        assert!(mfa.contains("user-mfa") || mfa.contains("mfa [status|enroll"), "{mfa}");
+        assert!(mfa.contains("FORCECRAFT_MFA_CODE"), "{mfa}");
     }
 }
 
