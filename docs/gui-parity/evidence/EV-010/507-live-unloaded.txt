@@ -8,11 +8,11 @@ Task
   unimplemented part as [PENDING] with the core reason.
 
 Build and environment
-  Base: origin/master c94212b, later merged with origin/master 7db41648 before
-        the docs commit. The GUI captures were taken from the debug binary
-        built at fix commit c62bd47 (the merge does not touch Gui/src).
+  Base: origin/master c94212b, merged with origin/master db41648. All captures
+        in this record were repeated on the merged HEAD f7f7b27 with the final
+        binary, so they include the parallel P1-11..P1-14 mainline changes.
   GUI:  target/debug/forcecraft-gui, SHA-256
-        68bb0be10ec79809b976ebbdc125bf1eb61df16cd490dff3b48fc66c0730fba2.
+        6a96d828a612bf2e8de2c94430313aef36c8efb03bf31b542e1f1269385bb38a.
   Server: target/debug/forcecraft, SHA-256
         9b97fe6bd2a4faa3a611662051e78013ec9d3b38e1d9f2718c51d081dc7ea6ee,
         FORCECRAFT_PORT=18507, FORCECRAFT_BIND=127.0.0.1,
@@ -122,7 +122,7 @@ Targeted tests
     workspace_unload_entry_is_disabled_for_an_archived_workspace
     unload_action_without_a_workspace_selection_reports_it
     filter_bar_unloaded_button_follows_the_active_view
-  cargo test -p forcecraft-gui -> 187 passed, 0 failed.
+  cargo test -p forcecraft-gui -> 202 passed, 0 failed.
 
 Checks
   scripts/check-evidence-index.sh (see the repository check output for the
