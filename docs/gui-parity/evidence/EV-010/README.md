@@ -1203,4 +1203,31 @@ unload entry, and the filter-bar Unloaded... control always opened Streams.
 | `505-unloaded-filter-empty.png` | P2-1 | Name filter "zzz" hides the one archived row and says "No archived objects match these filters." while the section count stays "1 archived workspaces". |
 | `506-unloaded-stale-reload.png` | P2-1 | A row whose object was reloaded server-side keeps its stale entry; Reload... now shows "Error: Workspace 'old-ws': Client 'old-ws' is already loaded." and Status "failed". |
 | `507-live-unloaded.txt` | P2-1 | Environment, build hashes, seed, per-step observations, the two fixes and tests, restart persistence, [PENDING] items and residual limits. |
+## Image and folder diff live check (2026-12-06)
+
+A disposable loopback server held two labelled states of one depot folder:
+unchanged, edited, added, deleted and moved paths plus a two-revision PNG and a
+20-megapixel PNG. The live debug GUI compared the two labels with every folder
+filter, opened the PNG pair in all four image modes, compared identical bytes
+against the workspace, and refused the oversized image explicitly. A second
+seed with 2,001 labelled files exposed the folder-query cap. The run found one
+rendering defect: the moved-pair label used a Unicode arrow the bundled font
+cannot draw, so it now uses an ASCII `->` relation.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `518-image-diff-side-by-side.png` | P2-3 | `logo.png` opened from a Changed folder pair as Revision #1 vs Revision #2: 96x64 red-yellow vs 96x64 blue-cyan, 454 B vs 456 B, same dimensions, "Raw bytes: differ (454 B vs 456 B)", with mode, Fit/1:1/zoom and format/limit controls. |
+| `519-image-diff-overlay.png` | P2-3 | Overlay mode at 0.50 opacity blends the two revisions into one 96x64 frame. |
+| `520-image-diff-slider.png` | P2-3 | Slider mode splits the canvas at Divider 0.50, revision #1 on the left and revision #2 on the right. |
+| `521-image-diff-tween.png` | P2-3 | Tween mode with Play and Blend; Blend 0.45 renders the crossfade and the footer reads "blend 0.45". |
+| `522-image-diff-no-difference.png` | P2-3 | Head Revision #2 vs Workspace when the workspace is synced to head: both sides 96x64/456 B, "Raw bytes: identical (content hash)" and "same dimensions". |
+| `523-image-diff-oversized.png` | P2-3 | `huge.png` #1 vs #2: both sides measured at 5000x4000 and refused with "this view refuses to decode more than 16 megapixels"; raw byte counts still compare and no partial texture is drawn. |
+| `524-folder-diff-all.png` | P2-3 | `//depot/tree/...@L1` vs `//depot/tree/...@L2`: Total 7 · Identical 1 · Changed 3 · Unique 2 (left 1 / right 1) · Moved 1, with the added/removed/moved/same rows and live revisions and actions. |
+| `525-folder-diff-changed-filter.png` | P2-3 | Changed (3) filter draws only `assets/huge.png`, `assets/logo.png` and `changed/b.txt`, each #1 add -> #2 edit. |
+| `526-folder-diff-unique-filter.png` | P2-3 | Unique (2) filter draws `added/new.txt` (right only) and `removed/old.txt` (left only), each with a missing other side. |
+| `527-folder-diff-moved-filter.png` | P2-3 | Moved (1) filter draws the single `left/move.txt -> right/move.txt` pair (#1 add -> #1 move/add) with the renderable ASCII relationship label. |
+| [`folder-diff-identical-filter.png`](folder-diff-identical-filter.png) | P2-3 | Support frame: Identical (1) filter leaves only `same/a.txt` (#1 add -> #1 add). |
+| [`folder-diff-no-difference.png`](folder-diff-no-difference.png) | P2-3 | Support frame: both sides `@L2` give Total 6 · Identical 6 and six Identical rows, an explicit no-difference comparison rather than an empty table. |
+| [`folder-diff-capped.png`](folder-diff-capped.png) | P2-3 | Support frame: both sides `@L3` (2,001 files) report Total 2000 · Identical 2000 plus "One or both queries were capped at 2000 files ... the classification and counts may be incomplete." |
+| [`live-image-folder-diff.txt`](live-image-folder-diff.txt) | P2-3 | Environment, build hashes, seed and server `@L1`/`@L2`/`@L3` output, per-frame observations, the ASCII-arrow fix and its test, checks, [PENDING] content-digest/folder-cap items and residual limits. |
 

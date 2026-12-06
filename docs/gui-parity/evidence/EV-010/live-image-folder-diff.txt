@@ -199,16 +199,16 @@ from the immediately preceding build and show no moved row.
 Targeted checks
 ---------------
 cargo test -p forcecraft-gui
-  -> 204 passed, 0 failed, 0 ignored.
+  -> 208 passed, 0 failed, 0 ignored (after merging master; 204 at the run).
 cargo test -p forcecraft-gui moved_pair_labels_use_a_renderable_ascii_arrow
   -> 1 passed.
 ./scripts/check-original-prose.sh
   -> original-prose: ok.
 scripts/check-evidence-index.sh
-  -> expected gap 488-517 and "orphaned" for 518-527 before this section and
-     the index entry were added; 518-527 are contiguous and every file is
-     named in the EV-010 README. The 488-517 range belongs to the parallel
-     issue branches in this integration round and is not created here.
+  -> 518-527 are contiguous and every file is named in the EV-010 README. In
+     this branch alone the only failure is the external 508-517 range, which
+     belongs to the parallel issue/285-gui-job-builder branch in the same
+     integration round; a combined branch run is contiguous 1..527.
 
 Residual notes
 --------------
