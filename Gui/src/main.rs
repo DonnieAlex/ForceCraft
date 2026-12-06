@@ -301,7 +301,14 @@ const SINGLE_INSTANCE_SUMMARY: &str =
 const SINGLE_INSTANCE_SUMMARY: &str =
     "Not implemented on this platform: a second launch starts a separate process and does not \
      reuse this window.";
-const OPENWITH_SINGLE_INSTANCE_REASON: &str = SINGLE_INSTANCE_SUMMARY;
+#[cfg(unix)]
+const OPENWITH_SINGLE_INSTANCE_REASON: &str =
+    "Single-instance window reuse is implemented on Unix: a second launch asks the running window \
+     to focus and then exits. Launch paths are not forwarded to the running instance.";
+#[cfg(not(unix))]
+const OPENWITH_SINGLE_INSTANCE_REASON: &str =
+    "Single-instance window reuse is not implemented on this platform; a second launch starts a \
+     separate process.";
 
 const HTML_MAX_BYTES: usize = 256 * 1024;
 const HTML_MAX_LINES: usize = 5_000;
@@ -458,6 +465,19 @@ const NOTIFICATION_MOTD_REASON: &str =
 const NOTIFICATION_WHATS_NEW_REASON: &str =
     "Opens locally maintained, non-authoritative release notes shipped with this build. \
      No server release-notes or update feed exists, and no network request is made.";
+
+// Update and analytics policy (docs/decisions/0002-update-analytics.md).
+// Neither feature has a hosted endpoint in this build. The constants are the
+// explicit gate: an unset endpoint keeps the control disabled and no request is
+// attempted. Do not add a compiled-in host or a fallback destination here.
+const UPDATE_CHECK_ENDPOINT: Option<&str> = None;
+const ANALYTICS_ENDPOINT: Option<&str> = None;
+const PREF_UPDATE_REASON: &str =
+    "Unavailable: this build has no update service or endpoint, so no version check is \
+     performed and no server is contacted.";
+const PREF_ANALYTICS_REASON: &str =
+    "Unavailable: this build has no analytics service or endpoint, so no usage data is \
+     collected or sent.";
 
 // Help surface (P2-11). The notes are local and deliberately non-authoritative;
 // every version shown comes from `CARGO_PKG_VERSION` so About, System Info and
@@ -2770,6 +2790,18 @@ fn help_today_stamp() -> String {
 /// so this function never fabricates a feed or performs a network request.
 fn help_release_feed() -> Option<String> {
     None
+}
+
+/// Update and analytics gates from decision 0002. Both endpoints are unset in
+/// this build, so the controls stay disabled and no request can be attempted.
+/// A future opt-in must replace the `None` with explicit configuration and
+/// fail closed for an unset, blank or invalid value.
+fn update_check_enabled() -> bool {
+    UPDATE_CHECK_ENDPOINT.is_some()
+}
+
+fn analytics_enabled() -> bool {
+    ANALYTICS_ENDPOINT.is_some()
 }
 
 #[derive(Clone, Default)]
@@ -18143,7 +18175,7 @@ impl App {
             pref_ip_tickets: false,
             pref_logoff_close: false,
             pref_no_expand: false,
-            pref_auto_updates: true,
+            pref_auto_updates: false,
             pref_usage_data: false,
             pref_autoreconnect: true,
             pref_reconnect_secs: "30".to_string(),
@@ -36771,7 +36803,15 @@ impl App {
                     .to_string(),
             );
         }
+        // Table and tree rows may carry the depot path in both slots. Treat a
+        // `//` value as the depot so a synced row resolves through the mapped
+        // local file instead of being rejected as "depot-only".
         let workspace = menu.workspace_path.trim();
+        let workspace = if workspace.starts_with("//") {
+            ""
+        } else {
+            workspace
+        };
         if workspace.is_empty() {
             let depot = menu.depot_path.trim();
             if !depot.is_empty() {
@@ -37074,16 +37114,36 @@ impl App {
         }
     }
 
+    /// Resolve a depot or workspace path for an OS launch. The `have` listing
+    /// is authoritative for synced files and is available before a client
+    /// spec is loaded; the mapped view is the fallback for paths it does not
+    /// report. A path is never guessed: an unmapped depot path stays `None`.
+    fn open_local_target(&self, path: &str) -> Option<String> {
+        let path = path.trim();
+        if path.starts_with("//") {
+            if let Some(local) = self.have_local.get(path) {
+                return Some(local.clone());
+            }
+        }
+        self.local_path_for(path)
+    }
+
     /// Launch a local/depot path through the OS opener. Returns false when the
     /// path cannot be resolved, is missing, or the opener did not start; the
-    /// refusal is left in `self.status` so the caller can surface it.
+    /// refusal is left in `self.status` and logged so the caller can surface it.
     fn open_external(&mut self, path: &str) -> bool {
-        let Some(local) = self.local_path_for(path) else {
-            self.status = format!("File is not in this workspace: {path}");
+        let Some(local) = self.open_local_target(path) else {
+            let message = format!(
+                "File is not available locally: {path}. Sync it or check the workspace mapping."
+            );
+            self.push(format!("open: {message}"), true);
+            self.status = message;
             return false;
         };
         if !std::path::Path::new(&local).is_file() {
-            self.status = format!("File is not available locally: {local}");
+            let message = format!("File is not available locally: {local}");
+            self.push(format!("open: {message}"), true);
+            self.status = message;
             return false;
         }
         let path = local.as_str();
@@ -37104,7 +37164,9 @@ impl App {
                 true
             }
             Err(error) => {
-                self.status = format!("Could not open {path}: {error}");
+                let message = format!("Could not open {path}: {error}");
+                self.push(format!("open: {message}"), true);
+                self.status = message;
                 false
             }
         }
@@ -54944,15 +55006,19 @@ impl App {
         } else {
             path.to_string()
         };
-        let Some(local) = self.local_path_for(&requested) else {
-            self.status = format!(
-                "File is not in this workspace: {requested}. Sync it or select a workspace with a local root."
+        let Some(local) = self.open_local_target(&requested) else {
+            let message = format!(
+                "File is not available locally: {requested}. Sync it or select a workspace with a local root."
             );
+            self.push(format!("show in file browser: {message}"), true);
+            self.status = message;
             return;
         };
         let target = std::path::Path::new(&local);
         if !target.exists() {
-            self.status = format!("File is not available locally: {local}");
+            let message = format!("File is not available locally: {local}");
+            self.push(format!("show in file browser: {message}"), true);
+            self.status = message;
             return;
         }
         let directory = if target.is_dir() {
@@ -54970,7 +55036,11 @@ impl App {
         let result = std::process::Command::new("xdg-open").arg(&directory).spawn();
         match result {
             Ok(_) => self.status = format!("Opened {}", directory.display()),
-            Err(error) => self.status = format!("Could not open file browser: {error}"),
+            Err(error) => {
+                let message = format!("Could not open file browser: {error}");
+                self.push(format!("show in file browser: {message}"), true);
+                self.status = message;
+            }
         }
     }
 
@@ -56537,19 +56607,27 @@ impl App {
         );
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut self.pref_auto_updates,
-                "Automatically check for updates",
-            );
+            ui.add_enabled(
+                update_check_enabled(),
+                egui::Checkbox::new(
+                    &mut self.pref_auto_updates,
+                    "Automatically check for updates",
+                ),
+            )
+            .on_hover_text(PREF_UPDATE_REASON);
             ui.label(
                 RichText::new("◈")
                     .color(Color32::from_rgb(0xE0, 0xC3, 0x41)),
             );
         });
-        ui.checkbox(
-            &mut self.pref_usage_data,
-            "Contribute your anonymous usage data to help us improve our products",
-        );
+        ui.add_enabled(
+            analytics_enabled(),
+            egui::Checkbox::new(
+                &mut self.pref_usage_data,
+                "Contribute your anonymous usage data to help us improve our products",
+            ),
+        )
+        .on_hover_text(PREF_ANALYTICS_REASON);
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut self.pref_autoreconnect,
@@ -70816,6 +70894,32 @@ mod help_surface_tests {
 }
 
 #[cfg(test)]
+mod update_policy_tests {
+    use super::*;
+
+    #[test]
+    fn update_and_analytics_are_off_with_no_endpoint() {
+        // Decision 0002: no hosted update or analytics endpoint exists. The
+        // gate must fail closed, and both controls must start off.
+        assert!(UPDATE_CHECK_ENDPOINT.is_none());
+        assert!(ANALYTICS_ENDPOINT.is_none());
+        assert!(!update_check_enabled());
+        assert!(!analytics_enabled());
+
+        let _settings = SettingsTestGuard::new("update-policy");
+        let app = App::new(egui::Context::default(), None);
+        assert!(!app.pref_auto_updates);
+        assert!(!app.pref_usage_data);
+
+        // The remaining update surface is local and non-authoritative.
+        assert!(help_release_feed().is_none());
+        assert!(PREF_UPDATE_REASON.contains("no update service"));
+        assert!(PREF_ANALYTICS_REASON.contains("no analytics service"));
+        assert!(NOTIFICATION_UPDATE_BODY.contains("no server was contacted"));
+    }
+}
+
+#[cfg(test)]
 mod submit_gate_tests {
     use super::*;
 
@@ -77984,6 +78088,102 @@ mod job_view_layout_tests {
             content <= area,
             "content needs {content}px but the expanded Jobs filter area is {area}px"
         );
+    }
+}
+
+#[cfg(test)]
+mod os_integration_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    #[test]
+    fn depot_open_uses_the_have_listing_before_a_client_spec_loads() {
+        let (mut app, _settings) = test_app("os-open-have");
+        app.client_view.clear();
+        app.have_local.insert(
+            "//depot/src/note.txt".to_string(),
+            "/tmp/forcecraft-os-open/note.txt".to_string(),
+        );
+        assert_eq!(
+            app.open_local_target("//depot/src/note.txt").as_deref(),
+            Some("/tmp/forcecraft-os-open/note.txt")
+        );
+        // An unmapped depot path stays unresolved instead of guessing a local
+        // path; the caller reports it instead of launching the wrong file.
+        assert_eq!(app.open_local_target("//depot/src/other.txt"), None);
+    }
+
+    #[test]
+    fn file_row_context_menu_resolves_open_with_from_the_depot_slot() {
+        let (mut app, _settings) = test_app("os-openwith-menu");
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-openwith-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"open with\n").expect("temp file");
+        app.client_view.clear();
+        app.have_local.insert(
+            "//depot/src/note.txt".to_string(),
+            file.display().to_string(),
+        );
+        let menu = CtxMenu {
+            pos: Pos2::ZERO,
+            kind: CtxKind::FileRow,
+            target: String::new(),
+            name: "note.txt".to_string(),
+            workspace_path: "//depot/src/note.txt".to_string(),
+            depot_path: "//depot/src/note.txt".to_string(),
+            tracked: true,
+            paths: vec!["//depot/src/note.txt".to_string()],
+            change: None,
+            submenu: Vec::new(),
+        };
+        let target = app
+            .openwith_target_from_menu(&menu)
+            .expect("synced file row resolves");
+        assert_eq!(target.local, file.display().to_string());
+        assert!(target.is_file);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_socket_delivers_focus_and_reports_a_stale_socket() {
+        let path = std::env::temp_dir().join(format!(
+            "forcecraft-instance-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let rx = start_instance_listener(path.clone()).expect("instance listener");
+        assert!(notify_existing_instance(&path));
+        let message = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("focus message");
+        assert_eq!(message, "focus");
+        std::fs::remove_file(&path).expect("remove socket");
+        assert!(!notify_existing_instance(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_instance_note_describes_the_implemented_focus_reuse() {
+        assert!(OPENWITH_SINGLE_INSTANCE_REASON.contains("implemented"));
+        assert!(OPENWITH_SINGLE_INSTANCE_REASON.contains("focus"));
+        assert!(!OPENWITH_SINGLE_INSTANCE_REASON.contains("not implemented"));
     }
 }
 

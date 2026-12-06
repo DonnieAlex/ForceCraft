@@ -1331,3 +1331,29 @@ produced no visible error. Both are fixed in this branch with targeted tests.
 | [`557-live-help-surface.txt`](557-live-help-surface.txt) | P2-11 | Environment, build hashes, seed, per-frame observations, clipboard/report excerpts, both defects and fixes, tests, checks and residual limits. |
 | [`system-info-before-fix.png`](system-info-before-fix.png) | P2-11 | Support frame: the pre-fix System Info row claimed single-instance reuse was not implemented. |
 | [`help-contents-no-opener.png`](help-contents-no-opener.png) | P2-11 | Support frame: with no `xdg-open` the Log now shows the red "Could not open ...README.md: No such file or directory (os error 2)" line instead of a silent failure. |
+
+## OS integration live check (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:19395 held a four-file workspace.
+The live debug GUI exercised Open With with an argv/cwd-logging target
+program, persisted a per-extension association and default, reused it through
+the Files-row context menu, opened a file and its containing folder through a
+PATH-first system-opener stub, and checked the explicit OS-registration
+limits. Single-instance reuse was checked with a second launch, a stale
+socket, a competing focused window and a command-line path argument. Three
+defects were fixed: Open failed on synced depot rows before the client spec
+loaded (and failed silently), Files-row context Open With was disabled, and
+the dialog repeated a stale "single-instance not implemented" claim.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `558-gui-open-with-before-fix.png` | P2-12 | Defect frame: Open With for `note.txt` says "Single-instance reuse is not implemented: this app has no IPC listener"; the Unix socket implementation and the P2 status say otherwise. |
+| `559-gui-context-open-with-disabled.png` | P2-12 | Defect frame: the Files-row context menu for a synced `pixel.bin` shows `Open With...` greyed out although the local file exists. |
+| `560-gui-open-with-after-fix.png` | P2-12 | After the fix: target `/tmp/opencode/fc-295/ws/src/note.txt`, file with `.txt` association key, remembered program/arguments, `Remember this program for .txt`, `Set as default for .txt`, the in-app OS-association limit and the corrected Unix single-instance note. |
+| `561-gui-manage-associations.png` | P2-12 | Manage Associations after restart: `.txt` -> `/tmp/opencode/fc-295/bin/fake-editor [default]`, args `"%f" --folder "%d"`, default-on-open checked, Save/Remove/Set Default/Clear Default/Reset All and the in-app-only scope note. |
+| `562-gui-context-open-with-after-fix.png` | P2-12 | After the fix the same Files-row context entry is enabled and opens Open With on `/tmp/opencode/fc-295/ws/src/note.txt`; no depot-only rejection. |
+| `563-gui-open-missing-visible.png` | P2-12 | Failure path: with `docs/readme.md` removed locally, File > Open writes the red Log line `open: File is not available locally: /tmp/opencode/fc-295/ws/docs/readme.md`; the missing Size cell stays empty. |
+| `564-gui-os-association-disabled.png` | P2-12 | File menu: `Register File Associations with the OS...` is disabled; Open With/Manage Associations state that only the in-app extension map is stored. |
+| [`565-xdg-open-fallback.txt`](565-xdg-open-fallback.txt) | P2-12 | System-opener dispatch log: Open sends the local file `/tmp/opencode/fc-295/ws/docs/readme.md`; Show In > File Browser sends the folder `/tmp/opencode/fc-295/ws/docs`; no shell is involved. |
+| [`566-single-instance.txt`](566-single-instance.txt) | P2-12 | Second launch exits 0 in 2-3 ms with one process/window; stale socket is replaced by a 0600 Unix socket and a new window; a competing focused window keeps focus and ForceCraft gets `_NET_WM_STATE_DEMANDS_ATTENTION`; a CLI path is ignored. |
+| [`567-live-os-integration.txt`](567-live-os-integration.txt) | P2-12 | Environment, build hashes, seed, launch argv/cwd, association settings, the three fixes and their four tests, checks, [PENDING] OS registration/path forwarding/macOS/Windows items and residual limits. |
