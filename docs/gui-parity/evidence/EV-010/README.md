@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 739 numbered records, contiguous 1–739, and every
+Index status (2026-12-06): 749 numbered records, contiguous 1–749, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
@@ -22,7 +22,8 @@ records 676–685; issue #192 added the GUI accessibility records 686–695; iss
 thumbnail cache eviction records 706–715; issue #202 added the HTML tab
 sanitizer records 716–717; issue #199 added the image and folder diff edge
 case records 718–727; issue #200 added the dashboard recovery records 728–737;
-issue #203 added the context menu customization test records 738–739.
+issue #203 added the context menu customization test records 738–739; issue
+#194 added the localisation, date and non-ASCII records 740–749.
 
 ## Environment
 
@@ -1997,3 +1998,40 @@ Residual: the live single-probe failure is proxy-injected, not produced by a
 naturally failing command; probes are still sequential on the one worker; the
 stale marker is a trailing `?` plus the note text rather than an icon; the
 submitted stale list is memory-only; and only X11/Xwayland was exercised.
+
+## Localisation boundary and non-ASCII rendering (issue #194, 2026-12-06)
+
+Live acceptance of the Display localisation surface, the date/zone/time-format
+controls and their invalid-value fallback, plus non-ASCII paths and content in
+both themes. A disposable loopback server held four depot files including
+`//depot/docs/notes-日本語.txt`, two submitted changes, label `rel-1` and the
+archived workspace `old-ws`. The X11/Xwayland GUI used isolated settings and
+socket files; the built-in PPM hook captured the frames. Environment, build
+hashes, seed and per-frame observations are in
+[`749-live-localisation-notes.txt`](749-live-localisation-notes.txt).
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`740-live-display-preferences-dark.png`](740-live-display-preferences-dark.png) | #194 | Dark Display page: date format, time format, seconds and Server time are live; the Language selector is disabled with the no-catalogue reason and both encoding controls are disabled with the fixed-UTF-8 reason. |
+| [`741-live-display-preferences-light.png`](741-live-display-preferences-light.png) | #194 | The same page and disabled reasons in the light theme; wording and state do not change with the palette. |
+| [`742-live-nonascii-preview-dark.png`](742-live-nonascii-preview-dark.png) | #194 | Dark Files view with `notes-日本語.txt` selected: tree, table, address, Log, details and Preview show the Japanese path and both content lines. |
+| [`743-live-nonascii-preview-light.png`](743-live-nonascii-preview-light.png) | #194 | The same UTF-8 path and content in the light theme, with no replacement boxes. |
+| [`744-live-dates-iso-server-dark.png`](744-live-dates-iso-server-dark.png) | #194 | ISO / 24-hour / Server time: details show `2026-12-06 22:37:15 UTC` and the table uses the same layout. |
+| [`745-live-dates-local-12h-rome-dark.png`](745-live-dates-local-12h-rome-dark.png) | #194 | US / 12-hour / seconds / Local time with `TZ=Europe/Rome`: details show `12/06/2026 11:37:15 PM`, converted from the offset-qualified server value. |
+| [`746-live-display-invalid-fallback-dark.png`](746-live-display-invalid-fallback-dark.png) | #194 | Persisted `mars-42`/`warp`/`orbital` values load as OS default, 24-hour and Server time; the preview uses the OS layout and nothing is half-applied. |
+| [`747-localisation-tests.txt`](747-localisation-tests.txt) | #194 | `cargo test -p forcecraft-gui`: 332 passed. New cases pin the disabled reasons, the key catalogue, date fallback, persistence, non-ASCII truncation, filter round-trip and CSV/HTML export. |
+| [`748-localisation-checks.txt`](748-localisation-checks.txt) | #194 | `cargo check`, `check-original-prose.sh`, `check-evidence-index.sh` and `git diff --check` transcripts; the change is confined to `Gui/src/main.rs` plus docs. |
+| [`749-live-localisation-notes.txt`](749-live-localisation-notes.txt) | #194 | Run summary: hashes, isolated environment, seed, per-frame observations, the honest boundary and residual limits. |
+
+The change added a small `l10n::TextKey`/`text()` seam and routed the Display,
+Connection-menu and System Info language/charset strings through it. It invents
+no translation and changes no wire or persisted value; the language selector
+stays disabled because no catalogue exists, and the encoding controls stay
+disabled because the core is fixed to UTF-8 with no per-connection override.
+Date/time layout remains the one live regional path, persisted under
+`ui.display.*`.
+
+Residual: no alternate language exists to exercise as a working path, no
+non-UTF-8 charset can be negotiated, local conversion needs a platform timezone
+probe and an offset-qualified source, colour emoji remain a text-backend
+limitation, and only X11/Xwayland was exercised.

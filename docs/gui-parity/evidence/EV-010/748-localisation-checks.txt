@@ -1,0 +1,27 @@
+Localisation checks (issue #194)
+Date: 2026-12-06
+
+Commands and results
+  cargo test -p forcecraft-gui
+    -> 332 passed; 0 failed. Transcript in 747-localisation-tests.txt.
+  cargo check -p forcecraft-gui
+    -> Finished `dev` profile; no warnings.
+  ./scripts/check-original-prose.sh
+    -> original-prose: ok
+  ./scripts/check-evidence-index.sh
+    -> evidence-index: ok: 749 numbered files, contiguous 1..749, all indexed.
+  git diff --check
+    -> no whitespace errors.
+
+Scope of the code change
+  Gui/src/main.rs only (plus this evidence and the parity docs):
+  - a compact l10n module with stable TextKey identifiers and one English
+    lookup, so a future catalogue changes one function rather than call sites;
+  - the Display page, Connection menu and System Info language/charset strings
+    now read from that lookup;
+  - no new translation, charset override, asset or dependency;
+  - date/time layout remains the single live regional setting, persisted under
+    ui.display.*.
+
+No vendor translation, font, icon or screenshot was added. The screenshots
+are rendered ForceCraft windows from the disposable run (749).

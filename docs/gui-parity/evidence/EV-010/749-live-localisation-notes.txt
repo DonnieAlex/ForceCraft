@@ -1,0 +1,88 @@
+Live localisation, date and non-ASCII verification (issue #194)
+Date: 2026-12-06
+
+Task
+  Keep the honest language/charset boundary, add a small reusable string and
+  formatting seam without inventing translations, and verify that non-ASCII
+  paths, file contents, dates and UI strings render in both themes. Also
+  exercise the date/zone/time-format controls and the documented fallback for
+  invalid persisted values.
+
+Build and environment
+  Base: origin/master d2c0b4b, branch issue/194-gui-l10n, worktree
+        ../fc-wt-194.
+  GUI: target/debug/forcecraft-gui, SHA-256
+       46b2e2aae2342a5177c2a629cb97854879bbecb35c0a602dc5068b4c8a552431.
+  Server: target/debug/forcecraft, SHA-256
+       bf9ffd42589fff365fe59d94aa42dae7079446c94ad356d1d3c469c4031b0b24,
+       FORCECRAFT_PORT=18593, FORCECRAFT_BIND=127.0.0.1,
+       FORCECRAFT_ROOT=/tmp/opencode/fc-194/root,
+       FORCECRAFT_SUPERUSER=accept. Loopback only.
+  Client: target/debug/fcc, SHA-256
+       81f78ea29d92ea52f5a4025e9f1be4b42e3a4d24461750a7979b8a829cb4ca0d.
+  Workspace: accept-ws (user accept, root /tmp/opencode/fc-194/ws,
+       view //depot/... //accept-ws/...).
+  Archived workspace: old-ws (owner accept, root /tmp/opencode/fc-194/oldws,
+       unloaded with `fcc unload -c old-ws`).
+  Display: X11/Xwayland on DISPLAY=:0, 2560x1391 captured frame, X11 backend
+       (WAYLAND_DISPLAY unset for the GUI process).
+  Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET files
+       under /tmp/opencode/fc-194; no real user settings file was touched.
+  Capture: the built-in FORCECRAFT_GUI_SCREENSHOT PPM hook, converted to PNG
+       with ImageMagick without editing the pixels. Every frame is a rendered
+       ForceCraft window.
+
+Seed
+  Change 1 "Seed localisation and dates check" added //depot/src/hello.txt,
+  //depot/src/util.rs, //depot/docs/readme.md and the UTF-8 path
+  //depot/docs/notes-日本語.txt. Change 2 edited hello.txt. Label rel-1 was
+  saved. The notes file content is "日本語の内容 / 二行目"; readme.md carries
+  café, naïve, Ελληνικά, Japanese and an emoji sample. old-ws was archived so
+  the Workspaces/Unloaded surfaces had a server date.
+
+Frames
+  740  Display preferences in the dark theme. Date format ISO, 24-hour, seconds
+       and Server time are live controls. The Language selector is disabled and
+       says only English is bundled with no translation catalogues; the two
+       encoding controls are disabled and say the core is fixed to UTF-8 (wire
+       charset=1) and the GUI does not propagate an override.
+  741  The same page in the light theme. The disabled reasons, labels and
+       current values render with the same wording and the light palette.
+  742  Dark Files view with //depot/docs/notes-日本語.txt selected. The tree
+       row, table path, address, Log lines, details and Preview all show the
+       Japanese characters; the preview shows both content lines, not boxes.
+  743  The same selection and preview in the light theme, with the identical
+       readable text.
+  744  Dark Files details for hello.txt under ISO/24-hour/Server time:
+       "2026-12-06 22:37:15 UTC". The table date uses the same ISO layout.
+  745  The same instant with US layout, 12-hour, seconds and Local time; the
+       GUI ran with TZ=Europe/Rome and the details show
+       "12/06/2026 11:37:15 PM", i.e. the offset-qualified server value was
+       converted rather than guessed.
+  746  Persisted ui.display.date_format=mars-42, time_format=warp and
+       timezone=orbital. On load the controls show OS default (dd/mm/yyyy),
+       24-hour and Server time; the preview uses the OS layout. The invalid
+       values are ignored, not half-applied, and are not rewritten until the
+       user changes a control.
+
+Result
+  No new render defect was exposed in this run. Non-ASCII paths and content,
+  the date/zone/time-format controls, the invalid-value fallback and the
+  disabled language/charset reasons behave as documented in both themes.
+
+Boundary
+  There is no translation catalogue, so the language selector stays disabled
+  with the exact no-catalogue reason. The core is fixed to UTF-8 and exposes
+  no per-connection charset override, so the encoding controls stay disabled
+  with that exact reason. The added l10n::TextKey/text boundary is the single
+  seam a future catalogue would fill; it invents no translation and changes no
+  wire or persisted value. The date/time layout is the one regional path that
+  is live and persisted (ui.display.*).
+
+Residual
+  Only English exists, so the selector cannot be exercised as a working
+  alternate-language path. No alternate charset can be negotiated, so a
+  non-UTF-8 server cannot be tested. Local time conversion still depends on the
+  platform timezone probe and on an offset-qualified source timestamp. Colour
+  emoji remain a text-backend limitation; the seeded rocket is not a UTF-8
+  failure. Only the X11/Xwayland backend was exercised.

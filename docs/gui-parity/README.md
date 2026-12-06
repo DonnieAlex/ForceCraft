@@ -55,17 +55,17 @@ Those strings are isolated (for example `Server/src/spec_help.rs`) and marked co
 ### Status snapshot (last refreshed 2026-12-06, issue #199)
 
 Last refreshed 2026-12-06 against merged `origin/master`. The numbered EV-010
-set is complete at 737 records, contiguous 1–737 (issue #303 added 615–620,
+set is complete at 749 records, contiguous 1–749 (issue #303 added 615–620,
 issue #288 added 621–630, issue #302 added 631–640, issue #166 added 641–650,
 issue #304 added 651–655, issue #289 added 656–665, issue #291 added 666–675,
 issue #290 added 676–685, issue #192 added 686–695, issue #197 added
 696–705, issue #201 added 706–715, issue #202 added 716–717, issue #199
-added 718–727 and issue #200 added 728–737). The workspace test list on this
-branch is 882 tests (server 457 = 191 lib + 266 bin; client 122 = 98 lib + 24
-fcc; GUI 303) across nine
-unit targets plus two doc-test targets with
-no doc tests. Parity was not re-run for this refresh: client 69/69 and server
-81/81 remain the last recorded matrix results.
+added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issue
+#194 added 740–749). The workspace test list on this branch is 911 tests
+(server 457 = 191 lib + 266 bin; client 122 = 98 lib + 24 fcc; GUI 332) across
+nine unit targets plus two doc-test targets with no doc tests. Parity was not
+re-run for this refresh: client 69/69 and server 81/81 remain the last
+recorded matrix results.
 
 | Area | Implemented | Deferred/blocked | Notes |
 |---|---:|---:|---|
@@ -77,7 +77,7 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (737 numbered evidence items, contiguous 1–737). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this branch: 882 (server 457 = 191 lib + 266 bin; client 122 = 98 lib + 24 fcc; GUI 303), nine unit targets plus two empty doc-test targets.
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (749 numbered evidence items, contiguous 1–749). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this branch: 911 (server 457 = 191 lib + 266 bin; client 122 = 98 lib + 24 fcc; GUI 332), nine unit targets plus two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 
@@ -231,7 +231,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P2-6 | C | Native administration panel: server info, quotas, protections, users, groups, triggers and configuration, read-only with copyable diagnostics; no reference admin tool is launched | Verified (live, 2026-12-06; read-only; writes stay CLI-only) | unassigned (C) | Tools > Administration opens the native panel on the active server; each section matches its CLI read; unavailable writes state their reason. | EV-010 656-665; EV-001 §10 P2-6 | `main.rs:AdminPanel`, `main.rs:admin_dialog`, `main.rs:fetch_admin_section` | P1-7 |
 | P2-7 | A | Theming parity: Light/Dark/system, icon scaling, app/content/log fonts, item counts | Verified (live, 2026-12-06; main views, details, dialogs, Diff/TLV accents, selection and accessibility contrast re-checked; icon scaling, font pickers and item-count toggle [PENDING]; #290/#192) | unassigned (A) | Switch theme and icon scale without unexpected restart surprises. | EV-001 §10 P2-7; EV-010 `588`–`597`, `676`–`685`, `686`–`695`, `live-gui-theme.txt`, `685-live-gui-theme.txt`; EV-002 `configure_style`, Display prefs | `theme.rs`, `workflows/preferences.rs`; now `main.rs:apply_theme`, `main.rs:configure_style`, `main.rs:pref_display_page`, `main.rs:paint_focus_ring` | P0-1 |
 | P2-8 | C | reference search and code review service/Code Review: engine chooser, review actions, status links | Blocked for the hosted service (no index or review endpoint; #291, #304); the local subset was re-verified live on 2026-12-06. Local Find File and CLI `grep` are supported; the desktop text view and every review action remain `[PENDING]`; decision 0003. | unassigned (C) | Hosted: search indexed content; open/add a changelist to a review from the UI. Local subset: Find File returns live rows, `fcc grep` returns content matches, and service/review controls are disabled with a reason and send nothing. | EV-001 §10 P2-8; EV-010 `651-gui-find-boundary.png`–`655-search-review-boundary.txt`, `666-gui-find-boundary.png`–`675-live-search-review-summary.txt` | `main.rs:search_dialog`, `main.rs:menu_defs`; `Client/src/main.rs:command_func`; decision 0003 | P1-14 |
-| P2-9 | A | Localisation/encoding/date-time parity: language, charset propagation, server/local time, date formats | Verified (live, 2026-12-06; language/charset controlled limits) | unassigned (A) | Switch date format and time zone; dates render consistently in all views; non-ASCII server text stays readable; unsupported language/charset controls are explicit. | EV-010 `538-gui-display-preferences.png`–`547-live-localisation.txt`, `700`; EV-001 §10 P2-9; EV-002 `display_date`, Display prefs | `state/locale.rs`, `theme.rs`; now `main.rs:display_date`, `main.rs:install_fonts` | P0-1 |
+| P2-9 | A | Localisation/encoding/date-time parity: language, charset propagation, server/local time, date formats | Verified (live, 2026-12-06; language/charset controlled limits) | unassigned (A) | Switch date format and time zone; dates render consistently in all views; non-ASCII server text stays readable; unsupported language/charset controls are explicit. | EV-010 `538-gui-display-preferences.png`–`547-live-localisation.txt`, `700`, `740`–`749`; EV-001 §10 P2-9; EV-002 `display_date`, Display prefs | `state/locale.rs`, `theme.rs`; now `main.rs:display_date`, `main.rs:install_fonts` | P0-1 |
 | P2-10 | A | Update check and analytics toggles with MOTD persistence | Verified (live, 2026-12-06 under decision 0002); update check/version cap, analytics and MOTD [PENDING]; #293 | unassigned (A) | Controls are off by default and disabled with visible reasons; Check for Updates states that no service exists and contacts nothing; What's New stays local. | EV-010 578-587; EV-001 §10 P2-10; decision 0002 | `state/updates.rs`; now `main.rs:update_policy_rows`, `main.rs:pref_connections_page` | P1-17 |
 | P2-11 † | A | Help surface: System Info, Debugging Info, What's New, help links | Done (fully verified 2026-12-06) | unassigned (A) | Help menu opens System Info and Debugging Info with copyable diagnostics. | EV-001 §3.1 Help; EV-010 548-557 | `workflows/help.rs`; now `main.rs:8614` | P1-17 |
 | P2-12 † | A | OS integration: Open With, file associations, launch paths, single-instance window reuse | Verified (live 2026-12-06; OS registration/packaging explicitly not provided, launch-path forwarding [PENDING]) | unassigned (A) | Open With launches the chosen app; a second launch focuses the running window on Unix or starts a new process elsewhere; launch paths are not accepted. | EV-001 §3.1 File; EV-002 `open_external`; EV-010 `558`–`567`; `docs/os-integration.md` | `shell/os_integration.rs`; now `main.rs:open_local_target`, `main.rs:openwith_target_from_menu`, `main.rs:main`, `main.rs:instance_socket_path` | P1-8 |
