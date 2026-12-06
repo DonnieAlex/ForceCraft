@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 675 numbered records, contiguous 1–675, and every
+Index status (2026-12-06): 695 numbered records, contiguous 1–695, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
@@ -16,7 +16,8 @@ administration panel records 631–640; issue #166 added the fresh-server stream
 acceptance records 641–650; issue #304 added the local search and
 review-service boundary records 651–655; issue #289 added the administration
 re-verification records 656–665; issue #291 added the search and review
-re-verification records 666–675.
+re-verification records 666–675; issue #290 added the theme re-verification
+records 676–685; issue #192 added the GUI accessibility records 686–695.
 
 ## Environment
 
@@ -1788,3 +1789,39 @@ The hosted search and review acceptance stays blocked under decision 0003; the
 local Find File, `fcc grep` and History filter paths are the supported surface,
 and the desktop content-result view plus every review action remain
 `[PENDING]`.
+
+## GUI accessibility: focus order, labels and contrast (issue #192, 2026-12-06)
+
+A source audit and live run of the main surfaces (Files, Pending, tabs, dialogs,
+details, toolbar, status and log) in both Dark and Light. The live GUI ran from
+this worktree on a private nested `kwin_wayland` Xwayland display :2 at
+1600x1000 against a disposable loopback server on 127.0.0.1:19592 with client
+`accept-ws`. Frames came from the built-in PPM hook; keyboard focus was held
+with the acceptance-only `FORCECRAFT_GUI_FOCUS` hook, and XWarpPointer supplied
+the disabled-button hover. The server and workspace were disposable.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`686-toolbar-focus-dark.png`](686-toolbar-focus-dark.png) | #192 | Dark Files view: the Refresh toolbar button holds keyboard focus and paints the accent focus ring around its full hit area. |
+| [`687-tab-focus-dark.png`](687-tab-focus-dark.png) | #192 | Dark Files view: the active Files in Folder tab holds focus and paints the ring around the tab and close control. |
+| [`688-details-focus-dark.png`](688-details-focus-dark.png) | #192 | Dark Files view: the details chevron holds focus; the Details/Checked Out By/Preview tabs stay labelled beside it. |
+| [`689-toolbar-focus-light.png`](689-toolbar-focus-light.png) | #192 | Light Files view: the same toolbar focus ring is visible on pale panels and the darkened header gradient keeps header ink readable. |
+| [`690-tab-focus-light.png`](690-tab-focus-light.png) | #192 | Light Files view: the focused tab ring and the selected-tab underline stay distinct. |
+| [`691-preferences-light.png`](691-preferences-light.png) | #192 | Preferences dialog in Light: readable labels and "Unavailable: ..." reasons under the disabled update-check and analytics controls. |
+| [`692-disabled-toolbar-reason-dark.png`](692-disabled-toolbar-reason-dark.png) | #192 | Hover on disabled Get Latest: the tooltip names the command and shortcut, then the exact reason "Select a row in the active view first." |
+| [`693-contrast-audit.txt`](693-contrast-audit.txt) | #192 | WCAG ratio table for both palettes: enabled text 4.5:1+, header text 4.5:1+ on all gradient stops, focus ring 3:1+. |
+| [`694-accessibility-tests.txt`](694-accessibility-tests.txt) | #192 | Seven focused a11y tests, the full GUI suite (256 passed), `cargo check`, and the command output. |
+| [`695-live-gui-accessibility.txt`](695-live-gui-accessibility.txt) | #192 | Build hashes, environment, observed focus order, label/disabled-reason fixes, contrast values, tests and residual. |
+
+The run fixed custom-painted controls that were reachable but invisible under
+keyboard focus: toolbar commands, view tabs and their close button, view-mode
+and tear-off controls, details chevron and tabs, sortable table headers, status
+badges, tree filter clear and the add-view button now paint an accent ring.
+The same controls publish `WidgetInfo` labels; short toolbar names expand for
+assistive technology and tabs report their selected state. Disabled toolbar
+commands leave the Tab order and append their exact precondition to the tooltip.
+Pointer-only splitters, column dividers and the static log body no longer add
+silent Tab stops. The dark header gradient, muted/log text, accent, error and
+removed-diff ink and the light dim/muted/accent/warning/added-diff ink were
+retuned to clear 4.5:1. Residual: no live screen-reader/AT-SPI client was run,
+and only Linux X11/Xwayland was exercised.

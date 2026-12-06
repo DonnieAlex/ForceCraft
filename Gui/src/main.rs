@@ -156,32 +156,32 @@ static DARK_PALETTE: Palette = Palette {
     hairline: Color32::from_rgb(0x44, 0x44, 0x44),
     hairline_dark: Color32::from_rgb(0x22, 0x22, 0x22),
     divider: Color32::from_rgb(0x44, 0x44, 0x44),
-    header_bg: Color32::from_rgb(0x71, 0x72, 0x75),
-    header_top: Color32::from_rgb(0x87, 0x88, 0x8B),
-    header_mid: Color32::from_rgb(0x71, 0x72, 0x75),
-    header_bottom: Color32::from_rgb(0x6D, 0x6E, 0x70),
+    header_bg: Color32::from_rgb(0x55, 0x56, 0x5A),
+    header_top: Color32::from_rgb(0x5F, 0x60, 0x63),
+    header_mid: Color32::from_rgb(0x55, 0x56, 0x5A),
+    header_bottom: Color32::from_rgb(0x50, 0x51, 0x54),
     header_line_top: Color32::from_rgb(0x3D, 0x3C, 0x3C),
-    header_line_bottom: Color32::from_rgb(0x47, 0x48, 0x4A),
-    header_text: Color32::from_rgb(0x2B, 0x2B, 0x2B),
+    header_line_bottom: Color32::from_rgb(0x38, 0x39, 0x3B),
+    header_text: Color32::from_rgb(0xF2, 0xF3, 0xF4),
     text: Color32::from_rgb(0xD1, 0xD3, 0xD6),
     text_soft: Color32::from_rgb(0xCE, 0xCC, 0xCC),
-    text_dim: Color32::from_rgb(0xAA, 0xAA, 0xAA),
-    text_muted: Color32::from_rgb(0x88, 0x88, 0x88),
+    text_dim: Color32::from_rgb(0xBC, 0xBC, 0xBC),
+    text_muted: Color32::from_rgb(0xB0, 0xB0, 0xB0),
     text_disabled: Color32::from_rgb(0x64, 0x65, 0x66),
-    accent: Color32::from_rgb(0x00, 0x88, 0xCC),
-    error: Color32::from_rgb(0xD4, 0x39, 0x35),
+    accent: Color32::from_rgb(0x5C, 0xC0, 0xF0),
+    error: Color32::from_rgb(0xF4, 0x9A, 0x96),
     warning: Color32::from_rgb(0xE8, 0xC9, 0x5A),
     selection: Color32::from_rgb(0x20, 0x68, 0x83),
     selection_unfocused: Color32::from_rgb(0x64, 0x65, 0x66),
     selection_line: Color32::from_rgb(0x45, 0x49, 0x4C),
     hover: Color32::from_rgb(0x3D, 0x3D, 0x3E),
-    log_text: Color32::from_rgb(0x88, 0x88, 0x88),
+    log_text: Color32::from_rgb(0xB0, 0xB0, 0xB0),
     tooltip_bg: Color32::from_rgb(0x4C, 0x4C, 0x4C),
     activity_bg: Color32::from_rgb(0x40, 0x40, 0x40),
     field_bg: Color32::from_rgb(0x20, 0x20, 0x20),
     field_border: Color32::from_rgb(0x4A, 0x4B, 0x4D),
     diff_add: Color32::from_rgb(0x86, 0xC0, 0x86),
-    diff_remove: Color32::from_rgb(0xE0, 0x7A, 0x76),
+    diff_remove: Color32::from_rgb(0xF4, 0x9A, 0x96),
     diff_add_bg: Color32::from_rgb(0x2E, 0x3E, 0x2E),
     diff_remove_bg: Color32::from_rgb(0x45, 0x2F, 0x2F),
     diff_hunk_bg: Color32::from_rgb(0x2C, 0x35, 0x3A),
@@ -210,22 +210,22 @@ static LIGHT_PALETTE: Palette = Palette {
     header_text: Color32::from_rgb(0x2B, 0x2B, 0x2B),
     text: Color32::from_rgb(0x1F, 0x23, 0x28),
     text_soft: Color32::from_rgb(0x2B, 0x2F, 0x34),
-    text_dim: Color32::from_rgb(0x5C, 0x61, 0x66),
-    text_muted: Color32::from_rgb(0x74, 0x79, 0x7E),
+    text_dim: Color32::from_rgb(0x54, 0x59, 0x5E),
+    text_muted: Color32::from_rgb(0x5E, 0x63, 0x68),
     text_disabled: Color32::from_rgb(0xA0, 0xA4, 0xA9),
-    accent: Color32::from_rgb(0x00, 0x68, 0xA8),
+    accent: Color32::from_rgb(0x00, 0x5E, 0x99),
     error: Color32::from_rgb(0xB3, 0x26, 0x1E),
-    warning: Color32::from_rgb(0x8A, 0x52, 0x00),
+    warning: Color32::from_rgb(0x7A, 0x48, 0x00),
     selection: Color32::from_rgb(0xCC, 0xE4, 0xF7),
     selection_unfocused: Color32::from_rgb(0xD8, 0xD8, 0xDC),
     selection_line: Color32::from_rgb(0x7A, 0xA7, 0xC7),
     hover: Color32::from_rgb(0xE2, 0xE3, 0xE6),
-    log_text: Color32::from_rgb(0x5C, 0x61, 0x66),
+    log_text: Color32::from_rgb(0x54, 0x59, 0x5E),
     tooltip_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     activity_bg: Color32::from_rgb(0xE6, 0xE6, 0xE9),
     field_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     field_border: Color32::from_rgb(0xB0, 0xB4, 0xB9),
-    diff_add: Color32::from_rgb(0x1A, 0x7F, 0x37),
+    diff_add: Color32::from_rgb(0x15, 0x6B, 0x2D),
     diff_remove: Color32::from_rgb(0xB3, 0x26, 0x1E),
     diff_add_bg: Color32::from_rgb(0xE6, 0xF4, 0xEA),
     diff_remove_bg: Color32::from_rgb(0xFC, 0xE8, 0xE8),
@@ -305,6 +305,125 @@ fn theme_icon_tint() -> Color32 {
 fn theme_icon_tint_disabled() -> Color32 {
     theme_text_disabled()
 }
+
+/// Draw a keyboard focus ring for a custom-painted control. egui only paints a
+/// focus ring for its own widgets, so the toolbar, tabs, headers, status badges
+/// and icon buttons have to call this after their normal paint pass. The accent
+/// token clears 3:1 against every panel surface in both palettes.
+fn paint_focus_ring(ui: &egui::Ui, rect: Rect, response: &egui::Response) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.5),
+            2.0,
+            Stroke::new(2.0_f32, theme_accent()),
+        );
+    }
+}
+
+/// Pointer-only drag controls (splitters, column dividers) have no keyboard
+/// action, so they must not add a silent stop to the Tab order. They keep
+/// dragging and hovering; only focus is removed.
+fn drag_only_sense() -> Sense {
+    Sense {
+        click: false,
+        drag: true,
+        focusable: false,
+    }
+}
+
+/// Spoken toolbar name. The painted label is kept short for layout parity, but
+/// assistive technology gets the unambiguous command name.
+fn toolbar_accessible_label(visible: &str) -> &str {
+    match visible {
+        "Get Latest" => "Get Latest Revision",
+        "Checkout" => "Check Out",
+        "Delete" => "Mark for Delete",
+        "Revert" => "Revert Files",
+        "Diff" => "Diff Files Against",
+        "Timelapse" => "Time-lapse View",
+        "Revgraph" => "Revision Graph",
+        other => other,
+    }
+}
+
+/// Inputs that decide whether a toolbar command can run. Kept separate from the
+/// draw loop so the disabled reasons are testable without a window.
+#[derive(Clone, Copy, Debug, Default)]
+struct ToolbarContext {
+    busy: bool,
+    has_selection: bool,
+    is_file: bool,
+    tracked: bool,
+    has_open_action: bool,
+    connected: bool,
+}
+
+/// Why a toolbar command is disabled. Every disabled button uses this text in
+/// its hover tooltip so the reason is visible rather than a silent refusal.
+fn toolbar_disabled_reason(label: &str, c: ToolbarContext) -> &'static str {
+    if c.busy {
+        return "A command is running. Wait for it to finish or cancel it.";
+    }
+    match label {
+        "Cancel" => "No operation is running.",
+        "Get Latest" | "Revert" | "Diff" => "Select a row in the active view first.",
+        "Checkout" => {
+            if !c.has_selection {
+                "Select a tracked file first."
+            } else if !c.tracked {
+                "The selected item is not a tracked file."
+            } else if c.has_open_action {
+                "The file is already open for edit."
+            } else {
+                "Check out is not available for this selection."
+            }
+        }
+        "Mark for Add" => "Select an untracked file row first.",
+        "Delete" => {
+            if !c.is_file {
+                "Select a file row first."
+            } else if !c.tracked {
+                "The selected item is not a tracked file."
+            } else if c.has_open_action {
+                "Revert the open file before deleting it."
+            } else {
+                "Delete is not available for this selection."
+            }
+        }
+        "Timelapse" => {
+            if !c.is_file {
+                "Select a file row first."
+            } else if !c.connected {
+                "Connect to a server first."
+            } else {
+                "Time-lapse is not available for this selection."
+            }
+        }
+        "Revgraph" => "Select a file row first.",
+        _ => "The command is not available in the current state.",
+    }
+}
+
+fn tab_accessible_label(tab: MainTab, selected: bool) -> String {
+    if selected {
+        format!("{} tab, selected", tab.label())
+    } else {
+        format!("{} tab", tab.label())
+    }
+}
+
+fn close_tab_accessible_label(tab: MainTab) -> String {
+    format!("Close {} tab", tab.label())
+}
+
+fn detail_tab_accessible_label(label: &str, selected: bool) -> String {
+    if selected {
+        format!("{label} details tab, selected")
+    } else {
+        format!("{label} details tab")
+    }
+}
+
 
 /// Resolves a saved preference to the palette that should be painted. System
 /// mode samples the platform when the preference is applied; when no signal is
@@ -26751,6 +26870,25 @@ impl App {
                 }
             }
         }
+        // Acceptance hook: hold keyboard focus on one custom-painted control so
+        // a capture can show the focus ring. Inert unless FORCECRAFT_GUI_FOCUS
+        // names a target. It runs before the selection hook below, which returns
+        // early when FORCECRAFT_GUI_SELECT is unset.
+        if let Ok(target) = std::env::var("FORCECRAFT_GUI_FOCUS") {
+            let id = match target.trim().to_ascii_lowercase().as_str() {
+                "toolbar" | "toolbar-refresh" => Some(Id::new(("toolbar-button", 0))),
+                "tab" | "main-tab" => {
+                    Some(Id::new(("main-tab", self.active_tab.index())))
+                }
+                "details" | "details-chevron" => Some(Id::new("details-chevron")),
+                "status" | "notifications" => Some(Id::new("status-notifications")),
+                _ => None,
+            };
+            if let Some(id) = id {
+                self.ctx
+                    .memory_mut(|memory| memory.request_focus(id));
+            }
+        }
         if APPLIED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -36356,6 +36494,14 @@ impl App {
                         && self.selected_row[MainTab::Files.index()].is_some());
                 let tracked = self.selection_tracked();
                 let open_action = self.selection_open_action();
+                let toolbar_state = ToolbarContext {
+                    busy,
+                    has_selection: has,
+                    is_file,
+                    tracked,
+                    has_open_action: open_action.is_some(),
+                    connected: self.connected,
+                };
                 let buttons: [(&str, &str, f32, &str, bool, Action); 11] = [
                     (
                         "Refresh",
@@ -36465,8 +36611,19 @@ impl App {
                     let response = ui.interact(
                         button_rect,
                         Id::new(("toolbar-button", index)),
-                        Sense::click(),
+                        if *enabled {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
                     );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            *enabled,
+                            toolbar_accessible_label(label),
+                        )
+                    });
                     if response.hovered() && *enabled {
                         painter.rect_filled(
                             button_rect,
@@ -36500,7 +36657,17 @@ impl App {
                         FontId::proportional(12.0),
                         color,
                     );
-                    let response = response.on_hover_text(*tooltip);
+                    let hover = if *enabled {
+                        (*tooltip).to_string()
+                    } else {
+                        format!(
+                            "{} — {}",
+                            tooltip,
+                            toolbar_disabled_reason(label, toolbar_state)
+                        )
+                    };
+                    let response = response.on_hover_text(hover);
+                    paint_focus_ring(ui, button_rect, &response);
                     if response.clicked() && *enabled {
                         clicks.push(*action);
                     }
@@ -36586,23 +36753,39 @@ impl App {
                     theme_text_dim(),
                     Stroke::NONE,
                 ));
+                let combo_rect = Rect::from_min_max(
+                    Pos2::new(field_rect.right() - 24.0, field_rect.top()),
+                    field_rect.right_bottom(),
+                );
                 let combo_response = ui.interact(
-                    Rect::from_min_max(
-                        Pos2::new(field_rect.right() - 24.0, field_rect.top()),
-                        field_rect.right_bottom(),
-                    ),
+                    combo_rect,
                     Id::new("address-dropdown"),
                     Sense::click(),
                 );
+                combo_response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        "Address history",
+                    )
+                });
                 if combo_response.clicked() {
                     self.address_combo_open = !self.address_combo_open;
                     self.bookmark_combo_open = false;
                 }
+                paint_focus_ring(ui, combo_rect, &combo_response);
                 let bookmark_response = ui.interact(
                     bookmark_rect,
                     Id::new("address-bookmark"),
                     Sense::click(),
                 );
+                bookmark_response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        "Bookmarks for this connection",
+                    )
+                });
                 if bookmark_response.hovered() {
                     painter.rect_filled(bookmark_rect, 0.0, theme_hover());
                 }
@@ -36612,6 +36795,7 @@ impl App {
                 );
                 let bookmark_response =
                     bookmark_response.on_hover_text("Bookmarks for this connection");
+                paint_focus_ring(ui, bookmark_rect, &bookmark_response);
                 if bookmark_response.clicked() {
                     self.bookmark_combo_open = !self.bookmark_combo_open;
                     self.address_combo_open = false;
@@ -36621,6 +36805,13 @@ impl App {
                     Id::new("address-folder"),
                     Sense::click(),
                 );
+                folder_response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        "Select folder to view",
+                    )
+                });
                 if folder_response.hovered() {
                     painter.rect_filled(folder_rect, 0.0, theme_hover());
                 }
@@ -36629,6 +36820,7 @@ impl App {
                     Rect::from_center_size(folder_rect.center(), Vec2::splat(18.0)),
                 );
                 let folder_response = folder_response.on_hover_text("Select folder to view");
+                paint_focus_ring(ui, folder_rect, &folder_response);
                 if folder_response.clicked() {
                     self.address_combo_open = !self.address_combo_open;
                     self.bookmark_combo_open = false;
@@ -36710,6 +36902,13 @@ impl App {
                     Id::new("status-notifications"),
                     Sense::click(),
                 );
+                notification.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("Notifications: {} unread", self.notification_unread().0),
+                    )
+                });
                 if notification.hovered() {
                     painter.rect_filled(notification_rect, 1.0, theme_hover());
                 }
@@ -36760,6 +36959,7 @@ impl App {
                     notification_counts[NotificationSeverity::Warning.index()],
                     notification_counts[NotificationSeverity::Info.index()],
                 ));
+                paint_focus_ring(ui, notification_rect, &notification);
                 if notification.clicked() {
                     self.handle_action(Action::NotificationCenter);
                 }
@@ -36776,6 +36976,13 @@ impl App {
                         Id::new("status-errors"),
                         Sense::click(),
                     );
+                    error.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!("Errors: {error_count} total, {unread} unread"),
+                        )
+                    });
                     if error.hovered() {
                         painter.rect_filled(error_rect, 1.0, theme_hover());
                     }
@@ -36811,6 +37018,7 @@ impl App {
                         "Show errors ({} total, {} unread, {} warning(s))",
                         error_count, unread, warnings
                     ));
+                    paint_focus_ring(ui, error_rect, &error);
                     if error.clicked() {
                         self.open_error_window();
                     }
@@ -36946,7 +37154,7 @@ impl App {
                     );
                 }
                 let response =
-                    ui.interact(splitter, Id::new("navigation-splitter"), Sense::drag());
+                    ui.interact(splitter, Id::new("navigation-splitter"), drag_only_sense());
                 if response.dragged() {
                     let delta = ui.input(|input| input.pointer.delta().x);
                     self.left_width = (self.left_width + delta).clamp(300.0, 1400.0);
@@ -37188,6 +37396,13 @@ impl App {
                 Pos2::new(rect.right() - 4.0, rect.bottom() - 2.0),
             );
             let clear = ui.interact(clear_rect, Id::new("tree-filter-clear"), Sense::click());
+            clear.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    "Clear the tree filter",
+                )
+            });
             if clear.hovered() {
                 painter.rect_filled(clear_rect, 2.0, theme_hover());
             }
@@ -37203,7 +37418,8 @@ impl App {
                 self.tree_filter_changed_at = None;
                 self.mark_ui_dirty();
             }
-            clear.on_hover_text("Clear the tree filter");
+            let clear = clear.on_hover_text("Clear the tree filter");
+            paint_focus_ring(ui, clear_rect, &clear);
         }
     }
 
@@ -38354,7 +38570,22 @@ impl App {
             Pos2::new(rect.left(), rect.top() + 10.0),
             Vec2::new(24.0, 23.0),
         );
-        let add_response = ui.interact(add_rect, Id::new("add-tab"), Sense::click());
+        let add_response = ui.interact(
+            add_rect,
+            Id::new("add-tab"),
+            if add_enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        add_response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                add_enabled,
+                if add_enabled { "Add a view" } else { "All views are open" },
+            )
+        });
         if add_enabled && add_response.hovered() {
             painter.rect_filled(add_rect, 2.0, theme_hover());
         }
@@ -38375,14 +38606,18 @@ impl App {
             Stroke::NONE,
         ));
         self.add_tab_rect = add_rect;
+        let add_response = if add_enabled {
+            add_response.on_hover_text("Add a view")
+        } else {
+            add_response.on_hover_text("All views are open")
+        };
+        paint_focus_ring(ui, add_rect, &add_response);
         if add_enabled {
             if add_response.clicked() {
                 self.add_tab_open = !self.add_tab_open;
             }
-            let _ = add_response.on_hover_text("Add a view");
         } else {
             self.add_tab_open = false;
-            let _ = add_response.on_hover_text("All views are open");
         }
         let open_tabs = self.open_tabs.clone();
         let tab_widths: Vec<f32> = open_tabs
@@ -38424,6 +38659,14 @@ impl App {
                 Id::new(("main-tab", tab.index())),
                 Sense::click(),
             );
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    true,
+                    active,
+                    tab_accessible_label(tab, active),
+                )
+            });
             if active {
                 tab_painter.rect_filled(tab_rect, 0.0, theme_bg_raised());
                 tab_painter.rect_filled(
@@ -38456,6 +38699,7 @@ impl App {
                 FontId::proportional(13.0),
                 if active { theme_text() } else { theme_text_dim() },
             );
+            paint_focus_ring(ui, tab_rect, &response);
             if active {
                 let close_rect = Rect::from_center_size(
                     Pos2::new(tab_rect.right() - 16.0, tab_rect.center().y - 1.0),
@@ -38479,6 +38723,16 @@ impl App {
                     Id::new(("main-tab-close", tab.index())),
                     Sense::click(),
                 );
+                let close_label = close_tab_accessible_label(tab);
+                close_response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        close_label.clone(),
+                    )
+                });
+                let close_response = close_response.on_hover_text(close_label);
+                paint_focus_ring(ui, close_rect, &close_response);
                 if close_response.clicked() {
                     close_tab = Some(tab);
                 }
@@ -38540,6 +38794,22 @@ impl App {
                 ui.interact(main_rect, Id::new("view-mode"), Sense::click());
             let tear_response =
                 ui.interact(tear_rect, Id::new("view-tear"), Sense::click());
+            let view_mode_label = format!("View mode: {label}");
+            main_response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    view_mode_label.clone(),
+                )
+            });
+            let tear_label = format!("Tear off the {} tab", self.active_tab.label());
+            tear_response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    tear_label.clone(),
+                )
+            });
             if main_response.hovered() || tear_response.hovered() {
                 painter.rect_filled(control_rect, 0.0, theme_hover());
             }
@@ -38586,6 +38856,8 @@ impl App {
                 });
             let main_response = main_response.on_hover_text(tooltip);
             let tear_response = tear_response.on_hover_text(tear_tooltip);
+            paint_focus_ring(ui, main_rect, &main_response);
+            paint_focus_ring(ui, tear_rect, &tear_response);
             if main_response.clicked() {
                 self.view_mode_open = !self.view_mode_open;
             }
@@ -43139,6 +43411,27 @@ impl App {
             }
             let (sort_column, sort_ascending) = self.sort_state(tab);
             let sort = sort_column == column_index;
+            let header_label = if sort {
+                format!(
+                    "{} column, sorted {}",
+                    column.title,
+                    if sort_ascending { "ascending" } else { "descending" }
+                )
+            } else {
+                format!("{} column", column.title)
+            };
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Button,
+                    true,
+                    sort,
+                    header_label.clone(),
+                )
+            });
+            let response = response.on_hover_text(format!(
+                "Sort by {}; right-click for the column chooser",
+                column.title
+            ));
             let label_width = cell_rect.width() - if sort { 26.0 } else { 12.0 };
             ui.painter().with_clip_rect(cell_rect).text(
                 Pos2::new(cell_rect.left() + 8.0, cell_rect.center().y),
@@ -43168,6 +43461,7 @@ impl App {
                     Stroke::NONE,
                 ));
             }
+            paint_focus_ring(ui, cell_rect, &response);
             if visible_index + 1 < widths.len() {
                 ui.painter().line_segment(
                     [
@@ -43183,7 +43477,7 @@ impl App {
                 let divider_response = ui.interact(
                     divider_rect,
                     Id::new(("col-resize", tab.index(), file_history, column.id)),
-                    Sense::drag(),
+                    drag_only_sense(),
                 );
                 if divider_response.dragged() {
                     let delta = ui.input(|input| input.pointer.delta().x);
@@ -45205,6 +45499,18 @@ impl App {
             Id::new("details-chevron"),
             Sense::click(),
         );
+        let chevron_label = if self.details_expanded[self.active_tab.index()] {
+            "Hide Details"
+        } else {
+            "Show Details"
+        };
+        chevron_response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                chevron_label,
+            )
+        });
         if chevron_response.hovered() {
             painter.rect_filled(chevron, 2.0, theme_hover());
         }
@@ -45226,6 +45532,7 @@ impl App {
         } else {
             "Show Details"
         });
+        paint_focus_ring(ui, chevron, &chevron_response);
         if chevron_response.clicked() {
             self.details_expanded[self.active_tab.index()] = !expanded;
             self.mark_ui_dirty();
@@ -45243,6 +45550,14 @@ impl App {
                 Sense::click(),
             );
             let active = self.detail_tab == index;
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    true,
+                    active,
+                    detail_tab_accessible_label(label, active),
+                )
+            });
             if active {
                 painter.rect_filled(tab_rect, 0.0, theme_bg_raised());
                 painter.rect_filled(
@@ -45265,6 +45580,7 @@ impl App {
                 },
                 if active { theme_text() } else { theme_text_dim() },
             );
+            paint_focus_ring(ui, tab_rect, &response);
             if response.clicked() {
                 self.detail_tab = index;
             }
@@ -50552,7 +50868,7 @@ impl App {
         // Horizontal splitter between the document and the details pane.
         let (splitter_rect, splitter_response) = ui.allocate_exact_size(
             Vec2::new(width, 8.0),
-            Sense::drag(),
+            drag_only_sense(),
         );
         ui.painter()
             .rect_filled(splitter_rect, 0.0, theme_divider());
@@ -51239,7 +51555,7 @@ impl App {
                         );
                         let (divider, divider_response) = ui.allocate_exact_size(
                             Vec2::new(6.0, height),
-                            Sense::drag(),
+                            drag_only_sense(),
                         );
                         ui.painter().rect_filled(divider, 0.0, theme_divider());
                         if divider_response.hovered() {
@@ -51954,7 +52270,7 @@ impl App {
                 let response = ui.interact(
                     rect,
                     Id::new("log-splitter"),
-                    Sense::drag(),
+                    drag_only_sense(),
                 );
                 if response.dragged() {
                     let delta = ui.input(|input| input.pointer.delta().y);
@@ -51966,7 +52282,22 @@ impl App {
     }
 
     fn draw_log_body(&mut self, ui: &mut egui::Ui, body: Rect) {
-        let body_response = ui.interact(body, Id::new("log-body"), Sense::click());
+        let body_response = ui.interact(
+            body,
+            Id::new("log-body"),
+            Sense {
+                click: true,
+                drag: false,
+                focusable: false,
+            },
+        );
+        body_response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Other,
+                true,
+                "Command log output",
+            )
+        });
         if body_response.secondary_clicked() {
             let pointer = ui
                 .input(|input| input.pointer.interact_pos())
@@ -51987,6 +52318,7 @@ impl App {
         }
         let filter = self.log_filter.to_lowercase();
         ui.painter().rect_filled(body, 0.0, theme_bg());
+        paint_focus_ring(ui, body, &body_response);
         let child = ui.allocate_new_ui(
             egui::UiBuilder::new()
                 .max_rect(body.shrink2(Vec2::new(14.0, 6.0)))
@@ -65922,7 +66254,17 @@ impl App {
                                         .desired_width(260.0),
                                     );
                                 }
-                                if ui.small_button("−").clicked() {
+                                let remove = ui
+                                    .small_button("−")
+                                    .on_hover_text("Remove this condition");
+                                remove.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        "Remove this condition",
+                                    )
+                                });
+                                if remove.clicked() {
                                     remove_row = Some(index);
                                 }
                             });
@@ -69233,7 +69575,7 @@ fn draw_diff_rows(
             Pos2::new(x - 2.0, clip.top()),
             Pos2::new(x + 2.0, clip.bottom()),
         );
-        let response = ui.interact(divider, Id::new(("diff-splitter", salt)), Sense::drag());
+        let response = ui.interact(divider, Id::new(("diff-splitter", salt)), drag_only_sense());
         if response.dragged() {
             if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
                 *split = ((pos.x - left) / width).clamp(0.2, 0.8);
@@ -80090,6 +80432,202 @@ mod theme_tests {
             Some(ThemePreference::Light)
         );
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod a11y_tests {
+    use super::*;
+
+    fn channel_luminance(value: u8) -> f32 {
+        let channel = value as f32 / 255.0;
+        if channel <= 0.040_45 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let a = 0.2126 * channel_luminance(a.r())
+            + 0.7152 * channel_luminance(a.g())
+            + 0.0722 * channel_luminance(a.b());
+        let b = 0.2126 * channel_luminance(b.r())
+            + 0.7152 * channel_luminance(b.g())
+            + 0.0722 * channel_luminance(b.b());
+        let (light, dark) = if a > b { (a, b) } else { (b, a) };
+        (light + 0.05) / (dark + 0.05)
+    }
+
+    #[test]
+    fn body_and_secondary_text_clear_aa_on_every_panel_surface() {
+        for (name, palette) in [
+            ("dark", palette_for(ThemeKind::Dark)),
+            ("light", palette_for(ThemeKind::Light)),
+        ] {
+            let surfaces = [
+                ("panel", palette.bg),
+                ("alternate panel", palette.bg_alt),
+                ("raised panel", palette.bg_raised),
+                ("filter bar", palette.bg_filter),
+                ("activity panel", palette.activity_bg),
+                ("field", palette.field_bg),
+            ];
+            for (surface_name, surface) in surfaces {
+                for (token_name, token) in [
+                    ("body", palette.text),
+                    ("soft body", palette.text_soft),
+                    ("dim", palette.text_dim),
+                    ("muted", palette.text_muted),
+                    ("log", palette.log_text),
+                    ("accent", palette.accent),
+                    ("error", palette.error),
+                    ("warning", palette.warning),
+                    ("diff add", palette.diff_add),
+                    ("diff remove", palette.diff_remove),
+                ] {
+                    let ratio = contrast(token, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name}: {token_name} on {surface_name} is {ratio:.2} (needs 4.5)"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn table_header_text_clears_aa_on_the_gradient_in_both_palettes() {
+        for (name, palette) in [
+            ("dark", palette_for(ThemeKind::Dark)),
+            ("light", palette_for(ThemeKind::Light)),
+        ] {
+            for (stop_name, stop) in [
+                ("top", palette.header_top),
+                ("middle", palette.header_mid),
+                ("bottom", palette.header_bottom),
+            ] {
+                let ratio = contrast(palette.header_text, stop);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: header text on the {stop_name} stop is {ratio:.2} (needs 4.5)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn focus_ring_clears_the_graphical_contrast_threshold() {
+        for (name, palette) in [
+            ("dark", palette_for(ThemeKind::Dark)),
+            ("light", palette_for(ThemeKind::Light)),
+        ] {
+            for (surface_name, surface) in [
+                ("panel", palette.bg),
+                ("alternate panel", palette.bg_alt),
+                ("raised panel", palette.bg_raised),
+                ("header", palette.header_mid),
+            ] {
+                let ratio = contrast(palette.accent, surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{name}: focus ring on {surface_name} is {ratio:.2} (needs 3.0)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_accessible_labels_expand_the_short_painted_names() {
+        assert_eq!(toolbar_accessible_label("Revgraph"), "Revision Graph");
+        assert_eq!(toolbar_accessible_label("Timelapse"), "Time-lapse View");
+        assert_eq!(toolbar_accessible_label("Checkout"), "Check Out");
+        assert_eq!(toolbar_accessible_label("Get Latest"), "Get Latest Revision");
+        assert_eq!(toolbar_accessible_label("Refresh"), "Refresh");
+    }
+
+    #[test]
+    fn disabled_toolbar_commands_explain_the_missing_precondition() {
+        let idle = ToolbarContext {
+            connected: true,
+            ..ToolbarContext::default()
+        };
+        assert_eq!(
+            toolbar_disabled_reason("Cancel", idle),
+            "No operation is running."
+        );
+        assert_eq!(
+            toolbar_disabled_reason("Get Latest", idle),
+            "Select a row in the active view first."
+        );
+
+        let busy = ToolbarContext {
+            busy: true,
+            has_selection: true,
+            is_file: true,
+            tracked: true,
+            connected: true,
+            ..ToolbarContext::default()
+        };
+        assert!(toolbar_disabled_reason("Refresh", busy).contains("command is running"));
+
+        let disconnected = ToolbarContext {
+            is_file: true,
+            connected: false,
+            ..ToolbarContext::default()
+        };
+        assert_eq!(
+            toolbar_disabled_reason("Timelapse", disconnected),
+            "Connect to a server first."
+        );
+
+        let open = ToolbarContext {
+            has_selection: true,
+            is_file: true,
+            tracked: true,
+            has_open_action: true,
+            connected: true,
+            ..ToolbarContext::default()
+        };
+        assert_eq!(
+            toolbar_disabled_reason("Checkout", open),
+            "The file is already open for edit."
+        );
+        assert_eq!(
+            toolbar_disabled_reason("Delete", open),
+            "Revert the open file before deleting it."
+        );
+    }
+
+    #[test]
+    fn drag_handles_stay_out_of_the_keyboard_tab_order() {
+        let sense = drag_only_sense();
+        assert!(sense.drag, "splitters must keep pointer dragging");
+        assert!(!sense.focusable, "a pointer-only drag must not be a Tab stop");
+        assert!(!sense.click, "a splitter must not be keyboard-activatable");
+    }
+
+    #[test]
+    fn every_view_and_details_tab_has_a_distinct_accessible_label() {
+        let mut seen = BTreeSet::new();
+        for tab in MainTab::ALL_TABS {
+            let label = tab_accessible_label(tab, false);
+            assert!(!label.trim().is_empty());
+            assert!(seen.insert(label), "duplicate accessible tab label");
+            assert!(close_tab_accessible_label(tab).starts_with("Close "));
+        }
+        assert_eq!(
+            tab_accessible_label(MainTab::Pending, true),
+            "Pending Changelists tab, selected"
+        );
+        assert_eq!(
+            detail_tab_accessible_label("Info", false),
+            "Info details tab"
+        );
+        assert_eq!(
+            detail_tab_accessible_label("Info", true),
+            "Info details tab, selected"
+        );
     }
 }
 
