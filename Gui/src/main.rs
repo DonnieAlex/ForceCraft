@@ -294,6 +294,14 @@ const OPENWITH_OS_ASSOC_REASON: &str =
     "OS file associations cannot be changed by the running app; use Manage Associations for the \
      in-app mapping instead.";
 #[cfg(unix)]
+const SINGLE_INSTANCE_SUMMARY: &str =
+    "Automatic on Unix: a second launch focuses this window through a private per-user socket; \
+     a stale socket or a failed bind starts a new window instead.";
+#[cfg(not(unix))]
+const SINGLE_INSTANCE_SUMMARY: &str =
+    "Not implemented on this platform: a second launch starts a separate process and does not \
+     reuse this window.";
+#[cfg(unix)]
 const OPENWITH_SINGLE_INSTANCE_REASON: &str =
     "Single-instance window reuse is implemented on Unix: a second launch asks the running window \
      to focus and then exits. Launch paths are not forwarded to the running instance.";
@@ -10530,6 +10538,16 @@ fn parse_unloaded_entry(line: &str) -> Option<UnloadedEntry> {
         object_type,
         description,
     })
+}
+
+/// Render an archived row date with the shared display settings. An empty
+/// server value stays a dash instead of becoming a guessed date.
+fn unloaded_date_text(date: &str, display: DateTimeDisplay) -> String {
+    if date.trim().is_empty() {
+        "—".to_string()
+    } else {
+        display.format(date)
+    }
 }
 
 /// Match one archived row against the unloaded surface's current filters.
@@ -37085,24 +37103,27 @@ impl App {
         self.local_path_for(path)
     }
 
-    fn open_external(&mut self, path: &str) {
+    /// Launch a local/depot path through the OS opener. Returns false when the
+    /// path cannot be resolved, is missing, or the opener did not start; the
+    /// refusal is left in `self.status` and logged so the caller can surface it.
+    fn open_external(&mut self, path: &str) -> bool {
         let Some(local) = self.open_local_target(path) else {
             let message = format!(
                 "File is not available locally: {path}. Sync it or check the workspace mapping."
             );
             self.push(format!("open: {message}"), true);
             self.status = message;
-            return;
+            return false;
         };
         if !std::path::Path::new(&local).is_file() {
             let message = format!("File is not available locally: {local}");
             self.push(format!("open: {message}"), true);
             self.status = message;
-            return;
+            return false;
         }
         let path = local.as_str();
         if self.try_default_association(path) {
-            return;
+            return true;
         }
         #[cfg(target_os = "windows")]
         let result = std::process::Command::new("cmd")
@@ -37113,11 +37134,15 @@ impl App {
         #[cfg(all(unix, not(target_os = "macos")))]
         let result = std::process::Command::new("xdg-open").arg(path).spawn();
         match result {
-            Ok(_) => self.status = format!("Opened {path}"),
+            Ok(_) => {
+                self.status = format!("Opened {path}");
+                true
+            }
             Err(error) => {
                 let message = format!("Could not open {path}: {error}");
                 self.push(format!("open: {message}"), true);
                 self.status = message;
+                false
             }
         }
     }
@@ -62850,11 +62875,21 @@ impl App {
     }
 
     fn open_help_contents(&mut self) {
-        match help_contents_path() {
+        self.open_help_contents_from(help_contents_path());
+    }
+
+    /// Shared by the menu/keyboard path and the acceptance test. A manual link
+    /// that cannot resolve or launch is reported in the Log, not left silent.
+    fn open_help_contents_from(&mut self, path: Option<std::path::PathBuf>) {
+        match path {
             Some(path) => {
                 let display = path.display().to_string();
-                self.open_external(&display);
-                self.push(format!("fcc: help contents requested: {display}"), false);
+                if self.open_external(&display) {
+                    self.push(format!("fcc: help contents requested: {display}"), false);
+                } else {
+                    let status = self.status.clone();
+                    self.push(format!("fcc: {status}"), true);
+                }
             }
             None => {
                 self.status = HELP_DOCS_UNAVAILABLE.to_string();
@@ -62974,9 +63009,7 @@ impl App {
         ));
         rows.push((
             "Single instance".to_string(),
-            "Not implemented: no IPC listener exists, so a second launch starts a separate \
-             process and does not reuse this window."
-                .to_string(),
+            SINGLE_INSTANCE_SUMMARY.to_string(),
         ));
         rows.push((
             "Tickets file".to_string(),
@@ -63700,6 +63733,7 @@ impl App {
         let mut open = true;
         let mut dirty = false;
         let mut confirm_reload: Option<(UnloadKind, String)> = None;
+        let date_display = self.date_display();
         let title = format!("Unloaded ({})", self.server);
         let response = egui::Window::new(title)
             .id(Id::new("unloaded-surface"))
@@ -63941,11 +63975,7 @@ impl App {
                                     } else {
                                         entry.parent.as_str()
                                     });
-                                    ui.label(if entry.date.is_empty() {
-                                        "—"
-                                    } else {
-                                        entry.date.as_str()
-                                    });
+                                    ui.label(unloaded_date_text(&entry.date, date_display));
                                     ui.label(
                                         egui::RichText::new(&entry.description)
                                             .color(TEXT_SOFT),
@@ -67448,8 +67478,63 @@ fn bold_family() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
+/// System fonts that cover the CJK scripts the bundled Latin fonts do not.
+/// The list is best-effort: a distribution without any of these files keeps
+/// the built-in fonts and shows replacement glyphs instead of failing.
+const CJK_FONT_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+];
+
+/// Return the first readable candidate so the caller can register it without
+/// probing the filesystem twice.
+fn first_available_font(
+    candidates: &'static [&'static str],
+) -> Option<(&'static str, Vec<u8>)> {
+    candidates.iter().find_map(|path| {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.is_empty() {
+            None
+        } else {
+            Some((*path, bytes))
+        }
+    })
+}
+
+/// Register an optional CJK fallback and return its font key. It is appended
+/// after the Latin fonts, so only glyphs the earlier faces lack fall through.
+fn load_cjk_fallback(fonts: &mut egui::FontDefinitions) -> Option<String> {
+    let (_path, bytes) = first_available_font(CJK_FONT_CANDIDATES)?;
+    let key = "noto-cjk".to_string();
+    fonts
+        .font_data
+        .insert(key.clone(), egui::FontData::from_owned(bytes));
+    Some(key)
+}
+
+/// Append a fallback key after the existing faces of every text family that is
+/// present. Earlier fonts stay first, so Latin text keeps its current metrics
+/// and only missing glyphs reach the fallback.
+fn append_fallback_font(fonts: &mut egui::FontDefinitions, key: &str) {
+    for family in [
+        FontFamily::Proportional,
+        FontFamily::Monospace,
+        bold_family(),
+    ] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            if !list.iter().any(|entry| entry == key) {
+                list.push(key.to_string());
+            }
+        }
+    }
+}
+
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let cjk_key = load_cjk_fallback(&mut fonts);
     let mut proportional = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -67487,6 +67572,9 @@ fn install_fonts(ctx: &egui::Context) {
         monospace.insert(0, "dejavu-mono".to_owned());
     }
     fonts.families.insert(FontFamily::Monospace, monospace);
+    if let Some(key) = &cjk_key {
+        append_fallback_font(&mut fonts, key);
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -70681,6 +70769,98 @@ mod help_redaction_tests {
 }
 
 #[cfg(test)]
+mod help_surface_tests {
+    use super::*;
+
+    struct TestApp {
+        app: App,
+        _settings: SettingsTestGuard,
+    }
+
+    impl std::ops::Deref for TestApp {
+        type Target = App;
+
+        fn deref(&self) -> &App {
+            &self.app
+        }
+    }
+
+    impl std::ops::DerefMut for TestApp {
+        fn deref_mut(&mut self) -> &mut App {
+            &mut self.app
+        }
+    }
+
+    fn test_app() -> TestApp {
+        let settings = SettingsTestGuard::new("help");
+        let app = App::new(egui::Context::default(), None);
+        TestApp {
+            app,
+            _settings: settings,
+        }
+    }
+
+    #[test]
+    fn system_info_single_instance_copy_matches_the_platform() {
+        let app = test_app();
+        let rows = app.help_system_info_rows();
+        let value = rows
+            .iter()
+            .find(|(label, _)| label == "Single instance")
+            .map(|(_, value)| value.clone())
+            .expect("System Info has a Single instance row");
+        assert_eq!(value, SINGLE_INSTANCE_SUMMARY);
+        assert!(
+            !value.contains("no IPC listener"),
+            "the row must not repeat the pre-P2-12 claim: {value}"
+        );
+        #[cfg(unix)]
+        assert!(value.contains("socket"), "Unix reuse is socket-based: {value}");
+        #[cfg(not(unix))]
+        assert!(value.contains("Not implemented on this platform"));
+    }
+
+    #[test]
+    fn help_contents_reports_unresolved_and_unlaunchable_manuals() {
+        let mut app = test_app();
+
+        app.open_help_contents_from(None);
+        let missing_docs = app.log.last().expect("the help attempt is logged");
+        assert!(missing_docs.error);
+        assert!(
+            missing_docs.text.contains("no local documentation"),
+            "{}",
+            missing_docs.text
+        );
+
+        let missing = std::env::temp_dir().join(format!(
+            "forcecraft-help-missing-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        app.open_help_contents_from(Some(missing));
+        let launch_failure = app.log.last().expect("the launch failure is logged");
+        assert!(
+            launch_failure.error,
+            "a manual that cannot launch must be an error line: {}",
+            launch_failure.text
+        );
+        assert!(
+            launch_failure.text.contains("File is not available locally"),
+            "{}",
+            launch_failure.text
+        );
+    }
+
+    #[test]
+    fn open_external_returns_false_for_a_missing_file() {
+        let mut app = test_app();
+        assert!(!app.open_external("/nonexistent/forcecraft-help-manual.md"));
+        assert!(app.status.contains("File is not available locally"));
+    }
+}
+
+#[cfg(test)]
 mod submit_gate_tests {
     use super::*;
 
@@ -73795,6 +73975,119 @@ mod preview_limit_tests {
         .expect("small diff");
         assert_eq!(parsed.rows[1].kind, DiffLineKind::Remove);
         assert_eq!(parsed.rows[2].kind, DiffLineKind::Add);
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::{read_thumbnail_png, THUMB_MAX_PIXELS, THUMB_MAX_SIDE};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A valid, metadata-free 1x1 RGB PNG.
+    const ONE_PIXEL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    struct TestFile(PathBuf);
+
+    impl TestFile {
+        fn new(tag: &str, bytes: &[u8]) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "forcecraft-thumb-{}-{}-{tag}.png",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, bytes).expect("write thumbnail fixture");
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().expect("utf-8 fixture path")
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A signature plus an IHDR chunk is enough for `image_dimensions`; the
+    /// cap checks run before the decoder, so no pixel data is needed here.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn png_below_the_read_cap_loads_with_its_dimensions() {
+        let file = TestFile::new("ok", ONE_PIXEL_PNG);
+        let (bytes, dims) =
+            read_thumbnail_png(file.path(), 8 * 1024 * 1024).expect("a small PNG loads");
+        assert_eq!(dims, (1, 1));
+        assert_eq!(bytes.len(), ONE_PIXEL_PNG.len());
+    }
+
+    #[test]
+    fn oversized_and_unreadable_files_refuse_with_the_reason_the_grid_shows() {
+        let huge = TestFile::new("huge", &vec![0u8; 1024 * 1024 + 1]);
+        let reason = read_thumbnail_png(huge.path(), 1024 * 1024)
+            .expect_err("a MiB cap refuses a file one byte above it");
+        assert_eq!(reason, "image is 1.0 MiB; thumbnails stop at 1 MiB");
+
+        let broken = TestFile::new("broken", b"not a png at all\n");
+        assert_eq!(
+            read_thumbnail_png(broken.path(), 8 * 1024 * 1024)
+                .expect_err("a non-PNG payload is refused"),
+            "the PNG header could not be read"
+        );
+
+        let empty = TestFile::new("empty", &png_header(0, 10));
+        assert_eq!(
+            read_thumbnail_png(empty.path(), 8 * 1024 * 1024)
+                .expect_err("a zero dimension is refused"),
+            "the PNG has an empty size"
+        );
+    }
+
+    #[test]
+    fn side_and_pixel_caps_refuse_before_decoding() {
+        // The header-only fixtures would fail the decoder; receiving the cap
+        // message proves the bound is checked before a decode is attempted.
+        let wide = TestFile::new(
+            "wide",
+            &png_header(THUMB_MAX_SIDE + 1, 1),
+        );
+        assert_eq!(
+            read_thumbnail_png(wide.path(), 8 * 1024 * 1024)
+                .expect_err("a side above the cap is refused"),
+            format!(
+                "image is {}×1; thumbnails stop at {} px per side",
+                THUMB_MAX_SIDE + 1,
+                THUMB_MAX_SIDE
+            )
+        );
+
+        let side = (THUMB_MAX_PIXELS as f64).sqrt().ceil() as u32 + 1;
+        let mega = TestFile::new("mega", &png_header(side, side));
+        let reason = read_thumbnail_png(mega.path(), 8 * 1024 * 1024)
+            .expect_err("an image above the pixel cap is refused");
+        assert!(
+            reason.starts_with(&format!("image is {side}×{side}; thumbnails decode at most ")),
+            "{reason}"
+        );
+        assert!(reason.contains("megapixels"), "{reason}");
     }
 }
 
@@ -77238,6 +77531,57 @@ mod date_display_tests {
             format_date_time("2026-12-04T19:32:25 UTC", os),
             "04/12/2026 19:32:25"
         );
+    }
+
+    #[test]
+    fn unloaded_dates_use_the_configured_layout_and_keep_a_blank_marker() {
+        assert_eq!(
+            unloaded_date_text("2026/12/06", display(DateFormat::Iso)),
+            "2026-12-06"
+        );
+        assert_eq!(
+            unloaded_date_text("2026/12/06", display(DateFormat::Us)),
+            "12/06/2026"
+        );
+        assert_eq!(unloaded_date_text("", display(DateFormat::Iso)), "—");
+        assert_eq!(
+            unloaded_date_text("not a date", display(DateFormat::Iso)),
+            "not a date"
+        );
+    }
+}
+
+#[cfg(test)]
+mod font_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn cjk_fallback_is_appended_after_the_latin_faces() {
+        let Some((_path, bytes)) = first_available_font(CJK_FONT_CANDIDATES) else {
+            // A distribution without a CJK font keeps the built-in faces; the
+            // runtime path is then a no-op rather than a failure.
+            return;
+        };
+        assert!(!bytes.is_empty());
+        let mut fonts = egui::FontDefinitions::default();
+        let key = load_cjk_fallback(&mut fonts).expect("the candidate was just read");
+        fonts.families.insert(
+            bold_family(),
+            vec!["noto-sans-bold".to_string(), "noto-sans".to_string()],
+        );
+        append_fallback_font(&mut fonts, &key);
+        for family in [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            bold_family(),
+        ] {
+            let list = fonts.families.get(&family).expect("family is present");
+            assert_eq!(
+                list.last().map(String::as_str),
+                Some(key.as_str()),
+                "fallback must be last in {family:?}"
+            );
+        }
     }
 }
 

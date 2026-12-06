@@ -1,0 +1,163 @@
+File thumbnails live check — 2026-12-06
+
+Task
+  P2-4 (issue #287): live-verify the Files view's list and 80/120/160
+  thumbnail modes. Check image rendering, non-image and broken placeholders,
+  oversized and over-pixel refusals, the exposed per-file size preference,
+  mode switching with a retained selection, and the bounded thumbnail cache.
+  Record what this build does not implement as [PENDING].
+
+Build and environment
+  Base: origin/master 41ebca3 (evidence 1..527) merged into
+        issue/287-gui-thumbnails; Gui/src/main.rs adds the thumbnail_tests
+        module described below. No product behaviour was changed.
+  GUI:  target/debug/forcecraft-gui, SHA-256
+        2533af4a0436654a44af3783fe67f7836be7d8f62107a0c01f838acd5ea791cb.
+  Server: target/debug/forcecraft, SHA-256
+        407e59b128931bbfa4b3479ddf401dbc8ad4259eb41b0b443ad6e88b72965ea5,
+        FORCECRAFT_PORT=19528, FORCECRAFT_BIND=127.0.0.1,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-287/root, FORCECRAFT_SUPERUSER=accept.
+  Client: target/debug/fcc, SHA-256
+        2b21acf00168cdb7d6061f26618987368384396eb6386fce87b53bafd8b5a805.
+  Workspace: accept-ws, user accept, root /tmp/opencode/fc-287/ws,
+        view //depot/... //accept-ws/...
+  Display: private kwin_wayland virtual Xwayland display :1, 1600x1000.
+  Input/capture: XTest pointer and keyboard events, `import -window` frames of
+        the live 1600x977 client window. Settings and the instance socket were
+        isolated under /tmp/opencode/fc-287. No frame was recreated or edited.
+  The server and workspace are disposable; no system service was created.
+
+Seed
+  Change 2 "Thumbnail seed" added:
+    assets/red.png     301 B, 96x64 PNG
+    assets/blue.png    869 B, 200x120 PNG
+    assets/tall.png    305 B, 64x160 PNG
+    assets/wide.png    303 B, 9000x1 PNG (side cap)
+    assets/mega.png    12,811 B, 5000x5000 PNG (pixel cap)
+    assets/huge.png    34,589,796 B, 2400x2400 PNG
+    assets/large.png   8,655,141 B, 1200x1200 PNG
+    assets/broken.png  17 B of text with a .png name
+    assets/photo.jpg   1,401 B, 160x120 JPEG
+    assets/anim.gif    129 B, 80x80 GIF
+    docs/readme.md, src/hello.txt, src/binary.bin (4 KiB random), archive.zip
+  Change 3 added assets/mid.png, 7,272,921 B, 1100x1100 PNG, which sits between
+  the 1 MiB and 8 MiB per-file caps.
+  Change 4 added //depot/many/img001.png..img300.png, 300 copies of a 500x500
+  gradient PNG (1.2 MiB total, 75,000,000 decoded pixels).
+  The workspace was synced so every row has a have revision and a local file.
+  For 531 ws/assets/blue.png was removed from disk while its have record and
+  depot revision stayed in place; it was restored with `fcc sync -f` before
+  the following frames.
+
+Method
+  The GUI was given a settings file whose `ui.files.view` was thumb80,
+  thumb120 or thumb160 and whose `ui.files.thumbs.max_mb` was 8 or 1. The
+  Files folder was reached with the acceptance `FORCECRAFT_GUI_SELECT` hook,
+  one tree-file selection and the toolbar Refresh. Mode changes were made
+  through the tab strip's "Thumbnails" menu (List / 80 / 120 / 160), not by
+  editing the settings file between frames, except for the two max_mb runs
+  where the preference requires a restart. Cache pressure was produced by
+  wheel-scrolling the 300-row folder to the end and back three times while
+  sampling VmRSS from /proc/<gui>/status.
+
+Observed results
+  528  Thumbnails 80 over //depot/assets/ (11 of 11 files): seven columns.
+       blue.png and red.png render as image tiles, mid.png renders and
+       tall.png is visible below. anim.gif, archive.zip, binary.bin,
+       broken.png, huge.png, large.png, mega.png, photo.jpg, readme.md and
+       hello.txt each show a type icon with its reason line; the current
+       status check is painted on every tile.
+  529  Thumbnails 120 for the same folder: five columns, the same order and
+       the same mix of rendered PNGs and reason icons.
+  530  Thumbnails 160: four columns. The wider cell shows the full reason for
+       the unsupported formats and the broken header:
+         anim.gif    GIF format unsupported (PNG only)
+         broken.png  the PNG header could not be read
+         photo.jpg   JPG format unsupported (PNG only)
+         huge.png    image is 33.0 MiB; thumbnails sto... (width-truncated)
+         large.png   image is 8.3 MiB; thumbnails stop...
+         mega.png    image is 5000x5000; thumbnails ...
+       mid.png renders at its 1100x1100 aspect and red.png at 96x64.
+  531  blue.png removed from the workspace: its tile keeps the have revision
+       "#1/1 · current" and replaces the image with a type icon whose reason
+       is "not local". The depot row is still listed, so a missing workspace
+       copy is not hidden or faked.
+  532  With `ui.files.thumbs.max_mb=1`, the 6.9 MiB mid.png is refused with
+       "image is 6.9 MiB; thumbn..." while the 869 B blue.png and 301 B
+       red.png still render. The exact product string is
+       "image is 6.9 MiB; thumbnails stop at 1 MiB".
+  533  With the default `ui.files.thumbs.max_mb=8`, the same mid.png renders
+       in the same folder, so the refusal follows the exposed preference and
+       not the file identity. large.png (8.3 MiB) and huge.png (33.0 MiB)
+       stay refused at the 8 MiB default.
+  534  Switching 160 -> List keeps the selected large.png: the row is still
+       highlighted and the list reports its 8,655,141-byte size next to the
+       same 11 rows. The view-mode control label changes to "List".
+  535  //depot/many/ at Thumbnails 80: "300 / 300 files", img001..img021 in
+       the first three rows. GUI VmRSS before scrolling: 209,824 kB.
+  536  Scrolled to the end of the same folder: img274..img300 render with
+       no placeholder defects, footer still "300 / 300 files". GUI VmRSS
+       363,812 kB after the first pass and 366,864 kB after two more full
+       down/up scroll cycles, a plateau rather than growth with each pass.
+
+Exact thumbnail decisions (product strings)
+  Non-image extension          not an image
+  Supported by the loader      PNG only
+  Unsupported image format     <EXT> format unsupported (PNG only)
+  Missing local workspace file not local
+  Unreadable PNG header        the PNG header could not be read
+  File above the read cap      image is <size> MiB; thumbnails stop at <cap> MiB
+  Side above 8192 px           image is <w>×<h>; thumbnails stop at 8192 px per side
+  Above 16 megapixels          image is <w>×<h>; thumbnails decode at most 16 megapixels
+  Zero width or height         the PNG has an empty size
+  Missing/short worker         the thumbnail did not finish loading
+
+Cache and memory bounds
+  The cache is presentation-only and lives in memory: at most 256 entries,
+  64 MiB of compressed bytes and 48,000,000 decoded pixels, with at most four
+  worker reads in flight, a 20-second request timeout and a 5-second retry for
+  failures. Eviction is LRU and skips entries touched by the current grid
+  frame; evicted decoded textures are forgotten with `forget_image`. The
+  300-image folder totals 75,000,000 pixels, so the pixel cap forces eviction
+  during the scroll. The observed ~367 MB plateau includes the ~210 MB base
+  process and stays below the 192 MB decoded-pixel cap plus loader overhead;
+  three complete passes did not raise it further. The entry/byte/pixel caps
+  have no UI or diagnostics surface, so this is measured indirectly (RSS) and
+  by the unit tests below rather than read from a counter.
+  The per-file read cap is the exposed bound: `ui.files.thumbs.max_mb` is
+  loaded on start, clamped to 1..24 and saved back, and 532/533 show the same
+  file refused and rendered at the two ends of that preference.
+
+Tests and checks
+  New `thumbnail_tests` in Gui/src/main.rs (test-only; no product change):
+    - png_below_the_read_cap_loads_with_its_dimensions
+    - oversized_and_unreadable_files_refuse_with_the_reason_the_grid_shows
+    - side_and_pixel_caps_refuse_before_decoding
+  The header-only fixtures would fail the decoder, so receiving the cap
+  message proves the bound is checked before decoding. The size test asserts
+  "image is 1.0 MiB; thumbnails stop at 1 MiB", the exact text that the tile
+  width truncates in the live frames.
+  cargo test -p forcecraft-gui -> 213 passed, 0 failed.
+
+Residual and pending
+  [PENDING] Maya thumbnails: no Maya option, renderer or external-scene hook
+  exists in this build. The row name still carries that parenthetical and the
+  Files menu exposes only List/Small/Medium/Large.
+  [PENDING] Pixel decoding is PNG-only because the installed egui image loader
+  is compiled with the PNG decoder. JPG, GIF, BMP and WebP images report their
+  extension as unsupported instead of rendering; the image-diff check records
+  the same limitation.
+  [PENDING] Cache eviction has no user-visible counter, log line or preference
+  for the 256-entry / 64 MiB / 48-megapixel caps. Only the per-file MiB cap is
+  exposed, and live memory was sampled externally.
+  [PENDING] Tile reason lines are one truncated sentence at every size. The
+  hover tooltip contains the full reason and path in the implementation, but
+  synthetic pointer moves did not produce a captured tooltip frame, so the
+  tooltip itself is not part of this record.
+  [PENDING] Switching the folder by a single click on a depot tree folder
+  still sets the address to the parent folder, so the Files list changes only
+  after a file selection and Refresh. That is the existing tree navigation
+  (P1-16) and was not changed for this task; thumbnail rendering followed the
+  folder that the Files view actually listed.
+  Only X11/Xwayland was exercised. The run used a private virtual display, so
+  compositor scaling and high-DPI texture sizing were not checked.

@@ -138,7 +138,7 @@ Targeted tests added in Gui/src/main.rs under os_integration_tests:
   - single_instance_note_describes_the_implemented_focus_reuse
 
 $ cargo test -p forcecraft-gui
-  214 passed; 0 failed
+  222 passed; 0 failed after merging origin/master 06d5f5e (214 at the live run)
 $ cargo test -p forcecraft-gui os_integration
   4 passed; 0 failed
 $ ./scripts/check-original-prose.sh
@@ -178,3 +178,14 @@ Residual limits
   activation was not tested.
 - Show In File Browser opens the containing folder; selecting the file in a
   file manager is not requested from the OS.
+
+Merge follow-up
+---------------
+origin/master 06d5f5e (thumbnails 528-537, localisation 538-547, Help
+548-557) was merged into issue/295-gui-os-integration. The help/open-with
+code merged without behavioural loss: the Help Contents opener keeps the
+boolean open_external result, while this branch keeps its have-first path
+resolution and the red failure Log line. The single-instance summary used by
+System Info is preserved alongside the more detailed Open With note. The
+evidence index is contiguous 1..567 and cargo test -p forcecraft-gui reports
+222 passed after the merge.
