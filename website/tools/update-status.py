@@ -57,13 +57,14 @@ DEFAULT_DETAIL = {
         "keyboard selection are live-verified."
     ),
     "p1": (
-        "Revision graph, time-lapse, preview, bookmarks, connection manager, "
-        "docking and more. Notification surface remains."
+        "All P0 and P1 live-verification rows are complete; the remaining work "
+        "is the advanced P2 surface."
     ),
     "metadata": "M0–M7 done. M8 is partial: 10M accepted, parity rerun outstanding.",
     "p2": (
-        "Blocked in places on LDAP/MFA, OCSP/CRL distribution points, "
-        "administration, DVCS, search/review and update services."
+        "Unblocked P2 rows are being live-verified. DVCS, administration, theme "
+        "palette, search/review and update services remain blocked on missing "
+        "core features."
     ),
 }
 

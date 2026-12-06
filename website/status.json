@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-06T10:51:23Z",
+  "updated": "2026-12-06T13:29:02Z",
   "areas": {
     "p0": {
       "percent": 100,
@@ -10,11 +10,11 @@
       "in_flight": 0
     },
     "p1": {
-      "percent": 94,
-      "detail": "Revision graph, time-lapse, preview, bookmarks, connection manager, docking and more. Notification surface remains.",
-      "done": 16,
+      "percent": 100,
+      "detail": "All P0 and P1 live-verification rows are complete; the remaining work is the advanced P2 surface.",
+      "done": 17,
       "total": 17,
-      "in_flight": 6
+      "in_flight": 0
     },
     "metadata": {
       "percent": 89,
@@ -23,11 +23,11 @@
       "total": 9
     },
     "p2": {
-      "percent": 0,
-      "detail": "Blocked in places on LDAP/MFA, OCSP/CRL distribution points, administration, DVCS, search/review and update services.",
-      "done": 0,
+      "percent": 62,
+      "detail": "Unblocked P2 rows are being live-verified. DVCS, administration, theme palette, search/review and update services remain blocked on missing core features.",
+      "done": 8,
       "total": 13,
-      "in_flight": 0
+      "in_flight": 4
     }
   }
 }
