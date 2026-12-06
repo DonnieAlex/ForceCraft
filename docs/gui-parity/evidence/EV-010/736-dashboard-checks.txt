@@ -1,0 +1,25 @@
+Dashboard recovery checks (issue #200)
+Date: 2026-12-06
+
+Commands and results
+--------------------
+$ cargo check -p forcecraft-gui
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.08s
+
+$ ./scripts/check-original-prose.sh
+original-prose: ok
+
+$ scripts/check-evidence-index.sh
+evidence-index: ok: 737 numbered files, contiguous 1..737, all indexed
+
+$ cargo test -p forcecraft-gui dashboard
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 292 filtered out; finished in 0.00s
+
+$ cargo test -p forcecraft-gui
+test result: ok. 303 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+
+The full suite count moved from 297 to 303 with six new dashboard_tests
+cases (partial failure, no-previous-count unavailability, stale retry and
+recovery, offline reset then recovery, failed shelf union, failed submitted
+list). The modified offline-reset test also covers clearing the remembered
+counts.

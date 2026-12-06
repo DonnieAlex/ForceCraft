@@ -4162,12 +4162,15 @@ impl DashWidget {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum DashState {
     #[default]
     Idle,
     Loading,
     Ready,
+    /// The probe failed, but the widget keeps the last good count with an
+    /// explicit marker instead of presenting it as freshly refreshed.
+    Stale,
     Error,
     Unsupported,
 }
@@ -4188,10 +4191,17 @@ struct Dashboard {
     refresh_again: bool,
     /// Index of the next probe in the chain built by `start_dashboard_step`.
     step: usize,
-    /// Last fully successful refresh; the widget header shows its age.
+    /// Last completed refresh; the widget header shows its age. Individual
+    /// widgets that failed in that cycle are marked stale instead of fresh.
     updated: Option<Instant>,
-    /// Chain-level error (offline, start failure, aborted probe).
+    /// Chain-level summary (offline, start failure, or a partial refresh).
     error: Option<String>,
+    /// Probes that failed during the current chain. One failing widget no
+    /// longer stops the remaining probes.
+    failed_widgets: usize,
+    /// Last successfully probed value per widget. A later failure restores it
+    /// and marks the tile stale, so a stale count is never shown as fresh.
+    last_good: [Option<usize>; DASH_WIDGET_COUNT],
     metrics: [DashMetric; DASH_WIDGET_COUNT],
     /// Numbered pending changes returned by `changes -s pending`.
     pending_changes: BTreeSet<u32>,
@@ -4206,6 +4216,9 @@ struct Dashboard {
     /// dashboard that is the normal empty result, not a failed probe.
     resolve_empty: bool,
     recent: Vec<ChangeEntry>,
+    /// Previous successful submitted list. A failed submission probe restores
+    /// it under a stale marker instead of showing a half-parsed reply.
+    recent_fallback: Vec<ChangeEntry>,
     recent_state: DashState,
     recent_note: String,
     /// Have revisions from the dashboard's own probe, used to compare against
@@ -4223,12 +4236,15 @@ impl Default for Dashboard {
             step: 0,
             updated: None,
             error: None,
+            failed_widgets: 0,
+            last_good: [None; DASH_WIDGET_COUNT],
             metrics: std::array::from_fn(|_| DashMetric::default()),
             pending_changes: BTreeSet::new(),
             shelved_changes: BTreeSet::new(),
             unresolved: BTreeSet::new(),
             resolve_empty: false,
             recent: Vec::new(),
+            recent_fallback: Vec::new(),
             recent_state: DashState::Idle,
             recent_note: String::new(),
             have: BTreeMap::new(),
@@ -4266,11 +4282,190 @@ fn dashboard_offline_note() -> &'static str {
     "Not connected to a server; no counts are available until the connection returns."
 }
 
-fn reset_dashboard_offline(metrics: &mut [DashMetric; DASH_WIDGET_COUNT]) {
-    for metric in metrics {
+fn reset_dashboard_offline(dashboard: &mut Dashboard) {
+    for metric in &mut dashboard.metrics {
         metric.state = DashState::Idle;
         metric.value = 0;
         metric.note = "Not connected; no refresh was attempted.".to_string();
+    }
+    dashboard.loading = false;
+    dashboard.refresh_again = false;
+    dashboard.step = 0;
+    dashboard.updated = None;
+    dashboard.failed_widgets = 0;
+    dashboard.last_good = [None; DASH_WIDGET_COUNT];
+    dashboard.pending_changes.clear();
+    dashboard.shelved_changes.clear();
+    dashboard.unresolved.clear();
+    dashboard.resolve_empty = false;
+    dashboard.recent.clear();
+    dashboard.recent_fallback.clear();
+    dashboard.recent_state = DashState::Idle;
+    dashboard.recent_note = "Not connected; no refresh was attempted.".to_string();
+    dashboard.have.clear();
+}
+
+/// Prepare a probe chain without discarding the last good counts. Each widget
+/// value is reset for fresh accumulation and only replaced when its own probe
+/// finishes; `last_good` survives so a later failure can restore it as stale.
+fn begin_dashboard_chain(dashboard: &mut Dashboard) {
+    dashboard.loading = true;
+    dashboard.refresh_again = false;
+    dashboard.step = 0;
+    dashboard.error = None;
+    dashboard.failed_widgets = 0;
+    if !dashboard.recent.is_empty() {
+        dashboard.recent_fallback = std::mem::take(&mut dashboard.recent);
+    }
+    dashboard.recent.clear();
+    dashboard.recent_state = DashState::Loading;
+    dashboard.recent_note = "Refreshing…".to_string();
+    dashboard.have.clear();
+    dashboard.pending_changes.clear();
+    dashboard.shelved_changes.clear();
+    dashboard.unresolved.clear();
+    dashboard.resolve_empty = false;
+    for widget in DashWidget::ALL {
+        let metric = &mut dashboard.metrics[widget.index()];
+        metric.state = DashState::Loading;
+        metric.value = 0;
+        metric.note = "Refreshing…".to_string();
+    }
+}
+
+/// Record one failed probe. A widget with a previous good count keeps it and
+/// is marked stale with the retry note; a widget that never loaded becomes
+/// unavailable. The chain continues with the next probe either way.
+fn dashboard_widget_failed(dashboard: &mut Dashboard, widget: DashWidget) {
+    dashboard.failed_widgets = dashboard.failed_widgets.saturating_add(1);
+    let last_good = dashboard.last_good[widget.index()];
+    {
+        let metric = &mut dashboard.metrics[widget.index()];
+        match last_good {
+            Some(value) => {
+                metric.state = DashState::Stale;
+                metric.value = value;
+                metric.note = format!(
+                    "Stale: {} failed. Last good count kept; retrying on the next refresh.",
+                    widget.source()
+                );
+            }
+            None => {
+                metric.state = DashState::Error;
+                metric.value = 0;
+                metric.note = format!(
+                    "{} failed; no count is available. Retrying on the next refresh.",
+                    widget.source()
+                );
+            }
+        }
+    }
+    if widget == DashWidget::Submitted {
+        // Discard a half-parsed reply and fall back to the last successful
+        // list when one exists; otherwise the table is explicitly unavailable.
+        dashboard.recent.clear();
+        if dashboard.recent_fallback.is_empty() {
+            dashboard.recent_state = DashState::Error;
+            dashboard.recent_note = format!(
+                "{} failed; no submitted changes are available.",
+                widget.source()
+            );
+        } else {
+            dashboard.recent = std::mem::take(&mut dashboard.recent_fallback);
+            dashboard.recent_state = DashState::Stale;
+            dashboard.recent_note = format!(
+                "Stale: {} failed. Showing the last successful list; retrying on the next refresh.",
+                widget.source()
+            );
+        }
+    }
+    if widget == DashWidget::Shelved {
+        // A failed shelves probe means the Pending union cannot be trusted
+        // either: mark it stale with the previous union instead of a partially
+        // updated fresh count.
+        if dashboard.metrics[DashWidget::PendingChanges.index()].state == DashState::Ready {
+            let last_union = dashboard.last_good[DashWidget::PendingChanges.index()];
+            let pending = &mut dashboard.metrics[DashWidget::PendingChanges.index()];
+            pending.state = DashState::Stale;
+            pending.value = last_union.unwrap_or(pending.value);
+            pending.note =
+                "Stale: the shelved-change probe failed; the pending union may be incomplete."
+                    .to_string();
+        }
+    }
+}
+
+/// Record one successful probe, remember its value for a later stale marker,
+/// and keep the Pending union in step when the shelf probe added changes.
+fn dashboard_widget_succeeded(dashboard: &mut Dashboard, widget: DashWidget, note: String) {
+    let value;
+    {
+        let metric = &mut dashboard.metrics[widget.index()];
+        metric.state = DashState::Ready;
+        metric.note = note;
+        if widget == DashWidget::Submitted {
+            metric.value = dashboard.recent.len();
+        }
+        value = metric.value;
+    }
+    match widget {
+        // The Pending tile is the union with shelves, so its remembered value
+        // is only final after the shelf probe reports.
+        DashWidget::PendingChanges => {
+            if dashboard.last_good[DashWidget::PendingChanges.index()].is_none() {
+                dashboard.last_good[DashWidget::PendingChanges.index()] = Some(value);
+            }
+        }
+        DashWidget::Shelved => {
+            dashboard.last_good[DashWidget::Shelved.index()] = Some(value);
+            if dashboard.metrics[DashWidget::PendingChanges.index()].state == DashState::Ready {
+                dashboard.last_good[DashWidget::PendingChanges.index()] =
+                    Some(dashboard.metrics[DashWidget::PendingChanges.index()].value);
+            }
+        }
+        _ => dashboard.last_good[widget.index()] = Some(value),
+    }
+    if widget == DashWidget::Submitted {
+        dashboard.recent_state = DashState::Ready;
+        dashboard.recent_note = format!("Most recent {value} submitted changelist(s).");
+        dashboard.recent_fallback = dashboard.recent.clone();
+    }
+}
+
+/// Close a chain that ran to the end, even when some probes failed. A partial
+/// cycle keeps the stale markers already set and records how many widgets will
+/// retry; the next timer tick starts a fresh chain.
+fn finish_dashboard_chain(dashboard: &mut Dashboard, now: Instant) {
+    dashboard.step = DASH_STEP_COUNT;
+    dashboard.loading = false;
+    dashboard.updated = Some(now);
+    dashboard.error = if dashboard.failed_widgets == 0 {
+        None
+    } else {
+        Some(format!(
+            "Dashboard partially refreshed: {} probe(s) failed; affected tiles keep the \
+             last good count and retry on the next refresh.",
+            dashboard.failed_widgets
+        ))
+    };
+}
+
+/// Stop a chain that could not start a later probe. Widgets still showing the
+/// loading marker become explicitly unavailable rather than spinning forever.
+fn abandon_dashboard_chain(dashboard: &mut Dashboard, reason: &str) {
+    dashboard.loading = false;
+    dashboard.error = Some(reason.to_string());
+    for widget in DashWidget::ALL {
+        let metric = &mut dashboard.metrics[widget.index()];
+        if metric.state == DashState::Loading {
+            metric.state = DashState::Error;
+            metric.value = 0;
+            metric.note = reason.to_string();
+        }
+    }
+    if dashboard.recent_state == DashState::Loading {
+        dashboard.recent_state = DashState::Error;
+        dashboard.recent_note = reason.to_string();
     }
 }
 
@@ -23086,6 +23281,12 @@ impl App {
                 false,
             );
             self.refresh_active();
+            // A recovered connection must return the dashboard to live counts
+            // without a relaunch. The worker is busy with refresh_active, so
+            // this only arms a follow-up chain that starts when it drains.
+            if self.dashboard_open {
+                self.refresh_dashboard();
+            }
         }
     }
 
@@ -24383,18 +24584,20 @@ impl App {
 
     /// Manual Update now and the timed refresh both land here. A request while
     /// a probe chain is already running only marks one follow-up refresh
-    /// instead of creating a second chain.
+    /// instead of creating a second chain. A request while another command owns
+    /// the worker is deferred the same way, so a reconnect can ask for a refresh
+    /// and have it start as soon as the worker drains.
     fn refresh_dashboard(&mut self) {
         if !self.connected {
-            self.dashboard.loading = false;
-            self.dashboard.refresh_again = false;
+            reset_dashboard_offline(&mut self.dashboard);
             self.dashboard.error = Some(dashboard_offline_note().to_string());
-            reset_dashboard_offline(&mut self.dashboard.metrics);
-            self.dashboard.recent_state = DashState::Idle;
-            self.dashboard.recent_note = "Not connected; no refresh was attempted.".to_string();
             return;
         }
         if self.dashboard.loading {
+            self.dashboard.refresh_again = true;
+            return;
+        }
+        if self.busy.is_some() || self.rx.is_some() {
             self.dashboard.refresh_again = true;
             return;
         }
@@ -24402,38 +24605,13 @@ impl App {
     }
 
     fn start_dashboard_chain(&mut self) {
-        self.dashboard.loading = true;
-        self.dashboard.refresh_again = false;
-        self.dashboard.step = 0;
-        self.dashboard.error = None;
-        self.dashboard.recent.clear();
-        self.dashboard.recent_state = DashState::Loading;
-        self.dashboard.recent_note = "Refreshing…".to_string();
-        self.dashboard.have.clear();
-        self.dashboard.pending_changes.clear();
-        self.dashboard.shelved_changes.clear();
-        self.dashboard.unresolved.clear();
-        self.dashboard.resolve_empty = false;
-        for widget in DashWidget::ALL {
-            let metric = &mut self.dashboard.metrics[widget.index()];
-            metric.state = DashState::Loading;
-            metric.value = 0;
-            metric.note = "Refreshing…".to_string();
-        }
+        begin_dashboard_chain(&mut self.dashboard);
         self.start_dashboard_step(0);
         if self.busy.is_none() {
-            self.dashboard.loading = false;
-            self.dashboard.error =
-                Some("Dashboard refresh could not start; check the connection.".to_string());
-            for widget in DashWidget::ALL {
-                let metric = &mut self.dashboard.metrics[widget.index()];
-                if metric.state == DashState::Loading {
-                    metric.state = DashState::Error;
-                    metric.note = "Refresh did not start.".to_string();
-                }
-            }
-            self.dashboard.recent_state = DashState::Error;
-            self.dashboard.recent_note = "Refresh did not start.".to_string();
+            abandon_dashboard_chain(
+                &mut self.dashboard,
+                "Dashboard refresh could not start; check the connection.",
+            );
         }
     }
 
@@ -24463,7 +24641,8 @@ impl App {
 
     /// Advances the coalesced probe chain. Called after the worker is free and
     /// the generic finish handlers have run, so a probe never starts while
-    /// another command owns the single worker.
+    /// another command owns the single worker. A failed probe is recorded and
+    /// the chain continues: one widget cannot block the remaining counts.
     fn finish_dashboard_step(&mut self, job: Job, error: bool) {
         let Some(widget) = dashboard_job_widget(job) else {
             return;
@@ -24475,56 +24654,24 @@ impl App {
         // completed probe with zero unresolved files.
         let error = error && !(widget == DashWidget::Resolve && self.dashboard.resolve_empty);
         if error {
-            let note = format!("{} failed; see the Log.", widget.source());
-            let metric = &mut self.dashboard.metrics[widget.index()];
-            metric.state = DashState::Error;
-            metric.note = note;
-            for other in DashWidget::ALL {
-                let metric = &mut self.dashboard.metrics[other.index()];
-                if metric.state == DashState::Loading {
-                    metric.state = DashState::Error;
-                    metric.note = "Not refreshed because an earlier probe failed.".to_string();
-                }
-            }
-            if self.dashboard.recent_state == DashState::Loading {
-                self.dashboard.recent_state = DashState::Error;
-                self.dashboard.recent_note = "Not refreshed because a probe failed.".to_string();
-            }
-            self.dashboard.error =
-                Some(format!("Dashboard refresh stopped: {} failed.", widget.source()));
-            self.dashboard.loading = false;
-            self.dashboard.refresh_again = false;
-            return;
-        }
-        let note = if widget == DashWidget::Submitted {
-            format!(
-                "user-changes -m {} (most recent submitted changes)",
-                self.dashboard_recent_limit
-            )
+            dashboard_widget_failed(&mut self.dashboard, widget);
         } else {
-            widget.source().to_string()
-        };
-        let submitted_count = self.dashboard.recent.len();
-        {
-            let metric = &mut self.dashboard.metrics[widget.index()];
-            metric.state = DashState::Ready;
-            metric.note = note;
-            if widget == DashWidget::Submitted {
-                metric.value = submitted_count;
-            }
-        }
-        if widget == DashWidget::Submitted {
-            self.dashboard.recent_state = DashState::Ready;
-            self.dashboard.recent_note = format!(
-                "Most recent {} submitted changelist(s).",
-                submitted_count
-            );
+            let note = if widget == DashWidget::Submitted {
+                format!(
+                    "user-changes -m {} (most recent submitted changes)",
+                    self.dashboard_recent_limit
+                )
+            } else {
+                widget.source().to_string()
+            };
+            dashboard_widget_succeeded(&mut self.dashboard, widget, note);
         }
         let next = self.dashboard.step.saturating_add(1);
         if next >= DASH_STEP_COUNT {
-            self.dashboard.step = next;
-            self.dashboard.loading = false;
-            self.dashboard.updated = Some(Instant::now());
+            if let Some(value) = self.dashboard_out_of_sync_value() {
+                self.dashboard.last_good[DashWidget::OutOfSync.index()] = Some(value);
+            }
+            finish_dashboard_chain(&mut self.dashboard, Instant::now());
             if self.dashboard.refresh_again {
                 self.dashboard.refresh_again = false;
                 self.start_dashboard_chain();
@@ -24533,16 +24680,18 @@ impl App {
             self.dashboard.step = next;
             self.start_dashboard_step(next);
             if self.busy.is_none() {
-                self.dashboard.loading = false;
-                self.dashboard.error =
-                    Some("Dashboard refresh stopped because a probe could not start.".to_string());
+                abandon_dashboard_chain(
+                    &mut self.dashboard,
+                    "Dashboard refresh stopped because a probe could not start.",
+                );
             }
         }
     }
 
     /// Out-of-sync is derived locally: the core has no single "out of date"
     /// count. It needs the dashboard have probe plus the head revisions already
-    /// loaded for the Files view; otherwise it states what is missing.
+    /// loaded for the Files view; otherwise it states what is missing. A failed
+    /// have probe keeps the last derived count with a stale marker.
     fn dashboard_sync_metric(&self) -> DashMetric {
         let have_state = self.dashboard.metrics[DashWidget::Have.index()].state;
         if have_state == DashState::Loading {
@@ -24552,11 +24701,21 @@ impl App {
                 note: "Waiting for the have revisions…".to_string(),
             };
         }
-        if have_state == DashState::Error {
-            return DashMetric {
-                state: DashState::Error,
-                value: 0,
-                note: "The have list could not be read.".to_string(),
+        if have_state == DashState::Stale || have_state == DashState::Error {
+            return match self.dashboard.last_good[DashWidget::OutOfSync.index()] {
+                Some(value) => DashMetric {
+                    state: DashState::Stale,
+                    value,
+                    note: "Stale: the have list could not be refreshed; this count is from the \
+                           last full refresh."
+                        .to_string(),
+                },
+                None => DashMetric {
+                    state: DashState::Error,
+                    value: 0,
+                    note: "The have list could not be refreshed; out of sync is unavailable."
+                        .to_string(),
+                },
             };
         }
         if have_state != DashState::Ready {
@@ -24573,16 +24732,26 @@ impl App {
                 note: "Open the Files view so head revisions can be compared.".to_string(),
             };
         }
-        let out_of_sync = self
-            .files
-            .iter()
-            .filter(|file| self.dashboard.have.get(&file.depot) != Some(&file.rev))
-            .count();
         DashMetric {
             state: DashState::Ready,
-            value: out_of_sync,
+            value: self.dashboard_out_of_sync_value().unwrap_or(0),
             note: "Revision comparison only (head vs have; local edits need fstat).".to_string(),
         }
+    }
+
+    /// Reachable out-of-sync count, or `None` when the have list or the Files
+    /// rows are not in a state that supports the comparison.
+    fn dashboard_out_of_sync_value(&self) -> Option<usize> {
+        let have_state = self.dashboard.metrics[DashWidget::Have.index()].state;
+        if have_state != DashState::Ready || self.files.is_empty() {
+            return None;
+        }
+        Some(
+            self.files
+                .iter()
+                .filter(|file| self.dashboard.have.get(&file.depot) != Some(&file.rev))
+                .count(),
+        )
     }
 
     fn auto_refresh_paused(&self) -> bool {
@@ -24872,12 +25041,21 @@ impl App {
                                     self.dashboard.shelved_changes.insert(entry.number);
                                     self.dashboard.metrics[DashWidget::Shelved.index()].value =
                                         self.dashboard.shelved_changes.len();
-                                    self.dashboard.metrics
-                                        [DashWidget::PendingChanges.index()]
-                                    .value = dashboard_pending_count(
-                                        &self.dashboard.pending_changes,
-                                        &self.dashboard.shelved_changes,
-                                    );
+                                    // The pending probe owns the union count. If it
+                                    // failed, the tile keeps its stale value instead
+                                    // of being overwritten by a shelf-only count.
+                                    let pending_ready =
+                                        self.dashboard.metrics[DashWidget::PendingChanges.index()]
+                                            .state
+                                            == DashState::Ready;
+                                    if pending_ready {
+                                        self.dashboard.metrics
+                                            [DashWidget::PendingChanges.index()]
+                                        .value = dashboard_pending_count(
+                                            &self.dashboard.pending_changes,
+                                            &self.dashboard.shelved_changes,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -26432,6 +26610,18 @@ impl App {
                 self.refresh_dashboard();
             }
             self.finish_dashboard_step(job, error);
+            if !self.dashboard.loading
+                && self.dashboard.refresh_again
+                && self.connected
+                && self.busy.is_none()
+                && self.rx.is_none()
+            {
+                // A deferred request (Update now while busy, or a reconnect)
+                // starts as soon as the single worker drains.
+                self.start_dashboard_chain();
+            } else if !self.connected {
+                self.dashboard.refresh_again = false;
+            }
             self.pump_queue();
         }
     }
@@ -53156,10 +53346,11 @@ impl App {
                         ui.add_space(6.0);
                         let row_height = 18.0;
                         let recent_state = self.dashboard.recent_state;
-                        let row_count = if recent_state == DashState::Ready {
-                            self.dashboard.recent.len().max(1)
-                        } else {
-                            1
+                        let row_count = match recent_state {
+                            DashState::Ready | DashState::Stale => {
+                                self.dashboard.recent.len().max(1)
+                            }
+                            _ => 1,
                         };
                         let table_height = 22.0 + row_count as f32 * row_height + 4.0;
                         let (table_rect, _) = ui.allocate_exact_size(
@@ -53245,10 +53436,16 @@ impl App {
                         };
 
                         match recent_state {
-                            DashState::Ready if self.dashboard.recent.is_empty() => {
+                            DashState::Ready | DashState::Stale
+                                if self.dashboard.recent.is_empty() =>
+                            {
                                 paint_recent_row(
                                     0,
-                                    "No submitted changes were reported.",
+                                    if recent_state == DashState::Stale {
+                                        "Recent changes are stale and unavailable; see the Log."
+                                    } else {
+                                        "No submitted changes were reported."
+                                    },
                                     "",
                                     "",
                                     "",
@@ -53256,7 +53453,7 @@ impl App {
                                     false,
                                 );
                             }
-                            DashState::Ready => {
+                            DashState::Ready | DashState::Stale => {
                                 for (index, entry) in
                                     self.dashboard.recent.iter().enumerate()
                                 {
@@ -53310,12 +53507,16 @@ impl App {
                                 );
                             }
                         }
-                        if recent_state == DashState::Ready
+                        if matches!(recent_state, DashState::Ready | DashState::Stale)
                             && !self.dashboard.recent_note.is_empty()
                         {
                             ui.label(
                                 RichText::new(self.dashboard.recent_note.as_str())
-                                    .color(theme_text_muted())
+                                    .color(if recent_state == DashState::Stale {
+                                        theme_warning()
+                                    } else {
+                                        theme_text_muted()
+                                    })
                                     .size(9.5),
                             );
                         }
@@ -70150,6 +70351,7 @@ fn dashboard_metric_color(state: DashState) -> Color32 {
         DashState::Idle => theme_text_dim(),
         DashState::Loading => theme_accent(),
         DashState::Ready => theme_text(),
+        DashState::Stale => theme_warning(),
         DashState::Error => theme_error(),
         DashState::Unsupported => theme_text_muted(),
     }
@@ -70158,6 +70360,8 @@ fn dashboard_metric_color(state: DashState) -> Color32 {
 fn dashboard_metric_value_text(metric: &DashMetric) -> String {
     match metric.state {
         DashState::Ready => metric.value.to_string(),
+        // The question mark separates a remembered count from a fresh one.
+        DashState::Stale => format!("{}?", metric.value),
         DashState::Loading => "…".to_string(),
         DashState::Error => "!".to_string(),
         DashState::Idle | DashState::Unsupported => "—".to_string(),
@@ -80880,18 +81084,191 @@ mod dashboard_tests {
 
     #[test]
     fn offline_reset_clears_ready_widget_values_and_notes() {
-        let mut metrics: [DashMetric; DASH_WIDGET_COUNT] =
-            std::array::from_fn(|_| DashMetric {
-                state: DashState::Ready,
-                value: 7,
-                note: "user-files".to_string(),
-            });
-        reset_dashboard_offline(&mut metrics);
-        assert!(metrics.iter().all(|metric| metric.state == DashState::Idle));
-        assert!(metrics.iter().all(|metric| metric.value == 0));
-        assert!(metrics
+        let mut dashboard = Dashboard::default();
+        dashboard.metrics[0].state = DashState::Ready;
+        dashboard.metrics[0].value = 7;
+        dashboard.metrics[0].note = "user-files".to_string();
+        dashboard.last_good[0] = Some(7);
+        dashboard.updated = Some(Instant::now());
+        reset_dashboard_offline(&mut dashboard);
+        assert!(dashboard
+            .metrics
+            .iter()
+            .all(|metric| metric.state == DashState::Idle));
+        assert!(dashboard.metrics.iter().all(|metric| metric.value == 0));
+        assert!(dashboard
+            .metrics
             .iter()
             .all(|metric| metric.note.contains("no refresh was attempted")));
+        assert!(dashboard.last_good.iter().all(Option::is_none));
+        assert!(dashboard.updated.is_none());
+    }
+
+    fn seed_ready(dashboard: &mut Dashboard, widget: DashWidget, value: usize) {
+        dashboard.metrics[widget.index()].value = value;
+        dashboard_widget_succeeded(dashboard, widget, widget.source().to_string());
+    }
+
+    #[test]
+    fn partial_failure_keeps_the_failed_count_stale_and_others_fresh() {
+        let mut dashboard = Dashboard::default();
+        begin_dashboard_chain(&mut dashboard);
+        seed_ready(&mut dashboard, DashWidget::OpenFiles, 5);
+        seed_ready(&mut dashboard, DashWidget::PendingChanges, 2);
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+        assert_eq!(dashboard.failed_widgets, 0);
+        assert!(dashboard.error.is_none());
+
+        // Second cycle: Open files fails, Pending still refreshes.
+        begin_dashboard_chain(&mut dashboard);
+        dashboard_widget_failed(&mut dashboard, DashWidget::OpenFiles);
+        seed_ready(&mut dashboard, DashWidget::PendingChanges, 3);
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+
+        let open = &dashboard.metrics[DashWidget::OpenFiles.index()];
+        assert_eq!(open.state, DashState::Stale);
+        assert_eq!(open.value, 5, "the last good open-file count is kept");
+        assert_eq!(dashboard_metric_value_text(open), "5?");
+        assert!(open.note.contains("Stale"));
+        assert!(open.note.contains("retrying"));
+
+        let pending = &dashboard.metrics[DashWidget::PendingChanges.index()];
+        assert_eq!(pending.state, DashState::Ready);
+        assert_eq!(pending.value, 3, "one failed widget did not block another");
+
+        // The partial cycle still completes and reports the retry.
+        assert!(!dashboard.loading);
+        assert!(dashboard.updated.is_some());
+        let error = dashboard.error.as_deref().unwrap_or_default();
+        assert!(error.contains("partially refreshed"));
+        assert!(error.contains("1 probe"));
+    }
+
+    #[test]
+    fn a_failed_widget_with_no_previous_count_is_unavailable_not_zero() {
+        let mut dashboard = Dashboard::default();
+        begin_dashboard_chain(&mut dashboard);
+        dashboard_widget_failed(&mut dashboard, DashWidget::Jobs);
+        let metric = &dashboard.metrics[DashWidget::Jobs.index()];
+        assert_eq!(metric.state, DashState::Error);
+        assert_eq!(metric.value, 0);
+        assert_eq!(dashboard_metric_value_text(metric), "!");
+        assert!(metric.note.contains("no count is available"));
+    }
+
+    #[test]
+    fn a_stale_widget_retries_and_returns_to_a_live_count() {
+        let mut dashboard = Dashboard::default();
+        begin_dashboard_chain(&mut dashboard);
+        seed_ready(&mut dashboard, DashWidget::Have, 4);
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+
+        // Failure keeps the remembered count with an explicit marker.
+        begin_dashboard_chain(&mut dashboard);
+        dashboard_widget_failed(&mut dashboard, DashWidget::Have);
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+        let stale = &dashboard.metrics[DashWidget::Have.index()];
+        assert_eq!(stale.state, DashState::Stale);
+        assert_eq!(dashboard_metric_value_text(stale), "4?");
+
+        // The next chain retries; a success replaces the stale value.
+        begin_dashboard_chain(&mut dashboard);
+        // A fresh chain hides the old count while loading instead of showing it
+        // as if it had just been refreshed.
+        assert_eq!(
+            dashboard.metrics[DashWidget::Have.index()].state,
+            DashState::Loading
+        );
+        assert_eq!(
+            dashboard_metric_value_text(&dashboard.metrics[DashWidget::Have.index()]),
+            "…"
+        );
+        seed_ready(&mut dashboard, DashWidget::Have, 9);
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+        let live = &dashboard.metrics[DashWidget::Have.index()];
+        assert_eq!(live.state, DashState::Ready);
+        assert_eq!(live.value, 9);
+        assert_eq!(dashboard_metric_value_text(live), "9");
+        assert!(dashboard.error.is_none());
+    }
+
+    #[test]
+    fn recovered_connection_returns_live_counts_without_a_relaunch() {
+        let mut dashboard = Dashboard::default();
+        begin_dashboard_chain(&mut dashboard);
+        seed_ready(&mut dashboard, DashWidget::Shelved, 6);
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+
+        // Stopping the server resets to unavailable and drops the old value.
+        reset_dashboard_offline(&mut dashboard);
+        assert_eq!(
+            dashboard.metrics[DashWidget::Shelved.index()].state,
+            DashState::Idle
+        );
+        assert!(dashboard.last_good[DashWidget::Shelved.index()].is_none());
+
+        // Reconnecting starts a new chain and restores live counts; the same
+        // dashboard survives without rebuilding the app.
+        begin_dashboard_chain(&mut dashboard);
+        seed_ready(&mut dashboard, DashWidget::Shelved, 2);
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+        let metric = &dashboard.metrics[DashWidget::Shelved.index()];
+        assert_eq!(metric.state, DashState::Ready);
+        assert_eq!(metric.value, 2);
+        assert!(dashboard.error.is_none());
+    }
+
+    #[test]
+    fn a_failed_shelves_probe_keeps_the_pending_union_stale() {
+        let mut dashboard = Dashboard::default();
+        // First full cycle: 2 pending + 1 shelf-only change = union 3.
+        begin_dashboard_chain(&mut dashboard);
+        seed_ready(&mut dashboard, DashWidget::PendingChanges, 2);
+        dashboard.metrics[DashWidget::PendingChanges.index()].value = 3;
+        seed_ready(&mut dashboard, DashWidget::Shelved, 1);
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+
+        // Second cycle: pending still succeeds, shelves fails.
+        begin_dashboard_chain(&mut dashboard);
+        seed_ready(&mut dashboard, DashWidget::PendingChanges, 2);
+        dashboard_widget_failed(&mut dashboard, DashWidget::Shelved);
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+
+        let pending = &dashboard.metrics[DashWidget::PendingChanges.index()];
+        assert_eq!(pending.state, DashState::Stale);
+        assert_eq!(pending.value, 3, "the last union is kept, not the pending-only count");
+        assert!(pending.note.contains("union may be incomplete"));
+        let shelved = &dashboard.metrics[DashWidget::Shelved.index()];
+        assert_eq!(shelved.state, DashState::Stale);
+        assert_eq!(shelved.value, 1);
+    }
+
+    #[test]
+    fn a_failed_submitted_probe_keeps_the_last_list_with_a_stale_marker() {
+        let mut dashboard = Dashboard::default();
+        begin_dashboard_chain(&mut dashboard);
+        dashboard.recent.push(ChangeEntry {
+            number: 12,
+            ..Default::default()
+        });
+        dashboard_widget_succeeded(
+            &mut dashboard,
+            DashWidget::Submitted,
+            "user-changes -m 5".to_string(),
+        );
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+        assert_eq!(dashboard.metrics[DashWidget::Submitted.index()].value, 1);
+
+        begin_dashboard_chain(&mut dashboard);
+        dashboard_widget_failed(&mut dashboard, DashWidget::Submitted);
+        finish_dashboard_chain(&mut dashboard, Instant::now());
+
+        let metric = &dashboard.metrics[DashWidget::Submitted.index()];
+        assert_eq!(metric.state, DashState::Stale);
+        assert_eq!(dashboard_metric_value_text(metric), "1?");
+        assert_eq!(dashboard.recent_state, DashState::Stale);
+        assert_eq!(dashboard.recent.len(), 1, "the last list is still shown");
+        assert!(dashboard.recent_note.contains("Stale"));
     }
 
     #[test]

@@ -1,0 +1,81 @@
+Dashboard partial refresh through an injecting loopback proxy (issue #200)
+Date: 2026-12-06
+
+Purpose
+-------
+Force one dashboard probe to fail while every other probe succeeds, so the
+partial-refresh, stale-marker and chain-continuation behaviour can be observed
+in the live GUI rather than only in unit tests.
+
+Environment
+-----------
+GUI:    target/debug/forcecraft-gui, sha256
+        139af167e75d64dc9616a6d6f2a0cd5c8a0fdd85b4eaf4a9a802db12932a80da.
+Server: target/debug/forcecraft, sha256
+        ba038f965c4581a873071c293991db9e89fe2a58420f6c99e1105c1327c0c340,
+        FORCECRAFT_PORT=19420, FORCECRAFT_BIND=127.0.0.1,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-200/root,
+        FORCECRAFT_SUPERUSER=accept, loopback and disposable.
+Client: target/debug/fcc, sha256
+        e75ec68ac2a57776861835c7e5050db8a4f7324748b479e38e2139feadfe2fe6.
+Display: private kwin_wayland virtual output with Xwayland on :3, 1600x1000;
+         the GUI client area was 1600x977, X11 backend.
+Settings: isolated FORCECRAFT_GUI_SETTINGS and instance socket under
+          /tmp/opencode/fc-200; ui.refresh.interval=10 for this run.
+Proxy:  a small loopback proxy forwards the unchanged client/server framing
+        and, before the `release` of the second `user-jobs` request only,
+        injects one server error record (code0 802434207). Other functions are
+        untouched. The proxy source and its full log live outside the tree; the
+        decision-relevant lines are reproduced below.
+
+Seed
+----
+server user accept, workspace accept-ws rooted at /tmp/opencode/fc-200/ws with
+//depot/... -> //accept-ws/...
+  change 1 "Dashboard recovery seed": assets.png, docs/readme.md,
+           src/hello.txt added (head #1).
+  JOB-001 open, owned by accept.
+  src/hello.txt opened for edit in the default changelist and locally edited.
+Counts after the good cycle: Pending 0, Open files 1, Shelved 0, Submitted 1,
+Jobs 1, Fixes 0, Have 3, Out of sync 0, Resolve 0.
+
+Proxy sequence (second dashboard chain, 2026-12-06 22:12:22)
+----------------------------------------------------------
+22:12:22 client->server user-files          (timed view refresh)
+22:12:22 client->server user-opened
+22:12:22 client->server user-changes        (pending)
+22:12:22 client->server user-changes        (shelved)
+22:12:22 client->server user-have
+22:12:22 client->server user-changes        (submitted)
+22:12:22 client->server user-jobs (#2)
+22:12:22 server->client INJECTED client-Message before release
+22:12:22 server->client release
+22:12:22 client->server user-fixes
+22:12:22 client->server user-resolve
+
+The first user-jobs request in the first chain had completed normally. The
+injection marks only that one probe as failed. user-fixes and user-resolve
+still run afterwards, so the failure no longer aborts the chain.
+
+Observed frame
+--------------
+729-dashboard-partial-failure-stale.png shows:
+  - Jobs `1?` in warning colour with "Stale: user-jobs failed. Last good count
+    kept; retrying on the next refresh."
+  - Open files 1, Have 3, Submitted 1 and the other tiles refreshed normally.
+  - "Dashboard partially refreshed: 1 probe(s) failed; affected tiles keep the
+    last good count and retry on the next refresh."
+  - The generic command-error notification carries the injected proxy message;
+    the dashboard banner and the tile marker are the product's own state.
+A separate retry run used the same proxy with `--inject-times 1` and a 5 s
+interval. Its next chain ran user-jobs #3 without the proxy failure; frame
+731-dashboard-retry-recovered.png shows Jobs `1` fresh, no dashboard banner,
+and "Last updated" moving forward. No app restart was involved.
+
+Reproduce
+---------
+python3 proxy.py --listen 19421 --target 19420 \
+  --inject-func user-jobs --inject-at 2 --inject-times 1 --log proxy.log
+FORCECRAFT_GUI_TAB=dashboard FORCECRAFT_GUI_SCREENSHOT=partial.ppm \
+  FORCECRAFT_GUI_SCREENSHOT_DELAY=780 FORCECRAFT_GUI_SCREENSHOT_EXIT=1 \
+  target/debug/forcecraft-gui
