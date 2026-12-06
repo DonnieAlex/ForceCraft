@@ -3,11 +3,11 @@
 This runbook takes an empty ForceCraft server through stream depot creation,
 mainline and child stream setup, workspace association, permissions, backup,
 restore and upgrade checks. It is the operator procedure for the stream plan in
-[`plans/streams-from-start.md`](plans/streams-from-start.md); populate and GUI
-parts that are still in flight are marked `[PENDING]`.
+[`plans/streams-from-start.md`](plans/streams-from-start.md); remaining gaps
+are marked `[PENDING]`.
 
-Status: S7 `[FIXED]` for the CLI and server behavior present in this tree. S4
-populate/import, S5 GUI creation, S6 parity evidence and S8 fresh-server
+Status: S4 populate/import and S7 `[FIXED]` for the CLI and server behavior
+present in this tree. S5 GUI creation, S6 parity evidence and S8 fresh-server
 acceptance remain `[PENDING]`.
 
 Examples use `fcc`, the client in this repository. Every `FCC*` environment
@@ -287,7 +287,7 @@ rules are:
 | Change a workspace owner | `super` |
 | `switch` a workspace to a stream | Owner of the stream workspace, and the stream must exist |
 | Submit revisions | `write` on the target path |
-| Populate a stream `[PENDING]` | Read on the source and `open` on the target |
+| Populate a stream | `read` on the source and `write` on the target |
 
 For initial setup, run depot and stream creation as the super user. The
 `stream -i` check is weaker than the depot check, so do not grant `open` on
@@ -341,13 +341,11 @@ fcc -c proj-dev print //proj/dev/seed.txt
 This creates the first revision in the child stream and leaves the workspace
 associated with `//proj/dev`.
 
-### Populate from existing stream content `[PENDING]`
+### Populate from existing stream content
 
-S4 is still in flight. The server accepts the `populate` command, but its copy
-direction, partial-failure guarantees and final CLI contract are not gated yet.
-Do not use bulk populate on a production stream until S4 lands.
-
-The current server accepts these populate forms:
+Populate branches files from a source path into an empty target in one
+change, without a workspace checkout. The source must already contain the
+files; a child stream is normally filled from its parent.
 
 ```sh
 # Preview only: count the files that would be branched.
@@ -356,19 +354,51 @@ fcc populate -n //proj/main/... //proj/dev/...
 # Positional source and target; this form is unambiguous.
 fcc populate //proj/main/... //proj/dev/...
 
-# Stream form. The current handler treats -S as the source unless -r is
-# supplied; do not rely on its direction until S4 is gated.
-fcc populate -S //proj/dev -P //proj/main
+# Stream form. -S names the stream (the source) and the target is its parent;
+# -r reverses the direction so the parent fills the new child.
+fcc populate -r -S //proj/dev -P //proj/main
 
 # Branch-spec form.
 fcc populate -b <branch-name>
 ```
 
-Other accepted flags in this tree are `-r` (reverse direction for the `-S`
-form), `-f` (include deleted head revisions) and `-m <count>` (limit the number
-of files). Treat the `-S` direction and the exact failure behavior as
-provisional. Test any populate command on a disposable root and verify the
-resulting `files` and `changes` output before using it on a real stream.
+`-r` reverses the stream direction, `-f` keeps deleted source revisions, `-m
+<count>` limits a sparse copy and `-d <text>` sets the change description. The
+command reports the branched file count and the resulting change, or a specific
+error when the source is empty, the target already has files, or the caller
+lacks the required access.
+
+The server builds the whole plan before it commits metadata. It publishes each
+target archive body first; if any body cannot be written, every body published
+for that plan is removed and no file or change record is stored. A concurrent
+writer is re-checked under the write lock with the same all-or-nothing result.
+A failed populate therefore leaves the target stream unchanged rather than
+looking partly complete.
+
+Verify the result before returning the stream to users:
+
+```sh
+fcc files //proj/dev/...
+fcc changes //proj/dev/...
+fcc print //proj/dev/<path>
+```
+
+### Import a local tree
+
+A local directory is imported through the normal workspace flow, not through
+`populate`:
+
+```sh
+# Save or reuse a workspace associated with the target stream.
+cd /srv/work/proj-dev
+cp -a /srv/import/tree/. .
+fcc -c proj-dev add .
+fcc -c proj-dev submit -d "import the existing tree"
+```
+
+The workspace view maps the files to the stream path, and submit stores the
+first revisions in that stream. The same archive-before-metadata rule applies:
+a submit that cannot publish a body fails before reporting success.
 
 ### Stream view imports
 
@@ -598,13 +628,15 @@ teardown command on a production state root.
 | `Path '...' is not under client's root '...'.` | `switch` was run from outside the workspace root. | Run it from the root or a child directory. |
 | `You don't have permission for this operation.` | Missing `super`, `open`, `write` or workspace ownership. | Check `fcc protects` and the user's level on the depot path. |
 | `Depot 'proj' is the location of existing streams; cannot delete until they are removed.` | `depot -d` was attempted while streams remain. | Delete child streams, then the mainline, then the depot, or keep the depot. |
-| `Can't populate target path when files already exist.` `[PENDING]` | Populate target already has files. | Choose an empty target or use `-n` to preview first. Do not delete production revisions to force it. |
-| `Missing/wrong number of arguments.` `[PENDING]` | Populate lacks a source/target, or the stream has no parent. | Supply `-P` explicitly and test with `-n` first. |
+| `Can't populate target path when files already exist.` | Populate target already has files. | Choose an empty target or use `-n` to preview first. Do not delete production revisions to force it. |
+| `No files to populate.` | The source path has no files to branch, after deleted sources are skipped unless `-f` is set. | Check the source path and use `-n` to preview. |
+| `Populate failed; no files were branched.` | An archive body could not be published; the plan rolled back. | Check the server root and file permissions, then retry with `-n` first. No partial change was stored. |
+| `Missing/wrong number of arguments.` | Populate lacks a source/target, or a mainline stream has no parent and `-P` was not supplied. | Supply both paths or `-P` explicitly and test with `-n` first. |
 
 ## 12. Known gaps
 
-- S4 populate/import is not gated. The CLI syntax above is accepted by the
-  current server, but the copy direction and failure behavior may change.
+- S4 populate/import is fixed for the CLI and server paths above. The GUI
+  populate route is S5 and a reference-client parity run remains S6 work.
 - S5 GUI stream creation/editing is still `[PENDING]`. This runbook covers the
   CLI and server configuration only.
 - S6 parity and numbered evidence for the fresh-server flow are still
