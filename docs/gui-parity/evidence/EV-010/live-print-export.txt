@@ -79,6 +79,12 @@ Observed results
        to... is disabled with "The Stream Graph is a diagram, not a table;
        there are no rows or columns to export.", distinguishing an unsupported
        surface from an empty table.
+  Support  gui-tools-export-import.png and custom-tools-roundtrip.txt: the
+       Custom Tools manager exported "Round Trip Tool" to the line-oriented
+       tool file, the tool was deleted (the list showed "No custom tools are
+       defined."), and Import restored the same entry. The Log recorded
+       "Exported 1 custom tool(s)" and "Imported 1 custom tool(s)". The
+       exported file is the same forcecraft.custom-tools/1 format P1-10 uses.
 
 Defect found and fixed
   `center_print_text` padded the text to the full page width before it
@@ -96,8 +102,9 @@ Targeted checks
   FORCECRAFT_PRINT_RENDER_OUT=/tmp/opencode/fc-277/print-render.txt \
     cargo test -p forcecraft-gui print_renderer_paginates_a_large_listing_and_centers_every_page
     -> 1 passed; artifact 432.
-  scripts/check-evidence-index.sh -> run after the master merge; see the PR.
-  ./scripts/check-original-prose.sh -> run after the master merge; see the PR.
+  cargo test -p forcecraft-gui -> 185 passed, 0 failed.
+  scripts/check-evidence-index.sh -> ok: 437 numbered files, contiguous 1..437.
+  ./scripts/check-original-prose.sh -> ok.
 
 Residual
   - PNG and PDF remain explicitly unsupported for the revision graph because
@@ -107,9 +114,9 @@ Residual
     media selection was verified. The GUI passes the title, media and
     orientation arguments and the generated text file; that boundary is
     covered.
-  - Re-importing a custom tool set is part of P1-11's DoD and is covered live
-    by the P1-10 custom-tools run in EV-010 418-427 (merged from master); it
-    was not repeated here.
+  - Re-importing a custom tool set was checked live in this run (support
+    artifact above): export, delete, import restored the same tool. The
+    tool-file writer and parser themselves belong to P1-10.
   - A harness menu misclick during exploration invoked the explicit Open
     Terminal action; the terminal was killed immediately and the print/export
     checks above were repeated through the direct commands. It is not a
