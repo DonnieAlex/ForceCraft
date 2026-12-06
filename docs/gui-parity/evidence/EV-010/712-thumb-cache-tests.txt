@@ -1,0 +1,45 @@
+Thumbnail cache unit tests (issue #201) — 2026-12-06
+
+Commands and results
+  cargo test -p forcecraft-gui
+    test result: ok. 272 passed; 0 failed; 0 ignored; 0 measured;
+    0 filtered out; finished in 1.01s
+
+  cargo test -p forcecraft-gui thumbnail_tests
+    test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured;
+    261 filtered out; finished in 0.00s
+
+Focused tests
+  thumbnail_tests::entry_cap_evicts_the_oldest_and_ties_break_by_key
+    Six entries against a three-entry cap; the plan removes the three oldest
+    and breaks equal access stamps by key, identically on a second call.
+  thumbnail_tests::byte_cap_evicts_until_the_compressed_total_fits
+    Seven 1 MiB entries against a 4 MiB cap; the three oldest are evicted and
+    the remaining total is exactly 4 MiB.
+  thumbnail_tests::pixel_cap_counts_decoded_pixels_not_bytes
+    Five entries with tiny files but four decoded pixels each against a
+    ten-pixel cap; three are evicted, leaving two entries and 8 pixels.
+  thumbnail_tests::cache_hits_refresh_the_eviction_order
+    Viewing the oldest entry makes it the most recent, so the next eviction
+    takes the middle entry; a second hit leaves that order unchanged.
+  thumbnail_tests::visible_entries_are_protected_and_evicted_on_a_later_frame
+    Two entries touched by the current grid frame survive eviction even when
+    the cap is smaller than the visible set; the next frame evicts the
+    deterministic oldest one.
+  thumbnail_tests::a_miss_after_eviction_queues_a_reload_instead_of_a_broken_image
+    After a simulated eviction the same key is a miss, the pending entry keeps
+    its deterministic bytes:// URI with zero pixel/byte charge, and the grid
+    is told to spawn a fresh read instead of painting a stale texture.
+  thumbnail_tests::failed_entries_show_their_reason_until_the_retry_window_elapses
+    A fresh failure keeps its reason; after the five-second retry window the
+    same key becomes a new request.
+  thumbnail_tests::the_shipped_caps_match_the_documented_bounds
+    The compiled caps are 256 entries, 64 MiB and 48,000,000 pixels.
+
+Earlier thumbnail tests kept
+  png_below_the_read_cap_loads_with_its_dimensions
+  oversized_and_unreadable_files_refuse_with_the_reason_the_grid_shows
+  side_and_pixel_caps_refuse_before_decoding
+
+cargo check -p forcecraft-gui
+  Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.48s

@@ -579,9 +579,18 @@ const IMAGE_DIFF_FORMATS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "bmp", "webp
 // count, compressed bytes and decoded pixels so scrolling a large folder can
 // never grow memory without limit. `ui.files.thumbs.max_mb` is the per-file
 // read cap (an additive, cache-affecting preference).
-const THUMB_CACHE_ENTRIES: usize = 256;
-const THUMB_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const THUMB_CACHE_PIXELS: u64 = 48_000_000;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThumbCaps {
+    entries: usize,
+    bytes: usize,
+    pixels: u64,
+}
+
+const THUMB_CAPS: ThumbCaps = ThumbCaps {
+    entries: 256,
+    bytes: 64 * 1024 * 1024,
+    pixels: 48_000_000,
+};
 const THUMB_MAX_INFLIGHT: usize = 4;
 const THUMB_MAX_PIXELS: u64 = 16_000_000;
 const THUMB_MAX_SIDE: u32 = 8_192;
@@ -7871,6 +7880,140 @@ enum ThumbView {
         icon: &'static str,
         reason: Option<String>,
     },
+}
+
+/// Resolved cache state for one row. A miss is deliberately distinct from a
+/// failure: the grid paints "Loading…" and queues a read, so an evicted or
+/// never-seen image is re-rendered instead of showing a broken texture.
+enum ThumbLookup {
+    Hit {
+        uri: String,
+        bytes: Arc<[u8]>,
+        dims: (u32, u32),
+    },
+    Loading,
+    Failed(String),
+    Miss,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ThumbTotals {
+    entries: usize,
+    bytes: usize,
+    pixels: u64,
+}
+
+impl ThumbTotals {
+    fn within(self, caps: ThumbCaps) -> bool {
+        self.entries <= caps.entries && self.bytes <= caps.bytes && self.pixels <= caps.pixels
+    }
+}
+
+fn thumb_cache_totals(cache: &BTreeMap<String, ThumbEntry>) -> ThumbTotals {
+    let mut totals = ThumbTotals::default();
+    for entry in cache.values() {
+        totals.entries += 1;
+        totals.bytes = totals.bytes.saturating_add(entry.byte_len);
+        totals.pixels = totals.pixels.saturating_add(entry.pixels);
+    }
+    totals
+}
+
+/// Deterministic least-recently-used eviction plan. Entries are considered in
+/// `(last_used, key)` order, so two entries touched in the same frame always
+/// evict in the same order regardless of map or hashing internals. The
+/// `protected` stamp names entries touched by the frame that is on screen;
+/// they are skipped so a visible tile keeps its texture. If the caps cannot be
+/// met without those visible entries the plan stops and the caller retries on
+/// a later frame instead of thrashing the grid.
+fn thumb_eviction_order(
+    cache: &BTreeMap<String, ThumbEntry>,
+    caps: ThumbCaps,
+    protected: Option<u64>,
+) -> Vec<String> {
+    let mut totals = thumb_cache_totals(cache);
+    if totals.within(caps) {
+        return Vec::new();
+    }
+    let mut order: Vec<(&String, u64)> = cache
+        .iter()
+        .map(|(key, entry)| (key, entry.last_used))
+        .collect();
+    order.sort_by(|left, right| {
+        left.1
+            .cmp(&right.1)
+            .then_with(|| left.0.as_bytes().cmp(right.0.as_bytes()))
+    });
+    let mut evicted = Vec::new();
+    for (key, last_used) in order {
+        if totals.within(caps) {
+            break;
+        }
+        if Some(last_used) == protected {
+            continue;
+        }
+        let entry = &cache[key];
+        totals.entries -= 1;
+        totals.bytes = totals.bytes.saturating_sub(entry.byte_len);
+        totals.pixels = totals.pixels.saturating_sub(entry.pixels);
+        evicted.push(key.clone());
+    }
+    evicted
+}
+
+/// One cache probe: a hit refreshes the LRU stamp, a miss inserts a pending
+/// entry and lets the caller queue the worker read. Failed entries return
+/// their reason until the retry window elapses, then become a miss again.
+fn thumb_cache_lookup(
+    cache: &mut BTreeMap<String, ThumbEntry>,
+    key: &str,
+    tick: u64,
+    now: Instant,
+) -> ThumbLookup {
+    if let Some(entry) = cache.get_mut(key) {
+        entry.last_used = tick;
+        match &entry.state {
+            ThumbState::Ready { bytes, dims } => {
+                return ThumbLookup::Hit {
+                    uri: entry.uri.clone(),
+                    bytes: Arc::clone(bytes),
+                    dims: *dims,
+                };
+            }
+            ThumbState::Pending => {
+                return if entry.spawned {
+                    ThumbLookup::Loading
+                } else {
+                    ThumbLookup::Miss
+                };
+            }
+            ThumbState::Failed(reason) => {
+                if now.saturating_duration_since(entry.checked) > THUMB_RETRY_AFTER {
+                    entry.state = ThumbState::Pending;
+                    entry.spawned = false;
+                    entry.byte_len = 0;
+                    entry.pixels = 0;
+                    return ThumbLookup::Miss;
+                }
+                return ThumbLookup::Failed(reason.clone());
+            }
+        }
+    }
+    cache.insert(
+        key.to_string(),
+        ThumbEntry {
+            uri: thumb_uri(key),
+            state: ThumbState::Pending,
+            pixels: 0,
+            byte_len: 0,
+            last_used: tick,
+            spawned: false,
+            nonce: 0,
+            requested: now,
+            checked: now,
+        },
+    );
+    ThumbLookup::Miss
 }
 
 fn thumb_uri(key: &str) -> String {
@@ -42648,8 +42791,9 @@ impl App {
         self.prune_thumbnail_cache();
     }
 
-    /// Enforce the entry/byte/pixel caps with LRU eviction. Evicted textures
-    /// are forgotten so the decoded image does not stay resident in the loader.
+    /// Enforce the entry/byte/pixel caps with deterministic LRU eviction.
+    /// Evicted textures are forgotten so the decoded image does not stay
+    /// resident in the loader.
     fn prune_thumbnail_cache(&mut self) {
         // While the grid is on screen, entries touched by the latest draw are
         // never evicted: they are visible cells, and forgetting their textures
@@ -42661,32 +42805,7 @@ impl App {
         } else {
             None
         };
-        loop {
-            let entries = self.thumb_cache.len();
-            let mut bytes = 0usize;
-            let mut pixels = 0u64;
-            for entry in self.thumb_cache.values() {
-                bytes += entry.byte_len;
-                pixels += entry.pixels;
-            }
-            if entries <= THUMB_CACHE_ENTRIES
-                && bytes <= THUMB_CACHE_BYTES
-                && pixels <= THUMB_CACHE_PIXELS
-            {
-                break;
-            }
-            let Some(key) = self
-                .thumb_cache
-                .iter()
-                .filter(|(_, entry)| Some(entry.last_used) != protected)
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone())
-            else {
-                // Everything left was touched by the current frame (the grid
-                // is larger than the cache cap); defer eviction rather than
-                // thrash textures that are on screen.
-                break;
-            };
+        for key in thumb_eviction_order(&self.thumb_cache, THUMB_CAPS, protected) {
             if let Some(entry) = self.thumb_cache.remove(&key) {
                 if matches!(&entry.state, ThumbState::Ready { .. }) {
                     self.ctx.forget_image(&entry.uri);
@@ -42755,57 +42874,21 @@ impl App {
             .unwrap_or(0);
         let key = format!("{local}|{rev}|{}|{}|{}", stamp.0, stamp.1, stamp.2);
         let tick = self.thumb_tick;
-        let spawn;
-        {
-            if let Some(entry) = self.thumb_cache.get_mut(&key) {
-                entry.last_used = tick;
-                if matches!(&entry.state, ThumbState::Failed(_)) {
-                    if entry.checked.elapsed() > THUMB_RETRY_AFTER {
-                        entry.state = ThumbState::Pending;
-                        entry.spawned = false;
-                        entry.byte_len = 0;
-                        entry.pixels = 0;
-                        spawn = true;
-                    } else {
-                        let reason = match &entry.state {
-                            ThumbState::Failed(reason) => reason.clone(),
-                            _ => String::new(),
-                        };
-                        return ThumbView::Icon {
-                            icon,
-                            reason: Some(reason),
-                        };
-                    }
-                } else if let ThumbState::Ready { bytes, dims } = &entry.state {
-                    return ThumbView::Image {
-                        uri: entry.uri.clone(),
-                        bytes: Arc::clone(bytes),
-                        dims: *dims,
-                    };
-                } else if entry.spawned {
-                    return ThumbView::Loading;
-                } else {
-                    spawn = true;
-                }
-            } else {
-                self.thumb_cache.insert(
-                    key.clone(),
-                    ThumbEntry {
-                        uri: thumb_uri(&key),
-                        state: ThumbState::Pending,
-                        pixels: 0,
-                        byte_len: 0,
-                        last_used: tick,
-                        spawned: false,
-                        nonce: 0,
-                        requested: Instant::now(),
-                        checked: Instant::now(),
-                    },
-                );
-                spawn = true;
+        let now = Instant::now();
+        match thumb_cache_lookup(&mut self.thumb_cache, &key, tick, now) {
+            ThumbLookup::Hit { uri, bytes, dims } => {
+                return ThumbView::Image { uri, bytes, dims };
             }
+            ThumbLookup::Loading => return ThumbView::Loading,
+            ThumbLookup::Failed(reason) => {
+                return ThumbView::Icon {
+                    icon,
+                    reason: Some(reason),
+                };
+            }
+            ThumbLookup::Miss => {}
         }
-        if spawn && self.thumb_inflight.len() < THUMB_MAX_INFLIGHT {
+        if self.thumb_inflight.len() < THUMB_MAX_INFLIGHT {
             self.spawn_thumbnail(&key, &local);
         }
         ThumbView::Loading
@@ -42845,6 +42928,38 @@ impl App {
             );
             return;
         }
+        // Live accounting for the bounded cache. The totals are computed after
+        // the frame's eviction pass, so the line shows the enforced entry,
+        // byte and pixel usage next to their documented caps.
+        let totals = thumb_cache_totals(&self.thumb_cache);
+        let stats_height = 18.0;
+        let stats_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), stats_height));
+        ui.painter().text(
+            Pos2::new(stats_rect.left() + 6.0, stats_rect.center().y),
+            Align2::LEFT_CENTER,
+            format!(
+                "Thumbnail cache: {} / {} entries · {:.1} / {} MiB · {:.1} / {} MP",
+                totals.entries,
+                THUMB_CAPS.entries,
+                totals.bytes as f64 / (1024.0 * 1024.0),
+                THUMB_CAPS.bytes / (1024 * 1024),
+                totals.pixels as f64 / 1_000_000.0,
+                THUMB_CAPS.pixels / 1_000_000,
+            ),
+            FontId::proportional(10.5),
+            theme_text_dim(),
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(stats_rect.left(), stats_rect.bottom() - 0.5),
+                Pos2::new(stats_rect.right(), stats_rect.bottom() - 0.5),
+            ],
+            Stroke::new(1.0_f32, theme_hairline()),
+        );
+        let rect = Rect::from_min_max(
+            Pos2::new(rect.left(), stats_rect.bottom()),
+            rect.right_bottom(),
+        );
         let columns = self.columns_for(tab);
         let visible = self.visible_columns(tab, &columns);
         let name_column = columns
@@ -76498,9 +76613,16 @@ mod preview_limit_tests {
 
 #[cfg(test)]
 mod thumbnail_tests {
-    use super::{read_thumbnail_png, THUMB_MAX_PIXELS, THUMB_MAX_SIDE};
+    use super::{
+        read_thumbnail_png, thumb_cache_lookup, thumb_cache_totals, thumb_eviction_order,
+        ThumbCaps, ThumbEntry, ThumbLookup, ThumbState, THUMB_CAPS, THUMB_MAX_PIXELS,
+        THUMB_MAX_SIDE, THUMB_RETRY_AFTER,
+    };
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
 
     /// A valid, metadata-free 1x1 RGB PNG.
     const ONE_PIXEL_PNG: &[u8] = &[
@@ -76606,6 +76728,248 @@ mod thumbnail_tests {
             "{reason}"
         );
         assert!(reason.contains("megapixels"), "{reason}");
+    }
+
+    fn ready_entry(uri: &str, last_used: u64, byte_len: usize, pixels: u64) -> ThumbEntry {
+        let bytes: Arc<[u8]> = Arc::from(Vec::<u8>::new());
+        ThumbEntry {
+            uri: uri.to_string(),
+            state: ThumbState::Ready { bytes, dims: (1, 1) },
+            pixels,
+            byte_len,
+            last_used,
+            spawned: true,
+            nonce: 0,
+            requested: Instant::now(),
+            checked: Instant::now(),
+        }
+    }
+
+    fn cache_with(entries: &[(&str, u64, usize, u64)]) -> BTreeMap<String, ThumbEntry> {
+        entries
+            .iter()
+            .map(|(uri, last_used, bytes, pixels)| {
+                (
+                    uri.to_string(),
+                    ready_entry(uri, *last_used, *bytes, *pixels),
+                )
+            })
+            .collect()
+    }
+
+    fn apply(cache: &mut BTreeMap<String, ThumbEntry>, keys: &[String]) {
+        for key in keys {
+            cache.remove(key);
+        }
+    }
+
+    fn wide_caps() -> ThumbCaps {
+        ThumbCaps {
+            entries: usize::MAX,
+            bytes: usize::MAX,
+            pixels: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn entry_cap_evicts_the_oldest_and_ties_break_by_key() {
+        let caps = ThumbCaps {
+            entries: 3,
+            ..wide_caps()
+        };
+        // k0..k3 by age, then two entries with the same stamp. The key order
+        // makes the tied pair deterministic (k4 before k5, not map order).
+        let mut cache = cache_with(&[
+            ("k0", 0, 1, 1),
+            ("k1", 1, 1, 1),
+            ("k2", 2, 1, 1),
+            ("k3", 3, 1, 1),
+            ("k4", 4, 1, 1),
+            ("k5", 4, 1, 1),
+        ]);
+        let plan = thumb_eviction_order(&cache, caps, None);
+        assert_eq!(plan, vec!["k0", "k1", "k2"]);
+        assert_eq!(
+            plan,
+            thumb_eviction_order(&cache, caps, None),
+            "the plan is stable across calls"
+        );
+        apply(&mut cache, &plan);
+        let totals = thumb_cache_totals(&cache);
+        assert!(totals.within(caps), "{totals:?}");
+        assert_eq!(totals.entries, 3);
+        assert_eq!(cache.keys().cloned().collect::<Vec<_>>(), vec!["k3", "k4", "k5"]);
+    }
+
+    #[test]
+    fn byte_cap_evicts_until_the_compressed_total_fits() {
+        let caps = ThumbCaps {
+            bytes: 4 * 1024 * 1024,
+            ..wide_caps()
+        };
+        let mut cache = cache_with(&[
+            ("k0", 0, 1024 * 1024, 1),
+            ("k1", 1, 1024 * 1024, 1),
+            ("k2", 2, 1024 * 1024, 1),
+            ("k3", 3, 1024 * 1024, 1),
+            ("k4", 4, 1024 * 1024, 1),
+            ("k5", 5, 1024 * 1024, 1),
+            ("k6", 6, 1024 * 1024, 1),
+        ]);
+        let plan = thumb_eviction_order(&cache, caps, None);
+        assert_eq!(plan, vec!["k0", "k1", "k2"]);
+        apply(&mut cache, &plan);
+        let totals = thumb_cache_totals(&cache);
+        assert!(totals.within(caps), "{totals:?}");
+        assert_eq!(totals.bytes, 4 * 1024 * 1024);
+        assert_eq!(totals.entries, 4);
+    }
+
+    #[test]
+    fn pixel_cap_counts_decoded_pixels_not_bytes() {
+        let caps = ThumbCaps {
+            pixels: 10,
+            ..wide_caps()
+        };
+        // Small files with large decoded sizes: only the pixel total matters.
+        let mut cache = cache_with(&[
+            ("k0", 0, 8, 4),
+            ("k1", 1, 8, 4),
+            ("k2", 2, 8, 4),
+            ("k3", 3, 8, 4),
+            ("k4", 4, 8, 4),
+        ]);
+        let plan = thumb_eviction_order(&cache, caps, None);
+        assert_eq!(plan, vec!["k0", "k1", "k2"]);
+        apply(&mut cache, &plan);
+        let totals = thumb_cache_totals(&cache);
+        assert!(totals.within(caps), "{totals:?}");
+        assert_eq!(totals.pixels, 8);
+    }
+
+    #[test]
+    fn cache_hits_refresh_the_eviction_order() {
+        let caps = ThumbCaps {
+            entries: 2,
+            ..wide_caps()
+        };
+        let mut cache = cache_with(&[("k0", 0, 1, 1), ("k1", 1, 1, 1), ("k2", 2, 1, 1)]);
+        // Viewing k0 makes it the most recent entry, so the next eviction must
+        // take k1 even though k0 was the oldest originally.
+        let lookup = thumb_cache_lookup(&mut cache, "k0", 3, Instant::now());
+        assert!(matches!(lookup, ThumbLookup::Hit { .. }));
+        assert_eq!(cache["k0"].last_used, 3);
+        assert_eq!(thumb_eviction_order(&cache, caps, None), vec!["k1"]);
+
+        // A second hit on k0 must not disturb the order of the others.
+        let lookup = thumb_cache_lookup(&mut cache, "k0", 4, Instant::now());
+        assert!(matches!(lookup, ThumbLookup::Hit { .. }));
+        assert_eq!(thumb_eviction_order(&cache, caps, None), vec!["k1"]);
+    }
+
+    #[test]
+    fn visible_entries_are_protected_and_evicted_on_a_later_frame() {
+        let caps = ThumbCaps {
+            entries: 1,
+            ..wide_caps()
+        };
+        let cache = cache_with(&[("a", 7, 1, 1), ("b", 7, 1, 1)]);
+        assert!(
+            thumb_eviction_order(&cache, caps, Some(7)).is_empty(),
+            "a visible tile is never forgotten mid-frame, even over the cap"
+        );
+        assert_eq!(
+            thumb_eviction_order(&cache, caps, None),
+            vec!["a"],
+            "on a later frame the oldest unprotected entry goes"
+        );
+    }
+
+    #[test]
+    fn a_miss_after_eviction_queues_a_reload_instead_of_a_broken_image() {
+        let now = Instant::now();
+        let mut cache = BTreeMap::new();
+        cache.insert(
+            "key".to_string(),
+            ready_entry(&super::thumb_uri("key"), 0, 10, 4),
+        );
+        let first = thumb_cache_lookup(&mut cache, "key", 1, now);
+        let thumb_uri = match &first {
+            ThumbLookup::Hit { uri, .. } => uri.clone(),
+            _ => panic!("the ready entry must hit"),
+        };
+
+        // Simulate the eviction pass removing the entry and its texture.
+        cache.clear();
+        let miss = thumb_cache_lookup(&mut cache, "key", 2, now);
+        assert!(
+            matches!(miss, ThumbLookup::Miss),
+            "a miss must ask the grid to queue a fresh read"
+        );
+        let entry = &cache["key"];
+        assert!(matches!(entry.state, ThumbState::Pending));
+        assert!(!entry.spawned);
+        assert_eq!(entry.uri, thumb_uri, "the deterministic URI is reused");
+        assert_eq!((entry.byte_len, entry.pixels), (0, 0));
+        assert!(
+            matches!(
+                thumb_cache_lookup(&mut cache, "key", 3, now),
+                ThumbLookup::Miss
+            ),
+            "an unspawned pending entry asks again until a worker claims it"
+        );
+        cache.get_mut("key").expect("entry").spawned = true;
+        assert!(matches!(
+            thumb_cache_lookup(&mut cache, "key", 4, now),
+            ThumbLookup::Loading
+        ));
+    }
+
+    #[test]
+    fn failed_entries_show_their_reason_until_the_retry_window_elapses() {
+        let now = Instant::now();
+        let mut cache = BTreeMap::new();
+        cache.insert(
+            "key".to_string(),
+            ThumbEntry {
+                uri: "bytes://forcecraft-thumb/key.png".to_string(),
+                state: ThumbState::Failed("the PNG header could not be read".to_string()),
+                pixels: 0,
+                byte_len: 0,
+                last_used: 0,
+                spawned: false,
+                nonce: 0,
+                requested: now,
+                checked: now,
+            },
+        );
+        match thumb_cache_lookup(&mut cache, "key", 1, now) {
+            ThumbLookup::Failed(reason) => {
+                assert_eq!(reason, "the PNG header could not be read")
+            }
+            _ => panic!("a fresh failure must keep its reason"),
+        }
+
+        cache.get_mut("key").expect("entry").checked =
+            now - THUMB_RETRY_AFTER - std::time::Duration::from_millis(1);
+        assert!(
+            matches!(
+                thumb_cache_lookup(&mut cache, "key", 2, now),
+                ThumbLookup::Miss
+            ),
+            "after the retry window the failure becomes a new request"
+        );
+        assert!(matches!(
+            cache["key"].state,
+            ThumbState::Pending
+        ));
+    }
+
+    #[test]
+    fn the_shipped_caps_match_the_documented_bounds() {
+        assert_eq!(THUMB_CAPS.entries, 256);
+        assert_eq!(THUMB_CAPS.bytes, 64 * 1024 * 1024);
+        assert_eq!(THUMB_CAPS.pixels, 48_000_000);
     }
 }
 

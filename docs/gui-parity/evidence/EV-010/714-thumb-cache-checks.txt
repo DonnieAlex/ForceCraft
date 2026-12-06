@@ -1,0 +1,22 @@
+Thumbnail cache checks (issue #201) — 2026-12-06
+
+cargo test -p forcecraft-gui
+  test result: ok. 272 passed; 0 failed; 0 ignored; 0 measured;
+  0 filtered out; finished in 1.01s
+
+cargo test -p forcecraft-gui thumbnail_tests
+  test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured;
+  261 filtered out; finished in 0.00s
+
+cargo check -p forcecraft-gui
+  Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.48s
+
+./scripts/check-original-prose.sh
+  original-prose: ok
+  exit status 0
+
+./scripts/check-evidence-index.sh
+  evidence-index: ok: 715 numbered files, contiguous 1..715, all indexed
+  exit status 0
+
+No parity or CI run was made; the round gate owns that step.

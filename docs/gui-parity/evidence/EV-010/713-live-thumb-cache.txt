@@ -1,0 +1,101 @@
+GUI thumbnail cache eviction live check (issue #201) — 2026-12-06
+
+Task
+  Verify the Files thumbnail cache enforces its entry, compressed-byte and
+  decoded-pixel caps with deterministic least-recently-used eviction while
+  scrolling a 600-row listing, that the accounting line reports the enforced
+  totals, that a cache miss paints the "Loading…" placeholder instead of a
+  broken image, and that repeated full passes do not grow memory without
+  bound.
+
+Build and environment
+  Branch: issue/201-thumb-cache from origin/master f1edd5c.
+  GUI: target/debug/forcecraft-gui, SHA-256
+       8ecde4855b248e292eba72fd390e74c0d81d95fc1b7524944bca26a44f77e79e.
+  Server: target/debug/forcecraft, SHA-256
+       a958bd79c65e389fea396d1696b89c8f664223c2828b7399c886e3e0d9aa721f,
+       FORCECRAFT_PORT=19601, FORCECRAFT_BIND=127.0.0.1,
+       FORCECRAFT_ROOT=/tmp/opencode/fc-201/root, FORCECRAFT_SUPERUSER=accept.
+  Client: target/debug/fcc, SHA-256
+       2cddb18aa9a4baf318db163cf54106e8f6b09c95af017f182245f960393f64aa.
+  Workspace: accept-ws, user accept, root /tmp/opencode/fc-201/ws,
+       view //depot/... //accept-ws/...
+  Display: private nested kwin_wayland virtual framebuffer 1600x1000 with
+       Xwayland :2; the GUI ran as an X11 client.
+  Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET under
+       /tmp/opencode/fc-201; ui.files.view=thumb80, ui.files.thumbs.max_mb=8,
+       ui.refresh.interval=0, 1600x977 window.
+  The server and workspace are disposable; no system service was created.
+
+Seed
+  Change 3 "Thumbnail cache seed" added two folders:
+    //depot/many/img001.png..img300.png
+      300 copies of a 500x500 gradient PNG, 250,000 decoded pixels each;
+      the folder totals 75,000,000 decoded pixels, above the 48,000,000 cap.
+    //depot/many-small/tiny001.png..tiny300.png
+      300 copies of a 1x1 PNG, one decoded pixel each, so an entry-only
+      pressure case can be reached without the pixel cap.
+  The workspace was synced, so every row had a have revision and a local
+  file. The Files view listed all 600 rows; no demo rows were used.
+
+Method
+  XTest wheel events scrolled the grid (button 5 down, button 4 up) in batches
+  of 120 and 160, with two-second rests before each RSS sample. The cache
+  counter was read from the accounting line at the top of the grid. Frames
+  came from ImageMagick `import -window <id> -silent`; the window was not
+  recreated or edited. Six complete down/up cycles followed the first pass.
+
+Observed results
+  706  Initial Thumbnails 80 frame over the 600-row listing: img001..img021
+       visible, cache counter "35 / 256 entries · 0.1 / 64 MiB · 8.8 / 48 MP".
+       Only the visible rows had requested reads; the rest of the listing had
+       no cache entries, so loading remains lazy.
+  707  After the first pass reached the 1x1 files near the end of the listing
+       (tiny282..tiny300 visible): "256 / 256 entries · 0.1 / 64 MiB ·
+       0.0 / 48 MP". The entry cap stopped the cache at 256 exactly; the
+       older 500x500 entries were evicted as the small tiles arrived.
+  708  At a pixel-heavy position (img239..img259): "244 / 256 entries ·
+       0.4 / 64 MiB · 48.0 / 48 MP". The decoded-pixel cap is enforced at
+       exactly 48.0 MP; 244 entries fit because each 500x500 image charges
+       250,000 pixels. 715 is an enlarged crop of the same line.
+  709  After three complete down/up cycles at the same 1x1 position:
+       "256 / 256 entries · 0.1 / 64 MiB · 0.0 / 48 MP", the same state as
+       707. No additional entries accumulated across passes.
+  710  A rapid 25-notch scroll captured the same frame in which new cells were
+       queued: the bottom row shows "Loading…" on img036..img042, with
+       "256 / 256 entries · 0.2 / 64 MiB · 21.8 / 48 MP". A cache miss paints
+       the placeholder and re-requests the image; no broken or stale texture
+       appeared.
+  711  Six cycles of RSS samples next to the counters. The 500x500 position
+       held 372,776-380,584 kB without monotonic growth; the 1x1 position
+       settled at 303,560-303,564 kB after cycle 2. The 312,240 kB starting
+       process is the baseline. The mid-position swings with four worker
+       reads in flight (391,284-421,572 kB) but stays below the same ceiling.
+  715  Enlarged accounting line from 708: "Thumbnail cache: 244 / 256
+       entries · 0.4 / 64 MiB · 48.0 / 48 MP".
+
+Cache behavior verified
+  - Deterministic order: eviction walks entries in (last_used, key) order, so
+    equal stamps never depend on map internals.
+  - Entry cap: 256 entries are never exceeded once the visible set fits,
+    as 707 and 709 show at exactly 256 / 256.
+  - Byte cap: compressed bytes are charged as the worker returns each file;
+    the unit test removes the oldest entries until the total fits.
+  - Pixel cap: decoded width x height is charged before the texture is
+    handed to the loader; 708 shows exactly 48.0 / 48 MP.
+  - Cache hit ordering: a drawn tile updates its access stamp, so scrolled
+    away and back tiles survive while untouched older entries go first.
+  - Miss path: an evicted, failed-again or never-seen key inserts a pending
+    entry, charges zero bytes and pixels, and paints "Loading…" until the
+    worker returns (710).
+  - The visible frame is protected: entries touched by the frame on screen
+    are not forgotten, which avoids reloading the same cells every frame.
+
+Residual
+  Only X11/Xwayland was exercised; compositor scaling and high-DPI texture
+  sizing were not checked. The byte cap was exercised by the unit test and by
+  the live compressed-byte total staying under the cap; no 64 MiB folder of
+  PNGs was scrolled because that would dominate the run without changing the
+  eviction path. JPG/GIF/BMP/WebP still report their format instead of
+  decoding (PNG-only loader), unchanged by this task. The accounting line is
+  presentation-only and is not written to the log or settings.
