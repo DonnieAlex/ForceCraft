@@ -8,7 +8,9 @@
 - `install-server-windows.ps1` performs the equivalent Windows installation and
   creates a native `ForceCraft` service. Run it from an elevated PowerShell;
   use `-WhatIf` to preview. `install-server-windows.cmd` is a double-click /
-  elevated-prompt wrapper.
+  elevated-prompt wrapper. Windows is unsupported build groundwork, not a
+  published target; the operator-run smoke checklist is
+  [`docs/windows-service-smoke.md`](../docs/windows-service-smoke.md).
 
 Only one server process should own a given state directory.
 

@@ -18,6 +18,8 @@ gaps so a launcher is not promised something the client cannot do.
 
 The server guide states the same support boundary for service installation:
 [`Server/INSTALLATION_INSTRUCTIONS.md`](../Server/INSTALLATION_INSTRUCTIONS.md).
+The operator-run Windows service smoke checklist, with its current
+`[PENDING]` live status, is [`windows-service-smoke.md`](windows-service-smoke.md).
 Release packaging and the notice set are described in
 [`docs/release-clean-room.md`](release-clean-room.md).
 
