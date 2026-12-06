@@ -1456,6 +1456,34 @@ signal it painted the documented Dark fallback.
 | [`597-gui-theme-relaunch-light.png`](597-gui-theme-relaunch-light.png) | P2-7 | After the live Light choice was persisted and the window closed, a relaunch with no theme override starts light. |
 | [`live-gui-theme.txt`](live-gui-theme.txt) | P2-7 | Environment, build commit, live click sequence, settings excerpt, frames, checks, focused tests and [PENDING] icon/font/count residual. |
 
+## Theme palette live re-verification — main views, dialogs, details, diff/TLV (issue #290, 2026-12-06)
+
+A fresh disposable loopback server on 127.0.0.1:19641 held a three-revision
+`//depot/src/main.rs`, a pending workspace edit in `src/lib.rs` and a pending
+`docs/notes.txt` add. The GUI ran from this worktree on a private nested
+kwin_wayland Xwayland display at 1600x1000 with isolated settings and socket.
+Dark and Light were captured on the same live state; a single process then
+painted Dark, Light and System without a restart, and a relaunch from the
+persisted Light choice started light. The nested compositor dropped XTest
+pointer/keyboard events, so the live step invoked the combo handler's own
+`apply_theme` call under gdb (the same call a click makes); the prior 588-597
+run records real combo clicks. Icon scaling, the app/content/log font pickers
+and the detail-tab item-count toggle are still inert and keep P2-7 partial.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`676-gui-theme-dark-main.png`](676-gui-theme-dark-main.png) | P2-7 | Dark Files view with the depot tree, live rows, active tab, details strip and log strip; tree/folder selection and focus remain distinguishable. |
+| [`677-gui-theme-light-main.png`](677-gui-theme-light-main.png) | P2-7 | The same Files view in Light: pale panes, dark ink, dark-tinted monochrome icons and readable rows; text/selection contrast measures about 12:1. |
+| [`678-gui-theme-dark-details.png`](678-gui-theme-dark-details.png) | P2-7 | Dark file details for `//depot/src/lib.rs` after a depot folder selection: workspace/depot paths, revision, date, size, type and filetype. |
+| [`679-gui-theme-light-details.png`](679-gui-theme-light-details.png) | P2-7 | The same details pane in Light; labels, values and the Details tab accent stay readable on the pale panel. |
+| [`680-gui-theme-dark-dialog.png`](680-gui-theme-dark-dialog.png) | P2-7 | Display preferences in Dark: Application color scheme = Dark, icon-scale row, item-count checkbox, disabled language/charset fields and dialog buttons. |
+| [`681-gui-theme-light-dialog.png`](681-gui-theme-light-dialog.png) | P2-7 | The same Display dialog in Light: pale dialog frame, dark labels, readable disabled fields and Light selected. |
+| [`682-gui-theme-dark-diff-tlv.png`](682-gui-theme-dark-diff-tlv.png) | P2-7 | Composite of two raw frames: dark Diff with +5/-1 add/remove accents, then dark Time-lapse View with age-tinted line numbers and legend. |
+| [`683-gui-theme-light-diff-tlv.png`](683-gui-theme-light-diff-tlv.png) | P2-7 | The same Diff and Time-lapse View in Light: darkened add/remove ink, pale green/red chunk backgrounds and visibly darkened TLV age accents. |
+| [`684-gui-theme-live-switch.png`](684-gui-theme-live-switch.png) | P2-7 | Composite of four raw frames from one process: Dark, Light, System with prefer-light and System with prefer-dark; the combo follows Dark/Light/System/System without a restart. |
+| [`685-live-gui-theme.txt`](685-live-gui-theme.txt) | P2-7 | Environment, build hashes, one-process switch, gsettings detection, relaunch and settings excerpt, per-view observations, checks and the `[PENDING]` icon/font/item-count residual. |
+| [`fonts-page-inert.png`](fonts-page-inert.png) | P2-7 | Supporting frame: Fonts page with static family/style/size combos and the "next time you start" note; no app/content/log font is applied. |
+
 ## Stream workspace defaults — live CLI check (2026-12-06)
 
 A disposable loopback server created a `stream` depot at `//streams/1` and the
