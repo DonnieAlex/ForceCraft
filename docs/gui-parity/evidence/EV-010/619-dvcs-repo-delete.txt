@@ -1,0 +1,18 @@
+ForceCraft repository surface — delete and final listing (issue #303)
+Date: 2026-12-06
+Branch: issue/303-dvcs-surface at dfaf7bc38cb738f2aed38b24e69aee258217705a
+Client: target/debug/fcc SHA-256
+  b9e4a7eddfb0e275ece145b8659f664d205738ee9f1aa4c09d1bb841b0041401
+Server: target/debug/forcecraft SHA-256
+  5e63c6eded5d14c317706a9df2e647ea712030784490760324e37118b9720095
+
+The same super-user delete path that record 615 created is exercised against
+the disposable record. The second listing is empty, so the delete is
+server-visible rather than a local filter.
+
+$ fcc repo -d //depot/repo/live303
+Repo //depot/repo/live303 deleted.
+[exit 0]
+
+$ fcc repos
+[exit 0]

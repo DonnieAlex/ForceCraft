@@ -1,0 +1,70 @@
+ForceCraft repository surface — help and checks (issue #303)
+Date: 2026-12-06
+Branch: issue/303-dvcs-surface at dfaf7bc38cb738f2aed38b24e69aee258217705a
+Target dir: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+
+The help topics name the supported repository commands and the reason each
+unavailable transfer command is refused. The push note distinguishes replica
+replication from a Git repository push.
+
+$ fcc help repo
+usage: fcc [global options] repo [options] [arguments]
+
+Wire command: user-repo
+
+Read, save or delete a repository specification. `-o` prints one, `-i` reads a form from stdin and `-d` deletes; saving or deleting requires a super user. A saved repository is a bare Git repository on the server.
+Run `fcc help` for global options and the command list.
+[exit 0]
+
+$ fcc help clone
+usage: fcc [global options] clone [arguments]
+
+clone is not supported: the server exposes repository administration and read-only graph queries, and no command copies a repository and its history into a workspace.
+
+Supported repository commands: repo, repos, graph.
+[exit 0]
+
+$ fcc help fetch
+usage: fcc [global options] fetch [arguments]
+
+fetch is not supported: the server has no Git fetch service, so there is no remote connection, ref negotiation or object transfer to run.
+
+Supported repository commands: repo, repos, graph.
+[exit 0]
+
+$ fcc help push
+usage: fcc [global options] push [options] [arguments]
+
+Wire command: user-push
+
+Replicate ForceCraft server state to an edge server configured with FORCECRAFT_EDGE; requires a super user. This is not a Git repository push and does not send graph commits.
+Run `fcc help` for global options and the command list.
+[exit 0]
+
+$ fcc help | sed -n "/repository (DVCS)/,/^$/p"
+repository (DVCS) commands:
+  repo [-o|-i|-d]       read, save or delete a repository specification
+  repos [-e PATTERN]    list repositories
+  graph <subcommand>    read graph history or content; -n names the repo
+  init, clone, fetch    unavailable here; each command states why
+  push, pull            replica replication, not Git push/pull
+
+$ cargo test -p forcecraft-client
+running 95 tests
+test result: ok. 95 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.53s
+running 24 tests
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+$ cargo check -p forcecraft-client
+    Checking forcecraft-client v0.1.0 (/home/alessio/OpenCodeProjects/p4d/fc-wt-303/Client)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.08s
+
+$ ./scripts/check-original-prose.sh
+original-prose: ok
+
+$ ./scripts/check-evidence-index.sh
+evidence-index: ok: 620 numbered files, contiguous 1..620, all indexed

@@ -329,8 +329,13 @@ Server-supplied paths are checked before writing: relative paths and paths with
 - **Reconcile scan.** Hidden files and symbolic links are skipped; there is no
   `.p4ignore` pattern support yet, so build artifacts under visible directories
   are reported as untracked.
-- Replication commands (`pull`, `push`, `fetch`) assume the server side has
-  been configured with `FORCECRAFT_REPL_SECRET` and peer addresses.
+- Replica replication (`pull`, `push`) assumes the server side has been
+  configured with `FORCECRAFT_REPL_SECRET` and peer addresses. It moves
+  ForceCraft server state, not Git commits. `fetch`, `clone` and `init` are not
+  available: the server exposes no transfer service, and the client refuses
+  them before connecting. Repository administration (`repo`, `repos`) and
+  read-only graph queries are the supported DVCS subset; see
+  [`../docs/dvcs-surface.md`](../docs/dvcs-surface.md).
 
 ## License
 

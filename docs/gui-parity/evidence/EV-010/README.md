@@ -5,11 +5,12 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 614 numbered records, contiguous 1–614, and every
+Index status (2026-12-06): 620 numbered records, contiguous 1–620, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
-added the stream populate/import records 610–614.
+added the stream populate/import records 610–614; issue #303 added the
+repository/DVCS command-surface records 615–620.
 
 ## Environment
 
@@ -1531,3 +1532,24 @@ because `print` also matches the same basename in another stream; the branch
 revision and archive body are the evidence for the populated child. The
 conflict path was exercised with a real target file rather than a synthetic
 failure, and the archive-write rollback is covered by a unit test.
+
+## Repository and DVCS command surface — live CLI check (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:18504 started on an empty root with
+`FORCECRAFT_SUPERUSER=accept`. The super-user account created, read, listed and
+deleted a repository specification through the supported `user-repo` and
+`user-repos` commands. Graph log and rev-list were queried against the new bare
+repository and against a missing name, so the read path and its server errors
+are both shown. `fetch`, `clone` and `init` were refused locally with reasons
+before any connection; the missing-remote and supplied-remote fetch forms are
+recorded separately. The GUI has no transfer dialog, and its Repos details pane
+states that only repo specs are supported.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`615-dvcs-repo-create-and-list.txt`](615-dvcs-repo-create-and-list.txt) | #303 | `repo -i` saved `//depot/repo/live303`; `repos` listed it and `repo -o` returned the stored form. |
+| [`616-dvcs-graph-read.txt`](616-dvcs-graph-read.txt) | #303 | `graph log`/`rev-list` reported the missing default ref on the new repo, and a missing repo returned `Repo ... doesn't exist.` |
+| [`617-dvcs-transfer-refusals.txt`](617-dvcs-transfer-refusals.txt) | #303 | `fetch` with and without a remote, `clone` and `init` failed locally with exit 1 and created no workspace or record. |
+| [`618-dvcs-invalid-repo.txt`](618-dvcs-invalid-repo.txt) | #303 | Relative and one-component names plus a bare `repo -d` were rejected with the accepted shape. |
+| [`619-dvcs-repo-delete.txt`](619-dvcs-repo-delete.txt) | #303 | The test repository was deleted and the following `repos` listing was empty. |
+| [`620-dvcs-help-and-checks.txt`](620-dvcs-help-and-checks.txt) | #303 | The help subset and command notes, client tests, `cargo check` and the original-prose check. |

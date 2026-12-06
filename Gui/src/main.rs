@@ -45354,7 +45354,7 @@ impl App {
                 ("Options:", options.as_str()),
                 ("Default Branch:", default_branch.as_str()),
             ],
-            &[],
+            &[("DVCS:", "repo specs only; clone/fetch/push unsupported")],
         );
     }
 

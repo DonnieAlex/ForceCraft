@@ -113,7 +113,10 @@ fn real_main(
     if command.as_deref() == Some("help") {
         let topic = cmd_args.first().map(String::as_str);
         if let Some(topic) = topic {
-            if command_func(topic).is_none() && !matches!(topic, "help" | "version" | "trust") {
+            if command_func(topic).is_none()
+                && unsupported_dvcs_reason(topic).is_none()
+                && !matches!(topic, "help" | "version" | "trust")
+            {
                 return Err(format!(
                     "no help for '{topic}'; run `fcc help` for the command list"
                 ));
@@ -125,6 +128,11 @@ fn real_main(
     if opts.version || command.as_deref() == Some("version") {
         write_line(out, &format!("fcc {VERSION}"));
         return Ok(0);
+    }
+    if let Some(command) = command.as_deref() {
+        if let Some(reason) = unsupported_dvcs_message(command, &cmd_args) {
+            return Err(reason);
+        }
     }
     let cwd = match &opts.cwd {
         Some(c) => c.clone(),
@@ -265,6 +273,11 @@ fn real_main(
     } else {
         None
     };
+    if command == "repo" {
+        if let Some(error) = repo_validation_error(&server_args, input_spec.as_deref()) {
+            return Err(error);
+        }
+    }
 
     let cfg = Config {
         addr,
@@ -791,6 +804,120 @@ fn is_spec_command(cmd: &str) -> bool {
     )
 }
 
+/// Repository commands the server cannot serve. They are rejected before a
+/// connection so the reason is about the product, not a misleading network or
+/// configuration failure. There is deliberately no local fallback: a faked
+/// clone or fetch would leave a workspace that only looks synchronized.
+fn unsupported_dvcs_reason(command: &str) -> Option<&'static str> {
+    match command {
+        "init" => Some(
+            "init is not supported: the server can create a bare repository with \
+             `fcc repo -i`, but it has no command that builds a local worktree and \
+             workspace for it",
+        ),
+        "clone" => Some(
+            "clone is not supported: the server exposes repository administration and \
+             read-only graph queries, and no command copies a repository and its \
+             history into a workspace",
+        ),
+        "fetch" => Some(
+            "fetch is not supported: the server has no Git fetch service, so there is no \
+             remote connection, ref negotiation or object transfer to run",
+        ),
+        _ => None,
+    }
+}
+
+/// Add the caller's arguments to the fixed reason so a missing or supplied
+/// remote is named accurately instead of producing a generic refusal.
+fn unsupported_dvcs_message(command: &str, args: &[String]) -> Option<String> {
+    let reason = unsupported_dvcs_reason(command)?;
+    let target = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map(String::as_str);
+    let detail = match command {
+        "clone" => match target {
+            Some(source) => format!("cannot copy '{source}'"),
+            None => "no source was supplied because the operation is unavailable".to_string(),
+        },
+        "fetch" => match target {
+            Some(remote) => format!("remote '{remote}' was not contacted"),
+            None => "no remote was supplied and no default remote exists".to_string(),
+        },
+        _ => "no local workspace was created or changed".to_string(),
+    };
+    Some(format!(
+        "{reason}; {detail}; supported commands: repo, repos, graph"
+    ))
+}
+
+/// Repository names use the server's rule: a `//` depot path with at least two
+/// safe components. Validating here catches a typo before a connection and
+/// keeps the error independent of the server's wording.
+fn valid_repo_name(name: &str) -> bool {
+    if !name.starts_with("//") {
+        return false;
+    }
+    let rest = name.trim_start_matches('/');
+    let components: Vec<&str> = rest.split('/').collect();
+    components.len() >= 2
+        && components.iter().all(|component| {
+            !component.is_empty()
+                && *component != "."
+                && *component != ".."
+                && !component.contains('\\')
+                && !component.contains(':')
+                && !component.contains('\0')
+        })
+}
+
+fn validate_repo_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("repository name is required (for example //depot/repo/name)".to_string());
+    }
+    if !valid_repo_name(name) {
+        return Err(format!(
+            "invalid repository name '{name}'; use a // depot path with at least two \
+             components, such as //depot/repo/name"
+        ));
+    }
+    Ok(())
+}
+
+/// The last non-option word is the repository the server will read or delete.
+fn repo_positional_arg(args: &[String]) -> Option<&str> {
+    args.iter()
+        .rev()
+        .find(|arg| !arg.starts_with('-'))
+        .map(String::as_str)
+}
+
+/// The `Repo` field from a repository specification form.
+fn repo_spec_name(spec: &str) -> Option<&str> {
+    spec.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim() == "Repo").then(|| value.trim())
+    })
+}
+
+/// Validate the repository operands the client is about to send. `-i` carries
+/// its name in the specification body; `-d` and reads carry it on the command
+/// line.
+fn repo_validation_error(args: &[String], input_spec: Option<&str>) -> Option<String> {
+    if args.iter().any(|arg| arg == "-i") {
+        return match input_spec.and_then(repo_spec_name) {
+            None => Some("repository specification is missing the Repo: field".to_string()),
+            Some(name) => validate_repo_name(name).err(),
+        };
+    }
+    let positional = repo_positional_arg(args);
+    if positional.is_none() && args.iter().any(|arg| arg == "-d") {
+        return Some("repository name is required after -d".to_string());
+    }
+    positional.and_then(|name| validate_repo_name(name).err())
+}
+
 fn command_func(cmd: &str) -> Option<&'static str> {
     let func = match cmd {
         "info" => "user-info",
@@ -876,7 +1003,6 @@ fn command_func(cmd: &str) -> Option<&'static str> {
         "clean" => "user-clean",
         "archive" => "user-archive",
         "restore" => "user-restore",
-        "fetch" => "user-fetch",
         "pull" => "user-pull",
         "push" => "user-push",
         "configure" => "user-configure",
@@ -917,6 +1043,34 @@ fn command_func(cmd: &str) -> Option<&'static str> {
     Some(func)
 }
 
+/// Extra help for the repository surface. The notes name the limit rather
+/// than describing a full DVCS workflow that does not exist.
+fn dvcs_command_note(topic: &str) -> Option<&'static str> {
+    match topic {
+        "repo" => Some(
+            "Read, save or delete a repository specification. `-o` prints one, `-i` reads \
+             a form from stdin and `-d` deletes; saving or deleting requires a super user. \
+             A saved repository is a bare Git repository on the server.",
+        ),
+        "repos" => Some("List repositories; `-e PATTERN` filters by name prefix."),
+        "graph" => Some(
+            "Read a graph repository without changing it: `graph log -n REPO`, \
+             `graph rev-list -n REPO` or `graph cat-file -n REPO SHA`.",
+        ),
+        "push" => Some(
+            "Replicate ForceCraft server state to an edge server configured with \
+             FORCECRAFT_EDGE; requires a super user. This is not a Git repository push and \
+             does not send graph commits.",
+        ),
+        "pull" => Some(
+            "Pull ForceCraft server state into a replica configured with FORCECRAFT_MASTER; \
+             requires a super user. This is not a Git repository pull and does not receive \
+             graph commits.",
+        ),
+        _ => None,
+    }
+}
+
 fn help_text(topic: Option<&str>) -> String {
     use std::fmt::Write as _;
     let mut text = String::new();
@@ -938,7 +1092,22 @@ fn help_text(topic: Option<&str>) -> String {
             let _ = writeln!(text, "usage: fcc [global options] {topic} [options] [arguments]");
             let _ = writeln!(text);
             let _ = writeln!(text, "Wire command: {func}");
+            if let Some(note) = dvcs_command_note(topic) {
+                let _ = writeln!(text);
+                let _ = writeln!(text, "{note}");
+            }
             let _ = writeln!(text, "Run `fcc help` for global options and the command list.");
+            return text;
+        }
+        if let Some(reason) = unsupported_dvcs_reason(topic) {
+            let _ = writeln!(text, "usage: fcc [global options] {topic} [arguments]");
+            let _ = writeln!(text);
+            let _ = writeln!(text, "{reason}.");
+            let _ = writeln!(text);
+            let _ = writeln!(
+                text,
+                "Supported repository commands: repo, repos, graph."
+            );
             return text;
         }
         if topic == "trust" {
@@ -1036,6 +1205,25 @@ fn help_text(topic: Option<&str>) -> String {
     let _ = writeln!(
         text,
         "  server, repo, job, protect, triggers, typemap, configure"
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(text, "repository (DVCS) commands:");
+    let _ = writeln!(
+        text,
+        "  repo [-o|-i|-d]       read, save or delete a repository specification"
+    );
+    let _ = writeln!(text, "  repos [-e PATTERN]    list repositories");
+    let _ = writeln!(
+        text,
+        "  graph <subcommand>    read graph history or content; -n names the repo"
+    );
+    let _ = writeln!(
+        text,
+        "  init, clone, fetch    unavailable here; each command states why"
+    );
+    let _ = writeln!(
+        text,
+        "  push, pull            replica replication, not Git push/pull"
     );
     let _ = writeln!(text);
     let _ = writeln!(text, "administration:");
@@ -1574,6 +1762,117 @@ mod tests {
         out.clear();
         write_output(&mut out, "user-client", "Client:\tws\n");
         assert_eq!(out, b"Client:\tws\n\n");
+    }
+
+    #[test]
+    fn unsupported_dvcs_commands_explain_the_missing_service() {
+        for (args, expected) in [
+            (&["init", "/tmp/repo"][..], "init is not supported"),
+            (&["clone"][..], "clone is not supported"),
+            (
+                &["clone", "git://example.invalid/repo"][..],
+                "cannot copy 'git://example.invalid/repo'",
+            ),
+            (&["fetch"][..], "no remote was supplied"),
+            (
+                &["fetch", "git://example.invalid/repo"][..],
+                "remote 'git://example.invalid/repo' was not contacted",
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&strings(args), &mut out, &mut err);
+            assert_eq!(code, 1, "{args:?}");
+            assert!(out.is_empty(), "{args:?} wrote to stdout");
+            let text = String::from_utf8_lossy(&err);
+            assert!(text.contains(expected), "{args:?}: {text}");
+            assert!(
+                text.contains("supported commands: repo, repos, graph"),
+                "{args:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_names_use_the_depot_component_rule() {
+        assert!(valid_repo_name("//depot/repo/alpha"));
+        assert!(valid_repo_name("//depot/alpha"));
+        for bad in [
+            "",
+            "depot/repo",
+            "//",
+            "//depot",
+            "//depot/../alpha",
+            "//depot//alpha",
+            "//depot/alpha/",
+            "//depot/alpha\\beta",
+            "//depot/alpha:beta",
+        ] {
+            assert!(!valid_repo_name(bad), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn repository_operands_are_rejected_before_connecting() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["repo", "-o", "depot/repo"]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(
+            text.contains("invalid repository name 'depot/repo'"),
+            "{text}"
+        );
+
+        out.clear();
+        err.clear();
+        let code = run_and_report(&strings(&["repo", "-d"]), &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("repository name is required after -d"), "{text}");
+    }
+
+    #[test]
+    fn repository_input_forms_name_a_valid_repo_field() {
+        let input = strings(&["-i"]);
+        assert!(repo_validation_error(&input, Some("Repo:\t//depot/repo/alpha\n")).is_none());
+
+        let error = repo_validation_error(&input, Some("Repo:\tnot-a-repo\n"))
+            .expect("invalid repository name");
+        assert!(error.contains("invalid repository name 'not-a-repo'"), "{error}");
+
+        let error = repo_validation_error(&input, Some("Owner:\tme\n"))
+            .expect("missing Repo field");
+        assert!(error.contains("missing the Repo: field"), "{error}");
+
+        assert!(repo_validation_error(&strings(&["-d", "//depot/repo/alpha"]), None).is_none());
+    }
+
+    #[test]
+    fn help_records_the_supported_repository_subset_and_limits() {
+        let all = help_text(None);
+        assert!(all.contains("repository (DVCS) commands:"), "{all}");
+        assert!(all.contains("init, clone, fetch"), "{all}");
+        assert!(all.contains("replica replication, not Git push/pull"), "{all}");
+
+        let repo = help_text(Some("repo"));
+        assert!(repo.contains("user-repo"), "{repo}");
+        assert!(repo.contains("super user"), "{repo}");
+
+        let clone = help_text(Some("clone"));
+        assert!(clone.contains("clone is not supported"), "{clone}");
+
+        let fetch = help_text(Some("fetch"));
+        assert!(fetch.contains("no Git fetch service"), "{fetch}");
+
+        let push = help_text(Some("push"));
+        assert!(push.contains("not a Git repository push"), "{push}");
     }
 }
 
