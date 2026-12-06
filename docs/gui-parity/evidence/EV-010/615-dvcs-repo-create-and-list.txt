@@ -1,0 +1,54 @@
+ForceCraft repository surface — create, list and read (issue #303)
+Date: 2026-12-06
+Branch: issue/303-dvcs-surface at dfaf7bc38cb738f2aed38b24e69aee258217705a
+Client: target/debug/fcc SHA-256
+  b9e4a7eddfb0e275ece145b8659f664d205738ee9f1aa4c09d1bb841b0041401
+Server: target/debug/forcecraft SHA-256
+  5e63c6eded5d14c317706a9df2e647ea712030784490760324e37118b9720095
+Server root: /tmp/opencode/fc-303-ev/root
+Server: 127.0.0.1:18504, FORCECRAFT_BIND=127.0.0.1,
+  FORCECRAFT_SUPERUSER=accept, disposable loopback process.
+Client: user accept, workspace live303, isolated P4TICKETS and
+  FORCECRAFT_TRUST files under /tmp/opencode/fc-303-ev.
+
+The repository specification is the only supported write path. The form was
+sent on stdin, then listed and read back from the server. The create and delete
+calls use the super-user account; no other authorization was bypassed.
+
+stdin form:
+  Repo:	//depot/repo/live303
+  Owner:	accept
+  Description:	live surface check
+  Options:	lfs
+  DefaultBranch:	master
+
+$ printf <form> | fcc -p 127.0.0.1:18504 -u accept -c live303 repo -i
+Repo //depot/repo/live303 saved.
+[exit 0]
+
+$ fcc repos
+//depot/repo/live303 accept  2026/12/06 17:02:56 live surface check
+[exit 0]
+
+$ fcc repo -o //depot/repo/live303
+# A ForceCraft Repo Specification.
+#
+
+Repo:	//depot/repo/live303
+
+Owner:	accept
+
+Created:	2026/12/06 17:02:56
+
+Description:
+	live surface check
+
+DefaultBranch:	master
+
+Options:	lfs
+
+GconnMirrorStatus:	disabled
+
+GconnMirrorHideFetchUrl:	false
+
+[exit 0]

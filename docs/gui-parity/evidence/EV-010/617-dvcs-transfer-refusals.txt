@@ -1,0 +1,32 @@
+ForceCraft repository surface — unsupported transfer commands (issue #303)
+Date: 2026-12-06
+Branch: issue/303-dvcs-surface at dfaf7bc38cb738f2aed38b24e69aee258217705a
+Client: target/debug/fcc SHA-256
+  b9e4a7eddfb0e275ece145b8659f664d205738ee9f1aa4c09d1bb841b0041401
+Server: target/debug/forcecraft SHA-256
+  5e63c6eded5d14c317706a9df2e647ea712030784490760324e37118b9720095
+
+The server was running on 127.0.0.1:18504 while these commands were refused
+locally. Each failed with exit 1 and wrote only to stderr; no connection,
+workspace or repository record was created. Both the missing-remote and
+supplied-remote forms of fetch are shown.
+
+$ fcc fetch
+fcc: fetch is not supported: the server has no Git fetch service, so there is no remote connection, ref negotiation or object transfer to run; no remote was supplied and no default remote exists; supported commands: repo, repos, graph
+[exit 1]
+
+$ fcc fetch git://example.invalid/repo
+fcc: fetch is not supported: the server has no Git fetch service, so there is no remote connection, ref negotiation or object transfer to run; remote 'git://example.invalid/repo' was not contacted; supported commands: repo, repos, graph
+[exit 1]
+
+$ fcc clone git://example.invalid/repo
+fcc: clone is not supported: the server exposes repository administration and read-only graph queries, and no command copies a repository and its history into a workspace; cannot copy 'git://example.invalid/repo'; supported commands: repo, repos, graph
+[exit 1]
+
+$ fcc init /tmp/opencode/fc-303-ev/checkout
+fcc: init is not supported: the server can create a bare repository with `fcc repo -i`, but it has no command that builds a local worktree and workspace for it; no local workspace was created or changed; supported commands: repo, repos, graph
+[exit 1]
+
+The checkout directory named by init does not exist after the command. The
+server log contains only the startup lines; none of the four commands reached
+the wire.

@@ -1,0 +1,26 @@
+ForceCraft repository surface — invalid repo operands (issue #303)
+Date: 2026-12-06
+Branch: issue/303-dvcs-surface at dfaf7bc38cb738f2aed38b24e69aee258217705a
+Client: target/debug/fcc SHA-256
+  b9e4a7eddfb0e275ece145b8659f664d205738ee9f1aa4c09d1bb841b0041401
+Server: running on 127.0.0.1:18504 for the surrounding run.
+
+These forms are rejected by the client before it opens a connection. The
+messages name the offending value and the accepted shape. The delete form with
+no operand is also rejected instead of sending an empty name.
+
+$ fcc repo -o depot/repo
+fcc: invalid repository name 'depot/repo'; use a // depot path with at least two components, such as //depot/repo/name
+[exit 1]
+
+$ fcc repo -o //depot
+fcc: invalid repository name '//depot'; use a // depot path with at least two components, such as //depot/repo/name
+[exit 1]
+
+$ fcc repo -d
+fcc: repository name is required after -d
+[exit 1]
+
+A repository specification read from stdin must contain a Repo: field and the
+same name rule; that path is covered by the client unit tests because the live
+run used a valid form.

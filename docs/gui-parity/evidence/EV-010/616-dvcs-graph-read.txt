@@ -1,0 +1,24 @@
+ForceCraft repository surface — read-only graph queries (issue #303)
+Date: 2026-12-06
+Branch: issue/303-dvcs-surface at dfaf7bc38cb738f2aed38b24e69aee258217705a
+Client: target/debug/fcc SHA-256
+  b9e4a7eddfb0e275ece145b8659f664d205738ee9f1aa4c09d1bb841b0041401
+Server: target/debug/forcecraft SHA-256
+  5e63c6eded5d14c317706a9df2e647ea712030784490760324e37118b9720095
+
+Same disposable server and repository as record 615. The new repository has no
+commits, so the server reports that the default ref cannot be interpreted. The
+query is real and bounded; the client does not invent an empty history. A
+missing repository is also a server error.
+
+$ fcc graph log -n //depot/repo/live303
+Reference refs/heads/master could not be interpreted in repository //depot/repo/live303.git
+[exit 1]
+
+$ fcc graph rev-list -n //depot/repo/live303
+Reference refs/heads/master could not be interpreted in repository //depot/repo/live303.git
+[exit 1]
+
+$ fcc graph log -n //depot/repo/missing
+Repo '//depot/repo/missing' doesn't exist.
+[exit 1]

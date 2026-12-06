@@ -55,7 +55,8 @@ Those strings are isolated (for example `Server/src/spec_help.rs`) and marked co
 ### Status snapshot (last refreshed 2026-12-06, issue #162)
 
 Last refreshed 2026-12-06 against merged `origin/master`. The numbered EV-010
-set is complete at 614 records, contiguous 1–614. The workspace test list on
+set is complete at 620 records, contiguous 1–620 (issue #303 added 615–620).
+The workspace test list on
 this merged branch is 809 tests (server 457 = 191 lib + 266 bin; client 114 =
 95 lib + 19 fcc; GUI 238) across nine unit targets plus two doc-test targets
 with no doc tests. Parity was not re-run for this refresh: client 69/69 and
@@ -65,9 +66,9 @@ server 81/81 remain the last recorded matrix results.
 |---|---:|---:|---|
 | P0 | 19 / 19 | 0 | All 19 rows, including P0-0.1–P0-0.5, have live acceptance records; P0-0.3 is verified by EV-010 155–158. Residual sub-items remain `[PENDING]`: P0-5 global shelf, P0-10 sync/submit cancellation, P0-14 optional columns. |
 | P1 | 17 / 17 | 0 | P1-1 through P1-17 are live-verified. Explicit core gaps remain: P1-3 syntax highlighting/audio-video, P1-7 charset/MFA, P1-15 Get Revision, P1-17 MOTD. |
-| P2 | 2 full + 8 partial | 3 blocked | Full: P2-1, P2-11. Partial: P2-2, P2-3, P2-4, P2-7 (theme verified; icon scaling, font pickers and item counts `[PENDING]`, #290), P2-9, P2-10 (policy verified under decision 0002; update/analytics/MOTD `[PENDING]`), P2-12, P2-13. Blocked: P2-5 DVCS (#288/#303), P2-6 administration (#289/#302), P2-8 search/review (#291/#304). |
+| P2 | 2 full + 8 partial | 3 blocked | Full: P2-1, P2-11. Partial: P2-2, P2-3, P2-4, P2-7 (theme verified; icon scaling, font pickers and item counts `[PENDING]`, #290), P2-9, P2-10 (policy verified under decision 0002; update/analytics/MOTD `[PENDING]`), P2-12, P2-13. Blocked: P2-5 DVCS (#288; supported subset recorded by #303), P2-6 administration (#289/#302), P2-8 search/review (#291/#304). |
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (614 numbered evidence items, contiguous 1–614). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this merged branch: 809 (server 457 = 191 lib + 266 bin; client 114 = 95 lib + 19 fcc; GUI 238), nine unit targets plus two empty doc-test targets.
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (620 numbered evidence items, contiguous 1–620). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this merged branch: 809 (server 457 = 191 lib + 266 bin; client 114 = 95 lib + 19 fcc; GUI 238), nine unit targets plus two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 
@@ -217,7 +218,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P2-2 | C | Job view builder and saved job queries | Verified (live, 2026-12-06; per-view columns [PENDING]) | unassigned (C) | Build a job view, save it, reuse it as a Pending filter. | EV-001 §10 P2-2; EV-010 `508`–`517` | `workflows/jobview.rs`; now `main.rs:13763`, `main.rs:39099`, `main.rs:64116` | P0-11 |
 | P2-3 | C | Image diff (slider/overlay/tween) and folder diff with filters | Verified (live, 2026-12-06; cross-root content equality and folder cap [PENDING]) | unassigned (C) | Compare two image revisions in-app; run a folder diff with identical/unique/moved filters. | EV-001 §10 P2-3; EV-010 518-527 | `main.rs:draw_image_diff`, `main.rs:draw_folder_diff_dialog` | P0-4 |
 | P2-4 | B | File viewer thumbnails (list/80/120/160) and Maya thumbnail option | Verified (live, 2026-12-06; Maya option and non-PNG decoding [PENDING]) | unassigned (B) | Switch a folder to thumbnail mode and see generated thumbnails. | EV-001 §10 P2-4; EV-010 528-537; EV-002 `file_view_list` | `main.rs:draw_files_grid`, `main.rs:thumbnail_for_row`, `main.rs:read_thumbnail_png` | P1-3 |
-| P2-5 | C | DVCS: init/clone/fetch/push dialogs and progress | Blocked (no DVCS commands; #288, #303) | unassigned (C) | Clone a repo, fetch, push a changelist from the UI. | EV-001 §10 P2-5 | `workflows/dvcs.rs` | P0-10 |
+| P2-5 | C | DVCS: init/clone/fetch/push dialogs and progress | Blocked (no DVCS transfer commands; #288; subset recorded in [`../dvcs-surface.md`](../dvcs-surface.md) by #303) | unassigned (C) | Clone a repo, fetch, push a changelist from the UI. | EV-001 §10 P2-5 | `workflows/dvcs.rs` | P0-10 |
 | P2-6 | C | Administration integration: launch `reference admin tool` for the current connection | Blocked (no admin target; #289, #302) | unassigned (C) | Tools > Administration opens the admin tool on the active server. | EV-001 §10 P2-6 | `workflows/admin.rs` | P1-7 |
 | P2-7 | A | Theming parity: Light/Dark/system, icon scaling, app/content/log fonts, item counts | Verified (live, 2026-12-06; icon scaling, font pickers and item-count toggle [PENDING]; #290) | unassigned (A) | Switch theme and icon scale without unexpected restart surprises. | EV-001 §10 P2-7; EV-010 `588`–`597`, `live-gui-theme.txt`; EV-002 `configure_style`, Display prefs | `theme.rs`, `workflows/preferences.rs`; now `main.rs:apply_theme`, `main.rs:configure_style`, `main.rs:pref_display_page` | P0-1 |
 | P2-8 | C | reference search and code review service/Code Review: engine chooser, review actions, status links | Blocked (no review/search service; #291, #304) | unassigned (C) | Search indexed content; open/add a changelist to a review from the UI. | EV-001 §10 P2-8 | `workflows/code_review.rs` | P1-14 |
