@@ -956,7 +956,20 @@ thread_local! {
     /// Commit channel for a durable flush before `release`.
     static PERSIST_REQUESTS: RefCell<Option<PersistSender>> = const { RefCell::new(None) };
     static PERSIST_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Root and shared state for the opt-in strict commit path. Strict mode
+    /// commits on this connection thread instead of joining the coalescing
+    /// writer, so a failure can be returned to the caller without a deferred
+    /// background retry.
+    static PERSIST_ROOT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static PERSIST_STATE: RefCell<Option<Arc<RwLock<State>>>> = const { RefCell::new(None) };
+    /// Test-only override so a strict-mode test does not have to mutate the
+    /// process environment while other connection threads run.
+    static STRICT_WAL_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
+
+/// Successful per-command commits performed by strict WAL mode.
+static STRICT_WAL_COMMITS: AtomicU64 = AtomicU64::new(0);
 
 static AUDIT_LOG: OnceLock<Mutex<Option<AuditSink>>> = OnceLock::new();
 
@@ -1454,6 +1467,28 @@ fn mark_persist_dirty() {
 
 fn clear_persist_dirty() {
     PERSIST_DIRTY.with(|dirty| dirty.set(false));
+}
+
+/// `FORCECRAFT_STRICT_WAL=1` opts into a synchronous commit on every mutating
+/// command before its `release`. It is off by default; the batched group
+/// commit path stays the default for throughput.
+fn strict_wal_enabled() -> bool {
+    STRICT_WAL_OVERRIDE
+        .with(|value| value.get())
+        .unwrap_or_else(|| env_flag("FORCECRAFT_STRICT_WAL"))
+}
+
+/// Number of successful strict commits since process start. The admission
+/// counter line reports it so an operator can confirm the mode is active.
+fn strict_wal_commit_count() -> u64 {
+    STRICT_WAL_COMMITS.load(Ordering::Relaxed)
+}
+
+/// Bind this connection thread to the shared state and the persistence writer.
+fn install_persist_context(persist: PersistSender, root: &str, state: &Arc<RwLock<State>>) {
+    PERSIST_REQUESTS.with(|slot| *slot.borrow_mut() = Some(persist));
+    PERSIST_ROOT.with(|slot| *slot.borrow_mut() = Some(root.to_string()));
+    PERSIST_STATE.with(|slot| *slot.borrow_mut() = Some(Arc::clone(state)));
 }
 
 /// Map `path` from `src` pattern to `dst` pattern (supports `...` and `*`).
@@ -3987,6 +4022,12 @@ fn run_server() -> std::io::Result<()> {
     clean_stale_spools(&root);
     let metadata_flags = metadata::Flags::from_env();
     metadata_flags.log();
+    if strict_wal_enabled() {
+        eprintln!(
+            "forcecraft: strict WAL mode enabled: each mutating command commits before \
+             release (synchronous=FULL, no group commit, no deferred retry)"
+        );
+    }
     if metadata_flags.stats_secs > 0 {
         let secs = metadata_flags.stats_secs;
         std::thread::spawn(move || loop {
@@ -4130,8 +4171,9 @@ fn run_server() -> std::io::Result<()> {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(admission_secs));
             println!(
-                "forcecraft: admission stats {}",
-                stats.snapshot(active.load(Ordering::Relaxed))
+                "forcecraft: admission stats {} strict_commits={}",
+                stats.snapshot(active.load(Ordering::Relaxed)),
+                strict_wal_commit_count()
             );
         });
     }
@@ -5760,6 +5802,12 @@ fn persist_before_release() -> PersistResult {
     if !PERSIST_DIRTY.with(|dirty| dirty.get()) {
         return PersistResult::Saved;
     }
+    // Strict mode never hands the commit to the coalescing writer: a busy
+    // lock, a timeout or a save error is returned to the command instead of
+    // being retried in the background.
+    if strict_wal_enabled() {
+        return strict_commit_before_release();
+    }
     let context = PERSIST_REQUESTS.with(|context| context.borrow().clone());
     let Some(requests) = context else {
         return PersistResult::Busy;
@@ -5791,6 +5839,43 @@ fn persist_before_release() -> PersistResult {
             PersistResult::Busy
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => PersistResult::Busy,
+    }
+}
+
+/// Commit the dirty state on this thread before `release` in strict mode.
+///
+/// The save runs under the shared state write lock and reports only after the
+/// SQLite transaction commits. Every non-success is a failure: there is no
+/// `Busy` result and no writer-owned retry, so the caller can fail the command
+/// instead of silently falling back to batched mode.
+fn strict_commit_before_release() -> PersistResult {
+    let context = PERSIST_ROOT
+        .with(|root| root.borrow().clone())
+        .zip(PERSIST_STATE.with(|state| state.borrow().clone()));
+    let Some((root, state)) = context else {
+        eprintln!(
+            "forcecraft: strict WAL commit failed: no persistence context is installed"
+        );
+        return PersistResult::Failed;
+    };
+    match try_save_state_durable(&root, &state, PERSIST_COMMIT_WAIT) {
+        Some(Ok(())) => {
+            STRICT_WAL_COMMITS.fetch_add(1, Ordering::Relaxed);
+            clear_persist_dirty();
+            PersistResult::Saved
+        }
+        Some(Err(error)) => {
+            eprintln!("forcecraft: strict WAL commit before release failed: {error}");
+            PersistResult::Failed
+        }
+        None => {
+            eprintln!(
+                "forcecraft: strict WAL commit before release could not take the state \
+                 lock within {}s",
+                PERSIST_COMMIT_WAIT.as_secs()
+            );
+            PersistResult::Failed
+        }
     }
 }
 
@@ -6972,9 +7057,7 @@ fn handle_client<S: ClientIo + Send>(
         conn_id,
         monitors: Arc::clone(monitors),
     };
-    PERSIST_REQUESTS.with(|context| {
-        *context.borrow_mut() = Some(persist.clone());
-    });
+    install_persist_context(persist.clone(), root, state);
     PERSIST_DIRTY.with(|dirty| dirty.set(false));
     let mut fseq: u32 = 0;
     let mut submit: Option<Submit> = None;
@@ -16960,6 +17043,25 @@ fn send(stream: &mut impl Write, msg: &Message) -> std::io::Result<()> {
 /// the writer's deferred flush instead of deadlocking the connection.
 fn send_release(stream: &mut impl Write) -> std::io::Result<()> {
     if persist_before_release() == PersistResult::Failed {
+        if strict_wal_enabled() {
+            // Send the error and a release so the client sees a failed
+            // command, then end the connection. The connection-end save is
+            // skipped, so the failed command is not committed later by the
+            // batched path.
+            send_message_line(
+                stream,
+                "819997153",
+                "Strict WAL commit failed; the command was not committed.",
+                &[],
+            )?;
+            let mut m = Message::new();
+            m.put("func", "release");
+            send(stream, &m)?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "strict WAL commit failed before release",
+            ));
+        }
         send_message_line(
             stream,
             "819997153",
@@ -30745,6 +30847,164 @@ mod persistence_commit_tests {
             "a failed save must stay dirty for the next flush"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Strict-mode tests share a process-global commit counter, so they must
+    /// not interleave. The env override is thread-local, but the counter is
+    /// not, and the assertions below compare exact deltas.
+    static STRICT_WAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn set_strict_wal(value: Option<bool>) {
+        STRICT_WAL_OVERRIDE.with(|slot| slot.set(value));
+    }
+
+    /// Strict mode commits the dirty state on the connection thread before
+    /// writing `release`, without involving the coalescing writer, and counts
+    /// one strict commit.
+    #[test]
+    fn strict_wal_commits_dirty_state_before_release_and_counts_it() {
+        let _serial = STRICT_WAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("strict-ok");
+        let root_str = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        store_typemap(&state, "text //depot/...");
+        let (persist, batches) =
+            spawn_persist_writer_with_window(root_str.clone(), Arc::clone(&state), Duration::ZERO);
+
+        install_persist_context(persist, &root_str, &state);
+        set_strict_wal(Some(true));
+        PERSIST_DIRTY.with(|dirty| dirty.set(true));
+        let before = strict_wal_commit_count();
+
+        let mut out = Vec::new();
+        send_release(&mut out).unwrap();
+
+        let messages = decode_all(&out);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].func(), Some("release"));
+        let loaded = metadata::load(&root_str).expect("strict release proves the commit");
+        assert_eq!(loaded.typemap, "text //depot/...");
+        assert_eq!(
+            strict_wal_commit_count(),
+            before + 1,
+            "one successful strict commit must increment the counter"
+        );
+        assert_eq!(
+            batches.load(Ordering::Relaxed),
+            0,
+            "strict mode must not hand the commit to the coalescing writer"
+        );
+        assert!(
+            !PERSIST_DIRTY.with(|dirty| dirty.get()),
+            "a successful strict save clears the dirty flag"
+        );
+
+        set_strict_wal(None);
+        PERSIST_REQUESTS.with(|slot| *slot.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A strict save failure is reported to the client and ends the command;
+    /// there is no deferred writer retry and the counter does not move.
+    #[test]
+    fn strict_wal_commit_failure_is_surfaced_and_fails_the_command() {
+        let _serial = STRICT_WAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("strict-fail");
+        let root_str = root.to_string_lossy().into_owned();
+        // A non-SQLite file at the database path makes every save fail.
+        std::fs::write(root.join("metadata.db"), b"not a database").unwrap();
+        let state = Arc::new(RwLock::new(default_state()));
+        store_typemap(&state, "text //depot/...");
+        let (persist, batches) =
+            spawn_persist_writer_with_window(root_str.clone(), Arc::clone(&state), Duration::ZERO);
+
+        install_persist_context(persist, &root_str, &state);
+        set_strict_wal(Some(true));
+        PERSIST_DIRTY.with(|dirty| dirty.set(true));
+        let before = strict_wal_commit_count();
+
+        let mut out = Vec::new();
+        let error = send_release(&mut out)
+            .expect_err("a strict commit failure must fail the command");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        let messages = decode_all(&out);
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(messages[0].func(), Some("client-Message"));
+        assert_eq!(messages[0].get_str("code0"), Some("819997153"));
+        assert!(
+            messages[0]
+                .get_str("fmt0")
+                .unwrap_or_default()
+                .contains("Strict WAL commit failed"),
+            "the error must name the strict failure: {messages:?}"
+        );
+        assert_eq!(messages[1].func(), Some("release"));
+        assert_eq!(
+            strict_wal_commit_count(),
+            before,
+            "a failed strict commit must not increment the counter"
+        );
+        assert_eq!(
+            batches.load(Ordering::Relaxed),
+            0,
+            "strict mode must not fall back to the batched writer"
+        );
+        assert!(
+            PERSIST_DIRTY.with(|dirty| dirty.get()),
+            "a failed strict save stays dirty instead of being silently retried"
+        );
+
+        set_strict_wal(None);
+        PERSIST_REQUESTS.with(|slot| *slot.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With strict mode disabled, the release still uses the existing
+    /// coalescing writer and leaves the strict counter alone.
+    #[test]
+    fn strict_wal_off_keeps_the_batched_commit_path() {
+        let _serial = STRICT_WAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("strict-off");
+        let root_str = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        store_typemap(&state, "text //depot/...");
+        let (persist, batches) =
+            spawn_persist_writer_with_window(root_str.clone(), Arc::clone(&state), Duration::ZERO);
+
+        install_persist_context(persist, &root_str, &state);
+        set_strict_wal(Some(false));
+        PERSIST_DIRTY.with(|dirty| dirty.set(true));
+        let before = strict_wal_commit_count();
+
+        let mut out = Vec::new();
+        send_release(&mut out).unwrap();
+
+        let messages = decode_all(&out);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].func(), Some("release"));
+        let loaded = metadata::load(&root_str).expect("batched release still commits");
+        assert_eq!(loaded.typemap, "text //depot/...");
+        assert_eq!(
+            batches.load(Ordering::Relaxed),
+            1,
+            "disabled strict mode keeps the reader/writer commit path"
+        );
+        assert_eq!(
+            strict_wal_commit_count(),
+            before,
+            "the strict counter stays unchanged when the mode is off"
+        );
+
+        set_strict_wal(None);
+        PERSIST_REQUESTS.with(|slot| *slot.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

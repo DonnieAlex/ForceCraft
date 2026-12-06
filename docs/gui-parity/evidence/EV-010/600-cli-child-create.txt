@@ -1,0 +1,145 @@
+CLI and GUI child-stream creation parity (issue #164, S6) — 2026-12-06
+======================================================================
+
+Environment
+  Disposable loopback server: 127.0.0.1:18964, root /tmp/opencode/fc-164/root,
+  FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept.
+  Server: target/debug/forcecraft SHA-256
+    42a1dc792aeeff2034bb99c108e48af9966acea91082ff17bfdc04887f479af6
+  CLI: target/debug/fcc SHA-256
+    569c3313aeaca8e75ecd5e8f179504021d26ddd3cf50960ff3fc3c647658cf8b
+  GUI: target/debug/forcecraft-gui SHA-256
+    b8769e6e765e94b324b12ebea18ce7c79fd711434c1727c5982628c007b9d147
+  Workspace accept-ws, user accept, root /tmp/opencode/fc-164/ws,
+  Stream //streams/main.
+  Seed: stream depot `streams` with StreamDepth //streams/1, mainline
+  //streams/main, development child //streams/dev, and two files submitted to
+  the mainline in change 3:
+    //streams/main/docs/readme.md#1
+    //streams/main/src/hello.txt#1
+
+CLI child creation (the terminal path)
+  Command: fcc stream -o -t development -P //streams/dev //streams/cli-child
+  The server supplies the template; the client sends it back unchanged.
+
+$ fcc stream -o -t development -P //streams/dev //streams/cli-child
+# A ForceCraft Stream Specification.
+#
+
+Stream:	//streams/cli-child
+
+Owner:	accept
+
+Name:	cli-child
+
+Parent:	//streams/dev
+
+Type:	development
+
+Description:
+	Created by accept.
+
+Options:	allsubmit unlocked toparent fromparent mergedown
+
+ParentView:	inherit
+
+Paths:
+	share ...
+
+
+$ fcc stream -i < cli-child.spec
+Stream //streams/cli-child saved.
+
+$ fcc stream -o //streams/cli-child
+# A ForceCraft Stream Specification.
+#
+
+Stream:	//streams/cli-child
+
+Update:	2026/12/06 15:57:00
+
+Access:	2026/12/06 15:57:00
+
+Owner:	accept
+
+Name:	cli-child
+
+Parent:	//streams/dev
+
+Type:	development
+
+Description:
+	Created by accept.
+
+Options:	allsubmit unlocked toparent fromparent mergedown
+
+ParentView:	inherit
+
+Paths:
+	share ...
+
+
+GUI child creation (the desktop path)
+  Streams view -> context menu on //streams/dev -> Create New Stream from
+  '//streams/dev'... The proposed target is now //streams/newstream, a sibling
+  at the parent's depth rather than //streams/dev/newstream (one level too
+  deep). The editor prefills Parent //streams/dev, Type development and Name
+  newstream; typing //streams/gui-child updates Name to gui-child before the
+  save. Creating it stores the same descriptor fields. See
+  601-gui-child-create.png.
+
+  $ fcc stream -o //streams/gui-child
+# A ForceCraft Stream Specification.
+#
+
+Stream:	//streams/gui-child
+
+Update:	2026/12/06 15:56:42
+
+Access:	2026/12/06 15:56:42
+
+Owner:	accept
+
+Name:	gui-child
+
+Parent:	//streams/dev
+
+Type:	development
+
+Description:
+	Created by accept.
+
+Options:	allsubmit unlocked toparent fromparent mergedown
+
+ParentView:	inherit
+
+Paths:
+	share ...
+
+
+Parity result at creation
+  The two read-backs are byte-identical after removing the identity fields
+  that are expected to differ (Stream and Name) and the server timestamps
+  (Update and Access):
+
+IDENTICAL after removing Stream/Name/Update/Access
+
+  Field-by-field:
+    Stream      //streams/cli-child      //streams/gui-child      chosen name
+    Name        cli-child               gui-child               chosen name
+    Parent      //streams/dev            //streams/dev           same
+    Type        development             development             same
+    Description Created by accept.      Created by accept.      same
+    Owner       accept                  accept                  same
+    Options     allsubmit unlocked toparent fromparent mergedown  same
+    ParentView  inherit                 inherit                 same
+    Paths       share ...               share ...               same
+    Depth       1 below //streams       1 below //streams       same
+  Both paths therefore produce the same server spec shape, parent, type,
+  description, owner, options, parent view, path rules and depth. Only the
+  operator-chosen stream name and its derived short Name differ.
+
+Residual
+  The GUI proposes a sibling candidate from the parent path, so the operator
+  must still name the child. StreamDepth is not in the live stream list; the
+  candidate keeps the parent's component count, which is the server rule.
