@@ -9722,6 +9722,92 @@ fn draw_revgraph_legend(painter: &egui::Painter, canvas: Rect) {
     }
 }
 
+/// Result of the stream-graph toolbar row. The rects are returned so the
+/// layout test can prove that Fit and Refresh stay inside the view instead of
+/// being clipped or drawn over each other.
+#[derive(Default)]
+struct StreamGraphToolbarResponse {
+    refresh: bool,
+    zoom_factor: Option<f32>,
+    fit_rect: Option<Rect>,
+    refresh_rect: Option<Rect>,
+}
+
+fn draw_stream_graph_toolbar(
+    ui: &mut egui::Ui,
+    state: &mut StreamGraphState,
+    can_refresh: bool,
+    refresh_reason: &str,
+) -> StreamGraphToolbarResponse {
+    let mut response = StreamGraphToolbarResponse::default();
+    // The hints toggle lives in the picker as a checkbox. A second combo here
+    // used the whole row budget and hid Fit behind the right-aligned Refresh.
+    ui.label("Label:");
+    let label = match state.label {
+        0 => "Name",
+        1 => "Path",
+        _ => "Type",
+    };
+    egui::ComboBox::from_id_salt("sg-label")
+        .width(84.0)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut state.label, 0, "Name");
+            ui.selectable_value(&mut state.label, 1, "Path");
+            ui.selectable_value(&mut state.label, 2, "Type");
+        });
+    ui.separator();
+    ui.label("Width:");
+    ui.add_sized(
+        [120.0, 18.0],
+        egui::Slider::new(&mut state.width, SG_MIN_WIDTH..=SG_MAX_WIDTH).show_value(false),
+    )
+    .on_hover_text("Node width in graph units; labels stay readable when zoomed out.");
+    ui.separator();
+    if ui.button("−").on_hover_text("Zoom out").clicked() {
+        response.zoom_factor = Some(1.0 / 1.2);
+    }
+    ui.label(format!("{:.0}%", state.zoom * 100.0));
+    if ui.button("+").on_hover_text("Zoom in").clicked() {
+        response.zoom_factor = Some(1.2);
+    }
+    let fit = ui
+        .button("Fit")
+        .on_hover_text("Fit the whole graph in the canvas");
+    response.fit_rect = Some(fit.rect);
+    if fit.clicked() {
+        state.fit_requested = true;
+    }
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let refresh = ui.add_enabled(can_refresh, egui::Button::new("Refresh"));
+        response.refresh_rect = Some(refresh.rect);
+        let refresh = if can_refresh {
+            refresh
+        } else {
+            refresh.on_disabled_hover_text(refresh_reason)
+        };
+        if refresh
+            .on_hover_text("Re-read the stream list from the server")
+            .clicked()
+        {
+            response.refresh = true;
+        }
+    });
+    response
+}
+
+/// Graph shapes must be clipped to the canvas; otherwise a node panned past
+/// the canvas edge paints over the picker/details panel.
+fn stream_graph_canvas_painter(ui: &egui::Ui, canvas: Rect) -> egui::Painter {
+    ui.painter().with_clip_rect(canvas)
+}
+
+/// The direction legend only makes sense when the filtered graph has kinds.
+/// Drawing it next to the empty-filter message overprints that message.
+fn stream_graph_legend_shows_hint(model: &StreamGraphModel, hints: bool) -> bool {
+    hints && !model.kinds.is_empty()
+}
+
 fn draw_stream_graph_legend(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -9777,7 +9863,7 @@ fn draw_stream_graph_legend(
             x += 14.0 + width + 12.0;
         }
     }
-    if hints && x + 140.0 < footer.right() - 190.0 {
+    if stream_graph_legend_shows_hint(model, hints) && x + 140.0 < footer.right() - 190.0 {
         painter.text(
             Pos2::new(x, y),
             Align2::LEFT_CENTER,
@@ -37581,91 +37667,27 @@ impl App {
             "A command is already running; wait for it to finish."
         };
 
-        ui.allocate_new_ui(
-            egui::UiBuilder::new()
-                .max_rect(toolbar.shrink2(Vec2::new(8.0, 6.0)))
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.label("Copy/Merge Hints:");
-                egui::ComboBox::from_id_salt("sg-hints")
-                    .width(198.0)
-                    .selected_text(if self.stream_graph.hints {
-                        "Parent → child direction"
-                    } else {
-                        "Off"
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.stream_graph.hints, false, "Off");
-                        ui.selectable_value(
-                            &mut self.stream_graph.hints,
-                            true,
-                            "Parent → child direction",
-                        );
-                    })
-                    .response
-                    .on_hover_text(
-                        "This core reports no copy/merge source records; hints annotate the reported parent → child direction.",
-                    );
-                ui.separator();
-                ui.label("Label:");
-                let label = match self.stream_graph.label {
-                    0 => "Name",
-                    1 => "Path",
-                    _ => "Type",
-                };
-                egui::ComboBox::from_id_salt("sg-label")
-                    .width(92.0)
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.stream_graph.label, 0, "Name");
-                        ui.selectable_value(&mut self.stream_graph.label, 1, "Path");
-                        ui.selectable_value(&mut self.stream_graph.label, 2, "Type");
-                    });
-                ui.separator();
-                ui.label("Width:");
-                ui.add(
-                    egui::Slider::new(
-                        &mut self.stream_graph.width,
-                        SG_MIN_WIDTH..=SG_MAX_WIDTH,
+        let toolbar_response = ui
+            .allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(toolbar.shrink2(Vec2::new(8.0, 6.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    draw_stream_graph_toolbar(
+                        ui,
+                        &mut self.stream_graph,
+                        can_refresh,
+                        refresh_reason,
                     )
-                    .show_value(false),
-                )
-                .on_hover_text("Node width in graph units; labels stay readable when zoomed out.");
-                ui.separator();
-                if ui
-                    .button("−")
-                    .on_hover_text("Zoom out")
-                    .clicked()
-                {
-                    zoom_factor = Some(1.0 / 1.2);
-                }
-                ui.label(format!("{:.0}%", self.stream_graph.zoom * 100.0));
-                if ui.button("+").on_hover_text("Zoom in").clicked() {
-                    zoom_factor = Some(1.2);
-                }
-                if ui
-                    .button("Fit")
-                    .on_hover_text("Fit the whole graph in the canvas")
-                    .clicked()
-                {
-                    self.stream_graph.fit_requested = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let refresh = ui.add_enabled(can_refresh, egui::Button::new("Refresh"));
-                    let refresh = if can_refresh {
-                        refresh
-                    } else {
-                        refresh.on_disabled_hover_text(refresh_reason)
-                    };
-                    if refresh
-                        .on_hover_text("Re-read the stream list from the server")
-                        .clicked()
-                    {
-                        refresh_request = true;
-                    }
-                });
-            },
-        );
+                },
+            )
+            .inner;
+        if toolbar_response.refresh {
+            refresh_request = true;
+        }
+        if toolbar_response.zoom_factor.is_some() {
+            zoom_factor = toolbar_response.zoom_factor;
+        }
 
         let picker_rect = Rect::from_min_max(
             Pos2::new(panel.left() + 8.0, panel.top() + 8.0),
@@ -38089,8 +38111,12 @@ impl App {
             },
         );
 
-        painter.rect_filled(canvas, 0.0, BG_PRESSED);
-        painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+        // Keep graph shapes inside the canvas. Without this clip a node or
+        // edge panned past the canvas edge paints over the picker/details
+        // panel and its controls.
+        let canvas_painter = stream_graph_canvas_painter(ui, canvas);
+        canvas_painter.rect_filled(canvas, 0.0, BG_PRESSED);
+        canvas_painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
         let canvas_response = ui.interact(
             canvas,
             Id::new("sg-canvas"),
@@ -38170,7 +38196,7 @@ impl App {
             } else {
                 "The server returned no streams."
             };
-            painter.text(
+            canvas_painter.text(
                 canvas.center(),
                 Align2::CENTER_CENTER,
                 message,
@@ -38188,12 +38214,12 @@ impl App {
                     color.b().saturating_add(40),
                 );
                 let width = (1.2 * zoom).clamp(0.6, 2.4);
-                painter.line_segment([from, to], Stroke::new(width, color));
+                canvas_painter.line_segment([from, to], Stroke::new(width, color));
                 if self.stream_graph.hints && (to - from).length() > 12.0 {
                     let direction = (to - from).normalized();
                     let side = Vec2::new(-direction.y, direction.x);
                     let base = to - direction * (8.0 * zoom).clamp(4.0, 9.0);
-                    painter.add(egui::Shape::convex_polygon(
+                    canvas_painter.add(egui::Shape::convex_polygon(
                         vec![
                             to,
                             base + side * (4.0 * zoom).clamp(2.0, 5.0),
@@ -38238,12 +38264,12 @@ impl App {
                 } else {
                     (4.0 * zoom).clamp(2.0, 6.0)
                 };
-                painter.rect_filled(
+                canvas_painter.rect_filled(
                     node_rect,
                     radius,
                     if selected { SELECTION_UNFOCUSED } else { BG_RAISED },
                 );
-                painter.rect_stroke(
+                canvas_painter.rect_stroke(
                     node_rect,
                     radius,
                     Stroke::new(
@@ -38257,7 +38283,7 @@ impl App {
                         if selected { ACCENT } else { kind_color },
                     ),
                 );
-                painter.rect_filled(
+                canvas_painter.rect_filled(
                     Rect::from_min_max(
                         node_rect.min,
                         Pos2::new(
@@ -38274,7 +38300,7 @@ impl App {
                         node_rect.center().y,
                     );
                     let radius = (4.0 * zoom).clamp(2.0, 5.0);
-                    painter.add(egui::Shape::convex_polygon(
+                    canvas_painter.add(egui::Shape::convex_polygon(
                         vec![
                             Pos2::new(center.x, center.y - radius),
                             Pos2::new(center.x + radius, center.y),
@@ -38314,7 +38340,7 @@ impl App {
                     };
                     let text_width = (node_rect.width() - (34.0 * zoom).clamp(20.0, 36.0))
                         .max(12.0);
-                    painter.text(
+                    canvas_painter.text(
                         Pos2::new(
                             node_rect.left() + (10.0 * zoom).clamp(5.0, 12.0),
                             node_rect.top() + node_rect.height() * 0.36,
@@ -38324,7 +38350,7 @@ impl App {
                         FontId::proportional(size),
                         TEXT,
                     );
-                    painter.text(
+                    canvas_painter.text(
                         Pos2::new(
                             node_rect.left() + (10.0 * zoom).clamp(5.0, 12.0),
                             node_rect.top() + node_rect.height() * 0.72,
@@ -38334,7 +38360,7 @@ impl App {
                         FontId::proportional(detail_size),
                         TEXT_DIM,
                     );
-                    painter.text(
+                    canvas_painter.text(
                         Pos2::new(
                             node_rect.right() - (8.0 * zoom).clamp(4.0, 9.0),
                             node_rect.center().y,
@@ -77045,5 +77071,76 @@ mod timelapse_tests {
         let loading = tlv_missing_content_message(false, false, 5, 4);
         assert!(loading.starts_with("Loading revision #5"));
         assert!(loading.contains("4 of the bound range cached"));
+    }
+}
+
+#[cfg(test)]
+mod stream_graph_toolbar_tests {
+    use super::*;
+
+    /// Width of the right panel at the default 1500px window after the left
+    /// navigation panel. The toolbar must keep Fit and Refresh inside it.
+    const DEFAULT_VIEW_WIDTH: f32 = 708.0;
+
+    #[test]
+    fn fit_and_refresh_stay_inside_the_default_view() {
+        let ctx = egui::Context::default();
+        let mut state = StreamGraphState::default();
+        let mut response = None;
+        let mut view_right = 0.0;
+        ctx.begin_pass(egui::RawInput::default());
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(DEFAULT_VIEW_WIDTH, 40.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    // The child can grow by the panel margin; compare against
+                    // the rect it actually allocated, not the requested size.
+                    view_right = ui.max_rect().right();
+                    response = Some(draw_stream_graph_toolbar(ui, &mut state, true, ""));
+                },
+            );
+        });
+        let _ = ctx.end_pass();
+
+        let response = response.expect("toolbar rendered");
+        let fit = response.fit_rect.expect("fit button rect");
+        let refresh = response.refresh_rect.expect("refresh button rect");
+        assert!(
+            fit.right() <= view_right + 0.5,
+            "Fit is clipped at {fit:?} in a {view_right}px view"
+        );
+        assert!(
+            refresh.right() <= view_right + 0.5,
+            "Refresh is clipped at {refresh:?} in a {view_right}px view"
+        );
+        assert!(
+            fit.right() <= refresh.left() + 0.5,
+            "Fit {fit:?} overlaps the right-aligned Refresh {refresh:?}"
+        );
+    }
+
+    #[test]
+    fn legend_hint_is_hidden_when_no_stream_types_match() {
+        let mut model = StreamGraphModel::default();
+        assert!(!stream_graph_legend_shows_hint(&model, true));
+        model
+            .kinds
+            .push(("mainline".to_string(), Color32::WHITE));
+        assert!(stream_graph_legend_shows_hint(&model, true));
+        assert!(!stream_graph_legend_shows_hint(&model, false));
+    }
+
+    #[test]
+    fn canvas_painter_is_clipped_to_the_canvas_rect() {
+        let ctx = egui::Context::default();
+        let canvas = Rect::from_min_size(Pos2::new(120.0, 60.0), Vec2::new(320.0, 200.0));
+        let mut clip = None;
+        ctx.begin_pass(egui::RawInput::default());
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            clip = Some(stream_graph_canvas_painter(ui, canvas).clip_rect());
+        });
+        let _ = ctx.end_pass();
+        assert_eq!(clip.expect("canvas painter"), canvas);
     }
 }

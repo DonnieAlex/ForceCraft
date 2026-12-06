@@ -1050,3 +1050,28 @@ are fixed in this branch with targeted tests.
 | `445-dashboard-source-failed-fixed.png` | P1-12 | Same failure after the copy fix: counts are unavailable until the connection returns; six widgets and three columns unchanged. |
 | `446-empty-dashboard.png` | P1-12 | Empty server and workspace: every count is 0, Resolve is 0, and Out of sync is "—" with the Files-view prerequisite. |
 | `447-dashboard-live.txt` | P1-12 | Environment, build hashes, seed, server counts, defects/fixes, per-frame observations, checks and residual limits. |
+
+## Stream Graph live check (2026-12-04/06)
+
+A disposable loopback server held nine streams in three stream depots with a
+four-level parent hierarchy, plus a depot with a single mainline stream. On a
+private nested X11/Xwayland display the live debug GUI rendered the graph from
+`user-streams`, selected nodes and loaded their specs, filtered by text, type
+and depot, switched the hint layer, zoomed and fitted, and double-clicked a
+node into the Streams view. The run exposed and fixed three real UI defects:
+a toolbar overflow that hid Fit, graph shapes painting outside the canvas, and
+an empty-filter legend overprint. The single-stream and invalid persisted
+states are recorded in the text log; no capture was fabricated.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `448-gui-streamgraph-live.png` | P1-13 | Nine live streams in three depots: roots `//solo/main`, `//streams/main`, `//streams2/main`; `main → dev/rel/virt`, `dev → feat → task`, `streams2 main → dev2`; type legend and "9 stream(s)". |
+| `449-gui-streamgraph-selection.png` | P1-13 | `//streams/main` selected: Path, short name, mainline type, root parent and stream-list title; the details pane loaded from the lazy `user-stream -o` read. |
+| `450-gui-streamgraph-children.png` | P1-13 | Same selection scrolled: `Children: 3` with `//streams/dev`, `//streams/rel`, `//streams/virt`, Open in Streams, Edit Spec and Reload details. |
+| `451-gui-streamgraph-text-filter.png` | P1-13 | Text filter `task`: one task node after Fit at 160%, "1 node(s) have a filtered-out parent and are shown as roots.", task-only legend and "1 stream(s)". |
+| `452-gui-streamgraph-type-filter.png` | P1-13 | Stream type `development`: dev, feat and dev2, `dev → feat` retained, two filtered-out parents and a development-only legend. |
+| `453-gui-streamgraph-clipping-before-fix.png` | P1-13 | Before the clip fix: the filtered task node is painted left of the canvas over the picker and text-filter controls. |
+| `454-gui-streamgraph-single-stream.png` | P1-13 | Depot `solo` has one mainline stream and no edges; the selected details report `Children: 0` and "1 stream(s)". |
+| `455-gui-streamgraph-toolbar-before-fix.png` | P1-13 | Before the toolbar fix: the row ends "- 54% + Refresh"; Fit is painted under the right-aligned Refresh and cannot be clicked. |
+| `456-gui-streamgraph-toolbar-fixed.png` | P1-13 | After the fix: "- 160% + Fit Refresh" all visible in the default 1500px window. |
+| `457-live-stream-graph.txt` | P1-13 | Environment, seed, build hashes, per-step observations, navigation and export result, invalid/no-match/single-stream cases, the three fixes and tests, and residual limits. |
