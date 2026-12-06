@@ -11,6 +11,12 @@ A downgrade is not a normal operation. A newer server may upgrade
 `metadata.db` on first start; an older binary must not open that database. To
 roll back a schema change, restore the old data and the old binary together.
 
+The desktop client does not check for updates and sends no usage data. It has
+no hosted update or analytics endpoint, so an upgrade starts here, with a
+release you selected and verified, not with an in-application prompt. The
+recorded policy and its fail-closed rules are in
+[`decisions/0002-update-analytics.md`](decisions/0002-update-analytics.md).
+
 Retention, verification and pruning rules for checkpoints, rollback copies and
 bundles are in [`backup-retention.md`](backup-retention.md).
 
