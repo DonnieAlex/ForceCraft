@@ -1,0 +1,147 @@
+Live context-menu, double-click and drop acceptance — 2026-12-06
+
+Task
+  P2-13 (issue #296): open the context menus for file, folder, pending
+  changelist, stream and workspace rows; confirm every offered action targets
+  the clicked object, unsupported entries are disabled and explained, then
+  exercise the double-click primary actions and the implemented local-file
+  drop. Internal file-on-file drag remains out of scope and is recorded as
+  [PENDING] with the reason.
+
+Environment
+  Host: alinux-pc. Private kwin_wayland virtual session with Xwayland
+        DISPLAY=:3, 1600x1000; the shared desktop session and the user's
+        settings file were not used.
+  Worktree: ../fc-wt-296, branch issue/296-gui-context.
+  Base: 41ebca36d2e74993584aa9274800865aedabb006 (origin/master).
+  Build: the branch tree including the three fixes below.
+  Binaries (SHA-256):
+    forcecraft      fa059372dd70d4ddf5fca958573d5c01cda5bedd02f0f68d6281049af94c0e26
+    fcc             dbf549f17cec27db1baad296164523ad636ceef8302818fcaf88613a784479cc
+    forcecraft-gui  ea0a8b9604b8df4fdd83ec975e5cc2c5ff17f0bf95c417117390093fa9d2a74e
+  Server: 127.0.0.1:18696, FORCECRAFT_ROOT=/tmp/opencode/fc-296/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept.
+  Client: user accept, workspace accept-ws, root /tmp/opencode/fc-296/ws,
+          view //depot/... //accept-ws/...
+  Input/capture: XTest pointer and key events, a local XGetImage capture of
+          the GUI window, and ImageMagick conversion. Settings and the
+          single-instance socket were isolated with FORCECRAFT_GUI_SETTINGS
+          and FORCECRAFT_GUI_SOCKET.
+
+Seed
+  Depot //depot with src/hello.txt (two revisions), src/util.rs,
+  docs/readme.md and assets/pixel.png. Default changelist: util.rs edit.
+  Numbered changelist 3 "Context menu pending work": readme.md and hello.txt
+  edits. Second workspace probe-ws with root /tmp/opencode/fc-296/probe.
+  Stream depot `streams` with mainline //streams/main and development child
+  //streams/dev.
+
+Procedure and observations
+  1. File row. Right-clicked util.rs in Files. The menu title/refresh entry
+     named that file, and File Properties... opened "File Properties: util.rs"
+     with Depot path //depot/src/util.rs, head #1 and fileSize 13. The tracked
+     file left Mark for Add... and Delete Local File greyed; their reasons are
+     "This file is already tracked." and "Tracked files must be reverted, not
+     removed locally." Check Out..., Rename/Move..., Change Filetype...,
+     Diff..., Revision Graph and Time-lapse stayed enabled. See
+     568-gui-file-context.png and 569-gui-file-properties-target.png.
+  2. Folder row. Right-clicked the live src folder in the Depot tree. Check
+     Out..., Mark for Add..., Rename/Move... and the file actions were disabled
+     for the folder, while Folder History, Diff Files Against..., Find File...,
+     New Folder... and Refresh 'src' stayed enabled. Unsupported entries carry
+     reasons, including "Removing an unopened file from a workspace is not
+     exposed by the client core.", "Cross-stream merge/integrate is not
+     implemented; use the resolve workflow.", "Cross-stream file copy is not
+     implemented; use Branch or Populate.", "Branching files is not implemented
+     in this client.", "Per-change undo is not implemented; use Revert or the
+     editor.", "The clean command is not implemented; use Reconcile Offline
+     Work." and "Applying labels to files is not implemented; edit a label spec
+     in the Labels view." Folder History opened "History of Folder: //depot/src"
+     and logged user-filelog -m 200 //depot/src/..., listing changes 1 and 2.
+     See 570-gui-folder-context.png and 571-gui-folder-history-target.png.
+  3. Pending changelist. Right-clicked change 3 "Context menu pending work".
+     The menu named change 3 in View Pending Changelist '3', Edit Pending
+     Changelist '3' and Delete Pending Changelist '3'; Submit... was enabled
+     for the numbered change. Resolve Files... and Move All Files... were
+     disabled for an empty selection, Unshelve... because the change has no
+     shelf, and Remove All Jobs with "Use Edit Pending Changelist to add or
+     remove jobs for this changelist." View Pending Changelist opened
+     "Pending Changelist: 3" with the two files, and Submit... opened "Submit
+     Changelist: 3" with the same two files. See 572-gui-pending-context.png
+     and 573-gui-pending-editor-target.png.
+  4. Stream. Right-clicked //streams/dev. View Stream opened "Stream Spec:
+     //streams/dev" with Parent //streams/main and Type development. The menu
+     kept Merge/Integrate Files to '//streams/dev'..., Copy Files to
+     '//streams/dev'..., Branch Files..., Resolve Stream..., Diff Stream
+     Against Have Revision..., Stream History and Stream Revision Graph
+     disabled with their reasons ("Cross-stream merge/integrate is not
+     implemented; use the stream spec merge or resolve workflows.",
+     "Cross-stream file copy is not implemented; use Branch or Populate.",
+     "The client core has no stream-resolve command (p4 resolve -S); resolve
+     files individually.", "Stream-level diff is not implemented; open file
+     history and diff revisions.", "Stream spec history is not exposed by the
+     client core." and "A stream-level revision graph is not implemented; open
+     a file's revision graph."). See 574-gui-stream-context.png and
+     575-gui-stream-view-target.png.
+  5. Workspace. Right-clicked probe-ws, not the current accept-ws. View
+     Workspace 'probe-ws' opened "Workspace: probe-ws" with Client probe-ws and
+     Root /tmp/opencode/fc-296/probe, proving the menu followed the clicked row
+     rather than the current connection. See 576-gui-workspace-context.png and
+     the support frame context-workspace-view-target.png.
+  6. Double-click. With the default matrix, double-clicking change 3 in Pending
+     expanded it to readme.md, hello.txt and Shelved Items (0). In Preferences >
+     Double Click the File row was set to Preview (persisted as
+     ui.doubleclick.v1.filerow=preview); double-clicking util.rs then selected
+     Preview and rendered "util.rs workspace" with the single line
+     "util pending". The same page states the actions each object type cannot
+     offer, e.g. "Not available for Tree folder: Preview, Diff, History,
+     Properties" and "Not available for Stream: Preview, Diff, History,
+     Properties". See context-doubleclick-preview.png and
+     context-prefs-doubleclick.png.
+  7. Drag and drop. The Drag and Drop page keeps local OS drops enabled and
+     disables the three internal gestures with the explanation that the tables
+     and tree use click-only hit testing and no internal drag changes server
+     state. A synthetic local drop of the untracked ws/src/drop-new.txt through
+     the documented FORCECRAFT_GUI_DROP hook queued user-add; the Log reported
+     "//depot/src/drop-new.txt#1 - add default change (text)", the default
+     changelist grew to two files, and `fcc opened -a` listed the add. See
+     context-drag-drop.png and context-prefs-dragdrop.png. Internal
+     file-on-file diff, move-to-changelist and directory integrate remain
+     [PENDING]: there is no internal drag source or drop target in the custom
+     tables/tree, so those preferences stay disabled instead of pretending to
+     work.
+
+Defects and fixes
+  1. Dialog action row under the Log panel. The Pending Changelist and Submit
+     dialogs defaulted to 720 px tall and painted their Save/Cancel row over the
+     bottom Log panel, which received the clicks: Cancel did nothing and the
+     buttons were unreachable. They now use the same interactive-area clamp as
+     the spec editor, keep the body in a scroll area and pin the action row
+     above the panel; Cancel closes both editors. Before:
+     context-pending-editor-before-fix.png; after: 573 and the support frame
+     context-submit-editor-after-fix.png. Test:
+     spec_window_geometry_tests::pending_dialog_default_geometry_keeps_the_action_row_above_the_log.
+  2. Files details showed the wrong row when sorted. The details pane indexed
+     the unsorted table model, so selecting util.rs after a descending sort
+     displayed pixel.png while the table highlighted util.rs. It now reads the
+     same visible/sorted rows as the table. Before:
+     context-file-details-before-fix.png; after: context-doubleclick-preview.png.
+     Test: selection_details_tests::file_details_follow_the_sorted_visible_rows.
+  3. Double-click Preview loaded content without showing it. A preview action
+     set the preview state but left the Details tab active. It now selects the
+     view's Preview tab. Test:
+     selection_details_tests::double_click_preview_selects_the_preview_tab.
+  `cargo test -p forcecraft-gui` 213 passed at this tree.
+
+Checks and residual
+  scripts/check-original-prose.sh passes. scripts/check-evidence-index.sh
+  reports the expected 528-567 gap because this branch uses the reserved
+  568-577 range while the parallel evidence branches are not merged; the
+  numbered files 568-577 themselves are contiguous and indexed.
+  Residual limits: disabled-menu reason tooltips were not captured as frames
+  (the disabled state is visible and the reason strings are quoted from the
+  source and the Double Click page); workspace and stream actions were proven
+  with View rather than Switch/Delete to keep the disposable server intact;
+  only the X11/Xwayland backend was exercised; the double-click matrix was
+  checked on Files rows, Pending changelists and the preference page, not every
+  object type live.
