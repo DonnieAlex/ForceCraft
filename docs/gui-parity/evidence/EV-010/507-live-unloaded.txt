@@ -1,0 +1,153 @@
+Unloaded surface live check — 2026-12-06
+
+Task
+  P2-1 (issue #284): live-verify the Unloaded surface on a disposable loopback
+  server and GUI. Check the empty state, unload and reload of a workspace and a
+  label, all three archived object sections, the filters, an invalid/stale
+  reload target, and the resulting server state. Record any intentionally
+  unimplemented part as [PENDING] with the core reason.
+
+Build and environment
+  Base: origin/master c94212b, later merged with origin/master 7db41648 before
+        the docs commit. The GUI captures were taken from the debug binary
+        built at fix commit c62bd47 (the merge does not touch Gui/src).
+  GUI:  target/debug/forcecraft-gui, SHA-256
+        68bb0be10ec79809b976ebbdc125bf1eb61df16cd490dff3b48fc66c0730fba2.
+  Server: target/debug/forcecraft, SHA-256
+        9b97fe6bd2a4faa3a611662051e78013ec9d3b38e1d9f2718c51d081dc7ea6ee,
+        FORCECRAFT_PORT=18507, FORCECRAFT_BIND=127.0.0.1,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-284/root,
+        FORCECRAFT_SUPERUSER=accept, loopback only.
+  Client: fcc, SHA-256
+        8b8daacce00e0bc189b0443cd25f823761fce1cac53cbdf31afec869dfa8a30b.
+  Workspace: accept-ws, user accept, root /tmp/opencode/fc-284/ws,
+        view //depot/... //accept-ws/...
+  Second workspace: old-ws, owner accept, root /tmp/opencode/fc-284/oldws.
+  Display: private kwin_wayland virtual session with Xwayland on DISPLAY=:3,
+        1600x1000. The shared host display was not used.
+  Settings/socket: isolated FORCECRAFT_GUI_SETTINGS and
+        FORCECRAFT_GUI_SOCKET files under /tmp/opencode/fc-284.
+  Input/capture: XTest pointer and keyboard events on the private Xwayland
+        display; ImageMagick import of the live window; the built-in
+        FORCECRAFT_GUI_SCREENSHOT hook only for the empty-state frame.
+
+Seed
+  Change 1 "Seed unloaded surface check" added //depot/src/hello.txt,
+  //depot/src/util.rs and //depot/docs/readme.md. Change 2 edited hello.txt.
+  Labels rel-1 and rel-2 were written with `fcc label -i`. A stream depot
+  //streams with mainline //streams/main and development //streams/dev was
+  written with `fcc depot -i` and `fcc stream -i`. Two workspaces existed,
+  accept-ws and old-ws. No demo or sample rows were shown.
+
+Results
+  498  Empty state. Before any object was archived the surface opened on the
+       Workspaces section with "0 archived workspaces" and "No archived
+       objects match these filters." The Show deleted checkbox is rendered
+       disabled. No placeholder row is shown.
+  499  Workspace context menu before and after the fix (left: baseline binary;
+       right: final binary). Before the fix the menu offered View, Switch, Get
+       Revision, New, Create/Update, Edit, Rename, Delete and Refresh but no
+       unload entry, so Action::UnloadObject(Workspace) was unreachable even
+       though its dispatch and confirmation existed. After the fix the same
+       menu contains "Unload Workspace 'old-ws'..." and "Open Unloaded
+       Workspaces...".
+  500  Choosing Unload Workspace opens the confirmation "Unload Workspace
+       'old-ws'?" with Unload and Cancel. The note states that the
+       specification is archived on the server, that depot files, label
+       contents and revisions are not deleted, and that it can be restored
+       from the Unloaded surface.
+  501  After confirming, the main Workspaces view dropped old-ws and the
+       surface listed "1 archived workspaces": name old-ws, owner accept, type
+       workspace, root /tmp/opencode/fc-284/oldws, date 2026/12/06 and a
+       Reload... control. The server reported the same object:
+         Unloaded Client old-ws owner=accept date=2026/12/06
+         root='/tmp/opencode/fc-284/oldws' description=''
+       and `fcc clients` no longer listed old-ws.
+  502  Reload... opened "Reload Workspace 'old-ws'?" inline. Confirming ran
+       user-reload and returned the surface to "0 archived workspaces" with
+       the empty-state sentence, while the main view showed both workspaces
+       again (2 matches). The server then listed accept-ws and old-ws under
+       `fcc clients` and `fcc unloaded` was empty.
+  503  Labels section after unloading rel-1 through "Unload Label 'rel-1'..."
+       and its confirmation. The surface listed "1 archived labels" with name
+       rel-1, owner accept, type label, an empty parent, date and description.
+       The section was opened with the filter-bar Unloaded... control while
+       the Labels view was active, which after the second fix opens Labels
+       rather than Streams. The server listed rel-1 under `fcc unloaded` and
+       `fcc labels` showed only rel-2.
+  504  Streams section after `fcc unload -s //streams/dev`. The surface listed
+       "1 archived streams" with path //streams/dev, owner accept, type
+       development, parent //streams/main, date and description. This
+       completes the three archived object types with live rows.
+  505  Workspace section with Name filter "zzz" against one archived object.
+       The surface said "No archived objects match these filters." while the
+       section count stayed "1 archived workspaces", so the filter hides rows
+       without rewriting the archived count. Clearing the filters restored
+       the row.
+  506  Stale/invalid target. With old-ws still shown as archived in the
+       surface, old-ws was reloaded directly on the server. A Reload... from
+       the stale row then produced the red line "Error: Workspace 'old-ws':
+       Client 'old-ws' is already loaded.", the row Status became "failed",
+       the Log recorded the same line and the error counter incremented. The
+       surface does not silently pretend the reload succeeded.
+  Reload results for labels: the same Reload.../confirmation flow restored
+       rel-1; the server listed rel-1 and rel-2 under `fcc labels` and
+       `fcc unloaded` was empty. This is recorded here rather than as a
+       separate numbered frame.
+  Restart persistence: with old-ws and //streams/dev archived, the server was
+       stopped and restarted against the same root. `fcc unloaded` still
+       listed both objects, and `fcc reload -c old-ws` restored the workspace.
+  Invalid selection: `handle_action(UnloadObject(Workspace))` with no selected
+       workspace row reports "Select a workspace row first." and opens no
+       confirmation; the GUI test below pins that path.
+
+Defects found and fixed
+  1. Workspace unload had no entry point. The dispatch, confirmation and
+     server command all existed, but CtxKind::WorkspaceRow in the context menu
+     stopped at Delete and Refresh. The menu now has
+     "Unload Workspace '<name>'..." wired to Action::UnloadObject(Workspace)
+     with the existing blocker (not connected, busy, already archived,
+     non-owner) and "Open Unloaded Workspaces..." wired to
+     Action::ShowUnloaded(Workspace).
+  2. The filter-bar Unloaded... control always opened the Streams section, even
+     when used from Workspaces or Labels (the surface in frame 503 was opened
+     from Labels). It now picks the section from the active view:
+     Workspaces -> Workspaces, Labels -> Labels, Streams/Stream Graph ->
+     Streams, other views keep Streams.
+  Both fixes are in Gui/src/main.rs only.
+
+Targeted tests
+  cargo test -p forcecraft-gui unloaded_surface_tests -> 4 passed
+    workspace_context_menu_offers_unload_and_open_unloaded
+    workspace_unload_entry_is_disabled_for_an_archived_workspace
+    unload_action_without_a_workspace_selection_reports_it
+    filter_bar_unloaded_button_follows_the_active_view
+  cargo test -p forcecraft-gui -> 187 passed, 0 failed.
+
+Checks
+  scripts/check-evidence-index.sh (see the repository check output for the
+    exact count; this branch reserves 498-507 while 468-497 belong to parallel
+    agents).
+  ./scripts/check-original-prose.sh -> ok.
+
+[PENDING]
+  - Show deleted is intentionally disabled. The core's user-unloaded listing
+    reports archived objects only and has no deleted-object state, so the
+    surface cannot show deleted objects without inventing one. The control
+    carries that reason as its hover text.
+  - Unload/reload ownership is enforced by the server. The client can only
+    pre-check an owner it already listed; it cannot prove a super-user grant.
+    The live run used the configured super user and did not exercise a
+    non-owner refusal through the GUI.
+  - Reload restores the archived specification as stored, so no P1-5 spec
+    decision is required; the P2-1 note about reusing the spec form does not
+    apply to the current core reload path.
+
+Residual
+  - After a failed stale reload the row stays visible with Status "failed"
+    until Refresh; the surface keeps the error readable instead of refetching
+    automatically.
+  - Only the X11/Xwayland backend was exercised.
+  - The section count is the number of archived objects in that section, not
+    the number of rows surviving the filters; frame 505 states both values.
+  - The server and workspace are disposable and no system service was created.

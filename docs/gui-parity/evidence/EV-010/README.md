@@ -1099,3 +1099,26 @@ wildcard queries to the whole depot. The query builder was fixed and covered by
 | `466-find-deleted-included.png` | P1-14 | The same query with exclusion off returns `//depot/src/removed.txt #2 delete change 5 text`. |
 | `467-find-navigation-open.png` | P1-14 | Open on the `hello.txt` result sets the address to `//depot/src/`, expands and selects the file in the depot tree, lists 1/1 in Files and shows the path in the status bar. |
 | `live-find-file-runs.txt` | P1-14 | Environment, build hashes, seed, per-step observations, the scope fix and test, and residual limits. |
+
+## Unloaded surface live check (2026-12-06)
+
+A disposable loopback server held two workspaces, two labels, a stream depot
+with a mainline and a development stream, and a three-file depot. The live
+debug GUI opened the Unloaded surface, unloaded a workspace and a label through
+their context menus, reloaded both through the surface, and exercised the
+stream section, filters, the empty state, a stale reload target and server
+restart persistence. Two defects were fixed: the workspace context menu had no
+unload entry, and the filter-bar Unloaded... control always opened Streams.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `498-gui-unloaded-empty.png` | P2-1 | Empty state: the Workspaces section says "0 archived workspaces" and "No archived objects match these filters."; Show deleted is rendered disabled. |
+| `499-gui-workspace-menu-before-after.png` | P2-1 | Workspace context menu before the fix (left: no unload entry) and after (right: "Unload Workspace 'old-ws'..." and "Open Unloaded Workspaces..."). |
+| `500-unload-workspace-confirm.png` | P2-1 | "Unload Workspace 'old-ws'?" confirmation with the archive/restore note; Unload and Cancel. |
+| `501-unloaded-workspaces-list.png` | P2-1 | Workspaces section after unload: "1 archived workspaces", old-ws with owner accept, type workspace, root /tmp/opencode/fc-284/oldws, date and a Reload... control; the main view no longer lists old-ws. |
+| `502-workspace-reloaded.png` | P2-1 | After the reload confirmation the surface is empty again and the main Workspaces view shows both workspaces; the server again lists accept-ws and old-ws and `fcc unloaded` is empty. |
+| `503-unloaded-labels-list.png` | P2-1 | Labels section opened from the Labels view's Unloaded... control (Labels, not Streams): "1 archived labels", rel-1 with owner, type label, date and description. |
+| `504-unloaded-streams-list.png` | P2-1 | Streams section: "1 archived streams", //streams/dev, type development, parent //streams/main, owner and description. |
+| `505-unloaded-filter-empty.png` | P2-1 | Name filter "zzz" hides the one archived row and says "No archived objects match these filters." while the section count stays "1 archived workspaces". |
+| `506-unloaded-stale-reload.png` | P2-1 | A row whose object was reloaded server-side keeps its stale entry; Reload... now shows "Error: Workspace 'old-ws': Client 'old-ws' is already loaded." and Status "failed". |
+| `507-live-unloaded.txt` | P2-1 | Environment, build hashes, seed, per-step observations, the two fixes and tests, restart persistence, [PENDING] items and residual limits. |

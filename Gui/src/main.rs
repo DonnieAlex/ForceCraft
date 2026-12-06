@@ -73295,6 +73295,18 @@ mod unloaded_surface_tests {
     }
 
     #[test]
+    fn unload_action_without_a_workspace_selection_reports_it() {
+        let _settings = SettingsTestGuard::new("unloaded-workspace-none-selected");
+        let mut app = App::new(egui::Context::default(), None);
+        app.connected = true;
+        app.active_tab = MainTab::Workspaces;
+        app.selected_row[MainTab::Workspaces.index()] = None;
+        app.handle_action(Action::UnloadObject(UnloadKind::Workspace));
+        assert!(app.unloaded.unload_confirm.is_none());
+        assert_eq!(app.status, "Select a workspace row first.");
+    }
+
+    #[test]
     fn workspace_unload_entry_is_disabled_for_an_archived_workspace() {
         let _settings = SettingsTestGuard::new("unloaded-workspace-archived");
         let mut app = App::new(egui::Context::default(), None);
