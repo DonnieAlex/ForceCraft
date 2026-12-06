@@ -964,3 +964,28 @@ fixed and covered by a GUI test.
 | `415-bookmark-removed.png` | P1-9 | After Remove, the list holds only `WS source`; the removed depot entry is gone from the settings store. |
 | `416-bookmarks-after-relaunch.png` | P1-9 | After a kill/relaunch both bookmarks return with the same labels, targets, server, user and workspace. |
 | `417-bookmarks-goto-live.txt` | P1-9 | Environment, seed, per-step observations, empty/stale target checks, the Go To change fix and test, persistence/removal settings excerpts and residual limits. |
+
+## Custom tools and HTML surface live check (2026-12-04)
+
+A disposable loopback server and workspace with one selected tracked file
+exercised the tools manager, the tool editor, a file context-menu entry, the
+exact-command confirmation, a successful argv run and two failure paths. A
+local HTML document with script, remote-resource and `javascript:` content was
+opened in the sandboxed tab while an HTTP listener confirmed that nothing was
+fetched. The run exposed and fixed one rendering defect: HTML table cells put
+each character on its own line.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `418-gui-custom-tools-manager.png` | P1-10 | Custom Tools manager lists Argv Tool, Broken Program and Exit Seven as File-selection in-app-console tools; the window states arguments are an argv vector, never a shell. |
+| `419-gui-custom-tool-editor.png` | P1-10 | Add Custom Tool with name, description, program, `%f %F %d %D %c %p %u %s` argument template, working directory, terminal, applicability and context-menu inclusion; saved as a File-selection tool. |
+| `420-gui-file-context-custom-tools.png` | P1-10 | The tracked notes.md context menu exposes a Custom Tools submenu with all three enabled file tools. |
+| `421-gui-custom-tool-confirm.png` | P1-10 | Confirmation shows the exact substituted command for `%f`, `%p`, `%u`, `%s` and `%d`, the selected file and the working directory. |
+| `422-gui-custom-tool-console-argv.png` | P1-10 | In-app console lists the ten argv entries, the substituted values and `cwd`; status Completed and Log "Tool 'Argv Tool' completed". |
+| `423-gui-custom-tool-bad-program.png` | P1-10 | Missing program: red "Could not start: No such file or directory (os error 2)" in the console and the Log. |
+| `424-gui-custom-tool-exit-code.png` | P1-10 | Non-zero exit: "Exited with status 7", the red stderr line "failing on purpose" and the Log status line. |
+| `425-gui-html-tab-sample.png` | P1-10 | The documented sample renders headings, lists, a two-column table and a preformatted local-path example. |
+| `426-gui-html-injection-blocked.png` | P1-10 | A local document with script, stylesheet, image, iframe, `javascript:` link and entity-encoded tags renders only safe text; warnings list every removed construct and the HTTP listener recorded no request. |
+| `427-gui-html-subset-help.png` | P1-10 | HTML API Help lists the supported subset, the disabled-by-design features (scripts, API, windows, actions, remote URLs, images, stylesheets, frames, plugins, network) and the 256 KiB/5000-line limits. |
+| [`html-table-before-fix.png`](html-table-before-fix.png) | P1-10 | Defect frame: the same table before the fix renders header text one character per line (`C/a/p/a`, `S/t/a/t`). |
+| [`live-custom-tools-html.txt`](live-custom-tools-html.txt) | P1-10 | Environment, build hashes, seed, step log, safety-boundary observations, the table fix and its tests, checks and residual limits. |

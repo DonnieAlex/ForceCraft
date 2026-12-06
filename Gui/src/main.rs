@@ -17428,6 +17428,30 @@ fn draw_html_runs(ui: &mut egui::Ui, runs: &[HtmlInline], size: f32, bold: bool)
     });
 }
 
+fn draw_html_cell_runs(ui: &mut egui::Ui, runs: &[HtmlInline], header: bool) {
+    // A grid cell must report its natural width. `horizontal_wrapped` asks
+    // for the remaining row width, which is zero while the grid is measuring
+    // columns, so every run ends up wrapped one character per line. A plain
+    // horizontal layout with extend-mode labels keeps a table cell on one
+    // line and lets the grid size the column from the header and body text.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for run in runs {
+            let mut text = RichText::new(&run.text).size(13.5);
+            if header || run.bold {
+                text = text.strong();
+            }
+            if run.italic {
+                text = text.italics();
+            }
+            if run.code {
+                text = text.monospace().color(ACCENT);
+            }
+            ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
+        }
+    });
+}
+
 fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
     if !doc.title.is_empty() {
         ui.label(RichText::new(&doc.title).size(20.0).strong());
@@ -17484,22 +17508,7 @@ fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
                     for (row_index, row) in rows.iter().enumerate() {
                         for cell in row {
                             let is_header = *header && row_index == 0;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                for run in cell {
-                                    let mut text = RichText::new(&run.text).size(13.5);
-                                    if is_header || run.bold {
-                                        text = text.strong();
-                                    }
-                                    if run.italic {
-                                        text = text.italics();
-                                    }
-                                    if run.code {
-                                        text = text.monospace().color(ACCENT);
-                                    }
-                                    ui.label(text);
-                                }
-                            });
+                            draw_html_cell_runs(ui, cell, is_header);
                         }
                         ui.end_row();
                     }
@@ -76700,6 +76709,94 @@ mod date_display_tests {
             format_date_time("2026-12-04T19:32:25 UTC", os),
             "04/12/2026 19:32:25"
         );
+    }
+}
+
+#[cfg(test)]
+mod html_tests {
+    use super::*;
+
+    fn collect_text_shapes(shape: &egui::Shape, out: &mut Vec<(String, usize)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                out.push((text.galley.text().to_string(), text.galley.rows.len()));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_shapes(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn table_cells_render_as_single_unwrapped_labels() {
+        let doc = parse_html_document(
+            "<table><tr><th>Capability</th><th>Status</th></tr>\
+             <tr><td>Script</td><td>blocked</td></tr></table>",
+        )
+        .expect("table parses");
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            shapes.clear();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_html_document(ui, &doc);
+                });
+            });
+            for clipped in output.shapes {
+                collect_text_shapes(&clipped.shape, &mut shapes);
+            }
+        }
+        for expected in ["Capability", "Status", "Script", "blocked"] {
+            let found = shapes
+                .iter()
+                .find(|(text, _)| text == expected)
+                .unwrap_or_else(|| panic!("cell text {expected:?} missing from {shapes:?}"));
+            assert_eq!(
+                found.1, 1,
+                "cell text {expected:?} wrapped over {} rows",
+                found.1
+            );
+        }
+    }
+
+    #[test]
+    fn script_and_remote_references_are_stripped() {
+        let doc = parse_html_document(
+            "<script>alert('pwn')</script><p>safe text</p>\
+             <img src=\"http://127.0.0.1/probe\"><a href=\"javascript:alert(1)\">label</a>",
+        )
+        .expect("document parses");
+        let rendered = doc
+            .blocks
+            .iter()
+            .map(|block| match block {
+                HtmlBlock::Heading(_, runs)
+                | HtmlBlock::Paragraph(runs)
+                | HtmlBlock::Quote(runs) => html_runs_text(runs),
+                HtmlBlock::ListItem { runs, .. } => html_runs_text(runs),
+                HtmlBlock::Table { rows, .. } => rows
+                    .iter()
+                    .flatten()
+                    .map(|cell| html_runs_text(cell))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                HtmlBlock::Pre(text) => text.clone(),
+                HtmlBlock::Rule => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(rendered.contains("safe text"));
+        assert!(rendered.contains("label"));
+        assert!(!rendered.contains("alert"));
+        assert!(doc.warnings.iter().any(|warning| warning.contains("Script")));
+        assert!(doc
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Remote")));
     }
 }
 
