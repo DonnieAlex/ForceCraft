@@ -1,0 +1,77 @@
+Search and code-review boundary check (issue #304)
+Date: 2026-12-06
+
+Build
+-----
+Base: b798e023495933115976e0773460b3485e9e67f6 (origin/master)
+Working tree: issue/304-review-surface plus the #304 change
+Server: target/debug/forcecraft
+        SHA-256 ceac956800633aa64eb6eb18511356005833a6d35cafe1cf97af7ae17ea49a16
+Client: target/debug/fcc
+        SHA-256 e7a6ad9ca2ee92faec01d900825fc94f5a3b40912a738899767fe48deedb44b2
+GUI:    target/debug/forcecraft-gui
+        SHA-256 2041fd237aa54eb3f112aed461f6e8eeedbe8e412760006d5b10bb1964070442
+
+Display: private kwin_wayland virtual session with Xwayland on :2,
+         1600x1000. The built-in PPM screenshot hook captured the rendered
+         frame; no desktop session, production server or user settings file
+         was used. Settings contained only server, user, client, cwd and
+         ui.version.
+Server: 127.0.0.1:19406, root /tmp/opencode/fc-304/root, user probe,
+        workspace probe-ws at /tmp/opencode/fc-304/ws.
+Seed: one submitted change with two .txt files and one .md file; see 653.
+
+Supported local search
+----------------------
+Frame 652: Find File with pattern *.txt and scope //depot/... reports
+"Showing 2 of at most 500 result(s)" and lists //depot/src/a.txt and
+//depot/src/b.txt, both #1 add change 1 text. Date and Size stay — because
+the files reply does not carry them. This is the working desktop search
+path from P1-14.
+
+CLI content search is `fcc grep`; 653 records depot-wide, single-file,
+case-folded and empty results. History filtering is the existing client-side
+filter over filelog/changes rows and was not changed by this issue.
+
+Disabled hosted surface
+-----------------------
+Frame 651: the Find dialog opens from a content-search request (Ctrl+F) but
+keeps Find File as the only executable tab. Find Text and Search Service are
+dim and their hover text gives the exact reason. The inline note says no
+content-result view exists, that the CLI grep is the supported content path,
+and that Search Service and Code Review Service have no hosted endpoint and
+are never contacted.
+
+The Search menu adds disabled `Search Service...` and `Code Review
+Service...` entries. Both carry a reason and no Action, so no command can be
+dispatched. No review endpoint, credential, HTTP client, upload path or
+retry timer exists in the GUI.
+
+Tests
+-----
+New `search_boundary_tests` (4):
+- find_text_names_the_supported_cli_grep_path
+- hosted_search_and_review_services_are_disabled_without_an_endpoint
+- requesting_find_text_keeps_the_executable_dialog_mode
+- service_menu_entries_have_a_reason_and_no_action
+
+The client alias test now also covers grep -> user-grep, review ->
+user-review and reviews -> user-reviews.
+
+Targeted results:
+  cargo test -p forcecraft-gui   -> 249 passed, 0 failed
+  cargo test -p forcecraft-client -> 95 lib + 24 fcc passed, 0 failed
+  cargo check -p forcecraft-gui  -> clean
+  ./scripts/check-original-prose.sh -> ok
+
+Decision and residual
+---------------------
+Decision 0003 records the boundary: no hosted search index and no hosted
+review service, no endpoint and no upload; the desktop never contacts one.
+The local Find File, the CLI grep and the History filters are the supported
+search surfaces.
+
+Remaining [PENDING]: a desktop content-result view over `user-grep`, a
+hosted search backend, and any review action/status/link. These stay
+unimplemented rather than faked. Only the X11/Xwayland backend was
+exercised.

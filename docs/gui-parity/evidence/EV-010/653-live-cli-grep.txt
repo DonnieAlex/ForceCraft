@@ -1,0 +1,59 @@
+CLI content-search check (issue #304)
+Date: 2026-12-06
+
+Server: target/debug/forcecraft from this worktree (base b798e02 plus the
+        #304 change), loopback 127.0.0.1:19406, disposable root
+        /tmp/opencode/fc-304/root.
+Client: target/debug/fcc from the same build.
+        SHA-256 e7a6ad9ca2ee92faec01d900825fc94f5a3b40912a738899767fe48deedb44b2.
+Workspace: probe-ws, root /tmp/opencode/fc-304/ws,
+        view //depot/... //probe-ws/...
+Seed: one submitted change with three text files:
+      //depot/src/a.txt#1    "alpha", "needle one", "gamma"
+      //depot/src/b.txt#1    "NEEDLE upper", "beta", "needle lower"
+      //depot/docs/readme.md#1  "no match here"
+
+The core's content search is `user-grep`. The client exposes it as `grep`.
+It searches head-revision text under the filespec, not a local index and not
+a hosted service. `-n` prints the line number; `-i` folds case.
+
+$ fcc grep -n -e needle //depot/...
+//depot/src/a.txt#1:2:needle one
+//depot/src/b.txt#1:3:needle lower
+rc=0
+
+$ fcc grep -n -i -e NEEDLE //depot/...
+//depot/src/a.txt#1:2:needle one
+//depot/src/b.txt#1:1:NEEDLE upper
+//depot/src/b.txt#1:3:needle lower
+rc=0
+
+$ fcc grep -n -e absent //depot/...
+rc=0
+
+$ fcc grep -n -e needle //depot/src/a.txt
+//depot/src/a.txt#1:2:needle one
+rc=0
+
+$ fcc help grep
+usage: fcc [global options] grep [options] [arguments]
+
+Wire command: user-grep
+Run `fcc help` for global options and the command list.
+rc=0
+
+Observations
+------------
+- A depot-wide and a single-file filespec both return the expected lines.
+- Case folding is opt-in with -i; the case-sensitive form returns only the
+  two lower-case matches.
+- A pattern with no hit ends with rc=0 and no output, so the caller must treat
+  an empty result as "no match", not as an error.
+- No network destination other than the configured server was contacted.
+
+Limit
+-----
+The GUI Find dialog still has no content-result view. It points at this
+command instead of presenting a second result table; see 651 and the decision
+record. This check does not exercise annotations, revisions other than head,
+or a huge result set.

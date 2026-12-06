@@ -11,3 +11,6 @@ unimplemented.
 - [0002 — No update check and no analytics by default](0002-update-analytics.md)
   — no hosted update or usage endpoint, no beacon or identifier; the GUI keeps a
   local placeholder and disabled controls until an explicit opt-in exists.
+- [0003 — Local search only; no hosted search or review service](0003-search-review-boundary.md)
+  — Find File, `fcc grep` and the History filter are the supported search
+  surfaces; hosted search and review stay disabled with no endpoint or upload.

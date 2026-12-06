@@ -1507,6 +1507,9 @@ mod tests {
             ("update", "user-update"),
             ("blame", "user-annotate"),
             ("flush", "user-flush"),
+            ("grep", "user-grep"),
+            ("review", "user-review"),
+            ("reviews", "user-reviews"),
         ] {
             assert_eq!(command_func(alias), Some(wire), "alias {alias}");
         }

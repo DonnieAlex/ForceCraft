@@ -924,21 +924,28 @@ const BOOKMARK_ADD_DEFAULT_POS: (f32, f32) = (300.0, 180.0);
 const GOTO_DEFAULT_SIZE: (f32, f32) = (520.0, 270.0);
 const GOTO_DEFAULT_POS: (f32, f32) = (300.0, 170.0);
 
-// Find File (P1-14). The core's `files` command is the only search primitive:
-// it takes wildcard depot patterns, `-e` (exclude deleted) and `-m <cap>`.
-// There is no content/grep command, so Find Text stays disabled instead of
-// pretending the depot was indexed.
+// Find File (P1-14). The core's `files` command takes wildcard depot patterns,
+// `-e` (exclude deleted) and `-m <cap>`. The core also exposes `grep`, but this
+// dialog has no content-result view; the disabled text tab names the supported
+// CLI path instead of pretending the depot is indexed by a service.
 const FIND_DEFAULT_SIZE: (f32, f32) = (900.0, 560.0);
 const FIND_DEFAULT_POS: (f32, f32) = (220.0, 110.0);
 const FIND_DEFAULT_MAX: usize = 500;
 const FIND_MAX_RESULTS: usize = 5000;
 const FIND_TEXT_UNAVAILABLE: &str =
-    "Find Text is unavailable: the bundled core exposes no grep, content index or search service. \
-     Find File only searches names and depot paths.";
+    "Find Text is not shown here: the desktop has no content-result view, so this dialog can only \
+     run the core's files name search. The core does support content search through `grep`; use \
+     `fcc grep -n -e <text> <filespec>` from the CLI.";
 const FIND_SERVICE_UNAVAILABLE: &str =
-    "Search Service is unavailable: the bundled core has no server-side search backend.";
+    "Search Service is unavailable: ForceCraft bundles no hosted search index, and the desktop \
+     never contacts one. Local Find File and the CLI grep are the supported search paths.";
+const REVIEW_SERVICE_UNAVAILABLE: &str =
+    "Code Review Service is unavailable: no review endpoint, credential or upload path is \
+     configured or bundled, so the desktop never sends a review command or content. `fcc review` \
+     only asks the server for the submitted-change list.";
 const FIND_TEXT_FALLBACK: &str =
-    "Find Text cannot run against this core; the dialog switched to Find File.";
+    "Find Text has no desktop result view; this dialog opened Find File. Run \
+     `fcc grep -n -e <text> <filespec>` for content search.";
 const FIND_CASE_NOTE: &str =
     "Pattern matching is case-sensitive in the core (no match-case option); the result filter below \
      is case-insensitive.";
@@ -26704,6 +26711,20 @@ impl App {
                 self.run_find();
             }
         }
+        static FIND_TEXT_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        // Acceptance hook: open the Find dialog through the content-search
+        // request so a frame records the supported File tab and the exact
+        // disabled Text/Service reasons. Inert unless the variable is set.
+        if std::env::var_os("FORCECRAFT_GUI_FIND_TEXT").is_some() {
+            if !FIND_TEXT_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.connected
+                && self.busy.is_none()
+            {
+                FIND_TEXT_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.open_find(FindMode::Text);
+            }
+        }
         static REVGRAPH_FILTERS_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if let Ok(raw) = std::env::var("FORCECRAFT_GUI_REVGRAPH_FILTERS") {
@@ -35180,6 +35201,9 @@ impl App {
                 "Stream-name search is not implemented; Find File searches depot paths.",
             ),
             item_sc("Go To...", "Ctrl+G", Action::GoTo),
+            separator(),
+            item_disabled_reason("Search Service...", "", FIND_SERVICE_UNAVAILABLE),
+            item_disabled_reason("Code Review Service...", "", REVIEW_SERVICE_UNAVAILABLE),
             separator(),
             submenu_w(
                 "Filter Depot",
@@ -58517,7 +58541,7 @@ impl App {
                 Vec2::new(FIND_DEFAULT_SIZE.0, FIND_DEFAULT_SIZE.1),
             )
         });
-        let response = egui::Window::new("Find File")
+        let response = egui::Window::new("Find")
             .id(Id::new("find-file-dialog"))
             .open(&mut open)
             .default_pos(geometry.min)
@@ -58540,7 +58564,14 @@ impl App {
                     ui.add_enabled(false, egui::SelectableLabel::new(false, "Search Service"))
                         .on_disabled_hover_text(FIND_SERVICE_UNAVAILABLE);
                 });
-                ui.label(RichText::new("Find Text / Search Service are disabled: no grep, content index or server-side search backend exists in the bundled core.").color(theme_text_dim()));
+                ui.label(
+                    RichText::new(
+                        "Only Find File runs here. Find Text stays a CLI grep because this \
+                         dialog has no content-result view; Search Service and Code Review \
+                         Service have no hosted endpoint and are never contacted.",
+                    )
+                    .color(theme_text_dim()),
+                );
 
                 ui.add_space(4.0);
                 egui::Grid::new("find-query-grid")
@@ -79282,6 +79313,76 @@ mod find_query_tests {
     fn a_depot_scope_without_slashes_is_refused() {
         let app = app_with_find("hello.txt", "depot", false);
         assert!(app.find_build_query().is_err());
+    }
+}
+
+#[cfg(test)]
+mod search_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn find_text_names_the_supported_cli_grep_path() {
+        // The old copy claimed the core had no grep; it does. The desktop gap
+        // is the missing content-result view, so the reason must say that and
+        // point at the command that actually works.
+        assert!(FIND_TEXT_UNAVAILABLE.contains("has no content-result view"));
+        assert!(FIND_TEXT_UNAVAILABLE.contains("fcc grep -n -e"));
+        assert!(!FIND_TEXT_UNAVAILABLE.contains("exposes no grep"));
+        assert!(!FIND_TEXT_UNAVAILABLE.contains("not implemented"));
+    }
+
+    #[test]
+    fn hosted_search_and_review_services_are_disabled_without_an_endpoint() {
+        assert!(FIND_SERVICE_UNAVAILABLE.contains("no hosted search index"));
+        assert!(FIND_SERVICE_UNAVAILABLE.contains("never contacts"));
+        assert!(REVIEW_SERVICE_UNAVAILABLE.contains("no review endpoint"));
+        assert!(REVIEW_SERVICE_UNAVAILABLE.contains("never sends a review command"));
+        assert!(REVIEW_SERVICE_UNAVAILABLE.contains("fcc review"));
+    }
+
+    #[test]
+    fn requesting_find_text_keeps_the_executable_dialog_mode() {
+        let mut app = App::new(egui::Context::default(), None);
+        app.open_find(FindMode::Text);
+        assert!(app.find.open);
+        assert_eq!(app.find.mode, FindMode::File);
+        assert_eq!(app.find.notice.as_deref(), Some(FIND_TEXT_FALLBACK));
+
+        app.open_find(FindMode::File);
+        assert_eq!(app.find.mode, FindMode::File);
+        assert!(app.find.notice.is_none());
+    }
+
+    #[test]
+    fn service_menu_entries_have_a_reason_and_no_action() {
+        let app = App::new(egui::Context::default(), None);
+        let menus = app.menu_defs();
+        let (_, search) = menus
+            .iter()
+            .find(|(label, _)| *label == "Search")
+            .expect("Search menu");
+
+        for (label, expected) in [
+            ("Search Service...", FIND_SERVICE_UNAVAILABLE),
+            ("Code Review Service...", REVIEW_SERVICE_UNAVAILABLE),
+        ] {
+            let node = search
+                .iter()
+                .find_map(|node| match node {
+                    MenuNode::Item {
+                        label: node_label,
+                        enabled,
+                        action,
+                        reason,
+                        ..
+                    } if node_label == label => Some((*enabled, action.clone(), reason.clone())),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} entry"));
+            assert!(!node.0, "{label} must stay disabled");
+            assert!(node.1.is_none(), "{label} must never dispatch a command");
+            assert_eq!(node.2.as_deref(), Some(expected), "{label} reason");
+        }
     }
 }
 
