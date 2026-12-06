@@ -1,0 +1,92 @@
+EV-010 — GUI screenshot automation smoke and numbered capture (issue #195)
+2026-12-06
+
+What ran
+--------
+- Code commit: eb00b89 (base d0ec3d8, merge of #426). The numbered frames and
+  this record are in the follow-up evidence commit on the same branch.
+- Driver: scripts/gui-screenshot.sh
+- GUI: target/debug/forcecraft-gui
+  sha256 316e44f6a3efe89ead6acfee0853d723e9ce670e1d019c4d3bae158269eb1b0d
+- Server: target/release/forcecraft
+  sha256 041951e584d40197d8649a24a8be7a4564be8f8d645550673b6ad81d348141c6
+- Client: target/release/fcc
+  sha256 2801d42a31917fa5fa698cb1eeab341018fb91bd1af209df0411385ef4807b63
+- Display: X11 :0 (Xwayland). WAYLAND_DISPLAY was unset for the GUI so the PPM
+  screenshot event used the X11 path. Each view used an isolated
+  FORCECRAFT_GUI_SETTINGS file and FORCECRAFT_GUI_SOCKET.
+- Server: disposable loopback 127.0.0.1:27763, root
+  /tmp/opencode/gui-screenshot.HexC2D/server-root.
+- Workspace: accept-ws, user accept, root
+  /tmp/opencode/gui-screenshot.HexC2D/workspace.
+- Seed through fcc: src/hello.txt at #2 with a pending edit, src/main.rs at #1,
+  docs/readme.md at #1, submitted changes 1 and 2, branch BR-1, label LAB-1,
+  job JOB-001 and group accept-group. Streams, remotes, repos and gitrefs were
+  not seeded.
+
+Command
+-------
+SERVER_BIN=../ForceCraft/target/release/forcecraft \
+FCC=../ForceCraft/target/release/fcc \
+GUI_BIN=../ForceCraft/target/debug/forcecraft-gui \
+./scripts/gui-screenshot.sh \
+  --out-dir docs/gui-parity/evidence/EV-010 --start-number 750 --format png \
+  --view files --view pending --view submitted --view history \
+  --view workspaces --view dashboard --view branches --view labels --view jobs
+
+The command exited 0 and wrote nine 1600x1000 PNG frames. The readiness hook
+waited for the initial load and any selection work to drain, then caught the
+frame; the raw PPM for each frame was 4,800,017 bytes before PNG conversion.
+
+Frames
+------
+- 750-files.png: Files lists the three seeded depot files; hello.txt shows
+  #2/2 with the pending edit in the Log, main.rs and readme.md show #1/1.
+- 751-pending.png: Pending Changelists lists the default change owned by
+  accept with one file; the filter defaults show one match.
+- 752-submitted.png: Submitted Changelists lists changes 2 and 1, both by
+  accept through accept-ws, with the seed descriptions.
+- 753-history.png: History of //depot/src/hello.txt lists #2 edit and #1 add
+  with change, date, user, filetype, action and description.
+- 754-workspaces.png: Workspaces lists accept-ws, its owner and access date;
+  the Log shows the live client root.
+- 755-dashboard.png: Dashboard tiles report 0 pending, 1 open, 0 shelved,
+  2 recent submitted, 1 job, 0 fixes, 3 have revisions, 0 out of sync and
+  0 resolve-needed, with the updated-just-now status.
+- 756-branches.png: Branches lists BR-1 from the live branch spec.
+- 757-labels.png: Labels lists LAB-1 with the access date and owner.
+- 758-jobs.png: Jobs lists JOB-001, status open, user accept and the seed
+  description.
+- 759-gui-screenshot-automation.txt: this record.
+
+Verification
+------------
+- bash -n scripts/gui-screenshot.sh -> 0.
+- bash -n scripts/tests/test-gui-screenshot.sh -> 0.
+- scripts/tests/test-gui-screenshot.sh -> 24 passed, 0 failed. The fake-GUI
+  path checks single PPM capture, numbered PNG output, the smoke path, usage
+  errors and the missing-display refusal; it never starts a real server.
+- SERVER_BIN=... FCC=... GUI_BIN=... scripts/gui-screenshot.sh --smoke --keep
+  -> 0, valid PPM 1600x1000; the frame was inspected and showed the live Files
+  view.
+- cargo build -p forcecraft-gui -> clean at the issue worktree content.
+- scripts/check-original-prose.sh -> ok.
+- scripts/check-evidence-index.sh -> ok after these records were indexed.
+
+Limitations and residual
+------------------------
+- Only X11/Xwayland was exercised. The private-Xvfb path is covered by the
+  display checks and the fake-GUI tests, not by a real Xvfb run because Xvfb is
+  not installed here; the helper fails with a clear reason when neither an X11
+  display nor Xvfb is available.
+- PNG output used ImageMagick `convert`. PPM is the canonical hook output and
+  needs no converter.
+- The seed is intentionally small. Streams, remotes, repos, gitrefs and HTML
+  views are supported by the driver but are empty unless the caller seeds them.
+- Window geometry is best effort on some compositors, and live timestamps plus
+  relative "last updated" text still advance. The frames are deterministic for
+  content, not byte-for-byte across time.
+- The readiness gate waits for the command queue to drain plus three frames. A
+  view that fetches more data lazily after that point can still change.
+- The helper does not build. Rebuild the GUI and pass GUI_BIN when the capture
+  must match a different commit; the hashes above identify this run.
