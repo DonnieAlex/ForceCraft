@@ -1203,6 +1203,33 @@ unload entry, and the filter-bar Unloaded... control always opened Streams.
 | `505-unloaded-filter-empty.png` | P2-1 | Name filter "zzz" hides the one archived row and says "No archived objects match these filters." while the section count stays "1 archived workspaces". |
 | `506-unloaded-stale-reload.png` | P2-1 | A row whose object was reloaded server-side keeps its stale entry; Reload... now shows "Error: Workspace 'old-ws': Client 'old-ws' is already loaded." and Status "failed". |
 | `507-live-unloaded.txt` | P2-1 | Environment, build hashes, seed, per-step observations, the two fixes and tests, restart persistence, [PENDING] items and residual limits. |
+## Job view builder live check (2026-12-06)
+
+A disposable loopback server held four jobs with different statuses, users and
+descriptions, two numbered pending changelists linked through fixes, and a
+default-changelist edit. The live debug GUI built a three-condition job view,
+saved it, hid the Date column, moved User before Description, killed and
+relaunched the client, and reused the view as a Pending filter. The server
+listing and fix links match every drawn row. The run exposed one layout
+defect at the default window width: the Pending-bridge buttons were clipped
+off the filter row, so `Use in Pending` could not be reached. The action bar
+now wraps into two rows and the expanded Jobs filter area reserves the extra
+row; two targeted layout tests cover the split.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `508-gui-jobs-actions-clipped-before-fix.png` | P2-2 | Baseline defect at the default 1500x920 window: the Jobs view row clips `Use in Pending` at the right edge and hides `Clear Pending`. |
+| `509-gui-jobs-default-after-fix.png` | P2-2 | After the fix: view selection and management on the first row, `Use in Pending` and `Clear Pending` on the second, then the quick filter, applied query and notes; four live jobs are listed. |
+| `510-gui-job-view-builder.png` | P2-2 | New Job View "Asset open" with Status is open, Description contains Asset and User is accept, the generated query preview, inline validation state and Create. |
+| `511-gui-job-view-applied.png` | P2-2 | Saved and applied view: `1 match`, only JOB-001 with status open, user accept and description "Asset review pending"; Date is hidden and User precedes Description. |
+| `512-gui-job-view-invalid-blank.png` | P2-2 | Invalid view: an empty condition value reports "Condition 1 needs a value." and Create stays disabled with no write. |
+| `513-gui-job-view-empty-result.png` | P2-2 | Empty result: "Closed accept" reports `no matches` and "No jobs match job view \"Closed accept\"." with no synthesized row. |
+| `514-gui-job-view-after-relaunch.png` | P2-2 | After a kill and relaunch the view is still applied: "Asset open", `1 match`, JOB-001 and the same visible-column order with Date hidden. |
+| `515-gui-pending-job-view.png` | P2-2 | Use in Pending: `job view "Asset open" (1 linked change(s))`, `1 match`, only change 2 "Job bridge alpha work"; the default change and change 3 are absent. |
+| `516-gui-job-view-duplicate-name.png` | P2-2 | Invalid view: the duplicate name "Asset open" reports that it already exists and Create stays disabled. |
+| [`gui-pending-job-view-cleared.png`](gui-pending-job-view-cleared.png) | P2-2 | Support frame: `clear job view` drops the bridge and Pending returns to `3 matches` (default, change 2 and change 3). |
+| [`517-live-job-view.txt`](517-live-job-view.txt) | P2-2 | Environment, build hashes, seed, step log, server rows and fix links, settings excerpts, the clipping fix and its tests, checks and residual limits. |
+
 ## Image and folder diff live check (2026-12-06)
 
 A disposable loopback server held two labelled states of one depot folder:
@@ -1230,4 +1257,3 @@ cannot draw, so it now uses an ASCII `->` relation.
 | [`folder-diff-no-difference.png`](folder-diff-no-difference.png) | P2-3 | Support frame: both sides `@L2` give Total 6 · Identical 6 and six Identical rows, an explicit no-difference comparison rather than an empty table. |
 | [`folder-diff-capped.png`](folder-diff-capped.png) | P2-3 | Support frame: both sides `@L3` (2,001 files) report Total 2000 · Identical 2000 plus "One or both queries were capped at 2000 files ... the classification and counts may be incomplete." |
 | [`live-image-folder-diff.txt`](live-image-folder-diff.txt) | P2-3 | Environment, build hashes, seed and server `@L1`/`@L2`/`@L3` output, per-frame observations, the ASCII-arrow fix and its test, checks, [PENDING] content-digest/folder-cap items and residual limits. |
-
