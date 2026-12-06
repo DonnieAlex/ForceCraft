@@ -4698,7 +4698,22 @@ echo not-a-trigger-response
     fn next_wire_event(stream: &mut FrameStream, wait: Duration) -> WireEvent {
         let deadline = Instant::now() + wait;
         loop {
-            match stream.poll().expect("poll frame stream") {
+            let polled = match stream.poll() {
+                Ok(polled) => polled,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return WireEvent::Closed;
+                }
+                Err(error) => panic!("poll frame stream: {error}"),
+            };
+            match polled {
                 Poll::Frame(frame) => return WireEvent::Frame(frame),
                 Poll::Closed => return WireEvent::Closed,
                 Poll::Idle => {
