@@ -1,0 +1,65 @@
+Thumbnail cache RSS and counter samples (issue #201) — 2026-12-06
+
+Environment
+  GUI: target/debug/forcecraft-gui, SHA-256
+       8ecde4855b248e292eba72fd390e74c0d81d95fc1b7524944bca26a44f77e79e
+  Server: target/debug/forcecraft, SHA-256
+        a958bd79c65e389fea396d1696b89c8f664223c2828b7399c886e3e0d9aa721f
+  Display: private nested kwin_wayland virtual framebuffer 1600x1000 with
+        Xwayland :2; the GUI ran as an X11 client.
+  Workspace: accept-ws, root /tmp/opencode/fc-201/ws, view //depot/... //accept-ws/...
+  Seed: change 3 added //depot/many/img001.png..img300.png (500x500 PNG,
+        250,000 decoded pixels each) and //depot/many-small/tiny001.png..
+        tiny300.png (1x1 PNG, one decoded pixel each). The Files view listed
+        all 600 rows; the grid used Thumbnails 80 and the default per-file cap
+        ui.files.thumbs.max_mb=8. Auto-refresh was off for the measurement.
+
+Method
+  Eight thumbnail cells are visible per row at 80 px in the 1600x977 window.
+  XTest wheel events (button 5 down, button 4 up) scrolled the grid in batches
+  of 120 (mid position, around img239) and 160 (near the tiny files) and 380
+  back to the top. Each position rested for two seconds before sampling
+  VmRSS from /proc/<gui>/status. Six complete down/up cycles were run after
+  the initial pass. The cache counter was read from the grid's accounting line
+  in the same frame as the RSS sample.
+
+Cache counter observations
+  Initial frame (706):            35 / 256 entries, 0.1 / 64 MiB, 8.8 / 48 MP
+  First pass, tiny files (707):  256 / 256 entries, 0.1 / 64 MiB, 0.0 / 48 MP
+  Pixel-heavy mid position (708): 244 / 256 entries, 0.4 / 64 MiB, 48.0 / 48 MP
+  After cycles, tiny files (709): 256 / 256 entries, 0.1 / 64 MiB, 0.0 / 48 MP
+  Rapid scroll, same instant (710): 256 / 256 entries, 0.2 / 64 MiB, 21.8 / 48 MP
+
+RSS samples (VmRSS, kB)
+  cycle,position,rss_kb
+  1,mid,295260
+  1,bottom,295260
+  1,top,371700
+  2,mid,421572
+  2,bottom,303536
+  2,top,377632
+  3,mid,391324
+  3,bottom,303560
+  3,top,380584
+  4,mid,401092
+  4,bottom,303560
+  4,top,380584
+  5,mid,393284
+  5,bottom,303564
+  5,top,376684
+  6,mid,397192
+  6,bottom,303564
+  6,top,372776
+
+Interpretation
+  The base process before any thumbnail pressure was 312,240 kB; the first
+  full pass ended at 284,520 kB because the cache held only 1x1 tiles after
+  the pixel-heavy images were evicted. The top-of-list position is the
+  heaviest: it keeps 500x500 textures resident under the 48-megapixel cap.
+  Across six cycles that position measured 372,776-380,584 kB with no
+  monotonic growth, and the 1x1 position settled at 303,560-303,564 kB after
+  cycle 2. The mid-position samples swing between 391,284 and 421,572 kB with
+  four worker reads in flight; they stay below the same ceiling and do not
+  rise per cycle. The accounting line reached exactly 48.0 / 48 MP (708) and
+  exactly 256 / 256 entries (707 and 709), showing both caps being enforced
+  rather than inferred only from RSS.

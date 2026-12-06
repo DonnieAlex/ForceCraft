@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 705 numbered records, contiguous 1–705, and every
+Index status (2026-12-06): 715 numbered records, contiguous 1–715, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
@@ -18,7 +18,8 @@ review-service boundary records 651–655; issue #289 added the administration
 re-verification records 656–665; issue #291 added the search and review
 re-verification records 666–675; issue #290 added the theme re-verification
 records 676–685; issue #192 added the GUI accessibility records 686–695; issue
-#197 added the GUI MFA and charset records 696–705.
+#197 added the GUI MFA and charset records 696–705; issue #201 added the GUI
+thumbnail cache eviction records 706–715.
 
 ## Environment
 
@@ -1858,3 +1859,37 @@ skips mangling for `dm-Mfa`; the new session test places a mangle seed on the
 prompt and asserts the code arrives unchanged. The charset stays fixed UTF-8
 with the control disabled and the exact reason; MFA enrollment remains
 CLI-only and no working override is claimed.
+
+## GUI thumbnail cache eviction (issue #201, 2026-12-06)
+
+A live run of the Files thumbnail grid against a disposable ForceCraft server
+and a synced `accept-ws` workspace. The listing held 300 PNGs at 500x500 and
+300 PNGs at 1x1, so the same grid could reach the decoded-pixel cap and the
+entry cap in one scroll. The GUI ran from this worktree on a private nested
+`kwin_wayland` Xwayland display :2 at 1600x1000 with isolated settings and
+instance socket; auto-refresh was off so the row model stayed fixed. XTest
+wheel events scrolled the grid and `import -window` captured each frame. The
+cache now carries a presentation-only accounting line above the grid and a
+deterministic `(last_used, key)` eviction plan; evicted textures are forgotten
+with `forget_image`, and a miss paints "Loading…" and queues a fresh read.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`706-gui-thumb-cache-initial.png`](706-gui-thumb-cache-initial.png) | #201 | Initial Thumbnails 80 frame over the 600-row listing: "35 / 256 entries · 0.1 / 64 MiB · 8.8 / 48 MP". Only visible rows requested reads, so loading stays lazy. |
+| [`707-gui-thumb-cache-entry-cap.png`](707-gui-thumb-cache-entry-cap.png) | #201 | First pass reaches the 1x1 files: "256 / 256 entries · 0.1 / 64 MiB · 0.0 / 48 MP". The entry cap stops the cache at exactly 256 entries. |
+| [`708-gui-thumb-cache-pixel-cap.png`](708-gui-thumb-cache-pixel-cap.png) | #201 | Pixel-heavy position: "244 / 256 entries · 0.4 / 64 MiB · 48.0 / 48 MP". The decoded-pixel cap is enforced at exactly 48.0 MP. |
+| [`709-gui-thumb-cache-after-cycles.png`](709-gui-thumb-cache-after-cycles.png) | #201 | After three complete down/up cycles at the same 1x1 position: the same "256 / 256 entries · 0.1 / 64 MiB · 0.0 / 48 MP" state; no accumulation across passes. |
+| [`710-gui-thumb-cache-loading-placeholder.png`](710-gui-thumb-cache-loading-placeholder.png) | #201 | Rapid scroll captures queued cells showing "Loading…" on the last row; the tile is a placeholder while the worker reads, not a broken texture or a stale image. |
+| [`711-thumb-cache-rss-cycles.txt`](711-thumb-cache-rss-cycles.txt) | #201 | Six cycles of VmRSS samples beside the counters: the 500x500 position held 372,776–380,584 kB without monotonic growth; the 1x1 position settled at 303,560–303,564 kB. |
+| [`712-thumb-cache-tests.txt`](712-thumb-cache-tests.txt) | #201 | Eight new focused tests (entry, byte, pixel, hit ordering, visible protection, miss reload, retry window, shipped caps) plus the three earlier tests; full GUI suite 272 passed and `cargo check` clean. |
+| [`713-live-thumb-cache.txt`](713-live-thumb-cache.txt) | #201 | Build hashes, display/settings isolation, 600-image seed, method, per-record observations, cache behavior and residual limits. |
+| [`714-thumb-cache-checks.txt`](714-thumb-cache-checks.txt) | #201 | `cargo test -p forcecraft-gui`, `cargo check -p forcecraft-gui`, the original-prose check and the evidence-index check with their exit status. |
+| [`715-gui-thumb-cache-accounting-crop.png`](715-gui-thumb-cache-accounting-crop.png) | #201 | Enlarged crop of the accounting line from 708: "Thumbnail cache: 244 / 256 entries · 0.4 / 64 MiB · 48.0 / 48 MP". |
+
+The run found no new product defect in eviction. It closed the gap recorded by
+the earlier P2-4 pass: the entry, byte and pixel caps now have a visible
+accounting line, and the eviction plan is deterministic and unit-tested rather
+than inferred only from RSS. Residual: only X11/Xwayland was exercised; the
+64 MiB compressed-byte cap is covered by the unit test and the live total
+stayed well below it, because a folder of that size would dominate the run;
+the accounting line is not written to the log or settings.
