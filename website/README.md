@@ -126,5 +126,8 @@ stored in this folder.
   engineering measurements, not service guarantees.
 - Roadmap percentages reflect the issue board in December 2026. Recheck them
   before publishing a real site.
+- Platform copy must stay accurate: Linux is the supported and tested target;
+  Windows has build groundwork but no supported artifact; macOS is not
+  supported. Do not put macOS in the hero badges.
 - ForceCraft is not affiliated with Perforce Software, Inc. The footer carries
   the trademark disclaimer.

@@ -738,6 +738,17 @@ p { margin: 0; }
 .steps strong { display: block; font-size: .92rem; }
 .steps p { color: var(--muted); font-size: .82rem; margin-top: 2px; }
 
+.platform-note {
+  margin-top: 26px;
+  padding: 12px 14px;
+  border-left: 2px solid var(--forge);
+  background: rgba(245, 158, 27, .05);
+  color: var(--muted);
+  font-size: .82rem;
+  border-radius: 0 8px 8px 0;
+}
+.platform-note strong { color: var(--text); }
+
 .code-card {
   background: #090c11;
   border: 1px solid var(--line);
