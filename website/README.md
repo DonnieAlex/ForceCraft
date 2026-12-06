@@ -65,6 +65,34 @@ The fetch uses `cache: "no-store"` and a cache-busting query. GitHub Pages may
 still serve a cached copy at its edge for a short time; a refresh after the
 next upload picks up the new values.
 
+### Recalculate from the issue board
+
+`website/tools/update-status.py` rebuilds the file from live GitHub issue state
+and the metadata plan. It needs `GH_TOKEN`/`GITHUB_TOKEN`, or the repository's
+git credential for `github.com`.
+
+```sh
+python3 website/tools/update-status.py --dry-run
+python3 website/tools/update-status.py
+python3 website/tools/update-status.py --closed-only
+python3 website/tools/update-status.py --self-test
+```
+
+Rules:
+
+- P0/P1/P2 are the issues whose titles start with `[GUI P0-`, `[GUI P1-` and
+  `[GUI P2-`; completion is closed issues over total issues.
+- By default `status:claimed`, `status:review` and `status:in-progress` also
+  count as complete, matching the round report. `--closed-only` uses only
+  closed issues.
+- Metadata M0–M8 are read from `docs/plans/metadata-scale-plan.md`. Only a row
+  whose status starts with `Done` scores; `Partial` does not. That is why M8
+  currently leaves the bar at 8/9 = 89%.
+- Curated `detail` sentences are preserved from the existing JSON.
+
+The default output is `website/status.json`. `--dry-run` prints the JSON
+without writing; `--output PATH` writes somewhere else.
+
 ## GitHub Pages
 
 The branch also adds `.github/workflows/pages.yml`. Once the site is merged to

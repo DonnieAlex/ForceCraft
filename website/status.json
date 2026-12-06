@@ -1,22 +1,33 @@
 {
   "schema": 1,
-  "updated": "2026-12-06T10:30:00Z",
+  "updated": "2026-12-06T10:51:23Z",
   "areas": {
     "p0": {
       "percent": 100,
-      "detail": "Submit, shelve, resolve, settings, layout, delete routing, filters and keyboard selection are live-verified."
+      "detail": "Submit, shelve, resolve, settings, layout, delete routing, filters and keyboard selection are live-verified.",
+      "done": 19,
+      "total": 19,
+      "in_flight": 0
     },
     "p1": {
       "percent": 94,
-      "detail": "Revision graph, time-lapse, preview, bookmarks, connection manager, docking and more. Notification surface remains."
+      "detail": "Revision graph, time-lapse, preview, bookmarks, connection manager, docking and more. Notification surface remains.",
+      "done": 16,
+      "total": 17,
+      "in_flight": 6
     },
     "metadata": {
-      "percent": 83,
-      "detail": "M0–M7 done. M8 is partial: 10M accepted, parity rerun outstanding."
+      "percent": 89,
+      "detail": "M0–M7 done. M8 is partial: 10M accepted, parity rerun outstanding.",
+      "done": 8,
+      "total": 9
     },
     "p2": {
       "percent": 0,
-      "detail": "Blocked in places on LDAP/MFA, OCSP/CRL distribution points, administration, DVCS, search/review and update services."
+      "detail": "Blocked in places on LDAP/MFA, OCSP/CRL distribution points, administration, DVCS, search/review and update services.",
+      "done": 0,
+      "total": 13,
+      "in_flight": 0
     }
   }
 }
