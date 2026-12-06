@@ -9195,6 +9195,12 @@ fn folder_relative_path(path: &str, base: &str) -> String {
     path.strip_prefix(&prefix).unwrap_or(path).to_string()
 }
 
+/// Render a moved-pair relationship with ASCII, because the bundled UI font
+/// has no glyph for the Unicode arrow and painted a missing-glyph box.
+fn folder_move_pair_label(left: &str, right: &str) -> String {
+    format!("{left} -> {right}")
+}
+
 /// Parse one side's `user-files` capture into bounded entries. Label queries
 /// return files from the whole depot, so they are filtered to the folder here.
 fn parse_folder_diff_entries(
@@ -31088,7 +31094,7 @@ impl App {
                 used_right.insert(right.rel.clone());
                 rows.push(FolderDiffRow {
                     class: FolderDiffClass::Moved,
-                    display: format!("{} → {}", left.rel, right.rel),
+                    display: folder_move_pair_label(&left.rel, &right.rel),
                     left: Some(left),
                     right: Some(right.clone()),
                 });
@@ -31223,9 +31229,9 @@ impl App {
                     return;
                 };
                 self.status = format!(
-                    "Moved pair {} → {}: different depot paths cannot be compared in the Diff \
+                    "Moved pair {}: different depot paths cannot be compared in the Diff \
                      window, which compares revisions of one file.",
-                    left.path, right.path
+                    folder_move_pair_label(&left.path, &right.path)
                 );
             }
         }
@@ -77580,6 +77586,18 @@ mod stream_graph_toolbar_tests {
         });
         let _ = ctx.end_pass();
         assert_eq!(clip.expect("canvas painter"), canvas);
+    }
+}
+
+#[cfg(test)]
+mod folder_diff_tests {
+    use super::*;
+
+    #[test]
+    fn moved_pair_labels_use_a_renderable_ascii_arrow() {
+        let label = folder_move_pair_label("left/move.txt", "right/move.txt");
+        assert_eq!(label, "left/move.txt -> right/move.txt");
+        assert!(!label.contains('\u{2192}'));
     }
 }
 
