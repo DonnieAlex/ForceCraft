@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 240" width="800" height="240" role="img" aria-labelledby="t">
+  <title id="t">ForceCraft — version control, forged</title>
+  <defs>
+    <linearGradient id="forge" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#FFCF63"/>
+      <stop offset="0.5" stop-color="#F59E1B"/>
+      <stop offset="1" stop-color="#DE4B25"/>
+    </linearGradient>
+    <linearGradient id="steel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#EDF2FA"/>
+      <stop offset="0.5" stop-color="#BFCBDE"/>
+      <stop offset="1" stop-color="#8496B0"/>
+    </linearGradient>
+    <linearGradient id="grip" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4A556B"/>
+      <stop offset="1" stop-color="#2C3441"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFC24B"/>
+      <stop offset="1" stop-color="#DE4B25"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="800" height="240" rx="28" fill="#FFFFFF"/>
+
+  <g transform="translate(20 20) scale(0.78125)">
+    <polygon points="240,128 184,31 72,31 16,128 72,225 184,225"
+             fill="#151922" stroke="url(#rim)" stroke-width="7" stroke-linejoin="round"/>
+    <polygon points="228,128 178,41 78,41 28,128 78,215 178,215"
+             fill="none" stroke="#2B3342" stroke-width="1.5" stroke-linejoin="round"/>
+    <g transform="translate(84 142) rotate(26)">
+      <rect x="2" y="-6" width="94" height="12" rx="6" fill="url(#grip)"/>
+      <rect x="10" y="-6" width="9" height="12" fill="url(#forge)"/>
+      <rect x="22" y="-3.5" width="48" height="2.5" rx="1.2" fill="#7C8AA0" opacity="0.6"/>
+      <path d="M-22 -18 L2 -18 L8 -10 L8 10 L2 18 L-22 18 L-28 10 L-28 -10 Z" fill="url(#steel)"/>
+      <path d="M-22 -18 L2 -18 L4 -14 L-23 -14 Z" fill="#F7FAFF" opacity="0.85"/>
+    </g>
+    <path d="M62 164 L190 164 L204 174 L198 182 L156 186 L150 198 L164 198 L168 210 L88 210 L92 198 L106 198 L100 186 L58 182 L52 174 Z"
+          fill="url(#steel)"/>
+    <path d="M62 164 L190 164 L196 169 L58 169 Z" fill="#F7FAFF" opacity="0.9"/>
+    <path d="M100 186 L156 186 L151 197 L105 197 Z" fill="#6E7F98" opacity="0.55"/>
+    <path d="M172 44 L130 116 L154 116 L136 166 L186 94 L160 94 Z" fill="url(#forge)"/>
+    <path d="M166 56 L140 107 L147 107 Z" fill="#FFE4A8" opacity="0.85"/>
+    <path d="M118 158 L104 152" stroke="#FFC24B" stroke-width="2.6" stroke-linecap="round"/>
+    <path d="M180 150 L193 143" stroke="#F59E1B" stroke-width="2.4" stroke-linecap="round"/>
+  </g>
+
+  <text x="240" y="122" font-family="DejaVu Sans, Inter, Arial, Helvetica, sans-serif"
+        font-size="66" font-weight="700" letter-spacing="3" fill="#151922">FORCECRAFT</text>
+  <text x="243" y="163" font-family="DejaVu Sans, Inter, Arial, Helvetica, sans-serif"
+        font-size="19" font-weight="700" letter-spacing="7.5" fill="#DE4B25">VERSION CONTROL, FORGED</text>
+  <rect x="243" y="180" width="440" height="4" rx="2" fill="url(#rim)"/>
+</svg>
