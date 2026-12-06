@@ -1,0 +1,57 @@
+Single-instance live check (P2-12, issue #295)
+Date: 2026-12-06
+
+Environment
+-----------
+Private kwin_wayland virtual output with Xwayland (DISPLAY=:4, 1600x1000).
+Live debug GUI from this branch, SHA-256
+ca3f3979af439b877f644afdb996811e56836351e314caaca387fff8b6902468.
+Isolated settings and instance socket:
+FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-295/gui-live.conf
+FORCECRAFT_GUI_SOCKET=/tmp/opencode/fc-295/gui.sock
+The socket was created mode 0600 (srw-------), owned by the run user.
+No production server, user settings file or desktop association was touched.
+
+Second launch
+-------------
+$ time forcecraft-gui            # same settings and socket
+exit code 0, elapsed 2-3 ms
+$ pgrep -f 'fc-wt-295/target/debug/forcecraft-gui'
+one process
+The second process connected to the private socket, wrote the single
+"focus" message and exited without creating a window. The running GUI kept
+its state; no second window appeared in the X11 window list.
+
+Focus request under a competing window
+-------------------------------------
+A normal Tk window titled focus-probe was mapped and focused first
+(_NET_ACTIVE_WINDOW -> 0x80000e). A second launch then exited in 3 ms and
+the process count stayed at one. The running window did not become
+_NET_ACTIVE_WINDOW: the compositor kept focus-probe active and added
+_NET_WM_STATE_DEMANDS_ATTENTION to the ForceCraft window. A direct
+XRaiseWindow/XSetInputFocus probe produced the same result, so this is the
+virtual compositor's focus-stealing policy, not a missing socket message.
+When the competing window closed, ForceCraft became active again. Visible
+focus reuse on a policy-restricted desktop is therefore [PENDING]; the
+single-instance reuse itself (no second process, no second window) is
+verified.
+
+Stale socket fallback
+---------------------
+A regular file (not a socket) was placed at
+/tmp/opencode/fc-295/stale.sock, with a separate settings copy and socket:
+-rw-r--r-- 19 bytes   before launch
+The GUI could not connect to it, removed the stale path, bound a fresh
+Unix socket and opened a window:
+srw------- 0 bytes    after launch, test -S successful
+The new process stayed alive and a second ForceCraft window appeared in
+the X11 window list. It was killed and its settings copy removed after the
+check.
+
+CLI path argument
+-----------------
+$ forcecraft-gui /tmp/opencode/fc-295/ws/src/note.txt
+exit code 0, elapsed 2 ms, no new window, GUI log unchanged
+The running instance only receives the fixed "focus" message. Launch paths
+are not forwarded to an existing instance and command-line paths are not
+processed by the app ([PENDING], recorded in 567-live-os-integration.txt).
