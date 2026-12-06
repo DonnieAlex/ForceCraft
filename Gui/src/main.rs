@@ -14271,6 +14271,20 @@ fn node_height(node: &MenuNode) -> f32 {
     }
 }
 
+/// The action a click on this node may dispatch. A disabled item never
+/// dispatches, even when a builder kept the action so the stable preference
+/// key does not change with the live enable state.
+fn menu_node_click_action(node: &MenuNode) -> Option<Action> {
+    match node {
+        MenuNode::Item {
+            enabled: true,
+            action,
+            ..
+        } => *action,
+        _ => None,
+    }
+}
+
 fn menu_height(entries: &[MenuNode]) -> f32 {
     14.0 + entries.iter().map(node_height).sum::<f32>()
 }
@@ -14380,7 +14394,7 @@ fn paint_menu_popup(
                         enabled,
                         checked,
                         icon,
-                        action: node_action,
+                        action: _,
                         reason,
                     } => {
                         let row = Rect::from_min_size(
@@ -14447,9 +14461,9 @@ fn paint_menu_popup(
                                 if *enabled { theme_text_dim() } else { theme_text_disabled() },
                             );
                         }
-                        if response.clicked() && *enabled {
-                            if let Some(node_action) = node_action {
-                                action = Some(*node_action);
+                        if response.clicked() {
+                            if let Some(node_action) = menu_node_click_action(node) {
+                                action = Some(node_action);
                             }
                         }
                         y += 27.0;
@@ -16982,7 +16996,7 @@ const MENU_PREF_MAX_ITEMS: usize = 160;
 const MENU_PREF_MAX_KEY: usize = 80;
 const MENU_PREF_MAX_RAW: usize = 12_000;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuObjectType {
     TreeFile,
     TreeFolder,
@@ -17074,7 +17088,7 @@ struct ContextMenuPref {
     items: Vec<ContextMenuPrefItem>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DoubleClickAction {
     Default,
     Open,
@@ -17813,7 +17827,7 @@ struct CtxMenu {
     submenu: Vec<usize>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CtxKind {
     TreeFolder,
     TreeFile,
@@ -76574,6 +76588,644 @@ mod unloaded_surface_tests {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod context_menu_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    /// Top-level item labels in draw order; separators and submenus are skipped
+    /// so order assertions compare commands rather than decorative rows.
+    fn item_labels(entries: &[MenuNode]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|node| match node {
+                MenuNode::Item { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn find_item<'a>(entries: &'a [MenuNode], label: &str) -> Option<&'a MenuNode> {
+        entries.iter().find(|node| {
+            matches!(node, MenuNode::Item { label: text, .. } if text == label)
+        })
+    }
+
+    fn find_submenu<'a>(entries: &'a [MenuNode], label: &str) -> Option<&'a MenuNode> {
+        entries.iter().find(|node| {
+            matches!(node, MenuNode::Submenu { label: text, .. } if text == label)
+        })
+    }
+
+    fn submenu_children<'a>(entries: &'a [MenuNode], label: &str) -> &'a [MenuNode] {
+        match find_submenu(entries, label) {
+            Some(MenuNode::Submenu { children, .. }) => children,
+            _ => panic!("missing submenu {label}"),
+        }
+    }
+
+    fn merged_items(app: &App, object: MenuObjectType) -> Vec<(String, String, bool)> {
+        app.context_menu_items_for(object)
+    }
+
+    fn key_for(app: &App, object: MenuObjectType, label: &str) -> String {
+        merged_items(app, object)
+            .into_iter()
+            .find(|(_, text, _)| text == label)
+            .map(|(key, _, _)| key)
+            .unwrap_or_else(|| panic!("missing {label:?} in {object:?}"))
+    }
+
+    fn pref_from(
+        items: &[(String, String, bool)],
+        hidden: &[&str],
+        omit: &[&str],
+    ) -> ContextMenuPref {
+        ContextMenuPref {
+            items: items
+                .iter()
+                .filter(|(key, _, _)| !omit.contains(&key.as_str()))
+                .map(|(key, _, visible)| ContextMenuPrefItem {
+                    key: key.clone(),
+                    visible: *visible && !hidden.contains(&key.as_str()),
+                })
+                .collect(),
+        }
+    }
+
+    fn folder_node() -> TreeNode {
+        TreeNode {
+            id: "folder:src".to_string(),
+            name: "src".to_string(),
+            suffix: String::new(),
+            icon: "folder",
+            workspace_path: "/ws/src".to_string(),
+            depot_path: "//depot/src".to_string(),
+            is_file: false,
+            status: None,
+            stale: false,
+            meta: TreeMeta::default(),
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn supported_contexts_expose_built_in_items_and_round_trip_their_samples() {
+        let (app, _settings) = test_app("context-builtins");
+        let cases: &[(MenuObjectType, &[&str])] = &[
+            (
+                MenuObjectType::TreeFile,
+                &[
+                    "Open",
+                    "Open in Files",
+                    "Check Out...",
+                    "Diff Files Against...",
+                    "File Properties...",
+                ],
+            ),
+            (
+                MenuObjectType::FileRow,
+                &[
+                    "Open",
+                    "Get Latest Revision",
+                    "Revert Files",
+                    "File Properties...",
+                ],
+            ),
+            (
+                MenuObjectType::TreeFolder,
+                &["Get Latest Revision", "Submit...", "Revert Files"],
+            ),
+            (
+                MenuObjectType::PendingChange,
+                &[
+                    "Submit...",
+                    "New Pending Changelist...",
+                    "Refresh All Pending Changelists",
+                ],
+            ),
+            (
+                MenuObjectType::PendingFile,
+                &["Open", "Revert Files", "Move to Changelist..."],
+            ),
+            (
+                MenuObjectType::Stream,
+                &[
+                    "Show in Stream Graph",
+                    "Work in this Stream...",
+                    "Populate Stream...",
+                    "New Workspace...",
+                ],
+            ),
+            (
+                MenuObjectType::Workspace,
+                &[
+                    "View Workspace 'Workspace'",
+                    "Switch to Workspace 'Workspace'",
+                    "New Workspace...",
+                ],
+            ),
+        ];
+        for object in MENU_OBJECT_TYPES {
+            let items = merged_items(&app, object);
+            assert!(!items.is_empty(), "{object:?} has no built-in items");
+            assert_eq!(
+                MenuObjectType::for_context(object.sample_context()),
+                Some(object),
+                "{object:?} sample context must map back to the same object type"
+            );
+        }
+        for (object, labels) in cases {
+            let items = merged_items(&app, *object);
+            for label in *labels {
+                assert!(
+                    items.iter().any(|(_, text, _)| text == label),
+                    "{object:?} is missing {label:?}"
+                );
+            }
+        }
+        // Runtime-only menus stay outside the preference model so a saved
+        // model can never reorder a transient row menu.
+        for kind in [
+            CtxKind::Tab,
+            CtxKind::LogTab,
+            CtxKind::LogArea,
+            CtxKind::TableHeader,
+            CtxKind::SpecRow(SpecType::Group),
+            CtxKind::SpecRow(SpecType::Repo),
+        ] {
+            assert_eq!(MenuObjectType::for_context(kind), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn built_in_keys_are_stable_and_round_trip_at_the_store_limit() {
+        let (app, _settings) = test_app("context-keys");
+        for object in MENU_OBJECT_TYPES {
+            for (key, label, _) in merged_items(&app, object) {
+                assert!(!key.is_empty(), "{object:?} {label:?} has an empty key");
+                assert!(
+                    key.len() <= MENU_PREF_MAX_KEY,
+                    "{object:?} {label:?} key is {} bytes: {key}",
+                    key.len()
+                );
+                assert!(
+                    key.chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'),
+                    "{object:?} {label:?} key has an invalid character: {key}"
+                );
+            }
+        }
+        // These keys are persisted verbatim; keep the action/label shape that
+        // lets a renamed label or a live name change resolve to the same item.
+        assert_eq!(key_for(&app, MenuObjectType::TreeFile, "Open"), "ctxopen_open");
+        assert_eq!(
+            key_for(&app, MenuObjectType::TreeFile, "Get Latest Revision"),
+            "getlatest_get_latest_revision"
+        );
+        assert_eq!(
+            key_for(&app, MenuObjectType::TreeFolder, "Submit..."),
+            "submitdialog_submit"
+        );
+        assert_eq!(
+            key_for(&app, MenuObjectType::Stream, "Work in this Stream..."),
+            "switchstream_work_in_this_stream"
+        );
+        assert_eq!(
+            key_for(&app, MenuObjectType::TreeFolder, "Custom Tools ▸"),
+            "submenu_custom_tools"
+        );
+
+        let items = merged_items(&app, MenuObjectType::TreeFile);
+        let pref = ContextMenuPref {
+            items: items
+                .iter()
+                .map(|(key, _, _)| ContextMenuPrefItem {
+                    key: key.clone(),
+                    visible: true,
+                })
+                .collect(),
+        };
+        let raw = encode_context_menu_pref(&pref);
+        assert!(raw.len() <= MENU_PREF_MAX_RAW);
+        let decoded = decode_context_menu_pref(&raw).expect("saved model round-trips");
+        assert_eq!(
+            decoded.items.iter().map(|item| &item.key).collect::<Vec<_>>(),
+            pref.items.iter().map(|item| &item.key).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn saved_visibility_and_order_change_the_live_menu() {
+        let (mut app, _settings) = test_app("context-order");
+        let object = MenuObjectType::TreeFile;
+        let open_key = key_for(&app, object, "Open");
+        let latest_key = key_for(&app, object, "Get Latest Revision");
+        let mut items = merged_items(&app, object);
+
+        // The preferences page moves the selected row, which is exactly a
+        // remove-and-insert on the merged list.
+        let latest = items.remove(
+            items
+                .iter()
+                .position(|(key, _, _)| key == &latest_key)
+                .expect("Get Latest Revision"),
+        );
+        items.insert(0, latest);
+        app.context_menu_prefs[object.index()] = pref_from(&items, &[open_key.as_str()], &[]);
+
+        let entries = app.context_entries(&sample_context_menu(object));
+        let labels = item_labels(&entries);
+        assert_eq!(
+            &labels[..3],
+            [
+                "Get Latest Revision",
+                "Open in Files",
+                "Open With…",
+            ]
+        );
+        assert!(!labels.iter().any(|label| label == "Open"));
+
+        // The hidden command keeps its slot in the editor model so toggling it
+        // back restores the same order.
+        let merged = merged_items(&app, object);
+        assert_eq!(merged[0].0, latest_key);
+        let open_position = merged
+            .iter()
+            .position(|(key, _, _)| key == &open_key)
+            .expect("hidden item stays in the model");
+        assert!(!merged[open_position].2);
+        assert_eq!(
+            merged[open_position + 1].1, "Open in Files",
+            "a hidden item must not shift its neighbours"
+        );
+    }
+
+    #[test]
+    fn custom_tools_are_appended_filtered_and_individually_removable() {
+        let (mut app, _settings) = test_app("context-tools");
+        app.tools = vec![
+            CustomTool {
+                id: 1,
+                name: "Any context".to_string(),
+                command: "echo".to_string(),
+                ..CustomTool::default()
+            },
+            CustomTool {
+                id: 2,
+                name: "Folder scan".to_string(),
+                command: "echo".to_string(),
+                applicability: ToolApplicability::Folder,
+                ..CustomTool::default()
+            },
+            CustomTool {
+                id: 3,
+                name: "File only".to_string(),
+                command: "echo".to_string(),
+                applicability: ToolApplicability::File,
+                ..CustomTool::default()
+            },
+            CustomTool {
+                id: 4,
+                name: "Not in menus".to_string(),
+                command: "echo".to_string(),
+                context_menu: false,
+                ..CustomTool::default()
+            },
+            CustomTool {
+                id: 5,
+                name: "Disabled tool".to_string(),
+                command: "echo".to_string(),
+                enabled: false,
+                ..CustomTool::default()
+            },
+        ];
+        let object = MenuObjectType::TreeFolder;
+        let items = merged_items(&app, object);
+        let tools_key = key_for(&app, object, "Custom Tools ▸");
+        // A saved model that predates the tool list omits the whole Custom
+        // Tools node; it must still appear, appended visible, with only the
+        // tools that apply to a folder. An unknown key from a removed tool is
+        // ignored rather than rendered.
+        let mut pref = pref_from(&items, &[], &[tools_key.as_str()]);
+        pref.items.push(ContextMenuPrefItem {
+            key: "runcustomtool_removed".to_string(),
+            visible: true,
+        });
+        app.context_menu_prefs[object.index()] = pref;
+
+        let entries = app.context_entries(&sample_context_menu(object));
+        let children = submenu_children(&entries, "Custom Tools");
+        let names: Vec<&str> = children
+            .iter()
+            .filter_map(|node| match node {
+                MenuNode::Item { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(names.contains(&"Any context"));
+        assert!(names.contains(&"Folder scan"));
+        assert!(!names.contains(&"File only"), "file tool must not leak into a folder menu");
+        assert!(!names.contains(&"Not in menus"));
+        assert!(!names.contains(&"Disabled tool"));
+        assert!(
+            !item_labels(&entries)
+                .iter()
+                .any(|label| label == "runcustomtool_removed"),
+            "unknown saved keys must not create a menu item"
+        );
+
+        // Hiding the top-level node removes all of its children.
+        let items = merged_items(&app, object);
+        app.context_menu_prefs[object.index()] =
+            pref_from(&items, &[tools_key.as_str()], &[]);
+        let entries = app.context_entries(&sample_context_menu(object));
+        assert!(find_submenu(&entries, "Custom Tools").is_none());
+    }
+
+    #[test]
+    fn removed_custom_tool_targets_are_reported_not_dispatched() {
+        let (mut app, _settings) = test_app("context-tool-stale");
+        app.request_custom_tool(7, ToolContext::default());
+        assert_eq!(app.status, "The selected custom tool no longer exists.");
+        assert!(app.tool_confirm.is_none());
+
+        app.tools.push(CustomTool {
+            id: 1,
+            name: "Any context".to_string(),
+            command: "echo".to_string(),
+            ..CustomTool::default()
+        });
+        app.tools.clear();
+        app.request_custom_tool(0, ToolContext::default());
+        assert_eq!(app.status, "The selected custom tool no longer exists.");
+        assert!(app.tool_confirm.is_none());
+    }
+
+    #[test]
+    fn unsupported_items_keep_a_reason_and_never_yield_a_click_action() {
+        let (app, _settings) = test_app("context-unsupported");
+        let stream_merge = "Merge/Integrate Files to 'Stream'...";
+        let cases: &[(MenuObjectType, &str, &str)] = &[
+            (MenuObjectType::TreeFolder, "Merge/Integrate Files...", "not implemented"),
+            (MenuObjectType::TreeFolder, "Copy Files...", "not implemented"),
+            (MenuObjectType::TreeFolder, "Branch File...", "not implemented"),
+            (MenuObjectType::TreeFolder, "Undo Changes...", "not implemented"),
+            (MenuObjectType::TreeFolder, "Clean...", "not implemented"),
+            (MenuObjectType::TreeFolder, "Tag with Label...", "not implemented"),
+            (MenuObjectType::PendingChange, "Remove All Jobs", "Edit Pending Changelist"),
+            (MenuObjectType::Stream, stream_merge, "not implemented"),
+            (MenuObjectType::Stream, "Stream History", "not exposed"),
+            (MenuObjectType::Stream, "Stream Revision Graph...", "not implemented"),
+            (MenuObjectType::Stream, "Tag with Label...", "not implemented"),
+            (MenuObjectType::RevisionCell, "Merge/Integrate Files...", "not implemented"),
+            (MenuObjectType::RevisionCell, "Undo Revision...", "not implemented"),
+            (MenuObjectType::RevisionCell, "Tag with Label...", "not implemented"),
+        ];
+        for (object, label, fragment) in cases {
+            let entries = app.context_entries(&sample_context_menu(*object));
+            let node = find_item(&entries, label)
+                .unwrap_or_else(|| panic!("{object:?} is missing {label:?}"));
+            match node {
+                MenuNode::Item {
+                    enabled,
+                    action,
+                    reason,
+                    ..
+                } => {
+                    assert!(!enabled, "{object:?} {label:?} must be disabled");
+                    let reason = reason
+                        .as_deref()
+                        .unwrap_or_else(|| panic!("{object:?} {label:?} has no reason"));
+                    assert!(
+                        reason.contains(fragment),
+                        "{object:?} {label:?} reason is {reason:?}"
+                    );
+                    assert!(
+                        action.is_none(),
+                        "an unsupported {object:?} {label:?} must not carry an action"
+                    );
+                    assert!(
+                        menu_node_click_action(node).is_none(),
+                        "{object:?} {label:?} must not dispatch"
+                    );
+                }
+                _ => panic!("{object:?} {label:?} is not an item"),
+            }
+        }
+
+        // State-disabled commands keep their action for the stable key, but
+        // the click gate still refuses to dispatch them.
+        let entries = app.context_entries(&sample_context_menu(MenuObjectType::TreeFile));
+        let node = find_item(&entries, "Check Out...").expect("Check Out entry");
+        match node {
+            MenuNode::Item {
+                enabled, reason, ..
+            } => {
+                assert!(!enabled);
+                assert!(reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Only tracked files"));
+            }
+            _ => unreachable!(),
+        }
+        assert!(menu_node_click_action(node).is_none());
+    }
+
+    #[test]
+    fn hiding_one_item_works_in_each_named_context() {
+        let (mut app, _settings) = test_app("context-hide-contexts");
+        let cases = [
+            (MenuObjectType::TreeFile, "Open"),
+            (MenuObjectType::TreeFolder, "Get Latest Revision"),
+            (MenuObjectType::PendingChange, "Submit..."),
+            (MenuObjectType::Stream, "Show in Stream Graph"),
+            (MenuObjectType::Workspace, "Get Revision..."),
+        ];
+        for (object, label) in cases {
+            let key = key_for(&app, object, label);
+            let items = merged_items(&app, object);
+            app.context_menu_prefs[object.index()] =
+                pref_from(&items, &[key.as_str()], &[]);
+            let entries = app.context_entries(&sample_context_menu(object));
+            assert!(
+                find_item(&entries, label).is_none(),
+                "{object:?} still shows hidden {label:?}"
+            );
+            assert!(
+                !item_labels(&entries).is_empty(),
+                "{object:?} hid every item"
+            );
+        }
+    }
+
+    #[test]
+    fn hiding_every_item_shows_a_disabled_note_without_dispatch() {
+        let (mut app, _settings) = test_app("context-hide-all");
+        let object = MenuObjectType::TreeFolder;
+        let items = merged_items(&app, object);
+        let all_keys: Vec<&str> = items.iter().map(|(key, _, _)| key.as_str()).collect();
+        app.context_menu_prefs[object.index()] = pref_from(&items, &all_keys, &[]);
+
+        let entries = app.context_entries(&sample_context_menu(object));
+        assert_eq!(entries.len(), 1, "the empty menu is one explanatory row");
+        match &entries[0] {
+            MenuNode::Item {
+                label,
+                enabled,
+                action,
+                reason,
+                ..
+            } => {
+                assert_eq!(label, "No context-menu items are enabled");
+                assert!(!enabled);
+                assert!(action.is_none());
+                assert!(reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Preferences → Context Menus"));
+            }
+            _ => panic!("the empty menu must be a disabled item"),
+        }
+        assert!(menu_node_click_action(&entries[0]).is_none());
+        // The model still lists every command, hidden, so Reset brings the
+        // built-in menu back without losing the learned order.
+        assert!(merged_items(&app, object).iter().all(|(_, _, visible)| !*visible));
+    }
+
+    #[test]
+    fn context_menu_and_double_click_preferences_survive_a_restart() {
+        let guard = SettingsTestGuard::new("context-persist");
+        let object = MenuObjectType::TreeFile;
+        let open_key;
+        let latest_key;
+        {
+            let mut first = App::new(egui::Context::default(), None);
+            open_key = key_for(&first, object, "Open");
+            latest_key = key_for(&first, object, "Get Latest Revision");
+            let mut items = merged_items(&first, object);
+            let latest = items.remove(
+                items
+                    .iter()
+                    .position(|(key, _, _)| key == &latest_key)
+                    .expect("Get Latest Revision"),
+            );
+            items.insert(0, latest);
+            first.context_menu_prefs[object.index()] =
+                pref_from(&items, &[open_key.as_str()], &[]);
+            first.doubleclick_actions[object.index()] = DoubleClickAction::Preview;
+            first.persist_ui_state();
+        }
+
+        let second = App::new(egui::Context::default(), None);
+        let restored = &second.context_menu_prefs[object.index()];
+        assert_eq!(restored.items[0].key, latest_key);
+        assert_eq!(
+            restored
+                .items
+                .iter()
+                .find(|item| item.key == open_key)
+                .map(|item| item.visible),
+            Some(false)
+        );
+        assert_eq!(
+            second.doubleclick_actions[object.index()],
+            DoubleClickAction::Preview
+        );
+        let labels = item_labels(&second.context_entries(&sample_context_menu(object)));
+        assert_eq!(labels[0], "Get Latest Revision");
+        assert!(!labels.iter().any(|label| label == "Open"));
+
+        // Reset removes the stored model, so the next launch uses the built-in
+        // order and every item is visible again.
+        let mut third = App::new(egui::Context::default(), None);
+        third.context_menu_prefs[object.index()] = ContextMenuPref::default();
+        third.doubleclick_actions[object.index()] = DoubleClickAction::Default;
+        third.persist_ui_state();
+        let stored = load_settings_from(guard.path());
+        assert!(!stored.contains_key(&format!(
+            "{CONTEXTMENU_STORE_PREFIX}{}",
+            object.key()
+        )));
+
+        let fourth = App::new(egui::Context::default(), None);
+        assert!(fourth.context_menu_prefs[object.index()].items.is_empty());
+        assert_eq!(
+            fourth.doubleclick_actions[object.index()],
+            DoubleClickAction::Default
+        );
+        let labels = item_labels(&fourth.context_entries(&sample_context_menu(object)));
+        assert_eq!(labels[0], "Open");
+        assert!(labels.iter().any(|label| label == "Get Latest Revision"));
+    }
+
+    #[test]
+    fn unsupported_double_click_actions_fall_back_to_default() {
+        let _guard = SettingsTestGuard::new("context-doubleclick-load");
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert(
+            format!("{DOUBLE_CLICK_STORE_PREFIX}treefile"),
+            "preview".to_string(),
+        );
+        seeded.insert(
+            format!("{DOUBLE_CLICK_STORE_PREFIX}pendingfile"),
+            "history".to_string(),
+        );
+        seeded.insert(
+            format!("{DOUBLE_CLICK_STORE_PREFIX}stream"),
+            "diff".to_string(),
+        );
+        seeded.insert(
+            format!("{DOUBLE_CLICK_STORE_PREFIX}workspace"),
+            "bogus".to_string(),
+        );
+        save_settings(&seeded).expect("seed double-click settings");
+
+        let app = App::new(egui::Context::default(), None);
+        assert_eq!(
+            app.doubleclick_actions[MenuObjectType::TreeFile.index()],
+            DoubleClickAction::Preview
+        );
+        assert_eq!(
+            app.doubleclick_actions[MenuObjectType::PendingFile.index()],
+            DoubleClickAction::History
+        );
+        assert_eq!(
+            app.doubleclick_actions[MenuObjectType::Stream.index()],
+            DoubleClickAction::Default,
+            "Stream does not support Diff"
+        );
+        assert_eq!(
+            app.doubleclick_actions[MenuObjectType::Workspace.index()],
+            DoubleClickAction::Default,
+            "unknown keys fall back to Default"
+        );
+    }
+
+    #[test]
+    fn double_click_preference_changes_the_folder_action() {
+        let (mut app, _settings) = test_app("context-doubleclick-behavior");
+        let folder = folder_node();
+        app.doubleclick_actions[MenuObjectType::TreeFolder.index()] =
+            DoubleClickAction::Preview;
+        app.double_click_tree_node(&folder);
+        assert_eq!(app.status, "Preview is only available for files.");
+
+        // Default remains the historical no-op for a folder.
+        app.doubleclick_actions[MenuObjectType::TreeFolder.index()] =
+            DoubleClickAction::Default;
+        app.status.clear();
+        app.double_click_tree_node(&folder);
+        assert!(app.status.is_empty());
     }
 }
 

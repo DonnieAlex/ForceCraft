@@ -1,0 +1,23 @@
+739 — Context menu checks (#203)
+
+Worktree: ../fc-wt-203
+Branch: issue/203-context-tests
+Date: 2026-12-06
+
+Commands and results:
+  cargo test -p forcecraft-gui
+    running 314 tests
+    test result: ok. 314 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+  cargo check -p forcecraft-gui
+    Finished `dev` profile [unoptimized + debuginfo] target(s)
+
+  ./scripts/check-original-prose.sh
+    original-prose: ok
+
+  scripts/check-evidence-index.sh
+    evidence-index: ok: 739 numbered files, contiguous 1..739, all indexed
+
+Test-count movement: 303 before this change, 314 after; the 11 new tests are
+the context-menu and double-click coverage in 738. `cargo check` reports no
+warnings from the new code, and the prose check accepts the new test text.

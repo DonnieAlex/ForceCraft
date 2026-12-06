@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 727 numbered records, contiguous 1–727, and every
+Index status (2026-12-06): 739 numbered records, contiguous 1–739, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
@@ -21,7 +21,8 @@ records 676–685; issue #192 added the GUI accessibility records 686–695; iss
 #197 added the GUI MFA and charset records 696–705; issue #201 added the GUI
 thumbnail cache eviction records 706–715; issue #202 added the HTML tab
 sanitizer records 716–717; issue #199 added the image and folder diff edge
-case records 718–727.
+case records 718–727; issue #200 added the dashboard recovery records 728–737;
+issue #203 added the context menu customization test records 738–739.
 
 ## Environment
 
@@ -1983,6 +1984,8 @@ hashes, seed, proxy sequence and reproduce steps are in
 | [`735-dashboard-full-suite.txt`](735-dashboard-full-suite.txt) | #200 | `cargo test -p forcecraft-gui`: 303 passed, 0 failed. |
 | [`736-dashboard-checks.txt`](736-dashboard-checks.txt) | #200 | `cargo check -p forcecraft-gui`, `check-original-prose.sh` and `check-evidence-index.sh` all exit 0; command transcript and test-count movement. |
 | [`737-live-dashboard-recovery.txt`](737-live-dashboard-recovery.txt) | #200 | Run summary: build hashes, isolated environment, seed, each frame's observed values, tests and residual limits. |
+| [`738-context-menu-tests.txt`](738-context-menu-tests.txt) | #203 | Focused `cargo test -p forcecraft-gui context`: 14 passed. The new module covers built-in items and the named contexts, stable keys, show/hide and ordering, custom-tool inclusion and filtering, unsupported reasons and the no-dispatch gate, persistence/reset and double-click fallback and behavior. |
+| [`739-context-menu-checks.txt`](739-context-menu-checks.txt) | #203 | Full GUI suite 314 passed, `cargo check` clean, original-prose and evidence-index checks pass; the test count moved from 303 to 314. |
 
 The change fixed three real behaviours: a failed probe used to abort the whole
 chain and blank the remaining tiles, a partial cycle had no per-widget stale
