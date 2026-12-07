@@ -13,6 +13,26 @@ release gate and sign-off table live in
 [`release-clean-room.md`](release-clean-room.md). Read both before changing a
 key.
 
+## 0. Policy at a glance
+
+- **Unsigned by default.** The release job publishes
+  `forcecraft-linux-x86_64.tar.gz.sha256` for every Linux tarball. It produces
+  `forcecraft-linux-x86_64.tar.gz.sha256.asc` only when the repository secret
+  `FORCECRAFT_SIGNING_KEY` is set. A normal release has no `.asc`, and that is
+  not a verification failure.
+- **Checksum always.** A signature without a checksum check is incomplete. A
+  checksum without a signature detects corruption but does not authenticate the
+  publisher.
+- **No placeholder signature.** Never commit a private key, invent a signature,
+  or sign with an unverified key to make a release look complete. With the
+  secret unset, the job must skip signing.
+- **Publish before signing.** Publish the public key and its full fingerprint
+  before the first release signed with that key. The fingerprint must be
+  available through a channel separate from the release assets.
+- **State the status.** Every release note says whether the release is
+  checksum-only or signed, and names the fingerprint when it is signed. Section
+  5a lists the required fields.
+
 ## 1. What is signed, and what trust it carries
 
 The release job publishes these files:
@@ -129,6 +149,15 @@ backup has been checked.
    creation date, the expiry date and the backup location in the release
    records, never the key material itself.
 
+With the GitHub CLI and the exported armored key in the current directory:
+
+```sh
+gh secret set FORCECRAFT_SIGNING_KEY < forcecraft-release-signing.key.asc
+```
+
+The web form does the same thing. Set the secret once per key; a release does
+not take a key argument.
+
 The release job reads the secret into a step environment variable, imports it,
 and signs. The key is visible to that step only; the runner and its keyring are
 discarded after the job. A pull request from a fork does not receive secrets,
@@ -163,6 +192,30 @@ gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc \
   forcecraft-linux-x86_64.tar.gz.sha256
 gpg --fingerprint "<published fingerprint>"
 ```
+
+### 5a. What the release note must contain
+
+Every release note states the verification status plainly. A complete note
+contains:
+
+- the release version (`0.2.0` for the first public release), the date and the
+  supported platform (`Linux x86_64`);
+- the published archive names, including
+  `forcecraft-linux-x86_64.tar.gz` and its `.sha256` file;
+- one of these two signing statements:
+  - **Checksum-only (unsigned):** the release has no `.asc` asset. Say so
+    explicitly and give the `sha256sum -c` command. Do not imply a signature.
+  - **Signed:** name the `.asc` asset, the signing key's full 40-hex
+    fingerprint, the key user ID, and a stable link to the armored public key;
+- the verification commands from section 1, including the fingerprint
+  comparison;
+- for a rotation: the old and new fingerprints, the cutover date, the overlap
+  end date, and which releases each key signed;
+- no private key, passphrase, revocation certificate, or other secret material.
+
+Consumers should be able to decide from the release note alone whether the
+download is checksum-only or signed, and which fingerprint to compare. "Signed"
+without a fingerprint is not a usable statement.
 
 ## 6. Planned rotation with overlap
 

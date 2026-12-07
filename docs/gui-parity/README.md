@@ -52,7 +52,7 @@ All project text calls the vendor implementation “reference software/client/se
 
 Those strings are isolated (for example `Server/src/spec_help.rs`) and marked compatibility-only. They must never be used for ForceCraft branding, UI labels, marketing or docs prose.
 
-### Status snapshot (last refreshed 2026-12-06, issue #199)
+### Status snapshot (last refreshed 2026-12-06, issue #199; counts updated 2026-12-07 for issue #437)
 
 Last refreshed 2026-12-06 against merged `origin/master`. The numbered EV-010
 set is complete at 749 records, contiguous 1–749 (issue #303 added 615–620,
@@ -61,11 +61,10 @@ issue #304 added 651–655, issue #289 added 656–665, issue #291 added 666–6
 issue #290 added 676–685, issue #192 added 686–695, issue #197 added
 696–705, issue #201 added 706–715, issue #202 added 716–717, issue #199
 added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issue
-#194 added 740–749). The workspace test list on this branch is 911 tests
-(server 457 = 191 lib + 266 bin; client 122 = 98 lib + 24 fcc; GUI 332) across
-nine unit targets plus two doc-test targets with no doc tests. Parity was not
-re-run for this refresh: client 69/69 and server 81/81 remain the last
-recorded matrix results.
+#194 added 740–749). The workspace test list is now 969 tests (server 515,
+client 122, GUI 332) across nine unit targets plus two doc-test targets with no
+doc tests. Parity was not re-run for this refresh: client 69/69 and server 81/81
+remain the last recorded matrix results.
 
 | Area | Implemented | Deferred/blocked | Notes |
 |---|---:|---:|---|
@@ -77,7 +76,7 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (749 numbered evidence items, contiguous 1–749). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests on this branch: 911 (server 457 = 191 lib + 266 bin; client 122 = 98 lib + 24 fcc; GUI 332), nine unit targets plus two empty doc-test targets.
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (749 numbered evidence items, contiguous 1–749). Client parity: 69/69. Server parity: 81/81 against the local reference `p4d`. Workspace tests: 969 (server 515, client 122, GUI 332), nine unit targets plus two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 

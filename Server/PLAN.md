@@ -1,5 +1,15 @@
 # ForceCraft — Parity Plan
 
+> **Status: historical roadmap.** The phase checkboxes and "IN PROGRESS" labels
+> below are the original planning record; they were not maintained after the
+> work landed. An unchecked item does not mean the feature is missing. For the
+> current release status and measured results use the root
+> [`README.md`](../README.md), [`PARITY.md`](../PARITY.md),
+> [`Server/PARITY.md`](PARITY.md), [`Client/PARITY.md`](../Client/PARITY.md) and
+> [`docs/gui-parity/README.md`](../docs/gui-parity/README.md). Release 0.2.0 is
+> the first public release; Linux x86_64 is the only supported platform, Windows
+> is build groundwork, and macOS is unsupported.
+
 Reimplement the version-control server, feature-complete against the official
 `p4` client. Clean-room: black-box protocol observation, with decompilation
 used only to confirm understanding — never to copy code.

@@ -1,5 +1,28 @@
 # Agent status
 
+> **Historical log.** This page records engineering work and hand-off notes from
+> 2026-11-23 through 2026-11-25. It is not current status, and it preserves the
+> counts and "uncommitted" notes written at the time. All work described here is
+> merged into the 0.2.0 line unless a note says otherwise. For current status use
+> [`README.md`](../README.md), [`PARITY.md`](../PARITY.md),
+> [`Server/PARITY.md`](../Server/PARITY.md),
+> [`Client/PARITY.md`](../Client/PARITY.md) and
+> [`docs/gui-parity/README.md`](gui-parity/README.md).
+>
+> Current facts that supersede the log below:
+>
+> - Release 0.2.0 is the first public release; Linux x86_64 is supported,
+>   Windows is build groundwork and macOS is unsupported.
+> - The password-mangling investigation is resolved; see
+>   [`Client/MANGLE.md`](../Client/MANGLE.md).
+> - The current matrix is server 81/81, client 69/69, and 969 workspace tests
+>   (server 515, client 122, GUI 332).
+> - The initial-password bootstrap is off by default, not merely disableable;
+>   see [`server-security.md`](server-security.md) for the loopback and explicit
+>   remote opt-ins.
+> - The "uncommitted" and "no commit was made" notes below describe the working
+>   state at the time; do not treat them as the current tree.
+
 ## Client-work
 
 ### Scope and state
