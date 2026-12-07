@@ -1,0 +1,34 @@
+GUI activity cancellation tests (issue #456, 2026-12-07)
+
+Command: cargo test -p forcecraft-gui activity_cancel
+
+running 5 tests
+test activity_cancel_tests::a_submit_cancel_before_the_commit_says_nothing_was_committed ... ok
+test activity_cancel_tests::a_sync_cancel_reports_transferred_and_unpublished_bytes ... ok
+test activity_cancel_tests::performance_note_describes_the_wired_cancel_path ... ok
+test activity_cancel_tests::a_submit_cancel_reports_the_commit_race_instead_of_a_rejection ... ok
+test activity_cancel_tests::cancel_clears_queue_and_refresh_keeps_errors_reviewable ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 336 filtered out
+
+What each new case pins
+
+- a_sync_cancel_reports_transferred_and_unpublished_bytes: the status/log
+  sentence for a sync stop names the published file count and bytes and the
+  unpublished part bytes.
+- a_submit_cancel_reports_the_commit_race_instead_of_a_rejection: a submit stop
+  after the commit reply sets the dialog note to the change number and "may
+  still complete"; the note is not a server-rejection sentence, and the same
+  sentence reaches the Log.
+- a_submit_cancel_before_the_commit_says_nothing_was_committed: a submit stop
+  before the commit reply says nothing was committed and must not claim a
+  possible commit.
+
+The earlier two cases are unchanged: Cancel clears the queued commands and
+keeps the activity/error history reviewable, and the Preferences performance
+note still describes the wired client-boundary stop.
+
+Full suite at this HEAD
+
+  cargo test -p forcecraft-gui: 341 passed, 0 failed, 0 ignored
+  (was 338; three new report cases)

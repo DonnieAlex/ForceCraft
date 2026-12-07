@@ -255,6 +255,76 @@ pub struct Outcome {
     pub error: bool,
 }
 
+/// What a deliberate cancellation already applied before the connection was
+/// closed. The counts are taken at the client boundary, so they describe local
+/// workspace effects and the one server-side step a submit can no longer undo:
+/// the commit reply that was already on its way when the socket closed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CancelReport {
+    /// Command function (`user-sync`, `user-submit`, ...).
+    pub command: String,
+    /// Files fully written and published to the workspace before the stop.
+    pub transferred: Vec<String>,
+    /// Bytes covered by `transferred`.
+    pub transferred_bytes: u64,
+    /// Bytes written into a part file that was not published. A resumable part
+    /// is kept for the next attempt; a plain part is removed with the session.
+    pub partial_bytes: u64,
+    /// Files whose upload body was completely sent before the stop.
+    pub uploaded: Vec<String>,
+    /// Bytes covered by `uploaded`.
+    pub uploaded_bytes: u64,
+    /// Change number whose `dm-CommitSubmit` reply was sent before the stop.
+    /// The server may have committed it; the client cannot un-commit it.
+    pub commit_requested: Option<u32>,
+}
+
+impl CancelReport {
+    /// A cancellation that happened before any command byte was sent.
+    pub fn before_start(command: &str) -> Self {
+        Self {
+            command: command.to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// True when the stop may have reached the server's commit step.
+    pub fn may_have_committed(&self) -> bool {
+        self.commit_requested.is_some()
+    }
+}
+
+/// Why a session stopped before its normal release. A deliberate cancel is a
+/// front-end decision with a report; a transport failure is the server or the
+/// network breaking the conversation and carries the original message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunFailure {
+    Cancelled(CancelReport),
+    Transport(String),
+}
+
+impl RunFailure {
+    /// The stable message used by the CLI, where cancellation has no report
+    /// consumer. It never disguises a transport error as a cancel.
+    pub fn message(self) -> String {
+        match self {
+            Self::Cancelled(_) => net::cancelled_message(),
+            Self::Transport(message) => message,
+        }
+    }
+}
+
+/// Classify a failure during connect as a deliberate cancellation only when the
+/// token was cancelled and the link reported the cancellation message. Anything
+/// else stays a transport failure even if a cancel was requested meanwhile.
+fn open_failure(cancel: Option<&CancelToken>, error: String) -> RunFailure {
+    if cancel.is_some_and(CancelToken::is_cancelled) && error == net::cancelled_message() {
+        RunFailure::Cancelled(CancelReport::default())
+    } else {
+        RunFailure::Transport(error)
+    }
+}
+
 /// Front-end hook for the ForceCraft `dm-Mfa` login challenge.
 ///
 /// The CLI leaves this unset and keeps using `FORCECRAFT_MFA_CODE` or the
@@ -318,6 +388,16 @@ pub struct Session<'a> {
     received: u64,
     tracked: Vec<String>,
     cancel: Option<CancelToken>,
+    /// Command function of the running `run` call, used in a cancel report.
+    active_command: String,
+    /// Files published to the workspace by this command.
+    transferred: Vec<String>,
+    transferred_bytes: u64,
+    /// Files whose upload body was completely sent by this command.
+    uploaded: Vec<String>,
+    uploaded_bytes: u64,
+    /// Change whose commit reply was sent; the commit may already be applied.
+    commit_requested: Option<u32>,
     /// The server advertised the ForceCraft download-resume extension.
     download_resume: bool,
     /// Append-only sink for a non-resumable `print -o` body. A resumable open
@@ -330,7 +410,7 @@ pub struct Session<'a> {
 
 impl<'a> Session<'a> {
     pub fn open(cfg: &'a Config, ui: &'a mut dyn Ui) -> Result<Self, String> {
-        Self::open_with_cancel(cfg, ui, None)
+        Self::open_inner(cfg, ui, None, None).map_err(RunFailure::message)
     }
 
     /// Open a session through an explicit proxy. The proxy is a connection
@@ -341,7 +421,7 @@ impl<'a> Session<'a> {
         ui: &'a mut dyn Ui,
         proxy: Option<&ProxyConfig>,
     ) -> Result<Self, String> {
-        Self::open_inner(cfg, ui, None, proxy)
+        Self::open_inner(cfg, ui, None, proxy).map_err(RunFailure::message)
     }
 
     /// Open a session that a front end can cancel. The token is optional so
@@ -351,6 +431,17 @@ impl<'a> Session<'a> {
         ui: &'a mut dyn Ui,
         cancel: Option<CancelToken>,
     ) -> Result<Self, String> {
+        Self::open_with_cancel_report(cfg, ui, cancel).map_err(RunFailure::message)
+    }
+
+    /// Open a session and keep a cancel separate from a transport failure. A
+    /// token that is already cancelled reports an empty cancellation instead
+    /// of a connection error, so a front end can say that nothing started.
+    pub fn open_with_cancel_report(
+        cfg: &'a Config,
+        ui: &'a mut dyn Ui,
+        cancel: Option<CancelToken>,
+    ) -> Result<Self, RunFailure> {
         Self::open_inner(cfg, ui, cancel, None)
     }
 
@@ -359,9 +450,9 @@ impl<'a> Session<'a> {
         ui: &'a mut dyn Ui,
         cancel: Option<CancelToken>,
         proxy: Option<&ProxyConfig>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RunFailure> {
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-            return Err(net::cancelled_message());
+            return Err(open_failure(cancel.as_ref(), net::cancelled_message()));
         }
         let pinned = if cfg.addr.tls && cfg.ca_file.is_none() {
             TrustStore::load_from(&cfg.trust).get(&cfg.addr.key())
@@ -369,12 +460,13 @@ impl<'a> Session<'a> {
             None
         };
         let policy = net::trust_policy(cfg.ca_file.as_deref(), pinned, cfg.insecure);
-        let mut link = net::connect_with_proxy(&cfg.addr, policy, cancel.as_ref(), proxy)?;
+        let mut link = net::connect_with_proxy(&cfg.addr, policy, cancel.as_ref(), proxy)
+            .map_err(|error| open_failure(cancel.as_ref(), error))?;
         let greeted = net::greet(&mut link.conn, &cfg.addr, &cfg.user, &cfg.client, &cfg.cwd);
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-            return Err(net::cancelled_message());
+            return Err(open_failure(cancel.as_ref(), net::cancelled_message()));
         }
-        let greeted = greeted?;
+        let greeted = greeted.map_err(|error| open_failure(cancel.as_ref(), error))?;
         let download_resume = greeted.get_str("downloadResume") == Some("1");
 
         let tickets = TicketStore::load_mode(&cfg.tickets, cfg.ticket_store);
@@ -398,6 +490,12 @@ impl<'a> Session<'a> {
             received: 0,
             tracked: Vec::new(),
             cancel,
+            active_command: String::new(),
+            transferred: Vec::new(),
+            transferred_bytes: 0,
+            uploaded: Vec::new(),
+            uploaded_bytes: 0,
+            commit_requested: None,
             download_resume,
             print_sink: None,
             mfa_prompt: None,
@@ -450,7 +548,18 @@ impl<'a> Session<'a> {
     }
 
     /// Run one command and drive the server's follow-up messages.
-    pub fn run(mut self, func: &str, args: &[String]) -> Result<Outcome, String> {
+    pub fn run(self, func: &str, args: &[String]) -> Result<Outcome, String> {
+        self.run_cancellable(func, args).map_err(RunFailure::message)
+    }
+
+    /// Run one command, reporting a deliberate cancellation separately from a
+    /// transport failure and carrying what it already applied.
+    pub fn run_cancellable(
+        mut self,
+        func: &str,
+        args: &[String],
+    ) -> Result<Outcome, RunFailure> {
+        self.active_command = func.to_string();
         let mut cmd = Message::new();
         for arg in args {
             cmd.put("", arg.as_str());
@@ -511,8 +620,12 @@ impl<'a> Session<'a> {
                 }
             }
         }
-        self.send(&cmd)?;
-        self.drive()?;
+        if let Err(error) = self.send(&cmd) {
+            return Err(self.stopped(error));
+        }
+        if let Err(error) = self.drive() {
+            return Err(self.stopped(error));
+        }
         if let Some(sink) = self.print_sink.take() {
             let _ = sink.sync_all();
         }
@@ -521,6 +634,27 @@ impl<'a> Session<'a> {
             spec: self.spec,
             error: self.error,
         })
+    }
+
+    /// Classify a command failure at the client boundary.
+    fn stopped(&self, error: String) -> RunFailure {
+        if error == net::cancelled_message() && self.cancelled() {
+            RunFailure::Cancelled(self.cancel_report())
+        } else {
+            RunFailure::Transport(error)
+        }
+    }
+
+    fn cancel_report(&self) -> CancelReport {
+        CancelReport {
+            command: self.active_command.clone(),
+            transferred: self.transferred.clone(),
+            transferred_bytes: self.transferred_bytes,
+            partial_bytes: self.downloads.values().map(|dl| dl.bytes).sum(),
+            uploaded: self.uploaded.clone(),
+            uploaded_bytes: self.uploaded_bytes,
+            commit_requested: self.commit_requested,
+        }
     }
 
     fn drive(&mut self) -> Result<(), String> {
@@ -1137,7 +1271,10 @@ impl<'a> Session<'a> {
                 match written {
                     Ok(()) => {
                         set_perms(&target, &dl.perms);
-                        self.received += dl.bytes.max(dl.data.len() as u64);
+                        let bytes = dl.bytes.max(dl.data.len() as u64);
+                        self.received += bytes;
+                        self.transferred.push(dl.path.clone());
+                        self.transferred_bytes += bytes;
                         if ack_resolve {
                             self.ack_resolve(true)?;
                         }
@@ -1364,7 +1501,10 @@ impl<'a> Session<'a> {
             .put("confirm", confirm.as_str())
             .put("decline", msg.get_str("decline").unwrap_or("lbr-ForsakeFile"))
             .put("func", confirm.as_str());
-        self.send(&done)
+        self.send(&done)?;
+        self.uploaded.push(path);
+        self.uploaded_bytes += size;
+        Ok(())
     }
 
     fn abort_unreadable(&mut self, path: &str, error: &str) -> Result<(), String> {
@@ -1442,6 +1582,12 @@ impl<'a> Session<'a> {
         }
         if func == "dm-CommitSubmit" {
             reply.put("os", "UNIX");
+            // The reply itself is the commit request. Record it before the
+            // write: a socket shutdown can race the last frame, and the server
+            // may already have applied the commit.
+            self.commit_requested = msg
+                .get_str("changeNo")
+                .and_then(|value| value.parse::<u32>().ok());
         }
         if func == "dm-TookFile" {
             reply.put("syncTime", crate::now_secs().to_string());
@@ -2964,6 +3110,341 @@ mod tests {
             .err()
             .expect("open must fail");
         assert_eq!(error, net::CANCELLED);
+    }
+
+    #[test]
+    fn a_pre_cancelled_open_reports_a_cancel_not_a_transport_error() {
+        let token = CancelToken::new();
+        token.cancel();
+        let cfg = test_config(1);
+        let mut ui = SilentUi;
+        let failure = Session::open_with_cancel_report(&cfg, &mut ui, Some(token))
+            .err()
+            .expect("open must fail");
+        match failure {
+            RunFailure::Cancelled(report) => {
+                assert!(report.transferred.is_empty());
+                assert!(report.uploaded.is_empty());
+                assert_eq!(report.commit_requested, None);
+            }
+            RunFailure::Transport(message) => {
+                panic!("a pre-cancelled open is not a transport error: {message}")
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_before_the_first_byte_reports_nothing_applied() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _hello = decode(&mut stream).unwrap().unwrap();
+            let mut reply = Message::new();
+            reply.put("func", "protocol");
+            send_message(&mut stream, &reply);
+            ready_tx.send(()).unwrap();
+            // The token stops the session before the command byte is sent, so
+            // the server only sees the closed socket.
+            let mut byte = [0u8; 1];
+            let read = stream.read(&mut byte);
+            assert!(read.is_err() || read.unwrap() == 0);
+        });
+
+        let token = CancelToken::new();
+        let cfg = test_config(port);
+        let mut ui = SilentUi;
+        let session =
+            Session::open_with_cancel_report(&cfg, &mut ui, Some(token.clone())).unwrap();
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fake server greeted the session");
+        token.cancel();
+        let failure = session
+            .run_cancellable("user-sync", &[String::from("//depot/...")])
+            .err()
+            .expect("the command must stop");
+        match failure {
+            RunFailure::Cancelled(report) => {
+                assert_eq!(report.command, "user-sync");
+                assert!(report.transferred.is_empty());
+                assert_eq!(report.transferred_bytes, 0);
+                assert_eq!(report.partial_bytes, 0);
+                assert!(report.uploaded.is_empty());
+                assert_eq!(report.commit_requested, None);
+            }
+            RunFailure::Transport(message) => {
+                panic!("a deliberate stop before the command is a cancel: {message}")
+            }
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_mid_transfer_cancel_keeps_published_files_and_drops_the_part() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let dir = temp_dir("cancel-mid-sync").canonicalize().unwrap();
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        let first_data = b"the first file is complete\n".to_vec();
+        let second_data = b"the second file stops midway\n".to_vec();
+        let first_digest = md5_hex(&first_data);
+        let second_digest = md5_hex(&second_data);
+        let first_len = first_data.len() as u64;
+        let second_len = second_data.len() as u64;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let first_server = first.clone();
+        let second_server = second.clone();
+        let first_body = first_data.clone();
+        let second_body = second_data.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, false);
+            send_message(
+                &mut stream,
+                &open_file_message(&first_server, first_len, &first_digest, false),
+            );
+            send_message(&mut stream, &write_file_message(&first_body));
+            send_message(&mut stream, &close_file_message());
+            send_message(
+                &mut stream,
+                &open_file_message(&second_server, second_len, &second_digest, false),
+            );
+            send_message(&mut stream, &write_file_message(&second_body));
+            // flush1 answers only after the write above was processed, so the
+            // partial byte count is deterministic when the main thread cancels.
+            let mut flush = Message::new();
+            flush.put("himark", "0").put("fseq", "1").put("func", "flush1");
+            send_message(&mut stream, &flush);
+            let answer = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(answer.func(), Some("flush2"));
+            ready_tx.send(()).unwrap();
+            // Cancellation shuts the client socket down: the server sees EOF
+            // and never receives a close/release for the second file.
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+
+        let token = CancelToken::new();
+        let cfg = sync_config(port, &dir);
+        let worker_token = token.clone();
+        let runner = std::thread::spawn(move || {
+            let mut ui = SilentUi;
+            let session =
+                Session::open_with_cancel_report(&cfg, &mut ui, Some(worker_token)).unwrap();
+            session.run_cancellable("user-sync", &[String::from("//depot/...")])
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fake server sent the partial body");
+        token.cancel();
+        let failure = runner.join().unwrap().err().expect("the sync must stop");
+        server.join().unwrap();
+
+        match failure {
+            RunFailure::Cancelled(report) => {
+                assert_eq!(report.command, "user-sync");
+                assert_eq!(
+                    report.transferred,
+                    vec![first.to_string_lossy().into_owned()]
+                );
+                assert_eq!(report.transferred_bytes, first_len);
+                assert_eq!(report.partial_bytes, second_len);
+                assert!(report.uploaded.is_empty());
+                assert_eq!(report.commit_requested, None);
+            }
+            RunFailure::Transport(message) => {
+                panic!("a deliberate mid-transfer stop is a cancel: {message}")
+            }
+        }
+        assert_eq!(fs::read(&first).unwrap(), first_data);
+        assert!(!second.exists(), "an incomplete file is never published");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".forcecraft-dl-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the non-resumable part is removed on cancel: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn submit_file_message(path: &str) -> Message {
+        let mut m = Message::new();
+        m.put("path", path)
+            .put("handle", "submit")
+            .put("type", "text")
+            .put("perms", "rw")
+            .put("func", "client-SendFile");
+        m
+    }
+
+    fn commit_ack_message(change: u32) -> Message {
+        let mut m = Message::new();
+        m.put("client", "test-client")
+            .put("cwd", "/tmp")
+            .put("os", "UNIX")
+            .put("user", "tester")
+            .put("func2", "tok")
+            .put("handle", "submit")
+            .put("changeNo", change.to_string())
+            .put("lbrChange", "unset")
+            .put("confirm", "dm-CommitSubmit")
+            .put("decline", "dm-AbortCommand")
+            .put("func", "client-Ack");
+        m
+    }
+
+    #[test]
+    fn a_cancel_after_the_commit_reply_reports_the_possible_commit() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let dir = temp_dir("cancel-submit-race").canonicalize().unwrap();
+        let local = dir.join("src/note.txt");
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        let body = b"submitted body\n".to_vec();
+        fs::write(&local, &body).unwrap();
+        let size = body.len() as u64;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let local_for_server = local.to_string_lossy().into_owned();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting_for(&mut stream, false, "user-submit");
+            send_message(&mut stream, &submit_file_message(&local_for_server));
+            let open = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(open.func(), Some("dm-LbrOpen"));
+            let write = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(write.func(), Some("lbr-WriteFile"));
+            assert_eq!(write.get(b"data"), Some(body.as_slice()));
+            let done = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(done.func(), Some("dm-SubmitFile"));
+            // The client's reply to this ack is the commit request. The server
+            // may apply it even when the client stops before reading a reply.
+            send_message(&mut stream, &commit_ack_message(7));
+            let commit = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(commit.func(), Some("dm-CommitSubmit"));
+            assert_eq!(commit.get_str("changeNo"), Some("7"));
+            ready_tx.send(()).unwrap();
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+
+        let token = CancelToken::new();
+        let cfg = sync_config(port, &dir);
+        let worker_token = token.clone();
+        let runner = std::thread::spawn(move || {
+            let mut ui = SilentUi;
+            let session =
+                Session::open_with_cancel_report(&cfg, &mut ui, Some(worker_token)).unwrap();
+            session.run_cancellable("user-submit", &[String::from("-d"), String::from("race")])
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fake server saw the commit request");
+        token.cancel();
+        let failure = runner.join().unwrap().err().expect("the submit must stop");
+        server.join().unwrap();
+
+        match failure {
+            RunFailure::Cancelled(report) => {
+                assert_eq!(report.command, "user-submit");
+                assert_eq!(
+                    report.uploaded,
+                    vec![local.to_string_lossy().into_owned()]
+                );
+                assert_eq!(report.uploaded_bytes, size);
+                assert_eq!(report.commit_requested, Some(7));
+                assert!(report.may_have_committed());
+                assert!(report.transferred.is_empty());
+            }
+            RunFailure::Transport(message) => {
+                panic!("the deliberate stop after the commit reply is a cancel: {message}")
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_before_the_commit_reply_reports_nothing_committed() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let dir = temp_dir("cancel-submit-before").canonicalize().unwrap();
+        let local = dir.join("note.txt");
+        fs::write(&local, b"uploaded but never committed\n").unwrap();
+        let size = fs::metadata(&local).unwrap().len();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let local_for_server = local.to_string_lossy().into_owned();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting_for(&mut stream, false, "user-submit");
+            send_message(&mut stream, &submit_file_message(&local_for_server));
+            assert_eq!(decode(&mut stream).unwrap().unwrap().func(), Some("dm-LbrOpen"));
+            assert_eq!(decode(&mut stream).unwrap().unwrap().func(), Some("lbr-WriteFile"));
+            assert_eq!(decode(&mut stream).unwrap().unwrap().func(), Some("dm-SubmitFile"));
+            // No commit ack: the client stops while waiting for it.
+            ready_tx.send(()).unwrap();
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+
+        let token = CancelToken::new();
+        let cfg = sync_config(port, &dir);
+        let worker_token = token.clone();
+        let runner = std::thread::spawn(move || {
+            let mut ui = SilentUi;
+            let session =
+                Session::open_with_cancel_report(&cfg, &mut ui, Some(worker_token)).unwrap();
+            session.run_cancellable("user-submit", &[String::from("-d"), String::from("stop")])
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fake server received the upload");
+        token.cancel();
+        let failure = runner.join().unwrap().err().expect("the submit must stop");
+        server.join().unwrap();
+
+        match failure {
+            RunFailure::Cancelled(report) => {
+                assert_eq!(
+                    report.uploaded,
+                    vec![local.to_string_lossy().into_owned()]
+                );
+                assert_eq!(report.uploaded_bytes, size);
+                assert_eq!(report.commit_requested, None);
+                assert!(!report.may_have_committed());
+            }
+            RunFailure::Transport(message) => {
+                panic!("a deliberate stop before the commit ack is a cancel: {message}")
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

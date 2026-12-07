@@ -15,7 +15,9 @@ mod file_status;
 
 use file_status::{combine, overlay_icon, FileStatus};
 use forcecraft_client::net;
-use forcecraft_client::session::{Config, MfaPromptHook, Session};
+use forcecraft_client::session::{
+    CancelReport, Config, MfaPromptHook, RunFailure, Session,
+};
 use forcecraft_client::stream::{
     child_candidate as stream_child_candidate, child_presets as stream_child_presets,
     short_name as stream_short_name,
@@ -3246,6 +3248,8 @@ enum UiEvent {
         job: Job,
         error: bool,
         cancelled: bool,
+        /// Present for sync and submit stops: what was already applied.
+        cancel: Option<CancelReport>,
     },
 }
 
@@ -3739,6 +3743,42 @@ fn command_text(func: &str, args: &[String]) -> String {
         text.push_str(arg);
     }
     text
+}
+
+/// A short, honest stop report. It names what was already applied instead of
+/// presenting a client-side stop as a server rejection.
+fn cancel_summary(job: Job, report: &CancelReport) -> String {
+    if job == Job::Submit || report.command == "user-submit" {
+        let mut text = match report.commit_requested {
+            Some(change) => format!(
+                "Submit stopped after the commit request for change {change}; the server may still complete it."
+            ),
+            None => "Submit stopped before the commit request; nothing was committed.".to_string(),
+        };
+        if !report.uploaded.is_empty() {
+            text.push_str(&format!(
+                " {} file(s) ({} byte(s)) finished uploading before the stop.",
+                report.uploaded.len(),
+                report.uploaded_bytes
+            ));
+        }
+        text
+    } else if job == Job::Sync || report.command == "user-sync" {
+        let mut text = format!(
+            "Sync stopped after {} file(s) ({} byte(s)) were written to the workspace.",
+            report.transferred.len(),
+            report.transferred_bytes
+        );
+        if report.partial_bytes > 0 {
+            text.push_str(&format!(
+                " {} byte(s) in an incomplete part were not published.",
+                report.partial_bytes
+            ));
+        }
+        text
+    } else {
+        format!("{} stopped at the client.", report.command)
+    }
 }
 
 fn is_refresh_job(job: Job) -> bool {
@@ -24015,6 +24055,7 @@ impl App {
                 job: Job::Passwd,
                 error,
                 cancelled,
+                cancel: None,
             });
             ctx.request_repaint();
         });
@@ -24183,6 +24224,7 @@ impl App {
                     job,
                     error,
                     cancelled,
+                    cancel: None,
                 });
                 ctx.request_repaint();
             });
@@ -24474,29 +24516,48 @@ impl App {
         std::thread::spawn(move || {
             let tx_events = tx.clone();
             let mut ui = ChannelUi { tx: tx_events.clone() };
-            let outcome = Session::open_with_cancel(&cfg, &mut ui, Some(token.clone()))
+            let outcome = Session::open_with_cancel_report(&cfg, &mut ui, Some(token.clone()))
                 .and_then(|session| {
                     session
                         .with_mfa_prompt(gui_mfa_prompt_hook(tx_events.clone()))
-                        .run(func.as_str(), &args)
+                        .run_cancellable(func.as_str(), &args)
                 });
-            let error = match outcome {
+            let (error, cancel) = match outcome {
                 Ok(outcome) => {
                     if let Some(spec) = outcome.spec {
                         ui.text(spec.as_bytes());
                     }
-                    outcome.error
+                    (outcome.error, None)
                 }
-                Err(message) => {
+                Err(RunFailure::Cancelled(report)) => {
+                    ui.line(&format!("fcc: {}", net::CANCELLED), true);
+                    (true, Some(report))
+                }
+                Err(RunFailure::Transport(message)) => {
                     ui.line(&format!("fcc: {message}"), true);
-                    true
+                    (true, None)
                 }
             };
-            let cancelled = error && token.is_cancelled();
+            let cancel = cancel.map(|mut report| {
+                // An open failure has no command yet; the worker knows it.
+                if report.command.is_empty() {
+                    report.command = func.clone();
+                }
+                report
+            });
+            if let Some(report) = &cancel {
+                // The submit dialog owns its own note (it stays open); sync has
+                // no dialog, so the Log is the durable report of what landed.
+                if job == Job::Sync {
+                    ui.line(&cancel_summary(job, report), false);
+                }
+            }
+            let cancelled = cancel.is_some();
             let _ = tx.send(UiEvent::Finished {
                 job,
                 error,
                 cancelled,
+                cancel,
             });
             ctx.request_repaint();
         });
@@ -24598,6 +24659,7 @@ impl App {
                 job,
                 error,
                 cancelled,
+                cancel: None,
             });
             ctx.request_repaint();
         });
@@ -26120,10 +26182,11 @@ impl App {
                     job,
                     error,
                     cancelled,
-                } => finished = Some((job, error, cancelled)),
+                    cancel,
+                } => finished = Some((job, error, cancelled, cancel)),
             }
         }
-        if let Some((job, error, cancelled)) = finished {
+        if let Some((job, error, cancelled, cancel)) = finished {
             if error
                 && !(self.mfa_cancelled && job == Job::Login && cancelled)
                 && self.active_activity_errors() == 0
@@ -26192,6 +26255,7 @@ impl App {
             let mut submit_handled = false;
             let mut shelf_handled = false;
             let mut rename_handled = false;
+            let cancel_note = cancel.as_ref().map(|report| cancel_summary(job, report));
             if error {
                 if job == Job::Login && cancelled {
                     self.status = "MFA login cancelled".to_string();
@@ -26201,6 +26265,14 @@ impl App {
                     .is_some_and(|prompt| prompt.can_retry())
                 {
                     self.status = "MFA login failed".to_string();
+                } else if cancelled {
+                    self.status = cancel_note
+                        .clone()
+                        .unwrap_or_else(|| format!("{job:?} cancelled"));
+                    if job == Job::Sync {
+                        // Publish the files that did land before the stop.
+                        self.refresh_status_after_sync = true;
+                    }
                 } else if !self.connection_lost {
                     self.status = format!("{job:?} failed");
                 }
@@ -26402,7 +26474,11 @@ impl App {
                 submit_handled = true;
             }
             if job == Job::Submit && self.submit_stage == SubmitStage::Submitting {
-                self.finish_submit_command(error);
+                if cancelled {
+                    self.finish_submit_cancelled(cancel.as_ref());
+                } else {
+                    self.finish_submit_command(error);
+                }
                 submit_handled = true;
             }
             if job == Job::Clients
@@ -29530,6 +29606,27 @@ impl App {
         }
         self.submit_stage = SubmitStage::Idle;
         self.start_submit_command();
+    }
+
+    fn finish_submit_cancelled(&mut self, report: Option<&CancelReport>) {
+        self.submit_stage = SubmitStage::Idle;
+        self.submit_errors.clear();
+        let note = report
+            .map(|report| cancel_summary(Job::Submit, report))
+            .unwrap_or_else(|| "Submit stopped at the client.".to_string());
+        if let Some(state) = self.submit.as_mut() {
+            state.error = Some(note.clone());
+        }
+        self.push(format!("fcc: {note}"), false);
+        // The server may have committed after the client stopped. Re-read the
+        // pending and submitted lists so the window shows the actual state.
+        self.tree_dirty = true;
+        self.tree_cache = None;
+        self.refresh_status_after_sync = true;
+        self.active_tab = MainTab::Pending;
+        if self.busy.is_none() {
+            self.refresh_active();
+        }
     }
 
     fn finish_submit_command(&mut self, error: bool) {
@@ -78243,6 +78340,86 @@ mod activity_cancel_tests {
         assert!(ACTIVITY_CANCEL_NOTE.contains("drops the queued commands"));
         assert!(!ACTIVITY_CANCEL_NOTE.contains("no cancellation hook"));
         assert!(!ACTIVITY_CANCEL_NOTE.contains("Cancel stays disabled"));
+    }
+
+    #[test]
+    fn a_sync_cancel_reports_transferred_and_unpublished_bytes() {
+        let report = CancelReport {
+            command: "user-sync".to_string(),
+            transferred: vec!["//ws/a.txt".to_string(), "//ws/b.txt".to_string()],
+            transferred_bytes: 4096,
+            partial_bytes: 512,
+            ..CancelReport::default()
+        };
+        let text = cancel_summary(Job::Sync, &report);
+        assert!(text.contains("2 file(s)"));
+        assert!(text.contains("4096 byte(s)"));
+        assert!(text.contains("512 byte(s)"));
+        assert!(text.contains("not published"));
+    }
+
+    #[test]
+    fn a_submit_cancel_reports_the_commit_race_instead_of_a_rejection() {
+        let (mut app, _settings) = test_app();
+        app.submit = Some(SubmitState {
+            change: 7,
+            client: "ws".to_string(),
+            user: "alice".to_string(),
+            description: "work".to_string(),
+            files: Vec::new(),
+            jobs: Vec::new(),
+            original_jobs: BTreeSet::new(),
+            removed_jobs: BTreeSet::new(),
+            job_input: String::new(),
+            unchanged: SubmitUnchanged::Submit,
+            keep_open: false,
+            checking: false,
+            loading_jobs: false,
+            jobs_unavailable: false,
+            error: None,
+            last_submitted: None,
+        });
+        app.submit_stage = SubmitStage::Submitting;
+        // Keep the post-cancel refresh from starting a real worker here.
+        app.busy = Some(Job::Info);
+        let report = CancelReport {
+            command: "user-submit".to_string(),
+            uploaded: vec!["/ws/src/a.txt".to_string()],
+            uploaded_bytes: 12,
+            commit_requested: Some(7),
+            ..CancelReport::default()
+        };
+
+        app.finish_submit_cancelled(Some(&report));
+
+        assert!(matches!(app.submit_stage, SubmitStage::Idle));
+        let note = app
+            .submit
+            .as_ref()
+            .and_then(|state| state.error.clone())
+            .expect("the dialog keeps a cancellation note");
+        assert!(note.contains("change 7"), "{note}");
+        assert!(note.contains("may still complete"), "{note}");
+        assert!(!note.to_lowercase().contains("rejected"), "{note}");
+        assert!(app
+            .log
+            .iter()
+            .any(|line| !line.error && line.text.contains("change 7")));
+    }
+
+    #[test]
+    fn a_submit_cancel_before_the_commit_says_nothing_was_committed() {
+        let report = CancelReport {
+            command: "user-submit".to_string(),
+            uploaded: vec!["/ws/src/a.txt".to_string()],
+            uploaded_bytes: 12,
+            commit_requested: None,
+            ..CancelReport::default()
+        };
+        let text = cancel_summary(Job::Submit, &report);
+        assert!(text.contains("nothing was committed"), "{text}");
+        assert!(text.contains("1 file(s)"), "{text}");
+        assert!(!text.contains("may still complete"), "{text}");
     }
 }
 

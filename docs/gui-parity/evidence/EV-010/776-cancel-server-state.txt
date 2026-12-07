@@ -1,0 +1,33 @@
+Cancel server and workspace state (issue #456, 2026-12-07)
+
+Queried through the ordinary fcc client against the disposable server on
+127.0.0.1:18756, after frames 768-771. The workspace is cancel-ws at
+/tmp/opencode/fc-456/ws2.
+
+  $ fcc changes -s pending
+  Change 2 on 2026/12/07 by accept@cancel-ws *pending* 'Cancel upload evidence'
+
+  $ fcc changes -s submitted
+  Change 1 on 2026/12/07 by accept@accept-ws 'Seed cancel evidence bodies'
+
+  $ fcc opened
+  //depot/src/up.bin#1 - add change 2 (text)
+
+  $ fcc have //depot/...
+  (no output)
+
+  $ fcc files //depot/...
+  //depot/src/big.bin#1 - add change 1 (text)
+  //depot/src/small.txt#1 - add change 1 (text)
+
+  $ ls -la /tmp/opencode/fc-456/ws2/src
+  -rw-r--r--. 1 alessio alessio 16760832 ... up.bin
+
+Interpretation
+  The stopped sync never published big.bin or small.txt, so the have list is
+  empty and neither file appears in the workspace. The only partial artifact
+  was the resumable download part named in frame 769; the submit run reused the
+  workspace and removed that part before opening up.bin.
+  The stopped submit never reached the commit reply. Change 2 is still pending,
+  up.bin is still open for add in change 2, and no change 3 exists. A retry can
+  submit the same changelist, and no partial/truncated revision became a head.
