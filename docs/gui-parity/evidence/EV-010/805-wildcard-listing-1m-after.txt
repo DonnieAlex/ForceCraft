@@ -1,0 +1,28 @@
+1M-row listing memory, after the change — issue #452
+2026-12-07
+
+Same seed and method as record 804. After binary:
+forcecraft-452-after
+sha256 cbf2aa28cba99be0f8f0f3b99056c00ad1b07c59b152d6744413cf9ae8457a17
+
+    case     command                                  ms    lines    HWM before  HWM after
+    wildcard files '//depot/dir42/*.bin'               59     10000       7.7 MiB       8.2 MiB
+    bare     files 'file500000.bin'                   917         1       7.7 MiB       9.1 MiB
+    all      files '//...'                            3986   1000001       7.7 MiB       9.1 MiB
+    m1000    files -m 1000 '//depot/dir42/*.bin'        21      1000       7.8 MiB       8.8 MiB
+
+The wildcard now walks only `//depot/dir42/` (10,000 rows) and stops after the
+requested limit. The full listing cost is unchanged because it already streamed.
+The bare basename still walks the whole `files(depot)` index because it has no
+path anchor, but it decodes only the one matching body, so the high-water mark
+stays at the cache/sqlite baseline instead of the whole map. Its wall time is
+the 1M-row index walk, not a memory load.
+
+The query plan for the bounded wildcard and the bare-basename scan is recorded
+in record 799: both are ordered `SEARCH` operations on
+`sqlite_autoindex_files_1`, with no temporary sort.
+
+For reference, the same wildcard and bare commands on the loaded snapshot path
+(metadata flags off, same store) used 1330.1 MiB / 1330.3 MiB at startup and
+took 167 ms / 136 ms. The snapshot path remains the flag-off fallback and keeps
+its whole-map cost; this issue only bounds the opt-in store path.

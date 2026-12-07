@@ -1,0 +1,52 @@
+Wildcard and bare-basename listing summary — issue #452
+2026-12-07
+
+The `files` listing now serves wildcard, bare-basename and `//...` filespecs
+from ordered metadata-store scans instead of loading the deferred whole-file
+map. Depot order, the snapshot matcher's basename rule, list access, the view
+filter, `-e` ordering and the `-m` early limit are unchanged.
+
+1,000,001-row measurement (store+lazy, same seed root)
+
+| Shape | Before HWM | After HWM | Before ms | After ms | Lines |
+|---|---:|---:|---:|---:|---:|
+| `files //depot/dir42/*.bin` | 1,330.3 MiB | 8.2 MiB | 2,992 | 59 | 10,000 |
+| `files file500000.bin` | 1,330.3 MiB | 9.1 MiB | 3,000 | 917 | 1 |
+| `files //...` | 8.8 MiB | 9.1 MiB | 4,005 | 3,986 | 1,000,001 |
+| `files -m 1000 //depot/dir42/*.bin` | 1,330.3 MiB | 8.8 MiB | 2,767 | 21 | 1,000 |
+
+Before and after output was byte-identical for all four shapes. Store output
+was also byte-identical to the loaded snapshot for the wildcard and bare
+commands at 1M rows. The bare-basename scan still walks the depot index because
+the name provides no path anchor; its high-water mark stays bounded and its
+time is the index walk, not a map load.
+
+Tests and checks
+
+- `cargo test -p forcecraft listing`: 5 listing tests passed, including the new
+  `wildcard_and_bare_basename_listings_stream_without_materializing`.
+- `cargo test -p forcecraft listings`: the required filter passes.
+- `cargo test -p forcecraft --bin forcecraft`: 313 passed.
+- `cargo check -p forcecraft`, `scripts/check-original-prose.sh` and
+  `git diff --check`: clean.
+- `scripts/check-evidence-index.sh`: record 807.
+
+Commit: 9af9566c7d7c390c45ccc9759b2523bc4fd652ca (code); the evidence and
+benchmark-document commit follows it. Issue #459 took the 779–798 evidence
+range in the mainline after this run, so the wildcard records were renumbered
+from 779–788 to 799–808 on the merge; the measurements and binary hashes above
+are unchanged. Measured after binary hash:
+cbf2aa28cba99be0f8f0f3b99056c00ad1b07c59b152d6744413cf9ae8457a17.
+
+Residual
+
+- `fstat`, `sizes`, `grep` and unbounded `print` still collect their match sets
+  and keep the snapshot fallback for wildcard and bare-basename inputs. That
+  command family is the next memory target, not part of this record.
+- Store+lazy remains opt-in; the default flag-off path intentionally keeps its
+  whole-map snapshot and the 1330 MiB startup at 1M rows.
+- The measurement used a synthetic 1M-row store with no per-row bodies, a
+  single host and loopback; it measures the listing memory bound, not network
+  or multi-user throughput.
+- Multiple disjoint filespecs share one scan range, so the cursor may examine
+  rows between them; result memory and ordering are still bounded.

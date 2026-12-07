@@ -5,13 +5,13 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 798 numbered records, contiguous 1–798, and every
+Index status (2026-12-07): 808 numbered records, contiguous 1–808, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
 the lazy small-body record 778; issue #459 adds the launch-path records
-779–798. Issue #164
+779–798; issue #452 adds the wildcard listing records 799–808. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2182,6 +2182,35 @@ Residual: the default path still pays the whole-map metadata cost at 1M rows;
 store+lazy remains opt-in; the bodies are synthetic text and the run used a
 disk-backed sandbox parent because the host `/tmp` tmpfs has only 1,048,576
 inodes.
+
+## Wildcard and bare-basename listings (issue #452, 2026-12-07)
+
+The store-backed `files` listing now answers wildcard and bare-basename
+filespecs from one ordered metadata scan instead of loading the deferred whole
+file map. Exact paths and `...` prefixes keep their indexed lookup, `//...`
+keeps the full ordered range, and the snapshot matcher's predicate is shared by
+both paths. At 1,000,001 rows a wildcard listing fell from a 1,330.3 MiB
+high-water mark to 8.2 MiB, a bare basename from 1,330.3 MiB to 9.1 MiB, and a
+wildcard `-m 1000` from 1,330.3 MiB to 8.8 MiB; the before and after output and
+the store-versus-snapshot output were byte-identical.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`799-wildcard-listing-design.txt`](799-wildcard-listing-design.txt) | #452 | The ordered-scan design, the shared matcher, the unchanged `-m`/ordering rules and the SQLite query plan for wildcard, bare, prefix and exact lookups. |
+| [`800-wildcard-listing-parity-tests.txt`](800-wildcard-listing-parity-tests.txt) | #452 | Focused listing-test transcript: the new deferred-map parity test plus the required `listings` filter. |
+| [`801-wildcard-listing-bin-tests.txt`](801-wildcard-listing-bin-tests.txt) | #452 | Full `cargo test -p forcecraft --bin forcecraft` transcript, 313 passed. |
+| [`802-wildcard-listing-checks.txt`](802-wildcard-listing-checks.txt) | #452 | `cargo check`, original-prose and `git diff --check` transcripts. |
+| [`803-wildcard-listing-release-build.txt`](803-wildcard-listing-release-build.txt) | #452 | Release build command, source commit and the before/after/client binary hashes. |
+| [`804-wildcard-listing-1m-before.txt`](804-wildcard-listing-1m-before.txt) | #452 | 1M seed method and the pre-change HWM/time table: wildcard, bare and `-m` each hit 1,330.3 MiB; `//...` was already 8.8 MiB. |
+| [`805-wildcard-listing-1m-after.txt`](805-wildcard-listing-1m-after.txt) | #452 | The same four commands after the change: 8.2–9.1 MiB HWM, with the wildcard at 59 ms and `-m 1000` at 21 ms. |
+| [`806-wildcard-listing-1m-parity.txt`](806-wildcard-listing-1m-parity.txt) | #452 | Byte-identical before/after output for all four shapes and store-versus-snapshot output at 1M, with order and first-match samples. |
+| [`807-wildcard-listing-evidence-index.txt`](807-wildcard-listing-evidence-index.txt) | #452 | Evidence-index transcript for the contiguous numbered set 1–808. |
+| [`808-wildcard-listing-summary.txt`](808-wildcard-listing-summary.txt) | #452 | Consolidated before/after table, test and check counts, binary/commit identifiers and residual limits. |
+
+Residual: `fstat`, `sizes`, `grep` and unbounded `print` still keep the
+snapshot fallback for wildcard and bare-basename inputs; store+lazy remains
+opt-in; the measurement is a synthetic single-host 1M-row store without
+per-row bodies.
 
 ## Launch-path intake and Linux desktop registration (issue #459, 2026-12-07)
 

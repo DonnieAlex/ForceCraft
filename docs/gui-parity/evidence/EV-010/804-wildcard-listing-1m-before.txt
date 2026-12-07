@@ -1,0 +1,35 @@
+1M-row listing memory, before the change — issue #452
+2026-12-07
+
+Seed
+----
+    $ FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+        SERVER_BIN=/tmp/opencode/forcecraft-452-before \
+        FCC=target/release/fcc TMPDIR=/tmp/opencode \
+        scripts/acceptance-1m.sh --files 1000000 --timeout 1200 --keep
+    acceptance-1m: seeded files=1000001 revisions=1000001 ms=9716
+    acceptance-1m: startup 407ms rss 7.9 MiB hwm 7.9 MiB
+    acceptance-1m: full listing 4240ms lines=1000001 hwm=8.8 MiB
+
+The harness used its usual template row plus 1,000,000 synthetic clones under
+`//depot/dir<index % 100>/file<index>.bin`, with no per-row body bytes. The kept
+store was copied three times so the before, after and snapshot runs each start
+from the same root. Every case below started a fresh server process with
+`FORCECRAFT_METADATA_STORE=1` and `FORCECRAFT_METADATA_LAZY_REVISIONS=1`, waited
+for `fcc info`, then read `VmHWM` from `/proc/<pid>/status` before and after
+one `fcc files` command in the acceptance workspace. The server was stopped
+between cases, so each high-water mark is independent.
+
+Before binary: forcecraft-452-before
+sha256 ed2062e2ff30cb6a99dbceb4f261b9efe8e773c76d7e5e244011410830f9175d
+
+    case     command                                  ms    lines    HWM before  HWM after
+    wildcard files '//depot/dir42/*.bin'             2992     10000       7.7 MiB    1330.3 MiB
+    bare     files 'file500000.bin'                   3000         1       7.7 MiB    1330.3 MiB
+    all      files '//...'                            4005   1000001       7.9 MiB       8.8 MiB
+    m1000    files -m 1000 '//depot/dir42/*.bin'      2767      1000       7.7 MiB    1330.3 MiB
+
+Reading `files //...` already streamed on the store path; the wildcard, bare
+basename and limited wildcard shapes each loaded the deferred whole-file map
+before the first row. The 2.7-3.0 s wall times are dominated by that load plus
+SQLite page reads; the `//...` row is the pre-change control.

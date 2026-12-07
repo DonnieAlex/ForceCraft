@@ -20209,14 +20209,100 @@ struct StoredFileHead {
     head_type: String,
 }
 
-/// A listing-specific store lookup. Bare `//...` covers every depot path, so
-/// it can stream from the same ordered query as a narrower prefix instead of
-/// falling back to the whole loaded map.
-fn listing_store_lookup(pattern: &str) -> Option<StoreLookup<'_>> {
+/// A listing-specific store lookup for a filespec the depot-path index can
+/// answer directly. Bare `//...` covers every depot path, so it uses the same
+/// ordered range as a narrower prefix. Wildcards and bare basenames need a row
+/// filter and are served by the bounded scan below.
+fn indexed_listing_lookup(pattern: &str) -> Option<StoreLookup<'_>> {
     if pattern == "//..." {
         return Some(StoreLookup::Prefix("//"));
     }
     store_lookup(pattern)
+}
+
+/// Whether a depot path matches any listing filespec. This is the predicate the
+/// snapshot matcher has always used: a `...` prefix, a `*` wildcard or an exact
+/// path, plus the historical bare-basename equality.
+fn listing_matches(patterns: &[String], depot: &str) -> bool {
+    patterns.is_empty()
+        || patterns
+            .iter()
+            .any(|pattern| depot_matches(pattern, depot) || basename(pattern) == basename(depot))
+}
+
+/// Literal text before the first `*` in a wildcard filespec. `depot_matches`
+/// anchors that text at the start of the path; a leading `*` has no anchor.
+fn wildcard_scan_prefix(pattern: &str) -> &str {
+    pattern.split('*').next().unwrap_or("")
+}
+
+/// Ordered scan bounds that contain every row the listing filespecs can match.
+/// Exact paths and `...` prefixes use their own half-open range, wildcards use
+/// the literal text before the first `*`, and a bare basename has no depot-path
+/// anchor so it starts at `//`. The union is the minimum lower bound and the
+/// maximum upper bound, so one ordered cursor covers all patterns.
+fn listing_scan_bounds(patterns: &[String]) -> (String, Option<String>) {
+    let mut low: Option<String> = None;
+    let mut high: Option<String> = None;
+    let mut high_open = patterns.is_empty();
+    for pattern in patterns {
+        let (pattern_low, pattern_high) = if pattern == "//..." {
+            ("//".to_string(), None)
+        } else if let Some(prefix) = pattern.strip_suffix("...") {
+            if prefix.starts_with("//") && prefix.len() > 2 {
+                (prefix.to_string(), listing_prefix_upper_bound(prefix))
+            } else {
+                ("//".to_string(), None)
+            }
+        } else if pattern.contains('*') {
+            let prefix = wildcard_scan_prefix(pattern);
+            if prefix.starts_with("//") && prefix.len() > 2 {
+                (prefix.to_string(), listing_prefix_upper_bound(prefix))
+            } else {
+                ("//".to_string(), None)
+            }
+        } else if pattern.starts_with("//") {
+            (pattern.clone(), listing_prefix_upper_bound(pattern))
+        } else {
+            ("//".to_string(), None)
+        };
+        low = Some(match low {
+            Some(current) if current <= pattern_low => current,
+            _ => pattern_low,
+        });
+        match pattern_high {
+            Some(bound) => {
+                high = Some(match high {
+                    Some(current) if current >= bound => current,
+                    _ => bound,
+                });
+            }
+            None => high_open = true,
+        }
+    }
+    let low = low.unwrap_or_else(|| "//".to_string());
+    (low, if high_open { None } else { high })
+}
+
+/// One ordered cursor over the range that can contain the requested rows. The
+/// row filter runs in Rust so wildcard and bare-basename results stay identical
+/// to the snapshot matcher; SQLite still walks the `files(depot)` index in order.
+fn listing_scan_query(patterns: &[String]) -> (String, Vec<String>) {
+    let (low, high) = listing_scan_bounds(patterns);
+    match high {
+        Some(high) => (
+            "SELECT depot, body, head_rev, head_type FROM files \
+             WHERE depot >= ?1 AND depot < ?2 ORDER BY depot"
+                .to_string(),
+            vec![low, high],
+        ),
+        None => (
+            "SELECT depot, body, head_rev, head_type FROM files \
+             WHERE depot >= ?1 ORDER BY depot"
+                .to_string(),
+            vec![low],
+        ),
+    }
 }
 
 /// Smallest string greater than every string starting with `prefix`, or `None`
@@ -20274,6 +20360,11 @@ fn store_listing_query(lookups: &[StoreLookup<'_>]) -> (String, Vec<String>) {
 
 /// Stream head rows from the metadata store in depot order.
 ///
+/// Exact paths and `...` prefixes use the indexed lookup query directly.
+/// Wildcards and bare basenames use one ordered cursor over the range that can
+/// contain their matches and apply [`listing_matches`] per row, so they never
+/// clone the loaded map.
+///
 /// `None` means the store cannot answer (missing database, unreadable schema,
 /// or a malformed first row), so the caller keeps the snapshot fallback. Once a
 /// row has been visited a later query error is returned rather than silently
@@ -20283,11 +20374,11 @@ fn for_each_store_listing_row(
     state: &Arc<RwLock<State>>,
     root: &str,
     user: &str,
-    lookups: &[StoreLookup<'_>],
+    patterns: &[String],
     max: usize,
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> Option<std::io::Result<ListingStats>> {
-    if lookups.is_empty() || !metadata::exists(root) {
+    if !metadata::exists(root) {
         return None;
     }
     let conn = rusqlite::Connection::open_with_flags(
@@ -20296,7 +20387,24 @@ fn for_each_store_listing_row(
     )
     .ok()?;
     let _ = conn.busy_timeout(Duration::from_secs(30));
-    let (sql, params) = store_listing_query(lookups);
+    let indexed: Option<Vec<StoreLookup<'_>>> = if patterns.is_empty() {
+        Some(vec![StoreLookup::Prefix("//")])
+    } else {
+        patterns
+            .iter()
+            .map(|pattern| indexed_listing_lookup(pattern))
+            .collect()
+    };
+    let (sql, params, filtered) = match indexed {
+        Some(lookups) => {
+            let (sql, params) = store_listing_query(&lookups);
+            (sql, params, false)
+        }
+        None => {
+            let (sql, params) = listing_scan_query(patterns);
+            (sql, params, true)
+        }
+    };
     let mut stmt = match conn.prepare(&sql) {
         Ok(stmt) => stmt,
         Err(_) => return None,
@@ -20349,6 +20457,9 @@ fn for_each_store_listing_row(
             continue;
         }
         previous = Some(depot.clone());
+        if filtered && !listing_matches(patterns, &depot) {
+            continue;
+        }
 
         let mut head: StoredFileHead = if body.trim().is_empty() {
             StoredFileHead::default()
@@ -20415,11 +20526,7 @@ fn for_each_snapshot_listing_row(
 ) -> std::io::Result<ListingStats> {
     let st = state.read_ok();
     let matches = |depot: &str| {
-        (patterns.is_empty()
-            || patterns
-                .iter()
-                .any(|p| depot_matches(p, depot) || basename(p) == basename(depot)))
-            && VIEW_CTX.with(|view| view.borrow().in_view(depot))
+        listing_matches(patterns, depot) && VIEW_CTX.with(|view| view.borrow().in_view(depot))
     };
     let mut stats = ListingStats::default();
     if max == 0 {
@@ -20484,20 +20591,10 @@ fn for_each_listing_row(
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> std::io::Result<ListingStats> {
     if use_store {
-        let lookups: Option<Vec<StoreLookup<'_>>> = if patterns.is_empty() {
-            Some(vec![StoreLookup::Prefix("//")])
-        } else {
-            patterns
-                .iter()
-                .map(|pattern| listing_store_lookup(pattern))
-                .collect()
-        };
-        if let Some(lookups) = lookups {
-            if let Some(result) =
-                for_each_store_listing_row(state, root, user, &lookups, max, &mut visit)
-            {
-                return result;
-            }
+        if let Some(result) =
+            for_each_store_listing_row(state, root, user, patterns, max, &mut visit)
+        {
+            return result;
         }
     }
     ensure_snapshot_files(state, root);
@@ -32016,6 +32113,10 @@ mod metadata_read_tests {
                 "//depot/other/...".to_string(),
             ],
             vec!["//...".to_string()],
+            vec!["//depot/*.txt".to_string()],
+            vec!["//depot/dir/*.bin".to_string()],
+            vec!["*.txt".to_string()],
+            vec!["a.txt".to_string()],
         ];
         for patterns in cases {
             let (store, store_stats) =
@@ -32042,6 +32143,78 @@ mod metadata_read_tests {
         assert_eq!(rows[0].head_action, "add");
         assert_eq!(rows[0].head_change, 1);
         assert_eq!(rows[0].head_type, "text");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wildcard_and_bare_basename_listings_stream_without_materializing() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+        let mut state = populated_state();
+        // Same basename in a different directory: the historical listing
+        // matcher treats a bare name as a basename match, so the store scan
+        // must return both files and not just the first row.
+        state.files.insert(
+            "//depot/nested/a.txt".to_string(),
+            record(3, 9, "edit", 1_700_000_009),
+        );
+        let (root, root_s) = persisted("listing-wildcard", &mut state);
+        let flags = metadata::Flags {
+            lazy_revisions: false,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let deferred = Arc::new(RwLock::new(
+            metadata::load_with(&root_s, &flags).expect("deferred store state"),
+        ));
+        let snapshot = Arc::new(RwLock::new(metadata::load(&root_s).expect("loaded state")));
+        assert!(deferred.read_ok().files.is_empty());
+
+        let cases = [
+            vec!["//depot/*.txt".to_string()],
+            vec!["//depot/dir/*.bin".to_string()],
+            vec!["*.bin".to_string()],
+            vec!["a.txt".to_string()],
+            vec!["//...".to_string()],
+            vec![
+                "//depot/*/b.txt".to_string(),
+                "//depot/nested/a.txt".to_string(),
+            ],
+        ];
+        for patterns in cases {
+            let (store, store_stats) =
+                collect_listing(&deferred, &root_s, "alice", &patterns, usize::MAX, true);
+            let (expected, expected_stats) =
+                collect_listing(&snapshot, &root_s, "alice", &patterns, usize::MAX, false);
+            assert_eq!(store, expected, "patterns {patterns:?}");
+            assert_eq!(store_stats.matched, expected_stats.matched);
+            assert_eq!(store_stats.selected, expected_stats.selected);
+            assert!(
+                deferred.read_ok().files.is_empty(),
+                "patterns {patterns:?} materialized the whole map"
+            );
+        }
+
+        let patterns = vec!["//depot/*.txt".to_string()];
+        let (rows, stats) = collect_listing(&deferred, &root_s, "alice", &patterns, 2, true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(stats.selected, 2);
+        assert_eq!(stats.scanned, 2, "the wildcard cursor should stop at -m");
+
+        let (rows, stats) = collect_listing(&deferred, &root_s, "alice", &patterns, 0, true);
+        assert!(rows.is_empty());
+        assert!(stats.matched);
+        assert_eq!(stats.selected, 0);
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

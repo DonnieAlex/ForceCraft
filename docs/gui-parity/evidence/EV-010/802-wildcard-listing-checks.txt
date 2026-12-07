@@ -1,0 +1,17 @@
+Checks — issue #452
+2026-12-07
+
+Targeted check, original-prose check and whitespace check at the code commit.
+
+$ CARGO_TARGET_DIR=... cargo check -p forcecraft
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Checking forcecraft v0.2.0 (/home/alessio/OpenCodeProjects/p4d/fc-wt-452/Server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.56s
+
+$ ./scripts/check-original-prose.sh
+original-prose: ok
+prose-rc=0
+
+$ git diff --check
+diff-check-rc=0

@@ -1,0 +1,24 @@
+Release build and binaries — issue #452
+2026-12-07
+
+Source commit: 9af9566c7d7c390c45ccc9759b2523bc4fd652ca
+Branch: issue/452-wildcard-listings
+
+    $ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+        cargo build --release -p forcecraft --bins
+       Compiling forcecraft v0.2.0 (/home/alessio/OpenCodeProjects/p4d/fc-wt-452/Server)
+        Finished `release` profile [optimized] target(s) in 43.68s
+
+Binaries used by the 1M measurement:
+
+    ed2062e2ff30cb6a99dbceb4f261b9efe8e773c76d7e5e244011410830f9175d  forcecraft-452-before
+    cbf2aa28cba99be0f8f0f3b99056c00ad1b07c59b152d6744413cf9ae8457a17  forcecraft-452-after
+    f919ee9501b8d1a273ed9226f63a43b9d78d1e684bbb352c2fbcb4466265635f  fcc
+
+`forcecraft-452-before` was built from the branch base b4f189e (clean master)
+with the same release profile. `forcecraft-452-after` is the commit above. The
+clean-room client did not change.
+
+Host: Linux x86_64, 32 logical CPUs, 187 GiB RAM. The seed and measurement
+roots are copied under `/tmp/opencode`; the acceptance seed itself is described
+in record 804.

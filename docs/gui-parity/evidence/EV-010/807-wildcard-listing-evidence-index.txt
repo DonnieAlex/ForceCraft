@@ -1,0 +1,16 @@
+Evidence index check — issue #452
+2026-12-07
+
+The numbered set runs contiguously from 1 to 808 and every record is named by
+the EV-010 index. Transcript:
+
+$ scripts/check-evidence-index.sh
+evidence-index: ok: 808 numbered files, contiguous 1..808, all indexed
+evidence-index-rc=0
+
+$ ./scripts/check-original-prose.sh
+original-prose: ok
+prose-rc=0
+
+$ git diff --check
+diff-check-rc=0
