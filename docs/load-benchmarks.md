@@ -1,6 +1,6 @@
 # Server load benchmarks
 
-Status: repeatable harness + current baseline · 2026-12-04
+Status: repeatable harness + current baseline · 2026-12-07
 
 The harness is [`scripts/load-server.py`](../scripts/load-server.py). It starts
 a fresh server, creates real client workspaces, seeds content, and runs
@@ -311,6 +311,48 @@ FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
 The full record is
 [`134-m8-10m.txt`](gui-parity/evidence/EV-010/134-m8-10m.txt).
 
+## Small-body startup — 1,000,000 files (2026-12-07, issue #451)
+
+`scripts/acceptance-1m.sh --body-bytes 1024` gives every synthetic file and
+revision its own 1 KiB content-addressed body before the restart, so body
+retention is measurable instead of hidden behind one shared blob. The default
+whole-map row was compared with a control that reuses the single seed body; the
+store+lazy row used the same distinct-body store with both metadata flags set.
+Each run also prints one body with `print -q` and compares it byte-for-byte.
+
+| Measurement | Default, 0-byte control | Default, 1 KiB bodies | Store+lazy, 1 KiB bodies |
+|---|---:|---:|---:|
+| Distinct blob files | 1 | 1,000,001 | 1,000,001 |
+| Startup | 4,829 ms · 1,330.4 MiB RSS | 5,713 ms · 1,330.2 MiB RSS | 394 ms · 7.7 MiB RSS |
+| Full listing (1,000,001 lines) | 3,132 ms · 1,342.0 MiB HWM | 2,345 ms · 1,341.9 MiB HWM | 3,779 ms · 9.2 MiB HWM |
+| `files -m 1000` | 188 ms | 216 ms | 20 ms |
+| Targeted `fstat` | 20/20, 137.0 ms avg | 20/20, 136.8 ms avg | 20/20, 18.4 ms avg |
+| Byte-exact `print -q` | not applicable | 1,024 bytes, 149 ms | 1,024 bytes, 21 ms |
+| Restart | 4,835 ms · 1,330.1 MiB RSS | 5,685 ms · 1,330.1 MiB RSS | 398 ms · 8.1 MiB RSS |
+
+The 1,024,000,000 synthetic body bytes did not add to startup RSS: the
+default run is 0.2 MiB below its zero-body control, and the store+lazy run
+stays at 7.7 MiB. The 1,330 MiB on the default path is the 1M-row whole-map
+metadata cost; bodies stay in CAS and are read through the bounded LRU. The
+cache limits are `FORCECRAFT_CONTENT_CACHE_BYTES` (64 MiB),
+`FORCECRAFT_CONTENT_CACHE_ENTRIES` (100,000) and
+`FORCECRAFT_CONTENT_CACHE_ENTRY_BYTES` (1 MiB); see
+[`observability.md`](observability.md#5-content-cache-and-transfer-limits).
+Bodies above the 64 KiB inline threshold keep the existing stream-from-blob
+path. Reproduce with a disk-backed parent because one million blob files exceed
+the host `/tmp` tmpfs inode count:
+
+```sh
+TMPDIR=/home/alessio/OpenCodeProjects/p4d/bench-tmp \
+  scripts/acceptance-1m.sh --files 1000000 --body-bytes 1024 --timeout 1200
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  TMPDIR=/home/alessio/OpenCodeProjects/p4d/bench-tmp \
+  scripts/acceptance-1m.sh --files 1000000 --body-bytes 1024 --timeout 1200
+```
+
+The full record is
+[`778-lazy-small-bodies.txt`](gui-parity/evidence/EV-010/778-lazy-small-bodies.txt).
+
 ## Group-commit write path (2026-11-29, metadata flags off, commit `93b2188`)
 
 `FORCECRAFT_GROUP_COMMIT_MS` (default 2 ms, 0 disables the artificial window)
@@ -404,9 +446,10 @@ above as the transfer baseline.
 Both metadata paths are off; the 200,001 file rows are synthetic clones of one
 seed and all bodies are tiny and lazily stored. A targeted
 `p4 sync //depot/dir0/f0.txt` and a 100-line `p4 files //depot/dir0/...` each
-took ~23 ms once startup hydration finished; `p4 files` for one path was
-~18 ms. Startup reads every body <=64 KiB, so the first command issued during
-startup carries that cost. The sync path now filters metadata under the lock
+took ~23 ms after the server was ready; `p4 files` for one path was ~18 ms.
+Startup no longer reads small bodies, so the first command does not pay a
+body-hydration cost; a body is opened from CAS only when that command needs its
+bytes. The sync path now filters metadata under the lock
 and never overwrites a file the client has open: it records a resolve conflict
 against the opened base revision and advances the have record to the new head
 ([`96`](gui-parity/evidence/EV-010/96-sync-open-protection.txt)).

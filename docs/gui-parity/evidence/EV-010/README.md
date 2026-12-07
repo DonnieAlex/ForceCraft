@@ -5,11 +5,12 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 777 numbered records, contiguous 1–777, and every
+Index status (2026-12-07): 778 numbered records, contiguous 1–778, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
-the cancel build record 767 and the live/test records 768–777. Issue #164
+the cancel build record 767 and the live/test records 768–777; issue #451 adds
+the lazy small-body record 778. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2159,3 +2160,24 @@ than a live click because the window is too small to hit by hand; a resumable
 part is kept on purpose; only plain TCP on loopback and the X11/Xwayland backend
 were exercised. A depot row's Get Latest still hits the pre-existing workspace
 root guard, so the live sync was started from the Workspaces view.
+
+## Lazy small revision bodies at 1M rows (issue #451, 2026-12-07)
+
+The acceptance harness now has `--body-bytes N`, which publishes a distinct
+content-addressed body for every synthetic row and verifies one read
+byte-for-byte. The 1M run with 1,024 distinct bytes per row started at
+1,330.2 MiB RSS on the default whole-map path, essentially the same as the
+zero-body control at 1,330.4 MiB, so no per-row body copy was retained; the
+same store on the opt-in store+lazy path started at 7.7 MiB and listed
+1,000,001 rows at a 9.2 MiB HWM. A failed `print -q` would have exposed a
+lazy-read regression. The regression tests pin zero retained startup bytes and
+the 64 MiB cache budget.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`778-lazy-small-bodies.txt`](778-lazy-small-bodies.txt) | #451 | 1M distinct 1 KiB bodies: default startup 1,330.2 MiB vs 1,330.4 MiB control; store+lazy 7.7 MiB; byte-exact print; 64 MiB LRU budget and regression tests. |
+
+Residual: the default path still pays the whole-map metadata cost at 1M rows;
+store+lazy remains opt-in; the bodies are synthetic text and the run used a
+disk-backed sandbox parent because the host `/tmp` tmpfs has only 1,048,576
+inodes.
