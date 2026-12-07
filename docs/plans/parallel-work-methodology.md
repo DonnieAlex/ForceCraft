@@ -279,6 +279,29 @@ allowance and avoids building every commit.
 No batch merge without a green round. If a round merge turns the default branch
 red, revert the round with a revert commit; never rewrite the default branch.
 
+### Roadmap refresh cadence (orchestrator)
+
+Roadmap status is refreshed in batches, not per task.
+
+- Count completed jobs — issues closed as fixed — not pull requests. After
+  every 10 completed jobs since the last refresh, and before claiming the next
+  batch, the main orchestrator refreshes the roadmap/status documents in its
+  own docs-only PR. If a release is near, refresh before it regardless of the
+  counter.
+- Exclude the roadmap PR itself, blocked or not-planned issues and draft site
+  PRs from the count.
+- Workers and subagents do not edit roadmap status documents. A worker that
+  finds a stale claim reports it in `STATUS`/`READY`; the orchestrator batches
+  the correction.
+- Refresh `docs/plans/README.md`, the active plans,
+  `docs/gui-parity-roadmap.md`, `docs/server-usability-roadmap.md`,
+  `docs/gui-parity/README.md`, `PARITY.md` and current test/evidence counts as
+  applicable. Keep partial and unsupported items marked, link evidence or
+  issues, and never fabricate completion.
+- The PR is docs-only and runs prose, evidence-index, relative-link and
+  `git diff --check` checks. The ledger is in
+  [`README.md`](README.md#roadmap-refresh-cadence).
+
 ## 7. Gates and review
 
 - Owner checks: local targeted tests/checks for the issue's files. Agents do

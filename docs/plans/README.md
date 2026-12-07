@@ -15,6 +15,38 @@ partial, and the streams plan is `[FIXED]` through S8.
   GUI and acceptance (S1–S8; evidence EV-010 641–650; runbook
   [`../streams-runbook.md`](../streams-runbook.md)).
 
+## Roadmap refresh cadence
+
+Roadmap and status documents are refreshed by the main orchestrator in batches,
+not as part of a worker task. Count completed jobs (issues closed as fixed), not
+pull requests. After every 10 completed jobs since the last refresh — after the
+10th job merges and before the next batch is claimed — the orchestrator opens a
+separate docs-only PR that updates:
+
+- this index and the active plans, [`metadata-scale-plan.md`](metadata-scale-plan.md)
+  and [`streams-from-start.md`](streams-from-start.md),
+- [`../gui-parity-roadmap.md`](../gui-parity-roadmap.md),
+  [`../server-usability-roadmap.md`](../server-usability-roadmap.md),
+  [`../gui-parity/README.md`](../gui-parity/README.md) and
+  [`../../PARITY.md`](../../PARITY.md),
+- current test and evidence counts where they apply.
+
+Exclude the roadmap PR itself, blocked or not-planned issues and draft site PRs
+from the count. If a release is imminent, refresh before the release regardless
+of the counter. Workers and subagents do not edit roadmap status documents; a
+stale claim found during a task is reported in `STATUS`/`READY` and batched by
+the orchestrator. The PR carries no code, workflow or generated artefacts and
+runs `scripts/check-original-prose.sh`, `scripts/check-evidence-index.sh`, a
+relative-link check on the changed Markdown and `git diff --check`. Preserve
+partial and unsupported items, link evidence or issues, and never fabricate
+completion.
+
+### Refresh ledger
+
+| Batch | Date | Completed jobs | PR | Commit |
+|---|---|---|---|---|
+| 0 | 2026-12-07 | 0 (0.2.0 closeout baseline) | #445 | `30ce6c8` |
+
 Issue and PR templates: `.github/ISSUE_TEMPLATE/agent-task.yml`,
 `.github/pull_request_template.md`.
 

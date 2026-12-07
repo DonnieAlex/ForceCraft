@@ -209,6 +209,36 @@ Report: files, API/behavior, tests and results, unresolved items
   `status:done` and a `FIXED` comment; the manual `fixed` helper is the fallback.
 - One logical change per issue/PR; include tests, evidence and docs.
 
+## 10a. Roadmap refresh cadence (orchestrator only)
+
+Roadmap and status documents move in batches; a worker never edits them as part
+of a task.
+
+- **Trigger.** Count completed jobs — issues closed as fixed — not pull
+  requests. The main orchestrator refreshes the roadmap/status documents in a
+  separate docs-only PR after every 10 completed jobs since the last refresh.
+  The refresh happens after the 10th job is merged and before the next batch is
+  claimed. If a release is imminent, refresh before the release regardless of
+  the counter.
+- **Exclusions.** Do not count the roadmap PR itself, blocked or not-planned
+  issues, or draft site PRs.
+- **Responsibility.** Workers and subagents must not edit roadmap status
+  documents. A worker that finds a stale claim reports it in `STATUS`/`READY`;
+  the orchestrator batches the correction into the refresh.
+- **Scope.** `docs/plans/README.md`, `docs/plans/metadata-scale-plan.md`,
+  `docs/plans/streams-from-start.md`, `docs/gui-parity-roadmap.md`,
+  `docs/server-usability-roadmap.md`, `docs/gui-parity/README.md`, `PARITY.md`
+  and the current test/evidence counts where they apply. Preserve partial and
+  unsupported items, link evidence or issues, and never fabricate completion.
+- **PR shape.** The refresh PR is docs-only: no code, workflow or generated
+  artefacts. Run `scripts/check-original-prose.sh`,
+  `scripts/check-evidence-index.sh`, a relative-link check on the changed
+  Markdown and `git diff --check`.
+- **Ledger.** Keep a ledger with batch number, date, completed jobs, PR and
+  commit. It lives in [`plans/README.md`](plans/README.md#roadmap-refresh-cadence)
+  and is seeded with batch 0 (2026-12-07, 0.2.0 closeout `#445`, commit
+  `30ce6c8`).
+
 ## 11. Work ladder
 
 Last updated 2026-11-29. `[FIXED]` means committed, pushed and verified at the
@@ -306,3 +336,6 @@ in dependency order so earlier items unblock later ones.
 - 2026-11-29 — marked replica push content fixed (advertised-address fetch).
 - 2026-11-29 — added the metadata scale plan, multi-agent GitHub Issues
   methodology, and issue/PR templates; hotspot and worktree rules documented.
+- 2026-12-07 — added the orchestrator-only roadmap refresh cadence: batch after
+  every 10 completed jobs in a docs-only PR, workers report stale claims instead
+  of editing roadmaps, ledger seeded at batch 0.

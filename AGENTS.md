@@ -125,6 +125,40 @@ python3 scripts/issueboard.py pr create --head issue/<issue>-<slug> \
   are process-enforced, not bypassed. Packaging/release is manual opt-in so the
   free Actions allowance is not consumed by every change.
 
+### Roadmap refresh cadence (orchestrator only)
+
+Roadmap and status documents are refreshed in batches, never as part of a
+worker task.
+
+- **Trigger.** Count completed jobs — issues closed as fixed — not pull
+  requests. After every 10 completed jobs since the last refresh, the main
+  orchestrator refreshes the roadmap/status documents in a separate docs-only
+  PR. Trigger after the 10th job is merged and before the next batch is
+  claimed. If a release is imminent, refresh before the release regardless of
+  the counter.
+- **Do not count** the roadmap PR itself, blocked or not-planned issues, or
+  draft site PRs.
+- **Workers stay out.** Workers and subagents must not edit roadmap status
+  documents as part of their task. A worker that finds a stale claim reports it
+  in its `STATUS`/`READY` comment; the orchestrator batches the correction.
+- **Scope.** [`docs/plans/README.md`](docs/plans/README.md),
+  [`docs/plans/metadata-scale-plan.md`](docs/plans/metadata-scale-plan.md),
+  [`docs/plans/streams-from-start.md`](docs/plans/streams-from-start.md),
+  [`docs/gui-parity-roadmap.md`](docs/gui-parity-roadmap.md),
+  [`docs/server-usability-roadmap.md`](docs/server-usability-roadmap.md),
+  [`docs/gui-parity/README.md`](docs/gui-parity/README.md), [`PARITY.md`](PARITY.md)
+  and the current test/evidence counts where they apply.
+- **Honesty.** Preserve partial and unsupported items, link each claim to its
+  evidence or issue, and never mark work complete without it.
+- **PR shape.** The refresh PR is docs-only: no code, workflow or generated
+  artefacts. Run `scripts/check-original-prose.sh`,
+  `scripts/check-evidence-index.sh`, a relative-link check on the changed
+  Markdown and `git diff --check`.
+- **Ledger.** The batch ledger lives in
+  [`docs/plans/README.md`](docs/plans/README.md#roadmap-refresh-cadence) and
+  records batch number, date, completed jobs, PR and commit. Baseline: batch 0,
+  2026-12-07, 0.2.0 closeout `#445`, commit `30ce6c8`.
+
 ## 5. File ownership and hotspots
 
 Every issue lists `owns` and `off_limits`. One owner per file at a time.
