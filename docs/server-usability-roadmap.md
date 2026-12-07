@@ -23,7 +23,7 @@ Delivered:
   (#452); `print`, `grep` and `sizes` decode one head record at a time (#453);
   and the first add/submit/shelve primes only the depots the command can touch
   (#454). At 1,000,001 rows the measured peaks fall from roughly 1.3–2.1 GiB to
-  8–10 MiB; see [`load-benchmarks.md`](load-benchmarks.md).
+  8–11 MiB; see [`load-benchmarks.md`](load-benchmarks.md).
 - Revision-suffix sync: `user-sync path#N`, `path#head` and `path#have` select
   the requested revision, hydrate a lazy history on demand and fail explicitly
   when the revision is absent (#457). Change, date, label and range selectors
