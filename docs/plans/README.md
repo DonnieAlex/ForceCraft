@@ -46,7 +46,10 @@ completion.
 | Batch | Date | Completed jobs | PR | Commit |
 |---|---|---|---|---|
 | 0 | 2026-12-07 | 0 (0.2.0 closeout baseline) | #445 | `30ce6c8` |
-| 1 | 2026-12-07 | 11 (#448, #450–#459) | pending | pending |
+| 1 | 2026-12-07 | 11 (#448, #450–#459) | #493 | `8019ca2` |
+
+The commit column records the refresh branch head; the PR column links its
+merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448.
 
 Issue and PR templates: `.github/ISSUE_TEMPLATE/agent-task.yml`,
 `.github/pull_request_template.md`.
