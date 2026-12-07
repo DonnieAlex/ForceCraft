@@ -1,0 +1,100 @@
+Global shelf checks
+Recorded: 2026-12-07
+Branch: issue/455-global-shelf
+Target: /tmp/opencode/fc-455-target (private; the shared target cache held a stale binary from another worktree)
+
+Command: CARGO_TARGET_DIR=/tmp/opencode/fc-455-target cargo test -p forcecraft shelf
+warning: unused import: `Write`
+   --> Server/src/auditship.rs:726:45
+    |
+726 |     use std::io::{BufRead, BufReader, Read, Write};
+    |                                             ^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `forcecraft` (lib test) generated 1 warning (run `cargo fix --lib -p forcecraft --tests` to apply 1 suggestion)
+warning: variable does not need to be mutable
+     --> Server/src/main.rs:25775:18
+      |
+25775 |             let (mut spool, offset) =
+      |                  ----^^^^^
+      |                  |
+      |                  help: remove this `mut`
+      |
+      = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `forcecraft` (bin "forcecraft" test) generated 1 warning (run `cargo fix --bin "forcecraft" -p forcecraft --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running unittests src/lib.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/a820111c4a0a3243/out/forcecraft-a820111c4a0a3243)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 210 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/0e86fd8fe6ba1335/out/forcecraft-0e86fd8fe6ba1335)
+
+running 4 tests
+test lazy_write_tests::a_private_shelf_is_hidden_and_unshelvable_only_by_its_owner ... ok
+test lazy_write_tests::promote_marks_a_shelf_global_and_persists_across_restart ... ok
+test lazy_write_tests::only_the_owner_or_a_super_user_may_promote_a_shelf ... ok
+test lazy_write_tests::a_global_shelf_is_visible_and_unshelvable_by_a_second_user ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 314 filtered out; finished in 0.02s
+
+     Running unittests src/bin/forcecraft-audit-verify.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/e9fe4ff119a58612/out/forcecraft_audit_verify-e9fe4ff119a58612)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/forcecraft-broker.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/3e34afc6a3fa8e0b/out/forcecraft_broker-3e34afc6a3fa8e0b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/forcecraft-proxy.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/e368d90876ee13c2/out/forcecraft_proxy-e368d90876ee13c2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+Command: CARGO_TARGET_DIR=/tmp/opencode/fc-455-target cargo check -p forcecraft
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.08s
+
+Command: ./scripts/check-original-prose.sh
+original-prose: ok
+
+Command: scripts/check-evidence-index.sh
+evidence-index: missing number 809 (no 809-* file)
+evidence-index: missing number 810 (no 810-* file)
+evidence-index: missing number 811 (no 811-* file)
+evidence-index: missing number 812 (no 812-* file)
+evidence-index: missing number 813 (no 813-* file)
+evidence-index: missing number 814 (no 814-* file)
+evidence-index: missing number 815 (no 815-* file)
+evidence-index: missing number 816 (no 816-* file)
+evidence-index: missing number 817 (no 817-* file)
+evidence-index: missing number 818 (no 818-* file)
+
+Fix duplicates by assigning the next free number; fill gaps and name every
+file in docs/gui-parity/evidence/EV-010/README.md. Never renumber a cited
+record without updating its references.
+
+The repository-wide check reports the reserved range 809-818 as missing on
+this branch. Those numbers belong to a concurrent issue and are outside
+#455's ownership. The #455 range 819-828 is complete and named by the
+EV-010 index:
+  819-global-shelf-design.txt: indexed
+  820-global-shelf-server-tests.txt: indexed
+  821-global-shelf-serde-and-bin-tests.txt: indexed
+  822-global-shelf-client-tests.txt: indexed
+  823-global-shelf-gui-tests.txt: indexed
+  824-global-shelf-gui-full.txt: indexed
+  825-global-shelf-live-private-and-promotion.txt: indexed
+  826-global-shelf-live-restart-and-refusal.txt: indexed
+  827-global-shelf-checks.txt: indexed
+  828-global-shelf-summary.txt: indexed
+
+Command: git diff --check

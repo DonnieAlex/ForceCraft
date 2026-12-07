@@ -738,6 +738,10 @@ struct ChangeRecord {
     status: String, // "pending" | "shelved" | "submitted" (empty = submitted)
     #[serde(default)]
     shelved: Vec<ShelvedFile>,
+    /// ForceCraft extension: a global shelf is visible to other users who may
+    /// read every shelved file. Older records deserialize as private shelves.
+    #[serde(default)]
+    global: bool,
     #[serde(default)]
     unsubmitted: bool,
 }
@@ -8426,6 +8430,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     status: "submitted".to_string(),
                                     shelved: Vec::new(),
                                     unsubmitted: false,
+                                    global: false,
                                 },
                             );
                             st.streams.insert(stream_name, mainline);
@@ -8484,7 +8489,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
-            "user-changes" | "user-changelists" => send_changes(&mut stream, state, &msg)?,
+            "user-changes" | "user-changelists" => send_changes(&mut stream, state, &msg, &user)?,
 
             "user-users" => send_users(&mut stream, state, &msg)?,
 
@@ -11535,11 +11540,76 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let args = msg.args();
                 let change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
                 let delete = args.iter().any(|a| *a == b"-d".as_slice());
+                let promote = args
+                    .iter()
+                    .any(|a| *a == b"-g".as_slice() || *a == b"--global".as_slice());
                 let Some(n) = change else {
                     send_message_line(&mut stream, "805379471", "Usage: %'shelve [ -a option -p ] [ -i [ -f | -r ] | [ -a option -p ] -r -c changelist | -c changelist [ -d ] [ -f ] [ -As | [ -Af ] [ file ... ] ] ] [ -As | [ -Af ] [ files ] ]'%", &[])?;
                     send_release(&mut stream)?;
                     continue;
                 };
+                if promote {
+                    if delete {
+                        send_message_line(
+                            &mut stream,
+                            "285220255",
+                            "The -g option cannot be combined with -d.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let mut st = state.write_ok();
+                    if !st.changes.contains_key(&n) {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "805379467",
+                            "Change %change% does not exist or is not owned by %user%.",
+                            &[("change", &n.to_string()), ("user", &user)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let owner_ok = st
+                        .changes
+                        .get(&n)
+                        .map_or(false, |rec| rec.user == user || is_super_user(&st, &user));
+                    if !owner_ok {
+                        drop(st);
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let outcome = match st.changes.get_mut(&n) {
+                        Some(rec) if rec.shelved.is_empty() => 1,
+                        Some(rec) if rec.global => 2,
+                        Some(rec) => {
+                            rec.global = true;
+                            0
+                        }
+                        None => 3,
+                    };
+                    drop(st);
+                    send_message_line(
+                        &mut stream,
+                        match outcome {
+                            0 => "285220257",
+                            1 => "285220254",
+                            2 => "285220256",
+                            _ => "805379467",
+                        },
+                        match outcome {
+                            0 => "Change %change% is now a global shelf.",
+                            1 => "Change %change% has no shelved files.",
+                            2 => "Change %change% is already a global shelf.",
+                            _ => "Change %change% does not exist or is not owned by %user%.",
+                        },
+                        &[("change", &n.to_string()), ("user", &user)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 if delete {
                     let owner_ok = {
                         let st = state.write_ok();
@@ -11557,6 +11627,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let removed = if let Some(rec) = st.changes.get_mut(&n) {
                         let had = !rec.shelved.is_empty();
                         rec.shelved.clear();
+                        // A deleted shelf is gone; a later private shelf on the
+                        // same changelist must not inherit global visibility.
+                        rec.global = false;
                         if rec.status == "shelved" {
                             rec.status = "pending".to_string();
                         }
@@ -11670,16 +11743,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue;
                 };
                 let rec = { state.write_ok().changes.get(&n).cloned() };
-                let is_super = {
+                let visible = {
                     let st = state.write_ok();
-                    is_super_user(&st, &user)
+                    rec.as_ref()
+                        .map_or(true, |r| shelf_visible_to(&st, &user, r))
                 };
-                if let Some(r) = &rec {
-                    if r.user != user && !is_super {
-                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                        send_release(&mut stream)?;
-                        continue;
-                    }
+                if !visible {
+                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
                 }
                 match rec {
                     Some(rec) if !rec.shelved.is_empty() => {
@@ -13594,6 +13666,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 status: "submitted".to_string(),
                                 shelved: Vec::new(),
                                 unsubmitted: false,
+                                global: false,
                             },
                         );
                         Ok(n)
@@ -13774,6 +13847,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             status: "shelved".to_string(),
                             shelved: copied,
                             unsubmitted: false,
+                            global: false,
                         },
                     );
                 }
@@ -15778,6 +15852,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     status: "submitted".to_string(),
                                     shelved: Vec::new(),
                                     unsubmitted: false,
+                                    global: false,
                                 },
                             );
                             Ok(true)
@@ -15943,6 +16018,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 status: "submitted".to_string(),
                                 shelved: Vec::new(),
                                 unsubmitted: false,
+                                global: false,
                             },
                         );
                         st.streams.insert(
@@ -16542,6 +16618,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     status: "pending".to_string(),
                                     shelved: Vec::new(),
                                     unsubmitted: false,
+                                    global: false,
                                 },
                             );
                         }
@@ -16634,6 +16711,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 status: "pending".to_string(),
                                 shelved: Vec::new(),
                                 unsubmitted: false,
+                                global: false,
                             },
                         );
                     }
@@ -17281,6 +17359,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 status: "submitted".to_string(),
                                 shelved: Vec::new(),
                                 unsubmitted: false,
+                                global: false,
                             },
                         );
                         let mut closed_jobs = Vec::new();
@@ -17627,6 +17706,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 status: "pending".to_string(),
                                 shelved: Vec::new(),
                                 unsubmitted: false,
+                                global: false,
                             },
                         );
                         n
@@ -21220,6 +21300,7 @@ fn send_changes(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
     msg: &Message,
+    user: &str,
 ) -> std::io::Result<()> {
     let mut status_filter: Option<String> = None;
     let mut client_filter: Option<String> = None;
@@ -21268,8 +21349,16 @@ fn send_changes(
     }
 
     let mut list: Vec<ChangeRecord> = { state.read_ok().changes.values().cloned().collect() };
+    let visibility = state.read_ok();
     list.retain(|c| {
         let status = if c.status.is_empty() { "submitted" } else { c.status.as_str() };
+        // Private shelves stay owner-only; global shelves are listed for users
+        // who may read every shelved file. Submitted changes keep their
+        // existing visibility.
+        let is_shelf = status == "shelved" || (status == "pending" && !c.shelved.is_empty());
+        if is_shelf && !shelf_visible_to(&visibility, user, c) {
+            return false;
+        }
         let ok_status = match status_filter.as_deref() {
             Some("pending") => status == "pending",
             Some("shelved") => status == "shelved" || (status == "pending" && !c.shelved.is_empty()),
@@ -21286,6 +21375,7 @@ fn send_changes(
             });
         ok_status && ok_client && ok_user && ok_files
     });
+    drop(visibility);
     list.sort_by(|a, b| b.number.cmp(&a.number));
     list.truncate(max);
 
@@ -23603,6 +23693,24 @@ fn has_read_access(st: &State, user: &str, path: &str) -> bool {
             | Some("admin")
             | Some("super")
     )
+}
+
+/// Whether `user` may see and unshelve a shelf.
+///
+/// Private shelves stay owner-only. A global shelf is additionally visible to
+/// any user who may read every file it contains; a single unreadable file
+/// keeps the whole shelf hidden, so its contents cannot leak through an
+/// unshelve.
+fn shelf_visible_to(st: &State, user: &str, record: &ChangeRecord) -> bool {
+    if record.user == user || is_super_user(st, user) {
+        return true;
+    }
+    record.global
+        && !record.shelved.is_empty()
+        && record
+            .shelved
+            .iter()
+            .all(|file| has_read_access(st, user, &file.depot_file))
 }
 
 /// Validate a TypeMap table before it replaces the server policy.
@@ -26384,6 +26492,7 @@ mod quota_tests {
             status: "submitted".to_string(),
             shelved: Vec::new(),
             unsubmitted: false,
+            global: false,
         }
     }
 
@@ -28376,6 +28485,7 @@ mod cert_map_tests {
                     status: "submitted".to_string(),
                     shelved: Vec::new(),
                     unsubmitted: false,
+                    global: false,
                 },
             );
         }
@@ -30095,6 +30205,7 @@ mod replication_tests {
             status: "submitted".to_string(),
             shelved: Vec::new(),
             unsubmitted: false,
+            global: false,
         }
     }
 
@@ -30920,6 +31031,7 @@ mod large_blob_replication_tests {
                 status: "submitted".to_string(),
                 shelved: Vec::new(),
                 unsubmitted: false,
+                global: false,
             },
         );
         snapshot
@@ -31864,6 +31976,7 @@ mod metadata_read_tests {
                 status: String::new(),
                 shelved: Vec::new(),
                 unsubmitted: false,
+                global: false,
             },
         );
         metadata::save(&root_s, &mut state).unwrap();
@@ -32020,6 +32133,7 @@ mod metadata_read_tests {
                 status: String::new(),
                 shelved: Vec::new(),
                 unsubmitted: false,
+                global: false,
             },
         );
         let missing_root = scratch("missing-store-empty");
@@ -32735,6 +32849,7 @@ mod lazy_write_tests {
                         status: "pending".to_string(),
                         shelved: Vec::new(),
                         unsubmitted: false,
+                        global: false,
                     },
                 );
             });
@@ -32798,6 +32913,7 @@ mod lazy_write_tests {
                         content_digest: md5_hex(b"two"),
                     }],
                     unsubmitted: false,
+                    global: false,
                 },
             );
         });
@@ -32822,6 +32938,198 @@ mod lazy_write_tests {
             "the client root basename is not the workspace file"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Register both fixtures so the first request cannot silently become the
+    /// bootstrap super user and make a permission assertion meaningless.
+    fn ordinary_users(state: &mut State) {
+        state
+            .users
+            .insert("alice".to_string(), "alice@ws1".to_string());
+        state
+            .users
+            .insert("bob".to_string(), "bob@ws2".to_string());
+        state.bootstrap_super = Some("root".to_string());
+    }
+
+    fn shelf_change(root: &str, owner: &str, global: bool) -> ChangeRecord {
+        let depot = "//depot/a.txt";
+        let content_id = write_blob(root, b"two").unwrap();
+        ChangeRecord {
+            number: 7,
+            user: owner.to_string(),
+            client: "ws1".to_string(),
+            time: 1,
+            description: "shelf".to_string(),
+            files: vec![depot.to_string()],
+            status: "shelved".to_string(),
+            shelved: vec![ShelvedFile {
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                content: Vec::new(),
+                content_id,
+                content_size: 3,
+                content_digest: md5_hex(b"two"),
+            }],
+            global,
+            unsubmitted: false,
+        }
+    }
+
+    #[test]
+    fn promote_marks_a_shelf_global_and_persists_across_restart() {
+        let root = scratch("shelf-promote");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.files.insert(
+                "//depot/a.txt".to_string(),
+                file_with_blob(&root_s, "one", "add", 7),
+            );
+            state
+                .changes
+                .insert(7, shelf_change(&root_s, "alice", false));
+        });
+        let mut promote = message("user-shelve", "alice", "ws1", "/ws");
+        promote.put("", "-c").put("", "7").put("", "-g");
+
+        let frames = decode_all(&run(&root_s, &state, &[promote]));
+        assert!(
+            frames.iter().any(|frame| {
+                frame
+                    .get_str("fmt0")
+                    .is_some_and(|text| text.contains("is now a global shelf"))
+            }),
+            "promotion reports success"
+        );
+
+        let loaded = metadata::load(&root_s).expect("promotion persisted");
+        let change = loaded.changes.get(&7).expect("shelf change");
+        assert!(change.global, "the global flag survives the store round-trip");
+        assert_eq!(change.shelved.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_owner_or_a_super_user_may_promote_a_shelf() {
+        let root = scratch("shelf-promote-denied");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.files.insert(
+                "//depot/a.txt".to_string(),
+                file_with_blob(&root_s, "one", "add", 7),
+            );
+            state
+                .changes
+                .insert(7, shelf_change(&root_s, "alice", false));
+        });
+        let mut promote = message("user-shelve", "bob", "ws2", "/ws");
+        promote.put("", "-c").put("", "7").put("", "-g");
+
+        let frames = decode_all(&run(&root_s, &state, &[promote]));
+        assert!(frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .is_some_and(|text| text.contains("don't have permission"))
+        }));
+        let loaded = metadata::load(&root_s).expect("state persisted");
+        assert!(!loaded.changes.get(&7).unwrap().global);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_global_shelf_is_visible_and_unshelvable_by_a_second_user() {
+        let root = scratch("shelf-global-unshelve");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.files.insert(
+                "//depot/a.txt".to_string(),
+                file_with_blob(&root_s, "one", "add", 7),
+            );
+            state
+                .changes
+                .insert(7, shelf_change(&root_s, "alice", true));
+        });
+
+        let mut list = message("user-changes", "bob", "ws2", "/ws");
+        list.put("", "-s").put("", "shelved");
+        let listed = decode_all(&run(&root_s, &state, &[list]));
+        assert!(
+            listed
+                .iter()
+                .any(|frame| frame.get_str("change") == Some("Change 7")),
+            "a global shelf is listed for a reader"
+        );
+
+        let mut unshelve = message("user-unshelve", "bob", "ws2", "/ws");
+        unshelve.put("", "-s").put("", "7");
+        let frames = decode_all(&run(&root_s, &state, &[unshelve]));
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("the second user receives the shelved content");
+        assert_eq!(open.get_str("path"), Some("/ws/a.txt"));
+
+        let loaded = metadata::load(&root_s).expect("unshelve persisted");
+        let opened = loaded.opened.get("/ws/a.txt").expect("opened by bob");
+        assert_eq!(opened.client, "ws2");
+        assert_eq!(opened.depot_file, "//depot/a.txt");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_private_shelf_is_hidden_and_unshelvable_only_by_its_owner() {
+        let root = scratch("shelf-private");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.files.insert(
+                "//depot/a.txt".to_string(),
+                file_with_blob(&root_s, "one", "add", 7),
+            );
+            state
+                .changes
+                .insert(7, shelf_change(&root_s, "alice", false));
+        });
+
+        let mut list = message("user-changes", "bob", "ws2", "/ws");
+        list.put("", "-s").put("", "shelved");
+        let listed = decode_all(&run(&root_s, &state, &[list]));
+        assert!(
+            !listed
+                .iter()
+                .any(|frame| frame.get_str("change") == Some("Change 7")),
+            "a private shelf is not listed for another user"
+        );
+
+        let mut unshelve = message("user-unshelve", "bob", "ws2", "/ws");
+        unshelve.put("", "-s").put("", "7");
+        let frames = decode_all(&run(&root_s, &state, &[unshelve]));
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-OpenFile")),
+            "a private shelf never sends content to another user"
+        );
+        assert!(frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .is_some_and(|text| text.contains("don't have permission"))
+        }));
+        let loaded = metadata::load(&root_s).expect("state persisted");
+        assert!(!loaded.opened.contains_key("/ws/a.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn change_record_without_a_global_field_deserializes_as_private() {
+        let json = r#"{"number":7,"user":"alice","client":"ws1","time":1,"description":"shelf","files":["//depot/a.txt"],"status":"shelved","shelved":[{"depot_file":"//depot/a.txt","action":"edit"}],"unsubmitted":false}"#;
+        let record: ChangeRecord = serde_json::from_str(json).expect("older record");
+        assert!(!record.global, "older stores default to private shelves");
+        let encoded = serde_json::to_string(&record).expect("serialize");
+        assert!(encoded.contains("\"global\":false"));
     }
 
     #[test]
@@ -32902,6 +33210,7 @@ mod lazy_write_tests {
                             content_digest: md5_hex(b"two"),
                         }],
                         unsubmitted: true,
+                        global: false,
                     },
                 );
             });
@@ -32949,6 +33258,7 @@ mod lazy_write_tests {
                         status: "submitted".to_string(),
                         shelved: Vec::new(),
                         unsubmitted: false,
+                        global: false,
                     },
                 );
                 state.config

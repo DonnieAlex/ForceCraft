@@ -1,0 +1,45 @@
+Global shelf live check: private refusal, promotion, second-user unshelve
+Recorded: 2026-12-07
+Branch: issue/455-global-shelf
+Server: /tmp/opencode/fc-455-target/debug/forcecraft (debug build), loopback port 17656, disposable root /tmp/opencode/fc455-evidence/root
+Client: /tmp/opencode/fc-455-target/debug/fcc (debug build)
+
+Seed alice's workspace:
+$ echo one > src/a.txt
+$ fcc -p 127.0.0.1:17656 -u alice -c ws1 add src/a.txt
+//depot/src/a.txt#1 - opened for add
+$ fcc -p 127.0.0.1:17656 -u alice -c ws1 submit -d 'live base'
+Submitting change 1.
+Locking 1 files ...
+add //depot/src/a.txt#1
+Change 1 submitted.
+$ fcc -p 127.0.0.1:17656 -u alice -c ws1 edit src/a.txt
+//depot/src/a.txt#1 - opened for edit
+$ printf 'Change:\tnew ...' | fcc -p 127.0.0.1:17656 -u alice -c ws1 change -i
+Change 2 created.
+$ fcc -p 127.0.0.1:17656 -u alice -c ws1 reopen -c 2 src/a.txt
+//depot/src/a.txt#1 - reopened; change 2
+$ fcc -p 127.0.0.1:17656 -u alice -c ws1 shelve -c 2
+Shelving files for change 2.
+edit //depot/src/a.txt#1
+Change 2 files shelved.
+
+Before promotion: bob has read access at security 0, but the shelf is private.
+$ fcc -p 127.0.0.1:17656 -u bob -c ws2 changes -s shelved
+$ fcc -p 127.0.0.1:17656 -u bob -c ws2 unshelve -s 2 -c 0
+You don't have permission for this operation.
+(refused with exit status 1)
+
+Promotion by the owner:
+$ fcc -p 127.0.0.1:17656 -u alice -c ws1 shelve -c 2 -g
+Change 2 is now a global shelf.
+
+After promotion: bob lists and unshelves the same shelf.
+$ fcc -p 127.0.0.1:17656 -u bob -c ws2 changes -s shelved
+Change 2 on 2026/12/07 by alice@ws1 *pending* 'live global shelf'
+$ fcc -p 127.0.0.1:17656 -u bob -c ws2 unshelve -s 2 -c 0
+//depot/src/a.txt#1 - unshelved, opened for edit
+$ cat src/a.txt
+two
+$ fcc -p 127.0.0.1:17656 -u bob -c ws2 opened
+//depot/src/a.txt#1 - edit default change (text)

@@ -1089,6 +1089,37 @@ fn help_text(topic: Option<&str>) -> String {
             let _ = writeln!(text, "Print the client version.");
             return text;
         }
+        if topic == "shelve" {
+            let _ = writeln!(
+                text,
+                "usage: fcc [global options] shelve [options] [file ...]"
+            );
+            let _ = writeln!(text);
+            let _ = writeln!(text, "Wire command: user-shelve");
+            let _ = writeln!(text);
+            let _ = writeln!(
+                text,
+                "  -c CHANGE       target changelist; required for promotion"
+            );
+            let _ = writeln!(
+                text,
+                "  -g, --global    promote the existing shelf in -c CHANGE so other"
+            );
+            let _ = writeln!(
+                text,
+                "                  users who can read every shelved file may unshelve it"
+            );
+            let _ = writeln!(
+                text,
+                "  -d              delete the shelved files; owner or super user only"
+            );
+            let _ = writeln!(text);
+            let _ = writeln!(
+                text,
+                "Global shelf promotion is a ForceCraft extension; it is not part of the reference command surface."
+            );
+            return text;
+        }
         if let Some(func) = command_func(topic).filter(|_| topic != "mfa") {
             let _ = writeln!(text, "usage: fcc [global options] {topic} [options] [arguments]");
             let _ = writeln!(text);
@@ -1521,6 +1552,16 @@ mod tests {
         assert_eq!(command_func("client"), Some("user-client"));
         assert_eq!(command_func("clients"), Some("user-clients"));
         assert_eq!(command_func("mfa"), Some("user-mfa"));
+    }
+
+    #[test]
+    fn shelve_help_documents_the_global_promotion_extension() {
+        let text = help_text(Some("shelve"));
+        assert!(text.contains("Wire command: user-shelve"), "{text}");
+        assert!(text.contains("-g, --global"), "{text}");
+        assert!(text.contains("ForceCraft extension"), "{text}");
+        assert!(text.contains("other"), "{text}");
+        assert_eq!(command_func("shelve"), Some("user-shelve"));
     }
 
     #[test]

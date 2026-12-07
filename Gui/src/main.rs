@@ -2182,6 +2182,7 @@ enum Job {
     Shelve,
     Unshelve,
     DeleteShelf,
+    PromoteShelf,
     ResolvePreview,
     ResolveApply,
     ResolveDiff,
@@ -5354,6 +5355,7 @@ enum ShelfStage {
     Reverting,
     Unshelving,
     DeletingShelf,
+    Promoting,
 }
 
 #[derive(Clone, Default)]
@@ -5389,6 +5391,14 @@ struct UnshelveDialog {
 
 #[derive(Clone)]
 struct DeleteShelfConfirm {
+    change: u32,
+    error: Option<String>,
+}
+
+/// A promotion is the only shelf operation that changes another user's view,
+/// so it is confirmed instead of firing on menu selection.
+#[derive(Clone)]
+struct GlobalShelfConfirm {
     change: u32,
     error: Option<String>,
 }
@@ -5434,10 +5444,6 @@ fn unshelve_apply_error(
     }
     None
 }
-
-/// Shelves cannot be promoted or shared globally through the client core.
-const GLOBAL_SHELF_LIMITATION: &str =
-    "Global shelf promotion is not supported by the client core.";
 
 #[derive(Default)]
 struct SubmitValidation {
@@ -18129,6 +18135,7 @@ struct App {
     shelve: Option<ShelveDialog>,
     unshelve: Option<UnshelveDialog>,
     delete_shelf_confirm: Option<DeleteShelfConfirm>,
+    global_shelf_confirm: Option<GlobalShelfConfirm>,
     refresh_workspace_after_shelf: bool,
     refresh_workspace_after_resolve: bool,
     shelve_geometry: Option<Rect>,
@@ -20270,6 +20277,7 @@ impl App {
             shelve: None,
             unshelve: None,
             delete_shelf_confirm: None,
+            global_shelf_confirm: None,
             refresh_workspace_after_shelf: false,
             refresh_workspace_after_resolve: false,
             shelve_geometry: None,
@@ -24307,6 +24315,7 @@ impl App {
             Job::Shelve => "Shelving files…",
             Job::Unshelve => "Unshelving files…",
             Job::DeleteShelf => "Deleting shelved files…",
+            Job::PromoteShelf => "Promoting the shelf…",
             Job::ResolvePreview => "Listing unresolved files…",
             Job::ResolveApply => "Resolving files…",
             Job::ResolveDiff => "Loading resolve diff…",
@@ -26441,6 +26450,10 @@ impl App {
                 self.finish_delete_shelf(error);
                 shelf_handled = true;
             }
+            if job == Job::PromoteShelf && self.shelf_stage == ShelfStage::Promoting {
+                self.finish_promote_shelf(error);
+                shelf_handled = true;
+            }
             if job == Job::Files {
                 if !error {
                     self.files = std::mem::take(&mut self.files_pending);
@@ -28534,14 +28547,10 @@ impl App {
     }
 
     fn shelf_change_args(&self) -> Vec<String> {
-        vec![
-            "-s".to_string(),
-            "shelved".to_string(),
-            "-u".to_string(),
-            self.user.clone(),
-            "-c".to_string(),
-            self.client.clone(),
-        ]
+        // The server hides other users' private shelves. Do not pin the query
+        // to this user/client: that would also hide global shelves created by
+        // another user or workspace.
+        vec!["-s".to_string(), "shelved".to_string()]
     }
 
     /// Refresh the Pending view and restore the given changelist selection once
@@ -28804,6 +28813,19 @@ impl App {
     }
 
     fn delete_shelved_reason(&self) -> Option<String> {
+        if self.busy.is_some() || self.shelf_stage != ShelfStage::Idle {
+            return Some("Another operation is running.".to_string());
+        }
+        if self.selected_shelf_change().is_none() {
+            if self.shelves.is_empty() {
+                return Some("No shelved changelists are loaded; refresh Pending first.".to_string());
+            }
+            return Some("Select a changelist with shelved files first.".to_string());
+        }
+        None
+    }
+
+    fn global_shelf_reason(&self) -> Option<String> {
         if self.busy.is_some() || self.shelf_stage != ShelfStage::Idle {
             return Some("Another operation is running.".to_string());
         }
@@ -30208,6 +30230,59 @@ impl App {
             self.status = format!("Deleted the shelved files in change {change}");
             self.refresh_pending(Some(change));
         }
+    }
+
+    fn open_global_shelf_dialog(&mut self, change: Option<u32>) {
+        let change = change
+            .filter(|change| self.shelves.contains_key(change))
+            .or_else(|| self.selected_shelf_change());
+        let Some(change) = change else {
+            self.status = "Select a changelist with shelved files first".to_string();
+            return;
+        };
+        self.global_shelf_confirm = Some(GlobalShelfConfirm {
+            change,
+            error: None,
+        });
+    }
+
+    fn start_promote_shelf(&mut self, change: u32) -> bool {
+        if self.busy.is_some() {
+            return false;
+        }
+        self.shelf_errors.clear();
+        self.shelf_stage = ShelfStage::Promoting;
+        self.start(
+            Job::PromoteShelf,
+            "user-shelve",
+            vec!["-c".to_string(), change.to_string(), "-g".to_string()],
+        );
+        if self.busy.is_none() {
+            self.shelf_stage = ShelfStage::Idle;
+            return false;
+        }
+        true
+    }
+
+    fn finish_promote_shelf(&mut self, error: bool) {
+        self.shelf_stage = ShelfStage::Idle;
+        let Some(change) = self
+            .global_shelf_confirm
+            .as_ref()
+            .map(|confirm| confirm.change)
+        else {
+            return;
+        };
+        if error {
+            let message = self.take_shelf_errors("The server refused the promotion.");
+            if let Some(confirm) = self.global_shelf_confirm.as_mut() {
+                confirm.error = Some(message);
+            }
+            return;
+        }
+        self.shelf_errors.clear();
+        self.global_shelf_confirm = None;
+        self.status = format!("Change {change} is now a global shelf");
     }
 
     fn depot_target(&self) -> String {
@@ -35664,6 +35739,7 @@ impl App {
             || self.shelve.is_some()
             || self.unshelve.is_some()
             || self.delete_shelf_confirm.is_some()
+            || self.global_shelf_confirm.is_some()
             || self.resolve.open
             || self.resolve.confirm.is_some()
             || self.confirm_delete_change.is_some()
@@ -36164,7 +36240,7 @@ impl App {
             Action::Unshelve => self.open_unshelve_dialog(None),
             Action::DeleteShelved => self.open_delete_shelf_dialog(None),
             Action::MakeShelfGlobal => {
-                self.status = GLOBAL_SHELF_LIMITATION.to_string();
+                self.open_global_shelf_dialog(None);
             }
             Action::ResolveDialog => {
                 let paths = self.selection_paths(self.active_tab);
@@ -36553,6 +36629,7 @@ impl App {
         let shelve_reason = self.shelve_reason();
         let unshelve_reason = self.unshelve_reason();
         let delete_shelved_reason = self.delete_shelved_reason();
+        let global_shelf_reason = self.global_shelf_reason();
         let resolve_reason = self.resolve_reason();
         let re_resolve_reason = self.re_resolve_reason();
         let rename_reason = self.rename_reason();
@@ -37247,10 +37324,10 @@ impl App {
                         delete_shelved_reason,
                     ),
                     item_sc_reason(
-                        "Make Shelf Global",
+                        "Make Shelf Global...",
                         "",
                         Action::MakeShelfGlobal,
-                        Some(GLOBAL_SHELF_LIMITATION.to_string()),
+                        global_shelf_reason,
                     ),
                 ],
             ),
@@ -56774,7 +56851,7 @@ impl App {
                 self.open_delete_shelf_dialog(menu.change);
             }
             Action::MakeShelfGlobal => {
-                self.status = GLOBAL_SHELF_LIMITATION.to_string();
+                self.open_global_shelf_dialog(menu.change);
             }
             Action::ShowIn(tab) => {
                 let target = if tab == LeftTab::Depot {
@@ -63740,6 +63817,115 @@ impl App {
             return;
         }
         self.delete_shelf_confirm = Some(confirm);
+    }
+
+    fn global_shelf_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut confirm) = self.global_shelf_confirm.take() else {
+            return;
+        };
+        let shelf = self.shelves.get(&confirm.change);
+        let owner = shelf
+            .map(|shelf| shelf.user.clone())
+            .filter(|user| !user.is_empty())
+            .unwrap_or_else(|| self.user.clone());
+        let count = self.shelf_file_count(confirm.change);
+        let idle = self.busy.is_none() && self.shelf_stage == ShelfStage::Idle;
+        let mut open = true;
+        let mut promote = false;
+        let mut cancel = false;
+        egui::Window::new("Make Shelf Global")
+            .open(&mut open)
+            .fixed_size([520.0, 270.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Promote the shelf in change {} so other users can unshelve it?",
+                    confirm.change
+                ));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "The shelf belongs to {owner}. A global shelf is listed for, and may be unshelved by, any user who can read every file it contains. Replacing or deleting it still requires its owner or a super user."
+                    ))
+                    .color(theme_text_dim()),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Global shelves are a ForceCraft extension. The reference client/server does not provide this operation, so no cross-client parity is claimed.",
+                    )
+                    .color(theme_text_dim()),
+                );
+                match count {
+                    Some(0) => {
+                        ui.label(
+                            RichText::new(
+                                "The server did not report this shelf's files; unshelve still restores every shelved file.",
+                            )
+                            .color(theme_text_dim()),
+                        );
+                    }
+                    Some(count) => {
+                        ui.label(
+                            RichText::new(format!("{count} shelved file(s) will be shared."))
+                                .color(theme_text_dim()),
+                        );
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("No shelf is loaded for this changelist.")
+                                .color(theme_text_dim()),
+                        );
+                    }
+                }
+                if owner != self.user {
+                    ui.label(
+                        RichText::new(
+                            "This shelf is not yours. Only its owner or a super user can promote it; the server will refuse otherwise.",
+                        )
+                        .color(theme_warning()),
+                    );
+                }
+                if let Some(error) = confirm.error.as_ref() {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("global-shelf-error")
+                        .max_height(80.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error).color(theme_error()));
+                        });
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(idle && count.is_some(), egui::Button::new("Promote"))
+                        .clicked()
+                    {
+                        promote = true;
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        if promote {
+            let change = confirm.change;
+            if !self.start_promote_shelf(change) {
+                confirm.error = Some("Could not start the shelf promotion.".to_string());
+            }
+            self.global_shelf_confirm = Some(confirm);
+            return;
+        }
+        if cancel || !open {
+            self.global_shelf_confirm = None;
+            return;
+        }
+        self.global_shelf_confirm = Some(confirm);
     }
 
     fn delete_change_confirm_dialog(&mut self, ctx: &egui::Context) {
@@ -70949,6 +71135,7 @@ impl eframe::App for App {
         self.shelve_dialog(ctx);
         self.unshelve_dialog(ctx);
         self.delete_shelf_confirm_dialog(ctx);
+        self.global_shelf_confirm_dialog(ctx);
         self.delete_change_confirm_dialog(ctx);
         self.delete_confirm_dialog(ctx);
         self.add_files_dialog(ctx);
@@ -75893,11 +76080,78 @@ mod shelf_workflow_tests {
     }
 
     #[test]
-    fn global_shelf_promotion_is_reported_as_unsupported() {
-        assert!(GLOBAL_SHELF_LIMITATION.contains("not supported"));
-        let (mut app, _settings) = test_app("shelf-global");
+    fn global_shelf_promotion_requires_an_explicit_confirmation() {
+        let (mut app, _settings) = test_app("shelf-global-confirm");
+        app.shelves
+            .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
+
         app.handle_action(Action::MakeShelfGlobal);
-        assert_eq!(app.status, GLOBAL_SHELF_LIMITATION);
+
+        let confirm = app
+            .global_shelf_confirm
+            .as_ref()
+            .expect("the confirmation dialog is open");
+        assert_eq!(confirm.change, 7);
+        assert!(confirm.error.is_none());
+        assert!(app.busy.is_none(), "opening the dialog sends no command");
+        assert!(matches!(app.shelf_stage, ShelfStage::Idle));
+        assert!(app.shelves.contains_key(&7), "nothing changes yet");
+
+        // With nothing loaded the action is refused instead of opening a
+        // dialog that cannot name a shelf.
+        app.shelves.clear();
+        app.global_shelf_confirm = None;
+        app.handle_action(Action::MakeShelfGlobal);
+        assert!(app.global_shelf_confirm.is_none());
+        assert_eq!(app.status, "Select a changelist with shelved files first");
+    }
+
+    #[test]
+    fn global_shelf_promotion_success_sets_the_status() {
+        let (mut app, _settings) = test_app("shelf-global-success");
+        app.shelves
+            .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
+        app.open_global_shelf_dialog(Some(7));
+
+        app.busy = Some(Job::PromoteShelf);
+        app.shelf_stage = ShelfStage::Promoting;
+        app.finish_promote_shelf(false);
+
+        assert!(app.global_shelf_confirm.is_none());
+        assert_eq!(app.status, "Change 7 is now a global shelf");
+        assert!(matches!(app.shelf_stage, ShelfStage::Idle));
+        assert!(app.shelves.contains_key(&7));
+    }
+
+    #[test]
+    fn global_shelf_promotion_refusal_keeps_the_dialog_and_reports_the_server() {
+        let (mut app, _settings) = test_app("shelf-global-refused");
+        app.shelves
+            .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
+        app.open_global_shelf_dialog(Some(7));
+
+        app.shelf_errors = vec!["You don't have permission for this operation.".to_string()];
+        app.busy = Some(Job::PromoteShelf);
+        app.shelf_stage = ShelfStage::Promoting;
+        app.finish_promote_shelf(true);
+
+        let confirm = app
+            .global_shelf_confirm
+            .as_ref()
+            .expect("a refusal keeps the dialog open");
+        assert!(confirm
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("don't have permission"));
+        assert!(app.shelves.contains_key(&7));
+        assert!(matches!(app.shelf_stage, ShelfStage::Idle));
+    }
+
+    #[test]
+    fn shelf_query_no_longer_pins_the_listing_to_one_user_or_client() {
+        let (app, _settings) = test_app("shelf-global-query");
+        assert_eq!(app.shelf_change_args(), vec!["-s".to_string(), "shelved".to_string()]);
     }
 }
 
