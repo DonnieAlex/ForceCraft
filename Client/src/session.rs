@@ -3883,6 +3883,47 @@ mod tests {
     }
 
     #[test]
+    fn sync_forwards_a_revision_suffix_and_surfaces_a_missing_revision() {
+        use std::net::TcpListener;
+
+        let dir = temp_dir("sync-revision").canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let command = greeting(&mut stream, false);
+            let args: Vec<String> = command
+                .args()
+                .iter()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect();
+            assert_eq!(args, vec!["//depot/a.bin#2".to_string()]);
+            let mut missing = Message::new();
+            missing
+                .put("code0", "822220069")
+                .put("fmt0", "%path% - no such file(s).")
+                .put("path", "//depot/a.bin#99")
+                .put("func", "client-Message");
+            send_message(&mut stream, &missing);
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        let mut ui = SilentUi;
+        let session = Session::open(&cfg, &mut ui).unwrap();
+        let outcome = session
+            .run("user-sync", &[String::from("//depot/a.bin#2")])
+            .unwrap();
+        assert!(
+            outcome.error,
+            "a missing revision is an error, not a quiet success"
+        );
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn download_resume_keeps_a_part_then_finishes_at_the_offset() {
         let dir = temp_dir("download-resume").canonicalize().unwrap();
         let target = dir.join("asset.bin");

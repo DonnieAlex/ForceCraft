@@ -9766,26 +9766,28 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let keep = args.iter().any(|a| *a == b"-k".as_slice());
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let quiet = args.iter().any(|a| *a == b"-q".as_slice());
-                let patterns: Vec<String> = args
+                let raw_patterns: Vec<String> = args
                     .iter()
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .filter(|a| !a.starts_with('-'))
                     .collect();
                 // `p4 sync dir` means every file under dir. Normalize a
                 // directory (depot or workspace spelling) to dir/... so a
-                // folder selection transfers its contents.
-                let patterns: Vec<String> = {
+                // folder selection transfers its contents. A `#rev` suffix is
+                // split off first so it never becomes part of the depot path.
+                let sync_patterns: Vec<(String, SyncRev)> = {
                     let st = state.read_ok();
                     let mut expanded = Vec::new();
-                    for pattern in patterns {
+                    for pattern in raw_patterns {
                         if pattern.starts_with('@') {
-                            expanded.push(pattern);
+                            expanded.push((pattern, SyncRev::Head));
                             continue;
                         }
-                        let depot = if pattern.starts_with("//") {
-                            pattern.clone()
+                        let (path, rev) = split_sync_rev(&pattern);
+                        let depot = if path.starts_with("//") {
+                            path.to_string()
                         } else {
-                            depot_for(&cwd, &pattern)
+                            depot_for(&cwd, path)
                         };
                         let trimmed = depot.trim_end_matches('/');
                         let has_children = st
@@ -9796,13 +9798,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             && !trimmed.contains('*')
                             && has_children
                         {
-                            expanded.push(format!("{trimmed}/..."));
+                            expanded.push((format!("{trimmed}/..."), rev));
                         } else {
-                            expanded.push(depot);
+                            expanded.push((depot, rev));
                         }
                     }
                     expanded
                 };
+                let patterns: Vec<String> = sync_patterns
+                    .iter()
+                    .map(|(pattern, _)| pattern.clone())
+                    .collect();
                 // `sync @label` checks out the revisions recorded in a label.
                 if let Some(lbl) = patterns.iter().find(|p| p.starts_with('@')).cloned() {
                     let name = lbl[1..].to_string();
@@ -10005,6 +10011,28 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     continue;
                 }
+                // A `#rev` request needs the full history before selection: the
+                // head-only snapshot keeps just the head body and a lazy record
+                // has no revision rows until the store is read.
+                if sync_patterns
+                    .iter()
+                    .any(|(_, rev)| matches!(rev, SyncRev::Number(_)))
+                {
+                    let targets: Vec<String> = {
+                        let st = state.read_ok();
+                        st.files
+                            .keys()
+                            .filter(|depot| {
+                                sync_patterns.iter().any(|(pattern, _)| {
+                                    !pattern.starts_with('@')
+                                        && sync_pattern_matches(pattern, depot)
+                                })
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    hydrate_histories(state, root, &targets);
+                }
                 // Filter metadata under the lock so a targeted sync does not
                 // clone every file record in a very large repository.
                 let (files, have, have_rev) = {
@@ -10097,116 +10125,173 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     };
                     let hk = have_key(&client, &depot);
-                    let current = !force
-                        && have.contains_key(&hk)
-                        && have_rev.get(&hk) == Some(&rec.head_rev);
-                    if current {
-                        continue;
-                    }
-                    // A forced sync of an open file that already tracks the
-                    // head changes nothing; the reference reports it as
-                    // up-to-date instead of re-reporting the conflict.
-                    let opened_at_head = {
-                        let st = state.read_ok();
-                        st.opened.values().any(|open| {
-                            open.client == client && open.depot_file == depot
-                        }) && have_rev.get(&hk) == Some(&rec.head_rev)
-                    };
-                    if opened_at_head {
-                        continue;
-                    }
-                    up_to_date = false;
-                    let rev = format!("#{}", rec.head_rev);
                     let base_rev = have_rev.get(&hk).copied().unwrap_or(0);
-                    let kept = {
-                        let mut st = state.write_ok();
-                        let kept = sync_keeps_opened_file(
-                            &mut st, &client, &local, &depot, rec.head_rev, base_rev,
-                        );
-                        if kept {
-                            st.have.insert(hk.clone(), local.clone());
-                            st.have_rev.insert(hk.clone(), rec.head_rev);
+                    // Every pattern that selected this depot contributes one
+                    // target revision. `#rev` keeps the number, `#have` uses
+                    // the last synced row and a bare path stays at the head.
+                    let mut targets: Vec<u32> = Vec::new();
+                    let mut selected_any = false;
+                    for (pattern, selector) in &sync_patterns {
+                        if pattern.starts_with('@') || !sync_pattern_matches(pattern, &depot) {
+                            continue;
                         }
-                        kept
-                    };
-                    if kept {
+                        selected_any = true;
+                        let target = match selector {
+                            SyncRev::Head => Some(rec.head_rev),
+                            SyncRev::Number(rev) => Some(*rev),
+                            SyncRev::Have => have_rev.get(&hk).copied(),
+                        };
+                        match target {
+                            Some(rev) => {
+                                if !targets.contains(&rev) {
+                                    targets.push(rev);
+                                }
+                            }
+                            None => {
+                                up_to_date = false;
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    "%path% - no such file(s).",
+                                    &[("path", &format!("{depot}#have"))],
+                                )?;
+                            }
+                        }
+                    }
+                    if !selected_any {
+                        targets.push(rec.head_rev);
+                    }
+                    for target_rev in targets {
+                        let revision = rec
+                            .revisions
+                            .iter()
+                            .find(|rv| rv.rev == target_rev)
+                            .cloned()
+                            .or_else(|| {
+                                (rec.history_lazy && target_rev == rec.head_rev)
+                                    .then(|| rec.head_revision())
+                            });
+                        let Some(revision) = revision else {
+                            // A revision that is not in the history is a hard
+                            // miss; never substitute the head and call it done.
+                            up_to_date = false;
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "%path% - no such file(s).",
+                                &[("path", &format!("{depot}#{target_rev}"))],
+                            )?;
+                            continue;
+                        };
+                        let current = !force
+                            && have.contains_key(&hk)
+                            && have_rev.get(&hk) == Some(&target_rev);
+                        if current {
+                            continue;
+                        }
+                        // A forced sync of an open file that already tracks the
+                        // target changes nothing; report it as up-to-date
+                        // instead of re-reporting the conflict.
+                        let opened_at_target = {
+                            let st = state.read_ok();
+                            st.opened.values().any(|open| {
+                                open.client == client && open.depot_file == depot
+                            }) && have_rev.get(&hk) == Some(&target_rev)
+                        };
+                        if opened_at_target {
+                            continue;
+                        }
+                        up_to_date = false;
+                        let rev = format!("#{target_rev}");
+                        let kept = {
+                            let mut st = state.write_ok();
+                            let kept = sync_keeps_opened_file(
+                                &mut st, &client, &local, &depot, target_rev, base_rev,
+                            );
+                            if kept {
+                                st.have.insert(hk.clone(), local.clone());
+                                st.have_rev.insert(hk.clone(), target_rev);
+                            }
+                            kept
+                        };
+                        if kept {
+                            if !quiet {
+                                send_message_line(
+                                    &mut stream,
+                                    "402659753",
+                                    "%depotFile%%depotRev% - is opened and not being changed",
+                                    &[("depotFile", &depot), ("depotRev", &rev)],
+                                )?;
+                                send_message_line(
+                                    &mut stream,
+                                    "352327942",
+                                    "... %depotFile% - must resolve %depotRev% before submitting",
+                                    &[("depotFile", &depot), ("depotRev", &rev)],
+                                )?;
+                            }
+                            continue;
+                        }
                         if !quiet {
                             send_message_line(
                                 &mut stream,
-                                "402659753",
-                                "%depotFile%%depotRev% - is opened and not being changed",
-                                &[("depotFile", &depot), ("depotRev", &rev)],
-                            )?;
-                            send_message_line(
-                                &mut stream,
-                                "352327942",
-                                "... %depotFile% - must resolve %depotRev% before submitting",
-                                &[("depotFile", &depot), ("depotRev", &rev)],
+                                "318773594",
+                                "%depotFile%%depotRev% - refreshing %localPath%",
+                                &[("depotFile", &depot), ("depotRev", &rev), ("localPath", &local)],
                             )?;
                         }
-                        continue;
-                    }
-                    if !quiet {
-                        send_message_line(
+                        if preview {
+                            continue;
+                        }
+                        let (size, digest) = stored_size_digest(
+                            &revision.content,
+                            revision.content_size,
+                            &revision.content_digest,
+                        );
+                        let size_text = size.to_string();
+                        let mut of = Message::new();
+                        of.put("path", local.as_str())
+                            .put("perms", "ro")
+                            .put("type", wire_file_type(&rec.head_type))
+                            .put("serverSize", size_text.as_str())
+                            .put("fileSize", size_text.as_str())
+                            .put("digest", digest.as_str())
+                            .put("handle", "sync")
+                            .put("func", "client-OpenFile");
+                        send_open_file_download(
                             &mut stream,
-                            "318773594",
-                            "%depotFile%%depotRev% - refreshing %localPath%",
-                            &[("depotFile", &depot), ("depotRev", &rev), ("localPath", &local)],
+                            &mut deferred,
+                            of,
+                            "sync",
+                            root,
+                            &revision.content,
+                            &revision.content_id,
+                            size,
+                            &digest,
+                            download_resume,
                         )?;
+                        let token = new_token();
+                        let mut have_rec = Vec::new();
+                        have_rec.extend_from_slice(format!("//{}/{}", client, basename(&local)).as_bytes());
+                        have_rec.push(0);
+                        have_rec.extend_from_slice(depot.as_bytes());
+                        have_rec.push(0);
+                        have_rec.extend_from_slice(&target_rev.to_le_bytes());
+                        have_rec.extend_from_slice(&[0u8; 8]);
+                        let mut ack = Message::new();
+                        ack.put("haveRec", have_rec)
+                            .put("action", revision.action.as_str())
+                            .put("func2ext", "haveRec,action")
+                            .put("func2", token.as_str())
+                            .put("confirm", "dm-TookFile")
+                            .put("handle", "sync")
+                            .put("func", "client-Ack");
+                        send(&mut stream, &ack)?;
+                        let mut st = state.write_ok();
+                        st.have.insert(hk.clone(), local.clone());
+                        st.have_rev.insert(hk.clone(), target_rev);
+                        drop(st);
+                        sync_pending += 1;
                     }
-                    if preview {
-                        continue;
-                    }
-                    let (size, digest) = stored_size_digest(
-                        &rec.content,
-                        rec.content_size,
-                        &rec.content_digest,
-                    );
-                    let size_text = size.to_string();
-                    let mut of = Message::new();
-                    of.put("path", local.as_str())
-                        .put("perms", "ro")
-                        .put("type", wire_file_type(&rec.head_type))
-                        .put("serverSize", size_text.as_str())
-                        .put("fileSize", size_text.as_str())
-                        .put("digest", digest.as_str())
-                        .put("handle", "sync")
-                        .put("func", "client-OpenFile");
-                    send_open_file_download(
-                        &mut stream,
-                        &mut deferred,
-                        of,
-                        "sync",
-                        root,
-                        &rec.content,
-                        &rec.content_id,
-                        size,
-                        &digest,
-                        download_resume,
-                    )?;
-                    let token = new_token();
-                    let mut have_rec = Vec::new();
-                    have_rec.extend_from_slice(format!("//{}/{}", client, basename(&local)).as_bytes());
-                    have_rec.push(0);
-                    have_rec.extend_from_slice(depot.as_bytes());
-                    have_rec.push(0);
-                    have_rec.extend_from_slice(&rec.head_rev.to_le_bytes());
-                    have_rec.extend_from_slice(&[0u8; 8]);
-                    let mut ack = Message::new();
-                    ack.put("haveRec", have_rec)
-                        .put("action", rec.head_action.as_str())
-                        .put("func2ext", "haveRec,action")
-                        .put("func2", token.as_str())
-                        .put("confirm", "dm-TookFile")
-                        .put("handle", "sync")
-                        .put("func", "client-Ack");
-                    send(&mut stream, &ack)?;
-                    let mut st = state.write_ok();
-                    let hk = have_key(&client, &depot);
-                    st.have.insert(hk.clone(), local.clone());
-                    st.have_rev.insert(hk, rec.head_rev);
-                    drop(st);
-                    sync_pending += 1;
                 }
                 if up_to_date && !denied_any && !quiet && !preview {
                     let argc = patterns.first().cloned().unwrap_or_default();
@@ -22050,6 +22135,42 @@ fn split_rev(p: &str) -> (&str, Option<u32>) {
         }
     }
     (p, None)
+}
+
+/// Which revision a sync operand asks for. A bare path and `#head` both select
+/// the head; `#have` reuses the revision already recorded for this client; a
+/// decimal suffix selects that exact historical revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncRev {
+    Head,
+    Have,
+    Number(u32),
+}
+
+/// Split a sync operand into its depot/workspace path and revision selector.
+///
+/// Only the three supported selectors are recognized. Anything else stays part
+/// of the path, so an unknown suffix falls through to the normal "no such
+/// file(s)" reply instead of silently selecting the head.
+fn split_sync_rev(p: &str) -> (&str, SyncRev) {
+    if let Some((path, selector)) = p.rsplit_once('#') {
+        if selector.eq_ignore_ascii_case("head") {
+            return (path, SyncRev::Head);
+        }
+        if selector.eq_ignore_ascii_case("have") {
+            return (path, SyncRev::Have);
+        }
+        if let Ok(rev) = selector.parse::<u32>() {
+            return (path, SyncRev::Number(rev));
+        }
+    }
+    (p, SyncRev::Head)
+}
+
+/// Match a sync operand path the same way the sync selection does: recursive
+/// `...`, `*` wildcards, a bare basename, or an exact depot path.
+fn sync_pattern_matches(pattern: &str, depot: &str) -> bool {
+    depot_matches(pattern, depot) || basename(pattern) == basename(depot) || pattern == depot
 }
 
 /// Text and revision number for one `diff2` operand. A requested revision that
@@ -35827,6 +35948,283 @@ mod download_resume_tests {
         assert_eq!(resume_offset(None, Some(10), &digest, 10, &digest), 0);
         // An empty digest cannot be verified, so it is never resumed.
         assert_eq!(resume_offset(Some(4), Some(10), "", 10, ""), 0);
+    }
+
+    /// Run one `user-sync` operand against a synthetic multi-revision record.
+    /// Returns the server frames and the final state so a test can check the
+    /// `have` bookkeeping as well as the streamed body.
+    fn run_sync_operand(
+        revs: &[(u32, &[u8])],
+        operand: &str,
+        force: bool,
+        initial_have: Option<u32>,
+        opened: bool,
+    ) -> (Vec<Message>, Arc<RwLock<State>>) {
+        run_sync_operand_with(revs, operand, force, initial_have, opened, false)
+    }
+
+    fn run_sync_operand_with(
+        revs: &[(u32, &[u8])],
+        operand: &str,
+        force: bool,
+        initial_have: Option<u32>,
+        opened: bool,
+        lazy_history: bool,
+    ) -> (Vec<Message>, Arc<RwLock<State>>) {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("sync-rev");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut revisions = Vec::new();
+        for (rev, content) in revs {
+            let mut body_content = content.to_vec();
+            let mut content_id = String::new();
+            let mut content_size = 0u64;
+            let mut content_digest = String::new();
+            store_content_blob(
+                &root_s,
+                &mut body_content,
+                &mut content_id,
+                &mut content_size,
+                &mut content_digest,
+            )
+            .unwrap();
+            revisions.push(Revision {
+                rev: *rev,
+                action: if *rev == 1 { "add" } else { "edit" }.to_string(),
+                change: *rev,
+                time: 1_700_000_000,
+                content: Vec::new(),
+                content_id,
+                content_size,
+                content_digest,
+            });
+        }
+        let head = revisions.last().cloned().expect("at least one revision");
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.bin".to_string(),
+            FileRecord {
+                head_rev: head.rev,
+                head_action: head.action.clone(),
+                head_type: "text".to_string(),
+                head_time: head.time,
+                head_change: head.change,
+                head_mod_time: head.time,
+                content: Vec::new(),
+                content_id: head.content_id.clone(),
+                content_size: head.content_size,
+                content_digest: head.content_digest.clone(),
+                revisions,
+                history_lazy: false,
+                ..Default::default()
+            },
+        );
+        let hk = have_key("ws", "//depot/a.bin");
+        let local = format!("{root_s}/a.bin");
+        if lazy_history {
+            // Persist the full history to the metadata store first, then hand
+            // the handler the same head-only shape production loads at startup.
+            metadata::save(&root_s, &mut state).unwrap();
+            let depot_key = "//depot/a.bin".to_string();
+            let record = state.files.get_mut_untracked(&depot_key).unwrap();
+            record.revisions.clear();
+            record.history_lazy = true;
+            // The store already holds the history; do not let the background
+            // writer rewrite the file row from the lazy in-memory copy.
+            state.files.clear_tracking();
+        }
+        if let Some(rev) = initial_have {
+            state.have.insert(hk.clone(), local.clone());
+            state.have_rev.insert(hk, rev);
+        }
+        if opened {
+            std::fs::write(&local, "local edit").unwrap();
+            state.opened.insert(
+                local.clone(),
+                OpenedFile {
+                    depot_file: "//depot/a.bin".to_string(),
+                    action: "edit".to_string(),
+                    local_file: local,
+                    change: 0,
+                    locked: false,
+                    client: "ws".to_string(),
+                    file_type: "text".to_string(),
+                },
+            );
+        }
+        let state = Arc::new(RwLock::new(state));
+        let (persist, _batches) = spawn_persist_writer_with_window(
+            root_s.clone(),
+            Arc::clone(&state),
+            Duration::ZERO,
+        );
+        let operand = operand.replace("{root}", &root_s);
+        let mut m = Message::new();
+        if force {
+            m.put("", "-f");
+        }
+        m.put("", operand.as_str())
+            .put("func", "user-sync")
+            .put("user", "alice")
+            .put("client", "ws")
+            .put("cwd", root_s.as_str());
+        let mut input = Vec::new();
+        input.extend(encode(&protocol_message(false)));
+        input.extend(encode(&m));
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let cert_map: Option<Arc<ClientCertMap>> = None;
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream, None, None, &root_s, &state, &monitors, 1, &persist, false, cert_map,
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(&root);
+        (decode_all(&bytes), state)
+    }
+
+    fn message_lines(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-Message"))
+            .map(|frame| {
+                let fmt = frame.get_str("fmt0").unwrap_or_default();
+                let path = frame.get_str("path").unwrap_or_default();
+                format!("{fmt} {path}").trim().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sync_selects_a_historical_revision_and_records_it() {
+        let revs: [(u32, &[u8]); 3] = [(1, b"one"), (2, b"two"), (3, b"three")];
+        let (frames, state) = run_sync_operand(&revs, "//depot/a.bin#2", false, None, false);
+        assert_eq!(body(&frames), b"two".to_vec());
+        let ack = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-Ack"))
+            .expect("ack frame");
+        assert_eq!(ack.get_str("action"), Some("edit"));
+        let hk = have_key("ws", "//depot/a.bin");
+        assert_eq!(state.read_ok().have_rev.get(&hk), Some(&2));
+        assert!(state
+            .read_ok()
+            .have
+            .get(&hk)
+            .is_some_and(|local| local.ends_with("/a.bin")));
+    }
+
+    #[test]
+    fn sync_hydrates_a_lazy_history_before_selecting_a_revision() {
+        let revs: [(u32, &[u8]); 3] = [(1, b"one"), (2, b"two"), (3, b"three")];
+        let (frames, state) = run_sync_operand_with(
+            &revs,
+            "//depot/a.bin#2",
+            false,
+            None,
+            false,
+            true,
+        );
+        assert_eq!(body(&frames), b"two".to_vec());
+        let hk = have_key("ws", "//depot/a.bin");
+        assert_eq!(state.read_ok().have_rev.get(&hk), Some(&2));
+    }
+
+    #[test]
+    fn sync_head_and_have_selectors_resolve_to_their_revisions() {
+        let revs: [(u32, &[u8]); 3] = [(1, b"one"), (2, b"two"), (3, b"three")];
+
+        let (head_frames, head_state) =
+            run_sync_operand(&revs, "//depot/a.bin#head", false, None, false);
+        assert_eq!(body(&head_frames), b"three".to_vec());
+        let hk = have_key("ws", "//depot/a.bin");
+        assert_eq!(head_state.read_ok().have_rev.get(&hk), Some(&3));
+
+        let (have_frames, have_state) =
+            run_sync_operand(&revs, "//depot/a.bin#have", false, Some(2), false);
+        assert!(
+            body(&have_frames).is_empty(),
+            "a workspace already at #have is up-to-date"
+        );
+        assert!(message_lines(&have_frames)
+            .iter()
+            .any(|line| line.contains("up-to-date")));
+        assert_eq!(have_state.read_ok().have_rev.get(&hk), Some(&2));
+
+        // Forced, `#have` re-materializes that revision instead of the head.
+        let (forced_frames, forced_state) =
+            run_sync_operand(&revs, "//depot/a.bin#have", true, Some(2), false);
+        assert_eq!(body(&forced_frames), b"two".to_vec());
+        assert_eq!(forced_state.read_ok().have_rev.get(&hk), Some(&2));
+
+        // `#have` without a synced revision is an explicit miss, not the head.
+        let (missing_have, missing_state) =
+            run_sync_operand(&revs, "//depot/a.bin#have", false, None, false);
+        assert!(body(&missing_have).is_empty());
+        assert!(message_lines(&missing_have)
+            .iter()
+            .any(|line| line.contains("a.bin#have") && line.contains("no such file")));
+        assert_eq!(missing_state.read_ok().have_rev.get(&hk), None);
+    }
+
+    #[test]
+    fn sync_reports_a_missing_revision_instead_of_faking_the_head() {
+        let revs: [(u32, &[u8]); 3] = [(1, b"one"), (2, b"two"), (3, b"three")];
+        let (frames, state) = run_sync_operand(&revs, "//depot/a.bin#99", false, None, false);
+        assert!(body(&frames).is_empty(), "nothing may be written");
+        assert!(
+            message_lines(&frames)
+                .iter()
+                .any(|line| line.contains("a.bin#99") && line.contains("no such file")),
+            "the missing revision is named: {:?}",
+            message_lines(&frames)
+        );
+        assert!(!message_lines(&frames)
+            .iter()
+            .any(|line| line.contains("up-to-date")));
+        let hk = have_key("ws", "//depot/a.bin");
+        assert_eq!(state.read_ok().have_rev.get(&hk), None);
+    }
+
+    #[test]
+    fn sync_accepts_a_workspace_spelling_with_a_revision_suffix() {
+        let revs: [(u32, &[u8]); 2] = [(1, b"one"), (2, b"two")];
+        // `{root}` expands to the synthetic client root, so the operand is an
+        // absolute workspace path and still selects //depot/a.bin.
+        let (frames, state) =
+            run_sync_operand(&revs, "{root}/a.bin#2", false, None, false);
+        assert_eq!(body(&frames), b"two".to_vec());
+        let hk = have_key("ws", "//depot/a.bin");
+        assert_eq!(state.read_ok().have_rev.get(&hk), Some(&2));
+    }
+
+    #[test]
+    fn sync_does_not_overwrite_an_open_file_at_a_historical_revision() {
+        let revs: [(u32, &[u8]); 3] = [(1, b"one"), (2, b"two"), (3, b"three")];
+        let (frames, state) = run_sync_operand(&revs, "//depot/a.bin#2", false, Some(3), true);
+        assert!(body(&frames).is_empty(), "opened bytes are kept");
+        assert!(message_lines(&frames)
+            .iter()
+            .any(|line| line.contains("is opened and not being changed")));
+        let record = state
+            .read_ok()
+            .resolves
+            .get(&resolve_key("ws", "//depot/a.bin"))
+            .cloned()
+            .expect("resolve record");
+        assert_eq!(record.source_rev, 2);
+        assert_eq!(record.base_rev, 3);
+        assert!(!record.resolved);
+        let hk = have_key("ws", "//depot/a.bin");
+        assert_eq!(state.read_ok().have_rev.get(&hk), Some(&2));
     }
 
     #[test]
