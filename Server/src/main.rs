@@ -9622,91 +9622,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-grep" => {
-                let args: Vec<String> = msg
-                    .args()
-                    .iter()
-                    .map(|a| String::from_utf8_lossy(a).into_owned())
-                    .collect();
-                let ignore_case = args.iter().any(|a| a == "-i");
-                let invert = args.iter().any(|a| a == "-v");
-                let show_numbers = args.iter().any(|a| a == "-n");
-                let names_only = args.iter().any(|a| a == "-l" || a == "-L");
-                let without_names = args.iter().any(|a| a == "-L");
-                let mut pattern = String::new();
-                let mut files: Vec<String> = Vec::new();
-                let mut i = 0;
-                let mut saw_e = false;
-                while i < args.len() {
-                    if args[i] == "-e" {
-                        if let Some(v) = args.get(i + 1) {
-                            pattern = v.clone();
-                            saw_e = true;
-                            i += 2;
-                            continue;
-                        }
-                    }
-                    if !args[i].starts_with('-') {
-                        if saw_e {
-                            files.push(args[i].clone());
-                        } else if pattern.is_empty() {
-                            pattern = args[i].clone();
-                        } else {
-                            files.push(args[i].clone());
-                        }
-                    }
-                    i += 1;
-                }
-                if pattern.is_empty() || files.is_empty() {
-                    send_message_line(&mut stream, "805379499", "Usage: %'grep [ -a -i -n -A after -B before -C context -t -s ] [ -v | -l | -L ] [ -F | -G ] -e pattern files ...'%", &[])?;
-                    send_release(&mut stream)?;
-                    continue;
-                }
-                let needle = if ignore_case { pattern.to_lowercase() } else { pattern.clone() };
-                let paths = grep_paths(state, root, &user, &files, metadata_store_reads());
-                for (depot, rec) in paths {
-                    let Some(text) = load_text_content(
-                        root,
-                        &rec.content,
-                        rec.content_size,
-                        &rec.content_id,
-                        rec.head_type.starts_with("binary"),
-                    ) else {
-                        continue;
-                    };
-                    let mut matched_any = false;
-                    for (n, line) in text.lines().enumerate() {
-                        let hay = if ignore_case { line.to_lowercase() } else { line.to_string() };
-                        let hit = hay.contains(&needle) != invert;
-                        if hit {
-                            matched_any = true;
-                            if names_only {
-                                break;
-                            }
-                            let rev = format!("#{}", rec.head_rev);
-                            if show_numbers {
-                                send_message_line(&mut stream, "369105429", "%depotFile%%depotRev%%separator1%%linenumber%%separator2%%linecontent%", &[
-                                    ("depotFile", &depot),
-                                    ("depotRev", &rev),
-                                    ("separator1", ":"),
-                                    ("linenumber", &(n + 1).to_string()),
-                                    ("separator2", ":"),
-                                    ("linecontent", line),
-                                ])?;
-                            } else {
-                                send_message_line(&mut stream, "335550995", "%depotFile%%depotRev%%separator%%linecontent%", &[
-                                    ("depotFile", &depot),
-                                    ("depotRev", &rev),
-                                    ("separator", ":"),
-                                    ("linecontent", line),
-                                ])?;
-                            }
-                        }
-                    }
-                    if names_only && matched_any != without_names {
-                        send_message_line(&mut stream, "301996564", "%depotFile%%depotRev%", &[("depotFile", &depot), ("depotRev", &format!("#{}", rec.head_rev))])?;
-                    }
-                }
-                send_release(&mut stream)?;
+                send_grep(&mut stream, state, root, &msg, &user)?;
             }
 
             "user-print" => {
@@ -20284,26 +20200,43 @@ fn listing_scan_bounds(patterns: &[String]) -> (String, Option<String>) {
     (low, if high_open { None } else { high })
 }
 
-/// One ordered cursor over the range that can contain the requested rows. The
-/// row filter runs in Rust so wildcard and bare-basename results stay identical
-/// to the snapshot matcher; SQLite still walks the `files(depot)` index in order.
-fn listing_scan_query(patterns: &[String]) -> (String, Vec<String>) {
+/// Head columns used by the streaming `files` listing.
+const FILE_LISTING_COLUMNS: &str = "depot, body, head_rev, head_type";
+
+/// Head columns plus the content metadata needed by `print`, `grep` and
+/// `sizes`. Revision rows are fetched per depot only when a command needs
+/// history, so a full record is never loaded for every match at once.
+const FILE_RECORD_COLUMNS: &str =
+    "depot, body, head_rev, head_type, content_id, content_size, content_digest";
+
+/// One ordered cursor query over the range that can contain the requested
+/// rows. The row filter runs in Rust so wildcard and bare-basename results stay
+/// identical to the snapshot matcher; SQLite still walks the `files(depot)`
+/// index in order.
+fn scan_query(select: &str, patterns: &[String]) -> (String, Vec<String>) {
     let (low, high) = listing_scan_bounds(patterns);
     match high {
         Some(high) => (
-            "SELECT depot, body, head_rev, head_type FROM files \
-             WHERE depot >= ?1 AND depot < ?2 ORDER BY depot"
-                .to_string(),
+            format!(
+                "SELECT {select} FROM files WHERE depot >= ?1 AND depot < ?2 ORDER BY depot"
+            ),
             vec![low, high],
         ),
         None => (
-            "SELECT depot, body, head_rev, head_type FROM files \
-             WHERE depot >= ?1 ORDER BY depot"
-                .to_string(),
+            format!("SELECT {select} FROM files WHERE depot >= ?1 ORDER BY depot"),
             vec![low],
         ),
     }
 }
+
+fn listing_scan_query(patterns: &[String]) -> (String, Vec<String>) {
+    scan_query(FILE_LISTING_COLUMNS, patterns)
+}
+
+fn record_scan_query(patterns: &[String]) -> (String, Vec<String>) {
+    scan_query(FILE_RECORD_COLUMNS, patterns)
+}
+
 
 /// Smallest string greater than every string starting with `prefix`, or `None`
 /// when the prefix has no successor. Mirrors the store's range helper so the
@@ -20319,10 +20252,10 @@ fn listing_prefix_upper_bound(prefix: &str) -> Option<String> {
     None
 }
 
-/// One ordered, deduplicated `files` query for the requested lookups. Overlap
-/// between an exact path and a prefix (or repeated prefixes) is resolved by the
-/// caller skipping a depot equal to the previous one.
-fn store_listing_query(lookups: &[StoreLookup<'_>]) -> (String, Vec<String>) {
+/// One ordered, deduplicated query for the requested lookups. Overlap between
+/// an exact path and a prefix (or repeated prefixes) is resolved by the caller
+/// skipping a depot equal to the previous one.
+fn store_query(select: &str, lookups: &[StoreLookup<'_>]) -> (String, Vec<String>) {
     let mut clauses = Vec::new();
     let mut params = Vec::new();
     for lookup in lookups {
@@ -20352,11 +20285,20 @@ fn store_listing_query(lookups: &[StoreLookup<'_>]) -> (String, Vec<String>) {
         }
     }
     let sql = format!(
-        "SELECT depot, body, head_rev, head_type FROM files WHERE {} ORDER BY depot",
+        "SELECT {select} FROM files WHERE {} ORDER BY depot",
         clauses.join(" OR ")
     );
     (sql, params)
 }
+
+fn store_listing_query(lookups: &[StoreLookup<'_>]) -> (String, Vec<String>) {
+    store_query(FILE_LISTING_COLUMNS, lookups)
+}
+
+fn store_record_query(lookups: &[StoreLookup<'_>]) -> (String, Vec<String>) {
+    store_query(FILE_RECORD_COLUMNS, lookups)
+}
+
 
 /// Stream head rows from the metadata store in depot order.
 ///
@@ -20509,6 +20451,183 @@ fn for_each_store_listing_row(
         }
     }
     Some(Ok(stats))
+}
+
+/// Stream store head records for `patterns` in depot order.
+///
+/// This is the record-level companion to [`for_each_store_listing_row`]: it
+/// decodes the content metadata `print`, `grep` and `sizes` need while keeping
+/// only one record live at a time. Histories are fetched per depot only when
+/// `with_history` is set, so a head-only print never pays a history read for
+/// every row.
+///
+/// `matches` filters rows for wildcard and bare-basename queries. Exact paths
+/// and `...` prefixes are answered by the indexed range query directly.
+/// `None` means the store cannot answer before the first row; a failure after
+/// that point is returned to the caller so an interrupted response is never
+/// silently restarted.
+fn for_each_store_record(
+    root: &str,
+    patterns: &[String],
+    with_history: bool,
+    matches: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(String, FileRecord) -> std::io::Result<()>,
+) -> Option<std::io::Result<()>> {
+    if !metadata::exists(root) {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        metadata::db_path(root),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(30));
+    let indexed: Option<Vec<StoreLookup<'_>>> = if patterns.is_empty() {
+        Some(vec![StoreLookup::Prefix("//")])
+    } else {
+        patterns
+            .iter()
+            .map(|pattern| indexed_listing_lookup(pattern))
+            .collect()
+    };
+    let (sql, params, filtered) = match indexed {
+        Some(lookups) => {
+            let (sql, params) = store_record_query(&lookups);
+            (sql, params, false)
+        }
+        None => {
+            let (sql, params) = record_scan_query(patterns);
+            (sql, params, true)
+        }
+    };
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(stmt) => stmt,
+        Err(_) => return None,
+    };
+    let mut rows = match stmt.query(rusqlite::params_from_iter(params.iter())) {
+        Ok(rows) => rows,
+        Err(_) => return None,
+    };
+
+    let mut scanned = 0usize;
+    let mut previous: Option<String> = None;
+    loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                if scanned == 0 {
+                    return None;
+                }
+                return Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("metadata store record scan failed: {error}"),
+                )));
+            }
+        };
+        scanned += 1;
+        let (depot, body, head_rev, head_type, content_id, content_size, content_digest) = match (
+            row.get::<_, String>(0),
+            row.get::<_, String>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, String>(3),
+            row.get::<_, String>(4),
+            row.get::<_, i64>(5),
+            row.get::<_, String>(6),
+        ) {
+            (
+                Ok(depot),
+                Ok(body),
+                Ok(head_rev),
+                Ok(head_type),
+                Ok(content_id),
+                Ok(content_size),
+                Ok(content_digest),
+            ) => (
+                depot,
+                body,
+                head_rev,
+                head_type,
+                content_id,
+                content_size,
+                content_digest,
+            ),
+            (Err(error), ..)
+            | (_, Err(error), ..)
+            | (_, _, Err(error), _, _, _, _)
+            | (_, _, _, Err(error), _, _, _)
+            | (_, _, _, _, Err(error), _, _)
+            | (_, _, _, _, _, Err(error), _)
+            | (_, _, _, _, _, _, Err(error)) => {
+                if scanned == 1 {
+                    return None;
+                }
+                return Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("metadata store record row failed: {error}"),
+                )));
+            }
+        };
+        if previous.as_deref() == Some(depot.as_str()) {
+            continue;
+        }
+        previous = Some(depot.clone());
+        if filtered && !matches(&depot) {
+            continue;
+        }
+
+        let mut record: FileRecord = if body.trim().is_empty() {
+            FileRecord::default()
+        } else {
+            match serde_json::from_str(&body) {
+                Ok(record) => record,
+                Err(error) => {
+                    if scanned == 1 {
+                        return None;
+                    }
+                    return Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("metadata store record body failed: {error}"),
+                    )));
+                }
+            }
+        };
+        record.revisions.clear();
+        if record.head_rev == 0 {
+            record.head_rev = head_rev.max(0) as u32;
+        }
+        if record.head_type.is_empty() {
+            record.head_type = head_type;
+        }
+        if record.content_id.is_empty() {
+            record.content_id = content_id;
+        }
+        if record.content_size == 0 {
+            record.content_size = content_size.max(0) as u64;
+        }
+        if record.content_digest.is_empty() {
+            record.content_digest = content_digest;
+        }
+        if with_history {
+            match metadata::revisions_for(&conn, &depot) {
+                Ok(revisions) => record.revisions = revisions,
+                Err(error) => {
+                    return Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("metadata store history for {depot} failed: {error}"),
+                    )));
+                }
+            }
+        }
+        // A head-only record can rebuild its head revision from the head
+        // fields; an explicit revision or `-a` request fetched the history
+        // above instead. A zero head revision has no reconstructible row.
+        record.history_lazy = !with_history && record.head_rev > 0;
+        if let Err(error) = visit(depot, record) {
+            return Some(Err(error));
+        }
+    }
+    Some(Ok(()))
 }
 
 /// Stream matching rows from the loaded snapshot. Used when the store is off,
@@ -22313,6 +22432,506 @@ fn send_output_binary_from_blob(
 }
 
 
+/// Emit the matching lines for one `grep` candidate.
+#[allow(clippy::too_many_arguments)]
+fn send_grep_file(
+    stream: &mut impl Write,
+    root: &str,
+    depot: &str,
+    rec: &FileRecord,
+    needle: &str,
+    ignore_case: bool,
+    invert: bool,
+    show_numbers: bool,
+    names_only: bool,
+    without_names: bool,
+) -> std::io::Result<()> {
+    let Some(text) = load_text_content(
+        root,
+        &rec.content,
+        rec.content_size,
+        &rec.content_id,
+        rec.head_type.starts_with("binary"),
+    ) else {
+        return Ok(());
+    };
+    let mut matched_any = false;
+    for (n, line) in text.lines().enumerate() {
+        let hay = if ignore_case {
+            line.to_lowercase()
+        } else {
+            line.to_string()
+        };
+        let hit = hay.contains(needle) != invert;
+        if hit {
+            matched_any = true;
+            if names_only {
+                break;
+            }
+            let rev = format!("#{}", rec.head_rev);
+            if show_numbers {
+                send_message_line(
+                    stream,
+                    "369105429",
+                    "%depotFile%%depotRev%%separator1%%linenumber%%separator2%%linecontent%",
+                    &[
+                        ("depotFile", depot),
+                        ("depotRev", &rev),
+                        ("separator1", ":"),
+                        ("linenumber", &(n + 1).to_string()),
+                        ("separator2", ":"),
+                        ("linecontent", line),
+                    ],
+                )?;
+            } else {
+                send_message_line(
+                    stream,
+                    "335550995",
+                    "%depotFile%%depotRev%%separator%%linecontent%",
+                    &[
+                        ("depotFile", depot),
+                        ("depotRev", &rev),
+                        ("separator", ":"),
+                        ("linecontent", line),
+                    ],
+                )?;
+            }
+        }
+    }
+    if names_only && matched_any != without_names {
+        send_message_line(
+            stream,
+            "301996564",
+            "%depotFile%%depotRev%",
+            &[
+                ("depotFile", depot),
+                ("depotRev", &format!("#{}", rec.head_rev)),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// `grep` streams one candidate at a time from the store when it is available.
+/// The snapshot fallback is used only when the store cannot answer at all.
+fn send_grep(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    msg: &Message,
+    user: &str,
+) -> std::io::Result<()> {
+    let args: Vec<String> = msg
+        .args()
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let ignore_case = args.iter().any(|a| a == "-i");
+    let invert = args.iter().any(|a| a == "-v");
+    let show_numbers = args.iter().any(|a| a == "-n");
+    let names_only = args.iter().any(|a| a == "-l" || a == "-L");
+    let without_names = args.iter().any(|a| a == "-L");
+    let mut pattern = String::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut i = 0;
+    let mut saw_e = false;
+    while i < args.len() {
+        if args[i] == "-e" {
+            if let Some(v) = args.get(i + 1) {
+                pattern = v.clone();
+                saw_e = true;
+                i += 2;
+                continue;
+            }
+        }
+        if !args[i].starts_with('-') {
+            if saw_e {
+                files.push(args[i].clone());
+            } else if pattern.is_empty() {
+                pattern = args[i].clone();
+            } else {
+                files.push(args[i].clone());
+            }
+        }
+        i += 1;
+    }
+    if pattern.is_empty() || files.is_empty() {
+        send_message_line(
+            stream,
+            "805379499",
+            "Usage: %'grep [ -a -i -n -A after -B before -C context -t -s ] [ -v | -l | -L ] [ -F | -G ] -e pattern files ...'%",
+            &[],
+        )?;
+        return send_release(stream);
+    }
+    let needle = if ignore_case {
+        pattern.to_lowercase()
+    } else {
+        pattern.clone()
+    };
+    if metadata_store_reads() {
+        let matcher = |depot: &str| files.iter().any(|p| depot_matches(p, depot));
+        let streamed = for_each_store_record(root, &files, false, matcher, |depot, rec| {
+            if !has_read_access(&state.read_ok(), user, &depot) {
+                return Ok(());
+            }
+            send_grep_file(
+                stream,
+                root,
+                &depot,
+                &rec,
+                &needle,
+                ignore_case,
+                invert,
+                show_numbers,
+                names_only,
+                without_names,
+            )
+        });
+        if let Some(result) = streamed {
+            result?;
+            return send_release(stream);
+        }
+    }
+    let paths = grep_paths(state, root, user, &files, false);
+    for (depot, rec) in paths {
+        send_grep_file(
+            stream,
+            root,
+            &depot,
+            &rec,
+            &needle,
+            ignore_case,
+            invert,
+            show_numbers,
+            names_only,
+            without_names,
+        )?;
+    }
+    send_release(stream)
+}
+
+/// Emit one revision of a `print` result. Shared by the snapshot path and the
+/// streaming store path so header, content, archive and resume behaviour cannot
+/// drift between them.
+#[allow(clippy::too_many_arguments)]
+fn send_print_revision(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    depot: &str,
+    rec: &FileRecord,
+    revision: &Revision,
+    quiet: bool,
+    trait_name: &str,
+    attributes: &DirtyMap<String, HashMap<String, String>>,
+    archives: &[ArchiveEntry],
+    print_target: Option<&str>,
+    single_revision: bool,
+    root: &str,
+) -> std::io::Result<()> {
+    let rev = format!("#{}", revision.rev);
+    let is_head = revision.rev == rec.head_rev;
+    let action = if is_head {
+        rec.head_action.clone()
+    } else {
+        revision.action.clone()
+    };
+    let change_no = if is_head {
+        rec.head_change
+    } else {
+        revision.change
+    };
+    let change = format!("change {}", change_no);
+    if !trait_name.is_empty() {
+        send_message_line(
+            stream,
+            "369118356",
+            "%depotFile%%depotRev% - %action% %change% (%type%) %trait%",
+            &[
+                ("depotFile", depot),
+                ("depotRev", &rev),
+                ("action", &action),
+                ("change", &change),
+                ("type", &rec.head_type),
+                ("trait", trait_name),
+            ],
+        )?;
+        let value = attributes
+            .get(depot)
+            .and_then(|m| m.get(trait_name))
+            .cloned()
+            .unwrap_or_default();
+        send_output_text(stream, &value)?;
+        send_output_text(stream, "")?;
+        return Ok(());
+    }
+    if !quiet {
+        send_message_line(
+            stream,
+            "352327915",
+            "%depotFile%%depotRev% - %action% %change% (%type%)",
+            &[
+                ("depotFile", depot),
+                ("depotRev", &rev),
+                ("action", &action),
+                ("change", &change),
+                ("type", &rec.head_type),
+            ],
+        )?;
+    }
+    let archived = archives
+        .iter()
+        .any(|e| e.depot == depot && e.rev == revision.rev);
+    let binary = rec.head_type.starts_with("binary");
+    if !archived {
+        if let Some(target) = print_target.filter(|_| single_revision) {
+            let (size, digest) = stored_size_digest(
+                &revision.content,
+                revision.content_size,
+                &revision.content_digest,
+            );
+            let size_text = size.to_string();
+            let mut of = Message::new();
+            of.put("path", target)
+                .put("perms", "rw")
+                .put("type", wire_file_type(&rec.head_type))
+                .put("serverSize", size_text.as_str())
+                .put("fileSize", size_text.as_str())
+                .put("digest", digest.as_str())
+                .put("handle", "print")
+                .put("print", "1")
+                .put("func", "client-OpenFile");
+            send_open_file_download(
+                stream,
+                deferred,
+                of,
+                "print",
+                root,
+                &revision.content,
+                &revision.content_id,
+                size,
+                &digest,
+                true,
+            )?;
+            return Ok(());
+        }
+        if binary {
+            if content_streams_from_blob(&revision.content, &revision.content_id) {
+                send_output_binary_from_blob(stream, root, &revision.content_id)?;
+            } else {
+                send_output_binary_chunked(stream, &revision.content)?;
+            }
+        } else if !revision.content.is_empty() || revision.content_id.is_empty() {
+            send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
+        } else if revision.content_size > max_text_materialize() {
+            send_message_line(
+                stream,
+                "819997160",
+                "%depotFile%%depotRev% is too large to print as text (%size% bytes); sync it or print a binary revision.",
+                &[
+                    ("depotFile", depot),
+                    ("depotRev", &rev),
+                    ("size", &revision.content_size.to_string()),
+                ],
+            )?;
+        } else {
+            // Large text is rare and the text output path needs a string.
+            // Documented exception: this is the only print path that loads
+            // a lazy body into memory.
+            match read_blob(root, &revision.content_id) {
+                Ok(data) => send_output_text(stream, &String::from_utf8_lossy(&data))?,
+                Err(error) => {
+                    eprintln!(
+                        "forcecraft: cannot print blob {}: {error}",
+                        revision.content_id
+                    );
+                    send_output_text(stream, "")?;
+                }
+            }
+        }
+    }
+    if !binary {
+        send_output_text(stream, "")?;
+    }
+    Ok(())
+}
+
+/// Store-backed `print` that keeps one head record live at a time.
+///
+/// A first ordered pass counts the selected `(depot, revision)` entries and
+/// collects denied paths so permission messages still precede every content
+/// frame, exactly as the snapshot path emits them. The second pass streams the
+/// result. `None` means the store could not answer and the caller falls back to
+/// the snapshot.
+#[allow(clippy::too_many_arguments)]
+fn send_print_store(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    msg: &Message,
+    patterns: &[String],
+    all_revs: bool,
+    needs_history: bool,
+    quiet: bool,
+    trait_name: &str,
+    download_resume: bool,
+) -> Option<std::io::Result<()>> {
+    let (archives, attributes) = {
+        let st = state.read_ok();
+        (st.archives.clone(), st.attributes.clone())
+    };
+    let lookup_patterns: Vec<String> = patterns
+        .iter()
+        .map(|p| split_rev(p).0.to_string())
+        .collect();
+    let revs_for = |depot: &str| -> Vec<Option<u32>> {
+        if patterns.is_empty() {
+            return vec![None];
+        }
+        let mut revs: Vec<Option<u32>> = patterns
+            .iter()
+            .filter_map(|p| {
+                let (path, rev) = split_rev(p);
+                (depot_matches(path, depot)
+                    || basename(path) == basename(depot)
+                    || path == depot)
+                    .then_some(rev)
+            })
+            .collect();
+        revs.sort();
+        revs.dedup();
+        revs
+    };
+    let matcher = |depot: &str| !revs_for(depot).is_empty();
+
+    let mut total = 0usize;
+    let mut denied: Vec<String> = Vec::new();
+    let first = for_each_store_record(root, &lookup_patterns, false, &matcher, |depot, _| {
+        let revs = revs_for(&depot);
+        if revs.is_empty() {
+            return Ok(());
+        }
+        total += revs.len();
+        if !has_read_access(&state.read_ok(), user, &depot) {
+            denied.push(depot);
+        }
+        Ok(())
+    });
+    match first {
+        Some(Ok(())) => {}
+        Some(Err(error)) => return Some(Err(error)),
+        None => return None,
+    }
+
+    if total == 0 {
+        let path = patterns.first().cloned().unwrap_or_default();
+        let sent = send_message_line(
+            stream,
+            "554768759",
+            "%path% - no such file(s).",
+            &[("path", &path)],
+        );
+        return Some(sent.and_then(|_| send_release(stream)));
+    }
+    for depot in &denied {
+        if let Err(error) = send_message_line(
+            stream,
+            "554768753",
+            "[%argc% - no|No] permission for operation on file(s).",
+            &[("argc", depot)],
+        ) {
+            return Some(Err(error));
+        }
+    }
+    // A file-backed print may reuse the download-resume extension. It is only
+    // safe for one selected revision because the open carries one exact
+    // size/digest pair; anything else keeps the original stream.
+    let print_target = if download_resume
+        && msg.get_str("printResume") == Some("1")
+        && total == 1
+    {
+        msg.get_str("printPath")
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    if total == denied.len() {
+        return Some(send_release(stream));
+    }
+
+    let second = for_each_store_record(root, &lookup_patterns, needs_history, &matcher, |depot, rec| {
+        if !has_read_access(&state.read_ok(), user, &depot) {
+            return Ok(());
+        }
+        for want_rev in revs_for(&depot) {
+            let mut revisions: Vec<Revision> = if all_revs {
+                rec.revisions.clone()
+            } else {
+                let revision = match want_rev {
+                    Some(r) => rec
+                        .revisions
+                        .iter()
+                        .find(|rv| rv.rev == r)
+                        .cloned()
+                        .or_else(|| {
+                            (rec.history_lazy && r == rec.head_rev).then(|| rec.head_revision())
+                        }),
+                    None => rec
+                        .revisions
+                        .iter()
+                        .find(|rv| rv.rev == rec.head_rev)
+                        .cloned()
+                        .or_else(|| rec.history_lazy.then(|| rec.head_revision())),
+                };
+                match revision {
+                    Some(revision) => vec![revision],
+                    None => {
+                        send_message_line(
+                            stream,
+                            "554768759",
+                            "%path% - no such file(s).",
+                            &[("path", &depot)],
+                        )?;
+                        continue;
+                    }
+                }
+            };
+            if all_revs {
+                revisions.sort_by(|a, b| b.rev.cmp(&a.rev));
+            }
+            let single_revision = revisions.len() == 1;
+            for revision in revisions {
+                send_print_revision(
+                    stream,
+                    deferred,
+                    &depot,
+                    &rec,
+                    &revision,
+                    quiet,
+                    trait_name,
+                    &attributes,
+                    &archives,
+                    print_target.as_deref(),
+                    single_revision,
+                    root,
+                )?;
+            }
+        }
+        Ok(())
+    });
+    match second {
+        Some(Ok(())) => Some(send_release(stream)),
+        Some(Err(error)) => Some(Err(error)),
+        None => Some(Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "metadata store print scan unavailable",
+        ))),
+    }
+}
+
 fn send_print(
     stream: &mut (impl Read + Write),
     deferred: &mut Vec<Message>,
@@ -22338,6 +22957,27 @@ fn send_print(
         || patterns
             .iter()
             .any(|p| !p.starts_with('@') && split_rev(p).1.is_some());
+    let trait_name = flag_value(&msg.args(), "-T").unwrap_or_default();
+    // The store answers head rows and, when needed, one depot's history at a
+    // time. Labels stay on the bounded label resolver below.
+    if metadata_store_reads() && !labels_only {
+        if let Some(result) = send_print_store(
+            stream,
+            deferred,
+            state,
+            root,
+            user,
+            msg,
+            &patterns,
+            all_revs,
+            needs_history,
+            quiet,
+            &trait_name,
+            download_resume,
+        ) {
+            return result;
+        }
+    }
     // The store already carries full histories, so a store-backed request does
     // not need to hydrate lazy in-memory records first.
     let store_map = print_store_files(state, root, &patterns, labels_only, metadata_store_reads());
@@ -22399,7 +23039,6 @@ fn send_print(
         };
         (files, st.archives.clone(), st.attributes.clone())
     };
-    let trait_name = flag_value(&msg.args(), "-T").unwrap_or_default();
     let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
     let mut label_error = false;
     if !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@')) {
@@ -22515,122 +23154,20 @@ fn send_print(
         }
         let single_revision = revisions.len() == 1;
         for revision in revisions {
-        let rev = format!("#{}", revision.rev);
-        let is_head = revision.rev == rec.head_rev;
-        let action = if is_head { rec.head_action.clone() } else { revision.action.clone() };
-        let change_no = if is_head { rec.head_change } else { revision.change };
-        let change = format!("change {}", change_no);
-        if !trait_name.is_empty() {
-            send_message_line(
+            send_print_revision(
                 stream,
-                "369118356",
-                "%depotFile%%depotRev% - %action% %change% (%type%) %trait%",
-                &[
-                    ("depotFile", &depot),
-                    ("depotRev", &rev),
-                    ("action", &action),
-                    ("change", &change),
-                    ("type", &rec.head_type),
-                    ("trait", &trait_name),
-                ],
+                deferred,
+                &depot,
+                &rec,
+                &revision,
+                quiet,
+                &trait_name,
+                &attributes,
+                &archives,
+                print_target.as_deref(),
+                single_revision,
+                root,
             )?;
-            let value = attributes
-                .get(&depot)
-                .and_then(|m| m.get(&trait_name))
-                .cloned()
-                .unwrap_or_default();
-            send_output_text(stream, &value)?;
-            send_output_text(stream, "")?;
-            continue;
-        }
-        if !quiet {
-            send_message_line(
-                stream,
-                "352327915",
-                "%depotFile%%depotRev% - %action% %change% (%type%)",
-                &[
-                    ("depotFile", &depot),
-                    ("depotRev", &rev),
-                    ("action", &action),
-                    ("change", &change),
-                    ("type", &rec.head_type),
-                ],
-            )?;
-        }
-        let archived = archives
-            .iter()
-            .any(|e| e.depot == depot && e.rev == revision.rev);
-        let binary = rec.head_type.starts_with("binary");
-        if !archived {
-            if let Some(target) = print_target.as_deref().filter(|_| single_revision) {
-                let (size, digest) = stored_size_digest(
-                    &revision.content,
-                    revision.content_size,
-                    &revision.content_digest,
-                );
-                let size_text = size.to_string();
-                let mut of = Message::new();
-                of.put("path", target)
-                    .put("perms", "rw")
-                    .put("type", wire_file_type(&rec.head_type))
-                    .put("serverSize", size_text.as_str())
-                    .put("fileSize", size_text.as_str())
-                    .put("digest", digest.as_str())
-                    .put("handle", "print")
-                    .put("print", "1")
-                    .put("func", "client-OpenFile");
-                send_open_file_download(
-                    stream,
-                    deferred,
-                    of,
-                    "print",
-                    root,
-                    &revision.content,
-                    &revision.content_id,
-                    size,
-                    &digest,
-                    true,
-                )?;
-                continue;
-            }
-            if binary {
-                if content_streams_from_blob(&revision.content, &revision.content_id) {
-                    send_output_binary_from_blob(stream, root, &revision.content_id)?;
-                } else {
-                    send_output_binary_chunked(stream, &revision.content)?;
-                }
-            } else if !revision.content.is_empty() || revision.content_id.is_empty() {
-                send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
-            } else if revision.content_size > max_text_materialize() {
-                send_message_line(
-                    stream,
-                    "819997160",
-                    "%depotFile%%depotRev% is too large to print as text (%size% bytes); sync it or print a binary revision.",
-                    &[
-                        ("depotFile", &depot),
-                        ("depotRev", &rev),
-                        ("size", &revision.content_size.to_string()),
-                    ],
-                )?;
-            } else {
-                // Large text is rare and the text output path needs a string.
-                // Documented exception: this is the only print path that loads
-                // a lazy body into memory.
-                match read_blob(root, &revision.content_id) {
-                    Ok(data) => send_output_text(stream, &String::from_utf8_lossy(&data))?,
-                    Err(error) => {
-                        eprintln!(
-                            "forcecraft: cannot print blob {}: {error}",
-                            revision.content_id
-                        );
-                        send_output_text(stream, "")?;
-                    }
-                }
-            }
-        }
-        if !binary {
-            send_output_text(stream, "")?;
-        }
         }
     }
     send_release(stream)
@@ -24027,6 +24564,29 @@ fn send_counter(
     send_release(stream)
 }
 
+/// Emit one `sizes` row.
+fn send_sizes_file(
+    stream: &mut impl Write,
+    depot: &str,
+    rec: &FileRecord,
+) -> std::io::Result<()> {
+    let rev = format!("#{}", rec.head_rev);
+    let size = stored_size_digest(&rec.content, rec.content_size, &rec.content_digest)
+        .0
+        .to_string();
+    send_message_line(
+        stream,
+        "335550918",
+        "%depotFile%%depotRev% %fileSize% bytes [%blockCount% blocks]",
+        &[
+            ("depotFile", depot),
+            ("depotRev", &rev),
+            ("fileSize", &size),
+            ("blockCount", ""),
+        ],
+    )
+}
+
 fn send_sizes(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
@@ -24042,28 +24602,84 @@ fn send_sizes(
         .collect();
     let summary = args.iter().any(|a| a == "-s");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
-    let stored = if use_store {
-        store_access_filtered(state, root, user, &patterns, false)
-    } else {
-        None
-    };
-    let mut list: Vec<(String, FileRecord)> = match stored {
-        Some(records) => records,
-        None => {
-            ensure_snapshot_files(state, root);
-            let st = state.read_ok();
-            st.files
+    let matcher = |depot: &str| {
+        patterns.is_empty()
+            || patterns
                 .iter()
-                .filter(|(depot, _)| {
-                    patterns.is_empty()
-                        || patterns
-                            .iter()
-                            .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
-                })
-                .filter(|(depot, _)| has_list_access(&st, user, depot))
-                .map(|(depot, record)| (depot.clone(), record.without_content()))
-                .collect()
+                .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+    };
+    if use_store {
+        let streamed = if summary {
+            let mut count = 0usize;
+            let mut total = 0u64;
+            let result = for_each_store_record(
+                root,
+                &patterns,
+                false,
+                &matcher,
+                |depot, rec| {
+                    if !has_list_access(&state.read_ok(), user, &depot) {
+                        return Ok(());
+                    }
+                    count += 1;
+                    total +=
+                        stored_size_digest(&rec.content, rec.content_size, &rec.content_digest).0;
+                    Ok(())
+                },
+            );
+            match result {
+                Some(result) => {
+                    result?;
+                    let path = patterns.first().cloned().unwrap_or_default();
+                    send_message_line(
+                        stream,
+                        "335550910",
+                        "%path% %fileCount% files %fileSize% bytes [%blockCount% blocks]",
+                        &[
+                            ("path", &path),
+                            ("fileCount", &count.to_string()),
+                            ("fileSize", &total.to_string()),
+                            ("blockCount", ""),
+                        ],
+                    )?;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            let result = for_each_store_record(
+                root,
+                &patterns,
+                false,
+                &matcher,
+                |depot, rec| {
+                    if !has_list_access(&state.read_ok(), user, &depot) {
+                        return Ok(());
+                    }
+                    send_sizes_file(stream, &depot, &rec)
+                },
+            );
+            match result {
+                Some(result) => {
+                    result?;
+                    true
+                }
+                None => false,
+            }
+        };
+        if streamed {
+            return send_release(stream);
         }
+    }
+    ensure_snapshot_files(state, root);
+    let mut list: Vec<(String, FileRecord)> = {
+        let st = state.read_ok();
+        st.files
+            .iter()
+            .filter(|(depot, _)| matcher(depot))
+            .filter(|(depot, _)| has_list_access(&st, user, depot))
+            .map(|(depot, record)| (depot.clone(), record.without_content()))
+            .collect()
     };
     list.sort_by(|a, b| a.0.cmp(&b.0));
     if summary {
@@ -24086,25 +24702,12 @@ fn send_sizes(
         )?;
     } else {
         for (depot, rec) in list {
-            let rev = format!("#{}", rec.head_rev);
-            let size = stored_size_digest(&rec.content, rec.content_size, &rec.content_digest)
-                .0
-                .to_string();
-            send_message_line(
-                stream,
-                "335550918",
-                "%depotFile%%depotRev% %fileSize% bytes [%blockCount% blocks]",
-                &[
-                    ("depotFile", &depot),
-                    ("depotRev", &rev),
-                    ("fileSize", &size),
-                    ("blockCount", ""),
-                ],
-            )?;
+            send_sizes_file(stream, &depot, &rec)?;
         }
     }
     send_release(stream)
 }
+
 
 #[allow(clippy::too_many_arguments)]
 fn send_prompt(
@@ -32355,6 +32958,307 @@ mod metadata_read_tests {
             .files
             .values()
             .all(|record| record.revisions.is_empty()));
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_print_grep_and_sizes_keep_the_deferred_map_empty() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let root = scratch("stream-large");
+        let root_s = root.to_string_lossy().into_owned();
+        let content_id = write_blob(&root_s, b"needle\n").unwrap();
+        let mut state = default_state();
+        for index in 0..800u32 {
+            let depot = format!("//depot/bulk/{index:05}.txt");
+            state.files.insert(
+                depot,
+                FileRecord {
+                    head_rev: 1,
+                    head_action: "add".to_string(),
+                    head_type: "text".to_string(),
+                    head_change: index + 1,
+                    head_time: 1_700_000_000 + index as i64,
+                    head_mod_time: 1_700_000_000 + index as i64,
+                    content_id: content_id.clone(),
+                    content_size: 7,
+                    content_digest: "5f0f5bb8f4f0e4bb04e7f55b6d6f1b3f".to_string(),
+                    revisions: vec![Revision {
+                        rev: 1,
+                        action: "add".to_string(),
+                        change: index + 1,
+                        time: 1_700_000_000 + index as i64,
+                        content_id: content_id.clone(),
+                        content_size: 7,
+                        content_digest: "5f0f5bb8f4f0e4bb04e7f55b6d6f1b3f".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        metadata::save(&root_s, &mut state).unwrap();
+        let flags = metadata::Flags {
+            lazy_revisions: false,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred store state");
+        assert!(loaded.files.is_empty(), "store load must defer the file map");
+        let state = Arc::new(RwLock::new(loaded));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        // sizes streams every row without loading the map.
+        let mut msg = Message::new();
+        msg.put("", "//depot/bulk/...");
+        let mut sized = Vec::new();
+        send_sizes(&mut sized, &state, &root_s, &msg, "alice", true).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&sized).matches("//depot/bulk/").count(),
+            800
+        );
+        assert!(state.read_ok().files.is_empty());
+        assert!(!state.read_ok().files_loaded);
+
+        // grep over a wildcard scans the store instead of materializing it.
+        let mut msg = Message::new();
+        msg.put("", "-l").put("", "-e").put("", "needle");
+        msg.put("", "//depot/bulk/*.txt");
+        let mut grepped = Vec::new();
+        send_grep(&mut grepped, &state, &root_s, &msg, "alice").unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&grepped).matches("//depot/bulk/").count(),
+            800
+        );
+        assert!(state.read_ok().files.is_empty());
+
+        // print streams head rows; an explicit revision fetches one depot's
+        // history at a time.
+        let mut msg = Message::new();
+        msg.put("", "//depot/bulk/...");
+        let mut printed = std::io::Cursor::new(Vec::new());
+        let mut deferred = Vec::new();
+        send_print(
+            &mut printed,
+            &mut deferred,
+            &state,
+            &root_s,
+            "alice",
+            &msg,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(printed.get_ref())
+                .matches("//depot/bulk/")
+                .count(),
+            800
+        );
+        assert!(state.read_ok().files.is_empty());
+
+        let mut msg = Message::new();
+        msg.put("", "//depot/bulk/*.txt#1");
+        let mut printed = std::io::Cursor::new(Vec::new());
+        let mut deferred = Vec::new();
+        send_print(
+            &mut printed,
+            &mut deferred,
+            &state,
+            &root_s,
+            "alice",
+            &msg,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(printed.get_ref())
+                .matches("//depot/bulk/")
+                .count(),
+            800
+        );
+        assert!(state.read_ok().files.is_empty());
+        assert!(!state.read_ok().files_loaded);
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct BrokenPipeWriter {
+        remaining: usize,
+    }
+
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "client disconnected",
+                ));
+            }
+            let written = buf.len().min(self.remaining);
+            self.remaining -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for BrokenPipeWriter {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn interrupted_response_stops_streaming_commands() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let root = scratch("stream-interrupted");
+        let root_s = root.to_string_lossy().into_owned();
+        let content_id = write_blob(&root_s, b"needle\n").unwrap();
+        let mut state = populated_state();
+        for index in 0..500u32 {
+            let mut rec = record(1, index + 1, "add", 1_700_000_000 + index as i64);
+            rec.content_id = content_id.clone();
+            rec.content_size = 7;
+            rec.revisions[0].content_id = content_id.clone();
+            rec.revisions[0].content_size = 7;
+            state
+                .files
+                .insert(format!("//depot/bulk/{index:05}.txt"), rec);
+        }
+        metadata::save(&root_s, &mut state).unwrap();
+        let state = Arc::new(RwLock::new(state));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        let mut msg = Message::new();
+        msg.put("", "//depot/bulk/...");
+        let mut writer = BrokenPipeWriter { remaining: 16 };
+        let error = send_sizes(&mut writer, &state, &root_s, &msg, "alice", true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let mut msg = Message::new();
+        msg.put("", "-e").put("", "needle");
+        msg.put("", "//depot/bulk/...");
+        let mut writer = BrokenPipeWriter { remaining: 16 };
+        let error = send_grep(&mut writer, &state, &root_s, &msg, "alice").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let mut msg = Message::new();
+        msg.put("", "//depot/bulk/...");
+        let mut writer = BrokenPipeWriter { remaining: 16 };
+        let mut deferred = Vec::new();
+        let error = send_print(
+            &mut writer,
+            &mut deferred,
+            &state,
+            &root_s,
+            "alice",
+            &msg,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streamed_print_grep_and_sizes_match_snapshot_output() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let (root, root_s, mut state) = versioned_state("stream-parity");
+        state.protects =
+            "read alice * * //...\nread alice * * -//depot/other/c.txt\n".to_string();
+        state.files.insert(
+            "//depot/nested/a.txt".to_string(),
+            versioned_record(&root_s, &[(1, 9, "add", "nested needle\n")]),
+        );
+        metadata::save(&root_s, &mut state).unwrap();
+        let state = Arc::new(RwLock::new(state));
+
+        let run = |use_store: bool| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            if use_store {
+                std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+            } else {
+                std::env::remove_var("FORCECRAFT_METADATA_STORE");
+            }
+            let mut sizes = Vec::new();
+            let mut grep = Vec::new();
+            let mut print = Vec::new();
+            for spec in ["//depot/...", "//depot/*.txt", "a.txt"] {
+                let mut msg = Message::new();
+                msg.put("", spec);
+                send_sizes(&mut sizes, &state, &root_s, &msg, "alice", use_store).unwrap();
+
+                let mut msg = Message::new();
+                msg.put("", "-e").put("", "needle");
+                msg.put("", spec);
+                send_grep(&mut grep, &state, &root_s, &msg, "alice").unwrap();
+
+                let mut msg = Message::new();
+                msg.put("", spec);
+                let mut deferred = Vec::new();
+                let mut printed = std::io::Cursor::new(Vec::new());
+                send_print(
+                    &mut printed,
+                    &mut deferred,
+                    &state,
+                    &root_s,
+                    "alice",
+                    &msg,
+                    false,
+                )
+                .unwrap();
+                print.extend_from_slice(printed.get_ref());
+            }
+            for spec in ["//depot/dir/b.txt#1", "-a", "//depot/dir/..."] {
+                let mut msg = Message::new();
+                if spec == "-a" {
+                    msg.put("", "-a");
+                } else {
+                    msg.put("", spec);
+                }
+                let mut deferred = Vec::new();
+                let mut printed = std::io::Cursor::new(Vec::new());
+                send_print(
+                    &mut printed,
+                    &mut deferred,
+                    &state,
+                    &root_s,
+                    "alice",
+                    &msg,
+                    false,
+                )
+                .unwrap();
+                print.extend_from_slice(printed.get_ref());
+            }
+            (sizes, grep, print)
+        };
+        let (snapshot_sizes, snapshot_grep, snapshot_print) = run(false);
+        let (store_sizes, store_grep, store_print) = run(true);
+
+        assert_eq!(snapshot_sizes, store_sizes);
+        assert_eq!(snapshot_grep, store_grep);
+        assert_eq!(snapshot_print, store_print);
+
         match previous {
             Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
             None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
