@@ -25,7 +25,7 @@ mod mfa;
 mod spec_help;
 mod store;
 
-const SERVER_VERSION: &str = "ForceCraft/LINUX26X86_64/0.1.0";
+const SERVER_VERSION: &str = concat!("ForceCraft/LINUX26X86_64/", env!("CARGO_PKG_VERSION"));
 const SERVER_VERSION_DATE: &str = "2026/11/22";
 
 /// Revision bodies up to this size are kept in memory for the text/diff paths.
@@ -4035,12 +4035,64 @@ fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfi
     Ok(Some(Arc::new(config)))
 }
 
+/// What the command line asks the executable to do before any server state,
+/// configuration or environment is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchAction {
+    Run,
+    Version,
+    Help,
+}
+
+/// Pick the first recognized option. Unknown arguments keep the historical
+/// no-argument startup so existing service wrappers are unaffected.
+fn launch_action(arguments: &[String]) -> LaunchAction {
+    for argument in arguments {
+        match argument.as_str() {
+            "--version" | "-V" => return LaunchAction::Version,
+            "--help" | "-h" => return LaunchAction::Help,
+            _ => {}
+        }
+    }
+    LaunchAction::Run
+}
+
+/// Render an early-exit action. Returns true when the caller should stop
+/// without starting the server.
+fn handle_launch_action(action: LaunchAction, out: &mut impl Write) -> bool {
+    match action {
+        LaunchAction::Run => false,
+        LaunchAction::Version => {
+            let _ = writeln!(out, "forcecraft {SERVER_VERSION} ({SERVER_VERSION_DATE})");
+            true
+        }
+        LaunchAction::Help => {
+            let _ = writeln!(
+                out,
+                "forcecraft {SERVER_VERSION}\n\n\
+                 Usage: forcecraft [--version|-V] [--help|-h]\n\n\
+                 Run without arguments to start the server. Configuration comes from the\n\
+                 FORCECRAFT_PORT, FORCECRAFT_ROOT, FORCECRAFT_BIND and related environment\n\
+                 variables."
+            );
+            true
+        }
+    }
+}
+
 fn main() -> std::io::Result<()> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
-    if std::env::args().any(|argument| argument == "--service") {
+    if arguments.iter().any(|argument| argument == "--service") {
         return windows_service_mode::run().map_err(|error| {
             std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
         });
+    }
+    {
+        let mut out = std::io::stdout().lock();
+        if handle_launch_action(launch_action(&arguments), &mut out) {
+            return Ok(());
+        }
     }
     run_server()
 }
@@ -34812,5 +34864,61 @@ mod sysinfo_tests {
         }
         assert!(text.contains("Replica: yes"));
         assert!(text.contains("Transport: plain"));
+    }
+}
+
+#[cfg(test)]
+mod launch_action_tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn version_flags_select_the_version_action() {
+        assert_eq!(launch_action(&args(&["--version"])), LaunchAction::Version);
+        assert_eq!(launch_action(&args(&["-V"])), LaunchAction::Version);
+        assert_eq!(
+            launch_action(&args(&["ignored", "--version"])),
+            LaunchAction::Version
+        );
+    }
+
+    #[test]
+    fn help_flags_select_the_help_action() {
+        assert_eq!(launch_action(&args(&["--help"])), LaunchAction::Help);
+        assert_eq!(launch_action(&args(&["-h"])), LaunchAction::Help);
+    }
+
+    #[test]
+    fn no_or_unknown_arguments_still_start_the_server() {
+        assert_eq!(launch_action(&args(&[])), LaunchAction::Run);
+        assert_eq!(launch_action(&args(&["--service"])), LaunchAction::Run);
+        assert_eq!(
+            launch_action(&args(&["FORCECRAFT_PORT=1666"])),
+            LaunchAction::Run
+        );
+    }
+
+    #[test]
+    fn version_exits_early_with_the_package_version() {
+        let mut out = Vec::new();
+        assert!(handle_launch_action(LaunchAction::Version, &mut out));
+        let text = String::from_utf8(out).expect("version output is UTF-8");
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+        assert!(text.contains("ForceCraft/LINUX26X86_64/"), "{text}");
+    }
+
+    #[test]
+    fn help_exits_early_with_usage_and_run_writes_nothing() {
+        let mut help = Vec::new();
+        assert!(handle_launch_action(LaunchAction::Help, &mut help));
+        let text = String::from_utf8(help).expect("help output is UTF-8");
+        assert!(text.contains("Usage: forcecraft"), "{text}");
+
+        let mut run = Vec::new();
+        assert!(!handle_launch_action(LaunchAction::Run, &mut run));
+        assert!(run.is_empty());
     }
 }

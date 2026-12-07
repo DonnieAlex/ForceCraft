@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-const BROKER_VERSION: &str = "ForceCraft-P4BROKER/LINUX26X86_64/0.1.0";
+const BROKER_VERSION: &str = concat!("ForceCraft-P4BROKER/LINUX26X86_64/", env!("CARGO_PKG_VERSION"));
 const BROKER_VERSION_DATE: &str = "2026/11/23";
 const IDLE_POLL: Duration = Duration::from_millis(5);
 

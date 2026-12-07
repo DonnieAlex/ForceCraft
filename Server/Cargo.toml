@@ -1,6 +1,6 @@
 [package]
 name = "forcecraft"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "ForceCraft: a clean-room reimplementation of a version-control server compatible with the official p4 client."
 license = "AGPL-3.0-only"

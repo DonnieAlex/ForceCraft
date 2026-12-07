@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const PROXY_VERSION: &str = "ForceCraft-Proxy/LINUX26X86_64/0.1.0";
+const PROXY_VERSION: &str = concat!("ForceCraft-Proxy/LINUX26X86_64/", env!("CARGO_PKG_VERSION"));
 const PROXY_VERSION_DATE: &str = "2026/11/23";
 const IDLE_POLL: Duration = Duration::from_millis(5);
 const DEFAULT_MAX_FAULT_PUB_MB: u64 = 100;
