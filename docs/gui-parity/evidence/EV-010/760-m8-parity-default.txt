@@ -1,0 +1,58 @@
+EV-010 — M8 client/server parity rerun, default metadata path (issue #450)
+2026-12-07
+
+What ran
+--------
+Both parity harnesses on the issue branch at the merge base of master, with the
+metadata flags left unset (default whole-map path):
+
+  scripts/parity-client.sh --timeout 600
+  P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d \
+    scripts/parity-server.sh --timeout 900
+
+This is the first parity rerun after the M1-M7 store/lazy changes and the
+0.2.0 closeout. No case diverged; no normalization, allowlist or harness edit
+was needed.
+
+Environment
+-----------
+- Tree: worktree /home/alessio/OpenCodeProjects/p4d/fc-wt-450, branch
+  issue/450-m8-parity.
+- Commit: 2e421b3dace9d8f913f8653da66b3e7ed1eea710 (merge #449).
+- Host: Linux 6.12.0-264.22.1.el10_3.x86_64 x86_64 GNU/Linux, 32 logical CPUs.
+- Toolchain: rustc 1.100.0 (0ef1bc386 2026-11-09), cargo 1.100.0
+  (3acc79c0c 2026-11-05).
+- Build: cargo build --release -p forcecraft -p forcecraft-client.
+- Server: target/release/forcecraft
+  sha256 91a71d48be466a64e9552de434462175fe7ee1968527521ae06372bb51ba77dd
+- Client: target/release/fcc 0.2.0
+  sha256 549270585bd7be76f535d3c309705fa044d65666cdd61c778c8ef65be6344c70
+- Reference client: /usr/bin/p4, Rev. P4/LINUX26X86_64/2025.2/2882317
+  (2026/01/27).
+- Reference server: /home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d,
+  Rev. P4D/LINUX26X86_64/2025.2/2882317 (2026/01/27).
+- Sandbox parent: PARITY_TMPDIR=/tmp/opencode.
+- Metadata environment: FORCECRAFT_METADATA_STORE and
+  FORCECRAFT_METADATA_LAZY_REVISIONS unset (default path).
+- Each harness started its own disposable loopback server(s), user, client and
+  workspace; names and ports are unique per run.
+
+Results
+-------
+- Client parity: 69 passed, 0 failed, 69 total (exit 0).
+- Server parity: 81 passed, 0 failed, 81 total (exit 0).
+
+The client run compares the reference client and fcc against one fresh
+ForceCraft server (specs, files/fstat/filelog/print, diff, sync bytes and
+permissions, aliases, stream routing, FCC* environment, password/ticket
+interop). The server run compares a fresh reference server and a fresh
+ForceCraft server through the reference client across the read matrix, spec
+fields, negative cases and the stateful write/read flow.
+
+Limitations and residual
+------------------------
+- These counts are the harness totals at this commit; the store/lazy path is
+  recorded separately in 761-m8-parity-store-lazy.txt.
+- The harnesses are loopback single-host runs. TLS, multi-host networking and
+  concurrent-client storms are out of their scope and are covered elsewhere.
+- No application code was changed for this record.

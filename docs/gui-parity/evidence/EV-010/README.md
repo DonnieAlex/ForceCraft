@@ -5,8 +5,9 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-06): 759 numbered records, contiguous 1–759, and every
-record stays named below. The earlier 1–597 records are unchanged. Issue #164
+Index status (2026-12-07): 761 numbered records, contiguous 1–761, and every
+record stays named below. The earlier 1–597 records are unchanged. Issue #450
+added the M8 client/server parity rerun records 760–761. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2072,3 +2073,22 @@ environment. PNG output needs ImageMagick, the seed leaves several spec-only
 views empty, and live timestamps plus relative age text still advance. The
 readiness gate drains the command queue plus three frames, so a view that loads
 more data later can still change.
+
+## M8 parity rerun (issue #450, 2026-12-07)
+
+Both parity harnesses were rerun after the M1-M7 store/lazy changes, once with
+the metadata flags unset and once with `FORCECRAFT_METADATA_STORE=1` and
+`FORCECRAFT_METADATA_LAZY_REVISIONS=1`. All four runs were green: client
+69/69 in both modes and server 81/81 in both modes, matching the 0.2.0
+baseline. No case diverged and no application code or harness normalisation
+changed. Environment, commit, binary hashes, reference tool revisions and
+residual limits are in each record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`760-m8-parity-default.txt`](760-m8-parity-default.txt) | #450 | Default path: client 69 passed / 0 failed / 69 total; server 81 passed / 0 failed / 81 total. |
+| [`761-m8-parity-store-lazy.txt`](761-m8-parity-store-lazy.txt) | #450 | Store+lazy path: client 69 passed / 0 failed / 69 total; server 81 passed / 0 failed / 81 total. |
+
+Residual: the harnesses are loopback single-host runs and do not cover TLS,
+multi-host networking or concurrent-client storms; the store/lazy path remains
+opt-in and off by default.
