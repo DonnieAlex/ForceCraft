@@ -1,9 +1,51 @@
 # Server usability, storage and typemap roadmap
 
-Status: M0/M1 delivered; bounded-memory CAS transfers delivered; SQLite transport metadata remains
+Status: M0–M7 delivered; M8 partial. SQLite/WAL/CAS, streaming listings,
+strict-WAL durability, replication and the scoped security work are delivered.
+Last updated 2026-12-07.
 Scope: ForceCraft server, client-facing behaviour, administration UI
 Non-goal: reproducing or linking vendor code or its on-disk database format.
 Compatibility target: `p4` wire protocol and command semantics only.
+
+## Status as of 2026-12-07
+
+Delivered:
+
+- Metadata scale M0–M7: normalized SQLite `metadata.db` in WAL mode, dirty-row
+  writes, group commit and the coalescing writer, CAS blobs, migration and
+  `admin verifymeta`, store-backed read/write paths, a bounded cache and
+  streaming listings with early `-m`. M8 is partial: the 1M and 10M runs, the
+  mixed 300-session load and the 64-client profile are recorded (EV-010 124,
+  133–135), but the client/server parity suite has not been rerun after the
+  store/lazy changes.
+- Durability: `FORCECRAFT_STRICT_WAL=1` commits each mutating command before
+  its release and surfaces commit failure (EV-010 608–609); submit and shelve
+  persist before the success message.
+- Large assets and quotas: 64 KiB streaming frames, spooled/resumable uploads,
+  lazy CAS hydration, archive hardlinks, and per-file, per-user and per-depot
+  quotas. See [`transfer-resume.md`](transfer-resume.md) and
+  [`server-quotas.md`](server-quotas.md).
+- Replication, 4/4 scoped items: read-only replica mode, signed replay-window
+  and idempotent snapshots, replica blob pull/push, and multi-GiB replica
+  transfers. Transparent in-server replication/lock forwarding remains
+  unimplemented. See [`server-replication.md`](server-replication.md).
+- Security/auth/TLS, 27/27 scoped items: LDAP simple bind, TOTP MFA, audit
+  shipping over TLS, quota edge cases, client-certificate map reload and
+  revocation, SIGTERM drain, login-backoff/admission diagnostics, mutual TLS
+  and the earlier ownership/path/frame/protection hardening. See
+  [`server-security.md`](server-security.md), [`server-ldap.md`](server-ldap.md),
+  [`server-mfa.md`](server-mfa.md) and
+  [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
+
+Remaining: M8 parity rerun; transparent replication forwarding; optional
+striped/row locking; a lazy-only body store/LRU; hosted search/review, DVCS
+clone/fetch/push and OS association packaging in the GUI; Windows live service
+smoke (#235) and macOS support. The scoped deliveries above are not a claim of
+complete product parity.
+
+The storage-v2 design and milestone checklists in §3–§7 are retained as the
+plan of record; §2 records the current implementation and marks the pre-store
+snapshot as historical.
 
 ---
 
@@ -39,58 +81,87 @@ Compatibility target: `p4` wire protocol and command semantics only.
 
 ---
 
-## 2. Current implementation snapshot
+## 2. Current implementation snapshot (2026-12-07)
 
-### Storage
-- One in-memory `State` guarded by `Arc<Mutex<State>>`.
-- Full-state snapshot to `state.json`; previous generation in
-  `state.json.prev`; MD5 sidecars; `fsync` + atomic rename; root `0700`,
-  files `0600`.
-- Revision bytes are embedded in the state snapshot (`Vec<u8>` inside JSON).
-- A current-content mirror is written under `root/archive/<depot path>`.
-- Graph repos use bare Git storage separately.
-- No WAL, no transactions beyond whole-snapshot replacement, no per-record
-  recovery, no functional indexes beyond in-memory `HashMap`s.
+### Metadata
+- SQLite `metadata.db` in WAL mode holds normalized files/revisions, changes,
+  change files, opened, have, labels/jobs/streams/depots and a generic specs
+  table; `State` retains specs/scalars/configuration and a bounded cache.
+- Mutations write through dirty-row tracking; a coalescing writer commits
+  shortly after each mutating command, and submit/shelve persist before the
+  success message. `admin verifymeta` checks the SQLite/JSON round-trip, and
+  `FORCECRAFT_METADATA_STRICT` fails closed on a corrupt or stale store.
+- Legacy `state.json` is importable and migratable; backup/restore bundles
+  carry `metadata.db`, the CAS blobs and manifests.
+- Full listings stream compact rows from an indexed query, apply `-m` during
+  iteration and avoid cloning whole records; the 1M/10M runs are recorded in
+  EV-010 124 and 134.
 
-### Concurrency
-- Every command takes the global state lock.
-- One connection is handled at a time per protocol command; long transfers and
-  submit validation can block unrelated administrative reads.
-- Saves happen at connection end; a kill between release and save can lose the
-  last command (observed during resolve testing).
+### Content and large assets
+- Revision, shelf and archive bodies live in the CAS store
+  `blobs/<aa>/<bb>/<sha256>`; metadata stores the content id and the
+  p4-visible MD5.
+- Uploads spool to resumable parts in 4 MiB chunks; downloads stream 64 KiB
+  frames. Bodies above 64 KiB stay lazy; archive mirroring hardlinks immutable
+  blobs. A 4.5 GiB submit/sync/print was verified at ~9 MiB server RSS.
+- Wire frames remain capped at 256 MiB; per-file, per-user and per-depot
+  64-bit quotas are enforced before mutation. Downloads restart from zero
+  because the reference push protocol has no range request; see
+  [`transfer-resume.md`](transfer-resume.md).
 
-### Large assets
-- Wire frame limit: `MAX_FRAME_SIZE = 256 MiB` (`Server/src/protocol.rs`).
-- Revision bodies live in the CAS blob store; metadata is in SQLite.
-- Uploads use 4 MiB client chunks and server-owned resumable spools; downloads
-  stream in 64 KiB frames but cannot resume because the reference push protocol
-  has no range request. See [`transfer-resume.md`](transfer-resume.md).
-- Revision bodies live in the CAS blob store; the remaining tens-of-GiB concern
-  is metadata/concurrency scale rather than transfer framing.
+### Concurrency and durability
+- `Arc<RwLock<State>>` with shared read guards and exclusive write guards;
+  guards are dropped before large I/O. 1,000 simultaneous connections (990
+  threads, 42–44 MiB RSS, zero errors, p99 < 0.4 ms) and a mixed half-read /
+  half-`user-add` 1,000-session storm (0 errors, p99 254 ms, 56 MiB) passed.
+- `FORCECRAFT_STRICT_WAL=1` commits each mutating command on the connection
+  thread before release and fails the command on a commit error; SIGKILL
+  immediately after a submit ACK preserved the revision (EV-010 608–609).
+  The default path uses the coalescing writer and a final connection-end save.
 
-### File types / locking
-- Base type + modifiers are stored per revision/open and reported by
-  `files`, `fstat`, `opened` and `filelog`.
-- Typemap is stored server-side and applied on add through
-  `typemap_lookup`; comments are preserved and ignored during matching.
-- `+l` is now enforced on **add**, **edit/open/delete**, and **reopen -t**:
-  opening sets an exclusive lock, a second client is refused with the
-  reference-style message, and removing `+l` releases the automatic lock.
+### Replication and security
+- Read-only replica mode rejects writes and lock decisions before any handler
+  and serves reads; replica pull/push verifies signed snapshots, a replay
+  window, idempotency and CAS blob transport. Four scoped replication items
+  are delivered; transparent in-server forwarding is still blocked on a
+  journal transport. See [`server-replication.md`](server-replication.md).
+- The scoped security/auth/TLS backlog is 27/27 delivered: LDAP simple bind,
+  TOTP MFA, audit shipping over TLS, quota edge cases, client-certificate map
+  reload and revocation, SIGTERM drain, backoff/admission diagnostics and the
+  earlier ownership/path/frame/protection hardening. See
+  [`server-security.md`](server-security.md), [`server-ldap.md`](server-ldap.md),
+  [`server-mfa.md`](server-mfa.md) and
+  [`server-quotas.md`](server-quotas.md).
+
+### File types / locking and typemap
+- Base type + modifiers are stored per revision/open and reported by `files`,
+  `fstat`, `opened` and `filelog`; the server-side typemap is applied on add
+  through `typemap_lookup`.
+- `+l` is enforced on **add**, **edit/open/delete**, **reopen -t**, **move**
+  and **integrate**: opening sets an exclusive lock, a second client is
+  refused with the reference-style message, and removing `+l` releases the
+  automatic lock.
 - `opened` marks `+l` files as `*exclusive*`; `fstat` exposes
   `ourLock`/`otherLock`.
-- Remaining gaps: `+l` on move/integrate paths, lock takeover/recovery,
-  replica semantics, and full type/modifier validation.
-- Per-file Change Filetype already exists in the GUI and feeds `reopen -t`.
+- `user-typemap -o/-i` and `dm-UpdateTypeMapSpec` implement the typemap,
+  including comments, first-match order, line-number validation and a bounded
+  audit history (`admin typemaphistory`). The GUI ships a full editor,
+  validation, effective-type preview and import/export.
+- Remaining gaps: lock takeover/recovery, replica lock semantics, full
+  type/modifier validation and the `text` vs `text+C` canonicalisation
+  question in §9. Per-file Change Filetype exists in the GUI and feeds
+  `reopen -t`.
 
-### Typemap
-- `user-typemap -o/-i` and `dm-UpdateTypeMapSpec` are implemented.
-- Matching supports `....ext`, `//depot/...`, `*`, comments and first-match
-  order.
-- Known divergence to verify: the reference may materialise a bare `text`
-  typemap entry as `text+C` (storage-compressed) on add; ForceCraft currently
-  stores `text` as-is.
-- There is no admin UI, validation feedback, effective-type preview, or
-  typemap audit history.
+### Historical pre-store snapshot (superseded; retained for context)
+
+Until the M2–M3 cutover, the server kept one in-memory `State` guarded by
+`Arc<Mutex<State>>`, snapshotted the full state to `state.json` (with
+`state.json.prev` and MD5 sidecars), embedded revision bytes as `Vec<u8>` in
+that JSON and wrote a current-content mirror under `root/archive/`. There was
+no WAL, no per-record recovery and no functional index beyond in-memory
+`HashMap`s; every command took the global lock, and a kill between release and
+save could lose the last command. That description is historical, not the
+current store.
 
 ---
 
@@ -265,7 +336,8 @@ Targets:
 - [x] Normalize `have`/`have_rev` into dirty-tracked SQLite rows.
 - [x] Normalize spec/admin maps/sets into a generic dirty-tracked `specs` table.
 - [x] `admin verifymeta` round-trip check and strict fail-closed startup mode.
-- [x] CAS blob store for revisions/shelves/archives; streaming transfers remain.
+- [x] CAS blob store for revisions/shelves/archives; streaming transfers
+      delivered.
 - [x] Blob garbage collection (reference-aware, grace period) and checkpoint `blobs.manifest`.
 - [x] Migration from legacy `state.json`, `admin verifymeta` round-trip check and strict fail-closed startup.
 - [x] Submit and shelve persist synchronously before the success message; SIGKILL/restart verification passes.
@@ -298,6 +370,18 @@ Targets:
 - [x] Read-only replica mode (`FORCECRAFT_REPLICA=1`): reads only, writes/locks rejected, no local open/lock records; broker routes write commands to the commit server. See [`server-replication.md`](server-replication.md).
 - [ ] Transparent in-server replication/lock forwarding (blocked on a replication transport; not implemented).
 
+### M8 — acceptance status (2026-12-07)
+
+M8 remains partial. The 1M and 10M store+lazy runs, the mixed 300-session load
+and the 64-client full profile are recorded (EV-010
+[124](gui-parity/evidence/EV-010/124-m7-1m.txt),
+[133](gui-parity/evidence/EV-010/133-mixed-300-load.txt),
+[134](gui-parity/evidence/EV-010/134-m8-10m.txt) and
+[135](gui-parity/evidence/EV-010/135-64-client-load.txt)); restart,
+backup/restore, quota and SIGKILL durability checks have evidence. The
+client/server parity suite has not been rerun after the store/lazy changes, so
+M8 is not complete.
+
 ---
 
 ### Security hardening
@@ -315,7 +399,7 @@ Targets:
 - [x] Optional mutual TLS with a client-certificate fingerprint→user map (fcc/GUI client certs supported).
 - [x] Local per-command JSON audit log (`FORCECRAFT_AUDIT_LOG`); external shipping is a collector concern.
 
-### Remaining after the hardening passes
+### Status after the hardening passes (2026-12-07)
 
 - [x] Proxy/broker connection caps (4,096 default) and a 64 MiB cache-object
       ceiling; TLS key permission warnings.
@@ -327,10 +411,19 @@ Targets:
       fallback only when a handler still holds the lock).
 - [x] Backup DB-reference verification with a Python fallback when `sqlite3` is
       absent; legacy unattributed opens normalized on load.
-- [ ] Language/charset localisation, OS file-association packaging, internal
-      file-on-file drag, full light/system theming, DVCS and external
-      search/review/admin/update services. These are parked product scope, not
+- [x] Full Light/Dark/system theming (P2-7 live-verified 2026-12-06); icon
+      scaling, font pickers and item-count toggles remain `[PENDING]`.
+- [x] Native read-only administration panel (P2-6); writes stay CLI-only.
+- [x] Update-check/analytics policy surface with disabled controls and visible
+      reasons (P2-10); a live update service, analytics and MOTD remain
+      `[PENDING]`.
+- [ ] Language/charset localisation (the language picker and per-connection
+      charset remain explicit limits), OS file-association packaging, internal
+      file-on-file drag, DVCS clone/fetch/push, hosted search/review and
+      external update services. These are parked product scope, not
       correctness gaps.
+- [ ] M8 parity rerun: 1M/10M runs and load profiles are recorded, but client
+      69/69 and server 81/81 have not been rerun after the store/lazy changes.
 - [ ] Transparent in-server replication/lock forwarding (blocked on a journal
       transport).
 - [ ] Further striped/row locking only if a persistent-session harness shows
@@ -338,8 +431,11 @@ Targets:
 - [ ] Lazy-only body store / LRU: bodies up to 64 KiB are still hydrated at
       startup, so a repository with millions of small files can consume
       gigabytes; the 1M empty-body test used 565 MiB of metadata alone.
-- [ ] Per-IP connection caps (the core/proxy/broker limits are global) and
-      audit-log rotation/shipping.
+- [x] Per-IP connection caps in the server/proxy/broker and audit-log
+      rotation/shipping (local rotation plus opt-in UDP/TCP/TLS shipping).
+- [ ] Windows live service smoke (#235) and macOS support; see
+      [`windows-service-smoke.md`](windows-service-smoke.md) and
+      [`os-integration.md`](os-integration.md).
 
 ## 8. Acceptance and performance evidence
 

@@ -1,11 +1,16 @@
 # Metadata scale architecture plan
 
-Status: `[PENDING]` long-running plan (weeks, multi-agent). Last updated
-2026-11-29.
+Status: `[FIXED]` M0–M7 delivered; M8 partial (10M accepted, parity rerun
+outstanding). Last updated 2026-12-07.
 
-## 1. Problem
+## 1. Problem (historical baseline, 2026-11-29)
 
-ForceCraft currently loads every file and revision row into memory at startup:
+This section records the pre-store state. M2–M7 replaced the whole-map load
+with the SQLite/WAL store, CAS bodies, indexed reads and streaming listings; it
+is retained as the motivation and baseline, not as the current behaviour.
+
+At the 2026-11-29 baseline, ForceCraft loaded every file and revision row into
+memory at startup:
 
 - `State.files` and each `FileRecord.revisions` are fully populated by
   `metadata::load`.
@@ -123,7 +128,7 @@ Critical path: M0 → M2 → M3/M4/M6 → M7 → M8. M1 and M5 can run beside M2
 their interfaces are stable. M3–M6 are the main parallel fan-out, but all share
 the store interface; the hotspot queue (section 6) keeps that file single-writer.
 
-### Status at 2026-12-04
+### Status at 2026-12-07
 
 | ID | Status | Evidence |
 |---|---|---|
@@ -149,7 +154,9 @@ The 64-client full profile was rerun on the default and store+lazy paths after
 M1-M7; see
 [`../gui-parity/evidence/EV-010/135-64-client-load.txt`](../gui-parity/evidence/EV-010/135-64-client-load.txt)
 and the [current baseline](../load-benchmarks.md#current-baseline-2026-12-04).
-The client/server parity suite was not rerun after the store/lazy changes.
+The server also ships the strict per-command WAL option
+(`FORCECRAFT_STRICT_WAL=1`), recorded in EV-010 608–609. The client/server
+parity suite was not rerun after the store/lazy changes, so M8 remains partial.
 
 Known follow-ups after M7:
 
