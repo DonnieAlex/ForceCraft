@@ -9,6 +9,10 @@ body:
         comments, linked issues and the ownership map before editing. Post
         CLAIM before starting and STATUS/READY at the milestones described in
         `docs/plans/parallel-work-methodology.md`.
+
+        Workers do not edit roadmap/status documents. Report a stale claim in
+        STATUS/READY; the main orchestrator batches roadmap refreshes after
+        every 10 completed jobs.
   - type: textarea
     id: goal
     attributes:

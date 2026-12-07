@@ -68,7 +68,12 @@ set, and must never be used as product features:
 5. **No vendor assets or copied UI text.** Names/labels/symbols are evidence
    only. See roadmap §12 and [`EVIDENCE.md`](EVIDENCE.md).
 6. **Docs ownership.** Subagents do not edit `docs/gui-parity/*`; they return a
-   handoff and the orchestrator updates status, evidence and counts.
+   handoff and the orchestrator updates status, evidence and counts. Roadmap and
+   status refreshes are batched: the orchestrator refreshes them in a separate
+   docs-only PR after every 10 completed jobs (issues closed as fixed) and
+   before the next batch is claimed, or before a release if one is near. A
+   subagent that finds a stale roadmap claim reports it in its handoff; it does
+   not correct the roadmap itself.
 7. **One integration lane.** The orchestrator integrates one workstream at a
    time (A → B → C or a dependency-driven order). Agents may work in parallel,
    but only one handoff is merged/built at a time.

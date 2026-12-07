@@ -37,6 +37,10 @@ Closes #
 ## Review checklist
 
 - [ ] Diff stays inside `owns`; no off-limits edits.
+- [ ] No roadmap/status document edits (`docs/plans/*`,
+      `docs/gui-parity-roadmap.md`, `docs/server-usability-roadmap.md`,
+      `docs/gui-parity/*`, `PARITY.md`). A stale claim is reported in `READY`
+      for the orchestrator's batched refresh.
 - [ ] No secrets, vendor code or copied assets.
 - [ ] Failure paths and compatibility considered.
 - [ ] Full gate recorded above.
