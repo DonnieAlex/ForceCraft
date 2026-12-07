@@ -5163,8 +5163,10 @@ fn trim_large_content(state: &mut State) {
     }
 }
 
-/// Load one body from its blob when it is small; otherwise keep it lazy and
-/// make sure size/digest metadata is present.
+/// Fill the size/digest metadata of a lazy body without loading it. The bytes
+/// stay in the content-addressed store and are read through the bounded content
+/// cache only when a command needs them; a legacy inline body keeps its bytes
+/// until the startup trim releases them.
 fn hydrate_entry(
     root: &str,
     content: &mut Vec<u8>,
@@ -25839,6 +25841,76 @@ mod storage_blob_tests {
     }
 
     #[test]
+    fn startup_load_keeps_distinct_small_bodies_lazy() {
+        let root = scratch("lazy-small-startup");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        let mut expected = Vec::new();
+        for index in 0..32u32 {
+            // Every record gets its own body so a re-introduced startup
+            // hydration is visible as retained bytes, not one shared cache hit.
+            let body = format!("small body {index}\n").repeat(256);
+            let content_id = write_blob(&root_s, body.as_bytes()).unwrap();
+            let digest = md5_hex(body.as_bytes());
+            let depot = format!("//depot/dir{}/file{index}.txt", index % 4);
+            state.files.insert(
+                depot.clone(),
+                FileRecord {
+                    head_rev: 1,
+                    head_type: "text".to_string(),
+                    content_id: content_id.clone(),
+                    content_size: body.len() as u64,
+                    content_digest: digest.clone(),
+                    revisions: vec![Revision {
+                        rev: 1,
+                        content_id,
+                        content_size: body.len() as u64,
+                        content_digest: digest,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            expected.push((depot, body));
+        }
+        metadata::save(&root_s, &mut state).unwrap();
+
+        // This is the flag-off startup shape: the whole file map is loaded.
+        let mut loaded = metadata::load(&root_s).expect("metadata store should load");
+        hydrate_blobs(&root_s, &mut loaded);
+
+        let mut retained = 0usize;
+        for (depot, _) in &expected {
+            let record = loaded.files.get(depot).expect("loaded record");
+            retained += record.content.len();
+            retained += record
+                .revisions
+                .iter()
+                .map(|revision| revision.content.len())
+                .sum::<usize>();
+        }
+        assert_eq!(retained, 0, "startup retained small-body bytes");
+
+        for (depot, body) in expected {
+            let record = loaded.files.get(&depot).expect("loaded record");
+            assert_eq!(
+                fstat_size_and_digest(record),
+                (body.len() as u64, md5_hex(body.as_bytes()))
+            );
+            let text = load_text_content(
+                &root_s,
+                &record.content,
+                record.content_size,
+                &record.content_id,
+                false,
+            )
+            .expect("lazy read should open the blob");
+            assert_eq!(text, body);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn store_blobs_fills_size_and_digest_from_content() {
         let root = scratch("store-meta");
         let root_s = root.to_string_lossy().into_owned();
@@ -28414,6 +28486,21 @@ mod content_cache_tests {
         assert!(c.get("a").is_none());
         assert!(c.get("b").is_some());
         assert!(c.get("c").is_some());
+    }
+
+    #[test]
+    fn cache_budget_bounds_many_distinct_small_bodies() {
+        // The default budget is 64 MiB; model it with 1 KiB bodies so the
+        // assertion is fast. A 64-entry budget must hold 64 KiB, not the
+        // 1,024 KiB the input would retain without eviction.
+        let mut c = cache(64 * 1024, 100_000, 4096);
+        for index in 0..1024 {
+            let body = vec![(index % 251) as u8; 1024];
+            c.put(&format!("id{index:04}"), &body);
+        }
+        assert_eq!(c.bytes, 64 * 1024);
+        assert_eq!(c.map.len(), 64);
+        assert!(c.bytes <= c.max_bytes);
     }
 }
 

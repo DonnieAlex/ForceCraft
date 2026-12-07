@@ -31,6 +31,7 @@ SERVER_BIN=${SERVER_BIN:-$REPO_ROOT/target/release/forcecraft}
 FCC=${FCC:-$REPO_ROOT/target/release/fcc}
 
 FILES=1000000
+BODY_BYTES=0
 PORT=""
 TIMEOUT=600
 KEEP=0
@@ -42,6 +43,8 @@ ForceCraft large-metadata acceptance harness.
 
 Options:
   --files N        synthetic file/revision rows to seed (default: 1000000)
+  --body-bytes N   give every synthetic row its own N-byte blob body
+                   (default: 0, clone the single seed body)
   --port PORT      TCP port for the server (default: a free loopback port)
   --timeout SECS   per-command timeout in seconds (default: 600)
   --root DIR       use DIR as the server root; it must be absent or empty
@@ -64,6 +67,7 @@ die() { log "acceptance-1m: error: $*"; exit 2; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --files) [[ $# -ge 2 ]] || die "--files needs a value"; FILES=$2; shift 2 ;;
+        --body-bytes) [[ $# -ge 2 ]] || die "--body-bytes needs a value"; BODY_BYTES=$2; shift 2 ;;
         --port) [[ $# -ge 2 ]] || die "--port needs a value"; PORT=$2; shift 2 ;;
         --timeout) [[ $# -ge 2 ]] || die "--timeout needs a value"; TIMEOUT=$2; shift 2 ;;
         --root) [[ $# -ge 2 ]] || die "--root needs a value"; EXPLICIT_ROOT=$2; shift 2 ;;
@@ -74,6 +78,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $FILES =~ ^[0-9]+$ ]] && (( FILES > 0 )) || die "--files must be a positive integer"
+[[ $BODY_BYTES =~ ^[0-9]+$ ]] || die "--body-bytes must be a non-negative integer"
+(( BODY_BYTES == 0 || BODY_BYTES <= 65536 )) || \
+    die "--body-bytes must be 0 or at most 65536 (the small-body threshold)"
 [[ $TIMEOUT =~ ^[0-9]+$ ]] && (( TIMEOUT > 0 )) || die "--timeout must be a positive integer"
 if [[ -n $PORT ]]; then
     [[ $PORT =~ ^[0-9]+$ ]] && (( PORT > 0 && PORT < 65536 )) || die "--port must be 1-65535"
@@ -264,8 +271,30 @@ import sqlite3
 import sys
 import time
 
-db_path, count_s, template = sys.argv[1], sys.argv[2], sys.argv[3]
+db_path, count_s, template, root, body_bytes_s = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+)
 count = int(count_s)
+body_bytes = int(body_bytes_s)
+
+if body_bytes:
+    import hashlib
+    import pathlib
+
+    blob_root = pathlib.Path(root) / "blobs"
+
+    def small_body(index):
+        seed = f"forcecraft small body {index}\n".encode()
+        return (seed * (body_bytes // len(seed) + 1))[:body_bytes]
+
+    def publish(index):
+        body = small_body(index)
+        content_id = hashlib.sha256(body).hexdigest()
+        path = blob_root / content_id[:2] / content_id[2:4] / content_id
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        return content_id, len(body), hashlib.md5(body).hexdigest().upper()
 
 conn = sqlite3.connect(db_path, timeout=60)
 conn.execute("PRAGMA journal_mode=WAL")
@@ -302,6 +331,14 @@ def clone(index):
     rb["rev"] = 1
     rb["action"] = "add"
     rb["change"] = 1
+    if body_bytes:
+        content_id, size, digest = publish(index)
+        fb["content_id"] = content_id
+        fb["content_size"] = size
+        fb["content_digest"] = digest
+        rb["content_id"] = content_id
+        rb["content_size"] = size
+        rb["content_digest"] = digest
     file_values = (
         depot,
         json.dumps(fb, separators=(",", ":")),
@@ -374,6 +411,7 @@ emit_summary() {
         printf '# server: %s\n' "$SERVER_BIN"
         printf '# client: %s\n' "$FCC"
         printf '# files: %s\n' "$FILES"
+        printf '# body_bytes: %s\n' "$BODY_BYTES"
         printf '# timeout_s: %s\n' "$TIMEOUT"
         echo
         echo "# TSV"
@@ -429,7 +467,7 @@ trap cleanup EXIT INT TERM
 # ---------------------------------------------------------------------------
 
 log "acceptance-1m: sandbox $SANDBOX"
-log "acceptance-1m: root $ROOT port $PORT files $FILES"
+log "acceptance-1m: root $ROOT port $PORT files $FILES body_bytes $BODY_BYTES"
 start_server "$ROOT" "$PORT" "$LOG_DIR/seed-server.log"
 if wait_ready "$PORT"; then
     add_metric "seed_startup_ms" "$READY_MS" "ms"
@@ -467,12 +505,13 @@ SEED_PY=$LOG_DIR/seed_metadata.py
 write_seed_script "$SEED_PY"
 t0=$(now_ns)
 timeout "$TIMEOUT" python3 "$SEED_PY" "$ROOT/metadata.db" "$FILES" "//depot/seed.txt" \
-    >"$LOG_DIR/seed.log" 2>&1
+    "$ROOT" "$BODY_BYTES" >"$LOG_DIR/seed.log" 2>&1
 seed_rc=$?
 t1=$(now_ns)
 SEED_MS=$(elapsed_ms "$t0" "$t1")
 if [[ $seed_rc -eq 0 ]]; then
     add_metric "seed_metadata_ms" "$SEED_MS" "ms"
+    add_metric "seed_body_bytes" "$BODY_BYTES" "bytes"
     log "acceptance-1m: $(tail -n 1 "$LOG_DIR/seed.log")"
 else
     fail "metadata seeding failed (rc=$seed_rc); see $LOG_DIR/seed.log"
@@ -492,6 +531,30 @@ if wait_ready "$PORT"; then
     log "acceptance-1m: startup ${READY_MS}ms rss $(mib "$rss") MiB hwm $(mib "$hwm") MiB"
 else
     fail "seeded server did not become ready within ${TIMEOUT}s"
+fi
+
+# When every synthetic row has its own body, prove a real read returns the
+# exact bytes rather than only checking listing metadata.
+if (( BODY_BYTES > 0 )); then
+    python3 - "$LOG_DIR/expected-body.bin" "$BODY_BYTES" <<'PY'
+import sys
+
+path, size = sys.argv[1], int(sys.argv[2])
+seed = b"forcecraft small body 0\n"
+body = (seed * (size // len(seed) + 1))[:size]
+with open(path, "wb") as handle:
+    handle.write(body)
+PY
+    run_measure "$LOG_DIR/body-print.out" "$FCC" print -q //depot/dir0/file0.bin
+    if [[ $CMD_RC -eq 0 ]] && cmp -s "$LOG_DIR/body-print.out" "$LOG_DIR/expected-body.bin"; then
+        add_metric "small_body_print_ok" "1" "bool"
+        add_metric "small_body_print_ms" "$CMD_MS" "ms"
+        add_metric "small_body_print_bytes" "$(wc -c < "$LOG_DIR/body-print.out" | tr -d ' ')" "bytes"
+        log "acceptance-1m: small-body print exact (${CMD_MS}ms, ${BODY_BYTES} bytes)"
+    else
+        add_metric "small_body_print_ok" "0" "bool"
+        fail "small-body print did not return the seeded bytes (rc=$CMD_RC)"
+    fi
 fi
 
 run_measure "$LOG_DIR/files-all.out" "$FCC" files //depot/...
