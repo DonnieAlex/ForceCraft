@@ -78,7 +78,7 @@ jobs:
           dnf install -y --setopt=install_weak_deps=False --nobest \
             ca-certificates git tar gzip xz \
             gcc gcc-c++ make pkgconf-pkg-config \
-            openssl-devel perl python3 findutils procps-ng
+            openssl-devel perl python3 findutils procps-ng diffutils
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Validate Linux installer syntax
@@ -112,7 +112,7 @@ jobs:
         run: |
           dnf install -y --setopt=install_weak_deps=False --nobest \
             ca-certificates git tar gzip xz \
-            gcc gcc-c++ make pkgconf-pkg-config perl python3 \
+            gcc gcc-c++ make pkgconf-pkg-config perl python3 diffutils \
             libX11-devel libXcursor-devel libXrandr-devel libXi-devel \
             libXinerama-devel libXext-devel libXrender-devel libxcb-devel \
             libxkbcommon-devel wayland-devel \
@@ -158,7 +158,7 @@ jobs:
         run: |
           dnf install -y --setopt=install_weak_deps=False --nobest \
             ca-certificates git tar gzip xz \
-            gcc gcc-c++ make pkgconf-pkg-config perl python3
+            gcc gcc-c++ make pkgconf-pkg-config perl python3 diffutils
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch locked dependencies
