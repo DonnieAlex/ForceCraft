@@ -1,0 +1,44 @@
+# Linux desktop registration dry run and generated entry
+
+## scripts/install-gui-desktop-linux.sh --dry-run
+install-gui-desktop-linux: binary=/home/alessio/OpenCodeProjects/p4d/fc-wt-459/target/debug/forcecraft-gui
+install-gui-desktop-linux: desktop=/tmp/opencode/fc-459-desktop/forcecraft-gui.desktop
+install-gui-desktop-linux: mime=text/plain;text/x-rust; default=1
++ mkdir -p /tmp/opencode/fc-459-desktop
++ write /tmp/opencode/fc-459-desktop/forcecraft-gui.desktop <<EOF
+    [Desktop Entry]
+    Type=Application
+    Version=1.0
+    Name=ForceCraft
+    GenericName=Version control client
+    Comment=Open a local file in the ForceCraft desktop client
+    Exec="/home/alessio/OpenCodeProjects/p4d/fc-wt-459/target/debug/forcecraft-gui" %f
+    Terminal=false
+    Categories=Development;
+    MimeType=text/plain;text/x-rust;
+    StartupNotify=true
+EOF
++ xdg-mime default forcecraft-gui.desktop text/plain
++ xdg-mime default forcecraft-gui.desktop text/x-rust
++ update-desktop-database /tmp/opencode/fc-459-desktop
+
+## installed entry (temporary directory)
+install-gui-desktop-linux: binary=/home/alessio/OpenCodeProjects/p4d/fc-wt-459/target/debug/forcecraft-gui
+install-gui-desktop-linux: desktop=/tmp/opencode/fc-459-desktop/forcecraft-gui.desktop
+install-gui-desktop-linux: mime=text/plain; default=0
+install-gui-desktop-linux: installed /tmp/opencode/fc-459-desktop/forcecraft-gui.desktop
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ForceCraft
+GenericName=Version control client
+Comment=Open a local file in the ForceCraft desktop client
+Exec="/home/alessio/OpenCodeProjects/p4d/fc-wt-459/target/debug/forcecraft-gui" %f
+Terminal=false
+Categories=Development;
+MimeType=text/plain;
+StartupNotify=true
+
+## uninstall
+install-gui-desktop-linux: removed /tmp/opencode/fc-459-desktop/forcecraft-gui.desktop
+entry removed

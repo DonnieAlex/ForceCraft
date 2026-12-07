@@ -1,0 +1,15 @@
+# Live launch-path selection record
+
+Command:
+scripts/gui-screenshot.sh --view files --launch '@WS@/src/hello.txt' --out /tmp/opencode/789-launch-path-files.png --gui ./target/debug/forcecraft-gui --server ./target/debug/forcecraft --fcc ./target/debug/fcc --keep
+
+Sandbox: /tmp/opencode/gui-screenshot.573zIK
+Workspace file: /tmp/opencode/gui-screenshot.573zIK/workspace/src/hello.txt
+
+Observed frame 789: address //depot/src/hello.txt, depot tree expanded to src/hello.txt, Files row selected, log lists the synced path.
+
+Ready marker:
+ready
+
+Seed read-back:
+//depot/src/hello.txt#2 - opened for edit

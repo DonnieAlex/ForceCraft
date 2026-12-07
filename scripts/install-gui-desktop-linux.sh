@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+#
+# Register the ForceCraft desktop client with a Linux desktop session.
+#
+# The server installer is deliberately server-only: it writes a systemd unit
+# and never touches a user's application menu. This script is the separate,
+# per-user desktop path. It writes one .desktop entry with a `MimeType` line and
+# a `%f` field code so a desktop launcher passes the chosen file to the client.
+#
+# It does not copy the binary, change the default handler unless --default is
+# given, and never runs as root. Linux x86_64 is the supported target; the
+# Windows and macOS paths are not covered by this script.
+#
+# Usage: scripts/install-gui-desktop-linux.sh [options]
+#
+# Run it as the same user who will use the desktop session.
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)
+REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)
+
+APP_NAME=forcecraft-gui
+DISPLAY_NAME=ForceCraft
+BIN=
+DESKTOP_DIR=
+MIME_LIST=text/plain
+MAKE_DEFAULT=0
+DRY_RUN=0
+UNINSTALL=0
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/install-gui-desktop-linux.sh [options]
+
+Install a per-user .desktop entry that opens local files in forcecraft-gui.
+The entry advertises a handler; it becomes the default only with --default.
+
+Options:
+  --bin PATH         forcecraft-gui binary
+                     (default: first of PATH, target/release, target/debug)
+  --desktop-dir DIR  application directory
+                     (default: $XDG_DATA_HOME/applications or
+                      $HOME/.local/share/applications)
+  --mime LIST        semicolon-separated MIME types (default: text/plain)
+  --default          also set the entry as the default handler for those types
+  --uninstall        remove the entry written by this script
+  --dry-run          print every action without writing or changing defaults
+  -h, --help         show this help
+
+Examples:
+  scripts/install-gui-desktop-linux.sh --dry-run
+  scripts/install-gui-desktop-linux.sh --bin /usr/local/bin/forcecraft-gui
+  scripts/install-gui-desktop-linux.sh --bin ./target/debug/forcecraft-gui \
+      --mime "text/plain;text/x-rust;"
+  scripts/install-gui-desktop-linux.sh --uninstall
+EOF
+}
+
+die() {
+    echo "install-gui-desktop-linux: $*" >&2
+    exit 1
+}
+
+run() {
+    if ((DRY_RUN)); then
+        printf '+'
+        printf ' %q' "$@"
+        printf '\n'
+    else
+        "$@"
+    fi
+}
+
+# Quote one Exec token so a path with spaces, quotes or shell punctuation is
+# still one desktop-entry argument. The `%f` field code is appended unquoted.
+quote_exec() {
+    local value=$1
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//\`/\\\`}
+    value=${value//\$/\\\$}
+    printf '"%s"' "$value"
+}
+
+normalize_mime() {
+    local raw=$1
+    local item
+    local out=
+    local IFS=';'
+    for item in $raw; do
+        item=$(printf '%s' "$item" | tr -d '[:space:]')
+        [[ -n $item ]] || continue
+        [[ $item =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*/[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]] \
+            || die "invalid MIME type: $item"
+        out+="${item};"
+    done
+    [[ -n $out ]] || die "--mime needs at least one type"
+    printf '%s' "$out"
+}
+
+while (($#)); do
+    case $1 in
+        --bin) [[ $# -ge 2 && -n $2 ]] || die "--bin needs a value"; BIN=$2; shift 2 ;;
+        --desktop-dir) [[ $# -ge 2 && -n $2 ]] || die "--desktop-dir needs a value"; DESKTOP_DIR=$2; shift 2 ;;
+        --mime) [[ $# -ge 2 && -n $2 ]] || die "--mime needs a value"; MIME_LIST=$2; shift 2 ;;
+        --default) MAKE_DEFAULT=1; shift ;;
+        --uninstall) UNINSTALL=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1 (try --help)" ;;
+    esac
+done
+
+if [[ -z $DESKTOP_DIR ]]; then
+    DESKTOP_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+fi
+DESKTOP_FILE=$DESKTOP_DIR/$APP_NAME.desktop
+MIME_LIST=$(normalize_mime "$MIME_LIST")
+
+if ((UNINSTALL)); then
+    if [[ -e $DESKTOP_FILE ]]; then
+        run rm -f -- "$DESKTOP_FILE"
+        echo "install-gui-desktop-linux: removed $DESKTOP_FILE"
+    else
+        echo "install-gui-desktop-linux: no entry at $DESKTOP_FILE"
+    fi
+    if ((!DRY_RUN)) && command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
+    fi
+    if ((MAKE_DEFAULT)); then
+        echo "install-gui-desktop-linux: --default is ignored with --uninstall" >&2
+    fi
+    exit 0
+fi
+
+if [[ -z $BIN ]]; then
+    if command -v "$APP_NAME" >/dev/null 2>&1; then
+        BIN=$(command -v "$APP_NAME")
+    elif [[ -x $REPO_ROOT/target/release/$APP_NAME ]]; then
+        BIN=$REPO_ROOT/target/release/$APP_NAME
+    elif [[ -x $REPO_ROOT/target/debug/$APP_NAME ]]; then
+        BIN=$REPO_ROOT/target/debug/$APP_NAME
+    else
+        die "forcecraft-gui not found in PATH or target/; pass --bin"
+    fi
+fi
+[[ -x $BIN ]] || die "not an executable: $BIN"
+BIN=$(cd -- "$(dirname -- "$BIN")" && pwd)/$(basename -- "$BIN")
+[[ $BIN != *$'\n'* && $BIN != *$'\r'* ]] || die "the binary path contains a line break"
+
+EXEC_QUOTED=$(quote_exec "$BIN")
+DESKTOP_CONTENT="[Desktop Entry]
+Type=Application
+Version=1.0
+Name=$DISPLAY_NAME
+GenericName=Version control client
+Comment=Open a local file in the ForceCraft desktop client
+Exec=$EXEC_QUOTED %f
+Terminal=false
+Categories=Development;
+MimeType=$MIME_LIST
+StartupNotify=true"
+
+echo "install-gui-desktop-linux: binary=$BIN"
+echo "install-gui-desktop-linux: desktop=$DESKTOP_FILE"
+echo "install-gui-desktop-linux: mime=$MIME_LIST default=$MAKE_DEFAULT"
+
+if ((DRY_RUN)); then
+    echo "+ mkdir -p $(printf '%q' "$DESKTOP_DIR")"
+    echo "+ write $(printf '%q' "$DESKTOP_FILE") <<EOF"
+    printf '%s\n' "$DESKTOP_CONTENT" | sed 's/^/    /'
+    echo "EOF"
+    if ((MAKE_DEFAULT)); then
+        IFS=';' read -r -a types <<<"$MIME_LIST"
+        for type in "${types[@]}"; do
+            [[ -n $type ]] || continue
+            echo "+ xdg-mime default $APP_NAME.desktop $type"
+        done
+    fi
+    command -v update-desktop-database >/dev/null 2>&1 \
+        && echo "+ update-desktop-database $(printf '%q' "$DESKTOP_DIR")"
+    exit 0
+fi
+
+mkdir -p -- "$DESKTOP_DIR"
+printf '%s\n' "$DESKTOP_CONTENT" >"$DESKTOP_FILE"
+chmod 0644 "$DESKTOP_FILE"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 \
+        || echo "install-gui-desktop-linux: warning: update-desktop-database failed" >&2
+fi
+
+if ((MAKE_DEFAULT)); then
+    command -v xdg-mime >/dev/null 2>&1 \
+        || die "xdg-mime not found; the entry is installed but was not made default"
+    IFS=';' read -r -a types <<<"$MIME_LIST"
+    for type in "${types[@]}"; do
+        [[ -n $type ]] || continue
+        xdg-mime default "$APP_NAME.desktop" "$type"
+    done
+fi
+
+echo "install-gui-desktop-linux: installed $DESKTOP_FILE"

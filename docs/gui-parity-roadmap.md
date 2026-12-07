@@ -37,8 +37,10 @@ Remaining partial or unsupported work:
 - P2-5: the repo spec/list/read subset and explicit unsupported messages are
   live-verified; clone, fetch and push remain unsupported because the core has
   no DVCS transfer commands (#288/#303).
-- P2-12: Open With, single-instance focus and local file drop work; OS file
-  association registration and packaging are not implemented
+- P2-12: Open With, single-instance focus, local file drop and launch-path
+  forwarding work; the per-user Linux `.desktop` registration script is
+  implemented, while shipping it (or a package hook) in the release tarball,
+  the Windows association fragment and the macOS document type remain open
   ([`os-integration.md`](os-integration.md)).
 - Smaller residuals: P0-5 global shelf, P0-10 sync/submit cancellation and
   P0-14 optional columns; P1-3 syntax highlighting/audio-video, P1-7 charset,

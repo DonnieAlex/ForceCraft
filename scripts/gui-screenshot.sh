@@ -43,6 +43,7 @@ OUT_DIR=""
 START_NUMBER=1
 FORMAT=""
 SELECT_PATH=""
+LAUNCH_PATH=""
 FIND_PATTERN=""
 FIND_SCOPE=""
 DELAY=240
@@ -98,6 +99,7 @@ Options:
   --start-number N  first number for --out-dir (default: 1)
   --format FMT      ppm or png (default: from --out suffix, else ppm)
   --select PATH     depot or workspace path for selection-driven views
+  --launch PATH     pass a real argv launch path to the GUI (desktop-entry path)
   --find PATTERN    pattern for the find view
   --find-scope S    optional Find File scope
   --size WxH        GUI window size (default: 1600x1000)
@@ -163,6 +165,8 @@ while (( $# > 0 )); do
         --format=*) FORMAT=${1#*=}; shift ;;
         --select) need_value "$1" "${2:-}"; SELECT_PATH=$2; shift 2 ;;
         --select=*) SELECT_PATH=${1#*=}; shift ;;
+        --launch) need_value "$1" "${2:-}"; LAUNCH_PATH=$2; shift 2 ;;
+        --launch=*) LAUNCH_PATH=${1#*=}; shift ;;
         --find) need_value "$1" "${2:-}"; FIND_PATTERN=$2; shift 2 ;;
         --find=*) FIND_PATTERN=${1#*=}; shift ;;
         --find-scope) need_value "$1" "${2:-}"; FIND_SCOPE=$2; shift 2 ;;
@@ -427,6 +431,11 @@ SANDBOX=$(mktemp -d "$TMP_PARENT/gui-screenshot.XXXXXX") ||
     die "could not create a temporary sandbox"
 SRV_ROOT=$SANDBOX/server-root
 WS=$SANDBOX/workspace
+if [[ -n $LAUNCH_PATH ]]; then
+    # Let a caller name a file in the seeded workspace without knowing the
+    # temporary sandbox path in advance.
+    LAUNCH_PATH=${LAUNCH_PATH//@WS@/$WS}
+fi
 HOME_DIR=$SANDBOX/home
 TMP_DIR=$SANDBOX/tmp
 SERVER_LOG=$SANDBOX/server.log
@@ -716,8 +725,10 @@ capture_view() {
 
     write_settings "$settings"
     : >"$log"
+    local -a gui_args=()
+    [[ -n $LAUNCH_PATH ]] && gui_args+=("$LAUNCH_PATH")
     "${env_cmd[@]}" "${env_vars[@]}" timeout --kill-after=3 "$RUN_TIMEOUT" \
-        "$GUI_BIN" >"$log" 2>&1 &
+        "$GUI_BIN" "${gui_args[@]}" >"$log" 2>&1 &
     GUI_PID=$!
 
     local waited=0

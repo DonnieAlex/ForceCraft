@@ -16,9 +16,10 @@ This guide takes a clean server host to a ForceCraft server that is:
 | Windows x86_64 | **Build groundwork only.** The PowerShell installer and service code exist in the tree, but no Windows release archive is published, the installer is not in the release tarball, and no CI job builds or runs it. Do not treat a Windows install as supported. |
 | macOS | **Not supported.** There is no build, package, installer or service integration. |
 
-The desktop client follows the same boundary. Its file associations, Open With
-and single-instance behaviour are documented in
-[`docs/os-integration.md`](../docs/os-integration.md).
+The desktop client follows the same boundary. Its launch paths, per-user Linux
+desktop registration, Open With and single-instance behaviour are documented in
+[`docs/os-integration.md`](../docs/os-integration.md). The server installer
+remains server-only and does not write a desktop entry.
 
 ## Automated installation
 

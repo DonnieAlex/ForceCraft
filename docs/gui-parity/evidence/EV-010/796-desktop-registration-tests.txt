@@ -1,0 +1,19 @@
+# Desktop registration script checks
+
+## bash scripts/tests/test-install-gui-desktop.sh
+ok - dry run writes no desktop entry
+ok - dry run quotes the binary
+ok - dry run lists both MIME types
+ok - dry run shows the default action
+ok - install writes the desktop entry
+ok - entry passes one file
+ok - entry advertises text/plain
+ok - entry is an application
+ok - entry has no terminal
+ok - invalid MIME is refused
+ok - invalid MIME names the value
+ok - a missing binary is refused
+ok - uninstall removes the desktop entry
+ok - uninstall names the removed path
+
+14 passed, 0 failed
