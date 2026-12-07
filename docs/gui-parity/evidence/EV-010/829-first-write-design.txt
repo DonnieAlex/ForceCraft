@@ -1,0 +1,51 @@
+First-write memory design (issue #454)
+Date: 2026-12-07
+Branch: issue/454-first-mutation
+Base: efd7e66 (origin/master)
+
+Problem
+-------
+A flag-on load (`FORCECRAFT_METADATA_STORE=1`) starts with an empty,
+deferred file map and answers reads from `metadata.db`. Before this change the
+command boundary materialized the whole file map before any non-read-only
+command, so the first `add`, `edit`, `submit` or `shelve` restored the full
+1M-row map. At 1M rows that is about 1.3 GiB even though the command touches a
+handful of paths.
+
+Change
+------
+The command boundary now calls `prepare_write_files` instead of
+`ensure_snapshot_files`. The helper:
+
+1. Returns immediately when the map is already loaded, or when the store flag
+   is off, so the historical snapshot path is unchanged.
+2. Materializes the full map only for commands whose handler iterates the
+   repository (sync/update, archive, depot/stream/label administration) or when
+   the store is missing or cannot be read.
+3. For the open/submit/shelve write family, reads only the depots the command
+   can touch:
+   - the current client's open files,
+   - the client's unresolved records (depot and source depot),
+   - the shelved rows of the change named by `unshelve`,
+   - positional path arguments, normalized with the same `depot_for` the
+     handler uses.
+4. Inserts those rows with `insert_untracked`, so priming is a cache fill and
+   the next save still writes only dirty rows.
+
+Safety
+------
+- A row already in memory wins, and a pending removal is never resurrected.
+- `ensure_snapshot_files` and the named-snapshot path merge into a primed map
+  instead of replacing it, so a later whole-map command or checkpoint cannot
+  drop primed dirty rows.
+- The per-path history helper (`ensure_history_for_write`) still runs before a
+  submit rewrites a record, so revision rows are complete before the dirty
+  write.
+- Lock, order, dirty-row, group-commit and release durability are unchanged.
+- On-disk schema and wire frames are unchanged; the store remains opt-in.
+
+Scope limits
+------------
+- Sync/update and repository administration keep the full-map fallback because
+  their handlers enumerate every row; those are separate read-migration work.
+- This record covers the write family, not a redesign of the store schema.

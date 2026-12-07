@@ -35,6 +35,7 @@ BODY_BYTES=0
 PORT=""
 TIMEOUT=600
 KEEP=0
+FIRST_WRITE=0
 EXPLICIT_ROOT=""
 
 usage() {
@@ -49,6 +50,8 @@ Options:
   --timeout SECS   per-command timeout in seconds (default: 600)
   --root DIR       use DIR as the server root; it must be absent or empty
                    (default: a fresh directory under a mktemp sandbox)
+  --first-write    add and submit one file after the seeded reads and record
+                   the server RSS/HWM before and after the first mutation
   --keep           keep the sandbox, logs and summary after the run
   -h, --help       show this help and exit
 
@@ -71,6 +74,7 @@ while [[ $# -gt 0 ]]; do
         --port) [[ $# -ge 2 ]] || die "--port needs a value"; PORT=$2; shift 2 ;;
         --timeout) [[ $# -ge 2 ]] || die "--timeout needs a value"; TIMEOUT=$2; shift 2 ;;
         --root) [[ $# -ge 2 ]] || die "--root needs a value"; EXPLICIT_ROOT=$2; shift 2 ;;
+        --first-write) FIRST_WRITE=1; shift ;;
         --keep) KEEP=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (try --help)" ;;
@@ -412,6 +416,7 @@ emit_summary() {
         printf '# client: %s\n' "$FCC"
         printf '# files: %s\n' "$FILES"
         printf '# body_bytes: %s\n' "$BODY_BYTES"
+        printf '# first_write: %s\n' "$FIRST_WRITE"
         printf '# timeout_s: %s\n' "$TIMEOUT"
         echo
         echo "# TSV"
@@ -616,6 +621,50 @@ if (( FSTAT_OK > 0 )); then
 fi
 log "acceptance-1m: fstat $FSTAT_OK/$FSTAT_COUNT total ${FSTAT_TOTAL}ms"
 
+# First mutating command at this row count: add + submit must stay on the
+# store/dirty-row path. The before/after branch comparison is meaningful only
+# with FORCECRAFT_METADATA_STORE=1; the flag-off path already holds the map.
+if (( FIRST_WRITE )); then
+    printf 'forcecraft first write\n' > "$WS/first-write.txt"
+    pre_rss=$(proc_kb "$SERVER_PID" VmRSS)
+    pre_hwm=$(proc_kb "$SERVER_PID" VmHWM)
+    add_metric "first_write_pre_rss_mib" "$(mib "$pre_rss")" "MiB"
+    add_metric "first_write_pre_hwm_mib" "$(mib "$pre_hwm")" "MiB"
+
+    run_measure "$LOG_DIR/first-write-add.out" "$FCC" add first-write.txt
+    if [[ $CMD_RC -eq 0 ]]; then
+        add_metric "first_write_add_ms" "$CMD_MS" "ms"
+        add_hwm=$(mib "$(proc_kb "$SERVER_PID" VmHWM)")
+        add_rss=$(mib "$(proc_kb "$SERVER_PID" VmRSS)")
+        add_metric "first_write_add_rss_mib" "$add_rss" "MiB"
+        add_metric "first_write_add_hwm_mib" "$add_hwm" "MiB"
+        log "acceptance-1m: first add ${CMD_MS}ms rss=${add_rss} MiB hwm=${add_hwm} MiB"
+    else
+        fail "first-write add failed (rc=$CMD_RC)"
+    fi
+
+    run_measure "$LOG_DIR/first-write-submit.out" "$FCC" submit -d "first write"
+    if [[ $CMD_RC -eq 0 ]]; then
+        add_metric "first_write_submit_ms" "$CMD_MS" "ms"
+        submit_hwm=$(mib "$(proc_kb "$SERVER_PID" VmHWM)")
+        submit_rss=$(mib "$(proc_kb "$SERVER_PID" VmRSS)")
+        add_metric "first_write_submit_rss_mib" "$submit_rss" "MiB"
+        add_metric "first_write_submit_hwm_mib" "$submit_hwm" "MiB"
+        log "acceptance-1m: first submit ${CMD_MS}ms rss=${submit_rss} MiB hwm=${submit_hwm} MiB"
+    else
+        fail "first-write submit failed (rc=$CMD_RC)"
+    fi
+
+    run_measure "$LOG_DIR/first-write-files.out" "$FCC" files //depot/first-write.txt
+    first_write_lines=$(line_count "$LOG_DIR/first-write-files.out")
+    if [[ $CMD_RC -eq 0 && $first_write_lines -eq 1 ]]; then
+        add_metric "first_write_files_ok" "1" "bool"
+    else
+        add_metric "first_write_files_ok" "0" "bool"
+        fail "first-write files check returned $first_write_lines line(s) (rc=$CMD_RC)"
+    fi
+fi
+
 # Restart again and record the memory cost of the same store.
 stop_server
 start_server "$ROOT" "$PORT" "$LOG_DIR/restart-server.log"
@@ -626,6 +675,24 @@ if wait_ready "$PORT"; then
     add_metric "restart_rss_mib" "$(mib "$rss")" "MiB"
     add_metric "restart_hwm_mib" "$(mib "$hwm")" "MiB"
     log "acceptance-1m: restart ${READY_MS}ms rss $(mib "$rss") MiB hwm $(mib "$hwm") MiB"
+    if (( FIRST_WRITE )); then
+        run_measure "$LOG_DIR/first-write-restart-files.out" "$FCC" files //depot/first-write.txt
+        restart_lines=$(line_count "$LOG_DIR/first-write-restart-files.out")
+        run_measure "$LOG_DIR/first-write-restart-print.out" "$FCC" print -q //depot/first-write.txt
+        if [[ $CMD_RC -eq 0 ]] && \
+            cmp -s "$LOG_DIR/first-write-restart-print.out" "$WS/first-write.txt"; then
+            add_metric "first_write_restart_print_ok" "1" "bool"
+            add_metric "first_write_restart_print_ms" "$CMD_MS" "ms"
+            log "acceptance-1m: first-write restart durable (${restart_lines} row, print exact)"
+        else
+            add_metric "first_write_restart_print_ok" "0" "bool"
+            fail "first-write restart did not return the submitted bytes"
+        fi
+        # The print command above is the second measured command; the files
+        # check ran first and must have reported exactly one row.
+        [[ $restart_lines -eq 1 ]] || \
+            fail "first-write restart listed $restart_lines row(s), expected 1"
+    fi
 else
     fail "restarted server did not become ready within ${TIMEOUT}s"
 fi

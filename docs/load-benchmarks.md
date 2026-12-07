@@ -449,6 +449,57 @@ inputs; print pays a second ordered scan when it must report denied paths
 before content; labels keep their bounded resolver; store+lazy remains opt-in;
 the measurement is a synthetic single-host store without per-row bodies.
 
+## First write — 1,000,001 files (2026-12-07, issue #454)
+
+The store-backed open/submit/shelve family no longer materializes the deferred
+file map. A write primes only the current client's open files, its unresolved
+records, the shelved rows named by unshelve, and the command's path arguments.
+The rows are inserted untracked, so the save remains proportional to the dirty
+set. Sync/update and repository administration keep the full-map fallback
+because their handlers enumerate every file.
+
+The run used the kept 1,000,001-row seed path from the #452/#453 work with
+`FORCECRAFT_METADATA_STORE=1` and `FORCECRAFT_METADATA_LAZY_REVISIONS=1`. The
+extended `scripts/acceptance-1m.sh --first-write` seeds the rows, runs the
+existing read checks, creates one local file, runs `fcc add` and `fcc submit`,
+records `VmRSS` and `VmHWM` from `/proc/<pid>/status`, then restarts, lists the
+new path and compares `print -q` with the source bytes. The before binary was
+the branch base efd7e66 (`6ce4fe31...`); the after binary was this issue branch
+(`7951bd28...`).
+
+| Measurement | Before | After |
+|---|---:|---:|
+| Pre-write RSS / HWM | 8.3 / 8.6 MiB | 8.4 / 9.2 MiB |
+| First `add` time | 3,647 ms | 14 ms |
+| First `add` RSS / HWM | 1,330.8 / 1,330.8 MiB | 8.6 / 9.2 MiB |
+| First `submit` time | 20 ms | 13 ms |
+| First `submit` RSS / HWM | 1,331.0 / 1,331.0 MiB | 8.7 / 9.2 MiB |
+| Restart | 429 ms · 7.7 MiB | 404 ms · 8.1 MiB |
+| Restart byte-exact print | 18 ms | 18 ms |
+
+The after HWM is the 9.2 MiB already reached by the full listing earlier in the
+same run, so the write adds no measurable map retention. Both runs listed
+1,000,001 rows and passed backup/restore. The first-write failure path is
+covered separately: sync/update and repository administration still take the
+full snapshot, and a missing or unreadable store still falls back to the loaded
+snapshot. Records:
+[`832`](gui-parity/evidence/EV-010/832-first-write-1m-before.txt),
+[`833`](gui-parity/evidence/EV-010/833-first-write-1m-after.txt),
+[`834`](gui-parity/evidence/EV-010/834-first-write-memory-summary.txt) and
+[`835`](gui-parity/evidence/EV-010/835-first-write-restart-durability.txt).
+
+Reproduce (set `SERVER_BIN`/`FCC` to the before and after binaries):
+
+```sh
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  TMPDIR=/tmp/opencode \
+  SERVER_BIN=<after>/forcecraft FCC=<after>/fcc \
+  scripts/acceptance-1m.sh --files 1000000 --timeout 1800 --first-write
+```
+
+Residual: the measurement is a synthetic single-host store with no per-row
+bodies, and store+lazy remains opt-in.
+
 ## Group-commit write path (2026-11-29, metadata flags off, commit `93b2188`)
 
 `FORCECRAFT_GROUP_COMMIT_MS` (default 2 ms, 0 disables the artificial window)

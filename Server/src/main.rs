@@ -373,10 +373,15 @@ fn store_prefix_files(root: &str, prefix: &str) -> Option<Vec<(String, FileRecor
 /// this, so the normal startup and targeted-read memory stays bounded. The
 /// fallback is deliberately behind `FORCECRAFT_METADATA_STORE`: with the flag
 /// off the map is already loaded and this is a no-op.
+///
+/// A targeted write may already have primed a handful of records from the
+/// store. The full load merges into that partial map instead of replacing it,
+/// so primed dirty/removed keys survive a later whole-map command on the same
+/// connection.
 fn ensure_snapshot_files(state: &Arc<RwLock<State>>, root: &str) {
     let needed = {
         let st = state.read_ok();
-        !st.files_loaded && st.files.is_empty()
+        !st.files_loaded
     };
     if !needed || !metadata_store_reads() {
         return;
@@ -385,7 +390,13 @@ fn ensure_snapshot_files(state: &Arc<RwLock<State>>, root: &str) {
         Ok(files) => {
             let mut st = state.write_ok();
             if !st.files_loaded {
-                st.files = DirtyMap::from_inner(files);
+                let removed = st.files.removed_keys().clone();
+                for (depot, record) in files {
+                    if removed.contains(&depot) || st.files.contains_key(&depot) {
+                        continue;
+                    }
+                    st.files.insert_untracked(depot, record);
+                }
                 st.files_loaded = true;
                 println!(
                     "forcecraft: metadata snapshot fallback loaded files={}",
@@ -396,6 +407,152 @@ fn ensure_snapshot_files(state: &Arc<RwLock<State>>, root: &str) {
         Err(error) => {
             eprintln!("forcecraft: metadata snapshot fallback could not load files: {error}")
         }
+    }
+}
+
+/// First-write commands that only inspect the paths they touch. Everything else
+/// (sync, archive, depot/stream/label administration) keeps the full-map
+/// fallback because its handler iterates the whole repository.
+fn mutation_primes_targeted_files(func: &str) -> bool {
+    matches!(
+        func,
+        "user-add"
+            | "user-edit"
+            | "user-open"
+            | "user-delete"
+            | "user-move"
+            | "user-rename"
+            | "user-revert"
+            | "user-submit"
+            | "user-reopen"
+            | "user-flush"
+            | "user-merge"
+            | "user-shelve"
+            | "user-unshelve"
+            | "user-lock"
+            | "user-unlock"
+            | "user-resolve"
+            | "user-resolved"
+            | "user-resolve2"
+            | "user-integrate"
+            | "user-copy"
+            | "dm-LbrOpen"
+            | "dm-ShelveOpen"
+            | "lbr-WriteFile"
+            | "dm-SubmitFile"
+            | "dm-CommitSubmit"
+            | "dm-AbortCommand"
+            | "lbr-ForsakeFile"
+            | "dm-ForsakeFile"
+            | "dm-ReleaseFile"
+            | "dm-TookFile"
+            | "dm-IntegFile"
+            | "dm-IntegFileFailed"
+            | "dm-UnshelveFile"
+            | "dm-UnshelveFileFailed"
+    )
+}
+
+/// Read a bounded set of records from the store into the still-deferred map.
+///
+/// The rows are inserted untracked: priming is a cache fill, not a mutation,
+/// so a later save must not rewrite them. A row already present in memory wins,
+/// as does a pending removal. Returns false when the store could not be read,
+/// which lets the caller use the full snapshot fallback.
+fn load_deferred_files(state: &Arc<RwLock<State>>, root: &str, depots: &[String]) -> bool {
+    if depots.is_empty() {
+        return true;
+    }
+    let store = match metadata::MetadataStore::open(root) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("forcecraft: cannot open metadata store for a write: {error}");
+            return false;
+        }
+    };
+    let mut st = state.write_ok();
+    if st.files_loaded {
+        return true;
+    }
+    for depot in depots {
+        if st.files.contains_key(depot) || st.files.removed_keys().contains(depot) {
+            continue;
+        }
+        match store.file(depot) {
+            Ok(Some(record)) => {
+                st.files.insert_untracked(depot.clone(), record);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("forcecraft: cannot load metadata for {depot}: {error}");
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Prepare the deferred file map before a mutating command.
+///
+/// The first write must not clone the whole repository. For the open/submit/
+/// shelve family it loads only the depots the command can touch: the client's
+/// open files, its unresolved conflicts, any shelved files named by an
+/// unshelve, and the command's path arguments. A command whose handler walks
+/// every file, a missing store, or a failed store read still uses the existing
+/// full snapshot fallback.
+fn prepare_write_files(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    func: &str,
+    msg: &Message,
+    cwd: &str,
+    client: &str,
+) {
+    let deferred = {
+        let st = state.read_ok();
+        !st.files_loaded
+    };
+    if !deferred || !metadata_store_reads() {
+        return;
+    }
+    if !mutation_primes_targeted_files(func) || !metadata::exists(root) {
+        ensure_snapshot_files(state, root);
+        return;
+    }
+    let mut depots: Vec<String> = Vec::new();
+    {
+        let st = state.read_ok();
+        for opened in st.opened.values() {
+            if opened.client.is_empty() || opened.client == client {
+                depots.push(opened.depot_file.clone());
+            }
+        }
+        for record in st.resolves.values() {
+            if record.client.is_empty() || record.client == client {
+                depots.push(record.depot.clone());
+                if !record.source_depot.is_empty() {
+                    depots.push(record.source_depot.clone());
+                }
+            }
+        }
+        if func == "user-unshelve" {
+            for change in st.changes.values() {
+                depots.extend(change.shelved.iter().map(|file| file.depot_file.clone()));
+            }
+        }
+    }
+    for arg in msg.args() {
+        let arg = String::from_utf8_lossy(arg).into_owned();
+        if arg.is_empty() || arg.starts_with('-') || arg.starts_with('@') {
+            continue;
+        }
+        let (path, _) = split_rev(&arg);
+        depots.push(depot_for(cwd, path));
+    }
+    depots.sort();
+    depots.dedup();
+    if !load_deferred_files(state, root, &depots) {
+        ensure_snapshot_files(state, root);
     }
 }
 
@@ -5868,8 +6025,17 @@ fn persist_locked(root: &str, name: &str, state: &mut State) -> std::io::Result<
         // Named snapshots serialize the full record, including `revisions`.
         // A deferred flag-on map and lazy heads must come back from metadata.db
         // first or the snapshot would silently drop files or their history.
+        // Merge into any records a write already primed (and keep pending
+        // removals) instead of replacing the in-memory map.
         if !state.files_loaded {
-            state.files = DirtyMap::from_inner(metadata::load_files(root)?);
+            let files = metadata::load_files(root)?;
+            let removed = state.files.removed_keys().clone();
+            for (depot, record) in files {
+                if removed.contains(&depot) || state.files.contains_key(&depot) {
+                    continue;
+                }
+                state.files.insert_untracked(depot, record);
+            }
             state.files_loaded = true;
         }
         metadata::hydrate_all_histories(state, root)?;
@@ -7701,18 +7867,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
         let read_only = message_is_read_only(&msg);
         // A flag-on load defers the file/revision map. Read-only commands use
         // the store, and their unmatched patterns call the explicit fallback.
-        // A mutation can inspect or iterate the whole map (add-over-existing,
-        // archive, sync, depot delete), so materialize it once before the
-        // first mutating command. That is the documented residual; the flag-off
-        // path already holds the full map and this is a no-op.
+        // The open/submit/shelve write family primes only the depots it can
+        // touch, so the first mutation never clones the whole repository.
+        // Handlers that iterate every file (sync, archive, depot/stream admin),
+        // a missing store and a failed store read keep the full fallback.
         if !read_only
-            && metadata_store_reads()
             && !matches!(
                 fname.as_str(),
                 "user-login" | "user-logout" | "dm-Login" | "dm-Mfa" | "user-passwd"
             )
         {
-            ensure_snapshot_files(state, root);
+            prepare_write_files(state, root, &fname, &msg, &cwd, &client);
         }
         // Authentication handshakes are local to the replica and do not change
         // depot content or locks, so they remain available in replica mode.
@@ -32256,7 +32421,7 @@ mod metadata_read_tests {
     use super::*;
 
     /// Serialize tests that flip the process-wide metadata flag.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -32448,7 +32613,7 @@ mod metadata_read_tests {
             }
         }
 
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         let _guard = FlagGuard(previous);
 
@@ -32762,7 +32927,7 @@ mod metadata_read_tests {
 
         // The flag defaults to off and only its explicit truthy values enable
         // the store read paths.
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         std::env::remove_var("FORCECRAFT_METADATA_STORE");
         assert!(!metadata_store_reads());
@@ -32865,7 +33030,7 @@ mod metadata_read_tests {
 
     #[test]
     fn wildcard_and_bare_basename_listings_stream_without_materializing() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
         let mut state = populated_state();
@@ -32937,7 +33102,7 @@ mod metadata_read_tests {
 
     #[test]
     fn listing_max_stops_the_store_query_early() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         let mut state = default_state();
         for index in 0..2000u32 {
@@ -32975,7 +33140,7 @@ mod metadata_read_tests {
 
     #[test]
     fn listing_ordering_access_and_exclude_deleted_are_unchanged() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         let mut state = default_state();
         state.files.insert(
@@ -33031,7 +33196,7 @@ mod metadata_read_tests {
 
     #[test]
     fn large_listing_does_not_retain_or_hydrate_histories() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         let mut state = default_state();
         for index in 0..1500u32 {
@@ -33081,7 +33246,7 @@ mod metadata_read_tests {
 
     #[test]
     fn large_print_grep_and_sizes_keep_the_deferred_map_empty() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         let root = scratch("stream-large");
         let root_s = root.to_string_lossy().into_owned();
@@ -33238,7 +33403,7 @@ mod metadata_read_tests {
 
     #[test]
     fn interrupted_response_stops_streaming_commands() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         let root = scratch("stream-interrupted");
         let root_s = root.to_string_lossy().into_owned();
@@ -33296,7 +33461,7 @@ mod metadata_read_tests {
 
     #[test]
     fn streamed_print_grep_and_sizes_match_snapshot_output() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         let (root, root_s, mut state) = versioned_state("stream-parity");
         state.protects =
@@ -33382,7 +33547,7 @@ mod metadata_read_tests {
 
     #[test]
     fn flag_on_load_defers_files_and_falls_back_safely() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
         let mut state = populated_state();
@@ -33446,6 +33611,7 @@ mod metadata_read_tests {
 #[cfg(test)]
 mod lazy_write_tests {
     use super::*;
+    use crate::metadata_read_tests::ENV_LOCK;
     use std::io::Cursor;
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -33683,7 +33849,372 @@ mod lazy_write_tests {
     }
 
     #[test]
+    fn first_add_and_submit_keep_the_deferred_file_map_bounded() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let root = scratch("first-add");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut seed = default_state();
+        seed.clients
+            .insert("ws1".to_string(), client_spec("ws1", "alice", "/ws"));
+        let template = file_with_blob(&root_s, "seed", "add", 1);
+        for index in 0..300u32 {
+            seed.files.insert(
+                format!("//depot/bulk/{index:04}.txt"),
+                template.clone(),
+            );
+        }
+        metadata::save(&root_s, &mut seed).unwrap();
+
+        let flags = metadata::Flags {
+            lazy_revisions: true,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred store state");
+        assert!(loaded.files.is_empty(), "store load defers the file map");
+        assert!(!loaded.files_loaded);
+        let state = Arc::new(RwLock::new(loaded));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        let mut add = message("user-add", "alice", "ws1", "/ws");
+        add.put("", "new.txt");
+        let mut submit = message("user-submit", "alice", "ws1", "/ws");
+        submit.put("", "-d").put("", "add new");
+        let mut open = Message::new();
+        open.put("func", "dm-LbrOpen")
+            .put("path", "/ws/new.txt")
+            .put("user", "alice")
+            .put("client", "ws1");
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "submit")
+            .put("data", "hello");
+        let mut submitted = Message::new();
+        submitted
+            .put("func", "dm-SubmitFile")
+            .put("handle", "submit");
+        let commit = message("dm-CommitSubmit", "alice", "ws1", "/ws");
+
+        run(&root_s, &state, &[add, submit, open, write, submitted, commit]);
+
+        {
+            let st = state.read_ok();
+            assert!(!st.files_loaded, "the first write must not load the whole map");
+            assert!(
+                st.files.len() <= 4,
+                "only touched depots may be primed, got {} of 300",
+                st.files.len()
+            );
+            assert!(
+                !st.files.contains_key("//depot/bulk/0000.txt"),
+                "an untouched bulk row must stay in the store"
+            );
+        }
+
+        // A fresh load is the restart path: the new file is durable and the
+        // untouched rows are still present.
+        let loaded = metadata::load(&root_s).expect("submit persisted");
+        assert_eq!(loaded.files.len(), 301);
+        let record = loaded.files.get("//depot/new.txt").expect("submitted file");
+        assert_eq!(record.head_rev, 1);
+        assert_eq!(record.head_action, "add");
+        assert_eq!(record.content_digest, md5_hex(b"hello"));
+        assert_eq!(revs(record), vec![1]);
+        assert!(loaded.files.contains_key("//depot/bulk/0299.txt"));
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_edit_submit_primes_only_the_opened_depot() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let root = scratch("first-edit");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/existing.txt";
+        let local = "/ws/existing.txt";
+        let mut seed = default_state();
+        seed.clients
+            .insert("ws1".to_string(), client_spec("ws1", "alice", "/ws"));
+        let template = file_with_blob(&root_s, "seed", "add", 1);
+        for index in 0..300u32 {
+            seed.files.insert(
+                format!("//depot/bulk/{index:04}.txt"),
+                template.clone(),
+            );
+        }
+        seed.files
+            .insert(depot.to_string(), file_with_blob(&root_s, "one", "add", 1));
+        seed.opened.insert(
+            local.to_string(),
+            OpenedFile {
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: local.to_string(),
+                change: 0,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            },
+        );
+        metadata::save(&root_s, &mut seed).unwrap();
+
+        let flags = metadata::Flags {
+            lazy_revisions: true,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred store state");
+        assert!(loaded.files.is_empty());
+        assert!(!loaded.files_loaded);
+        let state = Arc::new(RwLock::new(loaded));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        let mut submit = message("user-submit", "alice", "ws1", "/ws");
+        submit.put("", "-d").put("", "edit existing");
+        let mut open = Message::new();
+        open.put("func", "dm-LbrOpen")
+            .put("path", local)
+            .put("user", "alice")
+            .put("client", "ws1");
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "submit")
+            .put("data", "two");
+        let mut submitted = Message::new();
+        submitted
+            .put("func", "dm-SubmitFile")
+            .put("handle", "submit");
+        let commit = message("dm-CommitSubmit", "alice", "ws1", "/ws");
+
+        run(&root_s, &state, &[submit, open, write, submitted, commit]);
+
+        {
+            let st = state.read_ok();
+            assert!(!st.files_loaded, "an edit submit must not load the whole map");
+            assert!(
+                st.files.len() <= 4,
+                "only the opened depot may be primed, got {} of 301",
+                st.files.len()
+            );
+            assert!(st.files.contains_key(depot));
+        }
+
+        let loaded = metadata::load(&root_s).expect("edit submit persisted");
+        let record = loaded.files.get(depot).expect("edited file");
+        assert_eq!(revs(record), vec![1, 2], "the stored history is preserved");
+        assert_eq!(record.revisions[1].content_digest, md5_hex(b"two"));
+        assert!(loaded.files.contains_key("//depot/bulk/0299.txt"));
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_shelve_keeps_the_deferred_file_map_bounded() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let root = scratch("first-shelve");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/a.txt";
+        let local = "/ws/a.txt";
+        let mut seed = default_state();
+        seed.clients
+            .insert("ws1".to_string(), client_spec("ws1", "alice", "/ws"));
+        let template = file_with_blob(&root_s, "seed", "add", 1);
+        for index in 0..300u32 {
+            seed.files.insert(
+                format!("//depot/bulk/{index:04}.txt"),
+                template.clone(),
+            );
+        }
+        seed.files
+            .insert(depot.to_string(), file_with_blob(&root_s, "one", "add", 1));
+        seed.opened.insert(
+            local.to_string(),
+            OpenedFile {
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: local.to_string(),
+                change: 7,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            },
+        );
+        seed.changes.insert(
+            7,
+            ChangeRecord {
+                number: 7,
+                user: "alice".to_string(),
+                client: "ws1".to_string(),
+                time: 1,
+                description: "shelf".to_string(),
+                files: vec![depot.to_string()],
+                status: "pending".to_string(),
+                shelved: Vec::new(),
+                unsubmitted: false,
+                global: false,
+            },
+        );
+        metadata::save(&root_s, &mut seed).unwrap();
+
+        let flags = metadata::Flags {
+            lazy_revisions: true,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred store state");
+        assert!(loaded.files.is_empty());
+        let state = Arc::new(RwLock::new(loaded));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        let mut shelve = message("user-shelve", "alice", "ws1", "/ws");
+        shelve.put("", "-c").put("", "7");
+        let mut open = Message::new();
+        open.put("func", "dm-ShelveOpen")
+            .put("path", local)
+            .put("user", "alice")
+            .put("client", "ws1");
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "shelve")
+            .put("data", "two");
+        let mut submitted = Message::new();
+        submitted
+            .put("func", "dm-SubmitFile")
+            .put("handle", "shelve");
+
+        run(&root_s, &state, &[shelve, open, write, submitted]);
+
+        {
+            let st = state.read_ok();
+            assert!(!st.files_loaded, "a first shelf must not load the whole map");
+            assert!(
+                st.files.len() <= 4,
+                "only the opened depot may be primed, got {} of 301",
+                st.files.len()
+            );
+        }
+
+        let loaded = metadata::load(&root_s).expect("shelve persisted");
+        let record = loaded.files.get(depot).expect("shelved file");
+        assert_eq!(revs(record), vec![1], "a shelf does not rewrite the head");
+        let change = loaded.changes.get(&7).expect("shelf change");
+        assert_eq!(change.status, "shelved");
+        assert_eq!(change.shelved.len(), 1);
+        assert_eq!(change.shelved[0].content_digest, md5_hex(b"two"));
+        assert!(loaded.files.contains_key("//depot/bulk/0299.txt"));
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn whole_map_write_commands_keep_the_snapshot_fallback() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let root = scratch("write-fallback");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut seed = default_state();
+        for index in 0..20u32 {
+            seed.files.insert(
+                format!("//depot/bulk/{index:04}.txt"),
+                file_with_blob(&root_s, "seed", "add", 1),
+            );
+        }
+        metadata::save(&root_s, &mut seed).unwrap();
+        let flags = metadata::Flags {
+            lazy_revisions: false,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred store state");
+        let state = Arc::new(RwLock::new(loaded));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        // `sync` walks the repository in its handler, so it keeps the full map.
+        let msg = message("user-sync", "alice", "ws1", "/ws");
+        prepare_write_files(&state, &root_s, "user-sync", &msg, "/ws", "ws1");
+        assert!(state.read_ok().files_loaded);
+        assert_eq!(state.read_ok().files.len(), 20);
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_store_first_write_keeps_the_loaded_snapshot() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let root = scratch("write-missing-store");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut seed = default_state();
+        seed.files.insert(
+            "//depot/a.txt".to_string(),
+            file_with_blob(&root_s, "one", "add", 1),
+        );
+        metadata::save(&root_s, &mut seed).unwrap();
+        // With metadata off the snapshot load already owns the file map. Turn
+        // the store flag on afterwards and remove the database: the write
+        // preparation must leave the loaded map untouched rather than replace
+        // it with an empty deferred one.
+        let loaded = metadata::load(&root_s).expect("snapshot state");
+        assert!(loaded.files_loaded);
+        let state = Arc::new(RwLock::new(loaded));
+        std::fs::remove_file(root.join("metadata.db")).unwrap();
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        let msg = message("user-add", "alice", "ws1", "/ws");
+        prepare_write_files(&state, &root_s, "user-add", &msg, "/ws", "ws1");
+        let st = state.read_ok();
+        assert!(st.files_loaded, "the loaded snapshot stays authoritative");
+        assert!(st.files.contains_key("//depot/a.txt"));
+
+        drop(st);
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn missing_store_row_reconstructs_one_head_revision_before_a_write() {
+
         for lazy in [false, true] {
             let root = scratch(&format!("missing-{lazy}"));
             let root_s = root.to_string_lossy().into_owned();

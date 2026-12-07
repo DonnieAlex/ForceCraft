@@ -1,0 +1,27 @@
+First-write memory summary at 1,000,001 rows (issue #454)
+Date: 2026-12-07
+Path: FORCECRAFT_METADATA_STORE=1 and FORCECRAFT_METADATA_LAZY_REVISIONS=1
+
+| Measurement | Before | After | Change |
+|---|---:|---:|---:|
+| Pre-write RSS | 8.3 MiB | 8.4 MiB | +0.1 MiB |
+| Pre-write HWM | 8.6 MiB | 9.2 MiB | +0.6 MiB |
+| First add HWM | 1,330.8 MiB | 9.2 MiB | -1,321.6 MiB (99.3%) |
+| First add RSS | 1,330.8 MiB | 8.6 MiB | -1,322.2 MiB |
+| First add time | 3,647 ms | 14 ms | -3,633 ms (99.6%) |
+| First submit HWM | 1,331.0 MiB | 9.2 MiB | -1,321.8 MiB |
+| First submit RSS | 1,331.0 MiB | 8.7 MiB | -1,322.3 MiB |
+| First submit time | 20 ms | 13 ms | -7 ms |
+| Restart print -q | exact | exact | unchanged |
+
+The after HWM is the same 9.2 MiB reached by the earlier full listing; that
+is, the write adds no measurable map materialization. The pre-write HWM
+differs by 0.6 MiB between the two runs because the full listing and fstat
+sample reached slightly different peaks, not because of the write.
+
+Context rows are unchanged within run variance: startup 7.8 to 8.0 MiB,
+restart 7.7 to 8.1 MiB, full listing 4,241 to 4,141 ms, targeted fstat 17.8 to
+17.9 ms average. The target row count, listing line count (1,000,001) and
+backup/restore results are identical.
+
+Records: 832 (before), 833 (after), 835 (restart and reload).

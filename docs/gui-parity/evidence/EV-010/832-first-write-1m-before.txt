@@ -1,0 +1,51 @@
+First-write memory at 1,000,001 rows - before (issue #454)
+Date: 2026-12-07
+
+Purpose: record the pre-change first mutation on a store+lazy server so the
+after run can be compared exactly.
+
+Binary
+------
+server: /tmp/opencode/fc-454-bin/forcecraft-before
+sha256: 6ce4fe319f12b16560ebd2c685dcb36d12fa006f3554cf808c1b254b41db6838
+client: /tmp/opencode/fc-454-bin/fcc-before
+sha256: bdea17d137a9f6ea804fdbce3667edbd50f10313870557bbbfa80bdfe5bb5d4d
+source base: efd7e66
+
+Flags and command
+-----------------
+FORCECRAFT_METADATA_STORE=1
+FORCECRAFT_METADATA_LAZY_REVISIONS=1
+TMPDIR=/tmp/opencode
+SERVER_BIN=/tmp/opencode/fc-454-bin/forcecraft-before \
+FCC=/tmp/opencode/fc-454-bin/fcc-before \
+  scripts/acceptance-1m.sh --files 1000000 --timeout 1800 --first-write
+
+Seed and read context
+---------------------
+Synthetic rows: 1,000,001 files and 1,000,001 revisions
+Seed time: 8,706 ms
+Startup: 454 ms, 7.8 MiB RSS, 7.8 MiB HWM
+Full listing: 4,241 ms, 1,000,001 lines, 8.6 MiB HWM
+`files -m 1000`: 18 ms
+Targeted fstat: 20/20, 356 ms total, 17.8 ms average
+
+First mutation
+--------------
+Before the write: 8.3 MiB RSS, 8.6 MiB HWM
+add first-write.txt: 3,647 ms, 1,330.8 MiB RSS, 1,330.8 MiB HWM
+submit -d "first write": 20 ms, 1,331.0 MiB RSS, 1,331.0 MiB HWM
+files //depot/first-write.txt: 1 row
+
+Restart and restore context
+---------------------------
+Restart: 429 ms, 7.7 MiB RSS, 7.7 MiB HWM
+Restart print -q of the new file: exact, 18 ms
+Backup copy: 203 ms
+Restore `files -m 1`: 18 ms
+
+Observation
+-----------
+The first `add` materializes the deferred map: the server grows from 8.6 MiB
+to 1,330.8 MiB HWM before acknowledging the command. The later submit is cheap
+because the map is already resident. This is the residual the issue removes.

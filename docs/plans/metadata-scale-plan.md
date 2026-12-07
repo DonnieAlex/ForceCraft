@@ -180,12 +180,24 @@ print, 2,118.0 MiB to 10.7 MiB for grep, 2,117.8 MiB to 9.3 MiB for sizes and
 [`../gui-parity/evidence/EV-010/818-read-stream-summary.txt`](../gui-parity/evidence/EV-010/818-read-stream-summary.txt)
 and the [streaming read benchmark](../load-benchmarks.md#streaming-print-grep-and-sizes--1000001-files-2026-12-07-issue-453).
 
+The first mutating command was re-measured at 1M rows (issue #454). The
+open/submit/shelve family now primes only the depots it touches: the first
+1M-row `add` fell from 1,330.8 MiB HWM and 3,647 ms to 9.2 MiB HWM and 14 ms,
+and the following submit stayed at 9.2 MiB HWM. The written file survived a
+restart, a byte-exact print and backup/restore. Sync/update and repository
+administration still materialize the whole map because their handlers iterate
+it; the store fallback remains only for those commands and for a missing or
+unreadable store. See
+[`../gui-parity/evidence/EV-010/834-first-write-memory-summary.txt`](../gui-parity/evidence/EV-010/834-first-write-memory-summary.txt)
+and the [first-write benchmark](../load-benchmarks.md#first-write--1000001-files-2026-12-07-issue-454).
+
 Known follow-ups after M7:
 
 - wildcard, bare-basename and `//...` listings are store-backed as of #452;
   unbounded `print`, `grep` and `sizes` stream as of #453, but `fstat` still
-  materializes its match set for wildcard and bare-basename inputs and the
-  first mutating command still materializes the whole map once;
+  materializes its match set for wildcard and bare-basename inputs;
+- `sync`/`update` and repository administration still materialize the map on
+  their first use;
 - string interning was left out of M1;
 - unsupported-query fallback is the next memory target.
 

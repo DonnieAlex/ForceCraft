@@ -1,0 +1,51 @@
+First-write memory at 1,000,001 rows - after (issue #454)
+Date: 2026-12-07
+
+Purpose: record the same first mutation with targeted write priming.
+
+Binary
+------
+server: /tmp/opencode/fc-454-bin/forcecraft-after
+sha256: 7951bd28f4e99b740c84bfa91cbdebcbcd616307e205a158317aaaa0a62379e9
+client: /tmp/opencode/fc-454-bin/fcc-after
+sha256: bdea17d137a9f6ea804fdbce3667edbd50f10313870557bbbfa80bdfe5bb5d4d
+source base: efd7e66 plus the issue/454-first-mutation change
+
+Flags and command
+-----------------
+FORCECRAFT_METADATA_STORE=1
+FORCECRAFT_METADATA_LAZY_REVISIONS=1
+TMPDIR=/tmp/opencode
+SERVER_BIN=/tmp/opencode/fc-454-bin/forcecraft-after \
+FCC=/tmp/opencode/fc-454-bin/fcc-after \
+  scripts/acceptance-1m.sh --files 1000000 --timeout 1800 --first-write
+
+Seed and read context
+---------------------
+Synthetic rows: 1,000,001 files and 1,000,001 revisions
+Seed time: 9,113 ms
+Startup: 573 ms, 8.0 MiB RSS, 8.0 MiB HWM
+Full listing: 4,141 ms, 1,000,001 lines, 9.2 MiB HWM
+`files -m 1000`: 22 ms
+Targeted fstat: 20/20, 357 ms total, 17.9 ms average
+
+First mutation
+--------------
+Before the write: 8.4 MiB RSS, 9.2 MiB HWM
+add first-write.txt: 14 ms, 8.6 MiB RSS, 9.2 MiB HWM
+submit -d "first write": 13 ms, 8.7 MiB RSS, 9.2 MiB HWM
+files //depot/first-write.txt: 1 row
+
+Restart and restore context
+---------------------------
+Restart: 404 ms, 8.1 MiB RSS, 8.1 MiB HWM
+Restart print -q of the new file: exact, 18 ms
+Backup copy: 173 ms
+Restore `files -m 1`: 18 ms
+
+Observation
+-----------
+The first `add` no longer materializes the map: HWM stays at the 9.2 MiB that
+the preceding full listing reached, RSS rises 0.2 MiB, and the command takes
+14 ms. The following submit also stays at 9.2 MiB HWM. All 1,000,001 seeded
+rows remain readable, and the new file survives the restart and restore.

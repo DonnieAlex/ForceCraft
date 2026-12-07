@@ -5,14 +5,15 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 818 numbered records, contiguous 1–818, and every
+Index status (2026-12-07): 838 numbered records, contiguous 1–838, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
 the lazy small-body record 778; issue #459 adds the launch-path records
 779–798; issue #452 adds the wildcard listing records 799–808; issue #453 adds
-the streaming read-memory records 809–818. Issue #164
+the streaming read-memory records 809–818; issue #455 adds the global-shelf
+records 819–828; issue #454 adds the first-write records 829–838. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2317,3 +2318,34 @@ rather than its contents; per-file shelf subsets and stream-spec shelving remain
 unsupported. No GUI frame was captured for the confirmation because the
 screenshot driver captures settled views and does not drive menu interaction;
 the dialog state and refusal/success paths are covered by unit tests.
+
+## First write without a full-map clone (issue #454, 2026-12-07)
+
+A flag-on store+lazy server now primes only the depots a write can touch. The
+open/submit/shelve family reads the current client's open files, its unresolved
+records, the shelved rows named by unshelve, and the command's path arguments
+from `metadata.db`; the rows are inserted untracked so the next save still
+writes only dirty rows. Sync/update and repository administration keep the
+full-map fallback because their handlers enumerate every file, and a missing or
+unreadable store still falls back to the loaded snapshot. At 1,000,001 rows the
+first `add` fell from 1,330.8 MiB to 9.2 MiB HWM and from 3,647 ms to 14 ms,
+with the following submit at 9.2 MiB HWM; the written file survived a restart,
+byte-exact print and backup restore.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`829-first-write-design.txt`](829-first-write-design.txt) | #454 | Command classification, targeted priming set, dirty/removal safeguards and scope limits. |
+| [`830-first-write-code-map.txt`](830-first-write-code-map.txt) | #454 | Source functions, boundary change, merge-on-full-load fix, tests and harness option. |
+| [`831-first-write-focused-tests.txt`](831-first-write-focused-tests.txt) | #454 | `lazy_write_tests`: 25 passed, including add/edit/shelve priming, sync fallback and missing-store snapshot. |
+| [`832-first-write-1m-before.txt`](832-first-write-1m-before.txt) | #454 | Pre-change binary at 1,000,001 rows: first add 3,647 ms and 1,330.8 MiB HWM. |
+| [`833-first-write-1m-after.txt`](833-first-write-1m-after.txt) | #454 | After binary: first add 14 ms and 9.2 MiB HWM, submit 13 ms at 9.2 MiB HWM. |
+| [`834-first-write-memory-summary.txt`](834-first-write-memory-summary.txt) | #454 | Before/after RSS, HWM and time table with unchanged context rows. |
+| [`835-first-write-restart-durability.txt`](835-first-write-restart-durability.txt) | #454 | Live restart listing and byte-exact print, plus the repository-level reload assertions. |
+| [`836-first-write-bin-tests.txt`](836-first-write-bin-tests.txt) | #454 | Full server binary suite: 326 passed. |
+| [`837-first-write-checks.txt`](837-first-write-checks.txt) | #454 | Store-filtered tests, `cargo check`, prose check and evidence-index expectation. |
+| [`838-first-write-summary.txt`](838-first-write-summary.txt) | #454 | Commit map, before/after numbers, durability result and residuals. |
+
+Residual: `sync`/`update` and repository administration still materialize the
+map on their first use; this issue covers the open/submit/shelve write family.
+The measurement is a synthetic single-host store with no per-row bodies, and
+store+lazy remains opt-in.
