@@ -1,6 +1,6 @@
 [package]
 name = "forcecraft-client"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "ForceCraft: a clean-room command-line client for the p4 wire protocol."
 license = "AGPL-3.0-only"

@@ -57620,8 +57620,11 @@ impl App {
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Version:   ForceCraft/0.1.0")
-                        .color(theme_text_soft()),
+                    RichText::new(concat!(
+                        "Version:   ForceCraft/",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .color(theme_text_soft()),
                 );
             });
         self.connection_open = open && !close;
