@@ -1,12 +1,12 @@
 # Long-running work plans
 
-Status as of 2026-12-07: the metadata plan is `[FIXED]` through M7 with M8
-partial, and the streams plan is `[FIXED]` through S8.
+Status as of 2026-12-07: the metadata plan is `[FIXED]` through M8, and the
+streams plan is `[FIXED]` through S8.
 
 - [`metadata-scale-plan.md`](metadata-scale-plan.md) — `[FIXED]` metadata and
-  listing scale architecture: M0–M7 delivered (SQLite/WAL store, CAS blobs,
-  streaming listings, bounded cache); M8 partial (1M/10M acceptance recorded,
-  parity rerun outstanding).
+  listing scale architecture: M0–M8 delivered (SQLite/WAL store, CAS blobs,
+  streaming listings, bounded cache, 1M/10M acceptance and the parity rerun in
+  default and store+lazy modes, EV-010 760–761).
 - [`parallel-work-methodology.md`](parallel-work-methodology.md) — `[FIXED]`
   multi-agent orchestration: one issue/branch/worktree/owner, hotspot queue,
   GitHub Issues as the handoff bus, gates and takeover.
@@ -46,6 +46,10 @@ completion.
 | Batch | Date | Completed jobs | PR | Commit |
 |---|---|---|---|---|
 | 0 | 2026-12-07 | 0 (0.2.0 closeout baseline) | #445 | `30ce6c8` |
+| 1 | 2026-12-07 | 11 (#448, #450–#459) | #493 | `8019ca2` |
+
+The commit column records the refresh branch head; the PR column links its
+merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448.
 
 Issue and PR templates: `.github/ISSUE_TEMPLATE/agent-task.yml`,
 `.github/pull_request_template.md`.
