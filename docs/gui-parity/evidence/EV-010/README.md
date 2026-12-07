@@ -5,8 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 818 numbered records, contiguous 1–818, and every
-record stays named below. The earlier 1–597 records are unchanged. Issue #450
+Index status (2026-12-07): records 1–828 and 839–848 are present. The 829–838
+range belongs to issue #454 and was not in this branch, so the contiguous
+check is expected red here until that range lands; issue #457 does not
+renumber. Every record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
@@ -2317,3 +2319,33 @@ rather than its contents; per-file shelf subsets and stream-spec shelving remain
 unsupported. No GUI frame was captured for the confirmation because the
 screenshot driver captures settled views and does not drive menu interaction;
 the dialog state and refusal/success paths are covered by unit tests.
+
+## Get Revision (issue #457, 2026-12-07)
+
+Revision-suffix sync is supported for an existing or lazy history: `#N`
+fetches a historical revision, `#head` the head and `#have` the client's have
+row. A missing revision or missing have row is an explicit error with no head
+fallback and no workspace write. Depot and workspace spelling, have/have_rev
+bookkeeping and opened-file conflicts follow a normal sync. The live run used
+a disposable loopback server and one workspace with three revisions; the
+missing cases used a second user with no have row.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`839-get-revision-design.txt`](839-get-revision-design.txt) | #457 | Supported `#N`/`#head`/`#have` syntax, per-depot selection, hydration, explicit misses, have bookkeeping, opened-file behavior and the remaining selector limit. |
+| [`840-get-revision-server-tests.txt`](840-get-revision-server-tests.txt) | #457 | Focused `cargo test -p forcecraft sync`: historical content, lazy hydration, head/have, missing revision, workspace spelling and opened-file conflict; 9 passed. |
+| [`841-get-revision-client-tests.txt`](841-get-revision-client-tests.txt) | #457 | The client forwards `//depot/a.bin#2` unchanged and turns the server's missing-revision record into an error outcome. |
+| [`842-get-revision-gui-tests.txt`](842-get-revision-gui-tests.txt) | #457 | Suffix validation, target-named finish status and the Get Revision action opening a clean dialog. |
+| [`843-get-revision-live-historical-content.txt`](843-get-revision-live-historical-content.txt) | #457 | Live CLI: `#2` writes "two", `#head` writes "three", `#have` is up-to-date, and an absolute workspace path with `#1` writes "one". |
+| [`844-get-revision-live-missing-revision.txt`](844-get-revision-live-missing-revision.txt) | #457 | Live CLI: a fresh workspace gets exit 1 for `#99` and `#have`, no local file and no have row, then fetches `#2` normally. |
+| [`845-get-revision-opened-conflict.txt`](845-get-revision-opened-conflict.txt) | #457 | Opened local edit is kept, a resolve names source #2 over base #3, and have_rev advances. |
+| [`846-get-revision-checks.txt`](846-get-revision-checks.txt) | #457 | `cargo check`, full client/GUI suites, original-prose check and `git diff --check`; the expected 829–838 evidence gap is noted. |
+| [`847-get-revision-summary.txt`](847-get-revision-summary.txt) | #457 | Source map, verified syntax, test counts and the selector/range residuals. |
+| [`848-get-revision-gui-behavior.txt`](848-get-revision-gui-behavior.txt) | #457 | History and standalone-dialog wiring, target confirmation, failure text and why the dialog has no live frame. |
+
+Residual: only decimal, `#head` and `#have` are sync selectors; change, date,
+label and revision-range selectors after `#` are not, and a suffix on a
+directory expansion applies to every matched file. The standalone dialog
+requires an explicit suffix. No live GUI frame was captured; its action,
+parser and finish status are unit-tested and the protocol path is live-verified
+from the CLI.

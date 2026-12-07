@@ -1,0 +1,26 @@
+GUI Get Revision behavior after the core fix
+Task: #457
+Implementation commit: ccd60ef0ef5dba2f779f7c0dff1ef5d097828839
+
+History tab
+-----------
+"Get Rev" builds //depot/file#N from the selected revision row, logs
+"fcc: user-sync //depot/file#N", starts Job::Sync, records the target and sets
+the status "Getting //depot/file#N...". A successful sync logs "fcc: got
+//depot/file#N" and an error becomes "Get Revision failed: //depot/file#N; see
+the Log". The existing post-sync refresh still reloads Files and have.
+
+Standalone dialog
+-----------------
+File > Get Revision... opens a dialog that requires path#N, path#head or
+path#have. The dialog refuses a bare path or an unknown selector before
+sending anything and keeps its text for correction. A valid entry sends
+`user-sync -f path#selector` and confirms the target, including whether it is a
+numeric revision, head or have, in the status line.
+
+Why no live GUI frame
+---------------------
+The screenshot driver captures settled views and does not drive this menu
+dialog's text entry. The action, parser and finish status are covered by
+`cargo test -p forcecraft-gui get_revision`; the protocol path behind the
+dialog is the live-verified CLI sync in record 843.

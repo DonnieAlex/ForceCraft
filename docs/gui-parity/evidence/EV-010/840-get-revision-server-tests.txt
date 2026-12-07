@@ -1,0 +1,36 @@
+Focused server tests for revision-suffix sync
+Task: #457
+Implementation commit: ccd60ef0ef5dba2f779f7c0dff1ef5d097828839
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft sync
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 210 filtered out; finished in 0.00s
+test resolve_tests::sync_leaves_opened_files_and_records_a_base_conflict ... ok
+test download_resume_tests::sync_does_not_overwrite_an_open_file_at_a_historical_revision ... ok
+test download_resume_tests::sync_accepts_a_workspace_spelling_with_a_revision_suffix ... ok
+test download_resume_tests::sync_hydrates_a_lazy_history_before_selecting_a_revision ... ok
+test download_resume_tests::sync_reports_a_missing_revision_instead_of_faking_the_head ... ok
+test download_resume_tests::sync_resumes_from_the_requested_offset ... ok
+test download_resume_tests::sync_selects_a_historical_revision_and_records_it ... ok
+test download_resume_tests::sync_head_and_have_selectors_resolve_to_their_revisions ... ok
+test lazy_write_tests::workspace_excludes_are_not_listed_or_synced ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 318 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Covered cases
+-------------
+- sync_selects_a_historical_revision_and_records_it: #2 streams "two", the ack
+  carries the historical action and have_rev becomes 2.
+- sync_hydrates_a_lazy_history_before_selecting_a_revision: the same #2 read
+  succeeds after the full history is persisted and the in-memory record is
+  reduced to a lazy head.
+- sync_head_and_have_selectors_resolve_to_their_revisions: #head is #3,
+  #have at #2 is up-to-date, forced #have re-materializes #2, and a missing
+  have row is an explicit miss.
+- sync_reports_a_missing_revision_instead_of_faking_the_head: #99 writes no
+  bytes, names //depot/a.bin#99 in the error and sends no up-to-date line.
+- sync_accepts_a_workspace_spelling_with_a_revision_suffix: an absolute
+  workspace path with #2 maps to the depot file and streams "two".
+- sync_does_not_overwrite_an_open_file_at_a_historical_revision: an opened
+  local edit is kept, a resolve record names source #2 and have_rev becomes 2.

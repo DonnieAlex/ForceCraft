@@ -1,0 +1,47 @@
+Get Revision live check: historical content
+Task: #457
+Implementation commit: ccd60ef0ef5dba2f779f7c0dff1ef5d097828839
+Server: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/forcecraft (dev build)
+Client: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/fcc (dev build)
+Server root: /tmp/opencode/fc-457-live-2/root
+Workspace: /tmp/opencode/fc-457-live-2/ws  P4PORT=127.0.0.1:19558 P4USER=alice P4CLIENT=ws
+
+Workspace spec:
+Client:	ws
+Root:	/tmp/opencode/fc-457-live-2/ws
+View:
+	//depot/... //ws/...
+
+# Set up three revisions of //depot/hello.txt
+$ printf "one\\n" > hello.txt; fcc add hello.txt; fcc submit -d r1
+$ fcc edit hello.txt; printf "two\\n" > hello.txt; fcc submit -d r2
+$ fcc edit hello.txt; printf "three\\n" > hello.txt; fcc submit -d r3
+
+$ fcc filelog //depot/hello.txt
+//depot/hello.txt
+... #3 change 3 edit on 2026/12/07 by alice@ws (text) 'r3'
+... #2 change 2 edit on 2026/12/07 by alice@ws (text) 'r2'
+... #1 change 1 add on 2026/12/07 by alice@ws (text) 'r1'
+
+$ fcc sync "//depot/hello.txt#2"
+//depot/hello.txt#2 - refreshing /tmp/opencode/fc-457-live-2/ws/hello.txt
+local hello.txt after #2:
+two
+
+$ fcc sync "//depot/hello.txt#head"
+//depot/hello.txt#3 - refreshing /tmp/opencode/fc-457-live-2/ws/hello.txt
+local hello.txt after #head:
+three
+
+$ fcc sync "//depot/hello.txt#have"
+//depot/hello.txt - file(s) up-to-date.
+local hello.txt after #have:
+three
+
+$ fcc sync "$PWD/hello.txt#1"   # workspace spelling
+//depot/hello.txt#1 - refreshing /tmp/opencode/fc-457-live-2/ws/hello.txt
+local hello.txt after workspace#1:
+one
+
+$ fcc have
+//depot/hello.txt#1 - /tmp/opencode/fc-457-live-2/ws/hello.txt

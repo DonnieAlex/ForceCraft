@@ -1,0 +1,29 @@
+Get Revision live check: missing revision and missing have row
+Task: #457
+Implementation commit: ccd60ef0ef5dba2f779f7c0dff1ef5d097828839
+Server root: /tmp/opencode/fc-457-live-4/root
+Alice workspace: /tmp/opencode/fc-457-live-4/ws (created //depot/hello.txt#1 and #2)
+Bob workspace: /tmp/opencode/fc-457-live-4/ws2 with no have row, P4USER=bob P4CLIENT=ws2
+
+$ fcc sync "//depot/hello.txt#99"    # bob, no prior sync
+//depot/hello.txt#99 - no such file(s).
+exit=1
+local hello.txt exists?
+no
+
+$ fcc sync "//depot/hello.txt#have"   # bob, no have row
+//depot/hello.txt#have - no such file(s).
+exit=1
+local hello.txt exists?
+no
+
+$ fcc have    # the failed requests wrote no row
+
+$ fcc sync "//depot/hello.txt#2"     # the same workspace can still fetch it
+//depot/hello.txt#2 - refreshing /tmp/opencode/fc-457-live-4/ws2/hello.txt
+exit=0
+content after #2:
+two
+
+$ fcc have
+//depot/hello.txt#2 - /tmp/opencode/fc-457-live-4/ws2/hello.txt

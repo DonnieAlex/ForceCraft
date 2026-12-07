@@ -1,0 +1,37 @@
+Checks and test counts for revision-suffix sync
+Task: #457
+Implementation commit: ccd60ef0ef5dba2f779f7c0dff1ef5d097828839
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo check -p forcecraft
+    Checking forcecraft v0.2.0 (/home/alessio/OpenCodeProjects/p4d/fc-wt-457/Server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.41s
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft sync
+9 passed; 0 failed (318 filtered out)
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft-client
+104 lib tests + 25 bin tests passed; 0 failed
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft-gui
+351 passed; 0 failed
+
+$ ./scripts/check-original-prose.sh
+original-prose: ok
+
+$ git diff --check
+(no output)
+
+Evidence index
+--------------
+This branch owns records 839-848. Records 829-838 belong to #454 and were not
+present when this branch was built, so `scripts/check-evidence-index.sh`
+reports the expected gap. Nothing here renumbers or claims the missing range.
+
+$ ./scripts/check-evidence-index.sh
+evidence-index: missing number 829 (no 829-* file)
+...
+evidence-index: missing number 838 (no 838-* file)
+exit=1
+
+The only reported problem is the #454-owned 829-838 range; records 839-848
+resolve and are named in the index.

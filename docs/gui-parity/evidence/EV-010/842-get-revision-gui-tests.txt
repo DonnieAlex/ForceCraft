@@ -1,0 +1,19 @@
+GUI tests for the Get Revision action
+Task: #457
+Implementation commit: ccd60ef0ef5dba2f779f7c0dff1ef5d097828839
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft-gui get_revision
+running 3 tests
+test get_revision_tests::get_revision_status_names_the_target_on_failure_and_success ... ok
+test get_revision_tests::get_revision_accepts_only_supported_selectors ... ok
+test get_revision_tests::the_get_revision_action_opens_the_dialog_with_a_clean_path ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 348 filtered out; finished in 0.01s
+
+Covered cases
+-------------
+- The suffix parser accepts #3, #head and #have for depot and workspace paths
+  and refuses a bare path, an empty suffix and an unknown selector, so the
+  dialog cannot fall through to an ordinary head sync.
+- The finish helper names the target for success, failure and cancellation.
+- Action::GetRevision opens the dialog with a clean path, so a stale value
+  cannot be submitted by accident.

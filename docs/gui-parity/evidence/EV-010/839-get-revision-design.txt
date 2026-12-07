@@ -1,0 +1,54 @@
+Get Revision protocol design and supported syntax
+Task: #457
+Branch: issue/457-get-revision
+Implementation commit: ccd60ef0ef5dba2f779f7c0dff1ef5d097828839
+
+Supported sync operand syntax
+-----------------------------
+path#N       Select historical revision N. N must be an existing revision of
+             the depot file; otherwise the server answers an explicit error.
+path#head    Select the current head revision (same target as a bare path).
+path#have    Select the revision already recorded in this client's have row.
+             With no have row the server answers an explicit error.
+path         Bare path keeps the existing head-sync behavior.
+
+The path part may be depot spelling (//depot/...) or workspace spelling
+(absolute or relative). The suffix is split before depot_for/local mapping, so
+the revision never becomes part of the mapped path. Directories keep the
+existing dir/... expansion and carry the same suffix to their files.
+
+Server behavior
+---------------
+- Revision selection is per matched depot. `user-sync` and `user-update` share
+  the handler, so both accept the suffix.
+- A numeric revision requests the full history for the matched depots before
+  selection. Lazy single-revision records are hydrated from metadata.db; a
+  populated store row supplies the revision content_id, size and digest.
+- A missing revision is a hard miss: the server sends
+  "//depot/file#N - no such file(s)." with a message code that makes the
+  client exit non-zero. It never substitutes the head.
+- Up-to-date is decided against the selected target, not the head. Forcing a
+  target rewrites it; a plain request for the current have row is up-to-date.
+- Opened files use the existing sync conflict path: the workspace bytes are
+  left alone, a resolve record is written with the requested source revision,
+  and have/have_rev advance to the target as a normal sync does.
+- have/have_rev store the selected target on a successful download. There is
+  no separate revision cache: the workspace copy and the have row describe the
+  materialized revision.
+
+Protocol limit
+--------------
+The core recognizes only decimal, #head and #have suffixes. Change numbers,
+dates, label names and revision ranges after '#' are not sync selectors in
+ForceCraft; an unknown suffix remains part of the path and therefore yields
+the ordinary "no such file(s)" reply. This is a client-core limit, not a wire
+limit: the server can read a revision by number from the store.
+
+GUI
+---
+- History Get Revision sends //depot/file#N for the selected row and confirms
+  the target in the status line.
+- The standalone Get Revision dialog requires an explicit #N, #head or #have
+  suffix; a bare path is refused before a command is sent.
+- On finish, the target is named again: "Got <target>", or
+  "Get Revision failed: <target>; see the Log" / "Get Revision cancelled".
