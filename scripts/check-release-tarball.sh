@@ -4,8 +4,9 @@
 # requires. This is a packaging gate, not a build: it reads the archive only.
 #
 # The checks cover the shipped binaries, the installer material, the SBOM and
-# the notice set (NOTICE, LICENSE, ASSETS.md, the third-party index and the
-# MPL/font notices). It also rejects obviously unsafe or non-release entries.
+# the notice set (NOTICE, LICENSE, ASSETS.md, the third-party index, the
+# MPL/font notices and the generated full licence texts). It also rejects
+# obviously unsafe or non-release entries.
 #
 # Usage: scripts/check-release-tarball.sh [ARCHIVE]
 #        Default ARCHIVE: forcecraft-linux-x86_64.tar.gz
@@ -88,6 +89,7 @@ notices=(
     ASSETS.md
     THIRD-PARTY.md
     THIRD-PARTY-NOTICES.md
+    THIRD-PARTY-LICENSES.txt
 )
 
 for name in "${required[@]}" "${notices[@]}"; do
@@ -123,6 +125,12 @@ check_content THIRD-PARTY.md 'Third-party dependency licences'
 check_content THIRD-PARTY-NOTICES.md 'MPL-2.0'
 check_content THIRD-PARTY-NOTICES.md 'OFL-1.1'
 check_content THIRD-PARTY-NOTICES.md 'UFL-1.0'
+check_content THIRD-PARTY-LICENSES.txt 'Component and licence index'
+check_content THIRD-PARTY-LICENSES.txt 'Apache License'
+check_content THIRD-PARTY-LICENSES.txt 'Permission is hereby granted, free of charge'
+check_content THIRD-PARTY-LICENSES.txt 'Mozilla Public License Version 2\.0'
+check_content THIRD-PARTY-LICENSES.txt 'SIL OPEN FONT LICENSE Version 1\.1'
+check_content THIRD-PARTY-LICENSES.txt 'UBUNTU FONT LICENCE Version 1\.0'
 
 if ((${#problems[@]})); then
     echo "check-release-tarball: $archive failed" >&2

@@ -4,7 +4,9 @@ ForceCraft's own licence is recorded in `LICENSE`. This file carries the
 notices that apply when a release tarball contains the desktop client, which
 links the third-party components below. The dependency inventory, audit and
 compatibility reasoning live in `THIRD-PARTY.md`, the release copy of
-[`docs/third-party.md`](docs/third-party.md).
+[`docs/third-party.md`](docs/third-party.md). The tarball also carries
+`THIRD-PARTY-LICENSES.txt`, which contains the complete upstream licence texts
+generated from the locked dependency graph.
 
 ## 1. Mozilla Public License 2.0 components
 
@@ -53,3 +55,27 @@ ForceCraft does not relicense them.
 families that need review, with the obligation attached to each. The CycloneDX
 SBOM shipped beside this file (`forcecraft-sbom.cdx.json`) names every resolved
 crate and version in the released build.
+
+## 4. Full licence texts in the release tarball
+
+The release tarball includes `THIRD-PARTY-LICENSES.txt`. The generator reads
+`cargo metadata --format-version 1 --locked`, walks each resolved registry
+package for its licence, copying, notice, Unlicense, OFL and UFL files, and
+writes a deterministic combined document. The document has a component and
+licence index sorted by package name and version, then the unique licence texts
+grouped by content hash and the packages that use each text. It contains no
+timestamps or host paths.
+
+Regenerate and verify it from the repository root before packaging:
+
+```sh
+python3 scripts/generate-third-party-notices.py --output THIRD-PARTY-LICENSES.txt
+python3 scripts/generate-third-party-notices.py --check \
+    --output THIRD-PARTY-LICENSES.txt
+```
+
+The repository does not commit the generated file and does not copy vendor
+licence bodies into version control. Run `cargo fetch --locked` once on a cold
+checkout so every resolved crate is present in the local Cargo cache.
+`scripts/check-release-tarball.sh` requires the generated file and checks that
+it contains the Apache-2.0, MIT, MPL-2.0, OFL-1.1 and UFL-1.0 texts.
