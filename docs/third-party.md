@@ -6,9 +6,10 @@ advice; a distribution or commercial decision still needs counsel.
 
 ForceCraft itself is licensed under AGPL-3.0-only (`LICENSE`). All registry
 dependencies below are consumed unmodified from crates.io. Their source and
-licence metadata remain available from the crate registry, so this project does
-not duplicate their licence texts. The notes record the obligation that applies
-when a binary is redistributed.
+licence metadata remain available from the crate registry, so the repository
+does not duplicate their licence texts. The generated release artifact
+`THIRD-PARTY-LICENSES.txt` does carry the full texts, and this page records the
+obligation that applies when a binary is redistributed.
 
 ## 1. How this inventory is produced
 
@@ -43,6 +44,26 @@ scripts/generate-sbom.sh --check
 
 The release publishes `forcecraft-sbom.cdx.json` beside the tarball and also
 places it inside the tarball. Regenerate it whenever `Cargo.lock` changes.
+
+`scripts/generate-third-party-notices.py` turns the same locked graph into a
+deterministic combined `THIRD-PARTY-LICENSES.txt`. For each resolved registry
+package it reads the licence, copying, notice, Unlicense, OFL and UFL files
+shipped inside the crate package, including the `fonts/` notices of
+`epaint_default_fonts`. The output has a component and licence index sorted by
+package name and version, then the unique licence texts grouped by content hash
+with the packages that use each text. It contains no timestamps or host paths,
+so a rerun over an unchanged lockfile is byte-identical. The file is a release
+artifact, not committed source:
+
+```sh
+python3 scripts/generate-third-party-notices.py --output THIRD-PARTY-LICENSES.txt
+python3 scripts/generate-third-party-notices.py --check \
+    --output THIRD-PARTY-LICENSES.txt
+```
+
+`--check` fails when the output is empty or lacks the Apache-2.0, MIT, MPL-2.0,
+OFL-1.1 or UFL-1.0 texts. It needs the resolved packages in the local Cargo
+cache; run `cargo fetch --locked` once on a cold checkout.
 
 ## 2. Direct dependencies
 
@@ -142,16 +163,27 @@ Before publishing a binary or source snapshot:
    scripts/generate-sbom.sh --check
    ```
 
-3. Include `NOTICE`, `LICENSE`, this page and `forcecraft-sbom.cdx.json` in the
-   release material. In the tarball this page is copied as `THIRD-PARTY.md`.
-   Publish the matching source at the same version: ForceCraft is
-   AGPL-3.0-only, and `docs/licensing.md` records the distribution and
-   network-service obligations.
-4. Add the MPL-2.0 and font notices to `THIRD-PARTY-NOTICES.md` when the GUI
+3. Generate the combined full licence texts from the locked graph and confirm
+   the markers:
+
+   ```sh
+   python3 scripts/generate-third-party-notices.py \
+       --output THIRD-PARTY-LICENSES.txt
+   python3 scripts/generate-third-party-notices.py --check \
+       --output THIRD-PARTY-LICENSES.txt
+   ```
+
+4. Include `NOTICE`, `LICENSE`, this page, `THIRD-PARTY-LICENSES.txt` and
+   `forcecraft-sbom.cdx.json` in the release material. In the tarball this page
+   is copied as `THIRD-PARTY.md`. Publish the matching source at the same
+   version: ForceCraft is AGPL-3.0-only, and `docs/licensing.md` records the
+   distribution and network-service obligations.
+5. Add the MPL-2.0 and font notices to `THIRD-PARTY-NOTICES.md` when the GUI
    binary ships, with links to the corresponding crate sources, and include
    that file in the tarball. `THIRD-PARTY-NOTICES.md` is the reviewable project
    text; it does not copy the upstream licence bodies.
-5. Run `scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz` and
-   confirm it reports every required entry and notice as present.
-6. Re-run the audit and the SBOM generator after any `Cargo.lock` or manifest
-   change.
+6. Run `scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz` and
+   confirm it reports every required entry and notice as present, including
+   the generated `THIRD-PARTY-LICENSES.txt` markers.
+7. Re-run the audit, the SBOM generator and the notices generator after any
+   `Cargo.lock` or manifest change.
