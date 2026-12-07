@@ -203,8 +203,8 @@ Twelve `egui::Window` functions, three live preference pages.
 | Open Connection | `connection_dialog` | live-partial | **OK only closes**; connect/login/trust/logoff are hidden under the `Connections` dropdown. Browse buttons inert |
 | Preferences | `preferences_dialog` | live shell | 22 selectable pages; 19 delegate to “not available in this build”; 2 section headers |
 | Connections page | `pref_connections_page` | cosmetic | Binds memory only; no launch/reconnect/update behaviour |
-| Display page | `pref_display_page` | cosmetic | No theme/date/icon/locale/item-count effect |
-| Fonts page | `pref_fonts_page` | cosmetic | Font combos are empty; only a checkbox mutates memory |
+| Display page | `pref_display_page` | live-partial | Theme, date/time layout, icon mode/scale and item counts apply and persist; language/charset controls stay disabled with reasons |
+| Fonts page | `pref_fonts_page` | live | Application/content/log family, style and size pickers apply live and persist; missing faces fall back with a warning |
 | Find | `search_dialog` | partial | Not a query; rewrites the address bar |
 | Add Files | `add_files_dialog` | live | Single path, no wizard/preview |
 | Submit | `submit_dialog` | live-minimal | Description + optional `-c`; no files/jobs/options/progress |

@@ -1,0 +1,52 @@
+EV-010 — theme-surface build and check record (issue #458)
+2026-12-07
+
+This record was written first so the numbered set stays contiguous; the four
+assigned theme-surface records are 763–766. If a concurrent batch item reserved
+762 before this branch, renumber this record to the next free number (767) and
+update the two index references; no product claim depends on the number.
+
+Build
+-----
+- Branch: issue/458-theme-surface, worktree ../fc-wt-458.
+- Base: origin/master 017777a (merge of PR #483).
+- Binaries used by the live frames:
+  - target/debug/forcecraft-gui
+    sha256 d652e84bc55185f61eac0ba14dc00f90023499cdb6a730433917fde02e477fec
+  - target/debug/forcecraft
+    sha256 92dccfb9d81e892490f86d990909d0cf9229f1aeb54d7e7ccc8c4cbcf2eacfc1
+  - target/debug/fcc
+    sha256 26e7e8317d9a00bf6ddd17fcb86e8f5bdb5aa00679fe5a673e34247e1cddb23b
+- Commands after the change:
+  - cargo test -p forcecraft-gui -> 338 passed, 0 failed, 0 ignored.
+  - cargo check -p forcecraft-gui -> Finished dev profile, clean.
+  - ./scripts/check-original-prose.sh -> ok.
+  - git diff --check -> no output.
+
+What changed
+------------
+- Display: automatic/custom icon factor with a 0.5–2.0 clamp; the restart note
+  was removed. The factor is published to `icon_image`/`icon_vec`, so widget
+  icons and custom-painted toolbar/tab/tree icons scale together.
+- Fonts: application, file-content and log family/style/size pickers, each
+  with its own sample; a missing face is labelled "(not installed)" and falls
+  back to the built-in face. The application face drives Proportional and the
+  named bold family; content drives Monospace; log drives a named family used
+  only by the Log pane.
+- Display: the detail-tab item-count toggle now removes or restores the
+  parenthesised counts, computed from the loaded pending rows and job bridge
+  for Pending and from the selected folder-history change for History.
+- Persistence: `ui.display.icon_mode`, `ui.display.icon_scale`,
+  `ui.display.item_count` and `ui.fonts.{application,content,log}.{family,
+  style,size}`; all values are re-clamped on load and on apply.
+
+Coverage added
+--------------
+- `icon_mode_and_scale_parse_and_clamp`
+- `font_keys_round_trip_and_sizes_clamp`
+- `theme_surface_controls_persist_and_restore`
+- `invalid_theme_surface_values_fall_back_or_clamp`
+- `theme_surface_preferences_apply_to_the_live_style`
+- `detail_tab_counts_follow_the_display_toggle`
+
+The live frames, observations and residual limits are in 763–766.
