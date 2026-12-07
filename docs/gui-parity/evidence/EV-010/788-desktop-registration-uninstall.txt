@@ -1,0 +1,5 @@
+# Desktop registration uninstall
+
+install-gui-desktop-linux: removed /tmp/opencode/fc-459-desktop-2/forcecraft-gui.desktop
+
+entry removed

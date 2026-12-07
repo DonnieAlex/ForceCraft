@@ -1,0 +1,3 @@
+# Evidence index check
+
+evidence-index: ok: 798 numbered files, contiguous 1..798, all indexed

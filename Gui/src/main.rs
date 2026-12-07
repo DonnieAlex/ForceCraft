@@ -1178,24 +1178,30 @@ const OPENWITH_MAX_ARGV: usize = 64;
 const OPENWITH_BROWSE_NOTE: &str =
     "A native file picker is not available in this build; type the executable path directly.";
 const OPENWITH_OS_ASSOC_REASON: &str =
-    "OS file associations cannot be changed by the running app; use Manage Associations for the \
-     in-app mapping instead.";
+    "The running app cannot change OS file associations; the Linux desktop registration script \
+     installs the handler, and Manage Associations controls the in-app map.";
 #[cfg(unix)]
 const SINGLE_INSTANCE_SUMMARY: &str =
-    "Automatic on Unix: a second launch focuses this window through a private per-user socket; \
-     a stale socket or a failed bind starts a new window instead.";
+    "Automatic on Unix: a second launch forwards its launch paths, focuses this window through a \
+     private per-user socket, and exits; a stale socket or a failed bind starts a new window.";
 #[cfg(not(unix))]
 const SINGLE_INSTANCE_SUMMARY: &str =
     "Not implemented on this platform: a second launch starts a separate process and does not \
-     reuse this window.";
+     reuse this window. A launch path is applied only in the new process.";
 #[cfg(unix)]
 const OPENWITH_SINGLE_INSTANCE_REASON: &str =
-    "Single-instance window reuse is implemented on Unix: a second launch asks the running window \
-     to focus and then exits. Launch paths are not forwarded to the running instance.";
+    "Single-instance window reuse is implemented on Unix: a second launch forwards its launch \
+     path, asks the running window to focus, and then exits.";
 #[cfg(not(unix))]
 const OPENWITH_SINGLE_INSTANCE_REASON: &str =
     "Single-instance window reuse is not implemented on this platform; a second launch starts a \
-     separate process.";
+     separate process. A launch path is applied in that new process.";
+/// A file association passes one local path per launch. Keep the forwarded
+/// line bounded and reject characters that would break the one-line socket
+/// protocol or a desktop-entry argument.
+const LAUNCH_PATH_MAX: usize = 4_096;
+const LAUNCH_PATH_MAX_COUNT: usize = 16;
+const INSTANCE_OPEN_PREFIX: &str = "open\t";
 
 const HTML_MAX_BYTES: usize = 256 * 1024;
 const HTML_MAX_LINES: usize = 5_000;
@@ -17854,6 +17860,10 @@ fn load_double_click_action(
 struct App {
     /// Messages from a second launch of the desktop client.
     instance_rx: Option<Receiver<String>>,
+    /// Launch paths from argv or forwarded by a second launch. Each is applied
+    /// once after the initial load settles, and only after it validates as an
+    /// existing path inside the current workspace root.
+    pending_launch_paths: VecDeque<String>,
     server: String,
     user: String,
     client: String,
@@ -20026,6 +20036,7 @@ impl App {
         let (thumb_tx, thumb_rx) = channel();
         let mut app = Self {
             instance_rx,
+            pending_launch_paths: VecDeque::new(),
             server: setting(
                 "server",
                 std::env::var("P4PORT").unwrap_or_else(|_| "localhost:1666".to_string()),
@@ -39686,6 +39697,145 @@ impl App {
             }
         }
         self.local_path_for(path)
+    }
+
+    /// Check a launch path before it can move the selection. A depot path is
+    /// accepted as-is; a local path must exist and resolve inside the current
+    /// workspace root. Symlinks and `..` are resolved first, so a path that
+    /// merely looks like a child cannot escape the root, and a missing path is
+    /// reported separately from an outside one.
+    fn validate_launch_path(&self, raw: &str) -> Result<String, String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err("the path is empty".to_string());
+        }
+        if raw.len() > LAUNCH_PATH_MAX {
+            return Err("the path is longer than the launch limit".to_string());
+        }
+        if raw.contains(['\n', '\r', '\0']) {
+            return Err("the path contains a control character".to_string());
+        }
+        if raw.starts_with("//") {
+            if raw.split('/').any(|part| part == "..") {
+                return Err("the depot path contains a parent component".to_string());
+            }
+            return Ok(raw.to_string());
+        }
+        let (root, _) = self.workspace_root();
+        let root = root.trim();
+        if root.is_empty() {
+            return Err("no workspace root is known yet".to_string());
+        }
+        let root_path = std::path::Path::new(root);
+        let canonical_root = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.to_path_buf());
+        let input = std::path::Path::new(raw);
+        let absolute = if input.is_absolute() {
+            input.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("the launch directory is unavailable: {error}"))?
+                .join(input)
+        };
+        let resolved = match absolute.canonicalize() {
+            Ok(path) => path,
+            Err(_) => {
+                // A missing leaf still gets an outside/missing answer from its
+                // canonical parent instead of a vague canonicalize failure.
+                let parent = absolute
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(|parent| parent.to_path_buf())
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_default();
+                let parent = parent
+                    .canonicalize()
+                    .unwrap_or_else(|_| parent.clone());
+                let candidate = absolute
+                    .file_name()
+                    .map(|name| parent.join(name))
+                    .unwrap_or(parent);
+                if candidate.starts_with(&canonical_root) {
+                    return Err(format!(
+                        "the path does not exist: {}",
+                        candidate.display()
+                    ));
+                }
+                return Err(format!(
+                    "the path is outside the workspace root {root}"
+                ));
+            }
+        };
+        if !resolved.starts_with(&canonical_root) {
+            return Err(format!(
+                "the path is outside the workspace root {root}"
+            ));
+        }
+        Ok(resolved.to_string_lossy().into_owned())
+    }
+
+    /// Select a validated launch path in the parked Files view. The depot tree
+    /// is preferred for tracked files; the workspace tree covers local,
+    /// ignored and not-yet-added files. An unmapped path is an error, not a
+    /// silent no-op.
+    fn apply_launch_path(&mut self, raw: &str) -> Result<(), String> {
+        let path = self.validate_launch_path(raw)?;
+        let target = self.file_target_for_raw(&path);
+        if target.depot.is_empty() && target.local.is_empty() {
+            return Err(format!("the path has no workspace mapping: {path}"));
+        }
+        let mut selected = false;
+        if !target.depot.is_empty() {
+            selected = self.show_in_tree(LeftTab::Depot, &target.depot);
+        }
+        if !selected && !target.local.is_empty() {
+            selected = self.show_in_tree(LeftTab::Workspace, &target.local);
+        }
+        if !selected {
+            return Err(format!(
+                "the path is not in the loaded workspace tree: {path}"
+            ));
+        }
+        if !target.depot.is_empty() {
+            if let Some(index) = self
+                .files
+                .iter()
+                .position(|entry| entry.depot == target.depot)
+            {
+                self.selected_row[MainTab::Files.index()] = Some(index);
+                self.selected_rows[MainTab::Files.index()] = std::iter::once(index).collect();
+                self.selection_anchor[MainTab::Files.index()] = Some(index);
+            }
+        }
+        self.active_tab = MainTab::Files;
+        self.status = format!("Selected {path} from the OS launch path.");
+        Ok(())
+    }
+
+    /// Apply queued launch paths one at a time once the first load has settled.
+    /// Waiting for the tree and file rows keeps the selection from racing the
+    /// connection, and a bad path is reported in the log and status instead of
+    /// being dropped.
+    fn process_pending_launch_paths(&mut self) {
+        if self.pending_launch_paths.is_empty()
+            || !self.started
+            || self.busy.is_some()
+            || !self.queued.is_empty()
+        {
+            return;
+        }
+        let Some(raw) = self.pending_launch_paths.pop_front() else {
+            return;
+        };
+        match self.apply_launch_path(&raw) {
+            Ok(()) => {}
+            Err(reason) => {
+                let message = format!("Cannot open launch path '{raw}': {reason}");
+                self.push(format!("launch: {message}"), true);
+                self.status = message;
+            }
+        }
     }
 
     /// Launch a local/depot path through the OS opener. Returns false when the
@@ -66457,8 +66607,9 @@ impl App {
         ));
         rows.push((
             "File associations".to_string(),
-            "In-app only: Open With stores program/argv per extension; the running app cannot \
-             register or change OS file associations. Use Manage Associations for the in-app map."
+            "In-app Open With stores program/argv per extension. On Linux, the desktop \
+             registration script installs a .desktop handler that passes the selected file as a \
+             launch path; the running app cannot change OS associations itself."
                 .to_string(),
         ));
         rows.push((
@@ -70406,8 +70557,16 @@ impl eframe::App for App {
         }
         if let Some(rx) = &self.instance_rx {
             while let Ok(message) = rx.try_recv() {
-                if message.trim() == "focus" {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                match InstanceMessage::decode(&message) {
+                    Some(InstanceMessage::Focus) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    Some(InstanceMessage::Open(path)) => {
+                        self.pending_launch_paths.push_back(path);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        ctx.request_repaint();
+                    }
+                    None => {}
                 }
             }
         }
@@ -70504,6 +70663,7 @@ impl eframe::App for App {
             }
         }
         self.poll();
+        self.process_pending_launch_paths();
         self.run_acceptance_hooks();
         self.reconcile_torn_state();
         self.maybe_fill_openwith_target();
@@ -70901,16 +71061,130 @@ fn instance_socket_path() -> std::path::PathBuf {
     base.join(format!("forcecraft-gui-{user}.sock"))
 }
 
-#[cfg(unix)]
-fn notify_existing_instance(path: &std::path::Path) -> bool {
-    match UnixStream::connect(path) {
-        Ok(mut stream) => {
-            let _ = stream.write_all(b"focus\n");
-            let _ = stream.flush();
-            true
+/// One line of the private single-instance protocol. `focus` keeps the
+/// historical wake-up message; `open` carries one launch path after a tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InstanceMessage {
+    Focus,
+    Open(String),
+}
+
+impl InstanceMessage {
+    fn encode(&self) -> String {
+        match self {
+            Self::Focus => "focus\n".to_string(),
+            Self::Open(path) => format!("{INSTANCE_OPEN_PREFIX}{path}\n"),
         }
+    }
+
+    /// Decode one line from the listener. Unknown messages are ignored so an
+    /// older or newer peer cannot break the focus path.
+    fn decode(line: &str) -> Option<Self> {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line == "focus" {
+            return Some(Self::Focus);
+        }
+        let path = line.strip_prefix(INSTANCE_OPEN_PREFIX)?;
+        if path.is_empty()
+            || path.len() > LAUNCH_PATH_MAX
+            || path.contains(['\n', '\r', '\0'])
+        {
+            return None;
+        }
+        Some(Self::Open(path.to_string()))
+    }
+}
+
+/// Paths from the process arguments. The executable name is skipped, an
+/// explicit `--` ends option parsing, and other leading-dash arguments are
+/// treated as unknown options rather than file names. Duplicates and values
+/// that cannot travel over a one-line socket are dropped, and the result is
+/// bounded so a malformed desktop entry cannot flood the UI.
+fn parse_launch_args<I>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut paths = Vec::new();
+    let mut literal = false;
+    for (index, arg) in args.into_iter().enumerate() {
+        if index == 0 {
+            continue;
+        }
+        if !literal {
+            if arg == "--" {
+                literal = true;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                continue;
+            }
+        }
+        if arg.is_empty()
+            || arg.len() > LAUNCH_PATH_MAX
+            || arg.contains(['\n', '\r', '\0'])
+        {
+            continue;
+        }
+        if !paths.contains(&arg) {
+            paths.push(arg);
+        }
+        if paths.len() >= LAUNCH_PATH_MAX_COUNT {
+            break;
+        }
+    }
+    paths
+}
+
+/// Resolve relative launch paths against the process that read the desktop
+/// entry. The receiver may run with another working directory, so forwarding a
+/// bare relative path would change its meaning.
+fn absolutize_launch_paths(paths: Vec<String>) -> Vec<String> {
+    let base = std::env::current_dir().ok();
+    paths
+        .into_iter()
+        .map(|path| {
+            if path.starts_with("//") || std::path::Path::new(&path).is_absolute() {
+                path
+            } else {
+                base.as_ref()
+                    .map(|base| base.join(&path).to_string_lossy().into_owned())
+                    .unwrap_or(path)
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn notify_existing_instance(path: &std::path::Path, message: &InstanceMessage) -> bool {
+    match UnixStream::connect(path) {
+        Ok(mut stream) => stream
+            .write_all(message.encode().as_bytes())
+            .and_then(|_| stream.flush())
+            .is_ok(),
         Err(_) => false,
     }
+}
+
+/// Forward a second launch to the running instance. An empty path list keeps
+/// the historical focus-only request. A failure before the first path reaches
+/// the listener returns false so the caller starts a new window; a failure
+/// after partial delivery returns true so it does not open a second window.
+#[cfg(unix)]
+fn forward_to_existing_instance(socket: &std::path::Path, paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return notify_existing_instance(socket, &InstanceMessage::Focus);
+    }
+    let mut delivered = false;
+    for path in paths {
+        if notify_existing_instance(socket, &InstanceMessage::Open(path.clone())) {
+            delivered = true;
+        } else if delivered {
+            return true;
+        } else {
+            return false;
+        }
+    }
+    delivered
 }
 
 #[cfg(unix)]
@@ -70927,7 +71201,9 @@ fn start_instance_listener(
             for stream in listener.incoming().flatten() {
                 let mut line = String::new();
                 if BufReader::new(stream).read_line(&mut line).is_ok() {
-                    let line = line.trim().to_string();
+                    // Keep spaces inside or at the end of a path; only the
+                    // line terminator is protocol framing.
+                    let line = line.trim_end_matches(['\r', '\n']).to_string();
                     if !line.is_empty() {
                         let _ = tx.send(line);
                     }
@@ -70938,12 +71214,17 @@ fn start_instance_listener(
 }
 
 fn main() -> eframe::Result<()> {
-    // Single instance policy: a second launch focuses the existing window and
-    // exits. If the socket is stale or cannot be created, start a new window.
+    // Launch paths come from argv (a desktop entry passes `%f`) or from a
+    // second launch forwarded over the private socket. Resolve relative paths
+    // here so the receiver's working directory cannot change their meaning.
+    let launch_paths = absolutize_launch_paths(parse_launch_args(std::env::args()));
+    // Single instance policy: a second launch forwards its paths, focuses the
+    // existing window and exits. If the socket is stale or cannot be created,
+    // start a new window that applies the paths itself.
     #[cfg(unix)]
     let instance_rx = {
         let path = instance_socket_path();
-        if notify_existing_instance(&path) {
+        if forward_to_existing_instance(&path, &launch_paths) {
             return Ok(());
         }
         let _ = std::fs::remove_file(&path);
@@ -70951,6 +71232,7 @@ fn main() -> eframe::Result<()> {
     };
     #[cfg(not(unix))]
     let instance_rx: Option<Receiver<String>> = None;
+    let initial_launch_paths = launch_paths;
 
     // Window geometry is applied before the native window is created so the
     // first frame already has the restored size. Position is not persisted
@@ -70972,7 +71254,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ForceCraft",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc.egui_ctx.clone(), instance_rx)))),
+        Box::new(move |cc| {
+            let mut app = App::new(cc.egui_ctx.clone(), instance_rx);
+            app.pending_launch_paths = initial_launch_paths.into_iter().collect();
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -84605,6 +84891,128 @@ mod os_integration_tests {
         (app, settings)
     }
 
+    fn unique_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "forcecraft-launch-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ))
+    }
+
+    #[test]
+    fn launch_arguments_skip_options_and_accept_a_literal_path() {
+        let args = vec![
+            "forcecraft-gui".to_string(),
+            "/workspace/src/note.txt".to_string(),
+            "--unknown-option".to_string(),
+            "relative.txt".to_string(),
+            "--".to_string(),
+            "-literal.txt".to_string(),
+            "/workspace/src/note.txt".to_string(),
+            "bad\npath.txt".to_string(),
+            "x".repeat(LAUNCH_PATH_MAX + 1),
+        ];
+        assert_eq!(
+            parse_launch_args(args),
+            vec![
+                "/workspace/src/note.txt".to_string(),
+                "relative.txt".to_string(),
+                "-literal.txt".to_string(),
+            ]
+        );
+        assert!(parse_launch_args(vec!["forcecraft-gui".to_string(), "--help".to_string()]).is_empty());
+        assert_eq!(
+            parse_launch_args(vec!["forcecraft-gui".to_string(), "-".to_string()]),
+            vec!["-".to_string()]
+        );
+
+        let cwd = std::env::current_dir().expect("launch directory");
+        assert_eq!(
+            absolutize_launch_paths(vec![
+                "relative.txt".to_string(),
+                "/absolute.txt".to_string(),
+                "//depot/src/note.txt".to_string(),
+            ]),
+            vec![
+                cwd.join("relative.txt").display().to_string(),
+                "/absolute.txt".to_string(),
+                "//depot/src/note.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn instance_protocol_keeps_focus_and_carries_one_path() {
+        assert_eq!(InstanceMessage::decode("focus"), Some(InstanceMessage::Focus));
+        assert_eq!(InstanceMessage::decode("focus\r\n"), Some(InstanceMessage::Focus));
+        let path = "/workspace/a file\twith-tab.txt";
+        let encoded = InstanceMessage::Open(path.to_string()).encode();
+        assert_eq!(
+            InstanceMessage::decode(&encoded),
+            Some(InstanceMessage::Open(path.to_string()))
+        );
+        assert_eq!(InstanceMessage::decode("open\t"), None);
+        assert_eq!(InstanceMessage::decode("open\tbad\npath"), None);
+        assert_eq!(InstanceMessage::decode("other"), None);
+    }
+
+    #[test]
+    fn launch_path_selects_a_workspace_file_and_rejects_outside_missing_or_unmapped() {
+        let (mut app, _settings) = test_app("launch-select");
+        let root = unique_dir("root");
+        let outside = unique_dir("outside");
+        std::fs::create_dir_all(root.join("src")).expect("workspace root");
+        std::fs::create_dir_all(&outside).expect("outside root");
+        let file = root.join("src").join("note.txt");
+        std::fs::write(&file, b"launch path\n").expect("workspace file");
+        let outside_file = outside.join("other.txt");
+        std::fs::write(&outside_file, b"outside\n").expect("outside file");
+
+        app.cwd = root.display().to_string();
+        app.workspace_choice.clear();
+        app.client_root = None;
+        app.client_spec_root = None;
+        app.workspace_editor = None;
+
+        app.apply_launch_path(&file.display().to_string())
+            .expect("a file inside the workspace is selected");
+        assert_eq!(app.active_tab, MainTab::Files);
+        let selected = app.selected_tree.as_ref().expect("a tree selection");
+        assert!(selected.is_file);
+        assert_eq!(
+            selected.workspace_path,
+            file.canonicalize().unwrap().display().to_string()
+        );
+        assert!(app.status.contains("Selected"));
+
+        let outside_error = app
+            .apply_launch_path(&outside_file.display().to_string())
+            .expect_err("a sibling directory must be refused");
+        assert!(outside_error.contains("outside the workspace root"));
+
+        let missing = root.join("src").join("absent.txt");
+        let missing_error = app
+            .apply_launch_path(&missing.display().to_string())
+            .expect_err("a missing workspace path must be reported");
+        assert!(missing_error.contains("does not exist"));
+
+        let unmapped_error = app
+            .apply_launch_path("//depot/src/absent.txt")
+            .expect_err("an unmapped depot path must not be guessed");
+        assert!(unmapped_error.contains("not in the loaded workspace tree"));
+
+        let parent_error = app
+            .apply_launch_path("//depot/../outside.txt")
+            .expect_err("a depot path with a parent component must be refused");
+        assert!(parent_error.contains("parent component"));
+
+        std::fs::remove_dir_all(&root).expect("cleanup workspace");
+        std::fs::remove_dir_all(&outside).expect("cleanup outside");
+    }
+
     #[test]
     fn depot_open_uses_the_have_listing_before_a_client_spec_loads() {
         let (mut app, _settings) = test_app("os-open-have");
@@ -84673,13 +85081,13 @@ mod os_integration_tests {
                 .unwrap_or_default()
         ));
         let rx = start_instance_listener(path.clone()).expect("instance listener");
-        assert!(notify_existing_instance(&path));
+        assert!(notify_existing_instance(&path, &InstanceMessage::Focus));
         let message = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("focus message");
         assert_eq!(message, "focus");
         std::fs::remove_file(&path).expect("remove socket");
-        assert!(!notify_existing_instance(&path));
+        assert!(!notify_existing_instance(&path, &InstanceMessage::Focus));
     }
 
     #[cfg(unix)]
@@ -84693,7 +85101,10 @@ mod os_integration_tests {
 
 #[cfg(all(test, unix))]
 mod instance_socket_tests {
-    use super::{notify_existing_instance, start_instance_listener};
+    use super::{
+        forward_to_existing_instance, notify_existing_instance, start_instance_listener,
+        InstanceMessage,
+    };
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
@@ -84718,7 +85129,7 @@ mod instance_socket_tests {
         assert_eq!(mode, 0o600, "the instance socket must stay private");
 
         assert!(
-            notify_existing_instance(&path),
+            notify_existing_instance(&path, &InstanceMessage::Focus),
             "a bound listener accepts the second launch"
         );
         assert_eq!(
@@ -84731,12 +85142,37 @@ mod instance_socket_tests {
     }
 
     #[test]
+    fn launch_path_is_forwarded_before_the_sender_exits() {
+        let path = test_socket_path("open");
+        let _ = std::fs::remove_file(&path);
+        let rx = start_instance_listener(path.clone()).expect("the listener binds");
+
+        let files = vec!["/workspace/src/note.txt".to_string()];
+        assert!(forward_to_existing_instance(&path, &files));
+        let line = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the launch path reaches the running instance");
+        assert_eq!(
+            InstanceMessage::decode(&line),
+            Some(InstanceMessage::Open(
+                "/workspace/src/note.txt".to_string()
+            ))
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn missing_socket_starts_a_new_instance() {
         let path = test_socket_path("missing");
         let _ = std::fs::remove_file(&path);
         assert!(
-            !notify_existing_instance(&path),
+            !notify_existing_instance(&path, &InstanceMessage::Focus),
             "no listener must not report an existing instance"
+        );
+        assert!(
+            !forward_to_existing_instance(&path, &["/workspace/file.txt".to_string()]),
+            "a path request must also start a new instance when nothing listens"
         );
     }
 }

@@ -1,0 +1,13 @@
+# Live launch-path rejection records
+
+Both runs used the same screenshot driver with a disposable loopback server and workspace.
+
+## outside
+scripts/gui-screenshot.sh --view files --launch /tmp/opencode/fc-459-outside.txt --out /tmp/opencode/790-launch-path-outside.png ...
+Observed: launch: Cannot open launch path \x27/tmp/opencode/fc-459-outside.txt\x27: the path is outside the workspace root <sandbox>/workspace
+
+## missing
+scripts/gui-screenshot.sh --view files --launch '@WS@/src/missing.txt' --out /tmp/opencode/791-launch-path-missing.png ...
+Observed: launch: Cannot open launch path \x27<sandbox>/workspace/src/missing.txt\x27: the path does not exist: <sandbox>/workspace/src/missing.txt
+
+In both frames the Files rows and tree selection stay on the loaded workspace; no file is opened, added or removed.

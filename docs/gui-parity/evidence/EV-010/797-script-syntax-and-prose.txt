@@ -1,0 +1,20 @@
+# Script syntax and original-prose checks
+
+## bash -n scripts/install-gui-desktop-linux.sh
+ok
+
+## bash -n scripts/tests/test-install-gui-desktop.sh
+ok
+
+## bash -n scripts/gui-screenshot.sh
+ok
+
+## scripts/check-original-prose.sh
+original-prose: ok
+
+## scripts/tests/test-gui-screenshot.sh
+ok - smoke reports a valid PPM
+ok - no display is refused
+ok - no display explains the fix
+
+24 passed, 0 failed
