@@ -1,0 +1,45 @@
+Revision-suffix sync summary and residual
+Task: #457
+Branch: issue/457-get-revision
+Implementation commit: ccd60ef0ef5dba2f779f7c0dff1ef5d097828839
+
+Source map
+----------
+- Server/src/main.rs: split_sync_rev, sync_pattern_matches and SyncRev.
+- Server/src/main.rs: user-sync/user-update handler splits the suffix before
+  depot/workspace mapping, hydrates histories for #N, selects the target
+  revision per matched depot, and keeps have/have_rev and opened-file
+  conflicts on the normal sync path.
+- Client/src/session.rs: test that the operand is forwarded unchanged and a
+  missing-revision record sets the error outcome.
+- Gui/src/main.rs: get_revision_suffix, get_revision_finish_status, the
+  Get Revision dialog validation, the History action target, and the finish
+  status override.
+
+Verified syntax
+---------------
+path#N, path#head, path#have, bare path (head). N may be a historical
+revision; #head is the head; #have is the client's have row and errors when no
+row exists. Depot and absolute/relative workspace spelling both work. A
+directory still expands to dir/... .
+
+Test counts at the implementation commit
+----------------------------------------
+- Server focused sync: 9 passed.
+- Client full: 104 + 25 passed.
+- GUI full: 351 passed.
+- cargo check -p forcecraft: clean.
+- Original-prose check: ok.
+
+Residual
+--------
+- Only decimal, #head and #have selectors are supported. Change, date, label
+  and revision-range selectors after '#' are not sync selectors; they remain
+  part of the path and produce the ordinary "no such file(s)" reply.
+- A revision suffix on a directory expansion applies that revision to every
+  matched file; per-file revision sets and revision ranges are not supported.
+- The standalone dialog requires an explicit suffix and keeps itself open with
+  a status hint when the suffix is missing or unknown.
+- No live GUI frame was captured for Get Revision; the dialog action, suffix
+  validation and finish status are unit-tested, and the core path is
+  live-verified from the CLI on a disposable loopback server.

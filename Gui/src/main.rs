@@ -3752,6 +3752,36 @@ fn command_text(func: &str, args: &[String]) -> String {
     text
 }
 
+/// Split a Get Revision operand into its path and revision selector. Only the
+/// selectors the client core understands are accepted; a bare path would be an
+/// ordinary head sync and does not belong in the Get Revision action.
+fn get_revision_suffix(spec: &str) -> Option<(&str, &str)> {
+    let (path, selector) = spec.rsplit_once('#')?;
+    if path.trim().is_empty() || selector.trim().is_empty() {
+        return None;
+    }
+    if selector.eq_ignore_ascii_case("head")
+        || selector.eq_ignore_ascii_case("have")
+        || selector.parse::<u32>().is_ok()
+    {
+        Some((path, selector))
+    } else {
+        None
+    }
+}
+
+/// The final status for a Get Revision sync. Naming the target keeps a failure
+/// tied to the revision the user asked for instead of a generic "Sync failed".
+fn get_revision_finish_status(target: &str, error: bool, cancelled: bool) -> String {
+    if cancelled {
+        format!("Get Revision cancelled: {target}")
+    } else if error {
+        format!("Get Revision failed: {target}; see the Log")
+    } else {
+        format!("Got {target}")
+    }
+}
+
 /// A short, honest stop report. It names what was already applied instead of
 /// presenting a client-side stop as a server rejection.
 fn cancel_summary(job: Job, report: &CancelReport) -> String {
@@ -18008,6 +18038,10 @@ struct App {
     /// True after a History "Get Revision" sync so the finish chain refreshes
     /// Files and the have list without disturbing the selected revision row.
     refresh_after_history_sync: bool,
+    /// The `path#rev` last requested through Get Revision. It stays set until
+    /// that sync finishes so success and failure name the exact target instead
+    /// of showing a generic sync status.
+    get_revision_target: Option<String>,
     sort_col: [usize; MAIN_TAB_COUNT],
     sort_asc: [bool; MAIN_TAB_COUNT],
     history_file_sort_col: usize,
@@ -20170,6 +20204,7 @@ impl App {
             history_file_state,
             history: HistoryState::default(),
             refresh_after_history_sync: false,
+            get_revision_target: None,
             sort_col: [0; MAIN_TAB_COUNT],
             sort_asc: [
                 true, true, false, true, false, true, true, true, true, true, true, true, true, true,
@@ -26347,6 +26382,14 @@ impl App {
                         | Job::ListRepos
                 ) {
                     self.live_data = true;
+                }
+            }
+            if job == Job::Sync {
+                if let Some(target) = self.get_revision_target.take() {
+                    self.status = get_revision_finish_status(&target, error, cancelled);
+                    if !error && !cancelled {
+                        self.push(format!("fcc: got {target}"), false);
+                    }
                 }
             }
             if matches!(job, Job::Info | Job::Login | Job::Clients) {
@@ -50352,9 +50395,10 @@ impl App {
         };
         let spec = format!("{depot}#{rev}");
         self.push(format!("fcc: user-sync {spec}"), false);
-        self.start(Job::Sync, "user-sync", vec![spec]);
+        self.start(Job::Sync, "user-sync", vec![spec.clone()]);
         if self.busy == Some(Job::Sync) {
             self.refresh_after_history_sync = true;
+            self.get_revision_target = Some(spec.clone());
             self.status = format!("Getting {depot}#{rev}…");
         }
     }
@@ -65782,11 +65826,11 @@ impl App {
             .collapsible(false)
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
-                ui.label("Depot or workspace path to sync:");
+                ui.label("Depot or workspace path with a revision suffix:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.get_revision_path)
                         .desired_width(420.0)
-                        .hint_text("//depot/dir/file.txt#3 or /workspace/path"),
+                        .hint_text("//depot/dir/file.txt#3, #head or #have"),
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -65804,8 +65848,27 @@ impl App {
             });
         if apply {
             let path = self.get_revision_path.trim().to_string();
-            self.get_revision_open = false;
-            self.start(Job::Sync, "user-sync", vec!["-f".to_string(), path]);
+            if let Some((_, selector)) = get_revision_suffix(&path) {
+                self.get_revision_open = false;
+                let target = if selector.eq_ignore_ascii_case("head")
+                    || selector.eq_ignore_ascii_case("have")
+                {
+                    format!("{path} ({})", selector.to_ascii_lowercase())
+                } else {
+                    format!("{path} (revision {selector})")
+                };
+                self.push(format!("fcc: user-sync {path}"), false);
+                self.start(Job::Sync, "user-sync", vec!["-f".to_string(), path.clone()]);
+                if self.busy == Some(Job::Sync) {
+                    self.get_revision_target = Some(target.clone());
+                    self.status = format!("Getting {target}…");
+                }
+            } else {
+                // Keep the dialog open and name the missing piece; a bare path
+                // is an ordinary sync and would make the action look successful.
+                self.status =
+                    "Get Revision needs a path with #rev, #head or #have.".to_string();
+            }
         } else if !open {
             self.get_revision_open = false;
         }
@@ -86228,5 +86291,65 @@ mod admin_panel_tests {
         assert!(sections.contains(&AdminSection::Protections));
         assert!(sections.contains(&AdminSection::Triggers));
         assert!(sections.contains(&AdminSection::Configuration));
+    }
+}
+
+#[cfg(test)]
+mod get_revision_tests {
+    use super::*;
+
+    fn test_app() -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new("get-revision");
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    #[test]
+    fn get_revision_accepts_only_supported_selectors() {
+        assert_eq!(
+            get_revision_suffix("//depot/dir/file.txt#3"),
+            Some(("//depot/dir/file.txt", "3"))
+        );
+        assert_eq!(
+            get_revision_suffix("/workspace/dir/file.txt#head"),
+            Some(("/workspace/dir/file.txt", "head"))
+        );
+        assert_eq!(
+            get_revision_suffix("//depot/dir/file.txt#have"),
+            Some(("//depot/dir/file.txt", "have"))
+        );
+        // A bare path is an ordinary sync, and an unknown selector is refused
+        // before any command is sent.
+        assert_eq!(get_revision_suffix("//depot/dir/file.txt"), None);
+        assert_eq!(get_revision_suffix("//depot/dir/file.txt#"), None);
+        assert_eq!(get_revision_suffix("//depot/dir/file.txt#label"), None);
+        assert_eq!(get_revision_suffix("#2"), None);
+    }
+
+    #[test]
+    fn get_revision_status_names_the_target_on_failure_and_success() {
+        let target = "//depot/dir/file.txt#3 (revision 3)";
+        assert_eq!(
+            get_revision_finish_status(target, true, false),
+            "Get Revision failed: //depot/dir/file.txt#3 (revision 3); see the Log"
+        );
+        assert_eq!(
+            get_revision_finish_status(target, true, true),
+            "Get Revision cancelled: //depot/dir/file.txt#3 (revision 3)"
+        );
+        assert_eq!(
+            get_revision_finish_status(target, false, false),
+            "Got //depot/dir/file.txt#3 (revision 3)"
+        );
+    }
+
+    #[test]
+    fn the_get_revision_action_opens_the_dialog_with_a_clean_path() {
+        let (mut app, _settings) = test_app();
+        app.get_revision_path = "stale".to_string();
+        app.handle_action(Action::GetRevision);
+        assert!(app.get_revision_open);
+        assert!(app.get_revision_path.is_empty());
+        assert!(app.get_revision_target.is_none());
     }
 }
