@@ -164,6 +164,15 @@ parity suite was rerun after the store/lazy changes on issue #450: client
 and
 [`761-m8-parity-store-lazy.txt`](../gui-parity/evidence/EV-010/761-m8-parity-store-lazy.txt).
 
+Small-body memory was re-measured at 1M rows with a distinct 1 KiB body on
+every file and revision (issue #451). The default whole-map startup was
+1,330.2 MiB versus 1,330.4 MiB for a zero-body control, so body bytes were not
+retained; the same store on the opt-in store+lazy path started at 7.7 MiB,
+listed 1,000,001 rows at a 9.2 MiB HWM and returned the 1,024-byte body
+exactly. See
+[`../gui-parity/evidence/EV-010/778-lazy-small-bodies.txt`](../gui-parity/evidence/EV-010/778-lazy-small-bodies.txt)
+and the [small-body benchmark](../load-benchmarks.md#small-body-startup--1000000-files-2026-12-07-issue-451).
+
 Known follow-ups after M7:
 
 - wildcard, bare-basename, `//...`, unbounded `print`/`grep`/`sizes` and the

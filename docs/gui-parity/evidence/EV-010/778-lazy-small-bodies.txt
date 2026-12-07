@@ -1,0 +1,115 @@
+EV-010 — lazy small revision bodies at 1M rows (issue #451)
+2026-12-07
+
+What ran
+--------
+The large-metadata acceptance harness was extended with --body-bytes so every
+synthetic file/revision row points at its own content-addressed small body. The
+harness seeds one real file through fcc, clones the metadata rows, publishes the
+distinct blobs, restarts the server and measures readiness, process RSS/HWM, a
+full listing, targeted fstat, a byte-exact print and restart.
+
+Three runs on the issue branch:
+
+  # 1M rows, 1,024-byte body on every row (1,000,001 blobs; 1,024,000,000
+  #    synthetic body bytes), default whole-map metadata path:
+  scripts/acceptance-1m.sh --files 1000000 --body-bytes 1024 --timeout 1200
+
+  # Control: same rows, every row reuses the single small seed body, default
+  # whole-map path:
+  scripts/acceptance-1m.sh --files 1000000 --timeout 1200
+
+  # 1M rows, 1,024-byte body on every row, opt-in store+lazy path:
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    scripts/acceptance-1m.sh --files 1000000 --body-bytes 1024 --timeout 1200
+
+The default path exercises the worst case: it loads the whole file/revision map,
+so any startup body hydration would be visible as retained bytes. The
+store+lazy path is the bounded-metadata alternative and was already documented
+at 1M; this rerun uses distinct bodies instead of one shared template.
+
+Environment
+-----------
+- Tree: worktree /home/alessio/OpenCodeProjects/p4d/fc-wt-451, branch
+  issue/451-lazy-bodies.
+- Commit: 3dd7396c1f67b9e64fea6fb84786169b69314d8d.
+- Host: Linux 6.12.0-264.22.1.el10_3.x86_64 x86_64 GNU/Linux, 32 logical CPUs.
+- Toolchain: rustc 1.100.0 (0ef1bc386 2026-11-09), cargo 1.100.0
+  (3acc79c0c 2026-11-05).
+- Build: cargo build --release -p forcecraft --bins and
+  cargo build --release -p forcecraft-client.
+- Server: target/release/forcecraft 0.2.0
+  sha256 ed2062e2ff30cb6a99dbceb4f261b9efe8e773c76d7e5e244011410830f9175d
+- Client: target/release/fcc 0.2.0
+  sha256 f919ee9501b8d1a273ed9226f63a43b9d78d1e684bbb352c2fbcb4466265635f
+- Sandbox parent: TMPDIR=/home/alessio/OpenCodeProjects/p4d/bench-tmp. The
+  host /tmp tmpfs has 1,048,576 inodes; one million distinct blobs exceed that,
+  so the run used a disk-backed parent. Process RSS is independent of the
+  filesystem.
+- Each run used a fresh root, disposable loopback port, user, client and
+  workspace; all runs exited 0 with zero failures.
+
+Results
+-------
+| Measurement | 1M rows, default, 0-byte control | 1M rows, default, 1,024-byte bodies | 1M rows, store+lazy, 1,024-byte bodies |
+|---|---:|---:|---:|
+| Synthetic body bytes | 1 shared 23-byte seed body | 1,024,000,000 bytes | 1,024,000,000 bytes |
+| Distinct blob files | 1 (template) | 1,000,001 | 1,000,001 |
+| Seed/metadata time | 9,229 ms | 35,752 ms | 36,212 ms |
+| Startup | 4,829 ms · 1,330.4 MiB RSS · 1,330.4 MiB HWM | 5,713 ms · 1,330.2 MiB RSS · 1,330.2 MiB HWM | 394 ms · 7.7 MiB RSS · 7.7 MiB HWM |
+| Full listing | 3,132 ms · 1,000,001 lines · 1,342.0 MiB HWM | 2,345 ms · 1,000,001 lines · 1,341.9 MiB HWM | 3,779 ms · 1,000,001 lines · 9.2 MiB HWM |
+| `files -m 1000` | 188 ms | 216 ms | 20 ms |
+| Targeted `fstat` | 20/20, 137.0 ms avg | 20/20, 136.8 ms avg | 20/20, 18.4 ms avg |
+| Byte-exact `print -q` | not applicable | 1,024 bytes, 149 ms | 1,024 bytes, 21 ms |
+| Restart | 4,835 ms · 1,330.1 MiB RSS | 5,685 ms · 1,330.1 MiB RSS | 398 ms · 8.1 MiB RSS |
+| Backup/restore `files -m 1` | 186 ms, passed | 184 ms, passed | 18 ms, passed |
+
+The body-bearing default run starts at 1,330.2 MiB, 0.2 MiB below the zero-body
+control and far below the +976.6 MiB a per-row copy of the synthetic bodies
+would add. Startup RSS therefore does not scale with total small-body bytes on
+either path. The 1,330 MiB itself is the default whole-map metadata cost at 1M
+rows (M2-M7 scope), not body retention. The store+lazy run starts at 7.7 MiB
+and lists 1,000,001 rows at a 9.2 MiB HWM while every row still has a distinct
+1 KiB body.
+
+The print check compares the client output byte-for-byte with a regenerated
+1,024-byte body; both runs match. A 1,000-row sanity run created 1,001 distinct
+blob files (1,000 synthetic plus the template) and passed the same check.
+
+Regression coverage
+-------------------
+- `startup_load_keeps_distinct_small_bodies_lazy` in
+  `Server/src/main.rs` saves a store where every record and revision has its own
+  4 KiB body, loads the flag-off whole map, runs the startup metadata pass, and
+  asserts zero retained body bytes. It then checks each size/digest and reads
+  the exact bytes through the lazy text path.
+- `cache_budget_bounds_many_distinct_small_bodies` inserts 1,024 distinct 1 KiB
+  bodies into a 64 KiB cache and asserts it holds at most 65,536 bytes and 64
+  entries.
+- `cargo test -p forcecraft small_bodies`: 2 passed.
+- `cargo test -p forcecraft --bin forcecraft`: 312 passed.
+- `cargo test -p forcecraft store`: 24 passed.
+- `cargo check -p forcecraft` and `scripts/check-original-prose.sh`: clean.
+
+Documented budget and eviction
+------------------------------
+The lazy read path is `read_blob`, backed by `ContentCache`, a least-recently-
+used cache keyed by the immutable content id. Defaults:
+`FORCECRAFT_CONTENT_CACHE_BYTES=67108864` (64 MiB),
+`FORCECRAFT_CONTENT_CACHE_ENTRIES=100000`, and
+`FORCECRAFT_CONTENT_CACHE_ENTRY_BYTES=1048576` (1 MiB). A body above the entry
+cap is not cached; eviction runs after each insert and removes the least
+recently used key until both the byte and entry limits hold. Bodies above the
+64 KiB `INLINE_CONTENT_LIMIT` keep the existing stream-from-blob path, so the
+cache and startup memory never grow with repository body size. The same limits
+are recorded in docs/observability.md section 5.
+
+Limitations and residual
+------------------------
+- Synthetic 1 KiB text bodies are used, not a production mix; distinct bodies
+  are deterministic and unique per row.
+- The default path still pays the whole-map metadata cost at 1M rows; this
+  record only isolates body retention and does not change that M7 target.
+- The store+lazy path remains opt-in and off by default.
+- Backup/restore copied the full 1 GiB CAS tree; no interrupted transfer,
+  multi-host network or TLS run is included.
