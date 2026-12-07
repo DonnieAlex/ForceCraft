@@ -1,0 +1,17 @@
+Server binary test suite (issue #454)
+Date: 2026-12-07
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/bench-tmp/target-454 \
+    cargo test -p forcecraft --bin forcecraft
+
+Result: 326 passed, 0 failed, 0 ignored, 0 filtered out (75.52 s).
+
+The run includes the write-family tests, the new first-write cases, the lazy
+revision on/off matrix, the metadata store read tests, replication, resolve,
+quota, TLS, MFA, audit and admission suites. The private target directory was
+used because another issue was building sync/client code into the shared target
+directory during this run; the private directory prevents a concurrent
+worktree's test binary from being executed in place of this branch's build.
+
+No test is ignored and no compiler error was produced. The only warning is the
+pre-existing `unused_mut` in a spool test; it is outside this change.

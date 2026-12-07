@@ -1,0 +1,47 @@
+First-write source and test map (issue #454)
+Date: 2026-12-07
+Branch: issue/454-first-mutation
+
+Server/src/main.rs
+------------------
+- `mutation_primes_targeted_files(func)` names the write commands that only
+  inspect their own paths: add/edit/open/delete, move/rename, revert, submit,
+  reopen, flush, merge, shelve/unshelve, lock/unlock, resolve/integrate/copy
+  and the submit/shelve follow-up frames.
+- `load_deferred_files(state, root, depots)` opens the store once and inserts
+  missing rows untracked. Existing rows and pending removals win.
+- `prepare_write_files(state, root, func, msg, cwd, client)` chooses between
+  targeted priming and the full snapshot fallback. It collects open files,
+  unresolved records, shelved rows for unshelve, and positional path arguments.
+- The command boundary uses `prepare_write_files` before a mutating command.
+- `ensure_snapshot_files` now merges a full store load into a possibly primed
+  map: existing rows and pending removals are preserved, then `files_loaded`
+  is set.
+- `persist_locked` merges `load_files` into a primed deferred map before a named
+  snapshot, keeping the in-memory rows and removing none.
+
+Tests in Server/src/main.rs (module `lazy_write_tests`)
+-------------------------------------------------------
+- `first_add_and_submit_keep_the_deferred_file_map_bounded`: 300 stored rows,
+  deferred load, `add` + `submit`; the map stays under four rows, the new file
+  is durable and untouched rows remain after a full reload.
+- `first_edit_submit_primes_only_the_opened_depot`: an edit submit appends
+  revision 2 from the stored history without loading the 301-row map.
+- `first_shelve_keeps_the_deferred_file_map_bounded`: a shelf does not rewrite
+  the head and persists the shelved body with the same bounded map.
+- `whole_map_write_commands_keep_the_snapshot_fallback`: `user-sync` still
+  materializes the 20-row fixture.
+- `missing_store_first_write_keeps_the_loaded_snapshot`: a loaded snapshot is
+  not replaced when the database is absent.
+- Existing focused write tests still cover lazy flag on/off submit, resubmit,
+  revert, resolve, integrate, undo, unsubmit and shelf durability.
+
+scripts/acceptance-1m.sh
+------------------------
+- New `--first-write` option: after the seeded reads it creates one local file,
+  runs `add` and `submit`, records server RSS and `VmHWM`, checks the listing,
+  then checks the restarted server lists and prints the exact bytes.
+- New metrics: `first_write_pre_*`, `first_write_add_*`,
+  `first_write_submit_*`, `first_write_files_ok`,
+  `first_write_restart_print_*`.
+- `# first_write:` is recorded in the summary header.

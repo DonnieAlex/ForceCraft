@@ -1,0 +1,41 @@
+First-write restart and reload durability (issue #454)
+Date: 2026-12-07
+
+Live acceptance run (after binary, 1,000,001 rows)
+--------------------------------------------------
+The `--first-write` phase created `//depot/first-write.txt` with the bytes
+`forcecraft first write\n` and submitted it. The harness then:
+
+1. Stopped the server.
+2. Restarted it on the same root with the same store+lazy flags.
+3. Ran `fcc files //depot/first-write.txt`: exactly one row.
+4. Ran `fcc print -q //depot/first-write.txt` and compared byte-for-byte with
+   the source file: exact at 18 ms.
+5. Copied the whole root to a backup directory, started a second server from
+   the copy and listed one row.
+
+Restart metrics: 404 ms, 8.1 MiB RSS, 8.1 MiB HWM. Backup copy: 173 ms.
+The seeded 1,000,001 rows were still present (the full listing in the same run
+returned 1,000,001 lines before the write), so restart did not drop either the
+new row or the untouched store rows.
+
+Repository-level reload checks
+------------------------------
+`first_add_and_submit_keep_the_deferred_file_map_bounded` performs a full
+`metadata::load` after the protocol run. It asserts 301 rows, the new
+`//depot/new.txt` at revision 1 with the submitted digest, and an untouched
+bulk row at `//depot/bulk/0299.txt`.
+
+`first_edit_submit_primes_only_the_opened_depot` reloads the store and asserts
+the edited file has revisions [1, 2] with the stored revision 1 body preserved
+and revision 2 carrying the new digest.
+
+`first_shelve_keeps_the_deferred_file_map_bounded` reloads and asserts the head
+is still revision 1 (a shelf does not rewrite history), the change status is
+`shelved`, the shelved body digest is the uploaded one, and the untouched bulk
+row remains.
+
+The shadow of the old full-map load is also checked: the first write leaves
+`files_loaded == false`, and the untouched bulk rows are absent from the
+in-memory map, so their presence after the reload proves they came back from
+the store rather than from a resident clone.
