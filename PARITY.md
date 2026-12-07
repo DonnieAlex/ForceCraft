@@ -29,7 +29,7 @@ documentation or packaging change.
 | Server | `p4d` `2025.2/2882317` | `forcecraft` `0.2.0` | 81 | **81** | **0** | 2026-11-28 |
 | Client | `p4` `2025.2/2882317` | `fcc` `0.2.0` | 69 | **69** | **0** | 2026-11-23 |
 
-Both suites exit `0`. The workspace suite is **969 tests** (server 515, client
+Both suites exit `0`. The workspace suite is **974 tests** (server 520, client
 122, GUI 332). These numbers are a measured status, not a claim of complete
 parity. The server suite covers an 81-case read/write-command matrix after an
 identical two-revision write flow; the client suite covers 69 client-focused
@@ -99,7 +99,7 @@ wording or unsupported tunables; all of them are now fixed.
 | [`scripts/parity-authz.sh`](scripts/parity-authz.sh) | 70 | Protections, security levels, ownership, and restricted commands. |
 | [`scripts/daemons.sh`](scripts/daemons.sh) | — | Proxy and broker pass-through smoke tests. |
 | [`scripts/topology.sh`](scripts/topology.sh) | — | Broker → proxy → server integrated smoke test. |
-| `cargo test --workspace` | 969 | Server 515, client 122, GUI 332. |
+| `cargo test --workspace` | 974 | Server 520, client 122, GUI 332. |
 
 All of the above pass at the recorded heads; the server suite is 81/81 and the
 client suite is 69/69.
