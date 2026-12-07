@@ -18,8 +18,8 @@ Final confirmation run on **2026-11-23 18:04 UTC** on Linux x86_64:
 | Item | Value |
 |---|---|
 | Reference client | `p4` build 2025.2/2882317 (2026/01/27) |
-| Subject client | `fcc 0.1.0` |
-| Server | ForceCraft `ForceCraft/LINUX26X86_64/0.1.0` (2026/11/22) |
+| Subject client | `fcc 0.2.0` (release identity; the recorded run predates the version bump and reported `0.1.0`) |
+| Server | ForceCraft `0.2.0` (release identity; the recorded run predates the version bump and reported `0.1.0`) |
 | Compared cases | **69** |
 | Passed | **69** |
 | Failed | **0** |

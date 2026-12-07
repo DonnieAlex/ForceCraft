@@ -8,13 +8,14 @@ the official reference server (`p4d`), with both servers driven by the official
 ## Result at a glance
 
 Run on **2026-11-28** on Linux x86_64 after the SQLite, quota, lazy-body and
-open-file sync work (the 2026-11-25 result below was also 73/73; the open-file sync cases bring the current matrix to 79):
+open-file sync work (the 2026-11-25 result was also 73/73; the eight open-file
+sync cases bring the current matrix to 81):
 
 | Item | Value |
 |---|---|
 | Reference server | official `p4d` `P4D/LINUX26X86_64/2025.2/2882317` |
 | Reference client | `p4` build 2025.2/2882317 (2026/01/27) |
-| Subject | ForceCraft `ForceCraft/LINUX26X86_64/0.1.0` (2026/11/22) |
+| Subject | ForceCraft `0.2.0` (release identity; the recorded run predates the version bump and reported `0.1.0`) |
 | Compared cases | **81** |
 | Matched | **81** |
 | Known divergences | **0** |
@@ -315,9 +316,11 @@ two lines (`<local> - vs <source>#rev`, `//client/rel - copy from|ignored <sourc
 
 ## Resolved differences (historical record, 2026-11-25)
 
-These are the only divergences in the current run. The previously reported
-`describe` history/`-s`, `annotate`, empty `opened`, `spec stream`, missing
-change, and missing file differences now match and are no longer listed.
+These were the divergences in the 2026-11-23 run. All of them are resolved and
+the current matrix is 81/81; the descriptions are retained as history only. The
+previously reported `describe` history/`-s`, `annotate`, empty `opened`,
+`spec stream`, missing change, and missing file differences also match and are no
+longer listed.
 
 ### D1 — `counters` exposes different server-internal counters
 
@@ -404,11 +407,11 @@ comment/formatting divergence.
 
 | Plan phase | Exercised here | Notes |
 |---|---|---|
-| [Phase 0 — Foundation](PLAN.md#phase-0--foundation-done) | `info`, `depots`, client spec, `clients`, two-revision history | Mostly matches; `spec client` is D5. |
+| [Phase 0 — Foundation](PLAN.md#phase-0--foundation-done) | `info`, `depots`, client spec, `clients`, two-revision history | Match; the former `spec client` divergence (D5) is resolved. |
 | [Phase 1 — Read commands](PLAN.md#phase-1--read-commands-done) | inventory, history, content, workspace, specs, config, negatives | 81 matches; no open divergences. |
 | [Phase 2 — Workspace lifecycle](PLAN.md#phase-2--workspace-lifecycle-done) | `add`, `edit`, two setup `submit`s; later `add`/`submit`/`lock`/`revert`/`sync` | Setup output is not compared; the later write flow is. |
-| [Phase 3 — Authentication & security](PLAN.md#phase-3--authentication--security-done) | default `protects` read | match; no login/tickets/TLS/installed protection table in this matrix. |
-| [Phase 4 — Branching, labels, jobs](PLAN.md#phase-4--branching-labels-jobs-done) | empty lists, label/branch/job templates | Labels/branches match; job template D6; no creation/integration. |
+| [Phase 3 — Authentication & security](PLAN.md#phase-3--authentication--security-done) | default `protects` read | Match; no login/tickets/TLS/installed protection table in this matrix. |
+| [Phase 4 — Branching, labels, jobs](PLAN.md#phase-4--branching-labels-jobs-done) | empty lists, label/branch/job templates | Labels/branches match; the former job-template divergence (D6) is resolved; no creation/integration. |
 | [Phase 5 — Streams & graph](PLAN.md#phase-5--streams--graph-done) | `streams`, `servers`, `repos`, stream template | Lists and `spec stream` match; no stream depot/switch/graph. |
 | [Phase 6 — Durability, admin, scale](PLAN.md#phase-6--durability-admin-scale-done) | not exercised | No restart, checkpoint, journal, verify, or scale test. |
 | [Packaging & CI](PLAN.md#packaging--ci-done) | local/manual only | CI images do not ship `p4d`/`p4`; see the CI note above. |
@@ -429,11 +432,11 @@ comment/formatting divergence.
 - **Do not normalize away a divergence to make the suite green.** Only add a
   normalization rule when the text is genuinely environment-dependent, keep it
   as narrow as possible, and document it in both the script and this file.
-- **The former 11 failures were output-template/default differences, now fixed.**
-  They are spec help/template and default-field differences (D5, D6, D7), plus
-  server-internal counters, default protections, typemap help, and configure
-  reporting (D1, D2, D3, D4). Decide explicitly whether each should be aligned
-  with the reference or documented as an intentional product difference.
+- **The former 11 failures were output-template/default differences, all fixed
+  on 2026-11-25.** They were spec help/template and default-field differences
+  (D5, D6, D7), plus server-internal counters, default protections, typemap
+  help, and configure reporting (D1, D2, D3, D4). The D entries are history; the
+  current matrix contains no open divergence.
 - **Keep the fixed cases covered.** `describe` history/`-s`/`-ds`, `annotate`,
   empty `opened`/`opened -a`, binary `print`, `print -a`, `filelog -m`,
   `fstat -T`, `spec stream`, missing change, and missing file now match; do not

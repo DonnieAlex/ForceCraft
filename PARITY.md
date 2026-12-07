@@ -1,6 +1,7 @@
 # ForceCraft parity status
 
-ForceCraft is tested against official reference server in two independent directions:
+ForceCraft 0.2.0 is the first public release. It is tested against the official
+reference server in two independent directions:
 
 | Axis | Reference | Subject | Harness |
 |---|---|---|---|
@@ -15,26 +16,43 @@ roots, addresses, ports, dates, times, uptime, license lines, mutable IDs, and
 temporary paths. Wording, flags, counts, ordering, blank lines, stream routing,
 and exit codes are not relaxed.
 
-Results on **2026-11-25**, Linux x86_64 (client suite re-run the same day):
+## Current result — 0.2.0
 
-| Suite | Reference version | Subject version | Cases | Match | Divergence |
-|---|---|---|---:|---:|---:|
-| Server | `p4d` `2025.2/2882317` | `forcecraft` `0.1.0` | 73 | **73** | **0** |
-| Client | `p4` `2025.2/2882317` | `fcc` `0.1.0` | 69 | **69** | **0** |
+The last recorded matrix runs are server **81/81** on **2026-11-28** and client
+**69/69** on **2026-11-23**, Linux x86_64. The runs predate the 0.2.0 version
+identity, so their recorded subject strings said `0.1.0`; 0.2.0 is the release
+identity these results support. The matrices were not re-run for every
+documentation or packaging change.
 
-Both suites exit `0`. The previously documented server divergences were
-resolved on 2026-11-25 (see below) and are kept in this document as history.
+| Suite | Reference version | Subject version | Cases | Match | Divergence | Last recorded |
+|---|---|---|---:|---:|---:|---|
+| Server | `p4d` `2025.2/2882317` | `forcecraft` `0.2.0` | 81 | **81** | **0** | 2026-11-28 |
+| Client | `p4` `2025.2/2882317` | `fcc` `0.2.0` | 69 | **69** | **0** | 2026-11-23 |
 
-These numbers are a measured status, not a claim of complete parity. The
-server suite covers a 73-case read/write-command matrix after an identical
-two-revision write flow; the client suite covers 69 client-focused cases. Other
-harnesses cover commands, authorization, daemons, and topology (see
+Both suites exit `0`. The workspace suite is **969 tests** (server 515, client
+122, GUI 332). These numbers are a measured status, not a claim of complete
+parity. The server suite covers an 81-case read/write-command matrix after an
+identical two-revision write flow; the client suite covers 69 client-focused
+cases. Other harnesses cover commands, authorization, daemons, and topology (see
 [Coverage](#coverage)).
 
-## Server divergences — resolved (2026-11-25)
+### Historical results
 
-All 11 divergences reported in the 2026-11-23 run are fixed and the server suite
-is now **73/73**. Summary of the changes:
+The server matrix matched **73/73** on **2026-11-25**. The eight open-file sync
+cases added for the 2026-11-28 run raised it to **81/81**. The 73 number below is
+retained as history, not as current status. The client suite was already 69/69
+on 2026-11-23.
+
+| Run | Suite | Subject | Cases | Match | Divergence |
+|---|---|---|---:|---:|---:|
+| 2026-11-25 | Server | `forcecraft` `0.1.0` | 73 | **73** | **0** |
+| 2026-11-23 | Client | `fcc` `0.1.0` | 69 | **69** | **0** |
+
+## Historical server divergences — resolved (2026-11-25)
+
+All 11 divergences reported in the 2026-11-23 run were fixed on 2026-11-25. The
+server suite was **73/73** at that point and is **81/81** in the current matrix.
+Summary of the changes:
 
 | Case | Resolution |
 |---|---|
@@ -75,15 +93,16 @@ wording or unsupported tunables; all of them are now fixed.
 
 | Harness | Cases | What it checks |
 |---|---:|---|
-| [`scripts/parity-server.sh`](scripts/parity-server.sh) | 73 | Same write flow on `p4d` and ForceCraft, then read-command output/exit parity through official `p4`. |
+| [`scripts/parity-server.sh`](scripts/parity-server.sh) | 81 | Same write flow on `p4d` and ForceCraft, then read-command output/exit parity through official `p4`. |
 | [`scripts/parity-client.sh`](scripts/parity-client.sh) | 69 | Official `p4` vs `fcc` on one ForceCraft server: specs, diffs, binary print, sync bytes/permissions, status/reconcile/clean/revert, aliases, error streams, `FCC*` aliases, ticket interop. |
 | [`scripts/parity.sh`](scripts/parity.sh) | 42 | Broad command/output parity between `p4` and `fcc`. |
 | [`scripts/parity-authz.sh`](scripts/parity-authz.sh) | 70 | Protections, security levels, ownership, and restricted commands. |
 | [`scripts/daemons.sh`](scripts/daemons.sh) | — | Proxy and broker pass-through smoke tests. |
 | [`scripts/topology.sh`](scripts/topology.sh) | — | Broker → proxy → server integrated smoke test. |
-| `cargo test --workspace` | 104 | 56 library + 26 server-bin + 22 client tests. |
+| `cargo test --workspace` | 969 | Server 515, client 122, GUI 332. |
 
-All of the above pass as of the date above; the server suite is 73/73.
+All of the above pass at the recorded heads; the server suite is 81/81 and the
+client suite is 69/69.
 
 ## Running the parity suites
 
@@ -94,7 +113,7 @@ Requirements: a release build of ForceCraft and the official reference server
 ```sh
 cargo build --release
 
-scripts/parity-server.sh            # expected to exit 0 (73/73)
+scripts/parity-server.sh            # expected to exit 0 (81/81)
 scripts/parity-client.sh            # expected to exit 0
 scripts/parity.sh                   # p4 vs fcc command parity
 scripts/parity-authz.sh             # authorization parity
@@ -148,11 +167,11 @@ The parity documents record the remaining gaps rather than hiding them:
 
 ## Documents
 
-- [Server parity](Server/PARITY.md) — scope, 73-case table, and the resolved
+- [Server parity](Server/PARITY.md) — scope, 81-case table, and the resolved
   differences with exact observed text.
 - [Client parity](Client/PARITY.md) — scope, 69-case table, normalization, and
   caveats.
 - [Server README](Server/README.md) and [Client README](Client/README.md) —
   implemented feature surface.
-- [Server PLAN](Server/PLAN.md) — parity roadmap.
+- [Server PLAN](Server/PLAN.md) — historical parity roadmap.
 - [GUI README](Gui/README.md) — desktop client scope and limitations.

@@ -6,21 +6,30 @@
 
 Clean-room version-control tooling for the p4 wire protocol, in Rust.
 
+**Release 0.2.0 is the first public release.** It ships the Linux x86_64
+server, `fcc` command-line client and `forcecraft-gui` desktop client.
+
 | Directory | Contents |
 |---|---|
 | [`Server/`](Server/) | The ForceCraft server: p4-compatible protocol, depots, history, streams, graph repos, authentication, TLS, replication. |
 | [`Client/`](Client/) | `fcc`, a clean-room command-line client that speaks the wire protocol directly. |
 | [`Gui/`](Gui/) | `forcecraft-gui`, an egui desktop client built on the same client core. |
 
-Both are members of one Cargo workspace:
+All three are members of one Cargo workspace. The workspace's default members
+are the server and client, so build the GUI explicitly or build every member:
 
 ```sh
-cargo build --release
+cargo build --release --workspace
 # target/release/forcecraft          server
 # target/release/forcecraft-proxy     caching proxy
 # target/release/forcecraft-broker   command broker
 # target/release/fcc                 client
 # target/release/forcecraft-gui      desktop client
+
+# Server and client only (the workspace default):
+cargo build --release
+# GUI only:
+cargo build --release -p forcecraft-gui
 ```
 
 ## Platform support
@@ -32,19 +41,25 @@ macOS is not supported. See
 [OS integration and platform support](docs/os-integration.md) for the desktop
 client's Open With, file-association and single-instance behaviour.
 
-Run the server:
+Run the server in one terminal:
 
 ```sh
+mkdir -p /tmp/forcecraft
 FORCECRAFT_PORT=1666 FORCECRAFT_ROOT=/tmp/forcecraft ./target/release/forcecraft
 ```
 
-Talk to it:
+Talk to it from another terminal. The first `fcc` workspace command registers
+the client spec automatically and maps `//depot/...` to the current directory:
 
 ```sh
+echo "first change" > file.txt
 target/release/fcc -p localhost:1666 -u alice -c myws info
 target/release/fcc -p localhost:1666 -u alice -c myws add file.txt
 target/release/fcc -p localhost:1666 -u alice -c myws submit -d "first change"
 ```
+
+`fcc -V` prints the client version. The server, client and GUI all report the
+same 0.2.0 release identity.
 
 Documentation:
 
@@ -76,10 +91,14 @@ Documentation:
   CRL only; no distribution-point fetch and no OCSP.
 - [Cross-machine test](docs/CROSS_MACHINE_TEST.md) — install, connect two
   clients, populate a depot, and verify sync/submit end to end.
-- [PARITY.md](PARITY.md) — measured server/client parity against official reference server.
-- [PLAN.md](Server/PLAN.md) — parity roadmap.
-- [docs/agent-status.md](docs/agent-status.md) — current client work, the
-  remaining password-mangling investigation, and hand-off notes.
+- [PARITY.md](PARITY.md) — current server 81/81 and client 69/69 parity results,
+  with the historical runs labelled.
+- [Server PLAN](Server/PLAN.md) — historical parity roadmap; see the status
+  banner for the current documents.
+- [docs/agent-status.md](docs/agent-status.md) — historical engineering log,
+  not current status.
+- [SECURITY.md](SECURITY.md) — supported versions, private vulnerability
+  reporting and scope.
 
 ## Interchangeability with `p4`
 

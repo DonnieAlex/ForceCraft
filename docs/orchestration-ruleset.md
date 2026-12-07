@@ -91,8 +91,10 @@ resolved command without running. Record the pass or skip on the round issue. A
 skip is not restore evidence.
 
 Baseline at 2026-11-29 (`668dfd4`): 10 suites, 189 server tests, 14 GUI tests,
-client parity 69/69, server parity 81/81. Counts and case totals are updated in
-the docs whenever tests or parity cases are added.
+client parity 69/69, server parity 81/81. This is retained as a historical
+gate baseline. Current release baseline (0.2.0): 969 workspace tests (server
+515, client 122, GUI 332), client parity 69/69, server parity 81/81. Counts and
+case totals are updated in the docs whenever tests or parity cases are added.
 
 Before reporting or committing:
 

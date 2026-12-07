@@ -405,8 +405,10 @@ so treat every Windows result as unverified.
 ## 6. First super user
 
 Before the first client connects, make sure `FORCECRAFT_SUPERUSER=admin` is in
-the environment file. The first user that connects becomes the initial super
-user if this is unset.
+the environment file. If it is unset, the first user that creates a workspace
+while `security=0` becomes the hidden bootstrap super user and the protections
+table stays empty. Setting `FORCECRAFT_SUPERUSER` chooses that account
+deliberately; do not rely on the first-caller fallback for an exposed server.
 
 The examples below assume direct TLS on `p4.example.com:1666`. For a local
 bootstrap before DNS/proxy is ready, temporarily use `localhost:1666`.
@@ -429,8 +431,13 @@ p4 -p ssl:p4.example.com:1666 -u admin info
 p4 -p ssl:p4.example.com:1666 -u admin protect -o
 ```
 
-The protections table should contain a `super user admin * //...` rule. If it
-does not, stop and check `FORCECRAFT_SUPERUSER` and the service environment.
+The protections table is empty on a fresh server. At `security=0` an empty table
+allows ordinary read/write but only the configured super user (or the hidden
+first-workspace bootstrap identity) is super; at `security>=1` it denies
+ordinary access until a table is installed. Confirm that `admin` can print the
+form. If that is refused, stop and check `FORCECRAFT_SUPERUSER` and the service
+environment. Section 9 installs the first table and must include the final
+`super` rule for `admin`.
 
 ### 6c. Set the super-user password
 
@@ -478,9 +485,17 @@ p4 -p ssl:p4.example.com:1666 -u alice passwd
 ```
 
 > Set every user's password **before** increasing `security` above 0.
-> ForceCraft allows a user without a password to set their initial password
-> even when `security` is raised (so a locked-down server can bootstrap), but
-> until then anyone can claim that unset account, including the super user.
+> At `security=0` the server trusts the client-supplied user name, so anyone who
+> can reach the port can act as any existing account, including a passwordless
+> one. At `security>=1` the initial-password bootstrap is **off by default**: a
+> passwordless account cannot set a first password over the network until an
+> administrator sets it, or an operator explicitly enables
+> `FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP=1` (or
+> `FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1`) for a loopback peer, or
+> `FORCECRAFT_ALLOW_REMOTE_INITIAL_PASSWORD=1` for a remote peer).
+> `dm.user.setinitialpasswd=0` disables the bootstrap even when those variables
+> are set. Never enable a bootstrap opt-in behind a broker or reverse proxy:
+> forwarded remote clients appear to come from loopback.
 
 Verify:
 
@@ -552,7 +567,7 @@ Notes:
 
 ## 10. Raise authentication requirements
 
-once every user has a password and protections are in place:
+Once every user has a password and protections are in place:
 
 ```sh
 p4 -p ssl:p4.example.com:1666 -u admin configure set security=2
