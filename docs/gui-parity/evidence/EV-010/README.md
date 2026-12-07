@@ -5,9 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 761 numbered records, contiguous 1–761, and every
+Index status (2026-12-07): 766 numbered records, contiguous 1–766, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #450
-added the M8 client/server parity rerun records 760–761. Issue #164
+added the M8 client/server parity rerun records 760–761; issue #458 adds the
+theme-surface build record 762 and the live records 763–766. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2092,3 +2093,35 @@ residual limits are in each record.
 Residual: the harnesses are loopback single-host runs and do not cover TLS,
 multi-host networking or concurrent-client storms; the store/lazy path remains
 opt-in and off by default.
+
+## GUI theme surface — icon scaling, fonts and item counts (issue #458, 2026-12-07)
+
+The Display and Fonts preference pages now drive live rendering instead of
+static labels: a custom icon factor, independent application/content/log font
+faces and sizes, and the detail-tab item-count toggle. Each setting is written
+under `ui.display.*`/`ui.fonts.*`, restored by the next process and applied
+without a restart. The frames below came from fresh 1600x1000 X11/Xwayland
+processes with isolated settings, against disposable loopback servers seeded
+with three depot files, two submitted changes, a pending edit, a label, a
+branch, a job and a group. Dark/Light palettes were not changed; the existing
+contrast and focus-ring tests remain green.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`762-theme-surface-build-and-check.txt`](762-theme-surface-build-and-check.txt) | #458 | Build hashes, targeted checks, the changed controls and the six focused tests; written first so the numbered set stays contiguous. |
+| [`763-gui-theme-icon-scaling-dark-light.png`](763-gui-theme-icon-scaling-dark-light.png) | #458 | Dark (left) and Light (right) Display pages with Custom 1.50 icons: toolbar, tab and tree icons are visibly larger in both palettes, and the focus/contrast tokens are unchanged. |
+| [`764-gui-theme-font-pickers.png`](764-gui-theme-font-pickers.png) | #458 | Fonts page with three live pickers: Application (DejaVu Sans, Bold, 15), File content (Noto Sans Mono, Regular, 14) and Log (DejaVu Sans Mono, Regular, 14), each with its own sample; the command log uses the selected log face/size. |
+| [`765-gui-theme-detail-item-counts.png`](765-gui-theme-detail-item-counts.png) | #458 | Pending details strip side by side: `Open Files (0)`/`Jobs (0)` with the setting on (left) and `Open Files`/`Jobs` with it off (right); the tabs and accessible names stay present. |
+| [`766-live-gui-theme-surface.txt`](766-live-gui-theme-surface.txt) | #458 | Run record: binary hashes, isolated environment, persisted settings, per-frame observations, focused checks and residual limits. |
+
+The focused `theme_tests` cover icon-mode parsing and 0.5–2.0 clamping, font
+family/style keys and 8–24 pt clamping, invalid-setting fallback, persistence,
+the process-wide applied icon factor and egui text styles, and the item-count
+on/off labels. `cargo test -p forcecraft-gui` is 338 passed; `cargo check`
+is clean.
+
+Residual: only Linux X11/Xwayland was exercised at one display scale; the
+picker offers the six faces it can probe at the usual system paths, a missing
+face falls back with a visible warning, submitted-change/label file counts have
+no live model and stay 0, and the build/check record 762 is part of this
+branch.

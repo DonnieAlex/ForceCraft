@@ -1,0 +1,109 @@
+EV-010 — GUI theme surface: icon scaling, font pickers and detail-tab counts
+Issue #458, 2026-12-07
+
+What ran
+--------
+- Branch: issue/458-theme-surface, worktree ../fc-wt-458, based on
+  origin/master 017777a (merge of PR #483).
+- GUI: target/debug/forcecraft-gui
+  sha256 d652e84bc55185f61eac0ba14dc00f90023499cdb6a730433917fde02e477fec
+- Server: target/debug/forcecraft
+  sha256 92dccfb9d81e892490f86d990909d0cf9229f1aeb54d7e7ccc8c4cbcf2eacfc1
+- Client: target/debug/fcc
+  sha256 26e7e8317d9a00bf6ddd17fcb86e8f5bdb5aa00679fe5a673e34247e1cddb23b
+- Host/display: Linux, X11 :0 (Xwayland) at 1600x1000. No private compositor
+  was used; each GUI process was isolated with its own settings file, socket
+  and window process.
+- Server: a fresh disposable loopback server on a random 127.0.0.1 port for
+  each frame, root and workspace under
+  /home/alessio/.cache/fc-458-tmp/gui-screenshot.*.
+- Seed through fcc: src/hello.txt at #2 with a pending edit, src/main.rs at
+  #1, docs/readme.md at #1, two submitted changes, default pending change,
+  branch BR-1, label LAB-1, job JOB-001 and group accept-group.
+- Driver: a copy of scripts/gui-screenshot.sh that appends extra preference
+  lines to the isolated settings file before launch. The product capture hooks
+  (FORCECRAFT_GUI_SCREENSHOT/READY/EXIT, FORCECRAFT_GUI_DIALOG,
+  FORCECRAFT_GUI_PREF_PAGE, FORCECRAFT_GUI_DETAILS) are the shipped ones; no
+  product code was changed for the capture.
+
+Settings exercised
+------------------
+Each run wrote these keys into the isolated settings file, then launched a new
+GUI process, so the frames also show persistence across a normal relaunch:
+
+  ui.display.theme=dark|light
+  ui.display.icon_mode=custom
+  ui.display.icon_scale=1.5
+  ui.display.item_count=1 (or 0 in the right half of artifact 765)
+  ui.fonts.application.family=dejavu-sans
+  ui.fonts.application.style=bold
+  ui.fonts.application.size=15
+  ui.fonts.content.family=noto-sans-mono
+  ui.fonts.content.style=regular
+  ui.fonts.content.size=14
+  ui.fonts.log.family=dejavu-sans-mono
+  ui.fonts.log.style=regular
+  ui.fonts.log.size=14
+
+Frames
+------
+- 763-gui-theme-icon-scaling-dark-light.png: two 1600x1000 frames side by
+  side. Left is Dark and right is Light, both with Custom 1.50. Toolbar, tab
+  and tree icons are visibly larger than the built-in 1.0 size in both
+  palettes, while the panel/ink contrast and focus rings are unchanged.
+- 764-gui-theme-font-pickers.png: Preferences > Fonts. The three independent
+  pickers show Application (DejaVu Sans, Bold, 15), File content (Noto Sans
+  Mono, Regular, 14) and Log (DejaVu Sans Mono, Regular, 14), each with its
+  own live sample. The command log at the bottom uses the selected log face
+  and size.
+- 765-gui-theme-detail-item-counts.png: two Pending frames side by side with
+  the details strip expanded. Left has `ui.display.item_count=1` and the tabs
+  read `Open Files (0)` and `Jobs (0)`. Right has `ui.display.item_count=0`
+  and the same tabs read `Open Files` and `Jobs` with the counts hidden; the
+  tab names and accessibility labels remain present.
+- 766-live-gui-theme-surface.txt: this run record.
+
+Live observations
+-----------------
+- The Display page no longer says a restart is required. The custom factor
+  control, the item-count checkbox and the color-scheme combo are live.
+- Dark and Light both paint the same main window with the same 1.50 icon
+  factor; the light frame keeps dark ink, tinted monochrome icons and readable
+  selection/contrast. No palette token changed in this task.
+- Choosing different application, content and log faces/sizes paints the
+  matching sample and log text. A face that is not installed is marked
+  "(not installed)" and falls back to the built-in face instead of failing.
+- The detail-tab toggle only removes the parenthesised count. Selecting the
+  toggle off does not remove a tab, reorder it or change its accessible name
+  beyond the removed count.
+- The settings keys above were read back by the next process, so each control
+  persisted across a real close/relaunch.
+
+Focused checks
+--------------
+- cargo test -p forcecraft-gui -> 338 passed, 0 failed. The added theme_tests
+  cover icon-mode parsing and 0.5..2.0 clamping (including a non-finite
+  value), font family/style keys and 8..24 pt clamping, the invalid-setting
+  fallbacks, persistence through the settings file, the process-wide applied
+  icon scale and font faces/sizes in the live egui style, and the detail-tab
+  count on/off labels.
+- cargo check -p forcecraft-gui -> clean.
+- ./scripts/check-original-prose.sh -> ok.
+- ./scripts/check-evidence-index.sh -> 766 contiguous records, all indexed
+  (760-761 are the merged M8 parity records; 762 is this issue's build and
+  check record).
+
+Limitations and residual
+------------------------
+- Only Linux X11/Xwayland at 1600x1000 was exercised. A macOS/Windows font
+  installation and a 200% display were not available.
+- The picker lists six system faces probed at the usual font paths. A face
+  outside that list is not offered; an unavailable selected face falls back to
+  the built-in face with a visible warning.
+- The frames were captured from a fresh process for each setting, so they show
+  persisted application and relaunch. In-process changes are covered by the
+  focused tests, which call the same `apply_icon_prefs`, `apply_font_prefs`
+  and live-style paths rather than a separate code path.
+- Submitted-change file/job counts and label file counts have no live model in
+  this build and remain 0; Pending open-file/job counts use the loaded pending
+  rows and job bridge. This is unchanged from the prior hard-coded labels.

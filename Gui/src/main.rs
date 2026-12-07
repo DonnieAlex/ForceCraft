@@ -102,6 +102,396 @@ impl Default for ThemePreference {
     }
 }
 
+/// How the icon size is chosen. `Automatic` leaves the current vector assets at
+/// their drawn size; egui already applies the display scale to the whole UI.
+/// `Custom` multiplies every icon by an explicit factor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IconScaleMode {
+    Automatic,
+    Custom,
+}
+
+impl IconScaleMode {
+    const ALL: [Self; 2] = [Self::Automatic, Self::Custom];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Custom => "custom",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Match the display scale",
+            Self::Custom => "Custom size",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "automatic" | "auto" | "dpi" => Some(Self::Automatic),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+impl Default for IconScaleMode {
+    fn default() -> Self {
+        Self::Automatic
+    }
+}
+
+const ICON_SCALE_MIN: f32 = 0.5;
+const ICON_SCALE_MAX: f32 = 2.0;
+const ICON_SCALE_DEFAULT: f32 = 1.0;
+
+fn icon_scale_factor(mode: IconScaleMode, custom: f32) -> f32 {
+    match mode {
+        IconScaleMode::Automatic => 1.0,
+        IconScaleMode::Custom => {
+            if custom.is_finite() {
+                custom.clamp(ICON_SCALE_MIN, ICON_SCALE_MAX)
+            } else {
+                ICON_SCALE_DEFAULT
+            }
+        }
+    }
+}
+
+static ICON_SCALE_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x3F80_0000); // 1.0f32
+
+fn current_icon_scale() -> f32 {
+    let bits = ICON_SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed);
+    f32::from_bits(bits).clamp(ICON_SCALE_MIN, ICON_SCALE_MAX)
+}
+
+fn set_icon_scale(factor: f32) {
+    let factor = if factor.is_finite() {
+        factor.clamp(ICON_SCALE_MIN, ICON_SCALE_MAX)
+    } else {
+        ICON_SCALE_DEFAULT
+    };
+    ICON_SCALE_BITS.store(factor.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A size vector for an icon painted at a fixed rectangle. The image itself is
+/// also scaled by `icon_image`, so widget icons and custom-painted icons follow
+/// the same preference.
+fn icon_vec(size: f32) -> Vec2 {
+    Vec2::splat((size * current_icon_scale()).max(1.0))
+}
+
+/// A font face that can be picked for the shell, file content or log. The list
+/// is deliberately small and probed against the usual system locations; a
+/// missing face leaves the built-in font in place instead of breaking text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FontFace {
+    NotoSans,
+    NotoSansMono,
+    DejaVuSans,
+    DejaVuSansMono,
+    LiberationSans,
+    LiberationMono,
+}
+
+impl FontFace {
+    const ALL: [Self; 6] = [
+        Self::NotoSans,
+        Self::NotoSansMono,
+        Self::DejaVuSans,
+        Self::DejaVuSansMono,
+        Self::LiberationSans,
+        Self::LiberationMono,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::NotoSans => "noto-sans",
+            Self::NotoSansMono => "noto-sans-mono",
+            Self::DejaVuSans => "dejavu-sans",
+            Self::DejaVuSansMono => "dejavu-sans-mono",
+            Self::LiberationSans => "liberation-sans",
+            Self::LiberationMono => "liberation-mono",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotoSans => "Noto Sans",
+            Self::NotoSansMono => "Noto Sans Mono",
+            Self::DejaVuSans => "DejaVu Sans",
+            Self::DejaVuSansMono => "DejaVu Sans Mono",
+            Self::LiberationSans => "Liberation Sans",
+            Self::LiberationMono => "Liberation Mono",
+        }
+    }
+
+    fn fixed_width(self) -> bool {
+        matches!(
+            self,
+            Self::NotoSansMono | Self::DejaVuSansMono | Self::LiberationMono
+        )
+    }
+
+    fn regular_paths(self) -> &'static [&'static str] {
+        match self {
+            Self::NotoSans => &[
+                "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            ],
+            Self::NotoSansMono => &[
+                "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+            ],
+            Self::DejaVuSans => &[
+                "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ],
+            Self::DejaVuSansMono => &[
+                "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            ],
+            Self::LiberationSans => &[
+                "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ],
+            Self::LiberationMono => &[
+                "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            ],
+        }
+    }
+
+    fn bold_paths(self) -> &'static [&'static str] {
+        match self {
+            Self::NotoSans => &[
+                "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            ],
+            Self::NotoSansMono => &[
+                "/usr/share/fonts/google-noto/NotoSansMono-Bold.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf",
+            ],
+            Self::DejaVuSans => &[
+                "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            ],
+            Self::DejaVuSansMono => &[
+                "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+            ],
+            Self::LiberationSans => &[
+                "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ],
+            Self::LiberationMono => &[
+                "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+            ],
+        }
+    }
+
+    fn available(self) -> bool {
+        self.regular_paths()
+            .iter()
+            .any(|path| std::path::Path::new(path).is_file())
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "noto-sans" | "noto_sans" => Some(Self::NotoSans),
+            "noto-sans-mono" | "noto_sans_mono" => Some(Self::NotoSansMono),
+            "dejavu-sans" | "dejavu_sans" => Some(Self::DejaVuSans),
+            "dejavu-sans-mono" | "dejavu_sans_mono" => Some(Self::DejaVuSansMono),
+            "liberation-sans" | "liberation_sans" => Some(Self::LiberationSans),
+            "liberation-mono" | "liberation_mono" => Some(Self::LiberationMono),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FontStyle {
+    Regular,
+    Bold,
+}
+
+impl FontStyle {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Bold => "bold",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Regular => "Regular",
+            Self::Bold => "Bold",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "regular" | "normal" => Some(Self::Regular),
+            "bold" => Some(Self::Bold),
+            _ => None,
+        }
+    }
+}
+
+impl Default for FontStyle {
+    fn default() -> Self {
+        Self::Regular
+    }
+}
+
+const FONT_SIZE_MIN: u8 = 8;
+const FONT_SIZE_MAX: u8 = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FontSetting {
+    face: FontFace,
+    style: FontStyle,
+    size: u8,
+}
+
+impl FontSetting {
+    fn default_application() -> Self {
+        Self {
+            face: FontFace::NotoSans,
+            style: FontStyle::Regular,
+            size: 13,
+        }
+    }
+
+    fn default_content() -> Self {
+        Self {
+            face: FontFace::DejaVuSansMono,
+            style: FontStyle::Regular,
+            size: 12,
+        }
+    }
+
+    fn default_log() -> Self {
+        Self {
+            face: FontFace::DejaVuSansMono,
+            style: FontStyle::Regular,
+            size: 12,
+        }
+    }
+
+    fn sanitized(self) -> Self {
+        Self {
+            size: self.size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX),
+            ..self
+        }
+    }
+
+    fn from_store(
+        settings: &std::collections::HashMap<String, String>,
+        prefix: &str,
+        default: Self,
+    ) -> Self {
+        let face = settings
+            .get(&format!("{prefix}.family"))
+            .and_then(|value| FontFace::from_key(value))
+            .unwrap_or(default.face);
+        let style = settings
+            .get(&format!("{prefix}.style"))
+            .and_then(|value| FontStyle::from_key(value))
+            .unwrap_or(default.style);
+        let size = settings
+            .get(&format!("{prefix}.size"))
+            .and_then(|value| parse_font_size(value))
+            .unwrap_or(default.size);
+        Self { face, style, size }.sanitized()
+    }
+}
+
+fn parse_font_size(value: &str) -> Option<u8> {
+    let size = value.trim().parse::<u8>().ok()?;
+    Some(size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FontPrefs {
+    application: FontSetting,
+    content: FontSetting,
+    log: FontSetting,
+}
+
+impl Default for FontPrefs {
+    fn default() -> Self {
+        Self {
+            application: FontSetting::default_application(),
+            content: FontSetting::default_content(),
+            log: FontSetting::default_log(),
+        }
+    }
+}
+
+static FONT_PREFS: OnceLock<std::sync::RwLock<FontPrefs>> = OnceLock::new();
+
+fn font_prefs() -> FontPrefs {
+    let lock = FONT_PREFS.get_or_init(|| std::sync::RwLock::new(FontPrefs::default()));
+    *lock
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn set_font_prefs(prefs: FontPrefs) {
+    let lock = FONT_PREFS.get_or_init(|| std::sync::RwLock::new(FontPrefs::default()));
+    *lock
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner()) = prefs;
+}
+
+fn app_font_family() -> FontFamily {
+    FontFamily::Proportional
+}
+
+fn log_font_family() -> FontFamily {
+    FontFamily::Name("log".into())
+}
+
+/// Application text keeps the caller's relative size while following the
+/// selected face and the chosen base size (13 pt is the historical default).
+fn app_font(size: f32) -> FontId {
+    let setting = font_prefs().application;
+    FontId::new(
+        (size * setting.size as f32 / 13.0).max(1.0),
+        app_font_family(),
+    )
+}
+
+/// File content and structured text keep the caller's relative size while
+/// following the content face and size (12 pt is the historical default).
+fn content_font(size: f32) -> FontId {
+    let setting = font_prefs().content;
+    FontId::new(
+        (size * setting.size as f32 / 12.0).max(1.0),
+        FontFamily::Monospace,
+    )
+}
+
+fn log_font() -> FontId {
+    let setting = font_prefs().log;
+    // A bare egui context used by a unit test may paint the log before any
+    // font atlas was installed. Fall back to the built-in monospace family so
+    // the test gets a real font instead of an unbound named family.
+    if !FONTS_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        return FontId::monospace(setting.size as f32);
+    }
+    FontId::new(setting.size as f32, log_font_family())
+}
+
+static FONTS_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 struct Palette {
     bg: Color32,
     bg_alt: Color32,
@@ -8818,7 +9208,7 @@ fn paint_image_diff_canvas(
                         "{label} is {width}×{height} px, beyond the renderer's {max_side} px \
                          texture limit."
                     ),
-                    FontId::proportional(12.0),
+                    app_font(12.0),
                     theme_diff_remove(),
                 );
                 return;
@@ -8852,7 +9242,7 @@ fn paint_image_diff_canvas(
             view.center(),
             Align2::CENTER_CENTER,
             message,
-            FontId::proportional(12.0),
+            app_font(12.0),
             theme_text_dim(),
         );
         ui.ctx().request_repaint();
@@ -8865,7 +9255,7 @@ fn paint_image_diff_canvas(
             view.center(),
             Align2::CENTER_CENTER,
             "The image dimensions are not usable.",
-            FontId::proportional(12.0),
+            app_font(12.0),
             theme_diff_remove(),
         );
         return;
@@ -8959,14 +9349,14 @@ fn paint_image_diff_canvas(
                 Pos2::new(left_column.left() + 4.0, left_column.top() + 4.0),
                 Align2::LEFT_TOP,
                 "Left",
-                FontId::proportional(11.0),
+                app_font(11.0),
                 theme_text_dim(),
             );
             painter.text(
                 Pos2::new(right_column.left() + 4.0, right_column.top() + 4.0),
                 Align2::LEFT_TOP,
                 "Right",
-                FontId::proportional(11.0),
+                app_font(11.0),
                 theme_text_dim(),
             );
         }
@@ -9030,7 +9420,7 @@ fn paint_image_diff_canvas(
                         Pos2::new(view.left() + 4.0, view.bottom() - 4.0),
                         Align2::LEFT_BOTTOM,
                         format!("blend {:.2}", image.tween),
-                        FontId::monospace(10.0),
+                        content_font(10.0),
                         theme_text_dim(),
                     );
                 }
@@ -9050,7 +9440,7 @@ fn paint_image_diff_canvas(
             image.right.dims.map(|d| d.0).unwrap_or(0),
             image.right.dims.map(|d| d.1).unwrap_or(0),
         ),
-        FontId::monospace(10.0),
+        content_font(10.0),
         theme_text_muted(),
     );
 }
@@ -9327,7 +9717,7 @@ fn draw_text_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: 
                     Pos2::new(left + gutter - 6.0, y),
                     Align2::RIGHT_TOP,
                     format!("{}", index + 1),
-                    FontId::monospace(11.0),
+                    content_font(11.0),
                     theme_text_muted(),
                 );
                 let line = lines.get(index).map(String::as_str).unwrap_or("");
@@ -9340,7 +9730,7 @@ fn draw_text_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: 
                     Pos2::new(left + gutter, y),
                     Align2::LEFT_TOP,
                     display,
-                    FontId::monospace(12.0),
+                    content_font(12.0),
                     theme_text_soft(),
                 );
             }
@@ -10099,6 +10489,13 @@ fn save_settings_to(
 //   ui.display.timezone=server|local     local only converts offset-qualified
 //                                        timestamps; otherwise values stay server
 //                                        time as reported
+//   ui.display.theme=light|dark|system   runtime palette choice
+//   ui.display.icon_mode=automatic|custom  display-scaled or explicit icon factor
+//   ui.display.icon_scale=1.0            custom icon factor (0.5..2.0)
+//   ui.display.item_count=1              show counts on the detail tabs
+//   ui.fonts.application.family/style/size  shell font (8..24 pt)
+//   ui.fonts.content.family/style/size      file content font
+//   ui.fonts.log.family/style/size          command log font
 //   ui.error.x/y/w/h                     error-window geometry
 //   ui.notifications.v1.<profile>=d=...;r=...
 //                                        per-connection dismissed/read notification ids
@@ -10468,7 +10865,7 @@ fn icon_image(name: &str, size: f32) -> egui::Image<'static> {
         _ => ("file.svg", &include_bytes!("../../assets/icons/file.svg")[..]),
     };
     let image = egui::Image::from_bytes(format!("bytes://{uri}"), bytes)
-        .fit_to_exact_size(egui::vec2(size, size));
+        .fit_to_exact_size(Vec2::splat((size * current_icon_scale()).max(1.0)));
     // The monochrome assets carry a fixed light stroke. Tinting them with the
     // theme ink keeps the same shapes readable on a pale panel without editing
     // the shipped assets; coloured status icons are left untouched.
@@ -10551,14 +10948,14 @@ fn paint_status_overlay(
             };
             image.paint_at(
                 ui,
-                Rect::from_center_size(icon_center + offset, Vec2::splat(18.0)),
+                Rect::from_center_size(icon_center + offset, icon_vec(18.0)),
             );
         }
     }
     if stale {
         icon_image("status_not_latest", 18.0).paint_at(
             ui,
-            Rect::from_center_size(icon_center + Vec2::new(6.0, 6.0), Vec2::splat(18.0)),
+            Rect::from_center_size(icon_center + Vec2::new(6.0, 6.0), icon_vec(18.0)),
         );
     }
 }
@@ -11387,7 +11784,7 @@ fn draw_revgraph_legend(painter: &egui::Painter, canvas: Rect) {
             Pos2::new(rect.left() + 24.0, y + 4.0),
             Align2::LEFT_CENTER,
             *label,
-            FontId::proportional(10.0),
+            app_font(10.0),
             theme_text_dim(),
         );
     }
@@ -11500,7 +11897,7 @@ fn draw_stream_graph_legend(
         Pos2::new(x, y),
         Align2::LEFT_CENTER,
         "Legend:",
-        FontId::proportional(11.0),
+        app_font(11.0),
         theme_text_dim(),
     );
     x += text_width(ctx, "Legend:", 11.0) + 12.0;
@@ -11509,7 +11906,7 @@ fn draw_stream_graph_legend(
             Pos2::new(x, y),
             Align2::LEFT_CENTER,
             "no stream types in the current filters",
-            FontId::proportional(10.5),
+            app_font(10.5),
             theme_text_muted(),
         );
     } else {
@@ -11528,7 +11925,7 @@ fn draw_stream_graph_legend(
                 Pos2::new(x + 14.0, y),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(10.5),
+                app_font(10.5),
                 theme_text_dim(),
             );
             x += 14.0 + width + 12.0;
@@ -11539,7 +11936,7 @@ fn draw_stream_graph_legend(
             Pos2::new(x, y),
             Align2::LEFT_CENTER,
             "→ parent to child",
-            FontId::proportional(10.5),
+            app_font(10.5),
             theme_text_muted(),
         );
     }
@@ -11559,7 +11956,7 @@ fn draw_stream_graph_legend(
         Pos2::new(footer.right() - 10.0, y),
         Align2::RIGHT_CENTER,
         count,
-        FontId::proportional(10.5),
+        app_font(10.5),
         theme_text_dim(),
     );
 }
@@ -14319,7 +14716,7 @@ fn text_width(ctx: &egui::Context, text: &str, size: f32) -> f32 {
         fonts
             .layout_no_wrap(
                 text.to_owned(),
-                FontId::proportional(size),
+                app_font(size),
                 Color32::WHITE,
             )
             .size()
@@ -14423,13 +14820,13 @@ fn paint_menu_popup(
                                 Pos2::new(row.left() + 16.0, row.center().y),
                                 Align2::CENTER_CENTER,
                                 "✓",
-                                FontId::proportional(13.0),
+                                app_font(13.0),
                                 if *enabled { theme_text() } else { theme_text_disabled() },
                             );
                         } else if let Some(icon_name) = icon {
                             let icon_rect = Rect::from_center_size(
                                 Pos2::new(row.left() + 16.0, row.center().y),
-                                Vec2::splat(16.0),
+                                icon_vec(16.0),
                             );
                             icon_image(icon_name, 16.0)
                                 .tint(if *enabled {
@@ -14449,7 +14846,7 @@ fn paint_menu_popup(
                             Pos2::new(label_rect.left(), row.center().y),
                             Align2::LEFT_CENTER,
                             label,
-                            FontId::proportional(13.0),
+                            app_font(13.0),
                             color,
                         );
                         if !shortcut.is_empty() {
@@ -14457,7 +14854,7 @@ fn paint_menu_popup(
                                 Pos2::new(row.right() - 24.0, row.center().y),
                                 Align2::RIGHT_CENTER,
                                 *shortcut,
-                                FontId::proportional(13.0),
+                                app_font(13.0),
                                 if *enabled { theme_text_dim() } else { theme_text_disabled() },
                             );
                         }
@@ -14503,7 +14900,7 @@ fn paint_menu_popup(
                             Pos2::new(row.left() + 16.0, row.center().y),
                             Align2::LEFT_CENTER,
                             truncate_text(ctx, label, 13.0, width - 60.0),
-                            FontId::proportional(13.0),
+                            app_font(13.0),
                             if *enabled { theme_text() } else { theme_text_disabled() },
                         );
                         let arrow_color = if *enabled { theme_text_dim() } else { theme_text_disabled() };
@@ -17796,12 +18193,15 @@ struct App {
     pref_time: TimeFormat,
     pref_seconds: bool,
     pref_time_zone: TimeZoneMode,
-    pref_icon_mode: u8,
+    pref_icon_mode: IconScaleMode,
     pref_icon_scale: f32,
     pref_theme: ThemePreference,
     /// Last platform-theme probe while System is selected. Kept sparse so a
     /// desktop setting change is noticed without spawning a probe per frame.
     theme_probe_at: Instant,
+    pref_app_font: FontSetting,
+    pref_content_font: FontSetting,
+    pref_log_font: FontSetting,
     pref_language: usize,
     pref_encoding: bool,
     pref_encoding_value: usize,
@@ -19534,7 +19934,6 @@ fn detail_fields_use_two_columns(width: f32) -> bool {
 
 impl App {
     fn new(ctx: egui::Context, instance_rx: Option<Receiver<String>>) -> Self {
-        install_fonts(&ctx);
         egui_extras::install_image_loaders(&ctx);
         let settings = load_settings();
         // UI-only keys must not make an unconfigured install look connected.
@@ -19919,10 +20318,13 @@ impl App {
             pref_time: TimeFormat::Hour24,
             pref_seconds: false,
             pref_time_zone: TimeZoneMode::Server,
-            pref_icon_mode: 0,
-            pref_icon_scale: 0.5,
+            pref_icon_mode: IconScaleMode::default(),
+            pref_icon_scale: ICON_SCALE_DEFAULT,
             pref_theme: ThemePreference::default(),
             theme_probe_at: Instant::now(),
+            pref_app_font: FontSetting::default_application(),
+            pref_content_font: FontSetting::default_content(),
+            pref_log_font: FontSetting::default_log(),
             pref_language: 0,
             pref_encoding: false,
             pref_encoding_value: 0,
@@ -20014,9 +20416,11 @@ impl App {
         // or malformed values are ignored, leaving the defaults above intact.
         app.restore_ui_state(&settings);
         app.restore_torn_state(&settings);
-        // Resolve the persisted theme once the settings have populated the
-        // preference, before the first frame is painted.
+        // Resolve the persisted theme and text preferences once the settings
+        // have populated them, before the first frame is painted.
         let startup_ctx = app.ctx.clone();
+        app.apply_icon_prefs();
+        app.apply_font_prefs(&startup_ctx);
         app.apply_theme(&startup_ctx);
         app
     }
@@ -20088,6 +20492,31 @@ impl App {
     fn apply_theme(&mut self, ctx: &egui::Context) {
         let kind = resolve_theme(self.pref_theme);
         set_active_theme(kind);
+        configure_style(ctx);
+    }
+
+    /// Publish the icon-size preference to the painters. `icon_image` and
+    /// `icon_vec` read the process-wide value, so the next frame already uses
+    /// the new size without recreating the window.
+    fn apply_icon_prefs(&self) {
+        set_icon_scale(icon_scale_factor(self.pref_icon_mode, self.pref_icon_scale));
+    }
+
+    /// Publish the three font settings and rebuild the egui font atlas. Safe to
+    /// call while the window is open; `set_fonts` swaps the atlas in place.
+    fn apply_font_prefs(&mut self, ctx: &egui::Context) {
+        self.pref_app_font.size = self.pref_app_font.size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+        self.pref_content_font.size = self
+            .pref_content_font
+            .size
+            .clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+        self.pref_log_font.size = self.pref_log_font.size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+        set_font_prefs(FontPrefs {
+            application: self.pref_app_font,
+            content: self.pref_content_font,
+            log: self.pref_log_font,
+        });
+        install_fonts(ctx);
         configure_style(ctx);
     }
 
@@ -20459,6 +20888,32 @@ impl App {
             .get("ui.display.theme")
             .and_then(|value| ThemePreference::from_key(value))
             .unwrap_or_default();
+        self.pref_icon_mode = settings
+            .get("ui.display.icon_mode")
+            .and_then(|value| IconScaleMode::from_key(value))
+            .unwrap_or_default();
+        self.pref_icon_scale =
+            parse_setting_f32(settings, "ui.display.icon_scale", ICON_SCALE_MIN, ICON_SCALE_MAX)
+                .unwrap_or(ICON_SCALE_DEFAULT);
+        self.pref_show_item_count = settings
+            .get("ui.display.item_count")
+            .and_then(|value| parse_bool(value))
+            .unwrap_or(true);
+        self.pref_app_font = FontSetting::from_store(
+            settings,
+            "ui.fonts.application",
+            FontSetting::default_application(),
+        );
+        self.pref_content_font = FontSetting::from_store(
+            settings,
+            "ui.fonts.content",
+            FontSetting::default_content(),
+        );
+        self.pref_log_font = FontSetting::from_store(
+            settings,
+            "ui.fonts.log",
+            FontSetting::default_log(),
+        );
         if settings.get("ui.version").map(String::as_str) != Some(UI_VERSION) {
             return;
         }
@@ -21551,6 +22006,30 @@ impl App {
             "ui.display.theme".to_string(),
             self.pref_theme.key().to_string(),
         );
+        values.insert(
+            "ui.display.icon_mode".to_string(),
+            self.pref_icon_mode.key().to_string(),
+        );
+        values.insert(
+            "ui.display.icon_scale".to_string(),
+            self.pref_icon_scale
+                .clamp(ICON_SCALE_MIN, ICON_SCALE_MAX)
+                .to_string(),
+        );
+        values.insert(
+            "ui.display.item_count".to_string(),
+            (self.pref_show_item_count as u8).to_string(),
+        );
+        for (prefix, setting) in [
+            ("ui.fonts.application", self.pref_app_font),
+            ("ui.fonts.content", self.pref_content_font),
+            ("ui.fonts.log", self.pref_log_font),
+        ] {
+            let setting = setting.sanitized();
+            values.insert(format!("{prefix}.family"), setting.face.key().to_string());
+            values.insert(format!("{prefix}.style"), setting.style.key().to_string());
+            values.insert(format!("{prefix}.size"), setting.size.to_string());
+        }
         values.insert(
             RECENT_STORE_KEY.to_string(),
             encode_connection_profiles(&self.recents),
@@ -29987,7 +30466,7 @@ impl App {
             Pos2::new(header_rect.left() + 12.0, header_rect.center().y),
             Align2::LEFT_CENTER,
             format!("{} — torn-off view", tab.label()),
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_soft(),
         );
         let dock_rect = Rect::from_min_size(
@@ -30007,7 +30486,7 @@ impl App {
             dock_rect.center(),
             Align2::CENTER_CENTER,
             "Dock",
-            FontId::proportional(12.0),
+            app_font(12.0),
             theme_text_soft(),
         );
         let dock_clicked = dock_response
@@ -33493,7 +33972,7 @@ impl App {
                                         12.0,
                                         (cell_rect.width() - 8.0).max(10.0),
                                     ),
-                                    FontId::proportional(12.0),
+                                    app_font(12.0),
                                     colors[cell_index],
                                 );
                                 cx += *width;
@@ -37088,7 +37567,7 @@ impl App {
                         rect.center(),
                         Align2::CENTER_CENTER,
                         *label,
-                        FontId::proportional(13.0),
+                        app_font(13.0),
                         if self.open_menu == Some(index) {
                             theme_text()
                         } else {
@@ -37490,7 +37969,7 @@ impl App {
                     };
                     let icon_rect = Rect::from_center_size(
                         Pos2::new(button_rect.center().x, button_rect.top() + 16.0),
-                        Vec2::splat(20.0),
+                        icon_vec(20.0),
                     );
                     icon_image(icon, 20.0).tint(tint).paint_at(ui, icon_rect);
                     let color = if *enabled {
@@ -37502,7 +37981,7 @@ impl App {
                         Pos2::new(button_rect.center().x, button_rect.top() + 31.0),
                         Align2::CENTER_TOP,
                         *label,
-                        FontId::proportional(12.0),
+                        app_font(12.0),
                         color,
                     );
                     let hover = if *enabled {
@@ -37578,7 +38057,7 @@ impl App {
                     text_rect,
                     egui::TextEdit::singleline(&mut self.address)
                         .frame(false)
-                        .font(FontId::proportional(13.0))
+                        .font(app_font(13.0))
                         .margin(egui::Margin::ZERO)
                         .text_color(theme_text_soft()),
                 );
@@ -37639,7 +38118,7 @@ impl App {
                 }
                 icon_image("bookmark", 17.0).paint_at(
                     ui,
-                    Rect::from_center_size(bookmark_rect.center(), Vec2::splat(17.0)),
+                    Rect::from_center_size(bookmark_rect.center(), icon_vec(17.0)),
                 );
                 let bookmark_response =
                     bookmark_response.on_hover_text("Bookmarks for this connection");
@@ -37665,7 +38144,7 @@ impl App {
                 }
                 icon_image("folder_open", 18.0).paint_at(
                     ui,
-                    Rect::from_center_size(folder_rect.center(), Vec2::splat(18.0)),
+                    Rect::from_center_size(folder_rect.center(), icon_vec(18.0)),
                 );
                 let folder_response = folder_response.on_hover_text("Select folder to view");
                 paint_focus_ring(ui, folder_rect, &folder_response);
@@ -37692,7 +38171,7 @@ impl App {
                     Pos2::new(rect.left() + 10.0, rect.center().y),
                     Align2::LEFT_CENTER,
                     truncate_text(ctx, &path, 12.0, (rect.width() - 540.0).max(80.0)),
-                    FontId::proportional(12.0),
+                    app_font(12.0),
                     theme_text_dim(),
                 );
 
@@ -37716,7 +38195,7 @@ impl App {
                     Pos2::new(rect.right() - 320.0, rect.center().y),
                     Align2::RIGHT_CENTER,
                     truncate_text(ctx, connection_text, 11.0, 170.0),
-                    FontId::proportional(11.0),
+                    app_font(11.0),
                     connection_color,
                 );
 
@@ -37735,7 +38214,7 @@ impl App {
                     Pos2::new(rect.right() - 148.0, rect.center().y),
                     Align2::RIGHT_CENTER,
                     truncate_text(ctx, &refresh_text, 11.0, 150.0),
-                    FontId::proportional(11.0),
+                    app_font(11.0),
                     theme_text_muted(),
                 );
 
@@ -37793,7 +38272,7 @@ impl App {
                     } else {
                         "0".to_string()
                     },
-                    FontId::proportional(10.0),
+                    app_font(10.0),
                     if notification_unread > 0 {
                         Color32::WHITE
                     } else {
@@ -37853,7 +38332,7 @@ impl App {
                         } else {
                             "!".to_string()
                         },
-                        FontId::proportional(10.0),
+                        app_font(10.0),
                         if unread > 0 { Color32::WHITE } else { theme_text_dim() },
                     );
                     let warnings = self
@@ -37890,7 +38369,7 @@ impl App {
                 }
                 icon_image("activity", 16.0).paint_at(
                     ui,
-                    Rect::from_center_size(activity_rect.center(), Vec2::splat(16.0)),
+                    Rect::from_center_size(activity_rect.center(), icon_vec(16.0)),
                 );
                 if self.busy.is_some() || !self.queued.is_empty() {
                     let badge = Pos2::new(
@@ -37907,7 +38386,7 @@ impl App {
                         badge,
                         Align2::CENTER_CENTER,
                         label,
-                        FontId::proportional(8.0),
+                        app_font(8.0),
                         Color32::WHITE,
                     );
                 }
@@ -37929,7 +38408,7 @@ impl App {
                 }
                 icon_image("update", 16.0).paint_at(
                     ui,
-                    Rect::from_center_size(update_rect.center(), Vec2::splat(16.0)),
+                    Rect::from_center_size(update_rect.center(), icon_vec(16.0)),
                 );
                 let update = update.on_hover_text(
                     "Update check: local placeholder (not authoritative). \
@@ -38051,14 +38530,14 @@ impl App {
                 ui,
                 Rect::from_center_size(
                     Pos2::new(tab_rect.left() + 18.0, tab_rect.center().y),
-                    Vec2::splat(16.0),
+                    icon_vec(16.0),
                 ),
             );
             painter.text(
                 Pos2::new(tab_rect.left() + 32.0, tab_rect.center().y - 1.0),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 if active { theme_text() } else { theme_text_dim() },
             );
         }
@@ -38088,7 +38567,7 @@ impl App {
             }
             icon_image(icon, 18.0).paint_at(
                 ui,
-                Rect::from_center_size(button.center(), Vec2::splat(18.0)),
+                Rect::from_center_size(button.center(), icon_vec(18.0)),
             );
             response.clone().on_hover_text(tooltip);
         }
@@ -38171,14 +38650,14 @@ impl App {
             ui,
             Rect::from_center_size(
                 Pos2::new(rect.left() + 14.0, rect.center().y),
-                Vec2::splat(16.0),
+                icon_vec(16.0),
             ),
         );
         painter.text(
             Pos2::new(rect.left() + 26.0, rect.center().y),
             Align2::LEFT_CENTER,
             truncate_text(ctx(ui), &self.workspace_choice, 13.0, rect.width() - 60.0),
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_soft(),
         );
         painter.add(egui::Shape::convex_polygon(
@@ -38203,7 +38682,7 @@ impl App {
             ui,
             Rect::from_center_size(
                 Pos2::new(rect.left() + 12.0, rect.center().y),
-                Vec2::splat(14.0),
+                icon_vec(14.0),
             ),
         );
         let has_filter = !self.tree_filter.is_empty();
@@ -38219,7 +38698,7 @@ impl App {
             text_rect,
             egui::TextEdit::singleline(&mut self.tree_filter)
                 .frame(false)
-                .font(FontId::proportional(12.0))
+                .font(app_font(12.0))
                 .margin(egui::Margin::ZERO)
                 .text_color(theme_text_soft())
                 .hint_text("Filter tree by name or path"),
@@ -38258,7 +38737,7 @@ impl App {
                 clear_rect.center(),
                 Align2::CENTER_CENTER,
                 "×",
-                FontId::proportional(13.0),
+                app_font(13.0),
                 if clear.hovered() { theme_text() } else { theme_text_dim() },
             );
             if clear.clicked() {
@@ -38278,7 +38757,7 @@ impl App {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "No workspace selected or its root is not on this machine.",
-                FontId::proportional(12.0),
+                app_font(12.0),
                 theme_text_dim(),
             );
             return;
@@ -38393,7 +38872,7 @@ impl App {
                                     ui,
                                     Rect::from_center_size(
                                         icon_center,
-                                        Vec2::splat(16.0),
+                                        icon_vec(16.0),
                                     ),
                                 );
                                 paint_status_overlay(
@@ -38422,7 +38901,7 @@ impl App {
                                     Pos2::new(name_x, row_rect.center().y),
                                     Align2::LEFT_CENTER,
                                     &name_text,
-                                    FontId::proportional(13.0),
+                                    app_font(13.0),
                                     name_color,
                                 );
                                 if !node.suffix.is_empty() {
@@ -38433,7 +38912,7 @@ impl App {
                                         ),
                                         Align2::LEFT_CENTER,
                                         &node.suffix,
-                                        FontId::proportional(13.0),
+                                        app_font(13.0),
                                         theme_text_muted(),
                                     );
                                 }
@@ -38553,7 +39032,7 @@ impl App {
             Pos2::new(footer.left(), footer.center().y),
             Align2::LEFT_CENTER,
             truncate_text(ctx(ui), &summary, 11.0, footer.width()),
-            FontId::proportional(11.0),
+            app_font(11.0),
             if stats.truncated || stats.error.is_some() {
                 theme_text_dim()
             } else {
@@ -39441,7 +39920,7 @@ impl App {
             Pos2::new(add_rect.center().x - 2.0, add_rect.center().y),
             Align2::CENTER_CENTER,
             "+",
-            FontId::proportional(14.0),
+            app_font(14.0),
             if add_enabled { theme_text_soft() } else { theme_text_dim() },
         );
         painter.add(egui::Shape::convex_polygon(
@@ -39537,14 +40016,14 @@ impl App {
                 ui,
                 Rect::from_center_size(
                     Pos2::new(tab_rect.left() + 18.0, tab_rect.center().y - 1.0),
-                    Vec2::splat(16.0),
+                    icon_vec(16.0),
                 ),
             );
             tab_painter.text(
                 Pos2::new(tab_rect.left() + 32.0, tab_rect.center().y - 1.0),
                 Align2::LEFT_CENTER,
                 tab.label(),
-                FontId::proportional(13.0),
+                app_font(13.0),
                 if active { theme_text() } else { theme_text_dim() },
             );
             paint_focus_ring(ui, tab_rect, &response);
@@ -39563,7 +40042,7 @@ impl App {
                     close_rect.center(),
                     Align2::CENTER_CENTER,
                     "×",
-                    FontId::proportional(11.0),
+                    app_font(11.0),
                     theme_text_soft(),
                 );
                 let close_response = ui.interact(
@@ -39665,14 +40144,14 @@ impl App {
                 ui,
                 Rect::from_center_size(
                     Pos2::new(main_rect.left() + 16.0, main_rect.center().y),
-                    Vec2::splat(16.0),
+                    icon_vec(16.0),
                 ),
             );
             painter.text(
                 Pos2::new(main_rect.left() + 28.0, main_rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_soft(),
             );
             painter.add(egui::Shape::convex_polygon(
@@ -39686,7 +40165,7 @@ impl App {
             ));
             icon_image("tearoff", 16.0).paint_at(
                 ui,
-                Rect::from_center_size(tear_rect.center(), Vec2::splat(16.0)),
+                Rect::from_center_size(tear_rect.center(), icon_vec(16.0)),
             );
             let tooltip = match self.active_tab {
                 MainTab::Files => "Show files in a list or as thumbnails",
@@ -40420,7 +40899,7 @@ impl App {
                 canvas.center(),
                 Align2::CENTER_CENTER,
                 message,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
         } else {
@@ -40567,7 +41046,7 @@ impl App {
                         ),
                         Align2::LEFT_CENTER,
                         truncate_text(ui.ctx(), &primary, size, text_width),
-                        FontId::proportional(size),
+                        app_font(size),
                         theme_text(),
                     );
                     canvas_painter.text(
@@ -40577,7 +41056,7 @@ impl App {
                         ),
                         Align2::LEFT_CENTER,
                         truncate_text(ui.ctx(), &secondary, detail_size, text_width),
-                        FontId::proportional(detail_size),
+                        app_font(detail_size),
                         theme_text_dim(),
                     );
                     canvas_painter.text(
@@ -40587,7 +41066,7 @@ impl App {
                         ),
                         Align2::RIGHT_CENTER,
                         stream_kind_glyph(&node.kind),
-                        FontId::proportional(size),
+                        app_font(size),
                         kind_color,
                     );
                 }
@@ -40862,7 +41341,7 @@ impl App {
                 button.center(),
                 Align2::CENTER_CENTER,
                 *label,
-                FontId::proportional(12.0),
+                app_font(12.0),
                 if enabled { theme_text_soft() } else { theme_text_disabled() },
             );
             let tip = reason.clone().unwrap_or_else(|| (*label).to_string());
@@ -40889,7 +41368,7 @@ impl App {
                 13.0,
                 (right - header.left() - 14.0).max(80.0),
             ),
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_soft(),
         );
         if let Some(action) = clicked {
@@ -40911,7 +41390,7 @@ impl App {
             Pos2::new(rect.left() + 5.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(12.0),
+            app_font(12.0),
             theme_text_dim(),
         );
         let label_width = text_width(ui.ctx(), label, 12.0) + 10.0;
@@ -40923,7 +41402,7 @@ impl App {
             field,
             egui::TextEdit::singleline(value)
                 .frame(false)
-                .font(FontId::proportional(12.0))
+                .font(app_font(12.0))
                 .margin(egui::Margin::ZERO)
                 .text_color(theme_text())
                 .hint_text(hint),
@@ -40977,7 +41456,7 @@ impl App {
             Pos2::new(rect.left() + 31.0, header_y + header_height / 2.0),
             Align2::LEFT_CENTER,
             "Filter:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
 
@@ -41009,7 +41488,7 @@ impl App {
                 Pos2::new(x, header_y + header_height / 2.0),
                 Align2::LEFT_CENTER,
                 text,
-                FontId::proportional(12.0),
+                app_font(12.0),
                 color,
             );
             x += text_width(ui.ctx(), text, 12.0) + 14.0;
@@ -41019,7 +41498,7 @@ impl App {
                 Pos2::new(x, header_y + header_height / 2.0),
                 Align2::LEFT_CENTER,
                 "invalid date ignored",
-                FontId::proportional(11.0),
+                app_font(11.0),
                 REVGRAPH_INTEGRATION,
             );
             x += text_width(ui.ctx(), "invalid date ignored", 11.0) + 12.0;
@@ -41034,7 +41513,7 @@ impl App {
                     11.0,
                     (rect.right() - 300.0 - x).max(20.0),
                 ),
-                FontId::proportional(11.0),
+                app_font(11.0),
                 theme_text_muted(),
             );
         }
@@ -41047,7 +41526,7 @@ impl App {
             Pos2::new(limit_rect.left() - 4.0, limit_rect.center().y),
             Align2::RIGHT_CENTER,
             "Limit",
-            FontId::proportional(11.0),
+            app_font(11.0),
             theme_text_dim(),
         );
         painter.rect_filled(limit_rect, 0.0, theme_bg_pressed());
@@ -41057,7 +41536,7 @@ impl App {
                 limit_rect.shrink2(Vec2::new(4.0, 1.0)),
                 egui::TextEdit::singleline(&mut limit_text)
                     .frame(false)
-                    .font(FontId::proportional(11.0))
+                    .font(app_font(11.0))
                     .margin(egui::Margin::ZERO)
                     .text_color(theme_text()),
             )
@@ -41090,7 +41569,7 @@ impl App {
                 button.center(),
                 Align2::CENTER_CENTER,
                 label,
-                FontId::proportional(11.0),
+                app_font(11.0),
                 theme_text_soft(),
             );
             let clicked = response.clicked();
@@ -41250,7 +41729,7 @@ impl App {
             Pos2::new(rect.left() + 33.0, header_y + header_height / 2.0),
             Align2::LEFT_CENTER,
             "Filter:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         let summary = self.filter_summary(tab);
@@ -41261,7 +41740,7 @@ impl App {
                 Pos2::new(x, header_y + header_height / 2.0),
                 Align2::LEFT_CENTER,
                 text,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 *color,
             );
             x += width;
@@ -41283,7 +41762,7 @@ impl App {
                 Pos2::new(link_rect.left(), header_y + header_height / 2.0),
                 Align2::LEFT_CENTER,
                 link_text,
-                FontId::proportional(12.0),
+                app_font(12.0),
                 if response.hovered() { theme_accent() } else { theme_text_dim() },
             );
             if response.clicked() {
@@ -41302,7 +41781,7 @@ impl App {
             Pos2::new(rect.right() - 120.0, header_y + header_height / 2.0),
             Align2::RIGHT_CENTER,
             count_text,
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         let saved_supported = saved_filters_supported(tab);
@@ -41351,7 +41830,7 @@ impl App {
             };
             icon_image(icon, 18.0)
                 .tint(tint)
-                .paint_at(ui, Rect::from_center_size(button.center(), Vec2::splat(18.0)));
+                .paint_at(ui, Rect::from_center_size(button.center(), icon_vec(18.0)));
             response.clone().on_hover_text(tip);
             if response.clicked() && enabled {
                 filter_action = Some(match slot {
@@ -41687,7 +42166,7 @@ impl App {
                 value_rect.shrink2(Vec2::new(6.0, 3.0)),
                 egui::TextEdit::singleline(&mut value)
                     .frame(false)
-                    .font(FontId::proportional(13.0))
+                    .font(app_font(13.0))
                     .margin(egui::Margin::ZERO)
                     .text_color(theme_text())
                     .hint_text(placeholder),
@@ -41825,7 +42304,7 @@ impl App {
             Pos2::new(combo_rect.right() + 6.0, y + 10.0),
             Align2::LEFT_CENTER,
             "a stream",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_soft(),
         );
         let response = ui.interact(combo_rect, Id::new(("stream-op-click", index)), Sense::click());
@@ -41853,7 +42332,7 @@ impl App {
             Pos2::new(rect.left() + 7.0, rect.center().y),
             Align2::LEFT_CENTER,
             truncate_text(ui.ctx(), text, 13.0, rect.width() - 24.0),
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_soft(),
         );
         painter.add(egui::Shape::convex_polygon(
@@ -43300,7 +43779,7 @@ impl App {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 message,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             return;
@@ -43323,7 +43802,7 @@ impl App {
                 totals.pixels as f64 / 1_000_000.0,
                 THUMB_CAPS.pixels / 1_000_000,
             ),
-            FontId::proportional(10.5),
+            app_font(10.5),
             theme_text_dim(),
         );
         ui.painter().line_segment(
@@ -43495,7 +43974,7 @@ impl App {
                                         area_rect.center(),
                                         Align2::CENTER_CENTER,
                                         "Loading…",
-                                        FontId::proportional(10.5),
+                                        app_font(10.5),
                                         theme_text_muted(),
                                     );
                                 }
@@ -43505,7 +43984,7 @@ impl App {
                                         ui,
                                         Rect::from_center_size(
                                             area_rect.center(),
-                                            Vec2::splat(icon_size),
+                                            icon_vec(icon_size),
                                         ),
                                     );
                                     paint_status_overlay(
@@ -43550,7 +44029,7 @@ impl App {
                                 Pos2::new(text_left, name_y),
                                 Align2::LEFT_TOP,
                                 truncate_text(ui.ctx(), &name, 12.0, text_width),
-                                FontId::proportional(12.0),
+                                app_font(12.0),
                                 if selected { theme_text() } else { theme_text_soft() },
                             );
                             if !caption.is_empty() {
@@ -43563,7 +44042,7 @@ impl App {
                                         10.5,
                                         text_width,
                                     ),
-                                    FontId::proportional(10.5),
+                                    app_font(10.5),
                                     theme_text_dim(),
                                 );
                             }
@@ -43572,7 +44051,7 @@ impl App {
                                     Pos2::new(text_left, name_y + 27.0),
                                     Align2::LEFT_TOP,
                                     truncate_text(ui.ctx(), reason, 10.0, text_width),
-                                    FontId::proportional(10.0),
+                                    app_font(10.0),
                                     theme_text_muted(),
                                 );
                             }
@@ -43756,7 +44235,7 @@ impl App {
                                     let center = Pos2::new(text_x + 8.0, row_rect.center().y);
                                     icon_image(icon, 16.0).paint_at(
                                         ui,
-                                        Rect::from_center_size(center, Vec2::splat(16.0)),
+                                        Rect::from_center_size(center, icon_vec(16.0)),
                                     );
                                     paint_status_overlay(ui, center, row.status, row.stale);
                                     text_x += 22.0;
@@ -43771,7 +44250,7 @@ impl App {
                                             13.0,
                                             (row_rect.right() - text_x - 8.0).max(10.0),
                                         ),
-                                        FontId::proportional(13.0),
+                                        app_font(13.0),
                                         if selected { theme_text() } else { cell.color },
                                     );
                                 }
@@ -43812,7 +44291,7 @@ impl App {
                                                 );
                                                 icon_image(icon, 16.0).paint_at(
                                                     ui,
-                                                    Rect::from_center_size(center, Vec2::splat(16.0)),
+                                                    Rect::from_center_size(center, icon_vec(16.0)),
                                                 );
                                                 paint_status_overlay(ui, center, row.status, row.stale);
                                                 text_x += 20.0;
@@ -43830,7 +44309,7 @@ impl App {
                                                     - 4.0)
                                                     .max(10.0),
                                             ),
-                                            FontId::proportional(13.0),
+                                            app_font(13.0),
                                             if selected { theme_text() } else { cell.color },
                                         );
                                     }
@@ -45878,7 +46357,7 @@ impl App {
                 Pos2::new(rect.left() + 20.0, rect.top() + 12.0),
                 Align2::LEFT_TOP,
                 "Select a single file to preview.",
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_muted(),
             );
             return;
@@ -46252,6 +46731,17 @@ impl App {
     // Details strip
     // -----------------------------------------------------------------------
 
+    /// Count suffix on a detail tab. The Display setting turns the numbers off
+    /// without changing the tab name or the accessibility label; a zero count
+    /// is hidden when the data model has nothing to count.
+    fn detail_count_suffix(&self, count: usize) -> String {
+        if self.pref_show_item_count {
+            format!(" ({count})")
+        } else {
+            String::new()
+        }
+    }
+
     fn detail_labels(&self, tab: MainTab) -> Vec<String> {
         match tab {
             MainTab::Files => vec![
@@ -46259,12 +46749,28 @@ impl App {
                 "Checked Out By".to_string(),
                 "Preview".to_string(),
             ],
-            MainTab::Pending => vec![
-                "Details".to_string(),
-                "Open Files (0)".to_string(),
-                "Jobs (0)".to_string(),
-                "Diff Summary".to_string(),
-            ],
+            MainTab::Pending => {
+                let open_files = self
+                    .selected_change
+                    .map(|change| {
+                        self.pending
+                            .iter()
+                            .filter(|file| file.change == change)
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let jobs = self
+                    .job_pending_bridge
+                    .as_ref()
+                    .map(|bridge| bridge.jobs.len())
+                    .unwrap_or(0);
+                vec![
+                    "Details".to_string(),
+                    format!("Open Files{}", self.detail_count_suffix(open_files)),
+                    format!("Jobs{}", self.detail_count_suffix(jobs)),
+                    "Diff Summary".to_string(),
+                ]
+            }
             MainTab::History => {
                 if self.history_is_file() {
                     vec![
@@ -46277,7 +46783,10 @@ impl App {
                 } else {
                     vec![
                         "Details".to_string(),
-                        format!("Files ({})", self.history_selected_change_files()),
+                        format!(
+                            "Files{}",
+                            self.detail_count_suffix(self.history_selected_change_files())
+                        ),
                         "Diff Summary".to_string(),
                     ]
                 }
@@ -46285,13 +46794,16 @@ impl App {
             MainTab::Workspaces => vec!["Details".to_string()],
             MainTab::Submitted => vec![
                 "Details".to_string(),
-                "Files (0)".to_string(),
-                "Jobs (0)".to_string(),
+                format!("Files{}", self.detail_count_suffix(0)),
+                format!("Jobs{}", self.detail_count_suffix(0)),
                 "Diff Summary".to_string(),
             ],
             MainTab::Streams => vec!["Details".to_string()],
             MainTab::Branches => vec!["Details".to_string()],
-            MainTab::Labels => vec!["Details".to_string(), "Files (0)".to_string()],
+            MainTab::Labels => vec![
+                "Details".to_string(),
+                format!("Files{}", self.detail_count_suffix(0)),
+            ],
             MainTab::Jobs => vec!["Details".to_string()],
             MainTab::Groups
             | MainTab::RemoteMappings
@@ -46351,7 +46863,7 @@ impl App {
         )
         .paint_at(
             ui,
-            Rect::from_center_size(chevron.center(), Vec2::splat(16.0)),
+            Rect::from_center_size(chevron.center(), icon_vec(16.0)),
         );
         let expanded = self.details_expanded[self.active_tab.index()];
         let chevron_response = chevron_response.on_hover_text(if expanded {
@@ -46403,7 +46915,7 @@ impl App {
                 if active {
                     FontId::new(13.0, bold_family())
                 } else {
-                    FontId::proportional(13.0)
+                    app_font(13.0)
                 },
                 if active { theme_text() } else { theme_text_dim() },
             );
@@ -46506,7 +47018,7 @@ impl App {
                 Pos2::new(rect.left() + 20.0, rect.top() + 12.0),
                 Align2::LEFT_TOP,
                 "Select a pending changelist.",
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_muted(),
             );
             return;
@@ -46533,14 +47045,14 @@ impl App {
             Pos2::new(left_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Changelist:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         painter.text(
             Pos2::new(value_x, y + 8.0),
             Align2::LEFT_CENTER,
             changelist,
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_accent(),
         );
         painter.circle_filled(Pos2::new(value_x + text_width(ui.ctx(), changelist, 13.0) + 14.0, y + 8.0), 6.0, theme_text_muted());
@@ -46548,14 +47060,14 @@ impl App {
             Pos2::new(right_label_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Workspace:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         painter.text(
             Pos2::new(right_value_x, y + 8.0),
             Align2::LEFT_CENTER,
             client,
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text(),
         );
         y += 23.0;
@@ -46563,28 +47075,28 @@ impl App {
             Pos2::new(left_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Date:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         painter.text(
             Pos2::new(value_x, y + 8.0),
             Align2::LEFT_CENTER,
             date,
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text(),
         );
         painter.text(
             Pos2::new(right_label_x, y + 8.0),
             Align2::LEFT_CENTER,
             "User:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         painter.text(
             Pos2::new(right_value_x, y + 8.0),
             Align2::LEFT_CENTER,
             user,
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text(),
         );
         y += 23.0;
@@ -46592,7 +47104,7 @@ impl App {
             Pos2::new(left_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Status:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         let shelf_count = self.shelf_file_count(change);
@@ -46610,21 +47122,21 @@ impl App {
             Pos2::new(value_x, y + 8.0),
             Align2::LEFT_CENTER,
             status_text,
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text(),
         );
         painter.text(
             Pos2::new(right_label_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Stream:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         painter.text(
             Pos2::new(right_value_x, y + 8.0),
             Align2::LEFT_CENTER,
             "",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text(),
         );
         y += 23.0;
@@ -46632,7 +47144,7 @@ impl App {
             Pos2::new(left_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Description:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         let box_rect = Rect::from_min_size(
@@ -46645,7 +47157,7 @@ impl App {
             Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
             Align2::LEFT_TOP,
             description,
-            FontId::proportional(13.0),
+            app_font(13.0),
             description_color,
         );
         let md_rect = Rect::from_min_size(
@@ -46657,7 +47169,7 @@ impl App {
             painter.rect_filled(md_rect, 2.0, theme_hover());
         }
         icon_image("markdown", 16.0)
-            .paint_at(ui, Rect::from_center_size(md_rect.center(), Vec2::splat(16.0)));
+            .paint_at(ui, Rect::from_center_size(md_rect.center(), icon_vec(16.0)));
         md_response.on_hover_text("Click to view the rendered Markdown");
         let edit_rect = Rect::from_min_size(
             Pos2::new(rect.right() - 95.0, rect.bottom() - 32.0),
@@ -46682,7 +47194,7 @@ impl App {
                 Pos2::new(rect.left() + 20.0, rect.top() + 12.0),
                 Align2::LEFT_TOP,
                 "Select a changelist.",
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_muted(),
             );
             return;
@@ -46705,28 +47217,28 @@ impl App {
                 Pos2::new(left_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             painter.text(
                 Pos2::new(value_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 value,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 if label == "Changelist:" { theme_accent() } else { theme_text() },
             );
             painter.text(
                 Pos2::new(right_label_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 right_label,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             painter.text(
                 Pos2::new(right_value_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 truncate_text(ui.ctx(), right_value, 13.0, rect.right() - right_value_x - 20.0),
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text(),
             );
             y += 23.0;
@@ -46735,7 +47247,7 @@ impl App {
             Pos2::new(left_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Description:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         let box_rect = Rect::from_min_size(
@@ -46748,7 +47260,7 @@ impl App {
             Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
             Align2::LEFT_TOP,
             truncate_text(ui.ctx(), description, 13.0, box_rect.width() - 16.0),
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_soft(),
         );
         let edit_rect = Rect::from_min_size(
@@ -46778,7 +47290,7 @@ impl App {
                         Pos2::new(left_x, y + 8.0),
                         Align2::LEFT_CENTER,
                         *label,
-                        FontId::proportional(13.0),
+                        app_font(13.0),
                         theme_text_dim(),
                     );
                     painter.text(
@@ -46790,7 +47302,7 @@ impl App {
                             13.0,
                             (right_label_x - value_x - 20.0).max(80.0),
                         ),
-                        FontId::proportional(13.0),
+                        app_font(13.0),
                         theme_text(),
                     );
                 }
@@ -46799,7 +47311,7 @@ impl App {
                         Pos2::new(right_label_x, y + 8.0),
                         Align2::LEFT_CENTER,
                         *label,
-                        FontId::proportional(13.0),
+                        app_font(13.0),
                         theme_text_dim(),
                     );
                     painter.text(
@@ -46811,7 +47323,7 @@ impl App {
                             13.0,
                             (rect.right() - right_value_x - 20.0).max(80.0),
                         ),
-                        FontId::proportional(13.0),
+                        app_font(13.0),
                         theme_text(),
                     );
                 }
@@ -46827,7 +47339,7 @@ impl App {
                     Pos2::new(left_x, y + 8.0),
                     Align2::LEFT_CENTER,
                     *label,
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text_dim(),
                 );
                 painter.text(
@@ -46839,7 +47351,7 @@ impl App {
                         13.0,
                         (rect.right() - value_x - 20.0).max(80.0),
                     ),
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text(),
                 );
                 y += 23.0;
@@ -46922,7 +47434,7 @@ impl App {
             Pos2::new(rect.left() + 20.0, rect.top() + 16.0),
             Align2::LEFT_TOP,
             message,
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
     }
@@ -46987,7 +47499,7 @@ impl App {
                 Pos2::new(rect.left() + 20.0, rect.top() + 14.0),
                 Align2::LEFT_TOP,
                 "Select a revision row to see revision details.",
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             return;
@@ -47036,14 +47548,14 @@ impl App {
                 Pos2::new(left_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 left[index].0,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             painter.text(
                 Pos2::new(value_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 truncate_text(ui.ctx(), left[index].1, 13.0, right_label_x - value_x - 20.0),
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text(),
             );
             if index < right.len() {
@@ -47051,7 +47563,7 @@ impl App {
                     Pos2::new(right_label_x, y + 8.0),
                     Align2::LEFT_CENTER,
                     right[index].0,
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text_dim(),
                 );
                 let (color, text) = if index == 0 {
@@ -47063,7 +47575,7 @@ impl App {
                     Pos2::new(right_value_x, y + 8.0),
                     Align2::LEFT_CENTER,
                     text,
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     color,
                 );
                 if index == 0 {
@@ -47085,7 +47597,7 @@ impl App {
             Pos2::new(left_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Description:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         let box_rect = Rect::from_min_size(
@@ -47098,7 +47610,7 @@ impl App {
             Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
             Align2::LEFT_TOP,
             &description,
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_soft(),
         );
         let md_rect = Rect::from_min_size(
@@ -47110,7 +47622,7 @@ impl App {
             painter.rect_filled(md_rect, 2.0, theme_hover());
         }
         icon_image("markdown", 16.0)
-            .paint_at(ui, Rect::from_center_size(md_rect.center(), Vec2::splat(16.0)));
+            .paint_at(ui, Rect::from_center_size(md_rect.center(), icon_vec(16.0)));
         md_response.on_hover_text("The description is shown as plain text");
     }
 
@@ -47127,7 +47639,7 @@ impl App {
                 Pos2::new(rect.left() + 20.0, rect.top() + 14.0),
                 Align2::LEFT_TOP,
                 "Select a change row to see its details.",
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             return;
@@ -47150,14 +47662,14 @@ impl App {
                 Pos2::new(left_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 *label,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             painter.text(
                 Pos2::new(value_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 truncate_text(ui.ctx(), value, 13.0, right_label_x - value_x - 20.0),
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text(),
             );
             if index == 0 {
@@ -47165,7 +47677,7 @@ impl App {
                     Pos2::new(right_label_x, y + 8.0),
                     Align2::LEFT_CENTER,
                     right[0].0,
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text_dim(),
                 );
                 painter.text(
@@ -47177,7 +47689,7 @@ impl App {
                         13.0,
                         (rect.right() - right_value_x - 20.0).max(100.0),
                     ),
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text(),
                 );
             }
@@ -47187,7 +47699,7 @@ impl App {
             Pos2::new(left_x, y + 8.0),
             Align2::LEFT_CENTER,
             "Description:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         let box_rect = Rect::from_min_size(
@@ -47204,7 +47716,7 @@ impl App {
             } else {
                 change.description.as_str()
             },
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_soft(),
         );
     }
@@ -47283,7 +47795,7 @@ impl App {
                 Pos2::new(left_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             painter.text(
@@ -47295,7 +47807,7 @@ impl App {
                     13.0,
                     (rect.right() - value_x - 20.0).max(80.0),
                 ),
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text(),
             );
             y += 27.0;
@@ -47309,7 +47821,7 @@ impl App {
             painter.rect_filled(md_rect, 2.0, theme_hover());
         }
         icon_image("markdown", 16.0)
-            .paint_at(ui, Rect::from_center_size(md_rect.center(), Vec2::splat(16.0)));
+            .paint_at(ui, Rect::from_center_size(md_rect.center(), icon_vec(16.0)));
         md_response.on_hover_text("Click to view the rendered Markdown");
     }
 
@@ -47357,7 +47869,7 @@ impl App {
                 Pos2::new(left_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 left[index].0,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             painter.text(
@@ -47369,14 +47881,14 @@ impl App {
                     13.0,
                     (right_label_x - value_x - 20.0).max(80.0),
                 ),
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text(),
             );
             painter.text(
                 Pos2::new(right_label_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 right[index].0,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             painter.text(
@@ -47388,7 +47900,7 @@ impl App {
                     13.0,
                     (rect.right() - right_value_x - 20.0).max(80.0),
                 ),
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text(),
             );
             y += 23.0;
@@ -47438,7 +47950,7 @@ impl App {
                 Pos2::new(left_x, y + 8.0),
                 Align2::LEFT_CENTER,
                 left[index].0,
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             painter.text(
@@ -47450,7 +47962,7 @@ impl App {
                     13.0,
                     (right_label_x - value_x - 20.0).max(80.0),
                 ),
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text(),
             );
             if index < right.len() {
@@ -47458,7 +47970,7 @@ impl App {
                     Pos2::new(right_label_x, y + 8.0),
                     Align2::LEFT_CENTER,
                     right[index].0,
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text_dim(),
                 );
                 painter.text(
@@ -47470,7 +47982,7 @@ impl App {
                         13.0,
                         (rect.right() - right_value_x - 20.0).max(80.0),
                     ),
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text(),
                 );
             }
@@ -50755,7 +51267,7 @@ impl App {
                     self.revision_graph.loading,
                     self.revision_graph.error.is_some(),
                 ),
-                FontId::proportional(13.0),
+                app_font(13.0),
                 theme_text_dim(),
             );
             return false;
@@ -50895,7 +51407,7 @@ impl App {
                     ),
                     Align2::LEFT_CENTER,
                     format!("#{}  {}", node.rev, node.action),
-                    FontId::proportional(size),
+                    app_font(size),
                     theme_text(),
                 );
                 let detail_size = (size * 0.82).max(6.5);
@@ -50912,7 +51424,7 @@ impl App {
                     ),
                     Align2::LEFT_CENTER,
                     detail,
-                    FontId::proportional(detail_size),
+                    app_font(detail_size),
                     theme_text_dim(),
                 );
             }
@@ -51033,7 +51545,7 @@ impl App {
             Pos2::new(left, y + 8.0),
             Align2::LEFT_CENTER,
             "Whitespace:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         let combo = Rect::from_min_size(Pos2::new(left + 90.0, y), Vec2::new(190.0, 25.0));
@@ -51048,7 +51560,7 @@ impl App {
             Pos2::new(combo.right() + 30.0, y + 8.0),
             Align2::LEFT_CENTER,
             "Lines of Context:",
-            FontId::proportional(13.0),
+            app_font(13.0),
             theme_text_dim(),
         );
         let context = Rect::from_min_size(
@@ -51169,7 +51681,7 @@ impl App {
                     12.0,
                     (rect.width() - 40.0).max(120.0),
                 ),
-                FontId::monospace(12.0),
+                content_font(12.0),
                 color,
             );
             line_y += 18.0;
@@ -51618,7 +52130,7 @@ impl App {
                                     Pos2::new(left + num_w - 5.0, y + row_height / 2.0),
                                     Align2::RIGHT_CENTER,
                                     format!("{}", index + 1),
-                                    FontId::monospace(12.0),
+                                    content_font(12.0),
                                     if is_selected { theme_text() } else { theme_text_muted() },
                                 );
                             }
@@ -51629,7 +52141,7 @@ impl App {
                                 ),
                                 Align2::RIGHT_CENTER,
                                 format!("#{attr_rev}"),
-                                FontId::monospace(12.0),
+                                content_font(12.0),
                                 color,
                             );
                             let display = tlv_display_text(
@@ -51645,7 +52157,7 @@ impl App {
                                 ),
                                 Align2::LEFT_CENTER,
                                 display,
-                                FontId::monospace(12.5),
+                                content_font(12.5),
                                 if is_selected { theme_text() } else { theme_text_soft() },
                             );
                             if response.clicked() {
@@ -52935,14 +53447,14 @@ impl App {
                         ui,
                         Rect::from_center_size(
                             Pos2::new(tab_rect.left() + 18.0, tab_rect.center().y),
-                            Vec2::splat(16.0),
+                            icon_vec(16.0),
                         ),
                     );
                     painter.text(
                         Pos2::new(tab_rect.left() + 32.0, tab_rect.center().y),
                         Align2::LEFT_CENTER,
                         "Log",
-                        FontId::proportional(13.0),
+                        app_font(13.0),
                         if active { theme_text() } else { theme_text_dim() },
                     );
                     if active {
@@ -52955,7 +53467,7 @@ impl App {
                             close_rect.center(),
                             Align2::CENTER_CENTER,
                             "×",
-                            FontId::proportional(11.0),
+                            app_font(11.0),
                             theme_text_soft(),
                         );
                         let close_response =
@@ -53011,14 +53523,14 @@ impl App {
                         ui,
                         Rect::from_center_size(
                             Pos2::new(tab_rect.left() + 18.0, tab_rect.center().y),
-                            Vec2::splat(16.0),
+                            icon_vec(16.0),
                         ),
                     );
                     painter.text(
                         Pos2::new(tab_rect.left() + 32.0, tab_rect.center().y),
                         Align2::LEFT_CENTER,
                         "Dashboard",
-                        FontId::proportional(13.0),
+                        app_font(13.0),
                         if active { theme_text() } else { theme_text_dim() },
                     );
                     if active {
@@ -53031,7 +53543,7 @@ impl App {
                             close_rect.center(),
                             Align2::CENTER_CENTER,
                             "×",
-                            FontId::proportional(11.0),
+                            app_font(11.0),
                             theme_text_soft(),
                         );
                         let close_response = ui.interact(
@@ -53166,13 +53678,13 @@ impl App {
                             })
                             .collect();
                         if lines.is_empty() {
-                            ui.label(egui::RichText::new("").font(FontId::monospace(12.0)));
+                            ui.label(egui::RichText::new("").font(log_font()));
                         }
                         for line in lines {
                             let color = if line.error { theme_error() } else { theme_log_text() };
                             ui.label(
                                 egui::RichText::new(&line.text)
-                                    .font(FontId::monospace(12.0))
+                                    .font(log_font())
                                     .color(color),
                             );
                         }
@@ -53523,7 +54035,7 @@ impl App {
                                     Pos2::new(cx + 8.0, row.center().y),
                                     Align2::LEFT_CENTER,
                                     truncate_text(ui.ctx(), cell, 10.5, cell_width - 14.0),
-                                    FontId::proportional(10.5),
+                                    app_font(10.5),
                                     theme_text_soft(),
                                 );
                                 cx += cell_width;
@@ -53696,7 +54208,7 @@ impl App {
                     Pos2::new(area.right() - 60.0, area.top() + 15.0),
                     Align2::RIGHT_CENTER,
                     format!("{total} command(s)"),
-                    FontId::proportional(10.5),
+                    app_font(10.5),
                     theme_text_muted(),
                 );
                 let clear_rect = Rect::from_min_size(
@@ -53715,7 +54227,7 @@ impl App {
                     clear_rect.center(),
                     Align2::CENTER_CENTER,
                     "Clear",
-                    FontId::proportional(10.5),
+                    app_font(10.5),
                     if busy { theme_text_disabled() } else { theme_text_dim() },
                 );
                 let clear = clear.on_hover_text(if busy {
@@ -53733,14 +54245,14 @@ impl App {
                         Pos2::new(area.left() + 12.0, y + 10.0),
                         Align2::LEFT_CENTER,
                         "No command activity yet.",
-                        FontId::proportional(13.0),
+                        app_font(13.0),
                         theme_text_dim(),
                     );
                     painter.text(
                         Pos2::new(area.left() + 12.0, y + 29.0),
                         Align2::LEFT_CENTER,
                         "Commands appear here with status, duration and item counts.",
-                        FontId::proportional(10.5),
+                        app_font(10.5),
                         theme_text_muted(),
                     );
                 } else {
@@ -53767,7 +54279,7 @@ impl App {
                                     icon,
                                     Align2::CENTER_CENTER,
                                     spinner[frame],
-                                    FontId::proportional(11.0),
+                                    app_font(11.0),
                                     theme_accent(),
                                 );
                             }
@@ -53777,7 +54289,7 @@ impl App {
                                     icon,
                                     Align2::CENTER_CENTER,
                                     "!",
-                                    FontId::proportional(10.0),
+                                    app_font(10.0),
                                     theme_warning(),
                                 );
                             }
@@ -53787,7 +54299,7 @@ impl App {
                                     icon,
                                     Align2::CENTER_CENTER,
                                     "✓",
-                                    FontId::proportional(10.0),
+                                    app_font(10.0),
                                     Color32::from_rgb(0x7F, 0xCF, 0x8A),
                                 );
                             }
@@ -53797,7 +54309,7 @@ impl App {
                                     icon,
                                     Align2::CENTER_CENTER,
                                     "×",
-                                    FontId::proportional(11.0),
+                                    app_font(11.0),
                                     theme_warning(),
                                 );
                             }
@@ -53807,7 +54319,7 @@ impl App {
                                     icon,
                                     Align2::CENTER_CENTER,
                                     "!",
-                                    FontId::proportional(10.0),
+                                    app_font(10.0),
                                     theme_error(),
                                 );
                             }
@@ -53816,7 +54328,7 @@ impl App {
                             Pos2::new(row.left() + 26.0, row.center().y - 7.0),
                             Align2::LEFT_CENTER,
                             truncate_text(ctx, &entry.command, 12.5, row.width() - 34.0),
-                            FontId::proportional(12.5),
+                            app_font(12.5),
                             theme_text(),
                         );
                         let state = match entry.state {
@@ -53831,7 +54343,7 @@ impl App {
                             Pos2::new(row.left() + 26.0, row.center().y + 9.0),
                             Align2::LEFT_CENTER,
                             truncate_text(ctx, &detail, 10.0, row.width() - 34.0),
-                            FontId::proportional(10.0),
+                            app_font(10.0),
                             match entry.state {
                                 ActivityState::Running => theme_accent(),
                                 ActivityState::Ok if entry.warnings > 0 => {
@@ -53880,7 +54392,7 @@ impl App {
                     Pos2::new(area.left() + 10.0, footer_y + 16.0),
                     Align2::LEFT_CENTER,
                     truncate_text(ctx, &refresh_text, 10.5, 175.0),
-                    FontId::proportional(10.5),
+                    app_font(10.5),
                     theme_text_muted(),
                 );
                 if queued > 0 {
@@ -53888,7 +54400,7 @@ impl App {
                         Pos2::new(area.right() - 82.0, footer_y + 16.0),
                         Align2::RIGHT_CENTER,
                         format!("{queued} queued"),
-                        FontId::proportional(10.5),
+                        app_font(10.5),
                         theme_accent(),
                     );
                 }
@@ -53913,7 +54425,7 @@ impl App {
                     cancel_rect.center(),
                     Align2::CENTER_CENTER,
                     "Cancel",
-                    FontId::proportional(10.5),
+                    app_font(10.5),
                     if busy { theme_accent() } else { theme_text_disabled() },
                 );
                 let cancel = cancel.on_hover_text(if busy {
@@ -59290,6 +59802,8 @@ impl App {
             self.pref_seconds,
             self.pref_time_zone,
             self.pref_theme,
+            self.pref_icon_mode,
+            self.pref_icon_scale,
         );
         ui.add_space(2.0);
         ui.label(RichText::new("Application:").strong());
@@ -59361,21 +59875,30 @@ impl App {
             .color(theme_text_dim()),
         );
         ui.add_space(8.0);
-        ui.label("Scale application icons based on (requires restart):");
-        ui.radio_value(
-            &mut self.pref_icon_mode,
-            0u8,
-            "Calculated primary monitor resolution",
-        );
+        ui.label("Application icon size:");
+        for mode in IconScaleMode::ALL {
+            ui.radio_value(&mut self.pref_icon_mode, mode, mode.label());
+        }
         ui.horizontal(|ui| {
-            ui.radio_value(&mut self.pref_icon_mode, 1u8, "Custom size");
-            ui.label("S");
-            ui.add(
-                egui::Slider::new(&mut self.pref_icon_scale, 0.0..=1.0)
-                    .show_value(false),
+            ui.label("Custom factor:");
+            ui.add_enabled(
+                self.pref_icon_mode == IconScaleMode::Custom,
+                egui::Slider::new(
+                    &mut self.pref_icon_scale,
+                    ICON_SCALE_MIN..=ICON_SCALE_MAX,
+                )
+                .show_value(true)
+                .fixed_decimals(2),
             );
-            ui.label("L");
         });
+        ui.label(
+            RichText::new(
+                "Icons are vectors, so the display scale already sizes them. Automatic keeps \
+                 that size; Custom multiplies every toolbar, tab and tree icon. Changes apply \
+                 to the next frame without a restart.",
+            )
+            .color(theme_text_dim()),
+        );
         ui.horizontal(|ui| {
             ui.label("Application color scheme:");
             egui::ComboBox::from_id_salt("pref_theme")
@@ -59448,85 +59971,183 @@ impl App {
                 self.pref_seconds,
                 self.pref_time_zone,
                 self.pref_theme,
+                self.pref_icon_mode,
+                self.pref_icon_scale,
             )
         {
             if before.5 != self.pref_theme {
                 let ctx = ui.ctx().clone();
                 self.apply_theme(&ctx);
             }
+            if before.6 != self.pref_icon_mode || before.7 != self.pref_icon_scale {
+                self.apply_icon_prefs();
+                ui.ctx().request_repaint();
+            }
             self.mark_ui_dirty();
         }
     }
 
     fn pref_fonts_page(&mut self, ui: &mut egui::Ui) {
+        let before = (
+            self.pref_app_font,
+            self.pref_content_font,
+            self.pref_log_font,
+            self.pref_show_fixed_fonts,
+        );
         ui.add_space(2.0);
         ui.label(RichText::new("Application font").strong());
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("Font family:");
-            egui::ComboBox::from_id_salt("app_font_family")
-                .width(390.0)
-                .selected_text("Artifakt Element")
-                .show_ui(ui, |_ui| {});
-            ui.label("Font style:");
-            egui::ComboBox::from_id_salt("app_font_style")
-                .width(240.0)
-                .selected_text("Bold")
-                .show_ui(ui, |_ui| {});
-            ui.label("Size:");
-            egui::ComboBox::from_id_salt("app_font_size")
-                .width(120.0)
-                .selected_text("10")
-                .show_ui(ui, |_ui| {});
-        });
-        ui.add_space(8.0);
-        ui.label("Sample:");
-        egui::Frame::none()
-            .fill(theme_bg())
-            .stroke(Stroke::new(1.0_f32, theme_hairline_dark()))
-            .inner_margin(egui::Margin::same(8.0))
-            .show(ui, |ui| {
-                ui.label("abcdefghijklmnopqrstuvwxyz");
-                ui.label("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-                ui.label("1234567890");
-            });
-        ui.label("Application font will change the next time you start ForceCraft.");
+        Self::font_picker(
+            ui,
+            "app",
+            &mut self.pref_app_font,
+            false,
+            self.pref_show_fixed_fonts,
+        );
+        ui.label(
+            RichText::new(
+                "Used by menus, tabs, dialogs, tables and other interface text. Changes apply \
+                 immediately and persist for the next launch.",
+            )
+            .color(theme_text_dim()),
+        );
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(8.0);
         ui.label(RichText::new("File content font").strong());
         ui.add_space(6.0);
+        Self::font_picker(
+            ui,
+            "content",
+            &mut self.pref_content_font,
+            true,
+            self.pref_show_fixed_fonts,
+        );
+        ui.label(
+            RichText::new(
+                "Used by previews, diffs, time-lapse source and other file text. A fixed-width \
+                 face keeps columns aligned.",
+            )
+            .color(theme_text_dim()),
+        );
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(RichText::new("Log font").strong());
+        ui.add_space(6.0);
+        Self::font_picker(
+            ui,
+            "log",
+            &mut self.pref_log_font,
+            true,
+            self.pref_show_fixed_fonts,
+        );
+        ui.label(
+            RichText::new("Used by the command log and its filter. Changes apply immediately.")
+                .color(theme_text_dim()),
+        );
+        ui.add_space(8.0);
+        ui.checkbox(&mut self.pref_show_fixed_fonts, "Show fixed sized fonts only");
+        if ui.button("Restore Defaults").clicked() {
+            self.pref_app_font = FontSetting::default_application();
+            self.pref_content_font = FontSetting::default_content();
+            self.pref_log_font = FontSetting::default_log();
+            self.pref_show_fixed_fonts = true;
+        }
+        if before
+            != (
+                self.pref_app_font,
+                self.pref_content_font,
+                self.pref_log_font,
+                self.pref_show_fixed_fonts,
+            )
+        {
+            let ctx = ui.ctx().clone();
+            self.apply_font_prefs(&ctx);
+            self.mark_ui_dirty();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn font_picker(
+        ui: &mut egui::Ui,
+        id: &str,
+        setting: &mut FontSetting,
+        content_like: bool,
+        fixed_only: bool,
+    ) {
         ui.horizontal(|ui| {
             ui.label("Font family:");
-            egui::ComboBox::from_id_salt("file_font_family")
-                .width(390.0)
-                .selected_text("Artifakt Element")
-                .show_ui(ui, |_ui| {});
+            let mut faces: Vec<FontFace> = FontFace::ALL
+                .iter()
+                .copied()
+                .filter(|face| {
+                    if content_like && fixed_only {
+                        face.fixed_width()
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if !faces.contains(&setting.face) {
+                faces.insert(0, setting.face);
+            }
+            egui::ComboBox::from_id_salt(format!("{id}_font_family"))
+                .width(300.0)
+                .selected_text(setting.face.label())
+                .show_ui(ui, |ui| {
+                    for face in faces {
+                        let label = if face.available() {
+                            face.label().to_string()
+                        } else {
+                            format!("{} (not installed)", face.label())
+                        };
+                        ui.selectable_value(&mut setting.face, face, label);
+                    }
+                });
             ui.label("Font style:");
-            egui::ComboBox::from_id_salt("file_font_style")
-                .width(240.0)
-                .selected_text("Bold")
-                .show_ui(ui, |_ui| {});
+            egui::ComboBox::from_id_salt(format!("{id}_font_style"))
+                .width(110.0)
+                .selected_text(setting.style.label())
+                .show_ui(ui, |ui| {
+                    for style in [FontStyle::Regular, FontStyle::Bold] {
+                        ui.selectable_value(&mut setting.style, style, style.label());
+                    }
+                });
             ui.label("Size:");
-            egui::ComboBox::from_id_salt("file_font_size")
-                .width(120.0)
-                .selected_text("10")
-                .show_ui(ui, |_ui| {});
+            egui::ComboBox::from_id_salt(format!("{id}_font_size"))
+                .width(80.0)
+                .selected_text(setting.size.to_string())
+                .show_ui(ui, |ui| {
+                    for size in FONT_SIZE_MIN..=FONT_SIZE_MAX {
+                        ui.selectable_value(&mut setting.size, size, size.to_string());
+                    }
+                });
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.label("Sample:");
         egui::Frame::none()
             .fill(theme_bg())
             .stroke(Stroke::new(1.0_f32, theme_hairline_dark()))
             .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
-                ui.label("abcdefghijklmnopqrstuvwxyz");
-                ui.label("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-                ui.label("1234567890");
+                let font = if content_like {
+                    content_font(12.0)
+                } else {
+                    app_font(13.0)
+                };
+                ui.label(RichText::new("abcdefghijklmnopqrstuvwxyz").font(font.clone()));
+                ui.label(RichText::new("ABCDEFGHIJKLMNOPQRSTUVWXYZ").font(font.clone()));
+                ui.label(RichText::new("1234567890").font(font));
             });
-        ui.add_space(8.0);
-        ui.checkbox(&mut self.pref_show_fixed_fonts, "Show fixed sized fonts only");
-        if ui.button("Restore Defaults").clicked() {}
+        if !setting.face.available() {
+            ui.label(
+                RichText::new(
+                    "This face is not installed here; the built-in face is used until it appears.",
+                )
+                .color(theme_warning()),
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -66409,14 +67030,14 @@ impl App {
                     Pos2::new(area.left() + 116.0, area.top() + 46.0),
                     Align2::LEFT_CENTER,
                     format!("Version {}", env!("CARGO_PKG_VERSION")),
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text_soft(),
                 );
                 painter.text(
                     Pos2::new(area.left() + 116.0, area.top() + 66.0),
                     Align2::LEFT_CENTER,
                     "Clean-room version control tooling",
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text_soft(),
                 );
                 painter.line_segment(
@@ -66430,14 +67051,14 @@ impl App {
                     Pos2::new(area.left() + 116.0, area.top() + 112.0),
                     Align2::LEFT_CENTER,
                     "© 2026 ForceCraft contributors",
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text_soft(),
                 );
                 painter.text(
                     Pos2::new(area.left() + 116.0, area.top() + 146.0),
                     Align2::LEFT_CENTER,
                     concat!("Rev. ForceCraft/", env!("CARGO_PKG_VERSION")),
-                    FontId::proportional(13.0),
+                    app_font(13.0),
                     theme_text_soft(),
                 );
             });
@@ -70331,6 +70952,7 @@ fn append_fallback_font(fonts: &mut egui::FontDefinitions, key: &str) {
         FontFamily::Proportional,
         FontFamily::Monospace,
         bold_family(),
+        log_font_family(),
     ] {
         if let Some(list) = fonts.families.get_mut(&family) {
             if !list.iter().any(|entry| entry == key) {
@@ -70340,50 +70962,120 @@ fn append_fallback_font(fonts: &mut egui::FontDefinitions, key: &str) {
     }
 }
 
+/// Register one face/style under a stable key. A missing file is not an error:
+/// the caller keeps the previous family list and the built-in font stays.
+fn register_picked_font(
+    fonts: &mut egui::FontDefinitions,
+    key: &str,
+    face: FontFace,
+    bold: bool,
+) -> Option<String> {
+    let paths = if bold {
+        face.bold_paths()
+    } else {
+        face.regular_paths()
+    };
+    let (_path, bytes) = first_available_font(paths)?;
+    fonts
+        .font_data
+        .insert(key.to_string(), egui::FontData::from_owned(bytes));
+    Some(key.to_string())
+}
+
 fn install_fonts(ctx: &egui::Context) {
+    let prefs = font_prefs();
     let mut fonts = egui::FontDefinitions::default();
     let cjk_key = load_cjk_fallback(&mut fonts);
+
     let mut proportional = fonts
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    if let Ok(bytes) = std::fs::read("/usr/share/fonts/google-noto/NotoSans-Regular.ttf") {
-        fonts
-            .font_data
-            .insert("noto-sans".to_owned(), egui::FontData::from_owned(bytes));
-        proportional.insert(0, "noto-sans".to_owned());
+    let app_regular = register_picked_font(
+        &mut fonts,
+        "app-regular",
+        prefs.application.face,
+        false,
+    );
+    let app_bold = register_picked_font(&mut fonts, "app-bold", prefs.application.face, true)
+        .or_else(|| app_regular.clone());
+    if let Some(key) = &app_regular {
+        proportional.insert(0, key.clone());
     }
-    if let Ok(bytes) = std::fs::read("/usr/share/fonts/google-noto/NotoSans-Bold.ttf") {
-        fonts
-            .font_data
-            .insert("noto-sans-bold".to_owned(), egui::FontData::from_owned(bytes));
-        fonts.families.insert(
-            bold_family(),
-            vec!["noto-sans-bold".to_owned(), "noto-sans".to_owned()],
-        );
+    let app_family = if prefs.application.style == FontStyle::Bold {
+        app_bold.clone().or_else(|| app_regular.clone())
     } else {
-        fonts
-            .families
-            .insert(bold_family(), proportional.clone());
+        app_regular.clone()
+    };
+    if let Some(key) = &app_family {
+        proportional.retain(|entry| entry != key);
+        proportional.insert(0, key.clone());
     }
-    fonts.families.insert(FontFamily::Proportional, proportional);
+    fonts.families.insert(FontFamily::Proportional, proportional.clone());
+    let mut bold_list = proportional.clone();
+    if let Some(key) = &app_bold {
+        bold_list.retain(|entry| entry != key);
+        bold_list.insert(0, key.clone());
+    }
+    fonts.families.insert(bold_family(), bold_list);
+
     let mut monospace = fonts
         .families
         .get(&FontFamily::Monospace)
         .cloned()
         .unwrap_or_default();
-    if let Ok(bytes) = std::fs::read("/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf") {
-        fonts
-            .font_data
-            .insert("dejavu-mono".to_owned(), egui::FontData::from_owned(bytes));
-        monospace.insert(0, "dejavu-mono".to_owned());
+    let content_regular = register_picked_font(
+        &mut fonts,
+        "content-regular",
+        prefs.content.face,
+        false,
+    );
+    let content_bold = register_picked_font(
+        &mut fonts,
+        "content-bold",
+        prefs.content.face,
+        true,
+    )
+    .or_else(|| content_regular.clone());
+    let content_family = if prefs.content.style == FontStyle::Bold {
+        content_bold.clone().or_else(|| content_regular.clone())
+    } else {
+        content_regular.clone()
+    };
+    if let Some(key) = &content_family {
+        monospace.retain(|entry| entry != key);
+        monospace.insert(0, key.clone());
     }
     fonts.families.insert(FontFamily::Monospace, monospace);
+
+    let log_regular = register_picked_font(&mut fonts, "log-regular", prefs.log.face, false);
+    let log_bold =
+        register_picked_font(&mut fonts, "log-bold", prefs.log.face, true)
+            .or_else(|| log_regular.clone());
+    let log_family = if prefs.log.style == FontStyle::Bold {
+        log_bold.or_else(|| log_regular)
+    } else {
+        log_regular
+    };
+    let mut log_list = Vec::new();
+    if let Some(key) = log_family {
+        log_list.push(key);
+    }
+    log_list.extend(
+        fonts
+            .families
+            .get(&FontFamily::Monospace)
+            .cloned()
+            .unwrap_or_default(),
+    );
+    fonts.families.insert(log_font_family(), log_list);
+
     if let Some(key) = &cjk_key {
         append_fallback_font(&mut fonts, key);
     }
     ctx.set_fonts(fonts);
+    FONTS_READY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn configure_style(ctx: &egui::Context) {
@@ -70438,25 +71130,28 @@ fn configure_style(ctx: &egui::Context) {
     style.spacing.scroll.dormant_handle_opacity = 1.0;
     style.spacing.scroll.active_handle_opacity = 1.0;
     style.spacing.scroll.interact_handle_opacity = 1.0;
+    let application = font_prefs().application;
+    let content = font_prefs().content;
+    let body = application.size as f32;
     style.text_styles.insert(
         egui::TextStyle::Body,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(body, app_font_family()),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(body, app_font_family()),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
-        FontId::new(11.0, FontFamily::Proportional),
+        FontId::new((body - 2.0).max(FONT_SIZE_MIN as f32), app_font_family()),
     );
     style.text_styles.insert(
         egui::TextStyle::Monospace,
-        FontId::new(12.0, FontFamily::Monospace),
+        FontId::new(content.size as f32, FontFamily::Monospace),
     );
     style.text_styles.insert(
         egui::TextStyle::Heading,
-        FontId::new(15.0, FontFamily::Proportional),
+        FontId::new(body + 2.0, app_font_family()),
     );
     ctx.set_style(style);
 }
@@ -70545,7 +71240,7 @@ fn paint_dashboard_tile(
         Pos2::new(rect.left() + 9.0, rect.bottom() - 8.0),
         Align2::LEFT_CENTER,
         truncate_text(ui.ctx(), note, 9.0, rect.width() - 16.0),
-        FontId::proportional(9.0),
+        app_font(9.0),
         dashboard_metric_color(metric.state),
     );
     let tooltip = if metric.note.trim().is_empty() {
@@ -70672,7 +71367,7 @@ fn paint_diff_combined(ui: &mut egui::Ui, row: &DiffRow, row_height: f32) {
             Pos2::new(rect.left() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             diff_display_text(row),
-            FontId::monospace(12.0),
+            content_font(12.0),
             foreground,
         );
         return;
@@ -70683,7 +71378,7 @@ fn paint_diff_combined(ui: &mut egui::Ui, row: &DiffRow, row_height: f32) {
         0.0,
         theme_diff_gutter(),
     );
-    let font = FontId::monospace(12.0);
+    let font = content_font(12.0);
     let left = row.left_no.map(|value| value.to_string()).unwrap_or_default();
     let right = row.right_no.map(|value| value.to_string()).unwrap_or_default();
     painter.text(
@@ -70731,7 +71426,7 @@ fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32
             Pos2::new(rect.left() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             diff_display_text(row),
-            FontId::monospace(12.0),
+            content_font(12.0),
             theme_text_dim(),
         );
         return;
@@ -70771,7 +71466,7 @@ fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32
         Stroke::new(1.0_f32, theme_hairline()),
     );
 
-    let font = FontId::monospace(12.0);
+    let font = content_font(12.0);
     let left_text = if row.kind == DiffLineKind::Add {
         None
     } else {
@@ -70919,7 +71614,7 @@ fn paint_button(ui: &mut egui::Ui, rect: Rect, label: &str, enabled: bool, hover
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(13.0),
+        app_font(13.0),
         if enabled { theme_text_soft() } else { theme_text_disabled() },
     );
 }
@@ -70970,7 +71665,7 @@ fn checkbox(ui: &mut egui::Ui, rect: Rect, checked: bool, label: &str) -> bool {
         Pos2::new(rect.left() + 22.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(13.0),
+        app_font(13.0),
         theme_text_soft(),
     );
     let response = ui.interact(
@@ -84048,6 +84743,277 @@ mod theme_tests {
             Some(ThemePreference::Light)
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Serializes the tests that publish process-wide icon/font state. The
+    /// settings guard already serializes `App::new`, but a failure in one of
+    /// these tests must not leak a custom scale into the next one.
+    static SURFACE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn icon_mode_and_scale_parse_and_clamp() {
+        assert_eq!(IconScaleMode::default(), IconScaleMode::Automatic);
+        assert_eq!(
+            IconScaleMode::from_key(" DPI "),
+            Some(IconScaleMode::Automatic)
+        );
+        assert_eq!(
+            IconScaleMode::from_key("custom"),
+            Some(IconScaleMode::Custom)
+        );
+        assert_eq!(IconScaleMode::from_key("huge"), None);
+
+        assert_eq!(icon_scale_factor(IconScaleMode::Automatic, 9.0), 1.0);
+        assert_eq!(icon_scale_factor(IconScaleMode::Custom, 1.5), 1.5);
+        assert_eq!(
+            icon_scale_factor(IconScaleMode::Custom, -3.0),
+            ICON_SCALE_MIN
+        );
+        assert_eq!(
+            icon_scale_factor(IconScaleMode::Custom, 99.0),
+            ICON_SCALE_MAX
+        );
+        assert_eq!(
+            icon_scale_factor(IconScaleMode::Custom, f32::NAN),
+            ICON_SCALE_DEFAULT
+        );
+    }
+
+    #[test]
+    fn font_keys_round_trip_and_sizes_clamp() {
+        for face in FontFace::ALL {
+            assert_eq!(FontFace::from_key(face.key()), Some(face));
+        }
+        assert_eq!(FontFace::from_key("Comic Sans"), None);
+        assert_eq!(FontStyle::from_key("bold"), Some(FontStyle::Bold));
+        assert_eq!(FontStyle::from_key("italic"), None);
+
+        assert_eq!(parse_font_size("12"), Some(12));
+        assert_eq!(parse_font_size(" 1 "), Some(FONT_SIZE_MIN));
+        assert_eq!(parse_font_size("100"), Some(FONT_SIZE_MAX));
+        assert_eq!(parse_font_size("large"), None);
+        assert_eq!(
+            FontSetting {
+                face: FontFace::NotoSans,
+                style: FontStyle::Regular,
+                size: 0,
+            }
+            .sanitized()
+            .size,
+            FONT_SIZE_MIN
+        );
+        assert!(FontFace::NotoSansMono.fixed_width());
+        assert!(!FontFace::NotoSans.fixed_width());
+    }
+
+    #[test]
+    fn theme_surface_controls_persist_and_restore() {
+        let _surface = SURFACE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let guard = SettingsTestGuard::new("theme-surface-persist");
+        let mut app = App::new(egui::Context::default(), None);
+        app.pref_icon_mode = IconScaleMode::Custom;
+        app.pref_icon_scale = 1.75;
+        app.pref_show_item_count = false;
+        app.pref_app_font = FontSetting {
+            face: FontFace::LiberationSans,
+            style: FontStyle::Bold,
+            size: 16,
+        };
+        app.pref_content_font = FontSetting {
+            face: FontFace::NotoSansMono,
+            style: FontStyle::Regular,
+            size: 14,
+        };
+        app.pref_log_font = FontSetting {
+            face: FontFace::DejaVuSansMono,
+            style: FontStyle::Bold,
+            size: 11,
+        };
+        app.persist_ui_state();
+
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get("ui.display.icon_mode").map(String::as_str),
+            Some("custom")
+        );
+        assert_eq!(
+            stored.get("ui.display.icon_scale").map(String::as_str),
+            Some("1.75")
+        );
+        assert_eq!(
+            stored.get("ui.display.item_count").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            stored
+                .get("ui.fonts.application.family")
+                .map(String::as_str),
+            Some("liberation-sans")
+        );
+        assert_eq!(
+            stored
+                .get("ui.fonts.application.style")
+                .map(String::as_str),
+            Some("bold")
+        );
+        assert_eq!(
+            stored.get("ui.fonts.application.size").map(String::as_str),
+            Some("16")
+        );
+        assert_eq!(
+            stored.get("ui.fonts.content.size").map(String::as_str),
+            Some("14")
+        );
+        assert_eq!(
+            stored.get("ui.fonts.log.style").map(String::as_str),
+            Some("bold")
+        );
+
+        let restored = App::new(egui::Context::default(), None);
+        assert_eq!(restored.pref_icon_mode, IconScaleMode::Custom);
+        assert_eq!(restored.pref_icon_scale, 1.75);
+        assert!(!restored.pref_show_item_count);
+        assert_eq!(restored.pref_app_font, app.pref_app_font);
+        assert_eq!(restored.pref_content_font, app.pref_content_font);
+        assert_eq!(restored.pref_log_font, app.pref_log_font);
+    }
+
+    #[test]
+    fn invalid_theme_surface_values_fall_back_or_clamp() {
+        let _surface = SURFACE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let guard = SettingsTestGuard::new("theme-surface-invalid");
+        let mut values = std::collections::HashMap::new();
+        values.insert("ui.version".to_string(), UI_VERSION.to_string());
+        values.insert("ui.display.icon_mode".to_string(), "huge".to_string());
+        values.insert("ui.display.icon_scale".to_string(), "99".to_string());
+        values.insert("ui.display.item_count".to_string(), "perhaps".to_string());
+        values.insert(
+            "ui.fonts.application.family".to_string(),
+            "comic-sans".to_string(),
+        );
+        values.insert("ui.fonts.application.style".to_string(), "italic".to_string());
+        values.insert("ui.fonts.application.size".to_string(), "99".to_string());
+        values.insert("ui.fonts.content.size".to_string(), "0".to_string());
+        values.insert("ui.fonts.log.size".to_string(), "warp".to_string());
+        save_settings_to(guard.path(), &values).expect("write invalid settings");
+
+        let app = App::new(egui::Context::default(), None);
+        assert_eq!(app.pref_icon_mode, IconScaleMode::Automatic);
+        assert_eq!(app.pref_icon_scale, ICON_SCALE_MAX);
+        assert!(app.pref_show_item_count, "an unknown toggle keeps the default");
+        assert_eq!(
+            app.pref_app_font.face,
+            FontSetting::default_application().face
+        );
+        assert_eq!(
+            app.pref_app_font.style,
+            FontSetting::default_application().style
+        );
+        assert_eq!(app.pref_app_font.size, FONT_SIZE_MAX);
+        assert_eq!(app.pref_content_font.size, FONT_SIZE_MIN);
+        assert_eq!(app.pref_log_font.size, FontSetting::default_log().size);
+
+        // A non-finite scale is also treated as missing rather than poisoning
+        // the process-wide factor.
+        assert_eq!(icon_scale_factor(IconScaleMode::Custom, f32::INFINITY), ICON_SCALE_DEFAULT);
+    }
+
+    #[test]
+    fn theme_surface_preferences_apply_to_the_live_style() {
+        let _surface = SURFACE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _settings = SettingsTestGuard::new("theme-surface-apply");
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone(), None);
+        app.pref_icon_mode = IconScaleMode::Custom;
+        app.pref_icon_scale = 1.5;
+        app.apply_icon_prefs();
+        assert_eq!(current_icon_scale(), 1.5);
+        assert_eq!(icon_vec(16.0), Vec2::splat(24.0));
+
+        app.pref_app_font = FontSetting {
+            face: FontFace::DejaVuSans,
+            style: FontStyle::Bold,
+            size: 18,
+        };
+        app.pref_content_font = FontSetting {
+            face: FontFace::LiberationMono,
+            style: FontStyle::Regular,
+            size: 20,
+        };
+        app.pref_log_font = FontSetting {
+            face: FontFace::DejaVuSansMono,
+            style: FontStyle::Bold,
+            size: 15,
+        };
+        app.apply_font_prefs(&ctx);
+        let live = font_prefs();
+        assert_eq!(live.application.size, 18);
+        assert_eq!(live.content.size, 20);
+        assert_eq!(live.log.size, 15);
+        assert_eq!(
+            live.application.style,
+            FontStyle::Bold,
+            "the chosen style reaches the process-wide font state"
+        );
+        let body = ctx.style().text_styles[&egui::TextStyle::Body].clone();
+        assert_eq!(body.family, app_font_family());
+        assert_eq!(body.size, 18.0);
+        let monospace = ctx.style().text_styles[&egui::TextStyle::Monospace].clone();
+        assert_eq!(monospace.family, FontFamily::Monospace);
+        assert_eq!(monospace.size, 20.0);
+        assert_eq!(log_font().size, 15.0);
+
+        // Reset the process-wide state so later tests keep the built-ins.
+        set_icon_scale(1.0);
+        set_font_prefs(FontPrefs::default());
+    }
+
+    #[test]
+    fn detail_tab_counts_follow_the_display_toggle() {
+        let _settings = SettingsTestGuard::new("detail-counts");
+        let mut app = App::new(egui::Context::default(), None);
+        app.active_tab = MainTab::Pending;
+        app.selected_change = Some(7);
+        app.pending = vec![
+            FileEntry {
+                depot: "//depot/a.txt".to_string(),
+                change: 7,
+                ..FileEntry::default()
+            },
+            FileEntry {
+                depot: "//depot/b.txt".to_string(),
+                change: 7,
+                ..FileEntry::default()
+            },
+            FileEntry {
+                depot: "//depot/c.txt".to_string(),
+                change: 8,
+                ..FileEntry::default()
+            },
+        ];
+
+        app.pref_show_item_count = true;
+        let shown = app.detail_labels(MainTab::Pending);
+        assert_eq!(shown[1], "Open Files (2)");
+        assert_eq!(
+            detail_tab_accessible_label(&shown[1], true),
+            "Open Files (2) details tab, selected"
+        );
+
+        app.pref_show_item_count = false;
+        let hidden = app.detail_labels(MainTab::Pending);
+        assert_eq!(hidden[1], "Open Files");
+        assert_eq!(
+            detail_tab_accessible_label(&hidden[1], false),
+            "Open Files details tab"
+        );
+        assert!(!hidden.iter().any(|label| label.contains('(')));
     }
 }
 

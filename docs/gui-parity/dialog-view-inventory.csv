@@ -42,7 +42,7 @@ DV-040,detail-pane,Jobs > Details,draw_job_details,none + demo_user,empty-shell,
 DV-041,dialog,Open Connection,connection_dialog,self.server/user/client; dropdown commands Connect/Login/Trust/Log Off,live-partial,OK only closes; Browse buttons inert; connection actually happens via the dropdown,P1-7
 DV-042,dialog,Preferences,preferences_dialog,pref_* fields (in-memory only),live-shell,"24 page entries; Connections, Display, Fonts live; other 21 show 'not available'",P0-1
 DV-043,pref-page,Connections,pref_connections_page,pref_launch/ip_tickets/logoff/no_expand/auto_updates/usage/reconnect,cosmetic,Controls bind to memory; never persisted or applied to launch/reconnect,P1-7
-DV-044,pref-page,Display,pref_display_page,pref_dates/time/icon_mode/icon_scale/scheme/language/encoding/item_count,cosmetic,"No theme, date, icon or item-count effect; no persistence; locale/encoding/time-zone controls inert","P2-7,P2-9"
+DV-044,pref-page,Display,pref_display_page,pref_dates/time/icon_mode/icon_scale/scheme/language/encoding/item_count,live-partial,"Theme, date/time, icon scale, time zone and item counts apply and persist; language/encoding controls are disabled with reasons","P2-7,P2-9"
 DV-045,pref-page,Fonts,pref_fonts_page,pref_show_fixed_fonts; painted font combos,cosmetic,Font combos are empty egui ComboBoxes; only the fixed-font checkbox mutates memory,P2-7
 DV-046,dialog,Find,search_dialog,self.search_text,partial,Find writes the string into the address bar and refreshes Files,P0-11
 DV-047,dialog,Add Files,add_files_dialog,self.add_path,live,user-add on the typed local path; no wizard or preview,P0-3
