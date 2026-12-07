@@ -11,9 +11,9 @@ confident that observation is, and what ForceCraft still needs.
 
 ## Status as of 2026-12-07
 
-Completion: P0 19/19 and P1 17/17 rows are live-verified. P2 is 13/13
-assessed: 3 full, 8 partial with named residuals, and 2 blocked with a
-supported subset. Evidence is the contiguous EV-010 set, 759 records numbered
+Completion: P0 19/19 and P1 17/17 rows have live acceptance records; named
+sub-items remain partial. P2 is 13/13 assessed: 3 full, 8 partial with named
+residuals, and 2 blocked with a supported subset. Evidence is the contiguous EV-010 set, 759 records numbered
 1–759, indexed in
 [`gui-parity/evidence/EV-010/README.md`](gui-parity/evidence/EV-010/README.md);
 row status and acceptance links are on the

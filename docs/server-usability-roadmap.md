@@ -411,8 +411,9 @@ M8 is not complete.
       fallback only when a handler still holds the lock).
 - [x] Backup DB-reference verification with a Python fallback when `sqlite3` is
       absent; legacy unattributed opens normalized on load.
-- [x] Full Light/Dark/system theming (P2-7 live-verified 2026-12-06); icon
-      scaling, font pickers and item-count toggles remain `[PENDING]`.
+- [ ] Theming: Light/Dark/system and the view/dialog/diff/TLV palettes are
+      delivered (P2-7 live-verified 2026-12-06); icon scaling, font pickers
+      and item-count toggles remain `[PENDING]`.
 - [x] Native read-only administration panel (P2-6); writes stay CLI-only.
 - [x] Update-check/analytics policy surface with disabled controls and visible
       reasons (P2-10); a live update service, analytics and MOTD remain
