@@ -18,19 +18,21 @@ and exit codes are not relaxed.
 
 ## Current result — 0.2.0
 
-The last recorded matrix runs are server **81/81** on **2026-11-28** and client
-**69/69** on **2026-11-23**, Linux x86_64. The runs predate the 0.2.0 version
-identity, so their recorded subject strings said `0.1.0`; 0.2.0 is the release
-identity these results support. The matrices were not re-run for every
-documentation or packaging change.
+The last recorded matrix runs are server **81/81** and client **69/69** on
+**2026-12-07**, Linux x86_64, in both the default metadata mode and the opt-in
+store+lazy mode (`FORCECRAFT_METADATA_STORE=1`,
+`FORCECRAFT_METADATA_LAZY_REVISIONS=1`). The four runs are recorded in EV-010
+[760](docs/gui-parity/evidence/EV-010/760-m8-parity-default.txt) and
+[761](docs/gui-parity/evidence/EV-010/761-m8-parity-store-lazy.txt); all exit
+`0` with no divergence.
 
 | Suite | Reference version | Subject version | Cases | Match | Divergence | Last recorded |
 |---|---|---|---:|---:|---:|---|
-| Server | `p4d` `2025.2/2882317` | `forcecraft` `0.2.0` | 81 | **81** | **0** | 2026-11-28 |
-| Client | `p4` `2025.2/2882317` | `fcc` `0.2.0` | 69 | **69** | **0** | 2026-11-23 |
+| Server | `p4d` `2025.2/2882317` | `forcecraft` `0.2.0` | 81 | **81** | **0** | 2026-12-07 |
+| Client | `p4` `2025.2/2882317` | `fcc` `0.2.0` | 69 | **69** | **0** | 2026-12-07 |
 
-Both suites exit `0`. The workspace suite is **974 tests** (server 520, client
-122, GUI 332). These numbers are a measured status, not a claim of complete
+Both suites exit `0`. The workspace suite is **1022 tests** (server 542, client
+129, GUI 351). These numbers are a measured status, not a claim of complete
 parity. The server suite covers an 81-case read/write-command matrix after an
 identical two-revision write flow; the client suite covers 69 client-focused
 cases. Other harnesses cover commands, authorization, daemons, and topology (see
@@ -99,7 +101,7 @@ wording or unsupported tunables; all of them are now fixed.
 | [`scripts/parity-authz.sh`](scripts/parity-authz.sh) | 70 | Protections, security levels, ownership, and restricted commands. |
 | [`scripts/daemons.sh`](scripts/daemons.sh) | — | Proxy and broker pass-through smoke tests. |
 | [`scripts/topology.sh`](scripts/topology.sh) | — | Broker → proxy → server integrated smoke test. |
-| `cargo test --workspace` | 974 | Server 520, client 122, GUI 332. |
+| `cargo test --workspace` | 1022 | Server 542, client 129, GUI 351. |
 
 All of the above pass at the recorded heads; the server suite is 81/81 and the
 client suite is 69/69.

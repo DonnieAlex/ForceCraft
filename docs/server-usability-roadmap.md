@@ -1,7 +1,7 @@
 # Server usability, storage and typemap roadmap
 
-Status: M0–M7 delivered; M8 partial. SQLite/WAL/CAS, streaming listings,
-strict-WAL durability, replication and the scoped security work are delivered.
+Status: M0–M8 delivered. SQLite/WAL/CAS, streaming listings, strict-WAL
+durability, replication and the scoped security work are delivered.
 Last updated 2026-12-07.
 Scope: ForceCraft server, client-facing behaviour, administration UI
 Non-goal: reproducing or linking vendor code or its on-disk database format.
@@ -11,13 +11,23 @@ Compatibility target: `p4` wire protocol and command semantics only.
 
 Delivered:
 
-- Metadata scale M0–M7: normalized SQLite `metadata.db` in WAL mode, dirty-row
+- Metadata scale M0–M8: normalized SQLite `metadata.db` in WAL mode, dirty-row
   writes, group commit and the coalescing writer, CAS blobs, migration and
   `admin verifymeta`, store-backed read/write paths, a bounded cache and
-  streaming listings with early `-m`. M8 is partial: the 1M and 10M runs, the
-  mixed 300-session load and the 64-client profile are recorded (EV-010 124,
-  133–135), but the client/server parity suite has not been rerun after the
-  store/lazy changes.
+  streaming listings with early `-m`. The 1M and 10M runs, the mixed
+  300-session load and the 64-client profile are recorded (EV-010 124,
+  133–135), and the client/server parity suite is green in both metadata modes
+  (EV-010 760–761).
+- Store-backed read and write paths beyond M7: wildcard, bare-basename and
+  `//...` listings use an ordered store scan without cloning the whole map
+  (#452); `print`, `grep` and `sizes` decode one head record at a time (#453);
+  and the first add/submit/shelve primes only the depots the command can touch
+  (#454). At 1,000,001 rows the measured peaks fall from roughly 1.3–2.1 GiB to
+  8–10 MiB; see [`load-benchmarks.md`](load-benchmarks.md).
+- Revision-suffix sync: `user-sync path#N`, `path#head` and `path#have` select
+  the requested revision, hydrate a lazy history on demand and fail explicitly
+  when the revision is absent (#457). Change, date, label and range selectors
+  are still unsupported.
 - Durability: `FORCECRAFT_STRICT_WAL=1` commits each mutating command before
   its release and surfaces commit failure (EV-010 608–609); submit and shelve
   persist before the success message.
@@ -37,11 +47,13 @@ Delivered:
   [`server-mfa.md`](server-mfa.md) and
   [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
 
-Remaining: M8 parity rerun; transparent replication forwarding; optional
-striped/row locking; a lazy-only body store/LRU; hosted search/review, DVCS
-clone/fetch/push and OS association packaging in the GUI; Windows live service
-smoke (#235) and macOS support. The scoped deliveries above are not a claim of
-complete product parity.
+Remaining: transparent replication forwarding; optional striped/row locking
+(only if a persistent-session harness shows saturation); promoting store+lazy
+from opt-in to the default path; `fstat` match-set materialization for wildcard
+and bare-basename inputs; hosted search/review, DVCS clone/fetch/push and OS
+association packaging in the GUI; Windows live service smoke (#235) and macOS
+support. The scoped deliveries above are not a claim of complete product
+parity.
 
 The storage-v2 design and milestone checklists in §3–§7 are retained as the
 plan of record; §2 records the current implementation and marks the pre-store
@@ -382,15 +394,20 @@ Targets:
 
 ### M8 — acceptance status (2026-12-07)
 
-M8 remains partial. The 1M and 10M store+lazy runs, the mixed 300-session load
-and the 64-client full profile are recorded (EV-010
+M8 is delivered. The 1M and 10M store+lazy runs, the mixed 300-session load and
+the 64-client full profile are recorded (EV-010
 [124](gui-parity/evidence/EV-010/124-m7-1m.txt),
 [133](gui-parity/evidence/EV-010/133-mixed-300-load.txt),
 [134](gui-parity/evidence/EV-010/134-m8-10m.txt) and
 [135](gui-parity/evidence/EV-010/135-64-client-load.txt)); restart,
 backup/restore, quota and SIGKILL durability checks have evidence. The
-client/server parity suite has not been rerun after the store/lazy changes, so
-M8 is not complete.
+client/server parity suite was rerun after the store/lazy changes on issue
+#450: client 69/69 and server 81/81 with the flags off, and the same 69/69 and
+81/81 with `FORCECRAFT_METADATA_STORE=1` and
+`FORCECRAFT_METADATA_LAZY_REVISIONS=1` (EV-010
+[760](gui-parity/evidence/EV-010/760-m8-parity-default.txt) and
+[761](gui-parity/evidence/EV-010/761-m8-parity-store-lazy.txt)). Store+lazy
+remains opt-in; the default path keeps the whole-map snapshot.
 
 ---
 
@@ -421,27 +438,31 @@ M8 is not complete.
       fallback only when a handler still holds the lock).
 - [x] Backup DB-reference verification with a Python fallback when `sqlite3` is
       absent; legacy unattributed opens normalized on load.
-- [ ] Theming: Light/Dark/system and the view/dialog/diff/TLV palettes are
-      delivered (P2-7 live-verified 2026-12-06); icon scaling, font pickers
-      and item-count toggles remain `[PENDING]`.
+- [x] Theming: Light/Dark/system, the view/dialog/diff/TLV palettes, icon
+      scaling, application/content/log font pickers and the detail-tab
+      item-count toggle are delivered and live-verified (#458, P2-7).
 - [x] Native read-only administration panel (P2-6); writes stay CLI-only.
 - [x] Update-check/analytics policy surface with disabled controls and visible
       reasons (P2-10); a live update service, analytics and MOTD remain
       `[PENDING]`.
 - [ ] Language/charset localisation (the language picker and per-connection
-      charset remain explicit limits), OS file-association packaging, internal
+      charset remain explicit limits), release-tarball file-association
+      packaging (the per-user Linux registration script exists), internal
       file-on-file drag, DVCS clone/fetch/push, hosted search/review and
       external update services. These are parked product scope, not
       correctness gaps.
-- [ ] M8 parity rerun: 1M/10M runs and load profiles are recorded, but client
-      69/69 and server 81/81 have not been rerun after the store/lazy changes.
+- [x] M8 parity rerun: 1M/10M runs and load profiles are recorded, and the
+      client/server matrices are green in both metadata modes (#450, EV-010
+      760–761).
 - [ ] Transparent in-server replication/lock forwarding (blocked on a journal
       transport).
 - [ ] Further striped/row locking only if a persistent-session harness shows
       server saturation; current benchmarks are client-process-bound.
-- [ ] Lazy-only body store / LRU: bodies up to 64 KiB are still hydrated at
-      startup, so a repository with millions of small files can consume
-      gigabytes; the 1M empty-body test used 565 MiB of metadata alone.
+- [x] Lazy bodies and a bounded LRU: revision, shelf and archive bodies are
+      read through the CAS store on demand, and the cache is bounded at 64 MiB
+      / 100,000 entries / 1 MiB per entry. The 1M small-body run added
+      1,024,000,000 body bytes with no startup RSS growth (#451, EV-010 778).
+      The whole-map metadata cost remains on the default (store off) path.
 - [x] Per-IP connection caps in the server/proxy/broker and audit-log
       rotation/shipping (local rotation plus opt-in UDP/TCP/TLS shipping).
 - [ ] Windows live service smoke (#235) and macOS support; see
