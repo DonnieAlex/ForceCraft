@@ -1725,6 +1725,28 @@ pub struct MetadataStore {
     root: String,
 }
 
+/// Ordered revision history for one depot from an already-open connection.
+///
+/// Streaming read handlers keep one cursor over the file rows and fetch only
+/// the current depot's history when a command (for example `print -a`) needs
+/// it, so a large result never materializes every history at once.
+pub(crate) fn revisions_for(conn: &rusqlite::Connection, depot: &str) -> io::Result<Vec<Revision>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT body, rev, change, action, content_id, content_size, content_digest \
+             FROM revisions WHERE depot = ?1 ORDER BY rev",
+        )
+        .map_err(io_err)?;
+    let rows = stmt
+        .query_map(params![depot], revision_row)
+        .map_err(io_err)?;
+    let mut revisions = Vec::new();
+    for row in rows {
+        revisions.push(row.map_err(io_err)?.into_revision()?);
+    }
+    Ok(revisions)
+}
+
 #[allow(dead_code)]
 impl MetadataStore {
     /// Open or create the database for `root` and apply the idempotent schema
@@ -1891,20 +1913,7 @@ impl MetadataStore {
         if let Some(revisions) = cached_revisions(&self.root, depot) {
             return Ok(revisions);
         }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT body, rev, change, action, content_id, content_size, content_digest \
-                 FROM revisions WHERE depot = ?1 ORDER BY rev",
-            )
-            .map_err(io_err)?;
-        let rows = stmt
-            .query_map(params![depot], revision_row)
-            .map_err(io_err)?;
-        let mut revisions = Vec::new();
-        for row in rows {
-            revisions.push(row.map_err(io_err)?.into_revision()?);
-        }
+        let revisions = revisions_for(&self.conn, depot)?;
         cache_revisions(&self.root, depot, &revisions);
         Ok(revisions)
     }

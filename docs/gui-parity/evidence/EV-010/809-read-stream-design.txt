@@ -1,0 +1,50 @@
+Bounded print, grep and sizes memory — issue #453
+2026-12-07, branch issue/453-read-memory, code 8dffa2528a85707314559c15aa02a59889824f55
+
+Baseline
+--------
+A flag-on store load deliberately defers the file map, so a normal targeted read
+does not pay for a whole repository. Three command handlers still collected
+their result before writing it: print built a vector of every selected record,
+grep built the matching path list, and sizes built the matching record list.
+A wildcard or bare-basename filespec made the older store lookup decline, which
+then loaded the deferred whole file map through the snapshot fallback. At
+1,000,001 rows those shapes reached a 2,118.1 MiB high-water mark.
+
+Change
+------
+One record cursor now serves the three commands:
+
+- for_each_store_record opens the store read-only, builds the same ordered
+  range query as the #452 listing, and decodes one head row at a time. Exact
+  paths and `...` prefixes keep the indexed lookup. Wildcards, bare basenames
+  and `//...` share the ordered scan that was added for #452, so the store
+  answers them instead of the snapshot.
+- The cursor selects the record columns print/grep/sizes need (head revision,
+  type, content id, size and digest) and leaves the revision list empty. A
+  head-only print rebuilds its single head revision from those fields, which is
+  the same reconstruction the lazy-history path already used.
+- Histories are fetched per depot only when the request needs them (`-a` or an
+  explicit `#rev`). A wildcard history print therefore holds one depot's
+  history at a time, not every selected history.
+- grep streams one candidate at a time and applies read access before loading
+  its text. sizes streams one row or accumulates only a count and byte total
+  for `-s`. Both write each frame as soon as the row is selected.
+- print runs two ordered passes. The first counts selected `(depot, revision)`
+  entries and records denied paths so permission messages still precede every
+  content frame. The second streams allowed entries. That preserves the old
+  permission ordering and the single-selection resume decision without keeping
+  the selected records in memory.
+- A visit error (a client disconnect) is returned immediately. A failure after
+  the first visited row is never converted back into a snapshot fallback, so an
+  interrupted response cannot silently restart from the beginning.
+- The snapshot path remains only for a missing or unreadable store, or when the
+  metadata store switch is off. Labels keep their existing bounded resolver.
+
+Ordering is depot order from the store cursor, then revision order within a
+depot exactly as before. Access filtering, the permission format, the
+no-such-file and usage messages, `-q`, `-a`, `-T`, `#rev` selection and the
+print resume negotiation are unchanged.
+
+Files changed: Server/src/main.rs and Server/src/metadata.rs. No schema, wire
+message, frame format or command semantics changed.
