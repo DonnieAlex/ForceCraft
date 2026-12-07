@@ -353,6 +353,55 @@ FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
 The full record is
 [`778-lazy-small-bodies.txt`](gui-parity/evidence/EV-010/778-lazy-small-bodies.txt).
 
+## Wildcard and bare-basename listings — 1,000,001 files (2026-12-07, issue #452)
+
+The `files` listing already streamed exact paths, `...` prefixes and `//...` on
+the store path. Wildcards and bare basenames still loaded the deferred whole
+file map. One ordered store scan now answers them: a wildcard is bounded by the
+literal text before its first `*`, a bare basename walks the `files(depot)`
+index from the depot root, and the same matcher the snapshot uses filters rows
+before decoding a body. `-m` stops the cursor early.
+
+The 1,000,001-row seed came from `scripts/acceptance-1m.sh --files 1000000`
+with `FORCECRAFT_METADATA_STORE=1` and
+`FORCECRAFT_METADATA_LAZY_REVISIONS=1` and no per-row body bytes. The kept root
+was copied for each binary; every case started a fresh server, waited for
+`fcc info`, ran one `fcc files` command and recorded `VmHWM` from
+`/proc/<pid>/status`. The before binary was the branch base b4f189e; the after
+binary was the issue branch.
+
+| Shape | Before HWM | After HWM | Before ms | After ms | Lines |
+|---|---:|---:|---:|---:|---:|
+| `files //depot/dir42/*.bin` | 1,330.3 MiB | 8.2 MiB | 2,992 | 59 | 10,000 |
+| `files file500000.bin` | 1,330.3 MiB | 9.1 MiB | 3,000 | 917 | 1 |
+| `files //...` | 8.8 MiB | 9.1 MiB | 4,005 | 3,986 | 1,000,001 |
+| `files -m 1000 //depot/dir42/*.bin` | 1,330.3 MiB | 8.8 MiB | 2,767 | 21 | 1,000 |
+
+Before and after output was byte-identical for all four shapes, and the store
+output matched the loaded snapshot for the wildcard and bare commands at 1M
+rows. The bare-basename scan still walks the whole index because the name has
+no path anchor; only its single matching body is decoded. Records:
+[`779`](gui-parity/evidence/EV-010/779-wildcard-listing-design.txt),
+[`784`](gui-parity/evidence/EV-010/784-wildcard-listing-1m-before.txt),
+[`785`](gui-parity/evidence/EV-010/785-wildcard-listing-1m-after.txt),
+[`786`](gui-parity/evidence/EV-010/786-wildcard-listing-1m-parity.txt) and
+[`788`](gui-parity/evidence/EV-010/788-wildcard-listing-summary.txt).
+
+Reproduce the read side against a kept seed root:
+
+```sh
+FORCECRAFT_ROOT=<root> FORCECRAFT_PORT=<port> FORCECRAFT_SUPERUSER=admin \
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  target/release/forcecraft &
+target/release/fcc files '//depot/dir42/*.bin'
+target/release/fcc files file500000.bin
+target/release/fcc files -m 1000 '//depot/dir42/*.bin'
+```
+
+Residual: `fstat`, `sizes`, `grep` and unbounded `print` still collect their
+match sets and keep the snapshot fallback for wildcard and bare-basename
+inputs; store+lazy remains opt-in; this is a synthetic single-host store.
+
 ## Group-commit write path (2026-11-29, metadata flags off, commit `93b2188`)
 
 `FORCECRAFT_GROUP_COMMIT_MS` (default 2 ms, 0 disables the artificial window)

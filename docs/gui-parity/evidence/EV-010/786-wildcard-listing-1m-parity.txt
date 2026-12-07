@@ -1,0 +1,36 @@
+1M-row result parity — issue #452
+2026-12-07
+
+The same four commands were run with the before and after binaries against
+identical store copies, and the wildcard and bare-basename commands were also
+run with the after binary on a flags-off snapshot. Outputs were compared
+byte-for-byte with `cmp`.
+
+    --- parity before/after
+    wildcard: identical (10000 lines)
+    bare: identical (1 lines)
+    all: identical (1000001 lines)
+    m1000: identical (1000 lines)
+    --- parity store/snapshot at 1M
+    wildcard: identical (10000 lines)
+    bare: identical (1 lines)
+
+Ordering and first-match samples from the store run:
+
+    wildcard head: //depot/dir42/file100042.bin#1 - add change 1 (text)
+                   //depot/dir42/file100142.bin#1 - add change 1 (text)
+    wildcard tail: //depot/dir42/file999842.bin#1 - add change 1 (text)
+                   //depot/dir42/file999942.bin#1 - add change 1 (text)
+    bare:          //depot/dir0/file500000.bin#1 - add change 1 (text)
+    m1000 tail:    //depot/dir42/file189842.bin#1 - add change 1 (text)
+                   //depot/dir42/file189942.bin#1 - add change 1 (text)
+    all head:      //depot/dir0/file0.bin#1 - add change 1 (text)
+                   //depot/dir0/file100.bin#1 - add change 1 (text)
+    all tail:      //depot/dir99/file999999.bin#1 - add change 1 (text)
+                   //depot/seed.txt#1 - add change 1 (text)
+
+`-m 1000` returned the first 1,000 rows in depot order, ending at
+`file189942.bin`, so the early stop is the same prefix of the ordered result as
+the unbounded query. The focused unit tests in records 780 cover the remaining
+cases: `-m 0`, `-e` deleting after the count, list access, mixed exact and
+wildcard filespecs, and a duplicate basename in another directory.

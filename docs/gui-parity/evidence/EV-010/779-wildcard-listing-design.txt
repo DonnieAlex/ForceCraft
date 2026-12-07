@@ -1,0 +1,64 @@
+Wildcard, bare-basename and `//...` listings — issue #452
+2026-12-07, branch `issue/452-wildcard-listings`
+
+Baseline
+--------
+On the metadata-store path a `files` listing for an exact path or an `...`
+prefix already streamed head rows from the `files(depot)` index. A wildcard or
+bare-basename filespec had no index lookup, so `for_each_store_listing_row`
+returned `None` and `ensure_snapshot_files` loaded the whole file map. At
+1,000,001 rows that fallback raised the server high-water mark from about
+7.7 MiB to 1,330 MiB before the first response row was written. `//...` was
+already mapped to the full ordered range by the listing path; it stays covered
+by the tests and the measurement.
+
+Change
+------
+`for_each_store_listing_row` now takes the filespecs directly:
+
+- Exact paths and `...` prefixes keep the existing indexed lookup query
+  (`indexed_listing_lookup`). Bare `//...` stays `Prefix("//")`.
+- Any remaining shape uses one ordered cursor over a range that contains every
+  possible match. `listing_scan_bounds` takes the minimum lower bound and the
+  maximum upper bound across the filespecs. An exact path or `...` prefix uses
+  its own half-open range, a wildcard uses the literal text before the first
+  `*`, and a bare basename starts at `//` because it has no depot-path anchor.
+- `listing_matches` applies the same predicate the snapshot matcher has always
+  used: `depot_matches(pattern, path) || basename(pattern) == basename(path)`.
+  The filter runs before the row body is decoded, so a sparse basename scan
+  pays only the index walk, not one JSON decode per row.
+- `-m` remains inside the cursor loop. A wildcard or bare-basename listing stops
+  the ordered scan as soon as `max` rows have been selected, and `-m 0` still
+  notices a match without visiting more than one row.
+- `for_each_snapshot_listing_row` now calls the same `listing_matches` helper so
+  the two paths cannot drift.
+
+Files changed: `Server/src/main.rs` only. No schema, wire message, order,
+access check, view filter or `-e` behaviour changed.
+
+Query plan (1M-row store)
+-------------------------
+The bounded wildcard scan uses the same primary-key index as the prefix path;
+the bare-basename scan walks it in order without a temporary sort.
+
+    --- wildcard bounded scan (files //depot/dir42/*.bin)
+    SELECT depot, body, head_rev, head_type FROM files WHERE depot >= ?1 AND depot < ?2 ORDER BY depot
+        SEARCH files USING INDEX sqlite_autoindex_files_1 (depot>? AND depot<?)
+    --- bare basename scan (files file500000.bin)
+    SELECT depot, body, head_rev, head_type FROM files WHERE depot >= ?1 ORDER BY depot
+        SEARCH files USING INDEX sqlite_autoindex_files_1 (depot>?)
+    --- prefix indexed lookup (files //depot/dir42/...)
+    SELECT depot, body, head_rev, head_type FROM files WHERE (depot >= ?1 AND depot < ?2) ORDER BY depot
+        SEARCH files USING INDEX sqlite_autoindex_files_1 (depot>? AND depot<?)
+    --- exact indexed lookup (files //depot/seed.txt)
+    SELECT depot, body, head_rev, head_type FROM files WHERE depot = ?1 ORDER BY depot
+        SEARCH files USING INDEX sqlite_autoindex_files_1 (depot=?)
+
+Residual
+--------
+The `files` listing is the command that streams rows. `fstat`, `sizes`, `grep`
+and unbounded `print` still collect their match set before writing and keep the
+snapshot fallback for wildcard and bare-basename inputs; that family remains a
+follow-up. Multiple disjoint filespecs share one scan range, which can examine
+rows between them, but the result memory stays bounded and depot order is
+unchanged.
