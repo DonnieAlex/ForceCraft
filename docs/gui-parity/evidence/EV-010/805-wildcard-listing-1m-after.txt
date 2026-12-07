@@ -1,7 +1,7 @@
 1M-row listing memory, after the change — issue #452
 2026-12-07
 
-Same seed and method as record 784. After binary:
+Same seed and method as record 804. After binary:
 forcecraft-452-after
 sha256 cbf2aa28cba99be0f8f0f3b99056c00ad1b07c59b152d6744413cf9ae8457a17
 
@@ -19,7 +19,7 @@ stays at the cache/sqlite baseline instead of the whole map. Its wall time is
 the 1M-row index walk, not a memory load.
 
 The query plan for the bounded wildcard and the bare-basename scan is recorded
-in record 779: both are ordered `SEARCH` operations on
+in record 799: both are ordered `SEARCH` operations on
 `sqlite_autoindex_files_1`, with no temporary sort.
 
 For reference, the same wildcard and bare commands on the loaded snapshot path

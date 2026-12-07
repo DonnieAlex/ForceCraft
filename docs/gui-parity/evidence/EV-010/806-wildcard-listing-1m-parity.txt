@@ -31,6 +31,6 @@ Ordering and first-match samples from the store run:
 
 `-m 1000` returned the first 1,000 rows in depot order, ending at
 `file189942.bin`, so the early stop is the same prefix of the ordered result as
-the unbounded query. The focused unit tests in records 780 cover the remaining
+the unbounded query. The focused unit tests in records 800 cover the remaining
 cases: `-m 0`, `-e` deleting after the count, list access, mixed exact and
 wildcard filespecs, and a duplicate basename in another directory.

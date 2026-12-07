@@ -29,7 +29,7 @@ Tests and checks
 - `cargo test -p forcecraft --bin forcecraft`: 313 passed.
 - `cargo check -p forcecraft`, `scripts/check-original-prose.sh` and
   `git diff --check`: clean.
-- `scripts/check-evidence-index.sh`: record 787.
+- `scripts/check-evidence-index.sh`: record 807.
 
 Commit: 9af9566c7d7c390c45ccc9759b2523bc4fd652ca (code); the evidence and
 benchmark-document commit follows it. Measured after binary hash:

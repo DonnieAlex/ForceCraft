@@ -1,7 +1,7 @@
 Evidence index check — issue #452
 2026-12-07
 
-The numbered set runs contiguously from 1 to 788 and every record is named by
+The numbered set runs contiguously from 1 to 808 and every record is named by
 the EV-010 index. Transcript:
 
 $ scripts/check-evidence-index.sh

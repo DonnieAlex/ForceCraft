@@ -21,4 +21,4 @@ clean-room client did not change.
 
 Host: Linux x86_64, 32 logical CPUs, 187 GiB RAM. The seed and measurement
 roots are copied under `/tmp/opencode`; the acceptance seed itself is described
-in record 784.
+in record 804.

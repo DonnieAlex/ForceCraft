@@ -381,11 +381,11 @@ Before and after output was byte-identical for all four shapes, and the store
 output matched the loaded snapshot for the wildcard and bare commands at 1M
 rows. The bare-basename scan still walks the whole index because the name has
 no path anchor; only its single matching body is decoded. Records:
-[`779`](gui-parity/evidence/EV-010/779-wildcard-listing-design.txt),
-[`784`](gui-parity/evidence/EV-010/784-wildcard-listing-1m-before.txt),
-[`785`](gui-parity/evidence/EV-010/785-wildcard-listing-1m-after.txt),
-[`786`](gui-parity/evidence/EV-010/786-wildcard-listing-1m-parity.txt) and
-[`788`](gui-parity/evidence/EV-010/788-wildcard-listing-summary.txt).
+[`799`](gui-parity/evidence/EV-010/799-wildcard-listing-design.txt),
+[`804`](gui-parity/evidence/EV-010/804-wildcard-listing-1m-before.txt),
+[`805`](gui-parity/evidence/EV-010/805-wildcard-listing-1m-after.txt),
+[`806`](gui-parity/evidence/EV-010/806-wildcard-listing-1m-parity.txt) and
+[`808`](gui-parity/evidence/EV-010/808-wildcard-listing-summary.txt).
 
 Reproduce the read side against a kept seed root:
 
