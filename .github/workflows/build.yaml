@@ -20,9 +20,10 @@ env:
 # Option A: the GitHub-hosted runner label is only the container supervisor.
 # Every build, test, package and release step executes inside Rocky Linux 9.
 jobs:
-  # A monotonic version: 0.1.<commits on master>, so every build is newer than
-  # the last. Manual dispatch publishes for the selected ref; use master unless
-  # a branch release is intentional.
+  # The release version comes from Server/Cargo.toml. Client and Gui must
+  # declare the same package version; the release tag is v<version>. Manual
+  # dispatch publishes for the selected ref; use master unless a branch release
+  # is intentional.
   gate:
     runs-on: ubuntu-24.04
     container:
@@ -42,11 +43,24 @@ jobs:
       - id: check
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          count=$(git rev-list --count HEAD) || {
-            echo "cannot count commits at HEAD" >&2
+          version=$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Server/Cargo.toml)
+          [[ -n "$version" ]] || {
+            echo "Server/Cargo.toml does not declare a package version" >&2
             exit 1
           }
-          echo "version=0.1.${count}" >> "$GITHUB_OUTPUT"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Server/Cargo.toml version is not a release version: $version" >&2
+            exit 1
+          fi
+          for manifest in Client/Cargo.toml Gui/Cargo.toml; do
+            member=$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "$manifest")
+            if [[ "$member" != "$version" ]]; then
+              echo "$manifest version '$member' does not match Server/Cargo.toml '$version'" >&2
+              exit 1
+            fi
+          done
+          echo "release version: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   # End-to-end parity smoke test. CI images do not ship the official p4 client,
   # so this runs every case through the server and fcc with --fcc-only. The
@@ -71,8 +85,12 @@ jobs:
         run: bash -n scripts/install-server-linux.sh
       - name: Check original helper prose
         run: scripts/check-original-prose.sh
+      - name: Check evidence index
+        run: scripts/check-evidence-index.sh
       - name: Test workspace
         run: cargo test --workspace --exclude forcecraft-gui
+      - name: Audit third-party licences
+        run: scripts/audit-third-party.sh
       - name: Parity smoke (fcc only)
         run: scripts/parity.sh --fcc-only
       - name: Authorization parity smoke (fcc only)
@@ -115,7 +133,14 @@ jobs:
           name: gui-binary
           path: gui-bin.tar.gz
 
-  # One portable tarball: server, proxy, broker, fcc and the desktop client.
+  # One portable tarball plus the matching AGPL source drop.
+  #
+  # The tarball carries the server, proxy, broker, fcc, the desktop client, the
+  # SBOM and the complete notice set, including the generated third-party
+  # licence texts. The source archive is the git tree at the released commit,
+  # rooted in forcecraft-<version>/, so the Corresponding Source travels with
+  # every release.
+  #
   # The non-GUI binaries are built here; the GUI binary is built in the gui job,
   # also on Rocky Linux 9, and combined in.
   portable:
@@ -126,6 +151,8 @@ jobs:
       env:
         PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
     steps:
       - name: Install Rocky 9 prerequisites
         run: |
@@ -136,6 +163,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch locked dependencies
         run: cargo fetch --locked
+      # The generator reads the locked Cargo cache populated above. Run it twice:
+      # the first pass writes the file, the second verifies that the output is
+      # deterministic and carries the required licence markers.
+      - name: Generate third-party licence texts
+        run: |
+          python3 scripts/generate-third-party-notices.py \
+            --output THIRD-PARTY-LICENSES.txt
+          python3 scripts/generate-third-party-notices.py --check \
+            --output THIRD-PARTY-LICENSES.txt
       - name: Build
         run: cargo build --release
       # The SBOM reads the local Cargo cache only. Fetching the full locked
@@ -152,32 +188,60 @@ jobs:
         with:
           name: gui-binary
           path: dist
-      - name: Package the single tarball
+      - name: Stage release binaries
         run: |
           tar -xzf dist/gui-bin.tar.gz -C dist
           rm -f dist/gui-bin.tar.gz
           cp target/release/forcecraft target/release/forcecraft-proxy target/release/forcecraft-broker target/release/fcc dist/
+          chmod +x dist/forcecraft dist/forcecraft-proxy dist/forcecraft-broker dist/fcc dist/forcecraft-gui
+      # Release gate: scan every binary that ships, including the desktop
+      # client from the gui job.
+      - name: Scan release binaries for vendor prose
+        run: |
+          bash -n scripts/scan-release-strings.sh
+          scripts/scan-release-strings.sh \
+            dist/forcecraft dist/forcecraft-proxy dist/forcecraft-broker \
+            dist/fcc dist/forcecraft-gui
+      - name: Package the single tarball
+        run: |
           cp scripts/install-server-linux.sh dist/
           cp Server/INSTALLATION_INSTRUCTIONS.md dist/
           cp forcecraft-sbom.cdx.json dist/
           cp NOTICE LICENSE ASSETS.md THIRD-PARTY-NOTICES.md dist/
           cp docs/third-party.md dist/THIRD-PARTY.md
-          chmod +x dist/forcecraft dist/forcecraft-proxy dist/forcecraft-broker dist/fcc dist/forcecraft-gui
+          cp THIRD-PARTY-LICENSES.txt dist/
           tar -czf forcecraft-linux-x86_64.tar.gz -C dist \
             forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui \
             install-server-linux.sh INSTALLATION_INSTRUCTIONS.md \
             forcecraft-sbom.cdx.json \
-            NOTICE LICENSE ASSETS.md THIRD-PARTY.md THIRD-PARTY-NOTICES.md
+            NOTICE LICENSE ASSETS.md THIRD-PARTY.md THIRD-PARTY-NOTICES.md \
+            THIRD-PARTY-LICENSES.txt
       - name: Verify tarball contents
         run: |
           bash -n scripts/check-release-tarball.sh
           scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz
-      # Integrity data published beside the tarball. The checksum line uses the
-      # archive name exactly as uploaded, so `sha256sum -c` works from the
+      # The AGPL Corresponding Source for this build: the tracked tree at the
+      # commit the release job publishes, with a versioned top-level directory.
+      # git archive emits a deterministic snapshot with no target/, .git/ or
+      # untracked local files.
+      - name: Create and verify the source archive
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          archive="forcecraft-${VERSION}-source.tar.gz"
+          git archive --format=tar.gz --prefix="forcecraft-${VERSION}/" \
+            --output="$archive" HEAD
+          bash -n scripts/check-source-archive.sh
+          scripts/check-source-archive.sh "$archive"
+      # Integrity data published beside the archives. Each checksum line uses
+      # the archive name exactly as uploaded, so `sha256sum -c` works from the
       # directory holding both downloaded files. The optional release signature
-      # (see the release job) covers this checksum file, not the archive.
-      - name: Generate SHA-256 checksum
-        run: sha256sum forcecraft-linux-x86_64.tar.gz > forcecraft-linux-x86_64.tar.gz.sha256
+      # (see the release job) covers these checksum files, not the archives.
+      - name: Generate SHA-256 checksums
+        run: |
+          sha256sum forcecraft-linux-x86_64.tar.gz \
+            > forcecraft-linux-x86_64.tar.gz.sha256
+          sha256sum "forcecraft-${VERSION}-source.tar.gz" \
+            > "forcecraft-${VERSION}-source.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-linux-x86_64
@@ -185,27 +249,35 @@ jobs:
             forcecraft-linux-x86_64.tar.gz
             forcecraft-linux-x86_64.tar.gz.sha256
             forcecraft-sbom.cdx.json
+            THIRD-PARTY-LICENSES.txt
+            forcecraft-*-source.tar.gz
+            forcecraft-*-source.tar.gz.sha256
 
   # Scheduled and manual runs both publish. A rerun on the same version updates
   # the release and overwrites its assets instead of failing on an existing tag.
   #
-  # Integrity: the packaging job publishes the tarball together with
-  # `forcecraft-linux-x86_64.tar.gz.sha256`. Consumers verify the download with
+  # This job runs only after the gate, parity, gui and portable jobs all
+  # succeeded. Integrity: the packaging job publishes each archive together
+  # with its `sha256` file. Consumers verify both downloads with
   #   sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+  #   sha256sum -c forcecraft-<version>-source.tar.gz.sha256
   #
   # The same job generates `forcecraft-sbom.cdx.json` from the locked Cargo
-  # graph, puts it inside the tarball and uploads it as a separate asset.
+  # graph, puts it inside the tarball and uploads it as a separate asset. The
+  # generated `THIRD-PARTY-LICENSES.txt` ships both inside the binary tarball
+  # and beside it. The source archive is the AGPL Corresponding Source.
   #
   # Signing is OPT-IN. Set the repository secret FORCECRAFT_SIGNING_KEY to an
   # ASCII-armored private release key (a dedicated, unprotected CI key is
-  # simplest) and this job also publishes
-  # `forcecraft-linux-x86_64.tar.gz.sha256.asc`, a detached signature over the
+  # simplest) and this job also publishes a detached `.asc` signature over each
   # checksum file. Never commit a private key. With the secret unset the job
-  # skips signing and only the checksum is published.
+  # skips signing and only the checksums are published.
   release:
-    needs: [gate, gui, portable]
+    needs: [gate, parity, gui, portable]
     if: >-
       always() && needs.gate.result == 'success'
+      && needs.parity.result == 'success'
+      && needs.gui.result == 'success'
       && needs.portable.result == 'success'
       && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/master'
@@ -216,6 +288,8 @@ jobs:
         PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
     steps:
       - name: Install Rocky 9 prerequisites
         run: |
@@ -224,57 +298,78 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      # Optional detached signature over the checksum file. The key exists only
-      # in this step's environment and this runner's GNUPGHOME; both are
+      # Optional detached signatures over both checksum files. The key exists
+      # only in this step's environment and this runner's GNUPGHOME; both are
       # discarded with the runner. Enable by setting FORCECRAFT_SIGNING_KEY; the
       # key lifecycle is in docs/release-signing.md and the release gate is in
       # docs/release-clean-room.md. With the secret unset the step exits before
       # signing, so the default release stays checksum-only.
-      - name: Sign checksum (optional)
+      - name: Sign checksums (optional)
         env:
           FORCECRAFT_SIGNING_KEY: ${{ secrets.FORCECRAFT_SIGNING_KEY }}
         run: |
           if [ -z "$FORCECRAFT_SIGNING_KEY" ]; then
-            echo "FORCECRAFT_SIGNING_KEY is not set; publishing checksum only"
+            echo "FORCECRAFT_SIGNING_KEY is not set; publishing checksums only"
             exit 0
           fi
           printf '%s' "$FORCECRAFT_SIGNING_KEY" | gpg --batch --import
-          gpg --batch --yes --armor --detach-sign \
-            --output forcecraft-linux-x86_64.tar.gz.sha256.asc \
+          checksums=(
             forcecraft-linux-x86_64.tar.gz.sha256
-          gpg --batch --verify \
-            forcecraft-linux-x86_64.tar.gz.sha256.asc \
-            forcecraft-linux-x86_64.tar.gz.sha256
+            "forcecraft-${VERSION}-source.tar.gz.sha256"
+          )
+          for checksum in "${checksums[@]}"; do
+            gpg --batch --yes --armor --detach-sign \
+              --output "${checksum}.asc" "$checksum"
+            gpg --batch --verify "${checksum}.asc" "$checksum"
+          done
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.gate.outputs.version }}
           name: ForceCraft ${{ needs.gate.outputs.version }}
           body: |
-            Rolling ForceCraft build ${{ needs.gate.outputs.version }}
-            from commit ${{ github.sha }}.
+            ForceCraft ${{ needs.gate.outputs.version }} from commit
+            ${{ github.sha }}, built and tested in Rocky Linux 9.
 
-            Built and tested in Rocky Linux 9. The tarball contains the server,
-            proxy, broker, fcc and the desktop client, plus the SBOM and the
-            notice material (`NOTICE`, `LICENSE`, `ASSETS.md`,
-            `THIRD-PARTY.md` and `THIRD-PARTY-NOTICES.md`).
+            The binary tarball contains the server, proxy, broker, fcc and the
+            desktop client, plus the SBOM and the complete notice set
+            (`LICENSE`, `NOTICE`, `ASSETS.md`, `THIRD-PARTY.md`,
+            `THIRD-PARTY-NOTICES.md` and the generated
+            `THIRD-PARTY-LICENSES.txt`). `THIRD-PARTY-LICENSES.txt` is also
+            published beside the tarball: it indexes every locked dependency
+            and reproduces the licence texts.
 
-            `forcecraft-sbom.cdx.json` is also published beside the tarball:
-            a CycloneDX 1.5 SBOM generated from the locked Cargo graph.
+            `forcecraft-sbom.cdx.json` is the CycloneDX 1.5 SBOM generated from
+            the locked Cargo graph.
 
-            ForceCraft is licensed under AGPL-3.0-only. The Corresponding
-            Source for this build is the repository at commit
-            ${{ github.sha }}; see `LICENSE` and `docs/licensing.md` for the
-            distribution and network-service obligations.
+            ForceCraft is licensed under AGPL-3.0-only. The AGPL Corresponding
+            Source for this build is attached as
+            `forcecraft-${{ needs.gate.outputs.version }}-source.tar.gz`, the
+            tracked tree at commit ${{ github.sha }}; it is also available at
+            that commit in the repository. See `LICENSE` and
+            `docs/licensing.md` for the distribution and network-service
+            obligations.
 
-            Verify the download with
-            `sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256`. When a signing
-            key is configured, `forcecraft-linux-x86_64.tar.gz.sha256.asc` is a
-            detached signature over that checksum file.
-          # forcecraft-* matches the tarball, its .sha256, the SBOM and, when
-          # signing is enabled, the optional .asc. gui-bin.tar.gz is
-          # deliberately excluded.
-          files: forcecraft-*
+            Verify both downloads after fetching the archives, their checksum
+            files and, when signing is enabled, their `.asc` files:
+
+                sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+                sha256sum -c forcecraft-${{ needs.gate.outputs.version }}-source.tar.gz.sha256
+
+            With a signing key configured, verify each detached signature over
+            its checksum file first:
+
+                gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc forcecraft-linux-x86_64.tar.gz.sha256
+                gpg --verify forcecraft-${{ needs.gate.outputs.version }}-source.tar.gz.sha256.asc forcecraft-${{ needs.gate.outputs.version }}-source.tar.gz.sha256
+
+            Compare the signing fingerprint with the value published through a
+            separate channel before trusting either signature.
+          # forcecraft-* matches both archives, their checksums and optional
+          # .asc signatures, and the SBOM. The generated licence file is
+          # uploaded explicitly. gui-bin.tar.gz is deliberately excluded.
+          files: |
+            forcecraft-*
+            THIRD-PARTY-LICENSES.txt
           target_commitish: ${{ github.sha }}
           fail_on_unmatched_files: true
           overwrite_files: true
