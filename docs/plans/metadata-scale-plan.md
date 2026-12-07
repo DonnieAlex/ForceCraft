@@ -1,7 +1,7 @@
 # Metadata scale architecture plan
 
-Status: `[FIXED]` M0–M7 delivered; M8 partial (10M accepted, parity rerun
-outstanding). Last updated 2026-12-07.
+Status: `[FIXED]` M0–M8 delivered; the 10M acceptance run passed and parity
+was rerun green in both metadata modes. Last updated 2026-12-07.
 
 ## 1. Problem (historical baseline, 2026-11-29)
 
@@ -140,7 +140,7 @@ the store interface; the hotspot queue (section 6) keeps that file single-writer
 | M5 | Done | #9, PR #153; streaming listings and early `-m` |
 | M6 | Done | #10, PR #154; write paths with lazy histories |
 | M7 | Done (measured) | #11, PR #155; bounded cache, store-mode load |
-| M8 | Partial (10M accepted) | #219, #220, #221; 1M/10M runs, mixed 300-session load and 64-client full profile recorded; parity not rerun |
+| M8 | Done | #219, #220, #221, #450; 1M/10M runs, mixed 300-session load and 64-client full profile recorded; parity rerun green 69/69 client and 81/81 server in default and store+lazy modes |
 
 The 1M store+lazy acceptance run started in 7.4 MiB RSS, listed 1,000,001 rows
 in 4.1 s, restarted in 384 ms and passed backup/restore. See
@@ -156,14 +156,19 @@ M1-M7; see
 and the [current baseline](../load-benchmarks.md#current-baseline-2026-12-04).
 The server also ships the strict per-command WAL option
 (`FORCECRAFT_STRICT_WAL=1`), recorded in EV-010 608–609. The client/server
-parity suite was not rerun after the store/lazy changes, so M8 remains partial.
+parity suite was rerun after the store/lazy changes on issue #450: client
+69/69 and server 81/81 with the metadata flags off, and the same 69/69 and
+81/81 with `FORCECRAFT_METADATA_STORE=1` and
+`FORCECRAFT_METADATA_LAZY_REVISIONS=1`. See EV-010
+[`760-m8-parity-default.txt`](../gui-parity/evidence/EV-010/760-m8-parity-default.txt)
+and
+[`761-m8-parity-store-lazy.txt`](../gui-parity/evidence/EV-010/761-m8-parity-store-lazy.txt).
 
 Known follow-ups after M7:
 
 - wildcard, bare-basename, `//...`, unbounded `print`/`grep`/`sizes` and the
   first mutating command still materialize the whole map once;
 - string interning was left out of M1;
-- the client/server parity suite was not rerun after the store/lazy changes;
 - unsupported-query fallback is the next memory target.
 
 ## 6. Concurrency and hotspot policy for this plan

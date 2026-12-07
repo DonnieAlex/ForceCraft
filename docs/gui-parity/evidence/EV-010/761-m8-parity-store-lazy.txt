@@ -1,0 +1,60 @@
+EV-010 — M8 client/server parity rerun, store+lazy metadata path (issue #450)
+2026-12-07
+
+What ran
+--------
+Both parity harnesses on the issue branch at the merge base of master, with both
+opt-in metadata flags enabled:
+
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    scripts/parity-client.sh --timeout 600
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d \
+    scripts/parity-server.sh --timeout 900
+
+The flags were exported to the harness process, so both the ForceCraft server
+and the fcc client ran on the store/lazy path. No case diverged; no
+normalization, allowlist or harness edit was needed.
+
+Environment
+-----------
+- Tree: worktree /home/alessio/OpenCodeProjects/p4d/fc-wt-450, branch
+  issue/450-m8-parity.
+- Commit: 2e421b3dace9d8f913f8653da66b3e7ed1eea710 (merge #449).
+- Host: Linux 6.12.0-264.22.1.el10_3.x86_64 x86_64 GNU/Linux, 32 logical CPUs.
+- Toolchain: rustc 1.100.0 (0ef1bc386 2026-11-09), cargo 1.100.0
+  (3acc79c0c 2026-11-05).
+- Build: cargo build --release -p forcecraft -p forcecraft-client.
+- Server: target/release/forcecraft
+  sha256 91a71d48be466a64e9552de434462175fe7ee1968527521ae06372bb51ba77dd
+- Client: target/release/fcc 0.2.0
+  sha256 549270585bd7be76f535d3c309705fa044d65666cdd61c778c8ef65be6344c70
+- Reference client: /usr/bin/p4, Rev. P4/LINUX26X86_64/2025.2/2882317
+  (2026/01/27).
+- Reference server: /home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d,
+  Rev. P4D/LINUX26X86_64/2025.2/2882317 (2026/01/27).
+- Sandbox parent: PARITY_TMPDIR=/tmp/opencode.
+- Metadata environment: FORCECRAFT_METADATA_STORE=1 and
+  FORCECRAFT_METADATA_LAZY_REVISIONS=1. FORCECRAFT_GROUP_COMMIT_MS stayed at
+  its default; no other metadata or storage variable was set.
+- Each harness started its own disposable loopback server(s), user, client and
+  workspace; names and ports are unique per run.
+
+Results
+-------
+- Client parity: 69 passed, 0 failed, 69 total (exit 0).
+- Server parity: 81 passed, 0 failed, 81 total (exit 0).
+
+The same matrices as the default run were exercised on the store-backed read
+and write paths, including file/revision reads, listings, history, print,
+annotate, diffs, spec fields, negative cases and the stateful submit/edit/
+lock/revert/open-file-sync flow. The counts match the default path and the
+0.2.0 baseline, so M8 parity is green in both metadata modes.
+
+Limitations and residual
+------------------------
+- The default path is recorded separately in 760-m8-parity-default.txt.
+- The harnesses are loopback single-host runs. TLS, multi-host networking and
+  concurrent-client storms are out of their scope and are covered elsewhere.
+- The store path is opt-in and remains off by default.
+- No application code was changed for this record.
