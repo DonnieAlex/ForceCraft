@@ -1,0 +1,37 @@
+Check transcripts — issue #453
+2026-12-07, code commit 8dffa2528a85707314559c15aa02a59889824f55
+
+All commands used CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+where a cargo command is shown.
+
+Build and tests
+---------------
+cargo check -p forcecraft
+  Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+  exit 0
+
+cargo test -p forcecraft
+  lib: 210 passed; 0 failed
+  bin: 316 passed; 0 failed
+  auxiliary targets and doc tests: 0 tests, all passed
+  exit 0
+
+cargo test -p forcecraft --bin forcecraft
+  test result: ok. 316 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  exit 0
+
+Document and tree checks
+------------------------
+./scripts/check-original-prose.sh
+  original-prose: ok
+  exit 0
+
+git diff --check
+  no output
+  exit 0
+
+Evidence index
+--------------
+./scripts/check-evidence-index.sh
+  evidence-index: ok: 818 numbered files, contiguous 1..818, all indexed
+  exit 0

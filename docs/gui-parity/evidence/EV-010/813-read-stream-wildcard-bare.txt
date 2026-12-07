@@ -1,0 +1,28 @@
+Wildcard and bare-basename print, grep and sizes — issue #453
+2026-12-07, kept 1,000,001-row root, store+lazy flags set
+
+Before the change a wildcard or bare-basename filespec made print, grep and
+sizes load the deferred whole map. The new record cursor uses the ordered store
+scan from the #452 listing, so these shapes now stream too. Each row below is a
+fresh server, one command, VmHWM from /proc, and a client output file.
+
+| Shape | Before VmHWM | After VmHWM | Before ms | After ms | Lines |
+|---|---:|---:|---:|---:|---:|
+| print //depot/dir42/*.bin | 1,348.2 MiB | 10.5 MiB | 2,837 | 128 | 20,000 |
+| grep -e forcecraft //depot/dir42/*.bin | 1,340.5 MiB | 10.3 MiB | 2,779 | 69 | 10,000 |
+| sizes //depot/dir42/*.bin | 1,340.4 MiB | 9.1 MiB | 2,797 | 70 | 10,000 |
+| sizes file500000.bin | 1,330.6 MiB | 9.8 MiB | 2,876 | 1,056 | 1 |
+| print file500000.bin | 1,330.6 MiB | 10.0 MiB | 2,821 | 2,103 | 2 |
+
+Before and after output was byte-identical for all five shapes:
+
+- print wildcard: 798,889 bytes, 20,000 lines
+- grep wildcard: 578,889 bytes, 10,000 lines
+- sizes wildcard: 408,889 bytes, 10,000 lines
+- sizes bare: 40 bytes, 1 line
+- print bare: 79 bytes, 2 lines
+
+The bare-basename scan walks the depot index because the name has no path
+anchor; its memory stays bounded and its time is the index walk, not a map
+load. The wildcard scan uses the literal text before the first `*` as its lower
+bound, so the 10,000-row `dir42` case is a narrow range.

@@ -1,0 +1,20 @@
+Full server binary test suite — issue #453
+2026-12-07, code commit 8dffa2528a85707314559c15aa02a59889824f55
+
+Commands
+--------
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft --bin forcecraft
+
+Results
+-------
+- Library tests: 210 passed, 0 failed.
+- Server binary tests: 316 passed, 0 failed, 0 ignored.
+- Auxiliary binary test targets and doc tests: 0 tests, all passed.
+
+The 316 binary tests include the three new tests in record 814. The base for
+the run is the branch head 8dffa2528a85707314559c15aa02a59889824f55, on top of
+mainline 54b3578. No test was ignored and no filter was used for the full
+binary run.

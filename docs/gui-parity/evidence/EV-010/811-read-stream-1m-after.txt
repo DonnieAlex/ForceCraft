@@ -1,0 +1,39 @@
+Large print, grep and sizes after the change — issue #453
+2026-12-07, code commit 8dffa2528a85707314559c15aa02a59889824f55, server
+binary sha256
+5719221fa4195e655bf3e6828fb20f5b289350bef0bb986a209aa4cae461ea80
+
+Method
+------
+The same kept 1,000,001-row root from record 810 was used. Each command started
+a fresh server with FORCECRAFT_METADATA_STORE=1 and
+FORCECRAFT_METADATA_LAZY_REVISIONS=1, waited for `fcc info`, ran one clean-room
+client command, and read VmHWM from /proc/<server-pid>/status. Output was
+redirected to a file. All commands exited 0.
+
+Results
+-------
+| Command | ms | Output lines | Output bytes | Server VmHWM |
+|---|---:|---:|---:|---:|
+| print //depot/... | 9,914 | 2,000,002 | 79,788,958 | 10.4 MiB |
+| grep -e forcecraft //depot/... | 4,513 | 1,000,001 | 57,788,936 | 10.7 MiB |
+| sizes //depot/... | 4,037 | 1,000,001 | 40,788,919 | 9.3 MiB |
+| sizes -s //depot/... | 1,352 | 1 | 42 | 8.9 MiB |
+
+The high-water mark is now the startup footprint plus one decoded record, one
+grep body and the content read buffer. The output byte counts and line counts
+are exactly the before values from record 810, so the memory change did not
+alter the result.
+
+Comparison
+----------
+| Command | Before VmHWM | After VmHWM | Change |
+|---|---:|---:|---:|
+| print //depot/... | 2,118.1 MiB | 10.4 MiB | -2,107.7 MiB |
+| grep -e forcecraft //depot/... | 2,118.0 MiB | 10.7 MiB | -2,107.3 MiB |
+| sizes //depot/... | 2,117.8 MiB | 9.3 MiB | -2,108.5 MiB |
+| sizes -s //depot/... | 2,118.3 MiB | 8.9 MiB | -2,109.4 MiB |
+
+Times are single runs on one host; the memory drop is the measured property.
+The output remains one frame per selected row, and the server never kept more
+than the current record.
