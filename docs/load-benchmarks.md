@@ -69,8 +69,12 @@ off.
 The 64-client rows are medians of three fresh-root runs on commit `a3c90bd` and
 have zero errors. The 1M row is the 2026-12-03 M7 run; the 10M row is the
 2026-12-04 M8 run. Store+lazy is an opt-in metadata path; it remains off by
-default. The 4.6 GiB row predates M1-M7 and has no resume-specific throughput
-rerun; see [Transfer and resume](#transfer-and-resume).
+default. The parity suite was rerun after M1-M7 with both flags off and with
+both set: client 69/69 and server 81/81 in each mode; see EV-010
+[`760`](gui-parity/evidence/EV-010/760-m8-parity-default.txt) and
+[`761`](gui-parity/evidence/EV-010/761-m8-parity-store-lazy.txt). The 4.6 GiB
+row predates M1-M7 and has no resume-specific throughput rerun; see
+[Transfer and resume](#transfer-and-resume).
 
 ## Historical full profile — 64 clients / 8 users / 1 MiB seed (2026-11-28, default)
 
