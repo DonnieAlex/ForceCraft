@@ -31,6 +31,21 @@ Publishing the matching source at the release tag, together with the tarball's
 `LICENSE`, `NOTICE`, `ASSETS.md`, `THIRD-PARTY.md` and `THIRD-PARTY-NOTICES.md`,
 is the intended way to meet those obligations for an official release.
 
+## Source distribution and repository visibility
+
+The working repository is private. Every release attaches the Corresponding
+Source for that exact build as `forcecraft-<version>-source.tar.gz`, generated
+from the released commit, with its own SHA-256 file and with the commit named
+in the release notes. The binary and source archives are published together;
+a binary is not offered without its matching source.
+
+The attached archive is the source offer for that release, so a recipient does
+not need repository access to obtain it. Keep the source archive available for
+as long as the binary is offered. Withdrawing a release removes both archives
+together. See
+[decision 0004](decisions/0004-source-distribution.md) for the rejected
+alternatives, retention rules and the website/draft constraints.
+
 ## Modified network services
 
 AGPL section 13 adds an obligation when you **modify** the program and let other
