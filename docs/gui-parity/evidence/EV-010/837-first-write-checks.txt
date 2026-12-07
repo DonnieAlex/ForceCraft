@@ -1,0 +1,42 @@
+First-write checks (issue #454)
+Date: 2026-12-07
+
+Store-filtered tests
+--------------------
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/bench-tmp/target-454 \
+    cargo test -p forcecraft store
+
+Results:
+- lib suite: 2 passed, 0 failed, 208 filtered out
+- bin suite: 25 passed, 0 failed, 301 filtered out
+- helper bins: 0 tests each
+
+Compile check
+-------------
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/bench-tmp/target-454 \
+    cargo check -p forcecraft
+
+Result: Finished `dev` profile in 5.89 s with no errors.
+
+Original prose
+--------------
+Command: ./scripts/check-original-prose.sh
+Result: original-prose: ok
+
+Evidence index
+--------------
+Command: ./scripts/check-evidence-index.sh
+Result at this commit:
+  evidence-index: ok: 838 numbered files, contiguous 1..838, all indexed
+
+This branch owns 829-838. The sibling issue #457 owns 839-848; the check is
+green with the records this branch owns because the highest number present is
+838. No record was renumbered and no record outside 829-838 was invented. If
+#457 merges first, merging `origin/master` brings 839-848 into the same
+contiguous set.
+
+The shell syntax check on the modified harness also passed:
+
+  bash -n scripts/acceptance-1m.sh   -> exit 0

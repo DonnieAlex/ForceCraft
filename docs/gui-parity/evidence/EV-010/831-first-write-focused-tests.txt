@@ -1,0 +1,26 @@
+First-write focused tests (issue #454)
+Date: 2026-12-07
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/bench-tmp/target-454 \
+    cargo test -p forcecraft --bin forcecraft lazy_write_tests
+
+Result: 25 passed, 0 failed, 301 filtered out.
+
+New cases in this run:
+  first_add_and_submit_keep_the_deferred_file_map_bounded ... ok
+  first_edit_submit_primes_only_the_opened_depot ... ok
+  first_shelve_keeps_the_deferred_file_map_bounded ... ok
+  whole_map_write_commands_keep_the_snapshot_fallback ... ok
+  missing_store_first_write_keeps_the_loaded_snapshot ... ok
+
+The add case seeds 300 store rows, starts from `metadata::load_with` with
+`store=true` (empty deferred map), submits one new file and asserts the map
+stays at four or fewer rows. A full `metadata::load` afterwards sees 301 rows
+and the new revision. The edit case seeds 301 rows with one open file and
+asserts the stored history grows to revisions 1 and 2. The shelf case keeps the
+head at revision 1 and persists the shelved body. The sync case proves a
+whole-map command still sets `files_loaded`.
+
+The existing submit/shelve/revert/resolve/integrate/undo/unsubmit cases in the
+same module also pass with the lazy revision flag on and off, so the new
+priming does not change the dirty-row rewrite semantics.

@@ -1,0 +1,47 @@
+First-write summary (issue #454)
+Date: 2026-12-07
+Branch: issue/454-first-mutation
+Base: efd7e66
+
+Outcome
+-------
+The first mutating command no longer materializes the deferred file map. The
+open/submit/shelve family reads only the depots it can touch and inserts them
+untracked, so the next save still writes only dirty rows. Sync/update and
+repository administration keep the full-map fallback because their handlers
+enumerate every file; a missing or unreadable store and metadata-off keep the
+loaded snapshot.
+
+Numbers at 1,000,001 rows (store+lazy)
+--------------------------------------
+First add: 3,647 ms and 1,330.8 MiB HWM before, 14 ms and 9.2 MiB HWM after.
+First submit: 20 ms and 1,331.0 MiB HWM before, 13 ms and 9.2 MiB HWM after.
+The after HWM equals the 9.2 MiB reached by the preceding full listing.
+Restart: 429/7.7 MiB before, 404/8.1 MiB after. Both runs list 1,000,001 rows,
+pass backup/restore, and print the new file byte-exactly after restart.
+
+Tests and checks
+----------------
+- `lazy_write_tests`: 25 passed, including first add/edit/shelve, sync fallback
+  and missing-store snapshot.
+- Full server binary suite: 326 passed.
+- `cargo test -p forcecraft store`: 2 + 25 filtered suites passed.
+- `cargo check -p forcecraft`: clean.
+- `scripts/check-original-prose.sh`: ok.
+- Harness shell syntax: `bash -n scripts/acceptance-1m.sh` exit 0.
+
+Binary identifiers
+------------------
+Before server sha256: 6ce4fe319f12b16560ebd2c685dcb36d12fa006f3554cf808c1b254b41db6838
+After server sha256: 7951bd28f4e99b740c84bfa91cbdebcbcd616307e205a158317aaaa0a62379e9
+Client sha256 (both): bdea17d137a9f6ea804fdbce3667edbd50f10313870557bbbfa80bdfe5bb5d4d
+
+Residual
+--------
+- `sync`/`update` and repository administration still materialize the map on
+  their first use; they are separate read-migration work.
+- The benchmark is a synthetic single-host store without per-row bodies.
+- Store+lazy remains opt-in; the default whole-map path is unchanged.
+- The evidence-index check is expected to be red on this branch until the
+  sibling issue #457 lands records 839-848; this branch does not renumber or
+  invent records outside 829-838.
