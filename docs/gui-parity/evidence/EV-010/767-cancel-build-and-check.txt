@@ -1,0 +1,23 @@
+Cancel sync and submit at the client boundary — build and targeted checks
+Issue: #456. Branch: issue/456-cancel-sync-submit. Date: 2026-12-07.
+
+This record fills the first free number so the numbered set stays contiguous.
+It covers the build artefacts and the focused checks that were run before the
+live acceptance frames 768-771.
+
+Build
+  cargo build -p forcecraft-gui -p forcecraft -p forcecraft-client --bin fcc
+  GUI      target/debug/forcecraft-gui  sha256 d85bb1ff9202a9ad896b16f3a018f8119c02f3c2d82fb84b965b32878b353e64
+  Server   target/debug/forcecraft      sha256 cea3feaf4ac406b2c66f991f679825ee979718e1a65723097a2afc7c277537f4
+  Client   target/debug/fcc             sha256 500bb49f0f41a118a46ae7dad39a0e00f295eac58d8e0477ebe8887f0ec8299c
+
+Focused checks
+  cargo test -p forcecraft-client cancel
+    8 passed, 0 failed (5 new session cases plus the 3 earlier cancel cases)
+  cargo test -p forcecraft-gui activity_cancel
+    5 passed, 0 failed (3 new report cases plus the 2 earlier activity cases)
+  cargo check -p forcecraft-gui
+    clean
+
+The change is confined to Client/src/session.rs, Gui/src/main.rs and the
+EV-010/P0/EVIDENCE documentation. Server/src/main.rs is untouched.

@@ -5,10 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 766 numbered records, contiguous 1–766, and every
+Index status (2026-12-07): 777 numbered records, contiguous 1–777, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
-theme-surface build record 762 and the live records 763–766. Issue #164
+theme-surface build record 762 and the live records 763–766; issue #456 adds
+the cancel build record 767 and the live/test records 768–777. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2125,3 +2126,36 @@ picker offers the six faces it can probe at the usual system paths, a missing
 face falls back with a visible warning, submitted-change/label file counts have
 no live model and stay 0, and the build/check record 762 is part of this
 branch.
+
+## Cancel sync and submit at the client boundary (issue #456, 2026-12-07)
+
+A deliberate stop now leaves the client session with a report instead of only a
+generic error: a sync names the files and bytes already written and any
+unpublished part, and a submit names the files already uploaded plus whether a
+commit reply was sent. The two live runs used a disposable loopback server and
+a throttled loopback proxy so an ordinary toolbar Cancel could land during a
+48 MiB workspace sync and a 16 MiB changelist upload. The stopped sync left the
+resumable part for a safe retry and published nothing; the stopped submit left
+change 2 pending and committed nothing. The earlier activity Cancelled state and
+the error-window behaviour are unchanged.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`767-cancel-build-and-check.txt`](767-cancel-build-and-check.txt) | #456 | Build hashes and the focused client/GUI checks; written first so the numbered set stays contiguous. |
+| [`768-gui-sync-in-progress.png`](768-gui-sync-in-progress.png) | #456 | Workspaces active for cancel-ws with `user-sync -f ...` running; the Log shows big.bin being refreshed and the toolbar Cancel button is enabled. |
+| [`769-gui-sync-cancelled.png`](769-gui-sync-cancelled.png) | #456 | After Cancel: "Sync stopped after 0 file(s) (0 byte(s)) were written to the workspace. 1179648 byte(s) in an incomplete part were not published." No file was published; the resumable part remains for retry. |
+| [`770-gui-submit-in-progress.png`](770-gui-submit-in-progress.png) | #456 | Submit Changelist: 2 with up.bin [add], a spinner and "Submitting…"; the Log shows the change, lock and add steps. |
+| [`771-gui-submit-cancelled.png`](771-gui-submit-cancelled.png) | #456 | After Cancel: "Submit stopped before the commit request; nothing was committed." The dialog is idle with its description and file row intact, and change 2 is still pending. |
+| [`772-cancel-client-tests.txt`](772-cancel-client-tests.txt) | #456 | Focused client cancel cases: cancel before start, mid-transfer, before commit, after the commit reply and pre-cancelled open; full client suite 127 passed. |
+| [`773-cancel-gui-tests.txt`](773-cancel-gui-tests.txt) | #456 | Focused GUI report cases for sync counts, submit commit-race wording and the no-commit wording; full GUI suite 341 passed. |
+| [`774-cancel-checks.txt`](774-cancel-checks.txt) | #456 | `cargo check -p forcecraft-gui`, the original-prose check and `git diff --check` transcripts at this HEAD. |
+| [`775-live-cancel-sync-submit.txt`](775-live-cancel-sync-submit.txt) | #456 | Run record: hashes, throttle rates, seed, method, per-frame observations, server state and residual limits. |
+| [`776-cancel-server-state.txt`](776-cancel-server-state.txt) | #456 | Server/workspace queries after the run: change 2 pending, up.bin open, empty have list, no big.bin or small.txt published. |
+| [`777-cancel-evidence-index.txt`](777-cancel-evidence-index.txt) | #456 | Evidence-index and prose-check transcript for the numbered set 1–777. |
+
+Residual: the live stop is a client-boundary stop, so the server may finish work
+in flight; the post-commit race is covered by a deterministic client test rather
+than a live click because the window is too small to hit by hand; a resumable
+part is kept on purpose; only plain TCP on loopback and the X11/Xwayland backend
+were exercised. A depot row's Get Latest still hits the pre-existing workspace
+root guard, so the live sync was started from the Workspaces view.

@@ -1,0 +1,48 @@
+Client session cancellation tests (issue #456, 2026-12-07)
+
+Command: cargo test -p forcecraft-client cancel
+
+running 8 tests
+test session::tests::a_cancelled_token_refuses_to_open ... ok
+test session::tests::a_pre_cancelled_open_reports_a_cancel_not_a_transport_error ... ok
+test session::tests::cancel_before_the_first_byte_reports_nothing_applied ... ok
+test session::tests::a_cancel_after_the_commit_reply_reports_the_possible_commit ... ok
+test session::tests::a_cancelled_session_returns_the_cancellation_error ... ok
+test session::tests::a_cancel_before_the_commit_reply_reports_nothing_committed ... ok
+test session::tests::a_mid_transfer_cancel_keeps_published_files_and_drops_the_part ... ok
+test session::tests::cancel_token_shuts_down_a_registered_socket ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 95 filtered out
+
+What each new case pins
+
+- a_pre_cancelled_open_reports_a_cancel_not_a_transport_error: opening with an
+  already-cancelled token returns RunFailure::Cancelled with an empty report,
+  not a connection/transport error.
+- cancel_before_the_first_byte_reports_nothing_applied: the token is cancelled
+  after the greeting but before the command is sent; the fake server sees EOF
+  and the report names user-sync with no transferred, uploaded or commit state.
+- a_mid_transfer_cancel_keeps_published_files_and_drops_the_part: a two-file
+  user-sync completes the first file, writes part of the second, and is then
+  cancelled. The report lists the first file and its bytes, reports the
+  unfinished bytes, and the non-resumable part is removed. The first file on
+  disk stays intact and the second target is never published.
+- a_cancel_after_the_commit_reply_reports_the_possible_commit: a user-submit
+  upload finishes and the fake server asks for dm-CommitSubmit; the client sends
+  the reply and is cancelled before the release. The report names the uploaded
+  file and change 7, so the front end can say the server may already have
+  committed it.
+- a_cancel_before_the_commit_reply_reports_nothing_committed: the upload
+  finishes but the commit ack never arrives; the report has no commit number
+  and says that nothing was committed.
+
+The three earlier cases keep the previous behaviour: a cancelled socket wakes a
+blocked read, Session::run still maps a deliberate stop to the stable
+"Operation cancelled" message for the CLI, and a pre-cancelled token cannot
+open a session.
+
+Full suite at this HEAD
+
+  forcecraft-client lib: 103 passed, 0 failed
+  forcecraft-client bin:  24 passed, 0 failed
+  total 127 (was 122; five new session cases)

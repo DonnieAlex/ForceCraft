@@ -1,0 +1,23 @@
+Cancel sync and submit — checks (issue #456, 2026-12-07)
+
+Commands run in ../fc-wt-456 at the final HEAD.
+
+  $ cargo check -p forcecraft-gui
+      Checking forcecraft-gui v0.2.0 (.../Gui)
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.19s
+    exit status 0
+
+  $ ./scripts/check-original-prose.sh
+    original-prose: ok
+    exit status 0
+
+  $ git diff --check
+    (no output)
+    exit status 0
+
+  $ scripts/check-evidence-index.sh
+    evidence-index: ok: 777 numbered files, contiguous 1..777, all indexed
+    exit status 0
+
+The targeted test transcripts are in 772-cancel-client-tests.txt and
+773-cancel-gui-tests.txt. No parity, CI, round or merge command was run.

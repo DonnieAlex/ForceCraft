@@ -1,0 +1,18 @@
+Cancel evidence index and prose check (issue #456, 2026-12-07)
+
+  $ scripts/check-evidence-index.sh
+  evidence-index: ok: 777 numbered files, contiguous 1..777, all indexed
+  exit status 0
+
+  $ ./scripts/check-original-prose.sh
+  original-prose: ok
+  exit status 0
+
+  $ git diff --check
+  (no output)
+  exit status 0
+
+The numbered set now runs from 1 to 777 with no gap and no duplicate. Issue #456
+owns 767-777; 768-771 are live GUI frames, 772-774 are test/check transcripts,
+775 is the run record, 776 is the server/workspace state, and 767 plus this
+record keep the set contiguous and indexed.

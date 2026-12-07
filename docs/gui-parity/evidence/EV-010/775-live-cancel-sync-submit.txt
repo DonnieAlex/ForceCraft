@@ -1,0 +1,103 @@
+Live cancel of sync and submit at the client boundary (issue #456, 2026-12-07)
+
+Task
+  Wire a deliberate stop through the client session for sync and submit,
+  distinguish it from a transport error, and report what the workspace or the
+  server already has. Keep the earlier activity cancellation behaviour.
+
+Environment
+  Base: origin/master d97a382, branch issue/456-cancel-sync-submit, worktree
+        ../fc-wt-456.
+  GUI: target/debug/forcecraft-gui, sha256
+       d85bb1ff9202a9ad896b16f3a018f8119c02f3c2d82fb84b965b32878b353e64.
+  Server: target/debug/forcecraft, sha256
+       cea3feaf4ac406b2c66f991f679825ee979718e1a65723097a2afc7c277537f4,
+       FORCECRAFT_PORT=18756, FORCECRAFT_BIND=127.0.0.1,
+       FORCECRAFT_ROOT=/tmp/opencode/fc-456/root, FORCECRAFT_SUPERUSER=accept.
+  Client: target/debug/fcc, sha256
+       500bb49f0f41a118a46ae7dad39a0e00f295eac58d8e0477ebe8887f0ec8299c.
+  Displays: X11 on DISPLAY=:0 (X.Org 24.1.9), WAYLAND_DISPLAY unset for the GUI
+       process. The GUI ran as a 1600x1000 X11 window; frames were read from the
+       window drawable with XGetImage and written as PPM, then converted to PNG
+       without pixel edits.
+  Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET files
+       under /tmp/opencode/fc-456. No real user settings file was touched.
+  Throttle: a loopback TCP proxy on 127.0.0.1:18757 forwarded to 18756. The
+       sync run held server->client at 256 KiB/s; the submit run held both
+       directions at 512 KiB/s so a 16 MiB upload lasts long enough to stop by
+       hand. The server itself was unmodified.
+
+Seed
+  accept-ws submitted change 1 "Seed cancel evidence bodies" with
+  //depot/src/big.bin (48 MiB) and //depot/src/small.txt. A second workspace
+  cancel-ws (owner accept, root /tmp/opencode/fc-456/ws2, view
+  //depot/... //cancel-ws/...) started with no local files, so a workspace sync
+  had to download big.bin from revision #1.
+  For the submit run, cancel-ws opened a new 16 MiB //depot/src/up.bin in
+  numbered change 2 "Cancel upload evidence".
+
+Method
+  Sync: Workspaces was the active view, cancel-ws was selected, and Get Latest
+  started `user-sync -f ...` in /tmp/opencode/fc-456/ws2. After the transfer was
+  visibly running, the toolbar Cancel button was clicked once.
+  Submit: Pending selected change 2, Submit opened the Submit Changelist: 2
+  window, Submit started the upload, and the toolbar Cancel button was clicked
+  once while the dialog still showed "Submitting…".
+
+Frames
+
+  768  Sync in progress. Workspaces is active for cancel-ws; the Log shows
+       `fcc: user-sync -f ... in /tmp/opencode/fc-456/ws2 (selected workspace
+       root)` and `//depot/src/big.bin#1 - refreshing
+       /tmp/opencode/fc-456/ws2/src/big.bin`. The toolbar Cancel button is
+       enabled and the Files tab still says 2/2 files.
+
+  769  The same window after Cancel. The Log shows `fcc: cancellation
+       requested`, `fcc: Operation cancelled`, and the new client-boundary
+       report: "Sync stopped after 0 file(s) (0 byte(s)) were written to the
+       workspace. 1179648 byte(s) in an incomplete part were not published."
+       The existing error notification still reports the stop as a command
+       error, which is the retained activity behaviour. The Files refresh shows
+       no completed file; the resumable part
+       .forcecraft-dl-497D540396964FD5DE20703AA82C643C.part remains at
+       1179648 bytes for a safe retry.
+
+  770  Submit in progress. Submit Changelist: 2 lists //depot/src/up.bin [add]
+       as included; the dialog shows a spinner and "Submitting…". The Log shows
+       "Submitting change 2.", "Locking 1 files ...", and
+       "add //depot/src/up.bin#1".
+
+  771  The same dialog after Cancel. The spinner and busy buttons are gone; the
+       dialog is back at Save / Submit / Cancel with the description and file
+       row intact. The Log shows `fcc: cancellation requested`,
+       `fcc: Operation cancelled`, and "Submit stopped before the commit
+       request; nothing was committed." Change 2 is still listed as pending
+       with up.bin open. The submit stage is Idle and a retry is safe.
+
+Server and workspace state after the run
+
+  changes -s pending   Change 2 ... *pending* 'Cancel upload evidence'
+  changes -s submitted Change 1 ... 'Seed cancel evidence bodies'
+  opened               //depot/src/up.bin#1 - add change 2 (text)
+  have //depot/...     empty for cancel-ws (no file from the stopped sync)
+  files //depot/...    big.bin#1 and small.txt#1, both from change 1
+  ws2/src              up.bin remains; big.bin and small.txt were never
+                       published; the sync part is the only partial artifact
+
+Result
+  The client reports a deliberate stop as a cancel with a report, not as a
+  transport failure. A sync stop keeps completed files, removes or retains only
+  the documented part, and a submit stop before the commit reply leaves the
+  changelist pending. The GUI now names the committed/transferred state in the
+  Log; the earlier activity Cancelled state and the error-window behaviour are
+  unchanged.
+
+Residual
+  The post-commit race cannot be clicked reliably by hand, so it is covered by
+  the deterministic client test (a_cancel_after_the_commit_reply_reports_the_
+  possible_commit) rather than a live frame. The live stop is a client-boundary
+  stop: the server may finish a read, and a resumable part is kept on purpose.
+  The run used plain TCP on loopback and the X11/Xwayland backend only. A depot
+  row's Get Latest still hits the existing workspace-root guard in this tree, so
+  the live sync was started from the Workspaces view; that guard predates this
+  change and is not modified here.
