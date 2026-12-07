@@ -45,7 +45,9 @@ later.
 - [ ] The matching Corresponding Source is published at the release version as
       `forcecraft-<version>-source.tar.gz` and the release notes link to it and
       to the released commit. The project is AGPL-3.0-only; see
-      `docs/licensing.md` for the distribution and network-service obligations.
+      `docs/licensing.md` and
+      [`decisions/0004-source-distribution.md`](decisions/0004-source-distribution.md)
+      for the distribution, visibility and network-service obligations.
 - [ ] Third-party dependency licences are compatible with the project licence.
       Run the repeatable audit against the locked graph:
 
