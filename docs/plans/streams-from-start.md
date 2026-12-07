@@ -1,7 +1,7 @@
 # Streams from the start — plan
 
 Issue: #21. Status: `[FIXED]` plan; S1–S8 are implemented, gated and recorded
-in evidence.
+in evidence (last refreshed 2026-12-07).
 
 ## 1. Goal
 
@@ -18,10 +18,15 @@ the first-use defaults, not a stream-storage rewrite.
 - Import/populate validation exists for stream paths.
 - Stream depots and mainlines (S1), child streams (S2), stream-aware workspace
   saves (S3), depot/local-tree populate (S4), the GUI stream surface (S5),
-  CLI/GUI creation parity (S6) and the operator runbook (S7) are implemented.
-- What remains is the fresh-server acceptance gate (S8).
-- A fresh workspace can be pointed at a stream from the client; the operator
-  supplies the `Stream:` field and the client writes the generated view.
+  CLI/GUI creation parity (S6), the operator runbook (S7) and the fresh-server
+  acceptance gate (S8, evidence EV-010 641–650) are implemented and gated.
+- A stream workspace receives a generated view. The client reads the stream
+  specification with `stream -o`, renders its `share`/`import`/`exclude` paths
+  into `View:`, and sends the result through `client -i`; the operator does not
+  hand-write the `Stream:` field or the view in the normal flow. A missing or
+  malformed stream association aborts the save before the server stores a
+  workspace, and `switch` updates the stored association so the next save
+  regenerates the view.
 
 ## 3. Workstreams
 
@@ -106,7 +111,7 @@ Status: `[FIXED]` (issue #272, evidence EV-010 378–387).
 ### S6 — parity and evidence
 
 Status: `[FIXED]` (issue #164, evidence EV-010 600–607). The full fresh-server
-acceptance gate remains S8.
+acceptance gate is S8 (below).
 
 - CLI and GUI create the same depot/stream/workspace and submit the first file.
 - Numbered evidence covers the fresh-server flow, a child stream and populate.
@@ -138,8 +143,7 @@ Status: `[FIXED]` (issue #165). The operator procedure is
 - Document the fresh-server stream setup, parent/child naming, populate and
   common validation errors.
 - Cover permissions, backup/restore and upgrade checks for a stream server.
-- Keep S8 acceptance details marked `[PENDING]` until that workstream is gated;
-  the gate now passes (S8).
+- Keep S8 acceptance details with the gate result below; the gate passes (S8).
 
 ### S8 — acceptance
 

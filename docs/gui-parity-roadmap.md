@@ -1,12 +1,57 @@
 # ForceCraft desktop GUI — parity roadmap vs. reference client 2025.4
 
-Status: draft · 2026-11-26 · client UI only (server and `fcc` CLI parity are
-tracked separately in `PARITY.md`).
+Status: static analysis 2026-11-26 · completion tracked through 2026-12-07 ·
+client UI only (server and `fcc` CLI parity are tracked separately in
+`PARITY.md`).
 
 This document records a static, clean-room comparison of the installed
 reference desktop client against `Gui/src/main.rs`. It is a roadmap, not a
 specification of vendor internals: every row states what was observed, how
 confident that observation is, and what ForceCraft still needs.
+
+## Status as of 2026-12-07
+
+Completion: P0 19/19 and P1 17/17 rows have live acceptance records; named
+sub-items remain partial. P2 is 13/13 assessed: 3 full, 8 partial with named
+residuals, and 2 blocked with a supported subset. Evidence is the contiguous EV-010 set, 759 records numbered
+1–759, indexed in
+[`gui-parity/evidence/EV-010/README.md`](gui-parity/evidence/EV-010/README.md);
+row status and acceptance links are on the
+[parity board](gui-parity/README.md).
+
+Live-verified P0/P1 surfaces include the tab lifecycle (P0-12), per-view
+columns (P0-14), tear-off/docking (P1-8), revision graph, time-lapse, preview,
+secondary views, spec editors, stream actions, connection manager, bookmarks,
+custom tools, print/export, dashboard and notifications. The static analysis
+in §2–§9 is retained as the 2026-11-26 comparison; it is not a current gap
+list.
+
+Remaining partial or unsupported work:
+
+- P2-7: Light/Dark/system theming is live-verified, but icon scaling,
+  application/content/log font pickers and the detail-tab item-count toggle
+  remain partial (#290/#192).
+- P2-8: local Find File and `fcc grep` are supported; hosted search and code
+  review are not, and the controls are disabled with reasons
+  ([decision 0003](decisions/0003-search-review-boundary.md), #291/#304).
+- P2-5: the repo spec/list/read subset and explicit unsupported messages are
+  live-verified; clone, fetch and push remain unsupported because the core has
+  no DVCS transfer commands (#288/#303).
+- P2-12: Open With, single-instance focus and local file drop work; OS file
+  association registration and packaging are not implemented
+  ([`os-integration.md`](os-integration.md)).
+- Smaller residuals: P0-5 global shelf, P0-10 sync/submit cancellation and
+  P0-14 optional columns; P1-3 syntax highlighting/audio-video, P1-7 charset,
+  P1-15 Get Revision and P1-17 MOTD; P2-2 per-job-view columns, P2-3 cross-root
+  content equality, P2-4 Maya/non-PNG thumbnails, and P2-10 live update
+  check/analytics/MOTD.
+
+Platform scope: Linux x86_64 is supported. The Windows live service smoke
+remains open (#235), and macOS is unsupported. See
+[`windows-service-smoke.md`](windows-service-smoke.md).
+
+The clean-room constraints in §12 are unchanged: no vendor icons,
+stylesheets, translations, screenshots, text or code.
 
 ---
 
@@ -87,10 +132,13 @@ perspectives:
   `…/Splitter`, `…/VisibleProperties`, `…/ShownPropertiesHidden`
 * `Tabs/VisibleTabs`, `Tabs/CurrentTab`
 
-**Implication for ForceCraft:** our fixed region stack is a reasonable visual
-match, but the reference treats every view as a closable/tear-off tab with its
-own persisted geometry, column state and toolbar. This is the single largest
-structural gap.
+**Implication for ForceCraft (static analysis, 2026-11-26):** our fixed region
+stack was a reasonable visual match, but the reference treats every view as a
+closable/tear-off tab with its own persisted geometry, column state and
+toolbar. At that point this was the single largest structural gap.
+Implementation has since closed it: P0-12 (tab lifecycle) and P1-8
+(tear-off/dock, Window menu) are live-verified, so the remaining gaps are
+per-view depth and the residuals in the status section, not the window model.
 
 ---
 
