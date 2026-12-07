@@ -1,0 +1,35 @@
+# Launch-path source map
+
+1202:const LAUNCH_PATH_MAX: usize = 4_096;
+1203:const LAUNCH_PATH_MAX_COUNT: usize = 16;
+1204:const INSTANCE_OPEN_PREFIX: &str = "open\t";
+39707:    fn validate_launch_path(&self, raw: &str) -> Result<String, String> {
+39712:        if raw.len() > LAUNCH_PATH_MAX {
+39782:    fn apply_launch_path(&mut self, raw: &str) -> Result<(), String> {
+39820:    fn process_pending_launch_paths(&mut self) {
+71067:enum InstanceMessage {
+71076:            Self::Open(path) => format!("{INSTANCE_OPEN_PREFIX}{path}\n"),
+71087:        let path = line.strip_prefix(INSTANCE_OPEN_PREFIX)?;
+71089:            || path.len() > LAUNCH_PATH_MAX
+71103:fn parse_launch_args<I>(args: I) -> Vec<String>
+71123:            || arg.len() > LAUNCH_PATH_MAX
+71131:        if paths.len() >= LAUNCH_PATH_MAX_COUNT {
+71141:fn absolutize_launch_paths(paths: Vec<String>) -> Vec<String> {
+71173:fn forward_to_existing_instance(socket: &std::path::Path, paths: &[String]) -> bool {
+84916:            "x".repeat(LAUNCH_PATH_MAX + 1),
+
+## desktop registration
+7:# per-user desktop path. It writes one .desktop entry with a `MimeType` line and
+10:# It does not copy the binary, change the default handler unless --default is
+37:The entry advertises a handler; it becomes the default only with --default.
+46:  --default          also set the entry as the default handler for those types
+47:  --uninstall        remove the entry written by this script
+48:  --dry-run          print every action without writing or changing defaults
+52:  scripts/install-gui-desktop-linux.sh --dry-run
+56:  scripts/install-gui-desktop-linux.sh --uninstall
+107:        --default) MAKE_DEFAULT=1; shift ;;
+108:        --uninstall) UNINSTALL=1; shift ;;
+109:        --dry-run) DRY_RUN=1; shift ;;
+132:        echo "install-gui-desktop-linux: --default is ignored with --uninstall" >&2
+159:Exec=$EXEC_QUOTED %f
+162:MimeType=$MIME_LIST

@@ -1,0 +1,10 @@
+# Launch-path build metadata
+
+HEAD: b4f189e413e7790d85c960177469cd7c3b9b0efe
+branch: issue/459-os-associations
+
+## cargo build -p forcecraft-gui
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.07s
+
+## binary
+f082413106c4a4fce5380822fb6a1876531f3f92a733a96c6ce802b61be8893f  target/debug/forcecraft-gui

@@ -109,8 +109,10 @@ later.
       `scripts/check-source-archive.sh forcecraft-<version>-source.tar.gz`
       verifies the layout, and the packaging job runs it before upload.
 - [ ] The archive contains no `.desktop` file, MIME definition, icon theme
-      entry, registry fragment or association hook: the desktop client takes no
-      launch path arguments, so OS file associations are not registered. See
+      entry, registry fragment or association hook. The desktop client accepts
+      launch paths, and the source tree carries
+      `scripts/install-gui-desktop-linux.sh` for an explicit per-user entry;
+      unpacking the tarball still registers no OS association. See
       [`os-integration.md`](os-integration.md).
 - [ ] The tarball contains no `target/`, cache, editor backup, local settings,
       test certificate, private key or vendor binary.

@@ -1,0 +1,25 @@
+# Launch path rejection cases
+
+Inside the selection test: sibling directory, missing workspace path, unmapped depot path and a depot parent component.
+
+3018:/// why the desktop leaves it alone; no entry claims a tool that does not exist.
+6855:                "The directory {} does not exist.",
+19043:                "The working directory does not exist: {}",
+26515:                            "Workspace '{}' does not exist on this server; create it first.",
+33593:                "The left label does not exist (or is not readable).".to_string()
+33646:                "The right label does not exist (or is not readable).".to_string()
+39720:                return Err("the depot path contains a parent component".to_string());
+39761:                        "the path does not exist: {}",
+39766:                    "the path is outside the workspace root {root}"
+39772:                "the path is outside the workspace root {root}"
+39797:                "the path is not in the loaded workspace tree: {path}"
+57555:                "{subject} is not in the loaded workspace tree: {}. Refresh Files or check the workspace root.",
+84994:        assert!(outside_error.contains("outside the workspace root"));
+85000:        assert!(missing_error.contains("does not exist"));
+85005:        assert!(unmapped_error.contains("not in the loaded workspace tree"));
+85009:            .expect_err("a depot path with a parent component must be refused");
+85010:        assert!(parent_error.contains("parent component"));
+
+## live frames
+790-launch-path-outside.png: outside workspace
+791-launch-path-missing.png: missing workspace path

@@ -14,6 +14,24 @@
 
 Only one server process should own a given state directory.
 
+## Desktop client registration
+
+`install-gui-desktop-linux.sh` writes a per-user `.desktop` entry for
+`forcecraft-gui` with `MimeType=text/plain;` and `%f`, so a file chosen in the
+desktop is passed to the client as a launch path. It is separate from the
+server installer and never needs root. `--default` also sets the handler,
+`--dry-run` prints every action, and `--uninstall` removes only this entry.
+
+```sh
+scripts/install-gui-desktop-linux.sh --dry-run
+scripts/install-gui-desktop-linux.sh --bin /usr/local/bin/forcecraft-gui
+scripts/install-gui-desktop-linux.sh --uninstall
+scripts/tests/test-install-gui-desktop.sh
+```
+
+The release tarball does not carry the script or run a package association
+hook; see [`docs/os-integration.md`](../docs/os-integration.md).
+
 # Load harness
 
 `load-server.py` starts a fresh server, creates real client workspaces, seeds
@@ -102,6 +120,10 @@ scripts/gui-screenshot.sh --view diff --select //depot/src/hello.txt \
   --out /tmp/opencode/diff.ppm
 scripts/gui-screenshot.sh --view find --find '*.txt' \
   --out /tmp/opencode/find.ppm
+
+# Pass a real argv launch path; @WS@ names the seeded workspace.
+scripts/gui-screenshot.sh --view files --launch '@WS@/src/hello.txt' \
+  --out /tmp/opencode/launch.ppm
 
 # Prerequisites only; starts no server and no GUI.
 scripts/gui-screenshot.sh --check

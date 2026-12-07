@@ -1,0 +1,18 @@
+# Desktop registration installed entry
+
+install-gui-desktop-linux: binary=/home/alessio/OpenCodeProjects/p4d/fc-wt-459/target/debug/forcecraft-gui
+install-gui-desktop-linux: desktop=/tmp/opencode/fc-459-desktop-2/forcecraft-gui.desktop
+install-gui-desktop-linux: mime=text/plain; default=0
+install-gui-desktop-linux: installed /tmp/opencode/fc-459-desktop-2/forcecraft-gui.desktop
+
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ForceCraft
+GenericName=Version control client
+Comment=Open a local file in the ForceCraft desktop client
+Exec="/home/alessio/OpenCodeProjects/p4d/fc-wt-459/target/debug/forcecraft-gui" %f
+Terminal=false
+Categories=Development;
+MimeType=text/plain;
+StartupNotify=true

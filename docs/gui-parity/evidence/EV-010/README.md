@@ -5,13 +5,13 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 788 numbered records, contiguous 1–788, and every
+Index status (2026-12-07): 808 numbered records, contiguous 1–808, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
-the lazy small-body record 778; issue #452 adds the wildcard listing records
-779–788. Issue #164
+the lazy small-body record 778; issue #459 adds the launch-path records
+779–798; issue #452 adds the wildcard listing records 799–808. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2196,18 +2196,60 @@ the store-versus-snapshot output were byte-identical.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`779-wildcard-listing-design.txt`](779-wildcard-listing-design.txt) | #452 | The ordered-scan design, the shared matcher, the unchanged `-m`/ordering rules and the SQLite query plan for wildcard, bare, prefix and exact lookups. |
-| [`780-wildcard-listing-parity-tests.txt`](780-wildcard-listing-parity-tests.txt) | #452 | Focused listing-test transcript: the new deferred-map parity test plus the required `listings` filter. |
-| [`781-wildcard-listing-bin-tests.txt`](781-wildcard-listing-bin-tests.txt) | #452 | Full `cargo test -p forcecraft --bin forcecraft` transcript, 313 passed. |
-| [`782-wildcard-listing-checks.txt`](782-wildcard-listing-checks.txt) | #452 | `cargo check`, original-prose and `git diff --check` transcripts. |
-| [`783-wildcard-listing-release-build.txt`](783-wildcard-listing-release-build.txt) | #452 | Release build command, source commit and the before/after/client binary hashes. |
-| [`784-wildcard-listing-1m-before.txt`](784-wildcard-listing-1m-before.txt) | #452 | 1M seed method and the pre-change HWM/time table: wildcard, bare and `-m` each hit 1,330.3 MiB; `//...` was already 8.8 MiB. |
-| [`785-wildcard-listing-1m-after.txt`](785-wildcard-listing-1m-after.txt) | #452 | The same four commands after the change: 8.2–9.1 MiB HWM, with the wildcard at 59 ms and `-m 1000` at 21 ms. |
-| [`786-wildcard-listing-1m-parity.txt`](786-wildcard-listing-1m-parity.txt) | #452 | Byte-identical before/after output for all four shapes and store-versus-snapshot output at 1M, with order and first-match samples. |
-| [`787-wildcard-listing-evidence-index.txt`](787-wildcard-listing-evidence-index.txt) | #452 | Evidence-index transcript for the contiguous numbered set 1–788. |
-| [`788-wildcard-listing-summary.txt`](788-wildcard-listing-summary.txt) | #452 | Consolidated before/after table, test and check counts, binary/commit identifiers and residual limits. |
+| [`799-wildcard-listing-design.txt`](799-wildcard-listing-design.txt) | #452 | The ordered-scan design, the shared matcher, the unchanged `-m`/ordering rules and the SQLite query plan for wildcard, bare, prefix and exact lookups. |
+| [`800-wildcard-listing-parity-tests.txt`](800-wildcard-listing-parity-tests.txt) | #452 | Focused listing-test transcript: the new deferred-map parity test plus the required `listings` filter. |
+| [`801-wildcard-listing-bin-tests.txt`](801-wildcard-listing-bin-tests.txt) | #452 | Full `cargo test -p forcecraft --bin forcecraft` transcript, 313 passed. |
+| [`802-wildcard-listing-checks.txt`](802-wildcard-listing-checks.txt) | #452 | `cargo check`, original-prose and `git diff --check` transcripts. |
+| [`803-wildcard-listing-release-build.txt`](803-wildcard-listing-release-build.txt) | #452 | Release build command, source commit and the before/after/client binary hashes. |
+| [`804-wildcard-listing-1m-before.txt`](804-wildcard-listing-1m-before.txt) | #452 | 1M seed method and the pre-change HWM/time table: wildcard, bare and `-m` each hit 1,330.3 MiB; `//...` was already 8.8 MiB. |
+| [`805-wildcard-listing-1m-after.txt`](805-wildcard-listing-1m-after.txt) | #452 | The same four commands after the change: 8.2–9.1 MiB HWM, with the wildcard at 59 ms and `-m 1000` at 21 ms. |
+| [`806-wildcard-listing-1m-parity.txt`](806-wildcard-listing-1m-parity.txt) | #452 | Byte-identical before/after output for all four shapes and store-versus-snapshot output at 1M, with order and first-match samples. |
+| [`807-wildcard-listing-evidence-index.txt`](807-wildcard-listing-evidence-index.txt) | #452 | Evidence-index transcript for the contiguous numbered set 1–808. |
+| [`808-wildcard-listing-summary.txt`](808-wildcard-listing-summary.txt) | #452 | Consolidated before/after table, test and check counts, binary/commit identifiers and residual limits. |
 
 Residual: `fstat`, `sizes`, `grep` and unbounded `print` still keep the
 snapshot fallback for wildcard and bare-basename inputs; store+lazy remains
 opt-in; the measurement is a synthetic single-host 1M-row store without
 per-row bodies.
+
+## Launch-path intake and Linux desktop registration (issue #459, 2026-12-07)
+
+The client now parses non-option launch paths, forwards them over the private
+single-instance socket as `open<TAB>path` lines, and selects the file after the
+first load settles. Each path is canonicalised against the workspace root, so a
+sibling directory, a missing file and an unmapped depot path are refused with a
+status and log line instead of a guessed mapping. A per-user registration
+script writes a `.desktop` entry with `MimeType` and `%f`, optionally sets the
+default handler, and removes only its own entry. The frames below came from
+fresh 1600x1000 X11 processes against disposable loopback servers; the launch
+path was passed as a real argv argument through the screenshot driver's new
+`--launch` option.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`779-launch-path-build-metadata.txt`](779-launch-path-build-metadata.txt) | #459 | Branch/HEAD, GUI build and binary SHA-256 at the recorded run. |
+| [`780-launch-path-source-map.txt`](780-launch-path-source-map.txt) | #459 | Source locations for the launch constants, parser, socket forwarder, validator, selector and registration script keys. |
+| [`781-launch-path-argument-tests.txt`](781-launch-path-argument-tests.txt) | #459 | Focused argument-parsing test transcript. |
+| [`782-launch-path-instance-protocol-tests.txt`](782-launch-path-instance-protocol-tests.txt) | #459 | Focused `focus`/`open` protocol, forwarding and socket-private test transcripts. |
+| [`783-launch-path-selection-tests.txt`](783-launch-path-selection-tests.txt) | #459 | Focused selection and OS-integration test transcripts. |
+| [`784-launch-path-rejection-cases.txt`](784-launch-path-rejection-cases.txt) | #459 | Source lines and frame names for outside, missing and unmapped path refusals. |
+| [`785-live-launch-selection-record.txt`](785-live-launch-selection-record.txt) | #459 | Live run record for the selected-file frame: command, sandbox, ready marker and seed read-back. |
+| [`786-live-launch-rejection-record.txt`](786-live-launch-rejection-record.txt) | #459 | Live run record for the outside and missing-path refusal frames. |
+| [`787-desktop-registration-entry.txt`](787-desktop-registration-entry.txt) | #459 | Installed `.desktop` entry with the quoted `Exec` and `%f`. |
+| [`788-desktop-registration-uninstall.txt`](788-desktop-registration-uninstall.txt) | #459 | Uninstall removes only the entry written by the script. |
+| [`789-launch-path-files.png`](789-launch-path-files.png) | #459 | Launching `forcecraft-gui <workspace>/src/hello.txt` focuses the Files view, shows `//depot/src/hello.txt` in the address field and selects it in the depot tree; the log lists the synced path. |
+| [`790-launch-path-outside.png`](790-launch-path-outside.png) | #459 | A launch path under `/tmp/opencode` outside the seeded workspace is refused: "the path is outside the workspace root …"; no row or tree selection changes. |
+| [`791-launch-path-missing.png`](791-launch-path-missing.png) | #459 | A missing file inside the workspace is refused with "the path does not exist: …"; the Files view stays on the loaded rows. |
+| [`792-launch-argument-and-protocol-tests.txt`](792-launch-argument-and-protocol-tests.txt) | #459 | Argument parsing, `focus`/`open` protocol round-trip and OS-integration tests, including the outside/missing/unmapped cases. |
+| [`793-gui-test-suite.txt`](793-gui-test-suite.txt) | #459 | Full `cargo test -p forcecraft-gui`: 345 passed. |
+| [`794-gui-check.txt`](794-gui-check.txt) | #459 | `cargo check -p forcecraft-gui` transcript. |
+| [`795-desktop-registration-dry-run.txt`](795-desktop-registration-dry-run.txt) | #459 | Dry-run and real install in a temporary directory: quoted `Exec`, `%f`, `MimeType=text/plain;text/x-rust;`, `--default` plan and uninstall. |
+| [`796-desktop-registration-tests.txt`](796-desktop-registration-tests.txt) | #459 | `scripts/tests/test-install-gui-desktop.sh`: 14 passed (dry run, entry content, invalid MIME, missing binary, uninstall). |
+| [`797-script-syntax-and-prose.txt`](797-script-syntax-and-prose.txt) | #459 | `bash -n` on the changed scripts, the original-prose check and the existing screenshot-driver suite. |
+| [`798-evidence-index-check.txt`](798-evidence-index-check.txt) | #459 | Evidence-index transcript for the numbered set 1–798. |
+
+Residual: the release tarball still carries only the server installer, so a
+package hook that runs the desktop registration script is `[PENDING]`. Windows
+has no listener or association fragment and remains build groundwork only;
+macOS remains unsupported. The live frames use a disposable loopback server and
+the X11 backend on one display scale.

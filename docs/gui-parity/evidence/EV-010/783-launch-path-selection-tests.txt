@@ -1,0 +1,27 @@
+# Launch path selection tests
+
+## cargo test -p forcecraft-gui launch_path_selects
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running unittests src/main.rs (target/debug/build/forcecraft-gui/fec93f476ff7d3cf/out/forcecraft_gui-fec93f476ff7d3cf)
+
+running 1 test
+test os_integration_tests::launch_path_selects_a_workspace_file_and_rejects_outside_missing_or_unmapped ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 344 filtered out; finished in 0.01s
+
+
+## cargo test -p forcecraft-gui os_integration_tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running unittests src/main.rs (target/debug/build/forcecraft-gui/fec93f476ff7d3cf/out/forcecraft_gui-fec93f476ff7d3cf)
+
+running 7 tests
+test os_integration_tests::launch_arguments_skip_options_and_accept_a_literal_path ... ok
+test os_integration_tests::instance_socket_delivers_focus_and_reports_a_stale_socket ... ok
+test os_integration_tests::single_instance_note_describes_the_implemented_focus_reuse ... ok
+test os_integration_tests::instance_protocol_keeps_focus_and_carries_one_path ... ok
+test os_integration_tests::depot_open_uses_the_have_listing_before_a_client_spec_loads ... ok
+test os_integration_tests::file_row_context_menu_resolves_open_with_from_the_depot_slot ... ok
+test os_integration_tests::launch_path_selects_a_workspace_file_and_rejects_outside_missing_or_unmapped ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 338 filtered out; finished in 0.05s
+

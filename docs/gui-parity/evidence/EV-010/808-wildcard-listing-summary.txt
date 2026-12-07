@@ -32,7 +32,10 @@ Tests and checks
 - `scripts/check-evidence-index.sh`: record 807.
 
 Commit: 9af9566c7d7c390c45ccc9759b2523bc4fd652ca (code); the evidence and
-benchmark-document commit follows it. Measured after binary hash:
+benchmark-document commit follows it. Issue #459 took the 779–798 evidence
+range in the mainline after this run, so the wildcard records were renumbered
+from 779–788 to 799–808 on the merge; the measurements and binary hashes above
+are unchanged. Measured after binary hash:
 cbf2aa28cba99be0f8f0f3b99056c00ad1b07c59b152d6744413cf9ae8457a17.
 
 Residual
