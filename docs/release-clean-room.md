@@ -42,8 +42,9 @@ later.
 - [ ] No vendor icon, logo, screenshot, theme, cursor, translation or other
       visual asset is present.
 - [ ] Generated images have their editable source next to them where practical.
-- [ ] The matching Corresponding Source is available at the release version and
-      the release notes link to it. The project is AGPL-3.0-only; see
+- [ ] The matching Corresponding Source is published at the release version as
+      `forcecraft-<version>-source.tar.gz` and the release notes link to it and
+      to the released commit. The project is AGPL-3.0-only; see
       `docs/licensing.md` for the distribution and network-service obligations.
 - [ ] Third-party dependency licences are compatible with the project licence.
       Run the repeatable audit against the locked graph:
@@ -61,6 +62,11 @@ later.
       crate distributions.
 - [ ] The tarball also carries the third-party index as `THIRD-PARTY.md` (the
       release copy of `docs/third-party.md`).
+- [ ] The tarball carries the generated `THIRD-PARTY-LICENSES.txt`: the
+      deterministic index of resolved registry packages and the full licence
+      texts. It is generated from the locked graph with
+      `scripts/generate-third-party-notices.py`, verified with `--check`, and
+      published beside the tarball as well.
 
 ## 4. Build and package contents
 
@@ -87,13 +93,21 @@ later.
       ├── LICENSE                    project licence text
       ├── ASSETS.md
       ├── THIRD-PARTY.md             release copy of docs/third-party.md
-      └── THIRD-PARTY-NOTICES.md     MPL-2.0 and embedded-font notices
+      ├── THIRD-PARTY-NOTICES.md     MPL-2.0 and embedded-font notices
+      └── THIRD-PARTY-LICENSES.txt   generated dependency licence texts
       ```
 
       `scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz` verifies
       every required entry, the key notice content and the absence of
       non-release paths. The packaging job runs it before the archive is
       uploaded.
+- [ ] The matching source drop is built from the same commit with
+      `git archive --format=tar.gz --prefix=forcecraft-<version>/ HEAD` and is
+      published beside the binary tarball. It contains the tracked tree —
+      `LICENSE`, `NOTICE`, `Cargo.toml`, `Cargo.lock`, `Server/`, `Client/`,
+      `Gui/` and `docs/` — and no `target/`, `.git/` or untracked local file.
+      `scripts/check-source-archive.sh forcecraft-<version>-source.tar.gz`
+      verifies the layout, and the packaging job runs it before upload.
 - [ ] The archive contains no `.desktop` file, MIME definition, icon theme
       entry, registry fragment or association hook: the desktop client takes no
       launch path arguments, so OS file associations are not registered. See
@@ -113,9 +127,10 @@ later.
 
 ## 5. Checksums and optional signing
 
-Every published tarball ships beside a SHA-256 checksum file. The packaging job
-writes both in the same directory and the release publishes both, so the file
-name in the checksum line matches the name the download saves.
+Every published archive — the binary tarball and the source drop — ships beside
+a SHA-256 checksum file. The packaging job writes each pair in the same
+directory and the release publishes both, so the file name in the checksum line
+matches the name the download saves.
 
 ### 5a. Naming
 
@@ -123,26 +138,33 @@ name in the checksum line matches the name the download saves.
 |---|---|
 | Portable tarball | `forcecraft-linux-x86_64.tar.gz` |
 | SHA-256 checksum | `forcecraft-linux-x86_64.tar.gz.sha256` |
+| Source archive | `forcecraft-<version>-source.tar.gz` |
+| Source SHA-256 checksum | `forcecraft-<version>-source.tar.gz.sha256` |
 | CycloneDX SBOM | `forcecraft-sbom.cdx.json` |
-| Optional detached signature | `forcecraft-linux-x86_64.tar.gz.sha256.asc` |
+| Generated licence texts | `THIRD-PARTY-LICENSES.txt` |
+| Optional detached signatures | `forcecraft-linux-x86_64.tar.gz.sha256.asc`, `forcecraft-<version>-source.tar.gz.sha256.asc` |
 
-The checksum file is a standard `sha256sum` line: digest, two spaces and the
+Each checksum file is a standard `sha256sum` line: digest, two spaces and the
 archive name. `sha256sum -c` accepts it with no extra options. The optional
-signature is detached and covers the checksum file, so one signature protects
-both the digest and the archive name.
+signatures are detached and cover the checksum files, so one signature protects
+both the digest and the archive name for each archive.
 
 ### 5b. Verification
 
-Download the archive and the checksum into the same directory, then run:
+Download each archive and its checksum into the same directory, then run:
 
     sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+    sha256sum -c forcecraft-<version>-source.tar.gz.sha256
 
-The command prints `forcecraft-linux-x86_64.tar.gz: OK`. Any other result means
-the download is incomplete or altered; delete it and fetch it again before
-unpacking. When a signature is published, check it too:
+The commands print `forcecraft-linux-x86_64.tar.gz: OK` and
+`forcecraft-<version>-source.tar.gz: OK`. Any other result means the download is
+incomplete or altered; delete it and fetch it again before unpacking. When a
+signature is published, check it too:
 
     gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc \
       forcecraft-linux-x86_64.tar.gz.sha256
+    gpg --verify forcecraft-<version>-source.tar.gz.sha256.asc \
+      forcecraft-<version>-source.tar.gz.sha256
 
 A good signature only proves that the key which made it signed the checksum.
 Compare the signing key fingerprint with the value published in the release
@@ -172,9 +194,10 @@ Enabling it is a deliberate repository setting, not a per-release step:
    `FORCECRAFT_SIGNING_KEY`. Do not paste it into an issue, commit, workflow
    file or release note.
 4. The release job imports the key into the ephemeral runner keyring, signs
-   `forcecraft-linux-x86_64.tar.gz.sha256`, verifies the signature locally and
-   publishes the `.asc` beside the other assets. The keyring and the secret are
-   discarded with the runner.
+   both `forcecraft-linux-x86_64.tar.gz.sha256` and
+   `forcecraft-<version>-source.tar.gz.sha256`, verifies each signature locally
+   and publishes the `.asc` files beside the other assets. The keyring and the
+   secret are discarded with the runner.
 
 Key handling rules:
 
@@ -201,6 +224,7 @@ Run the scanner on every binary that ships:
       target/release/forcecraft \
       target/release/forcecraft-proxy \
       target/release/forcecraft-broker \
+      target/release/fcc \
       target/release/forcecraft-gui
 
 With no paths it scans the default release binaries that exist under
@@ -243,8 +267,10 @@ Record the release version, commit, reviewer, date and any accepted exception:
 | Asset review | |
 | Binary scan | |
 | Tarball inspection | |
+| Third-party licence texts | |
+| Source archive | |
 | SBOM | |
-| Checksum | |
+| Checksum (binary and source) | |
 | Signature (optional) | none / `.asc` from fingerprint |
 | Signing key fingerprint | |
 
@@ -260,6 +286,10 @@ Record the release version, commit, reviewer, date and any accepted exception:
 - `scripts/audit-third-party.sh` — locked dependency licence audit.
 - `scripts/check-release-tarball.sh` — required file, notice and path inspection
   for a packaged release tarball.
+- `scripts/check-source-archive.sh` — required tree and forbidden-path
+  inspection for the AGPL source archive.
+- `scripts/generate-third-party-notices.py` — deterministic dependency index and
+  licence texts from the locked graph.
 - `scripts/generate-sbom.sh` — deterministic CycloneDX SBOM from the locked
   graph.
 - `scripts/scan-release-strings.sh` — shipped-binary marker scan.

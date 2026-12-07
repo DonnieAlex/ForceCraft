@@ -113,7 +113,11 @@ done
 check_content() {
     local name=$1 pattern=$2
     has_entry "$name" || return 0
-    if ! tar -xOzf "$archive" "${raw_by_name[$name]}" 2>/dev/null | grep -q -- "$pattern"; then
+    # Read the whole member instead of using grep -q: grep would exit on the
+    # first match, tar would take SIGPIPE, and pipefail would report a false
+    # failure on a large notice file.
+    if ! tar -xOzf "$archive" "${raw_by_name[$name]}" 2>/dev/null \
+        | grep -E -- "$pattern" >/dev/null; then
         problems+=("$name does not contain: $pattern")
     fi
 }
