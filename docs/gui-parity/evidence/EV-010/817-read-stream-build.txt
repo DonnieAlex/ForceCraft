@@ -1,0 +1,31 @@
+Release build and binary identifiers — issue #453
+2026-12-07
+
+Before binary
+-------------
+Worktree /tmp/opencode/fc453-before at detached mainline 54b3578 (the branch
+base). Built with:
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo build --release -p forcecraft --bin forcecraft
+
+sha256 cbf2aa28cba99be0f8f0f3b99056c00ad1b07c59b152d6744413cf9ae8457a17
+
+This is the same server binary hash recorded for the #452 listing run, so the
+before measurements use the established mainline binary.
+
+After binary
+------------
+Worktree /home/alessio/OpenCodeProjects/p4d/fc-wt-453 at code commit
+8dffa2528a85707314559c15aa02a59889824f55, built with the same command.
+
+sha256 5719221fa4195e655bf3e6828fb20f5b289350bef0bb986a209aa4cae461ea80
+
+Client
+------
+Clean-room client used by every measurement:
+
+sha256 f919ee9501b8d1a273ed9226f63a43b9d78d1e684bbb352c2fbcb4466265635f
+
+The release build finished in 2m07s on this host. No build flag other than the
+release profile was changed.

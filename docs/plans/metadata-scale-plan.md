@@ -173,10 +173,19 @@ exactly. See
 [`../gui-parity/evidence/EV-010/778-lazy-small-bodies.txt`](../gui-parity/evidence/EV-010/778-lazy-small-bodies.txt)
 and the [small-body benchmark](../load-benchmarks.md#small-body-startup--1000000-files-2026-12-07-issue-451).
 
+Unbounded `print`, `grep` and `sizes` were re-measured at 1M rows (issue #453).
+The store-backed result working set fell from 2,118.1 MiB to 10.4 MiB for
+print, 2,118.0 MiB to 10.7 MiB for grep, 2,117.8 MiB to 9.3 MiB for sizes and
+2,118.3 MiB to 8.9 MiB for the summary form, with byte-identical output. See
+[`../gui-parity/evidence/EV-010/818-read-stream-summary.txt`](../gui-parity/evidence/EV-010/818-read-stream-summary.txt)
+and the [streaming read benchmark](../load-benchmarks.md#streaming-print-grep-and-sizes--1000001-files-2026-12-07-issue-453).
+
 Known follow-ups after M7:
 
-- wildcard, bare-basename, `//...`, unbounded `print`/`grep`/`sizes` and the
-  first mutating command still materialize the whole map once;
+- wildcard, bare-basename and `//...` listings are store-backed as of #452;
+  unbounded `print`, `grep` and `sizes` stream as of #453, but `fstat` still
+  materializes its match set for wildcard and bare-basename inputs and the
+  first mutating command still materializes the whole map once;
 - string interning was left out of M1;
 - unsupported-query fallback is the next memory target.
 

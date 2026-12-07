@@ -1,0 +1,35 @@
+Focused read-memory tests — issue #453
+2026-12-07, code commit 8dffa2528a85707314559c15aa02a59889824f55
+
+Command
+-------
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft metadata_read_tests
+
+Result
+------
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 299 filtered out;
+finished in 0.29s
+
+The three new tests are:
+
+- large_print_grep_and_sizes_keep_the_deferred_map_empty
+  A 800-row deferred store is exercised by a full sizes listing, a wildcard
+  grep, a full print, and a wildcard explicit-revision print. Every command
+  returns the expected row count, and after each one the state file map is
+  still empty and files_loaded is still false. This is the regression guard
+  against reintroducing the snapshot fallback for a large result.
+
+- interrupted_response_stops_streaming_commands
+  A writer returns BrokenPipe after 16 bytes. send_sizes, send_grep and
+  send_print each return the error instead of swallowing it, restarting the
+  scan or panicking. This covers the failure path for an interrupted response.
+
+- streamed_print_grep_and_sizes_match_snapshot_output
+  Sends the same filespecs through the snapshot and store paths and compares
+  the complete encoded byte streams. Cases include a full prefix, a wildcard,
+  a bare basename, a head print, an explicit revision, `-a`, a subdirectory
+  prefix and a read-denied path. The two paths are byte-identical.
+
+The existing read tests (store lookups, access filtering, listing parity,
+missing-store fallback and lazy-history print) also pass unchanged.

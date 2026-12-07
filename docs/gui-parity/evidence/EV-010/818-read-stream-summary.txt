@@ -1,0 +1,47 @@
+Streaming read-memory summary — issue #453
+2026-12-07, code 8dffa2528a85707314559c15aa02a59889824f55, base 54b3578
+
+print, grep and sizes now stream one metadata head record at a time from the
+store. Histories are read per depot only for `-a` or an explicit `#rev`, and
+wildcard and bare-basename filespecs use the ordered scan added in #452 instead
+of loading the deferred whole file map. Ordering, access filtering, permission
+placement, exit messages and the resume negotiation are unchanged.
+
+1,000,001-row measurement (store+lazy)
+
+| Command | Before VmHWM | After VmHWM | Before ms | After ms | Lines |
+|---|---:|---:|---:|---:|---:|
+| print //depot/... | 2,118.1 MiB | 10.4 MiB | 12,302 | 9,914 | 2,000,002 |
+| grep -e forcecraft //depot/... | 2,118.0 MiB | 10.7 MiB | 7,003 | 4,513 | 1,000,001 |
+| sizes //depot/... | 2,117.8 MiB | 9.3 MiB | 6,018 | 4,037 | 1,000,001 |
+| sizes -s //depot/... | 2,118.3 MiB | 8.9 MiB | 4,500 | 1,352 | 1 |
+
+Wildcard and bare-basename shapes fell from 1,330.6-1,348.2 MiB before to
+9.1-10.5 MiB after; the five shapes and their byte counts are in record 813.
+Before and after output was byte-identical for every measured command, with the
+output SHA-256 values in record 812. The focused snapshot-versus-store test
+also compares complete encoded frames.
+
+Tests and checks
+----------------
+- cargo test -p forcecraft: 210 library tests and 316 server binary tests
+  passed; no failures or ignored tests.
+- cargo test -p forcecraft --bin forcecraft: 316 passed.
+- cargo check -p forcecraft: clean.
+- scripts/check-original-prose.sh: ok.
+- git diff --check: clean.
+- scripts/check-evidence-index.sh: contiguous 1-818 after this record.
+
+Residual
+--------
+- `fstat` still collects its matching records for wildcard and bare-basename
+  inputs; it was outside this issue's command set. Targeted exact and prefix
+  fstat lookups remain store-backed.
+- print performs two ordered scans when it must report denied paths before
+  content; memory stays bounded, but the second scan is duplicate index work.
+- Label print keeps its bounded label resolver and per-path fallback.
+- The default flag-off path intentionally keeps the whole-map snapshot.
+- A text print still loads one selected text body at a time; that per-record
+  exception is the documented print behaviour, not a whole-result buffer.
+- The run used a synthetic single-host 1M-row store with no per-row body bytes
+  and loopback clients. Times are single runs; the memory bound is the claim.

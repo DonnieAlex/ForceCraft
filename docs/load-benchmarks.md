@@ -398,9 +398,56 @@ target/release/fcc files file500000.bin
 target/release/fcc files -m 1000 '//depot/dir42/*.bin'
 ```
 
-Residual: `fstat`, `sizes`, `grep` and unbounded `print` still collect their
-match sets and keep the snapshot fallback for wildcard and bare-basename
-inputs; store+lazy remains opt-in; this is a synthetic single-host store.
+Residual: `fstat` still collects its match set for wildcard and bare-basename
+inputs; store+lazy remains opt-in; this is a synthetic single-host store. The
+print/grep/sizes follow-up is measured below.
+
+## Streaming print, grep and sizes — 1,000,001 files (2026-12-07, issue #453)
+
+The store-backed `print`, `grep` and `sizes` handlers now decode one head
+record at a time. A head print rebuilds its single revision from the head
+fields, `-a` and an explicit `#rev` fetch one depot's history at a time, and
+wildcard and bare-basename filespecs use the ordered store scan from #452.
+`grep` loads one candidate body at a time; `sizes -s` accumulates only a count
+and byte total. The snapshot path remains for a missing or unreadable store.
+
+The kept 1,000,001-row root from the #452 run was used with
+`FORCECRAFT_METADATA_STORE=1` and `FORCECRAFT_METADATA_LAZY_REVISIONS=1`. Each
+command started a fresh server, waited for `fcc info`, ran one client command
+and recorded `VmHWM` from `/proc/<pid>/status`. Output was redirected to a
+file. The before binary was the branch base 54b3578 (hash
+`cbf2aa28...`); the after binary was the issue branch at code
+`8dffa252...` (hash `5719221f...`).
+
+| Command | Before HWM | After HWM | Before ms | After ms | Lines |
+|---|---:|---:|---:|---:|---:|
+| `print //depot/...` | 2,118.1 MiB | 10.4 MiB | 12,302 | 9,914 | 2,000,002 |
+| `grep -e forcecraft //depot/...` | 2,118.0 MiB | 10.7 MiB | 7,003 | 4,513 | 1,000,001 |
+| `sizes //depot/...` | 2,117.8 MiB | 9.3 MiB | 6,018 | 4,037 | 1,000,001 |
+| `sizes -s //depot/...` | 2,118.3 MiB | 8.9 MiB | 4,500 | 1,352 | 1 |
+
+Wildcard and bare-basename shapes also dropped from 1,330.6-1,348.2 MiB to
+9.1-10.5 MiB:
+
+| Shape | Before HWM | After HWM | Before ms | After ms | Lines |
+|---|---:|---:|---:|---:|---:|
+| `print //depot/dir42/*.bin` | 1,348.2 MiB | 10.5 MiB | 2,837 | 128 | 20,000 |
+| `grep -e forcecraft //depot/dir42/*.bin` | 1,340.5 MiB | 10.3 MiB | 2,779 | 69 | 10,000 |
+| `sizes //depot/dir42/*.bin` | 1,340.4 MiB | 9.1 MiB | 2,797 | 70 | 10,000 |
+| `sizes file500000.bin` | 1,330.6 MiB | 9.8 MiB | 2,876 | 1,056 | 1 |
+| `print file500000.bin` | 1,330.6 MiB | 10.0 MiB | 2,821 | 2,103 | 2 |
+
+Before and after output was byte-identical for all nine commands; the output
+SHA-256 values and line counts are in EV-010
+[`812`](gui-parity/evidence/EV-010/812-read-stream-1m-parity.txt) and
+[`813`](gui-parity/evidence/EV-010/813-read-stream-wildcard-bare.txt). The full
+record is
+[`818`](gui-parity/evidence/EV-010/818-read-stream-summary.txt).
+
+Residual: `fstat` still collects its match set for wildcard and bare-basename
+inputs; print pays a second ordered scan when it must report denied paths
+before content; labels keep their bounded resolver; store+lazy remains opt-in;
+the measurement is a synthetic single-host store without per-row bodies.
 
 ## Group-commit write path (2026-11-29, metadata flags off, commit `93b2188`)
 

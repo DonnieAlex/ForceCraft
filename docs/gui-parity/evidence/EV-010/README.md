@@ -5,13 +5,14 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 808 numbered records, contiguous 1–808, and every
+Index status (2026-12-07): 818 numbered records, contiguous 1–818, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
 the lazy small-body record 778; issue #459 adds the launch-path records
-779–798; issue #452 adds the wildcard listing records 799–808. Issue #164
+779–798; issue #452 adds the wildcard listing records 799–808; issue #453 adds
+the streaming read-memory records 809–818. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2211,6 +2212,36 @@ Residual: `fstat`, `sizes`, `grep` and unbounded `print` still keep the
 snapshot fallback for wildcard and bare-basename inputs; store+lazy remains
 opt-in; the measurement is a synthetic single-host 1M-row store without
 per-row bodies.
+
+## Streaming print, grep and sizes (issue #453, 2026-12-07)
+
+The store-backed `print`, `grep` and `sizes` commands now decode one head
+record at a time instead of collecting their match set. Histories are fetched
+per depot only for `-a` or an explicit `#rev`, and wildcard and bare-basename
+filespecs use the ordered store scan from #452 instead of loading the deferred
+whole file map. At 1,000,001 rows the server high-water mark for an unbounded
+`print //depot/...` fell from 2,118.1 MiB to 10.4 MiB, `grep` from 2,118.0 MiB
+to 10.7 MiB, `sizes` from 2,117.8 MiB to 9.3 MiB and `sizes -s` from 2,118.3
+MiB to 8.9 MiB. Output was byte-identical before and after, and wildcard and
+bare-basename shapes fell from about 1.33-1.35 GiB to 9.1-10.5 MiB.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`809-read-stream-design.txt`](809-read-stream-design.txt) | #453 | The single-record cursor, per-depot history reads, two-pass print ordering, failure propagation and remaining fallback rules. |
+| [`810-read-stream-1m-before.txt`](810-read-stream-1m-before.txt) | #453 | 1M-row seed method and the before table: print/grep/sizes/sizes -s each reached about 2,118 MiB VmHWM. |
+| [`811-read-stream-1m-after.txt`](811-read-stream-1m-after.txt) | #453 | The same commands after the change: 8.9-10.7 MiB VmHWM and the before/after deltas. |
+| [`812-read-stream-1m-parity.txt`](812-read-stream-1m-parity.txt) | #453 | Byte-identical output SHA-256 values and the snapshot-versus-store frame-parity test scope. |
+| [`813-read-stream-wildcard-bare.txt`](813-read-stream-wildcard-bare.txt) | #453 | Wildcard and bare-basename print/grep/sizes: 1.33-1.35 GiB before, 9.1-10.5 MiB after, byte-identical output. |
+| [`814-read-stream-tests.txt`](814-read-stream-tests.txt) | #453 | Focused metadata read tests, including the large deferred-result test and the interrupted-response test. |
+| [`815-read-stream-bin-tests.txt`](815-read-stream-bin-tests.txt) | #453 | Full `cargo test -p forcecraft` and `--bin forcecraft` transcripts: 210 library and 316 binary tests passed. |
+| [`816-read-stream-checks.txt`](816-read-stream-checks.txt) | #453 | `cargo check`, original-prose, diff and evidence-index check results. |
+| [`817-read-stream-build.txt`](817-read-stream-build.txt) | #453 | Base and branch release builds, source commits and server/client binary hashes. |
+| [`818-read-stream-summary.txt`](818-read-stream-summary.txt) | #453 | Consolidated before/after table, test counts and residual limits. |
+
+Residual: `fstat` still collects its match set for wildcard and bare-basename
+inputs; print pays a second index scan when it must report denied paths before
+content; labels keep their bounded resolver; store+lazy remains opt-in; the
+measurement is a synthetic single-host 1M-row store without per-row bodies.
 
 ## Launch-path intake and Linux desktop registration (issue #459, 2026-12-07)
 

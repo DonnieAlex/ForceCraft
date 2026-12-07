@@ -1,0 +1,20 @@
+Byte-identical output for the streamed commands — issue #453
+2026-12-07, base 54b3578 and code 8dffa2528a85707314559c15aa02a59889824f55
+
+The before and after runs in records 810 and 811 wrote their client output to
+separate files. `cmp -s` reported no difference for every pair, and the SHA-256
+digests are identical:
+
+| Command | SHA-256 of output | Lines |
+|---|---|---:|
+| print //depot/... | fa5c60a234d526f9f1991ef8459d471fdb00684ee1cfb5cfad7d619c7c3d7e5c | 2,000,002 |
+| grep -e forcecraft //depot/... | 7e8964936ee75c856578d21664db2236d01f4082591b20b511810f6e546801a3 | 1,000,001 |
+| sizes //depot/... | 6d062891c9034ec8b5b59a802025a5d4504db954a716b6f86d44fe87a380c82f | 1,000,001 |
+| sizes -s //depot/... | b952fb3f66c3dea1021eed3793bf90650ba1d71b835e53696241415b8019107f | 1 |
+
+A focused parity test also compares the snapshot and store paths directly for
+print, grep and sizes. It covers `//depot/...`, a wildcard, a bare basename,
+read-denied paths, a head print, an explicit `#rev` print, `-a`, and a
+subdirectory prefix. The test compares the complete encoded frames, so message
+order, permission placement and release frames must match, not only the text.
+See record 814 for the test name and transcript.

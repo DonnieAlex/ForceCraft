@@ -1,0 +1,34 @@
+Large print, grep and sizes before the change — issue #453
+2026-12-07, base commit 54b3578, server binary sha256
+cbf2aa28cba99be0f8f0f3b99056c00ad1b07c59b152d6744413cf9ae8457a17
+
+Seed
+----
+scripts/acceptance-1m.sh --files 1000000 created one real submitted seed file
+and 1,000,000 synthetic rows cloned from it. The kept root held 1,000,001 file
+rows and 1,000,001 revision rows in metadata.db with no per-row body bytes.
+Each command below started a fresh server on that root with
+
+  FORCECRAFT_METADATA_STORE=1
+  FORCECRAFT_METADATA_LAZY_REVISIONS=1
+
+and ran one clean-room client command. VmHWM was read from
+/proc/<server-pid>/status after the command. Output was redirected to a file so
+the server measurement does not include terminal buffering.
+
+The before binary is the branch base, which is the same server binary hash
+recorded for the #452 listing run. All commands exited 0.
+
+Results
+-------
+| Command | ms | Output lines | Output bytes | Server VmHWM |
+|---|---:|---:|---:|---:|
+| print //depot/... | 12,302 | 2,000,002 | 79,788,958 | 2,118.1 MiB |
+| grep -e forcecraft //depot/... | 7,003 | 1,000,001 | 57,788,936 | 2,118.0 MiB |
+| sizes //depot/... | 6,018 | 1,000,001 | 40,788,919 | 2,117.8 MiB |
+| sizes -s //depot/... | 4,500 | 1 | 42 | 2,118.3 MiB |
+
+The unbounded print path built a vector of every selected record, and grep and
+sizes did the same through the store lookup. The summary form materialized the
+same list only to sum it. The server therefore held roughly the whole 1M-row
+metadata set before writing its first result frame.
