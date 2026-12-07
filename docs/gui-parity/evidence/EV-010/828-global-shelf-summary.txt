@@ -1,0 +1,43 @@
+Global shelf promotion — summary (issue #455)
+Recorded 2026-12-07 on branch issue/455-global-shelf.
+
+SOURCE MAP
+- Server/src/main.rs: ChangeRecord.global with serde default; shelf_visible_to;
+  user-shelve -g/--global branch and delete reset; user-unshelve visibility
+  check; changes -s shelved visibility filter.
+- Server/src/metadata.rs: fallback change constructor and test fixture carry the
+  defaulted field.
+- Client/src/main.rs: shelve help documents the extension; command mapping
+  remains shelve -> user-shelve.
+- Gui/src/main.rs: GlobalShelfConfirm, ShelfStage::Promoting, Job::PromoteShelf,
+  confirmation dialog, owner/extension explanation, refusal retention, success
+  status, and an unpinned shelf listing query so global rows arrive.
+
+SEMANTICS
+- Promotion requires the shelf owner or a super user.
+- A global shelf is visible to and unshelvable by a user who may read every
+  shelved depot file. One unreadable file keeps the whole shelf hidden.
+- Replacement and deletion remain owner/super-only.
+- Older records deserialize as private; the flag survives SQLite/metadata
+  restart; deleting the shelf clears the flag.
+- This is a ForceCraft extension. No reference-client parity is claimed for the
+  flag, dialog text or messages.
+
+VERIFIED COUNTS
+- Server focused shelf filter: 4 passed (820).
+- Server serde/default: 1 passed; server bin suite: 318 passed (821).
+- Client: 103 library + 25 binary tests passed (822).
+- GUI: 14 shelf tests; 348 full suite (823, 824).
+- Live: private refusal then global list/unshelve as a second user; restart
+  persistence; non-owner promote/delete refused (825, 826).
+
+RESIDUAL
+- The Pending table has no per-row global badge.
+- A non-owner's shelf row may not enumerate files; unshelve restores all files
+  and the dialog says so.
+- Per-file shelf subsets and stream-spec shelving remain unsupported.
+- No live GUI frame for the modal: the screenshot driver captures settled views
+  and does not drive menu interaction. Unit tests cover confirmation, refusal
+  and success.
+
+Head commit: see the issue/455-global-shelf git log and the PR READY report.

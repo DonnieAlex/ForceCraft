@@ -2284,3 +2284,36 @@ package hook that runs the desktop registration script is `[PENDING]`. Windows
 has no listener or association fragment and remains build groundwork only;
 macOS remains unsupported. The live frames use a disposable loopback server and
 the X11 backend on one display scale.
+
+## Global shelf promotion (issue #455, 2026-12-07)
+
+Private shelves keep their owner-only behavior. The ForceCraft extension
+`shelve -c CHANGE -g` (or `--global`) marks an existing shelf global; the server
+then lists and unshelves it for other users who may read every shelved file,
+while replacement and deletion stay owner/super-only. The GUI confirmation says
+that this is a ForceCraft extension and does not claim reference-client parity.
+The flag is a serde-defaulted field on the change record, so older stores load
+as private and the flag survives restart. The live runs used a disposable
+loopback server and two local users; source and test transcripts used a private
+target directory to avoid a shared-cache stale binary from a concurrent
+worktree.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`819-global-shelf-design.txt`](819-global-shelf-design.txt) | #455 | Supported semantics, command surface, owner/super and read-access rules, persistence, GUI behavior and residual limits; explicitly states that this is not verified vendor parity. |
+| [`820-global-shelf-server-tests.txt`](820-global-shelf-server-tests.txt) | #455 | Focused `cargo test -p forcecraft shelf`: promotion, unauthorized promotion, second-user global unshelve and private-shelf denial pass. |
+| [`821-global-shelf-serde-and-bin-tests.txt`](821-global-shelf-serde-and-bin-tests.txt) | #455 | Older change JSON without `global` deserializes as private; full server bin suite, 318 passed. |
+| [`822-global-shelf-client-tests.txt`](822-global-shelf-client-tests.txt) | #455 | Client suite passes (103 + 25) and `fcc help shelve` documents `-g`/`--global` and the extension status. |
+| [`823-global-shelf-gui-tests.txt`](823-global-shelf-gui-tests.txt) | #455 | Confirmation, success status, refusal retention and the un-pinned shelf query; 14 shelf tests pass. |
+| [`824-global-shelf-gui-full.txt`](824-global-shelf-gui-full.txt) | #455 | Full GUI suite, 348 passed. |
+| [`825-global-shelf-live-private-and-promotion.txt`](825-global-shelf-live-private-and-promotion.txt) | #455 | Bob sees no private shelf and is refused; after alice promotes, bob lists it, unshelves it and receives the `two` content; bob is not the first-request bootstrap super user. |
+| [`826-global-shelf-live-restart-and-refusal.txt`](826-global-shelf-live-restart-and-refusal.txt) | #455 | After a server restart the global shelf is still listed for bob; bob cannot re-promote or delete it; alice's delete removes it from bob's listing. |
+| [`827-global-shelf-checks.txt`](827-global-shelf-checks.txt) | #455 | `cargo check`, original-prose check, evidence-index check and `git diff --check` transcripts. |
+| [`828-global-shelf-summary.txt`](828-global-shelf-summary.txt) | #455 | Source map, test counts, commit identifiers, promotion semantics and residuals. |
+
+Residual: the Pending table has no per-row global badge; a non-owner shelf row
+may not enumerate its files because `changes -s shelved` reports the changelist
+rather than its contents; per-file shelf subsets and stream-spec shelving remain
+unsupported. No GUI frame was captured for the confirmation because the
+screenshot driver captures settled views and does not drive menu interaction;
+the dialog state and refusal/success paths are covered by unit tests.

@@ -1409,6 +1409,7 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
                     status: String::new(),
                     shelved: Vec::new(),
                     unsubmitted: false,
+                    global: false,
                 }
             } else {
                 serde_json::from_str(&body).map_err(io_err)?
@@ -2545,6 +2546,7 @@ mod tests {
                 content_digest: "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE".to_string(),
             }],
             unsubmitted: false,
+            global: false,
         }
     }
 

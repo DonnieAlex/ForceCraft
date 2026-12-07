@@ -1,0 +1,428 @@
+Global shelf serde/default and full server bin tests
+Recorded: 2026-12-07
+Branch: issue/455-global-shelf
+
+Command: CARGO_TARGET_DIR=/tmp/opencode/fc-455-target cargo test -p forcecraft change_record_without_a_global_field
+
+warning: unused import: `Write`
+   --> Server/src/auditship.rs:726:45
+    |
+726 |     use std::io::{BufRead, BufReader, Read, Write};
+    |                                             ^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `forcecraft` (lib test) generated 1 warning (run `cargo fix --lib -p forcecraft --tests` to apply 1 suggestion)
+warning: variable does not need to be mutable
+     --> Server/src/main.rs:25764:18
+      |
+25764 |             let (mut spool, offset) =
+      |                  ----^^^^^
+      |                  |
+      |                  help: remove this `mut`
+      |
+      = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `forcecraft` (bin "forcecraft" test) generated 1 warning (run `cargo fix --bin "forcecraft" -p forcecraft --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running unittests src/lib.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/a820111c4a0a3243/out/forcecraft-a820111c4a0a3243)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 210 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/0e86fd8fe6ba1335/out/forcecraft-0e86fd8fe6ba1335)
+
+running 1 test
+test lazy_write_tests::change_record_without_a_global_field_deserializes_as_private ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 317 filtered out; finished in 0.00s
+
+     Running unittests src/bin/forcecraft-audit-verify.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/e9fe4ff119a58612/out/forcecraft_audit_verify-e9fe4ff119a58612)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/forcecraft-broker.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/3e34afc6a3fa8e0b/out/forcecraft_broker-3e34afc6a3fa8e0b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/forcecraft-proxy.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/e368d90876ee13c2/out/forcecraft_proxy-e368d90876ee13c2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+Command: CARGO_TARGET_DIR=/tmp/opencode/fc-455-target cargo test -p forcecraft --bin forcecraft
+
+warning: variable does not need to be mutable
+     --> Server/src/main.rs:25764:18
+      |
+25764 |             let (mut spool, offset) =
+      |                  ----^^^^^
+      |                  |
+      |                  help: remove this `mut`
+      |
+      = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `forcecraft` (bin "forcecraft" test) generated 1 warning (run `cargo fix --bin "forcecraft" -p forcecraft --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running unittests src/main.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft/0e86fd8fe6ba1335/out/forcecraft-0e86fd8fe6ba1335)
+
+running 318 tests
+test admission_stats_tests::backoff_window_expires_after_the_delay ... ok
+test admission_stats_tests::stats_interval_defaults_to_a_minute_and_can_be_disabled ... ok
+test admission_stats_tests::snapshot_reports_every_admission_reason_and_active_count ... ok
+test admission_stats_tests::login_backoff_counters_report_window_and_reset ... ok
+test content_cache_tests::cache_entry_limit_evicts_oldest_keys ... ok
+test content_cache_tests::cache_evicts_least_recently_used_and_stays_bounded ... ok
+test cert_map_tests::cert_map_reloads_when_only_length_changes ... ok
+test cert_map_tests::cert_map_reloads_when_only_mtime_changes ... ok
+test cert_map_tests::cert_map_bad_reload_keeps_the_last_good_map_and_recovers ... ok
+test content_cache_tests::cache_skips_entries_above_the_entry_cap ... ok
+test download_resume_tests::resume_offset_requires_matching_size_and_digest ... ok
+test download_resume_tests::protocol_reply_advertises_download_resume_only_on_request ... ok
+test launch_action_tests::help_exits_early_with_usage_and_run_writes_nothing ... ok
+test launch_action_tests::help_flags_select_the_help_action ... ok
+test launch_action_tests::version_exits_early_with_the_package_version ... ok
+test launch_action_tests::no_or_unknown_arguments_still_start_the_server ... ok
+test launch_action_tests::version_flags_select_the_version_action ... ok
+test audit_tests::audit_chain_edited_record_reports_its_line ... ok
+test lazy_write_tests::change_record_without_a_global_field_deserializes_as_private ... ok
+test audit_tests::audit_chain_disabled_keeps_the_default_record_schema ... ok
+test cert_map_tests::cert_map_revocation_applies_to_new_connections_only ... ok
+test audit_tests::audit_chain_links_records_and_verifies ... ok
+test audit_tests::audit_chain_reordered_records_report_the_first_bad_link ... ok
+test content_cache_tests::cache_budget_bounds_many_distinct_small_bodies ... ok
+test audit_tests::audit_chain_survives_a_restart ... ok
+test audit_tests::audit_chain_truncated_tail_is_detected_by_the_anchor ... ok
+test audit_tests::audit_log_is_a_regular_private_file_even_when_preexisting_permissive ... ok
+test lazy_write_tests::missing_store_row_reconstructs_one_head_revision_before_a_write ... ok
+test cert_map_tests::cert_map_reloads_and_keeps_the_last_good_entries ... ok
+test audit_tests::denied_noop_and_applied_requests_get_distinct_results ... ok
+test audit_tests::ldap_enabled_does_not_fall_back_to_a_local_password ... ok
+test audit_tests::missing_or_invalid_audit_directory_fails_without_panicking ... ok
+test audit_tests::restart_appends_to_the_current_file_and_keeps_the_sequence ... ok
+test audit_tests::direct_loadstate_record_carries_a_result_and_no_secret ... ok
+test legacy_open_tests::legacy_opens_pick_a_stable_client_and_warn_on_ambiguity ... ok
+test legacy_open_tests::legacy_opens_prefer_the_have_record_over_roots ... ok
+test metadata::tests::cache_byte_limit_skips_oversized_entries ... ok
+test metadata::tests::cache_eviction_evicts_oldest_and_tracks_bytes ... ok
+test metadata::tests::cache_hit_returns_the_cached_value ... ok
+test audit_tests::rotation_drops_numbered_backups_left_by_a_larger_previous_cap ... ok
+test metadata::tests::dirty_map_tracks_mutations_and_clones_clean ... ok
+test metadata::tests::dirty_set_tracks_mutations_and_clones_clean ... ok
+test audit_tests::rotation_keeps_newest_records_current_and_rolls_numbered_backups ... ok
+test audit_tests::rotation_with_zero_backups_truncates_instead_of_keeping_history ... ok
+test metadata::tests::changes_and_opened_roundtrip_updates_and_removes ... ok
+test download_resume_tests::a_client_without_the_capability_gets_the_original_stream ... ok
+test download_resume_tests::a_reference_print_client_gets_the_original_output_stream ... ok
+test download_resume_tests::a_terminal_print_never_negotiates_resume ... ok
+test metadata::tests::lazy_flag_off_keeps_full_histories ... ok
+test download_resume_tests::file_backed_print_resumes_from_the_requested_offset ... ok
+test metadata::tests::flag_on_load_defers_files_and_store_reads_answer ... ok
+test metadata::tests::metadata_flag_values_parse_off_on_and_sample_bounds ... ok
+test metadata::tests::lazy_flag_on_drops_only_clean_single_revision_histories ... ok
+test metadata::tests::metadata_stats_line_reports_cache_gauges_and_counters ... ok
+test metadata::tests::lazy_hydration_returns_the_same_revision_data ... ok
+test metadata::tests::legacy_meta_row_have_maps_migrate_into_table ... ok
+test metadata::tests::legacy_meta_row_specs_migrate_into_generic_rows ... ok
+test metadata::tests::lazy_store_miss_leaves_the_record_safe ... ok
+test download_resume_tests::sync_resumes_from_the_requested_offset ... ok
+test metadata::tests::legacy_meta_row_core_maps_migrate_into_tables ... ok
+test metadata::tests::have_rows_roundtrip_updates_and_remove ... ok
+test metadata::tests::migration_from_existing_state_json_preserves_data ... ok
+test metadata::tests::metadata_roundtrip_updates_and_removes_files ... ok
+test metadata::tests::save_invalidates_cached_records_and_revisions ... ok
+test metadata::tests::removing_one_half_of_a_have_pair_deletes_the_row ... ok
+test metadata::tests::restarted_and_checkpointed_stores_load_on_demand ... ok
+test metadata::tests::specs_maps_and_sets_roundtrip_update_and_remove ... ok
+test metadata::tests::save_writes_only_dirty_spec_rows ... ok
+test metadata::tests::store_shadow_compare_detects_head_and_missing_rows ... ok
+test metadata::tests::quotas_roundtrip_and_keep_db_permissions ... ok
+test metadata::tests::store_reads_files_prefix_history_and_counts ... ok
+test metadata::tests::wal_mode_survives_reopen_and_integrity_is_ok ... ok
+test metadata_read_tests::flag_off_and_missing_store_keep_the_snapshot_path ... ok
+test metadata_read_tests::describe_annotate_and_diff_operands_match_between_store_and_snapshot ... ok
+test metadata::tests::save_writes_only_dirty_have_rows ... ok
+test metadata_read_tests::filelog_and_print_metadata_can_come_from_the_store ... ok
+test metadata_read_tests::grep_store_results_match_snapshot_and_apply_read_access ... ok
+test metadata_read_tests::compact_listing_rows_match_snapshot_for_supported_patterns ... ok
+test metadata_read_tests::store_results_are_ordered_and_filtered_by_access ... ok
+test metadata_read_tests::store_prefix_and_exact_lookups_match_the_state ... ok
+test mfa::tests::base32_roundtrips_a_random_secret ... ok
+test mfa::tests::enrollment_confirms_once_and_sets_the_replay_floor ... ok
+test mfa::tests::records_survive_a_json_roundtrip ... ok
+test metadata_read_tests::flag_on_load_defers_files_and_falls_back_safely ... ok
+test mfa::tests::recovery_codes_work_once_and_are_removed ... ok
+test mfa::tests::totp_matches_the_rfc_6238_sha1_vectors ... ok
+test mfa::tests::replaying_the_same_code_is_rejected ... ok
+test mfa::tests::wrong_and_expired_codes_are_rejected ... ok
+test metadata_read_tests::sizes_dirs_and_where_match_between_store_and_snapshot ... ok
+test metadata_read_tests::large_listing_does_not_retain_or_hydrate_histories ... ok
+test metadata_read_tests::listing_max_stops_the_store_query_early ... ok
+test parity_tests::branch_view_maps_exact_and_wildcard_paths ... ok
+test parity_tests::fstat_have_revision_is_per_client_and_uses_the_stored_revision ... ok
+test parity_tests::fstat_legacy_have_falls_back_to_head_revision ... ok
+test parity_tests::fstat_open_report_attributes_legacy_records_by_root_or_owner ... ok
+test parity_tests::fstat_open_report_separates_our_lock_from_other_clients ... ok
+test parity_tests::fstat_size_and_digest_come_from_head_content ... ok
+test parity_tests::move_arguments_skip_option_values_and_use_the_last_two_paths ... ok
+test parity_tests::view_exclude_removes_a_subtree_from_an_included_tree ... ok
+test parity_tests::view_exclude_wins_ties_and_plain_views_keep_first_match ... ok
+test parity_tests::view_longest_match_reincludes_a_deeper_tree ... ok
+test metadata_read_tests::listing_ordering_access_and_exclude_deleted_are_unchanged ... ok
+test metadata_read_tests::missing_store_and_flag_off_keep_using_the_snapshot ... ok
+test persistence_commit_tests::commit_ticket_reports_only_after_the_sqlite_commit ... ok
+test persistence_commit_tests::failed_commit_reports_an_error_and_warns_before_release ... ok
+test metadata_read_tests::wildcard_and_bare_basename_listings_stream_without_materializing ... ok
+test persistence_commit_tests::group_commit_coalesces_concurrent_tickets_into_one_save ... ok
+test persistence_commit_tests::send_release_commits_before_writing_the_release_frame ... ok
+test persistence_commit_tests::strict_wal_commit_failure_is_surfaced_and_fails_the_command ... ok
+test persistence_commit_tests::strict_wal_commits_dirty_state_before_release_and_counts_it ... ok
+test persistence_commit_tests::strict_wal_off_keeps_the_batched_commit_path ... ok
+test quota_tests::depot_root_parses_valid_and_invalid_paths ... ok
+test quota_tests::quota_for_sizes_applies_the_strictest_file_size_to_every_depot ... ok
+test quota_tests::quota_for_sizes_enforces_overlapping_user_and_depot_bytes ... ok
+test quota_tests::quota_for_sizes_uses_per_depot_limits ... ok
+test quota_tests::quota_for_sizes_zero_rows_are_unlimited ... ok
+test quota_tests::quota_violation_allows_reducing_submits_after_a_limit_drop ... ok
+test quota_tests::quota_violation_allows_under_all_limits ... ok
+test quota_tests::quota_violation_moves_attribution_between_users ... ok
+test quota_tests::quota_violation_rejects_depot_total ... ok
+test quota_tests::quota_violation_rejects_oversized_file ... ok
+test quota_tests::quota_violation_rejects_user_total ... ok
+test quota_tests::submitted_sizes_handles_add_edit_delete_and_missing_spools ... ok
+test read_only_tests::common_reads_do_not_save_state ... ok
+test read_only_tests::read_only_commands_classify_concurrently ... ok
+test read_only_tests::two_read_guards_can_coexist_and_writers_still_exclude ... ok
+test read_only_tests::writes_and_mutations_save_state ... ok
+test persistence_commit_tests::busy_state_lock_defers_the_ticket_then_saves_in_the_background ... ok
+test metadata::tests::save_writes_only_dirty_core_rows ... ok
+test large_blob_replication_tests::replica_pull_fetches_a_multi_gib_blob_and_retries_after_interruption ... ok
+test audit_tests::records_omit_fields_and_keep_only_positional_arguments has been running for over 60 seconds
+test download_resume_tests::stale_offset_wrong_size_and_digest_restart_at_zero has been running for over 60 seconds
+test download_resume_tests::stale_print_offset_wrong_size_and_digest_restart_at_zero has been running for over 60 seconds
+test large_blob_replication_tests::replica_push_installs_a_multi_gib_blob_with_verified_digest has been running for over 60 seconds
+test lazy_write_tests::a_global_shelf_is_visible_and_unshelvable_by_a_second_user has been running for over 60 seconds
+test lazy_write_tests::a_private_shelf_is_hidden_and_unshelvable_only_by_its_owner has been running for over 60 seconds
+test lazy_write_tests::archive_rewrites_the_head_without_dropping_the_history has been running for over 60 seconds
+test lazy_write_tests::integrate_does_not_rewrite_the_source_history_with_lazy_flag_on_and_off has been running for over 60 seconds
+test lazy_write_tests::only_the_owner_or_a_super_user_may_promote_a_shelf has been running for over 60 seconds
+test lazy_write_tests::oversized_upload_rejection_removes_the_spool_part has been running for over 60 seconds
+test lazy_write_tests::promote_marks_a_shelf_global_and_persists_across_restart has been running for over 60 seconds
+test lazy_write_tests::quota_recheck_blocks_commit_after_a_mid_submit_limit_drop has been running for over 60 seconds
+test lazy_write_tests::quota_rejection_precedes_the_submit_ack_and_leaves_no_spool has been running for over 60 seconds
+test lazy_write_tests::resolve_keeps_the_head_history_with_lazy_flag_on_and_off has been running for over 60 seconds
+test lazy_write_tests::resubmit_appends_without_duplicates_with_lazy_flag_on_and_off has been running for over 60 seconds
+test lazy_write_tests::revert_keeps_the_head_history_with_lazy_flag_on_and_off has been running for over 60 seconds
+test lazy_write_tests::shelve_preserves_the_head_history_with_lazy_flag_on_and_off has been running for over 60 seconds
+test lazy_write_tests::submit_appends_one_revision_with_lazy_flag_on_and_off has been running for over 60 seconds
+test lazy_write_tests::undo_keeps_one_revision_with_lazy_flag_on_and_off has been running for over 60 seconds
+test lazy_write_tests::unshelve_opens_the_view_mapped_local_path has been running for over 60 seconds
+test lazy_write_tests::unsubmit_removes_only_the_head_with_lazy_flag_on_and_off has been running for over 60 seconds
+test lazy_write_tests::workspace_excludes_are_not_listed_or_synced has been running for over 60 seconds
+test mfa_protocol_tests::a_wrong_password_is_reported_before_any_mfa_prompt has been running for over 60 seconds
+test mfa_protocol_tests::enrollment_command_prints_a_secret_and_confirms_with_a_code has been running for over 60 seconds
+test mfa_protocol_tests::supported_client_logs_in_with_a_totp_code has been running for over 60 seconds
+test mfa_protocol_tests::unsupported_client_is_refused_and_never_gets_a_ticket has been running for over 60 seconds
+test persistence_commit_tests::concurrent_mutations_and_releases_all_persist has been running for over 60 seconds
+test persistence_commit_tests::mutating_request_without_release_persists_at_connection_end has been running for over 60 seconds
+test replication_tests::a_newer_replica_snapshot_replaces_previous_rows has been running for over 60 seconds
+test replication_tests::a_push_with_a_partial_blob_fetch_keeps_the_last_good_state has been running for over 60 seconds
+test replication_tests::a_push_without_a_reachable_master_keeps_the_last_good_state has been running for over 60 seconds
+test large_blob_replication_tests::replica_push_installs_a_multi_gib_blob_with_verified_digest ... ok
+test lazy_write_tests::a_private_shelf_is_hidden_and_unshelvable_only_by_its_owner ... ok
+test lazy_write_tests::only_the_owner_or_a_super_user_may_promote_a_shelf ... ok
+test lazy_write_tests::promote_marks_a_shelf_global_and_persists_across_restart ... ok
+test lazy_write_tests::quota_recheck_blocks_commit_after_a_mid_submit_limit_drop ... ok
+test lazy_write_tests::oversized_upload_rejection_removes_the_spool_part ... ok
+test lazy_write_tests::quota_rejection_precedes_the_submit_ack_and_leaves_no_spool ... ok
+test resolve_tests::accept_after_one_head_move_keeps_the_current_pair ... ok
+test resolve_tests::accept_after_three_head_moves_prints_each_source_pair ... ok
+test resolve_tests::accept_after_two_head_moves_prints_each_source_pair ... ok
+test resolve_tests::accept_source_writes_source_content_and_marks_resolved ... ok
+test resolve_tests::accept_target_keeps_the_workspace_and_merged_takes_one_side ... ok
+test resolve_tests::binary_merge_choices_skip_with_a_non_text_diff ... ok
+test resolve_tests::binary_preview_and_result_use_vs_instead_of_merging ... ok
+test resolve_tests::binary_resolve_copies_source_when_only_the_source_changed ... ok
+test resolve_tests::clean_or_new_target_does_not_create_a_record ... ok
+test resolve_tests::deferred_remote_source_resolve_commits_only_after_streaming ... ok
+test resolve_tests::force_resolve_accepts_a_text_conflict_with_markers ... ok
+test resolve_tests::force_resolve_keeps_the_workspace_when_the_source_is_unchanged ... ok
+test resolve_tests::force_resolve_merges_non_overlapping_text_edits ... ok
+test resolve_tests::integrate_conflict_records_and_preserves_local_content ... ok
+test resolve_tests::local_merged_resolve_leaves_conflicting_merges_unresolved ... ok
+test resolve_tests::local_merged_resolve_writes_a_conflict_free_merge ... ok
+test resolve_tests::remote_force_resolve_trusts_the_client_merge_result ... ok
+test resolve_tests::remote_safe_probe_confines_paths_without_server_side_canonicalization ... ok
+test resolve_tests::remote_safe_resolve_keeps_the_workspace_when_the_source_is_the_base ... ok
+test resolve_tests::remote_safe_resolve_leaves_the_record_when_the_workspace_changed ... ok
+test resolve_tests::remote_safe_resolve_streams_source_after_the_client_proves_base ... ok
+test resolve_tests::remote_safe_resolve_without_the_capability_fails_closed ... ok
+test resolve_tests::remote_source_resolve_records_without_server_side_write ... ok
+test resolve_tests::remote_workspace_never_inspects_or_writes_local_files ... ok
+test resolve_tests::repeated_head_moves_preview_each_skipped_source ... ok
+test resolve_tests::resolve_flag_parsing_keeps_af_distinct_from_preview ... ok
+test resolve_tests::resolve_pending_sources_round_trip_and_legacy_defaults ... ok
+test resolve_tests::resolve_records_are_serde_default_safe ... ok
+test resolve_tests::revert_and_submit_cleanup_remove_records ... ok
+test resolve_tests::safe_accept_writes_source_only_when_workspace_matches_target ... ok
+test resolve_tests::safe_resolve_accepts_source_when_only_the_source_changed ... ok
+test resolve_tests::safe_resolve_accepts_target_when_only_the_workspace_changed ... ok
+test resolve_tests::safe_resolve_falls_back_to_the_target_head_without_a_base_revision ... ok
+test resolve_tests::safe_resolve_skips_a_clean_three_way_merge ... ok
+test resolve_tests::safe_resolve_skips_a_conflicting_merge ... ok
+test audit_tests::records_omit_fields_and_keep_only_positional_arguments ... ok
+test resolve_tests::submit_is_blocked_while_unresolved_and_allowed_after_accept ... ok
+test security_tests::a_later_grant_can_restore_access_below_an_exclusion ... ok
+test resolve_tests::sync_leaves_opened_files_and_records_a_base_conflict ... ok
+test security_tests::admin_is_not_super ... ok
+test security_tests::annotate_alignment_keeps_unchanged_lines ... ok
+test security_tests::branch_right_denial_is_detected ... ok
+test security_tests::both_ticket_algorithms_are_accepted ... ok
+test security_tests::describe_summary_classifies_changed_lines ... ok
+test security_tests::empty_or_expired_tickets_fail_closed ... ok
+test security_tests::empty_protections_allow_write_but_only_bootstrap_is_super ... ok
+test security_tests::empty_protections_follow_reference_security_level ... ok
+test security_tests::exclusion_cannot_grant_super ... ok
+test security_tests::exclusion_lowers_the_level_for_earlier_lines ... ok
+test security_tests::exclusions_and_legacy_dashes_revoke_super ... ok
+test security_tests::group_owners_are_not_members ... ok
+test security_tests::hex_helpers_roundtrip ... ok
+test security_tests::host_rules_match_ips_and_cidr ... ok
+test security_tests::host_rule_gates_protections ... ok
+test security_tests::legacy_password_records_still_verify ... ok
+test security_tests::ldap_groups_create_forcecraft_groups_and_extend_protection ... ok
+test security_tests::level_somewhere_works_before_any_files_exist ... ok
+test security_tests::list_users_see_names_but_not_contents ... ok
+test security_tests::login_backoff_starts_after_five_failures_and_clears ... ok
+test security_tests::official_ticket_response_matches_derived_vectors ... ok
+test security_tests::open_only_cannot_write_or_lock ... ok
+test security_tests::only_the_owner_or_super_user_can_unload_or_reload ... ok
+test security_tests::protection_star_does_not_cross_directories ... ok
+test security_tests::random_bytes_are_not_trivially_repeated ... ok
+test security_tests::response_captured_under_another_challenge_is_rejected ... ok
+test security_tests::security_config_is_parsed_strictly ... ok
+test security_tests::unload_and_reload_client_roundtrips_the_spec ... ok
+test security_tests::unload_and_reload_reject_duplicate_state ... ok
+test security_tests::unload_and_reload_stream_roundtrips_the_record ... ok
+test security_tests::unloading_a_label_keeps_tagged_content_and_revisions ... ok
+test security_tests::workspace_paths_cannot_escape_the_client_root ... ok
+test security_tests::write_right_denial_keeps_open_access ... ok
+test sigterm_drain_tests::drain_deadline_defaults_and_parses ... ok
+test lazy_write_tests::unshelve_opens_the_view_mapped_local_path ... ok
+test lazy_write_tests::workspace_excludes_are_not_listed_or_synced ... ok
+test sigterm_drain_tests::shutdown_mid_request_completes_the_release_and_reads_no_further_command ... ok
+test spec_help::tests::group_separates_final_list_fields ... ok
+test spec_help::tests::headers_are_original_prose ... ok
+test spec_help::tests::job_has_no_trailing_blank_line ... ok
+test spec_help::tests::other_specs_are_untouched ... ok
+test spec_help::tests::replaces_client_header_and_keeps_fields ... ok
+test stability_tests::dirty_save_migrates_undo_content_to_blobs ... ok
+test stability_tests::legacy_opens_are_attributed_or_dropped ... ok
+test stability_tests::poisoned_locks_recover_instead_of_panicking ... ok
+test stability_tests::send_rejects_oversized_outbound_frames ... ok
+test stability_tests::upload_locks_are_exclusive_per_key ... ok
+test storage_blob_tests::blob_roundtrip_is_content_addressed ... ok
+test storage_blob_tests::dropping_an_uncommitted_spool_removes_its_temp_file ... ok
+test storage_blob_tests::empty_spool_commits_as_zero_size_without_a_blob ... ok
+test storage_blob_tests::gc_keeps_referenced_blobs_and_removes_orphans ... ok
+test download_resume_tests::stale_offset_wrong_size_and_digest_restart_at_zero ... ok
+test storage_blob_tests::manifest_verification_detects_missing_and_corrupt_blobs ... ok
+test storage_blob_tests::spool_appends_hashes_and_publishes_a_blob ... ok
+test storage_blob_tests::hydration_keeps_all_blobs_lazy ... ok
+test storage_blob_tests::state_serializes_without_revision_content_and_hydrates ... ok
+test storage_blob_tests::store_blobs_fills_size_and_digest_from_content ... ok
+test storage_blob_tests::stored_metadata_wins_for_lazy_bodies ... ok
+test storage_blob_tests::trim_releases_large_in_memory_bodies ... ok
+test storage_blob_tests::upload_resume_discards_a_part_longer_than_the_advertised_size ... ok
+test storage_blob_tests::upload_resume_ignores_a_corrupt_sidecar ... ok
+test storage_blob_tests::upload_resume_ignores_a_missing_sidecar ... ok
+test storage_blob_tests::upload_resume_recreates_a_missing_part_from_a_matching_sidecar ... ok
+test storage_blob_tests::upload_resume_reference_client_starts_from_zero_without_a_reply ... ok
+test storage_blob_tests::upload_resume_restarts_when_only_the_advertised_size_changes ... ok
+test storage_blob_tests::upload_spool_does_not_resume_an_over_limit_part ... ok
+test storage_blob_tests::upload_spool_enforces_limit_without_partial_write ... ok
+test storage_blob_tests::upload_spool_restarts_when_digest_changes ... ok
+test storage_blob_tests::upload_spool_resume_at_full_size_returns_offset ... ok
+test storage_blob_tests::upload_spool_resumes_after_reconnect ... ok
+test store::tests::accepts_primary_without_sidecar ... ok
+test store::tests::falls_back_to_previous_when_primary_is_torn ... ok
+test store::tests::mismatched_sidecar_is_rejected_without_rewriting_it ... ok
+test store::tests::named_snapshot_roundtrip ... ok
+test store::tests::roundtrip_primary ... ok
+test storage_blob_tests::startup_load_keeps_distinct_small_bodies_lazy ... ok
+test sigterm_drain_tests::drain_waits_for_active_connections_until_they_close ... ok
+test sigterm_drain_tests::drain_stops_at_the_bounded_deadline ... ok
+test mfa_protocol_tests::a_wrong_password_is_reported_before_any_mfa_prompt ... ok
+test persistence_commit_tests::concurrent_mutations_and_releases_all_persist ... ok
+test persistence_commit_tests::mutating_request_without_release_persists_at_connection_end ... ok
+test mfa_protocol_tests::unsupported_client_is_refused_and_never_gets_a_ticket ... ok
+test replication_tests::a_newer_replica_snapshot_replaces_previous_rows ... ok
+test replication_tests::a_push_with_a_partial_blob_fetch_keeps_the_last_good_state ... ok
+test replication_tests::a_push_without_a_reachable_master_keeps_the_last_good_state ... ok
+test replication_tests::a_push_without_an_advertised_address_does_not_fall_back_to_metadata_only ... ok
+test lazy_write_tests::a_global_shelf_is_visible_and_unshelvable_by_a_second_user ... ok
+test replication_tests::a_signed_frame_outside_the_configured_window_is_rejected ... ok
+test replication_tests::a_stale_signed_frame_inside_the_configured_window_is_rejected ... ok
+test lazy_write_tests::integrate_does_not_rewrite_the_source_history_with_lazy_flag_on_and_off ... ok
+test lazy_write_tests::archive_rewrites_the_head_without_dropping_the_history ... ok
+test replication_tests::an_in_window_duplicate_signed_frame_is_applied_idempotently ... ok
+test replication_tests::an_older_replica_snapshot_is_rejected ... ok
+test replication_tests::reapplying_a_replica_snapshot_is_idempotent ... ok
+test replication_tests::replaying_a_superseded_replica_snapshot_does_not_roll_back ... ok
+test lazy_write_tests::revert_keeps_the_head_history_with_lazy_flag_on_and_off ... ok
+test lazy_write_tests::resubmit_appends_without_duplicates_with_lazy_flag_on_and_off ... ok
+test lazy_write_tests::shelve_preserves_the_head_history_with_lazy_flag_on_and_off ... ok
+test sysinfo_tests::reopen_change_token_accepts_zero_and_default ... ok
+test sysinfo_tests::sysinfo_does_not_leak_secret_fields ... ok
+test sysinfo_tests::sysinfo_reports_version_transport_state_and_admission ... ok
+test lazy_write_tests::undo_keeps_one_revision_with_lazy_flag_on_and_off ... ok
+test lazy_write_tests::submit_appends_one_revision_with_lazy_flag_on_and_off ... ok
+test type_lock_tests::deleting_a_client_clears_workspace_state ... ok
+test type_lock_tests::exclusive_conflict_reports_owner_and_client ... ok
+test type_lock_tests::exclusive_modifier_is_detected ... ok
+test type_lock_tests::typemap_ignores_comments_and_uses_first_match ... ok
+test typemap_tests::comments_and_blank_lines_are_ignored ... ok
+test typemap_tests::malformed_rows_are_rejected_with_line_numbers ... ok
+test typemap_tests::typemap_history_records_changes_skips_identical_and_caps ... ok
+test typemap_tests::valid_typemap_rows_pass ... ok
+test security_tests::password_hash_roundtrips_and_rejects_wrong_secret ... ok
+test lazy_write_tests::unsubmit_removes_only_the_head_with_lazy_flag_on_and_off ... ok
+test tls_material_tests::failures_name_the_file_without_echoing_pem_or_key_material ... ok
+test tls_material_tests::reload_reads_rotated_material_from_the_same_paths ... ok
+test mfa_protocol_tests::supported_client_logs_in_with_a_totp_code ... ok
+test mfa_protocol_tests::enrollment_command_prints_a_secret_and_confirms_with_a_code ... ok
+test stream_creation_tests::deeper_stream_depot_gets_a_depth_matching_mainline ... ok
+test stream_creation_tests::duplicate_depot_name_is_rejected ... ok
+test stream_creation_tests::duplicate_mainline_leaves_no_partial_depot ... ok
+test stream_creation_tests::invalid_depot_name_and_depth_leave_no_records ... ok
+test stream_creation_tests::mainline_template_defaults_to_the_depot_main_path ... ok
+test stream_creation_tests::manually_supplied_mainline_spec_is_validated_and_saved ... ok
+test stream_creation_tests::child_template_defaults_a_bare_parent_to_the_mainline ... ok
+test download_resume_tests::stale_print_offset_wrong_size_and_digest_restart_at_zero ... ok
+test stream_creation_tests::manual_local_depot_does_not_implicitly_create_a_stream ... ok
+test lazy_write_tests::resolve_keeps_the_head_history_with_lazy_flag_on_and_off ... ok
+test stream_creation_tests::manual_edit_of_an_existing_child_still_saves ... ok
+test stream_creation_tests::populate_conflict_leaves_no_partial_stream_or_archive ... ok
+test stream_creation_tests::populate_from_a_depot_path_branches_the_tree_into_a_stream ... ok
+test stream_creation_tests::populate_missing_source_reports_without_mutating ... ok
+test stream_creation_tests::populate_reverse_branches_the_parent_into_a_new_child_window ... ok
+test stream_creation_tests::stream_depot_form_creates_the_depot_and_default_mainline ... ok
+test stream_creation_tests::a_second_mainline_in_the_same_depot_is_rejected ... ok
+test stream_creation_tests::child_stream_is_created_from_a_valid_parent ... ok
+test stream_creation_tests::child_depth_and_path_mismatches_leave_no_records ... ok
+test stream_creation_tests::local_tree_import_adds_and_submits_into_a_stream ... ok
+test stream_creation_tests::populate_archive_failure_rolls_back_every_published_file ... ok
+test stream_creation_tests::wrong_child_parent_is_rejected_without_mutation ... ok
+test stream_creation_tests::duplicate_child_paths_are_rejected ... ok
+test stream_creation_tests::stream_delete_refuses_a_parent_with_children ... ok
+test stream_creation_tests::invalid_stream_path_parent_and_depth_leave_no_records ... ok
+
+test result: ok. 318 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 69.38s
+

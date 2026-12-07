@@ -1,0 +1,57 @@
+Global shelf promotion — design and supported semantics (issue #455)
+Recorded 2026-12-07 on branch issue/455-global-shelf.
+
+WHAT "GLOBAL" MEANS IN FORCECRAFT
+A shelf is a private, owner-only set of shelved file versions attached to a
+changelist. Promotion marks that existing shelf global. It does not copy the
+shelf, create a new changelist or change file ownership.
+
+A global shelf is listed for, and may be unshelved by, any user who has read
+access to every depot file in the shelf. If even one shelved file is not
+readable by the requesting user, the shelf is treated as not visible and
+unshelve is refused. This keeps the whole shelf hidden instead of leaking the
+readable subset.
+
+OWNERSHIP AND PERMISSION CHECKS
+- Promote: shelf owner or a super user. Other users are refused.
+- Replace/re-shelve: existing ownership rule, owner or super user.
+- Delete shelved files: existing ownership rule, owner or super user.
+- Unshelve: owner or super user, or any user allowed by the global visibility
+  rule above.
+- Submitted changes and ordinary pending changes keep their existing
+  visibility; only shelf records are filtered by this rule.
+
+COMMAND SURFACE
+shelve -c CHANGE -g
+shelve -c CHANGE --global
+The existing `user-shelve` command handles the marker before the interactive
+file-collection path. `-g` with `-d` is refused explicitly. The operation is
+idempotent: an already-global shelf reports that state instead of writing.
+
+This is a ForceCraft extension. The reference client/server command surface was
+not verified to contain this operation, so no vendor or cross-client parity is
+claimed for the flag, the message text or the GUI dialog. The compatible
+`user-shelve`/`user-unshelve` wire names and existing private-shelf behavior are
+unchanged.
+
+PERSISTENCE
+ChangeRecord carries `global: bool` with `#[serde(default)]`. The flag is part
+of the change body stored by the SQLite/metadata layer, so it survives restart.
+Older records without the field deserialize as private. Deleting the shelved
+files clears the flag so a later shelf on the same changelist cannot inherit
+global visibility.
+
+GUI
+Edit > Shelving > Make Shelf Global... opens a confirmation dialog that names
+the shelf and owner, explains the reader visibility rule, and states that
+global shelves are a ForceCraft extension. A server refusal keeps the dialog
+open with the server text. Success reports "Change N is now a global shelf".
+
+RESIDUAL LIMITS
+- The Pending listing does not carry a per-row global marker; a global shelf is
+  recognisable by its owner and by the fact that another user can see the row.
+- A non-owner's shelf row may not enumerate its files, because `changes -s
+  shelved` reports the changelist, not the shelf contents. Unshelve still
+  restores every shelved file and the dialog says so.
+- Per-file shelf subsets and stream-spec shelving remain unsupported from
+  P0-5; they are unrelated to the global flag.

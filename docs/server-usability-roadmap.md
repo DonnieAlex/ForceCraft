@@ -109,6 +109,16 @@ snapshot as historical.
   because the reference push protocol has no range request; see
   [`transfer-resume.md`](transfer-resume.md).
 
+### Shelving
+- Private shelves remain owner-only. A ForceCraft extension,
+  `shelve -c CHANGE -g` (or `--global`), marks an existing shelf global. The
+  server then lists and unshelves it for other users who may read every
+  shelved file; replacing or deleting it still requires the owner or a super
+  user. The flag is stored in the change record, defaults to private for older
+  records and survives the SQLite/metadata round-trip. The reference
+  client/server does not expose this operation, so no cross-client parity is
+  claimed.
+
 ### Concurrency and durability
 - `Arc<RwLock<State>>` with shared read guards and exclusive write guards;
   guards are dropped before large I/O. 1,000 simultaneous connections (990

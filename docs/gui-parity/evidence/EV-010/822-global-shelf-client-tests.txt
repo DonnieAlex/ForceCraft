@@ -1,0 +1,181 @@
+Global shelf client tests and help
+Recorded: 2026-12-07
+Branch: issue/455-global-shelf
+
+Command: CARGO_TARGET_DIR=/tmp/opencode/fc-455-target cargo test -p forcecraft-client
+
+   Compiling typenum v1.20.1
+   Compiling serde_core v1.0.229
+   Compiling generic-array v0.14.7
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling digest v0.10.7
+   Compiling sha2 v0.10.9
+   Compiling serde_json v1.0.154
+   Compiling forcecraft-client v0.2.0 (/home/alessio/OpenCodeProjects/p4d/fc-wt-455/Client)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.12s
+     Running unittests src/lib.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft-client/c90f0bea896867b7/out/forcecraft_client-c90f0bea896867b7)
+
+running 103 tests
+test config::tests::absolute_config_path_names_exactly_one_file ... ok
+test mangle::tests::empty_password_stays_empty ... ok
+test mangle::tests::byte_variant_handles_non_ascii_passwords ... ok
+test mangle::tests::nul_byte_is_data_not_a_terminator ... ok
+test config::tests::discovery_walks_up_from_the_working_directory ... ok
+test mangle::tests::one_full_block ... ok
+test mangle::tests::key_depends_on_user ... ok
+test mangle::tests::official_edge_samples ... ok
+test mangle::tests::seventeen_bytes_are_two_blocks ... ok
+test config::tests::empty_values_are_not_settings ... ok
+test mangle::tests::single_byte_block_is_zero_padded ... ok
+test mangle::tests::user_samples ... ok
+test net::tests::empty_keyring_uses_the_file_and_migrates_on_write ... ok
+test net::tests::file_mode_never_reads_or_writes_the_keyring ... ok
+test net::tests::http_proxy_rejection_fails_closed ... ok
+test net::tests::parses_ipv4_and_ipv6 ... ok
+test net::tests::proxy_addresses_parse_explicit_schemes_and_bare_http ... ok
+test net::tests::ticket_store_mode_is_explicit ... ok
+test net::tests::malformed_keyring_entries_are_ignored ... ok
+test net::tests::keyring_store_add_get_list_remove_round_trip ... ok
+test net::tests::keyring_store_drops_expired_entries ... ok
+test net::tests::ticket_store_expiry_is_written_and_boundary_is_expired ... ok
+test net::tests::keyring_failure_falls_back_to_file_without_leaking_secrets ... ok
+test protocol::tests::rejects_bad_checksum ... ok
+test protocol::tests::rejects_oversized_frame ... ok
+test net::tests::http_connect_proxy_tunnels_a_plain_connection ... ok
+test net::tests::ticket_store_removes_expired_entries_and_ignores_bad_lines ... ok
+test net::tests::socks5_rejection_fails_closed ... ok
+test net::tests::trust_errors_do_not_echo_certificate_or_private_key_material ... ok
+test protocol::tests::roundtrip ... ok
+test config::tests::enviro_settings_load_below_directory_config ... ok
+test net::tests::malformed_pins_are_rejected_and_failed_reads_fail_closed ... ok
+test session::tests::a_cancelled_token_refuses_to_open ... ok
+test net::tests::trust_pin_add_verify_replace_and_remove_are_explicit ... ok
+test config::tests::environment_wins_over_directory_config ... ok
+test session::tests::a_pre_cancelled_open_reports_a_cancel_not_a_transport_error ... ok
+test config::tests::fcc_environment_spelling_wins_over_p4 ... ok
+test config::tests::fcc_spelling_wins_inside_settings_file ... ok
+test net::tests::socks5_proxy_tunnels_a_plain_connection ... ok
+test session::tests::a_missing_mfa_code_is_rejected_before_any_reply_is_sent ... ok
+test session::tests::a_cancelled_session_returns_the_cancellation_error ... ok
+test config::tests::fccconfig_wins_over_p4config ... ok
+test session::tests::binary_diff_refuses_with_the_reference_reason ... ok
+test session::tests::an_oversized_resume_part_is_discarded_before_writing ... ok
+test session::tests::a_transient_read_failure_is_modified_not_missing ... ok
+test session::tests::crlf_differences_keep_their_carriage_returns ... ok
+test session::tests::cancel_before_the_first_byte_reports_nothing_applied ... ok
+test session::tests::diff_body_stops_exactly_at_the_ceiling ... ok
+test session::tests::diff_handles_insertions_and_deletions ... ok
+test session::tests::diff_limit_parses_default_override_and_unlimited ... ok
+test config::tests::fccenviro_wins_over_p4enviro ... ok
+test session::tests::a_cancel_before_the_commit_reply_reports_nothing_committed ... ok
+test session::tests::invalid_and_missing_streams_are_refused_before_save ... ok
+test session::tests::md5_matches_known_digest ... ok
+test session::tests::a_cancel_after_the_commit_reply_reports_the_possible_commit ... ok
+test session::tests::non_stream_workspace_keeps_its_bytes ... ok
+test session::tests::normal_diff_marks_changes ... ok
+test session::tests::normal_diff_omits_the_missing_final_newline_on_the_correct_side ... ok
+test session::tests::renders_quoted_literals_without_treating_them_as_format_syntax ... ok
+test session::tests::renders_substitutions_and_plural_groups ... ok
+test session::tests::small_and_empty_diff_frames_pass_under_a_tiny_ceiling ... ok
+test session::tests::server_paths_outside_the_workspace_are_rejected ... ok
+test config::tests::malformed_config_is_ignored_deterministically ... ok
+test session::tests::stream_view_maps_share_import_and_exclude_paths ... ok
+test config::tests::reads_assignment_lines_and_quotes ... ok
+test session::tests::stream_workspace_replaces_the_hand_written_view ... ok
+test session::tests::tabs_and_trailing_whitespace_are_not_normalized ... ok
+test session::tests::ticket_response_is_deterministic ... ok
+test session::tests::unified_diff_includes_a_hunk ... ok
+test session::tests::unified_diff_marks_a_missing_newline_once_on_each_changed_side ... ok
+test session::tests::warning_and_error_codes_choose_the_error_stream ... ok
+test stream::tests::child_candidate_stays_at_the_parent_depth ... ok
+test stream::tests::child_presets_name_the_target_and_keep_the_parent ... ok
+test session::tests::synthetic_large_diff_is_rejected_without_growing_the_body ... ok
+test session::tests::md5_file_matches_in_memory_digest ... ok
+test session::tests::unlimited_diff_body_accepts_a_synthetic_large_payload ... ok
+test session::tests::streaming_md5_reads_in_bounded_chunks ... ok
+test net::tests::ca_chain_mode_fails_closed_without_a_usable_anchor_file ... ok
+test config::tests::unreadable_config_file_is_ignored ... ok
+test config::tests::home_enviro_file_is_a_fallback ... ok
+test session::tests::reconcile_reports_missing_truncated_unreadable_and_changed_files ... ok
+test session::tests::a_terminal_print_never_asks_for_resume ... ok
+test session::tests::a_server_without_the_capability_writes_the_print_file_without_resuming ... ok
+test session::tests::digest_mismatch_removes_the_part_and_the_published_file ... ok
+test session::tests::a_rejected_offset_truncates_the_local_part_and_restarts ... ok
+test session::tests::a_rejected_open_still_answers_the_resume_negotiation ... ok
+test session::tests::a_stale_print_offset_restarts_and_the_part_is_cleaned_up ... ok
+test session::tests::a_mid_transfer_cancel_keeps_published_files_and_drops_the_part ... ok
+test session::tests::cancel_token_shuts_down_a_registered_socket ... ok
+test session::tests::the_documented_unsupported_client_refusal_is_surfaced ... ok
+test session::tests::mfa_prompt_hook_is_advertised_answered_and_not_the_saved_password ... ok
+test session::tests::server_messages_route_by_code_and_set_the_exit_error ... ok
+test session::tests::missing_stream_save_aborts_without_writing_a_workspace ... ok
+test session::tests::download_resume_keeps_a_part_then_finishes_at_the_offset ... ok
+test session::tests::stream_workspace_save_reads_the_stream_then_round_trips ... ok
+test session::tests::sync_runs_through_an_http_connect_proxy ... ok
+test session::tests::file_backed_print_keeps_a_part_then_finishes_at_the_offset ... ok
+test net::tests::ca_chain_mode_rejects_a_name_mismatch ... ok
+test net::tests::ca_chain_mode_accepts_a_valid_leaf ... ok
+test net::tests::ca_chain_mode_rejects_a_leaf_from_another_ca ... ok
+test net::tests::ca_mode_wins_over_a_pin_and_never_falls_back_to_it ... ok
+test session::tests::a_server_without_the_capability_streams_without_a_resume_request ... ok
+test session::tests::reconcile_streams_a_large_sparse_file_as_same ... ok
+
+test result: ok. 103 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+
+     Running unittests src/main.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft-client/ca8fd9d31db17102/out/fcc-ca8fd9d31db17102)
+
+running 25 tests
+test tests::command_aliases_keep_their_wire_commands ... ok
+test tests::attached_and_clustered_global_options_are_accepted ... ok
+test tests::cli_ui_routes_lines_text_and_debug_by_stream ... ok
+test tests::alias_help_names_the_wire_command_and_unknown_topics_fail ... ok
+test tests::global_options_after_the_command_are_arguments ... ok
+test tests::file_content_output_keeps_its_exact_bytes ... ok
+test tests::global_help_flag_ignores_a_following_word ... ok
+test tests::help_records_the_supported_repository_subset_and_limits ... ok
+test tests::move_arguments_after_double_dash_are_paths ... ok
+test tests::missing_option_values_name_the_option ... ok
+test tests::move_arguments_skip_option_values_and_take_the_last_two_paths ... ok
+test tests::print_output_option_is_split_from_server_operands ... ok
+test tests::relative_paths_resolve_against_the_session_cwd ... ok
+test tests::repository_input_forms_name_a_valid_repo_field ... ok
+test tests::repository_names_use_the_depot_component_rule ... ok
+test tests::shelve_help_documents_the_global_promotion_extension ... ok
+test tests::move_workspace_file_renames_and_handles_existing_destinations ... ok
+test tests::specification_output_has_exactly_one_trailing_blank_line ... ok
+test tests::unsupported_dvcs_commands_explain_the_missing_service ... ok
+test tests::trust_list_and_delete_write_to_stdout_and_failures_are_errors ... ok
+test tests::ca_file_option_is_parsed_and_conflicts_with_insecure ... ok
+test tests::help_version_and_no_command_write_only_to_stdout ... ok
+test tests::unknown_command_and_bad_option_write_only_to_stderr ... ok
+test tests::unknown_options_and_commands_are_reported_clearly ... ok
+test tests::repository_operands_are_rejected_before_connecting ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/fccload.rs (/tmp/opencode/fc-455-target/debug/build/forcecraft-client/b6adbb1f4479a1a6/out/fccload-b6adbb1f4479a1a6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests forcecraft_client
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+Command: /tmp/opencode/fc-455-target/debug/fcc help shelve
+
+usage: fcc [global options] shelve [options] [file ...]
+
+Wire command: user-shelve
+
+  -c CHANGE       target changelist; required for promotion
+  -g, --global    promote the existing shelf in -c CHANGE so other
+                  users who can read every shelved file may unshelve it
+  -d              delete the shelved files; owner or super user only
+
+Global shelf promotion is a ForceCraft extension; it is not part of the reference command surface.

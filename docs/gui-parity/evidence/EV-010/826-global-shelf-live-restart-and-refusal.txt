@@ -1,0 +1,21 @@
+Global shelf live check: restart persistence and owner-only mutation
+Recorded: 2026-12-07
+Branch: issue/455-global-shelf
+The server from 825 was stopped; this run starts it again on the same root.
+
+After restart, bob still lists the global shelf:
+$ fcc -p 127.0.0.1:17656 -u bob -c ws2 changes -s shelved
+Change 2 on 2026/12/07 by alice@ws1 *pending* 'live global shelf'
+
+A non-owner cannot re-promote or delete it:
+$ fcc -p 127.0.0.1:17656 -u bob -c ws2 shelve -c 2 -g
+You don't have permission for this operation.
+(refused with exit status 1)
+$ fcc -p 127.0.0.1:17656 -u bob -c ws2 shelve -c 2 -d
+You don't have permission for this operation.
+(refused with exit status 1)
+
+The owner deletes the shelf; the global row disappears for bob:
+$ fcc -p 127.0.0.1:17656 -u alice -c ws1 shelve -c 2 -d
+Change 2 shelved files deleted.
+$ fcc -p 127.0.0.1:17656 -u bob -c ws2 changes -s shelved
