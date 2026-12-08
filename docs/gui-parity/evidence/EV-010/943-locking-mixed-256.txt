@@ -1,0 +1,23 @@
+# Mixed 25 percent writes, 256 sessions
+
+Flags: `--persistent --command user-files --arg //depot/... --write-every 4`.
+Three runs, median.
+
+| Commands | Writes | Req/s | p50 ms | p95 ms | p99 ms | Server CPU |
+|---:|---:|---:|---:|---:|---:|---:|
+| 25,600 | 6,400 | 16,018 | 1.123 | 20.849 | 27.424 | 2.48 s |
+
+| Read blocked | Read wait avg | Read wait max | Read queue | Write blocked | Write wait avg | Write wait max | Write queue |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 24.32% | 0.646 ms | 13.814 ms | 253 | 57.17% | 1.541 ms | 78.308 ms | 252 |
+
+The write guard was held 353.3 ms in total over 32,511 acquisitions, about
+0.011 ms each. The server used 2.48 s of CPU over a 1.6 s phase, about 1.55
+cores of the 32 available. The lock is therefore a visible queueing point but
+not a CPU-bound serial section: p50 remains 1.1 ms and all 25,600 commands
+succeeded.
+
+The 64-session row in `942-locking-mixed-128.txt` reached 52,798 req/s at
+p99 3.4 ms. The drop at 256 sessions is consistent with a single exclusive
+writer gate under a burstier arrival pattern, but the remaining headroom is
+large enough that a lock rewrite is not justified for this workload.

@@ -234,6 +234,49 @@ FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
   PARITY_TMPDIR=/tmp/opencode scripts/session-storm.sh --sessions 300 --mixed
 ```
 
+### Persistent-session lock evaluation (2026-12-08, issue #477)
+
+`scripts/lock-contention.sh` starts a fresh server with state-lock counters,
+creates a workspace and runs `fccload --persistent`: one process opens many
+connections, holds them behind a barrier and runs many commands on each
+connection. Command latency is request to release and excludes connection
+setup. The server prints blocked acquisitions, wait totals, queue depth and
+guard hold time when `FORCECRAFT_LOCK_STATS_SECS` is set.
+
+Three-run medians on 32 logical CPUs, release build, loopback and tmpfs:
+
+| Shape | Sessions | Commands/s | p50 ms | p99 ms | Read blocked | Write blocked | Write queue | Write hold / one core |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| read-only | 64 | 242,551 | 0.041 | 0.206 | 0% | — | — | — |
+| read-only | 256 | 23,053 | 0.101 | 0.581 | 0% | — | — | — |
+| 25% writes | 64 | 52,798 | 0.159 | 3.372 | 18.8% | 56.6% | 62 | 0.33 |
+| 25% writes | 256 | 16,018 | 1.123 | 27.424 | 24.3% | 57.2% | 252 | 0.22 |
+| all writes | 64 | 11,404 | 3.903 | 10.134 | 25.5% | 58.4% | 62 | 0.51 |
+| all writes | 128 | 8,497 | 13.212 | 32.176 | 26.1% | 58.2% | 125 | 0.70 |
+| all writes | 256 | 4,800 | 47.666 | 137.951 | 27.3% | 58.9% | 252 | 0.85 |
+
+The 256-session read row's throughput varied 22k-221k/s between runs while its
+p50 and p99 stayed near 0.1 ms and 0.6 ms; treat the latency as the stable
+figure for that row. The read path never blocks on the shared lock. The all-write storm is the only
+saturated shape: throughput falls as sessions grow even though the server uses
+about 2.5 of 32 cores. The write guard averages 0.035 ms at 256 sessions, so the
+tail is queueing behind many short writers rather than one long critical
+section. The measured decision is to keep the current `Arc<RwLock<State>>`; a
+striped design would need a cross-map ownership and persistence-snapshot
+redesign, which is not a bounded change. Records 939-948 in EV-010 hold the
+method, runs and decision.
+
+Reproduce:
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+PARITY_TMPDIR=/tmp/opencode \
+  scripts/lock-contention.sh --sessions 64 --iterations 100 --persistent
+PARITY_TMPDIR=/tmp/opencode \
+  scripts/lock-contention.sh --sessions 256 --iterations 100 \
+    --write-every 1 --persistent
+```
+
 ### Historical 1,000-session mixed run (2026-11-28, default, before the per-IP cap)
 
 | Mode | Sessions | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Peak threads | Peak RSS |
