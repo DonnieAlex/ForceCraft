@@ -8,9 +8,10 @@ Claim
   the refreshed table is copied from an earlier record.
 
 Tree
-  commit        c42937a4ee54a9d503662901dc63d840c5399610
-  branch        issue/479-perf-baseline (based on origin/master at the same
-                commit when the runs started)
+  commit        c42937a4ee54a9d503662901dc63d840c5399610 at measurement
+                time; origin/master (cdcd133, carrying evidence 1069-1118) was
+                merged into the branch before the push
+  branch        issue/479-perf-baseline
   server        target/release/forcecraft, SHA-256
                 833c0615ab33c26014cdc55768e7d229a5245462076c069d6d236e36e5a36891
   clean-room cl target/release/fcc, SHA-256

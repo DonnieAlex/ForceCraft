@@ -1,0 +1,41 @@
+Bounded replica forwarding: summary
+Issue #518
+
+Delivered
+---------
+- A process-wide in-flight limiter for forwarded commands, with a total cap
+  and a per-user cap.
+- Defaults of 8 concurrent forwarded commands and 2 per user; either value can
+  be set to 0 to refuse all forwarding. Invalid values keep the default bound.
+- A guard taken before counter allocation and socket setup, returned on every
+  success and failure path.
+- An explicit local refusal when a cap is reached: no commit connection, no
+  counter value, no local or commit state change.
+- Signature/HMAC, per-replica replay counter, timestamp window, allowlist,
+  command subset and permission checks are untouched.
+- A direct unit test for total and per-user accounting and release.
+- A two-process concurrency test with a held first connection, a refused second
+  client and a successful later forward after release.
+- Documented operational limits and the reason connection reuse is not yet
+  safe with the current request/release conversation.
+
+Files
+-----
+Server/src/main.rs
+Server/tests/replication_forward.rs
+docs/server-replication.md
+docs/gui-parity/evidence/EV-010/1099..1108 and README.md
+
+Residual
+--------
+- The cap is per replica process. A deployment with several replicas has one
+  cap each; the commit server sees the sum. A future commit-side global limit
+  would be a separate control.
+- The per-user key is the asserted user inside the authenticated replica
+  session. A compromised replica or shared secret can still assert another
+  allowed user; the cap bounds concurrency, not identity trust.
+- Forwarding still carries only the metadata subset and still uses one
+  connection per request. A safe connection pool or an idle keep-alive lease
+  remains future work.
+- The in-flight state is in process memory and resets on restart. Counters and
+  replay state remain durable and unchanged.

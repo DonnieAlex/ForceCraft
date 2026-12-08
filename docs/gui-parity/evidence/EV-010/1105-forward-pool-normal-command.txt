@@ -1,0 +1,22 @@
+Bounded replica forwarding: normal forwarded command check
+Issue #518
+
+The cap must not break ordinary forwarding. Two checks cover that.
+
+1. Existing two-process acceptance test
+   replication_forwarding_relays_a_write_and_lock_and_fails_closed
+   starts a real commit server and a real replica, pulls the snapshot, then
+   forwards a lock, a property add, an allowlisted non-admin property refusal
+   and a changelist delete. It also verifies an out-of-subset command is
+   rejected locally and an unreachable commit server fails closed. All cases
+   pass with the limiter in place.
+
+2. New cap test
+   After the held request is released and its reply is relayed, the test sends
+   one more property write. The stand-in accepts the connection and the client
+   receives the relayed reply. This proves the permit is returned after a
+   completed exchange, not leaked.
+
+The limiter is taken before next_forward_sequence, so a normal request still
+allocates a fresh counter and the receiver still applies its HMAC, replay,
+allowlist, subset and permission checks unchanged.

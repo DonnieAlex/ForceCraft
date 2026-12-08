@@ -40,13 +40,13 @@ Measured effect
 Checks at this commit
   ./scripts/check-original-prose.sh   ok
   git diff --check                    ok
-  scripts/check-evidence-index.sh     1: expected contiguous-set failure only
+  scripts/check-evidence-index.sh     ok: 1128 numbered files, contiguous
+                                      1..1128, all indexed
 
-  The index check reports numbers 1069-1118 missing and the new 1119-1128
-  files as unseen until this README update. The range 1069-1118 is reserved for
-  #474 (1069-1078), #513 (1079-1088), #512 (1089-1098), #518 (1099-1108) and
-  #514 (1109-1118); those merge before this change, so the merged set is
-  contiguous 1-1128. No record was renumbered.
+  The index check is green after merging origin/master (cdcd133), which brings
+  the reserved ranges #474 (1069-1078), #513 (1079-1088), #512 (1089-1098),
+  #518 (1099-1108) and #514 (1109-1118). This branch adds 1119-1128. No record
+  was renumbered.
 
 Residual limits
   - The host was shared: one-minute load stayed near 10-15 and five-minute load

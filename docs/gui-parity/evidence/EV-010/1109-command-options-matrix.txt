@@ -1,0 +1,87 @@
+# Per-command option matrix (#514)
+
+The contract below covers every option named by the task. "Implemented" means
+the option reaches a handler that acts on it. "Refused" means the client stops
+before it opens a session and names the missing protocol field.
+
+## print
+
+Implemented: -q, -a, -o FILE, -T TRAIT, --offset N, --size N.
+Refused: -A, -K, -U, -m.
+
+--offset and --size are client-side windows over each printed body. The other
+four options would need a revision-set, keep-local, line-ending or framing
+field that the print reply does not carry.
+
+## fstat
+
+Implemented: -T FIELDS (the server keeps only the named fields), -O (attribute
+selection).
+Refused: -F, -L, -c, -e, -m, -r.
+
+## sync
+
+Implemented: -f, -k, -n, -q.
+Refused: -p, -m, -L, -N, -E, --sync-time.
+
+The request is one ordered stream. The client does not start unsynchronized
+sessions to imitate a parallel pool.
+
+## submit
+
+Implemented: -c CHANGE, -r, -d TEXT.
+Refused: -f, -e, -K, -So, -Sx, --noretransfer.
+
+## changes
+
+Implemented: -c CLIENT, -l, -m MAX, -s STATUS, -u USER.
+Refused: -L, -e, -f, -i, -r, -t.
+
+## describe
+
+Implemented: -s, -d, -ds.
+Refused: -O, -S, -a, -m.
+
+## trust
+
+Implemented: -y/--yes, -l/--list, -d/--delete.
+Refused: -i, -n, -r, -f.
+
+## passwd
+
+Refused: -O, -P. The server prompts for the new password and the request has no
+old-password field. A secret on the command line would also be visible to other
+local users.
+
+## reconcile
+
+Implemented: -n (preview).
+Refused: -w, -e, -d, -l, -m, -k, -c, -t, -I, -K, -M, -a, -f.
+
+## shelve
+
+Implemented: -c CHANGE, -d, -g/--global.
+Refused: -p, -r, -s, -Af, -As.
+
+## unshelve
+
+Implemented: -s CHANGE, -c CHANGE.
+Refused: -p, -r, -f, -Af, -As.
+
+## reshelve
+
+Implemented: -s CHANGE, -c CHANGE.
+Refused: -p.
+
+## stream
+
+Implemented: -o, -i, -d, -t TYPE, -P PARENT.
+Refused: --obliterate, --source-comments, -a, -c, -f, -n, -q, -v, -y.
+
+## dirs, files, have
+
+dirs --streamviews, files --streamviews and have --graph-only are refused. None
+of the three replies carries the row type those options name.
+
+Every refusal carries the command, the option, a statement of the missing
+behavior and a supported route when one exists.

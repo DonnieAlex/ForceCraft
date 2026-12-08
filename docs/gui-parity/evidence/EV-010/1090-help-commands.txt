@@ -1,0 +1,40 @@
+`fcc help commands` (issue #512)
+
+Date: 2026-12-08
+Client SHA-256: 5ed61b5b063af3f956591ee8b2d48287c1daa585360b913f40f58da29e2c5025
+
+Live output shape
+$ fcc help commands | wc -l
+141
+$ fcc help commands | grep -c '^  [a-z]'
+128
+
+The 128 grouped entries are the 119 command-map keys (canonical names and
+aliases) plus the local utilities, help, version and trust. Each line is the
+name, a two-space gap and one original sentence.
+
+Sections
+- Client commands: workspace, history, review, specification and local utility
+  names, including aliases such as open/edit, update/sync, rec/reconcile,
+  rename/move, changelist/change and workspaces/clients.
+- Administration commands: admin, archive, restore, configure, counters/keys,
+  property, protections, triggers, typemap, object lifecycle, dbstat, verify,
+  monitor, journalcopy and replica pull/push.
+- Repository (DVCS) commands: repo, repos and graph.
+- Unavailable DVCS names: init/clone/fetch, remote/remotes and zip/unzip.
+  These are listed only under the unavailable heading, never as available
+  commands.
+
+Sample
+$ fcc help commands | sed -n '1,8p'
+usage: fcc help [command]
+
+Show global usage or the usage of one command. The groups below follow the reference command layout.
+
+Client commands:
+  info                   show server and client identity
+  files                  list depot files
+  fstat                  dump file metadata
+
+Every grouped topic is also a help topic. The coverage test iterates all 119
+command-map keys and all three group arrays.

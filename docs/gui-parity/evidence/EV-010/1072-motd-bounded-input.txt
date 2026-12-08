@@ -1,0 +1,43 @@
+Message of the Day size bounds (issue #474)
+Date: 2026-12-08
+
+Server bounds:
+- `MOTD_MAX_BYTES = 8192`
+- `MOTD_MAX_LINES = 200`
+
+Write path: `validate_motd_message` trims outer line endings/whitespace, refuses
+an empty body, a NUL byte, a body above the byte cap and a body above the line
+cap. A refusal leaves the previous text untouched.
+
+Read path: `bounded_motd_message` applies the same limits to a legacy or
+hand-edited stored body, cuts on a character boundary and appends
+`[Message of the Day truncated by the server.]` when it had to shorten.
+
+Client path: `bounded_motd_text` repeats the byte/line cap and appends
+`[Message truncated by the client.]`; a peer that ignores the server limit
+cannot make the dialog or notification unbounded.
+
+Live oversized write (transcript in 1078):
+
+    == 9000-byte body refused ==
+    Message of the Day is limited to 8192 bytes.
+    exit=1
+
+    == read unchanged after oversized ==
+    Welcome to the forge.
+    Second line.
+    exit=0
+
+Server tests cover the byte cap, the line cap and the legacy read-bound helper:
+
+    test stream_creation_tests::motd_read_write_denied_and_bounds ... ok
+    test stream_creation_tests::bounded_motd_message_truncates_legacy_state ... ok
+
+GUI test:
+
+    test motd_tests::motd_text_and_empty_state_are_bounded ... ok
+    test result: ok. 4 passed; 0 failed
+
+The notification body is additionally capped by the existing
+`NOTIFICATION_BODY_MAX` path, so the long text is shortened in the notice while
+the full bounded text remains in the dialog.

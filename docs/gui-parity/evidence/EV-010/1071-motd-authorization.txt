@@ -1,0 +1,30 @@
+Message of the Day authorization (issue #474)
+Date: 2026-12-08
+
+Policy:
+- read: any authenticated session. The command is not in the pre-auth exempt
+  list, so the normal session authentication check runs first.
+- set (`-i`) and clear (`-d`): `require_super` on the server. The desktop's
+  Help action is not the security boundary; a direct CLI or protocol caller
+  receives the same refusal.
+- `dm-UpdateMotdSpec` repeats `require_super` because a client can send the
+  follow-up frame directly.
+
+Live refusal on the disposable loopback server (transcript in 1078):
+
+    == set as ordinary user bob ==
+    You don't have permission for this operation.
+    exit=1
+
+    == read unchanged after bob ==
+    Welcome to the forge.
+    Second line.
+    exit=0
+
+The server-side test also sets a notice as alice, sends the same update frame as
+bob, asserts the permission line and asserts the stored text is unchanged. A
+non-super user can still read; the read is not gated on the super check.
+
+The server uses the same `require_super` helper as other server-wide
+administrative commands, so the bootstrap-super and protections rules are the
+existing ones rather than a second authorization model.

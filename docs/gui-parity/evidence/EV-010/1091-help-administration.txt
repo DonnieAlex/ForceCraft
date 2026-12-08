@@ -1,0 +1,41 @@
+`fcc help administration` (issue #512)
+
+Date: 2026-12-08
+Client SHA-256: 5ed61b5b063af3f956591ee8b2d48287c1daa585360b913f40f58da29e2c5025
+
+Live output: 64 lines.
+
+Supported commands named
+- Server operations: admin, dbstat, verify, monitor, journalcopy, pull, push.
+- Policy and metadata: configure, counter/counters, key/keys, property,
+  protect/protects, triggers, typemap.
+- Storage and object lifecycle: archive, restore, unload, reload, unloaded.
+- Accounts, workspaces and depots: user/users, group/groups, depot/depots,
+  client/clients, server/servers.
+- Identity: mfa.
+
+Implemented `fcc admin` subcommands
+  checkpoint                 write a numbered SQLite checkpoint
+  journal                    write a journal snapshot
+  gcblobs                    remove unreferenced blobs
+  verifyblobs [MANIFEST]     verify a blob manifest
+  verifymeta                 compare the store with loaded state
+  typemaphistory [-n N]      list or show a saved typemap change
+  sysinfo                    report process and metadata counts
+  stop | restart             stop the process or request a restart
+  quota ...                  list or set user/depot quotas
+
+Explicitly unavailable
+- `admin resetpassword`, `updatespecdepot`, `setldapusers`, `end-journal`,
+  `resource-monitor` and `replica-filter-reconcile` return the admin usage
+  text instead of acting.
+- Parallel, multifile and compressed checkpoint options, checkpoint prefixes,
+  LDAP administration, license handling, obliterate, renameclient/renameuser,
+  failover/failback, topology/upgrades, storage conversion,
+  extension/bgtask/cachepurge, ping/heartbeat, diskspace/dbschema/dbverify and
+  the log append/parse/rotate/schema/stat/tail tools are not implemented.
+- `pull` and `push` move server replica state; they are not graph or Git
+  transport. `journalcopy` requires a standby replica.
+
+The `fcc help admin` topic repeats only the implemented subcommands, so an
+unavailable subcommand is not presented as a working action there.

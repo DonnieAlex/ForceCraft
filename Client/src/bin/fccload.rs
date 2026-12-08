@@ -164,7 +164,7 @@ fn run_persistent_session(
             return (latencies, vec![format!("connect: {error}")]);
         }
     };
-    if let Err(error) = net::greet(&mut link.conn, addr, user, client, cwd) {
+    if let Err(error) = net::greet(&mut link.conn, addr, user, client, cwd, host) {
         connected.wait();
         finished.wait();
         return (latencies, vec![format!("greet: {error}")]);
@@ -353,6 +353,7 @@ fn main() {
                 ticket_store: net::TicketStoreMode::File,
                 trust: trust.clone(),
                 print_output: None,
+                print_range: None,
                 ignore_rules: forcecraft_client::utils::IgnoreRules::empty(&cwd),
             };
             let _ = std::thread::Builder::new()

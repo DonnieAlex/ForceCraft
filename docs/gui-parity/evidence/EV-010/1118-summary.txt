@@ -1,0 +1,38 @@
+# #514 summary
+
+Implemented across the covered commands:
+
+- print: -q, -a, -o, -T, --offset, --size
+- fstat: -T, -O
+- sync: -f, -k, -n, -q
+- submit: -c, -r, -d
+- changes: -c, -l, -m, -s, -u
+- describe: -d, -ds, -s
+- trust: -y, -l, -d
+- reconcile: -n
+- shelve: -c, -d, -g
+- unshelve: -s, -c
+- reshelve: -s, -c
+- stream: -o, -i, -d, -t, -P
+- dirs, files, have: existing operands
+
+Refused before a session opens:
+
+- print: -A, -K, -U, -m
+- fstat: -F, -L, -c, -e, -m, -r
+- sync: -p, -m, -L, -N, -E, --sync-time
+- submit: -f, -e, -K, -So, -Sx, --noretransfer
+- changes: -L, -e, -f, -i, -r, -t
+- describe: -O, -S, -a, -m
+- trust: -i, -n, -r, -f
+- passwd: -O, -P
+- reconcile: -w, -e, -d, -l, -m, -k, -c, -t, -I, -K, -M, -a, -f
+- shelve: -p, -r, -s, -Af, -As
+- unshelve: -p, -r, -f, -Af, -As
+- reshelve: -p
+- stream: --obliterate, --source-comments, -a, -c, -f, -n, -q, -v, -y
+- dirs/files --streamviews, have --graph-only
+
+Residual: the option groups outside this task (diff, diff2, integrate, copy)
+keep their previous state. The contract table is the place to add them without
+touching the print window or the new refusal path.

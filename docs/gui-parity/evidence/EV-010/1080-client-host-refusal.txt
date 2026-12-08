@@ -1,0 +1,32 @@
+Client host refusal and configured host (#513)
+
+Command line
+------------
+$ fcc -H "bad host" info
+fcc: -H 'bad host' is not a single host name; remove spaces and control characters
+(exit 1)
+
+$ fcc --host= info
+fcc: --host needs a non-empty host name
+(exit 1)
+
+Configured value
+----------------
+$ mkdir cfg-badhost; echo "P4HOST=two words" > cfg-badhost/.p4config
+$ fcc -d cfg-badhost -p 127.0.0.1:1 info
+fcc: P4HOST 'two words' is not a single host name; remove spaces and control characters
+(exit 1)
+
+Accepted values reach the connection step
+-----------------------------------------
+$ fcc -H build-01.example -p 127.0.0.1:1 info
+fcc: connect 127.0.0.1:1: Connection refused (os error 111)
+(exit 1)
+
+$ P4HOST=env.example fcc -p 127.0.0.1:1 info
+fcc: connect 127.0.0.1:1: Connection refused (os error 111)
+(exit 1)
+
+The last two commands show that a valid option or environment value is
+accepted and the client proceeds to its ordinary connection path. The wire
+assertions in 1079 prove the value that the greeting and command carry.

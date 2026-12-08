@@ -1,0 +1,30 @@
+Scripting switch refusal (#513)
+
+Decision
+--------
+--script is refused. This client has no embedded interpreter, command object
+model, script state or sandbox. Accepting the flag while running an ordinary
+argument list would claim a language that does not exist.
+
+Live output
+-----------
+$ fcc --script info
+fcc: --script is not supported: this client embeds no scripting engine or command language. Run fcc from a shell, or use -x FILE for a plain argument list (#513).
+(exit 1)
+
+$ fcc --script=1 info
+fcc: option --script does not take a value
+(exit 1)
+
+Refusal properties
+------------------
+- Parsed as a global option before the command word, like the other global
+  switches.
+- Refused during parsing, before any connection or local state change.
+- The message names the missing engine and a supported alternative for plain
+  argument lists.
+- There is no fallback that treats the following words as a script.
+
+A real scripting surface requires its own issue, a defined language, error and
+exit rules, a security boundary and tests. It must not reuse this refusal as a
+silent mode.
