@@ -3055,6 +3055,6 @@ window capture.
 
 Residual: the notice is plain text and server-wide; per-user notices, expiry,
 history and replica write forwarding are out of scope. No live GUI window frame
-was captured and no reference-server interoperability run was made. The read is
+was captured and no interoperability run against a different server implementation was made. The read is
 a ForceCraft extension, so a server that does not implement it is treated as
 having no notice.

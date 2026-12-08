@@ -6,7 +6,7 @@ Environment:
 - FORCECRAFT_SUPERUSER=alice;
 - built `forcecraft` and `fcc` from this branch in a private target directory;
 - isolated ticket file and workspace under /tmp/opencode;
-- no reference binary or external service was used.
+- no external binary or service was used.
 
 Transcript:
 
@@ -67,7 +67,7 @@ exit=0
 Residual:
 - No live GUI window frame was captured. The notification, dismissal, bounds,
   empty state and non-modal behavior are covered by focused GUI tests.
-- No reference-server interoperability run was made. The command is a
+- No interoperability run against a different server implementation was made. The command is a
   ForceCraft extension and a server that does not implement it is treated as
   having no notice.
 - The notice is plain text and server-wide. Per-user notices, expiry, history

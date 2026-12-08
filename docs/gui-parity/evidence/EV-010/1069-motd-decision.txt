@@ -23,8 +23,8 @@ Scope fixed by the decision:
 
 Rejected descriptions:
 - the notice is not an update or analytics signal (decision 0002 is unchanged);
-- the notice is not a reference protocol field, so compatibility is preserved
-  by leaving every reference command and field untouched.
+- the notice is not a shared protocol field, so compatibility is preserved
+  by leaving every existing command and field untouched.
 
 Decision 0010 belongs to #513 (client option boundaries). This record is 0011
 to avoid reusing that number; no existing record was renumbered.

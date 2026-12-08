@@ -21,9 +21,9 @@ that gap, or should it add a command and a storage rule of its own?
   local. It does not require Message of the Day to stay absent; it only fixes
   the rule that the application must not invent a hosted service.
 
-There is no reference command to preserve here. This is a ForceCraft extension,
+There is no existing command to preserve here. This is a ForceCraft extension,
 so the compatibility rule is the opposite of a protocol field: the command must
-not take a name or shape that a future reference-compatible command would need.
+not take a name or shape that a future shared-protocol command would need.
 
 ## 3. Options
 
@@ -103,7 +103,7 @@ ForceCraft owns a single server-wide Message of the Day.
   A client that calls the command directly receives the same refusal.
 - The body is plain text. It is not a specification form and the desktop does
   not interpret markup, links or commands in it.
-- The extension does not change any reference wire field, command name or
+- The extension does not change any existing wire field, command name or
   accepted value.
 
 ## 6. What remains unimplemented
@@ -143,5 +143,5 @@ Reopen this decision if any of the following becomes true:
   without adding a service or a network destination.
 - A user who does not want the notice in the current session can dismiss it.
   The next session may show it again, which is the intended reminder behavior.
-- The reference command surface is unchanged; a client that does not know the
+- The existing command surface is unchanged; a client that does not know the
   extension simply never calls it.

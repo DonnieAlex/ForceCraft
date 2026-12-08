@@ -2233,7 +2233,7 @@ struct PropRecord {
 }
 
 /// One server-wide Message of the Day. This is a ForceCraft extension rather
-/// than a reference protocol record (decision 0011). The message is bounded at
+/// than a shared protocol record (decision 0011). The message is bounded at
 /// write time and the metadata stays with the text so a reader can show when
 /// and by whom it was last changed.
 #[derive(Clone, Serialize, Deserialize, Default)]
