@@ -14,7 +14,7 @@ confident that observation is, and what ForceCraft still needs.
 Completion: P0 19/19 and P1 17/17 rows have live acceptance records; named
 sub-items remain partial. P2 is 13/13 assessed: 4 full, 7 partial with named
 residuals, and 2 blocked with a supported subset. Evidence is the contiguous
-EV-010 set, 848 records numbered 1–848, indexed in
+EV-010 set, 898 records numbered 1–898, indexed in
 [`gui-parity/evidence/EV-010/README.md`](gui-parity/evidence/EV-010/README.md);
 row status and acceptance links are on the
 [parity board](gui-parity/README.md).
@@ -40,10 +40,9 @@ Remaining partial or unsupported work:
   and a per-user Linux `.desktop` registration work; the release tarball does
   not yet install the association (#459,
   [`os-integration.md`](os-integration.md)).
-- Smaller residuals: P0-14 optional columns; P1-3 syntax highlighting and
-  audio/video, P1-7 charset, P1-17 MOTD; P2-2 per-job-view columns, P2-3
-  cross-root content equality, P2-4 Maya/non-PNG thumbnails, and P2-10 live
-  update check/analytics/MOTD.
+- Smaller residuals: P1-3 syntax highlighting and audio/video, P1-7 charset,
+  P1-17 MOTD; P2-2 per-job-view columns, P2-3 cross-root content equality,
+  P2-4 Maya/non-PNG thumbnails, and P2-10 live update check/analytics/MOTD.
 
 Platform scope: Linux x86_64 is supported. The Windows live service smoke
 remains open (#235), and macOS is unsupported. See

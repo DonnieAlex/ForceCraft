@@ -52,10 +52,10 @@ All project text calls the vendor implementation “reference software/client/se
 
 Those strings are isolated (for example `Server/src/spec_help.rs`) and marked compatibility-only. They must never be used for ForceCraft branding, UI labels, marketing or docs prose.
 
-### Status snapshot (last refreshed 2026-12-07, roadmap refresh batch 1)
+### Status snapshot (last refreshed 2026-12-08, batch 2 close-out)
 
-Last refreshed 2026-12-07 against merged `origin/master`. The numbered EV-010
-set is complete at 848 records, contiguous 1–848 (issue #303 added 615–620, #195 added 750–759,
+Last refreshed 2026-12-08 against merged `origin/master`. The numbered EV-010
+set is complete at 898 records, contiguous 1–898 (issue #303 added 615–620, #195 added 750–759,
 issue #288 added 621–630, issue #302 added 631–640, issue #166 added 641–650,
 issue #304 added 651–655, issue #289 added 656–665, issue #291 added 666–675,
 issue #290 added 676–685, issue #192 added 686–695, issue #197 added
@@ -63,10 +63,11 @@ issue #290 added 676–685, issue #192 added 686–695, issue #197 added
 added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issue
 #194 added 740–749, #450 added 760–761, #458 added 762–766, #456 added
 767–777, #451 added 778, #459 added 779–798, #452 added 799–808, #453 added
-809–818, #455 added 819–828, #454 added 829–838 and #457 added 839–848). The
-workspace test list is now 1022 tests (server 542,
-client 129, GUI 351) across nine unit targets plus two doc-test targets with no
-doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
+809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
+added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
+#466 added 889–898). The workspace test list is now 1053 tests (server 561,
+client 129, GUI 363) across nine unit targets, one replication integration
+target and two doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
 client 69/69 and server 81/81 in both.
 
 | Area | Implemented | Deferred/blocked | Notes |
@@ -79,11 +80,11 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (848 numbered
-evidence items, contiguous 1–848). Client parity: 69/69. Server parity: 81/81
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (898 numbered
+evidence items, contiguous 1–898). Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
-and store+lazy modes. Workspace tests: 1022 (server 542, client 129, GUI 351),
-nine unit targets plus two empty doc-test targets.
+and store+lazy modes. Workspace tests: 1053 (server 561, client 129, GUI 363), nine unit
+targets, one replication integration target and two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 
@@ -448,6 +449,8 @@ had no prioritised row, or to current source that contradicts the roadmap's
 - 2026-12-07: P2-7 completed (issue #458). The Display page now has a live automatic/custom icon factor (0.5–2.0), the Fonts page has independent application, file-content and log family/style/size pickers with live samples, and the detail-tab item-count toggle removes or restores the parenthesised counts. Every value persists under `ui.display.*`/`ui.fonts.*` and is published into the process-wide icon/font state without a restart; Dark/Light, contrast and focus rings are unchanged. Six focused `theme_tests` cover parsing, 8–24 pt and 0.5–2.0 clamping, invalid fallbacks, persistence, applied egui text styles and the count on/off labels. `cargo test -p forcecraft-gui` 338 passed; `cargo check` clean. Evidence EV-010 763–766.
 
 - 2026-12-07: batch 1 closed four GUI rows. P0-5 adds a confirmed `Make Shelf Global` action over the ForceCraft `shelve -c N -g` extension; the server lists and unshelves a promoted shelf only for users who may read every file (#455, EV-010 819–828). P0-10 makes a deliberate sync/submit stop a typed `Cancelled` outcome, reports published and unpublished bytes, and leaves a pre-commit submit pending with its dialog state (#456, EV-010 767–777). P1-15 implements `Get Revision` for `#N`, `#head` and `#have`, including lazy-history hydration and explicit missing-revision errors (#457, EV-010 839–848). P2-12 adds launch-path intake, single-instance `open` forwarding and a per-user Linux `.desktop` registration script; the tarball association hook remains `[PENDING]` (#459, EV-010 779–798).
+
+- 2026-12-08: batch 2 closed two more GUI rows. P0-14 adds the optional reply-backed columns — Pending Client/Stream/Jobs/Shelved, Submitted Stream/Jobs and Workspaces Stream/Options — hidden by default, persisted with order and width, and reconciled against old or unknown layouts; Submitted `Shelved` stays unavailable with a stated reason because the changes reply carries no shelf state (#465, EV-010 849–858). P1-7 adds the native MFA management dialog: status, enrollment with a one-time secret/URI and recovery codes, confirm, and code-gated disable; the secret and codes never reach settings or the log ring and are cleared on close (#466, EV-010 889–898).
 
 - 2026-12-06: P2-5 supported subset live-verified under #303. The Repos tab created `//depot/repo/live288`, listed it from `user-repos` and read it back through `user-repo -o`; the details pane shows the DVCS limit and the Git References tab states the missing ref-listing command. `fcc graph log`/`rev-list` returned two commits seeded into the server's bare repository; `init`, `clone`, `fetch` and the replica `push`/`pull` forms refused explicitly. Two defects fixed: unsafe repo names such as `//depot//bad` were accepted inline, and the DVCS note was painted outside the default 789 px details strip. Tests `repo_names_follow_the_cli_component_rule` and `details_notes_stack_when_the_default_pane_is_too_narrow`; `cargo test -p forcecraft-gui` 240 passed. Clone/fetch/push remain `[PENDING]`, so the row stays blocked. Evidence EV-010 621-630.
 
