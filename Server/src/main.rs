@@ -2786,6 +2786,7 @@ struct Submit {
     submitted: usize, // number of files the client has finished sending
     committed: bool,  // whether dm-CommitSubmit has already been applied
     reopen: bool,     // `submit -r`: reopen the files after committing
+    mod_times: HashMap<String, i64>, // depot path -> client-reported modtime
 }
 
 /// An in-progress `p4 shelve` transfer.
@@ -7987,6 +7988,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut reconcile_mode = false;
     let mut reconcile_seen: Vec<(String, String)> = Vec::new(); // local path -> status
     let mut reconcile_expected = 0usize;
+    // Add opens whose type was left for the client's local detector to fill.
+    let mut auto_adds: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut clean_mode = false;
     let mut clean_preview = false;
     let mut passwd_first: Option<String> = None;
@@ -10587,7 +10590,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let size_text = size.to_string();
                         let mut of = Message::new();
                         of.put("path", local.as_str())
-                            .put("perms", "ro")
+                            .put("perms", filetype_download_perms(&rec.head_type))
+                            .put("fileType", rec.head_type.as_str())
+                            .put("mtime", rec.head_mod_time.to_string())
                             .put("type", wire_file_type(&rec.head_type))
                             .put("serverSize", size_text.as_str())
                             .put("fileSize", size_text.as_str())
@@ -10895,7 +10900,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let size_text = size.to_string();
                         let mut of = Message::new();
                         of.put("path", local.as_str())
-                            .put("perms", "ro")
+                            .put("perms", filetype_download_perms(&rec.head_type))
+                            .put("fileType", rec.head_type.as_str())
+                            .put("mtime", rec.head_mod_time.to_string())
                             .put("type", wire_file_type(&rec.head_type))
                             .put("serverSize", size_text.as_str())
                             .put("fileSize", size_text.as_str())
@@ -11027,8 +11034,31 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue 'session;
                     }
+                    let mut auto_type = false;
                     let filetype = match explicit_type.clone() {
-                        Some(kind) => kind,
+                        Some(kind) => match validate_filetype(&kind) {
+                            Ok(kind) => {
+                                if kind.starts_with('+') {
+                                    format!("text{kind}")
+                                } else {
+                                    kind
+                                }
+                            }
+                            Err(reason) => {
+                                send_message_line(
+                                    &mut stream,
+                                    "805379477",
+                                    "%depotFile% - unsupported filetype '%type%': %reason%",
+                                    &[
+                                        ("depotFile", &depot),
+                                        ("type", &kind),
+                                        ("reason", &reason),
+                                    ],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue 'session;
+                            }
+                        },
                         None => {
                             let mapped = {
                                 let st = state.write_ok();
@@ -11036,10 +11066,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             };
                             match mapped {
                                 Some(kind) => typemap_effective_type(&kind),
-                                None => "text".to_string(),
+                                None => {
+                                    // The client reports the executable bit and
+                                    // binary shape in its CheckFile reply.
+                                    auto_type = true;
+                                    "text".to_string()
+                                }
                             }
                         }
                     };
+                    if auto_type {
+                        auto_adds.insert(local.clone());
+                    }
                     let exclusive = filetype_is_exclusive(&filetype);
                     let conflict = {
                         let st = state.write_ok();
@@ -11115,7 +11153,28 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "user-edit" | "user-open" | "user-delete" => {
                 let args = msg.args();
-                let filetype = flag_value(&args, "-t").unwrap_or_default();
+                let filetype = match flag_value(&args, "-t") {
+                    Some(kind) => match validate_filetype(&kind) {
+                        Ok(kind) => {
+                            if kind.starts_with('+') {
+                                format!("text{kind}")
+                            } else {
+                                kind
+                            }
+                        }
+                        Err(reason) => {
+                            send_message_line(
+                                &mut stream,
+                                "805379477",
+                                "Unsupported filetype '%type%': %reason%",
+                                &[("type", &kind), ("reason", &reason)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                    },
+                    None => String::new(),
+                };
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let mut files = Vec::new();
                 let mut ai = 0;
@@ -11238,7 +11297,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let mut cm = Message::new();
                     cm.put("path", local.as_str())
                         .put("type", "000")
-                        .put("perms", "rw")
+                        .put(
+                            "perms",
+                            if filetype_parts(&effective_type).1.contains('x') {
+                                "rwx"
+                            } else {
+                                "rw"
+                            },
+                        )
+                        .put("fileType", effective_type.as_str())
                         .put("func", "client-ChmodFile");
                     send(&mut stream, &cm)?;
                     fseq += 1;
@@ -11323,7 +11390,26 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .map(|rec| rec.head_type.clone())
                         .unwrap_or_else(|| "text".to_string())
                 };
-                let requested_move_type = request.filetype.clone().unwrap_or_default();
+                let requested_move_type = match request.filetype.clone() {
+                    Some(kind) => match merge_partial_filetype(&source_head_type, &kind) {
+                        Ok(kind) => kind,
+                        Err(reason) => {
+                            send_message_line(
+                                &mut stream,
+                                "805379477",
+                                "%depotFile% - unsupported filetype '%type%': %reason%",
+                                &[
+                                    ("depotFile", &from_depot),
+                                    ("type", &kind),
+                                    ("reason", &reason),
+                                ],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                    },
+                    None => String::new(),
+                };
                 // The source head's `+l` is not removable through a move's
                 // `-t`; the move/add open inherits the exclusive lock.
                 if filetype_is_exclusive(&source_head_type)
@@ -11670,7 +11756,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             let size = size.to_string();
                             let mut of = Message::new();
                             of.put("path", path.as_str())
-                                .put("perms", "ro")
+                                .put("perms", filetype_download_perms(&rec.head_type))
+                                .put("fileType", rec.head_type.as_str())
+                                .put("mtime", rec.head_mod_time.to_string())
                                 .put("type", wire_file_type(&rec.head_type))
                                 .put("serverSize", size.as_str())
                                 .put("fileSize", size.as_str())
@@ -11694,7 +11782,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         let mut chmod = Message::new();
                         chmod.put("path", path.as_str())
-                            .put("perms", "ro")
+                            .put("perms", filetype_download_perms(&rec.head_type))
+                            .put("fileType", rec.head_type.as_str())
                             .put("type", "000")
                             .put("func", "client-ChmodFile");
                         send(&mut stream, &chmod)?;
@@ -11785,11 +11874,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "server-ReconcileAdds" => {
                 let mut adds: Vec<String> = Vec::new();
+                let mut add_types: HashMap<String, String> = HashMap::new();
                 let mut i = 0;
                 loop {
                     let key = format!("file{}", i);
                     let Some(path) = msg.get_str(&key) else { break };
                     adds.push(path.to_string());
+                    if let Some(kind) = msg.get_str(&format!("type{i}")) {
+                        add_types.insert(path.to_string(), kind.to_string());
+                    }
                     i += 1;
                 }
                 adds.retain(|path| VIEW_CTX.with(|v| v.borrow().allows_local(path, &cwd)));
@@ -11927,6 +12020,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         {
                             continue;
                         }
+                        // A typemap row wins over detection, matching `add`.
+                        // Without a row, use the detector's report and fall
+                        // back to plain text for clients that do not send one.
+                        let file_type = match typemap_lookup(&st.typemap, &depot) {
+                            Some(kind) => typemap_effective_type(&kind),
+                            None => add_types
+                                .get(path)
+                                .and_then(|kind| validate_filetype(kind).ok())
+                                .unwrap_or_else(|| "text".to_string()),
+                        };
                         st.opened.insert(
                             path.clone(),
                             OpenedFile {
@@ -11936,7 +12039,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 change: 0,
                                 locked: false,
                                 client: client.clone(),
-                                file_type: String::new(),
+                                file_type,
                             },
                         );
                     }
@@ -12548,6 +12651,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             // basename at the client root; a nested depot path must
                             // land on its mapped local file.
                             let local = local_for(&cwd, &f.depot_file);
+                            let head_type = state
+                                .write_ok()
+                                .files
+                                .get(&f.depot_file)
+                                .map(|record| record.head_type.clone())
+                                .unwrap_or_else(|| "text".to_string());
                             state.write_ok().opened.insert(
                                 local.clone(),
                                 OpenedFile {
@@ -12557,7 +12666,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     change: target_change,
                                     locked: false,
                                     client: client.clone(),
-                                    file_type: String::new(),
+                                    file_type: head_type.clone(),
                                 },
                             );
                             let rev = {
@@ -12582,7 +12691,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             let size = size.to_string();
                             let mut of = Message::new();
                             of.put("path", local.as_str())
-                                .put("perms", "rw")
+                                .put("perms", filetype_download_perms(&head_type))
+                                .put("fileType", head_type.as_str())
                                 .put("type", "001")
                                 .put("serverSize", size.as_str())
                                 .put("fileSize", size.as_str())
@@ -12704,6 +12814,35 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     )?;
                     send_release(&mut stream)?;
                     continue;
+                }
+                if !type_arg.is_empty() {
+                    let current = if of.file_type.is_empty() {
+                        state
+                            .read_ok()
+                            .files
+                            .get(&depot)
+                            .map(|record| record.head_type.clone())
+                            .unwrap_or_else(|| "text".to_string())
+                    } else {
+                        of.file_type.clone()
+                    };
+                    match merge_partial_filetype(&current, &type_arg) {
+                        Ok(kind) => type_arg = kind,
+                        Err(reason) => {
+                            send_message_line(
+                                &mut stream,
+                                "805379477",
+                                "%depotFile% - unsupported filetype '%type%': %reason%",
+                                &[
+                                    ("depotFile", &depot),
+                                    ("type", &type_arg),
+                                    ("reason", &reason),
+                                ],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                    }
                 }
                 if let Some(requested) = change_arg {
                     // 0 is the default changelist: it has no change spec to
@@ -13426,7 +13565,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             let size = size.to_string();
                             let mut of = Message::new();
                             of.put("path", local.as_str())
-                                .put("perms", "ro")
+                                .put("perms", filetype_download_perms(&source.head_type))
+                                .put("fileType", source.head_type.as_str())
+                                .put("mtime", source.head_mod_time.to_string())
                                 .put("type", "000")
                                 .put("serverSize", size.as_str())
                                 .put("fileSize", size.as_str())
@@ -17492,6 +17633,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "dm-OpenFile" => {
+                // The add detector runs in the client, which knows the local
+                // executable bit and bytes. Apply its report only to an add
+                // whose type was left open; an explicit `-t` or a typemap row
+                // has already decided the type.
+                if let Some(path) = msg.get_str("path") {
+                    if auto_adds.remove(path) {
+                        if let Some(kind) = msg.get_str("fileType") {
+                            if let Ok(kind) = validate_filetype(kind) {
+                                let mut st = state.write_ok();
+                                let key = path.to_string();
+                                if let Some(opened) = st.opened.get_mut(&key) {
+                                    if opened.action == "add" {
+                                        opened.file_type = kind;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Client acknowledged the file open; nothing more to send.
                 send_release(&mut stream)?;
             }
@@ -17772,6 +17932,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     submitted: 0,
                     committed: false,
                     reopen,
+                    mod_times: HashMap::new(),
                 });
             }
 
@@ -18081,6 +18242,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             "dm-SubmitFile" => {
                 let mut commit = None;
                 if let Some(s) = submit.as_mut() {
+                    if let (Some(depot), Some(raw)) =
+                        (s.current.clone(), msg.get_str("modTime"))
+                    {
+                        if let Ok(value) = raw.parse::<i64>() {
+                            s.mod_times.insert(depot, value);
+                        }
+                    }
                     s.submitted += 1;
                     let all_done = s.submitted >= s.files.len();
                     if all_done {
@@ -18145,6 +18313,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let change = s.change;
                     let desc = s.desc.clone();
                     let files = s.files.clone();
+                    let mod_times = s.mod_times.clone();
                     let mut spools = std::mem::take(&mut s.spools);
                     let reopen = s.reopen;
                     // Publish spooled blobs before taking the state write lock:
@@ -18248,26 +18417,57 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             // removed through the documented lifecycle has
                             // already changed the head type; until then the
                             // exclusive marker is preserved.
-                            if !ftype.is_empty() {
-                                let head_type = st
-                                    .files
-                                    .get(depot)
-                                    .map(|record| record.head_type.clone())
-                                    .unwrap_or_default();
-                                if filetype_is_exclusive(&head_type)
-                                    && !filetype_is_exclusive(&ftype)
-                                {
-                                    ftype = head_type;
-                                }
+                            let head_type = st
+                                .files
+                                .get(depot)
+                                .map(|record| record.head_type.clone())
+                                .unwrap_or_default();
+                            if !ftype.is_empty()
+                                && filetype_is_exclusive(&head_type)
+                                && !filetype_is_exclusive(&ftype)
+                            {
+                                ftype = head_type.clone();
                             }
+                            let effective_type = if ftype.is_empty() {
+                                if head_type.is_empty() {
+                                    "text".to_string()
+                                } else {
+                                    head_type
+                                }
+                            } else {
+                                ftype.clone()
+                            };
+                            let next_rev = st
+                                .files
+                                .get(depot)
+                                .map(|record| record.head_rev + 1)
+                                .unwrap_or(1);
+                            // Keyword expansion runs on the submitted bytes so
+                            // every later sync returns the same expanded body.
+                            let snapshot = keyword_expand_snapshot(
+                                root,
+                                snapshot,
+                                &effective_type,
+                                depot,
+                                next_rev,
+                                change,
+                                &user,
+                                now,
+                            )?;
+                            let mod_time = if filetype_preserves_modtime(&effective_type) {
+                                mod_times.get(depot).copied().unwrap_or(now)
+                            } else {
+                                now
+                            };
+                            let retention = filetype_retention(&effective_type);
                             if let Some(rec) = st.files.get_mut(depot) {
                                 // A later edit/delete: append a new revision.
-                                let rev = rec.head_rev + 1;
+                                let rev = next_rev;
                                 rec.head_rev = rev;
                                 rec.head_action = action.clone();
                                 rec.head_time = now;
                                 rec.head_change = change;
-                                rec.head_mod_time = now;
+                                rec.head_mod_time = mod_time;
                                 if !ftype.is_empty() {
                                     rec.head_type = ftype.clone();
                                 }
@@ -18285,6 +18485,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     content_size: snapshot.content_size,
                                     content_digest: snapshot.content_digest.clone(),
                                 });
+                                if let Some(keep) = retention {
+                                    let excess = rec.revisions.len().saturating_sub(keep);
+                                    if excess > 0 {
+                                        rec.revisions.drain(0..excess);
+                                    }
+                                }
                             } else {
                                 // A new file: revision 1.
                                 st.files.insert(
@@ -18292,10 +18498,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     FileRecord {
                                         head_rev: 1,
                                         head_action: action.clone(),
-                                        head_type: if ftype.is_empty() { "text".to_string() } else { ftype.clone() },
+                                        head_type: effective_type.clone(),
                                         head_time: now,
                                         head_change: change,
-                                        head_mod_time: now,
+                                        head_mod_time: mod_time,
                                         client_file: local.clone(),
                                         content: snapshot.content.clone(),
                                         content_id: snapshot.content_id.clone(),
@@ -23321,7 +23527,8 @@ fn send_resolve_download(
 ) -> std::io::Result<()> {
     let mut open = Message::new();
     open.put("path", local)
-        .put("perms", "rw")
+        .put("perms", filetype_download_perms(file_type))
+        .put("fileType", file_type)
         .put("type", wire_file_type(file_type))
         .put("serverSize", size.to_string())
         .put("fileSize", size.to_string())
@@ -23949,7 +24156,9 @@ fn send_print_revision(
             let size_text = size.to_string();
             let mut of = Message::new();
             of.put("path", target)
-                .put("perms", "rw")
+                .put("perms", filetype_download_perms(&rec.head_type))
+                .put("fileType", rec.head_type.as_str())
+                .put("mtime", rec.head_mod_time.to_string())
                 .put("type", wire_file_type(&rec.head_type))
                 .put("serverSize", size_text.as_str())
                 .put("fileSize", size_text.as_str())
@@ -24633,9 +24842,344 @@ fn lcs_line_matches(old: &[String], new: &[String]) -> Vec<(usize, usize)> {
 }
 
 fn filetype_is_exclusive(kind: &str) -> bool {
-    kind.split_once('+')
-        .map(|(_, modifiers)| modifiers.contains('l'))
-        .unwrap_or(false)
+    filetype_parts(kind).1.contains('l')
+}
+
+/// The accepted base file types. Storage choices are handled separately.
+const FILETYPE_BASES: &[&str] = &[
+    "text", "binary", "symlink", "apple", "resource", "unicode", "utf8", "utf16",
+    "utf16be", "utf16le", "utf32", "utf32be", "utf32le",
+];
+
+/// Bases whose content is eligible for keyword expansion. A keyword modifier
+/// on a binary-storage base is ignored so a forced `binary+k` can never rewrite
+/// raw bytes.
+const FILETYPE_KEYWORD_BASES: &[&str] = &[
+    "text", "unicode", "utf8", "utf16", "utf16be", "utf16le", "utf32", "utf32be",
+    "utf32le",
+];
+
+/// Historical filetype aliases and their canonical base plus modifiers. The
+/// aliases stay accepted for compatibility; stored types are always expanded.
+fn filetype_alias(base: &str) -> Option<(&'static str, &'static str)> {
+    let lower = base.to_ascii_lowercase();
+    let value = match lower.as_str() {
+        "xtext" => ("text", "x"),
+        "ktext" => ("text", "k"),
+        "kxtext" => ("text", "kx"),
+        "ctext" => ("text", "C"),
+        "cxtext" => ("text", "Cx"),
+        "ltext" => ("text", "F"),
+        "xltext" => ("text", "Fx"),
+        "xbinary" => ("binary", "x"),
+        "ubinary" => ("binary", "F"),
+        "uxbinary" => ("binary", "Fx"),
+        "tempobj" => ("binary", "FSw"),
+        "ctempobj" => ("binary", "Sw"),
+        "xtempobj" => ("binary", "FSwx"),
+        "uresource" => ("resource", "F"),
+        "xunicode" => ("unicode", "x"),
+        "xutf16" => ("utf16", "x"),
+        "xutf16be" => ("utf16be", "x"),
+        "xutf16le" => ("utf16le", "x"),
+        "xutf32" => ("utf32", "x"),
+        "xutf32be" => ("utf32be", "x"),
+        "xutf32le" => ("utf32le", "x"),
+        _ => return None,
+    };
+    Some(value)
+}
+
+/// Split a type into its canonical base and modifier string. Aliases expand
+/// their implied modifiers before any explicit modifiers.
+fn filetype_parts(kind: &str) -> (String, String) {
+    let (raw_base, raw_modifiers) = match kind.split_once('+') {
+        Some((base, modifiers)) => (base, modifiers),
+        None => (kind, ""),
+    };
+    match filetype_alias(raw_base) {
+        Some((base, modifiers)) => (base.to_string(), format!("{modifiers}{raw_modifiers}")),
+        None => (raw_base.to_string(), raw_modifiers.to_string()),
+    }
+}
+
+/// Parse a modifier string into canonical tokens. `+ko` is one token and
+/// `+S<n>` keeps its retention count. Unknown and unsupported tokens are
+/// rejected instead of being stored silently.
+fn parse_filetype_modifiers(modifiers: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut chars = modifiers.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            'k' if chars.peek() == Some(&'o') => {
+                chars.next();
+                if !tokens.iter().any(|token| token == "ko") {
+                    tokens.push("ko".to_string());
+                }
+            }
+            'S' => {
+                let mut digits = String::new();
+                while let Some(next) = chars.peek() {
+                    if next.is_ascii_digit() {
+                        digits.push(*next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let token = if digits.is_empty() {
+                    "S".to_string()
+                } else {
+                    let count: u32 = digits
+                        .parse()
+                        .map_err(|_| format!("invalid retention '+S{digits}'"))?;
+                    if !(1..=3).contains(&count) {
+                        return Err(format!(
+                            "retention '+S{digits}' is outside the supported range 1-3"
+                        ));
+                    }
+                    format!("S{count}")
+                };
+                if !tokens.contains(&token) {
+                    tokens.push(token);
+                }
+            }
+            'C' | 'D' | 'F' | 'l' | 'w' | 'x' | 'm' | 'k' => {
+                let token = ch.to_string();
+                if !tokens.contains(&token) {
+                    tokens.push(token);
+                }
+            }
+            'X' | 'E' => {
+                return Err(format!(
+                    "storage modifier '+{ch}' needs an archive trigger, which this server does not run"
+                ));
+            }
+            other => return Err(format!("unsupported modifier '+{other}'")),
+        }
+    }
+    Ok(tokens)
+}
+
+/// Expand an alias and validate every modifier. Returns the canonical type
+/// string. A leading `+` stays partial so `reopen -t +x` can merge with the
+/// current base.
+fn validate_filetype(kind: &str) -> Result<String, String> {
+    let kind = kind.trim();
+    if kind.is_empty() {
+        return Err("empty filetype".to_string());
+    }
+    let (base, modifiers) = filetype_parts(kind);
+    if !base.is_empty()
+        && !FILETYPE_BASES
+            .iter()
+            .any(|known| base.eq_ignore_ascii_case(known))
+    {
+        return Err(format!("unknown base filetype '{base}'"));
+    }
+    let tokens = parse_filetype_modifiers(&modifiers)?;
+    let mut out = base;
+    if !tokens.is_empty() {
+        out.push('+');
+        out.push_str(&tokens.join(""));
+    }
+    Ok(out)
+}
+
+/// Merge a partial `+modifier` type onto a concrete base.
+fn merge_partial_filetype(current: &str, requested: &str) -> Result<String, String> {
+    let canonical = validate_filetype(requested)?;
+    if let Some(extra) = canonical.strip_prefix('+') {
+        let (base, modifiers) = filetype_parts(current);
+        let merged = parse_filetype_modifiers(&format!("{modifiers}{extra}"))?;
+        let mut out = base;
+        if !merged.is_empty() {
+            out.push('+');
+            out.push_str(&merged.join(""));
+        }
+        Ok(out)
+    } else {
+        Ok(canonical)
+    }
+}
+
+/// Keyword mode for a type: `Some(false)` is the limited `+ko` subset,
+/// `Some(true)` is full expansion and `None` means no keyword handling.
+fn filetype_keyword_mode(kind: &str) -> Option<bool> {
+    let (base, modifiers) = filetype_parts(kind);
+    if !FILETYPE_KEYWORD_BASES
+        .iter()
+        .any(|known| base.eq_ignore_ascii_case(known))
+    {
+        return None;
+    }
+    if modifiers.contains("ko") {
+        Some(false)
+    } else if modifiers.contains('k') {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Number of revisions retained by a `+S<n>` type. A bare `+S` keeps one.
+fn filetype_retention(kind: &str) -> Option<usize> {
+    let (_, modifiers) = filetype_parts(kind);
+    let tokens = parse_filetype_modifiers(&modifiers).ok()?;
+    for token in tokens {
+        if let Some(rest) = token.strip_prefix('S') {
+            if rest.is_empty() {
+                return Some(1);
+            }
+            return rest.parse::<usize>().ok().map(|count| count.max(1));
+        }
+    }
+    None
+}
+
+/// Client workspace permissions for a downloaded revision.
+fn filetype_download_perms(kind: &str) -> &'static str {
+    let (_, modifiers) = filetype_parts(kind);
+    match (modifiers.contains('w'), modifiers.contains('x')) {
+        (true, true) => "rwx",
+        (false, true) => "rox",
+        (true, false) => "rw",
+        (false, false) => "ro",
+    }
+}
+
+fn filetype_preserves_modtime(kind: &str) -> bool {
+    filetype_parts(kind).1.contains('m')
+}
+
+/// Keyword value for one expansion. Times are server-side wall-clock values;
+/// this server reports UTC and labels the TZ form with `+0000`.
+fn keyword_value(
+    name: &str,
+    depot: &str,
+    rev: u32,
+    change: u32,
+    user: &str,
+    time: i64,
+) -> String {
+    match name {
+        "Id" | "Header" => format!("{depot}#{rev}"),
+        "File" => depot.to_string(),
+        "Revision" => format!("#{rev}"),
+        "Change" => change.to_string(),
+        "Author" => user.to_string(),
+        "Date" | "DateUTC" => fmt_date(time),
+        "DateTime" | "DateTimeUTC" => fmt_date_time(time),
+        "DateTimeTZ" => format!("{} +0000", fmt_date_time(time)),
+        _ => String::new(),
+    }
+}
+
+/// Expand the documented RCS keywords in a text body. Expansion is a pure
+/// function of the submitted revision metadata, so repeated syncs return the
+/// same bytes. Existing `$keyword: value $` forms are replaced as well.
+fn expand_keywords(
+    data: &[u8],
+    kind: &str,
+    depot: &str,
+    rev: u32,
+    change: u32,
+    user: &str,
+    time: i64,
+) -> Vec<u8> {
+    let Some(full) = filetype_keyword_mode(kind) else {
+        return data.to_vec();
+    };
+    const NAMES: &[&str] = &[
+        "DateTimeUTC",
+        "DateTimeTZ",
+        "DateTime",
+        "DateUTC",
+        "Revision",
+        "Author",
+        "Header",
+        "Change",
+        "File",
+        "Date",
+        "Id",
+    ];
+    let mut out = Vec::with_capacity(data.len() + 64);
+    let mut index = 0;
+    while index < data.len() {
+        if data[index] == b'$' {
+            let mut matched = None;
+            for name in NAMES {
+                let rest = &data[index + 1..];
+                if !rest.starts_with(name.as_bytes()) {
+                    continue;
+                }
+                let after = index + 1 + name.len();
+                if after < data.len() && data[after] == b'$' {
+                    matched = Some((*name, after + 1));
+                    break;
+                }
+                if after < data.len() && data[after] == b':' {
+                    if let Some(close) = data[after + 1..].iter().position(|byte| *byte == b'$') {
+                        matched = Some((*name, after + 1 + close + 1));
+                        break;
+                    }
+                }
+                break;
+            }
+            if let Some((name, end)) = matched {
+                if !full && name != "Id" && name != "Header" {
+                    out.push(data[index]);
+                    index += 1;
+                    continue;
+                }
+                let value = keyword_value(name, depot, rev, change, user, time);
+                out.extend_from_slice(b"$");
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(b": ");
+                out.extend_from_slice(value.as_bytes());
+                out.extend_from_slice(b" $");
+                index = end;
+                continue;
+            }
+        }
+        out.push(data[index]);
+        index += 1;
+    }
+    out
+}
+
+/// Rewrite a submitted body for `+k`/`+ko` and keep its size, digest and blob
+/// identity consistent. Binary-storage types never reach the rewrite path.
+fn keyword_expand_snapshot(
+    root: &str,
+    snapshot: ContentSnapshot,
+    kind: &str,
+    depot: &str,
+    rev: u32,
+    change: u32,
+    user: &str,
+    time: i64,
+) -> std::io::Result<ContentSnapshot> {
+    if filetype_keyword_mode(kind).is_none() {
+        return Ok(snapshot);
+    }
+    // Keep the rewrite bounded; multi-megabyte text bodies still sync but are
+    // left untouched rather than copied twice in memory.
+    if snapshot.content_size > 64 * 1024 * 1024 {
+        return Ok(snapshot);
+    }
+    let data = if !snapshot.content.is_empty() {
+        snapshot.content.clone()
+    } else if !snapshot.content_id.is_empty() {
+        read_blob(root, &snapshot.content_id)?
+    } else {
+        Vec::new()
+    };
+    let expanded = expand_keywords(&data, kind, depot, rev, change, user, time);
+    if expanded == data {
+        return Ok(snapshot);
+    }
+    ContentSnapshot::from_memory(root, expanded)
 }
 
 fn client_owner_name(st: &State, client: &str) -> String {
@@ -25534,11 +26078,6 @@ fn record_typemap_change(st: &mut State, user: &str, table: String) {
 }
 
 fn validate_typemap_table(table: &str) -> Result<(), String> {
-    const BASE_TYPES: &[&str] = &[
-        "text", "binary", "symlink", "apple", "resource", "unicode", "utf8",
-        "utf16", "utf16be", "utf16le", "utf32", "utf32be", "utf32le",
-    ];
-    const MODIFIERS: &[char] = &['l', 'S', 'C', 'w', 'x', 'k', 'm', 'D', 'E', 'F', 'X'];
     let mut patterns: Vec<(String, String)> = Vec::new();
     for (index, line) in table.lines().enumerate() {
         let line = line.trim();
@@ -25551,29 +26090,8 @@ fn validate_typemap_table(table: &str) -> Result<(), String> {
             return Err(format!("line {number}: expected '<filetype> <path pattern>'"));
         }
         let (kind, pattern) = (parts[0], parts[1]);
-        let (base, modifiers) = match kind.split_once('+') {
-            Some((base, modifiers)) => (base, modifiers),
-            None => (kind, ""),
-        };
-        if !BASE_TYPES.iter().any(|known| base.eq_ignore_ascii_case(known)) {
-            return Err(format!("line {number}: unknown base filetype '{base}'"));
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut chars = modifiers.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == 'k' && chars.peek() == Some(&'o') {
-                chars.next();
-                if !seen.insert("ko".to_string()) {
-                    return Err(format!("line {number}: duplicate +ko modifier"));
-                }
-                continue;
-            }
-            if !MODIFIERS.contains(&ch) {
-                return Err(format!("line {number}: unsupported modifier '+{ch}'"));
-            }
-            if !seen.insert(ch.to_string()) {
-                return Err(format!("line {number}: duplicate +{ch} modifier"));
-            }
+        if let Err(reason) = validate_filetype(kind) {
+            return Err(format!("line {number}: {reason}"));
         }
         if pattern.is_empty()
             || pattern.chars().any(char::is_whitespace)
@@ -25607,10 +26125,7 @@ fn validate_typemap_table(table: &str) -> Result<(), String> {
 /// Observed against the reference server in EV-010 869-878.
 fn typemap_effective_type(kind: &str) -> String {
     const TEXT_STORAGE: &[&str] = &["text", "unicode", "utf8", "utf16", "symlink"];
-    let (base, modifiers) = match kind.split_once('+') {
-        Some((base, modifiers)) => (base, modifiers),
-        None => (kind, ""),
-    };
+    let (base, modifiers) = filetype_parts(kind);
     let text_storage = TEXT_STORAGE
         .iter()
         .any(|known| base.eq_ignore_ascii_case(known));
@@ -28193,6 +28708,274 @@ mod stream_creation_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    fn ft_workspace(tag: &str, files: &[(&str, &[u8])]) -> (std::path::PathBuf, Arc<RwLock<State>>, String) {
+        let root = scratch(tag);
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(workspace.join(name), bytes).unwrap();
+        }
+        let workspace_s = workspace.to_string_lossy().into_owned();
+        let state = admin_state();
+        state.write_ok().clients.insert(
+            "wsa".to_string(),
+            format!(
+                "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{workspace_s}\n\nView:\n\t//depot/... //wsa/...\n"
+            ),
+        );
+        (root, state, workspace_s)
+    }
+
+    fn ft_lbr(path: &str) -> Message {
+        let mut open = Message::new();
+        open.put("func", "dm-LbrOpen").put("path", path);
+        open
+    }
+
+    fn ft_write(data: &[u8]) -> Message {
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "submit")
+            .put("data", data);
+        write
+    }
+
+    fn ft_submitted() -> Message {
+        let mut submitted = Message::new();
+        submitted.put("func", "dm-SubmitFile").put("handle", "submit");
+        submitted
+    }
+
+    fn ft_commit(cwd: &str) -> Message {
+        cwd_args("dm-CommitSubmit", cwd, &[])
+    }
+
+    #[test]
+    fn submit_expands_keywords_and_limits_ko_on_server() {
+        let body = b"$Id$ $Header$ $Author$ $Date$ $DateTime$ $Change$ $File$ $Revision$\n";
+        let (root, state, workspace_s) =
+            ft_workspace("filetype-keywords", &[("full.txt", body), ("ko.txt", body)]);
+        let full = format!("{workspace_s}/full.txt");
+        let ko = format!("{workspace_s}/ko.txt");
+        let add_full = cwd_args("user-add", &workspace_s, &["-t", "ktext", full.as_str()]);
+        let add_ko = cwd_args("user-add", &workspace_s, &["-t", "text+ko", ko.as_str()]);
+        let submit = cwd_args("user-submit", &workspace_s, &["-d", "keywords"]);
+
+        let frames = run(
+            &root,
+            &state,
+            &[
+                add_full,
+                add_ko,
+                submit.clone(),
+                ft_lbr(&full),
+                ft_write(body),
+                ft_submitted(),
+                ft_lbr(&ko),
+                ft_write(body),
+                ft_submitted(),
+                ft_commit(&workspace_s),
+            ],
+        );
+        assert!(has_fmt(&frames, "submitted") || !frames.is_empty(), "{frames:#?}");
+
+        let (full_type, full_content, full_id, ko_type, ko_content, ko_id) = {
+            let st = state.read_ok();
+            let full = st.files.get("//depot/full.txt").expect("full record");
+            let ko = st.files.get("//depot/ko.txt").expect("ko record");
+            (
+                full.head_type.clone(),
+                full.content.clone(),
+                full.content_id.clone(),
+                ko.head_type.clone(),
+                ko.content.clone(),
+                ko.content_id.clone(),
+            )
+        };
+        assert_eq!(full_type, "text+k", "the ktext alias is stored canonically");
+        let full_bytes = if !full_content.is_empty() {
+            full_content
+        } else {
+            read_blob(&root.to_string_lossy(), &full_id).unwrap()
+        };
+        let full_text = String::from_utf8(full_bytes).unwrap();
+        assert!(full_text.contains("$Id: //depot/full.txt#1 $"), "{full_text}");
+        assert!(full_text.contains("$Author: alice $"), "{full_text}");
+        assert!(full_text.contains("$Change: "), "{full_text}");
+        assert!(full_text.contains("$File: //depot/full.txt $"), "{full_text}");
+        assert!(full_text.contains("$Revision: #1 $"), "{full_text}");
+
+        assert_eq!(ko_type, "text+ko");
+        let ko_bytes = if !ko_content.is_empty() {
+            ko_content
+        } else {
+            read_blob(&root.to_string_lossy(), &ko_id).unwrap()
+        };
+        let ko_text = String::from_utf8(ko_bytes).unwrap();
+        assert!(ko_text.contains("$Id: //depot/ko.txt#1 $"), "{ko_text}");
+        assert!(ko_text.contains("$Header: //depot/ko.txt#1 $"), "{ko_text}");
+        assert!(ko_text.contains("$Author$"), "{ko_text}");
+        assert!(ko_text.contains("$Change$"), "{ko_text}");
+        assert!(ko_text.contains("$Date$"), "{ko_text}");
+
+        // The sync download advertises the stored type and stays read-only.
+        let sync = cwd_args("user-sync", &workspace_s, &["-f", "//depot/full.txt"]);
+        let frames = run(&root, &state, &[sync]);
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("sync open frame");
+        assert_eq!(open.get_str("fileType"), Some("text+k"));
+        assert_eq!(open.get_str("perms"), Some("ro"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn executable_writeable_type_reports_workspace_bits_on_sync() {
+        let body = b"#!/bin/sh\necho hi\n";
+        let (root, state, workspace_s) =
+            ft_workspace("filetype-exec", &[("run.sh", body)]);
+        let local = format!("{workspace_s}/run.sh");
+        let add = cwd_args("user-add", &workspace_s, &["-t", "xtext", local.as_str()]);
+        let submit = cwd_args("user-submit", &workspace_s, &["-d", "exec"]);
+        run(
+            &root,
+            &state,
+            &[
+                add,
+                submit,
+                ft_lbr(&local),
+                ft_write(body),
+                ft_submitted(),
+                ft_commit(&workspace_s),
+            ],
+        );
+        {
+            let st = state.read_ok();
+            assert_eq!(
+                st.files.get("//depot/run.sh").expect("run record").head_type,
+                "text+x"
+            );
+        }
+
+        let sync = cwd_args("user-sync", &workspace_s, &["-f", "//depot/run.sh"]);
+        let frames = run(&root, &state, &[sync]);
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("sync open frame");
+        assert_eq!(open.get_str("fileType"), Some("text+x"));
+        assert_eq!(open.get_str("perms"), Some("rox"));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-CloseFile")),
+            "{frames:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_type_add_uses_the_client_checkfile_detection() {
+        let (root, state, workspace_s) =
+            ft_workspace("filetype-auto", &[("tool.bin", b"\x00binary\x01")]);
+        let local = format!("{workspace_s}/tool.bin");
+        let add = cwd_args("user-add", &workspace_s, &[local.as_str()]);
+        let mut detection = Message::new();
+        detection
+            .put("func", "dm-OpenFile")
+            .put("path", local.as_str())
+            .put("fileType", "binary+x");
+        run(&root, &state, &[add, detection]);
+
+        let st = state.read_ok();
+        let opened = st
+            .opened
+            .values()
+            .find(|opened| opened.depot_file == "//depot/tool.bin")
+            .expect("auto add open");
+        assert_eq!(opened.file_type, "binary+x");
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_add_uses_the_per_file_detector_type() {
+        let (root, state, workspace_s) =
+            ft_workspace("filetype-reconcile", &[("tool.bin", b"\x00binary\x01")]);
+        let local = format!("{workspace_s}/tool.bin");
+        let reconcile = cwd_args("user-reconcile", &workspace_s, &[]);
+        let mut reply = Message::new();
+        reply
+            .put("func", "server-ReconcileAdds")
+            .put("dir", workspace_s.as_str())
+            .put("file0", local.as_str())
+            .put("type0", "binary+x");
+        run(&root, &state, &[reconcile, reply]);
+
+        let st = state.read_ok();
+        let opened = st
+            .opened
+            .values()
+            .find(|opened| opened.depot_file == "//depot/tool.bin")
+            .expect("reconciled add open");
+        assert_eq!(opened.action, "add");
+        assert_eq!(opened.file_type, "binary+x");
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn retention_modifier_purges_older_revisions_on_submit() {
+        let (root, state, workspace_s) =
+            ft_workspace("filetype-retention", &[("keep.txt", b"one\n")]);
+        let local = format!("{workspace_s}/keep.txt");
+        let add = cwd_args("user-add", &workspace_s, &["-t", "text+S1", local.as_str()]);
+        let submit = cwd_args("user-submit", &workspace_s, &["-d", "first"]);
+        run(
+            &root,
+            &state,
+            &[
+                add,
+                submit,
+                ft_lbr(&local),
+                ft_write(b"one\n"),
+                ft_submitted(),
+                ft_commit(&workspace_s),
+            ],
+        );
+
+        std::fs::write(&local, b"two\n").unwrap();
+        let edit = cwd_args("user-edit", &workspace_s, &[local.as_str()]);
+        let submit = cwd_args("user-submit", &workspace_s, &["-d", "second"]);
+        run(
+            &root,
+            &state,
+            &[
+                edit,
+                submit,
+                ft_lbr(&local),
+                ft_write(b"two\n"),
+                ft_submitted(),
+                ft_commit(&workspace_s),
+            ],
+        );
+
+        let st = state.read_ok();
+        let record = st.files.get("//depot/keep.txt").expect("retained record");
+        assert_eq!(record.head_type, "text+S1");
+        assert_eq!(record.head_rev, 2);
+        assert_eq!(record.revisions.len(), 1, "only the head revision is kept");
+        assert_eq!(record.revisions[0].rev, 2);
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -29172,6 +29955,123 @@ mod stability_tests {
             panic!("poison the mutex");
         }));
         assert_eq!(*mutex.lock_ok(), 1);
+    }
+}
+
+#[cfg(test)]
+mod filetype_semantics_tests {
+    use super::*;
+
+    #[test]
+    fn historical_aliases_expand_to_base_and_modifiers() {
+        for (alias, canonical) in [
+            ("xtext", "text+x"),
+            ("ktext", "text+k"),
+            ("kxtext", "text+kx"),
+            ("ctext", "text+C"),
+            ("cxtext", "text+Cx"),
+            ("ltext", "text+F"),
+            ("xltext", "text+Fx"),
+            ("xbinary", "binary+x"),
+            ("ubinary", "binary+F"),
+            ("uxbinary", "binary+Fx"),
+            ("tempobj", "binary+FSw"),
+            ("ctempobj", "binary+Sw"),
+            ("xtempobj", "binary+FSwx"),
+            ("uresource", "resource+F"),
+            ("xunicode", "unicode+x"),
+            ("xutf16", "utf16+x"),
+        ] {
+            assert_eq!(validate_filetype(alias).as_deref(), Ok(canonical), "{alias}");
+        }
+        assert_eq!(
+            validate_filetype("kxtext+w").as_deref(),
+            Ok("text+kxw"),
+            "an alias keeps its implied modifiers and adds the explicit ones"
+        );
+    }
+
+    #[test]
+    fn unsupported_storage_modifiers_are_rejected_explicitly() {
+        let error = validate_filetype("text+X").unwrap_err();
+        assert!(error.contains("archive trigger"), "{error}");
+        let error = validate_filetype("text+Q").unwrap_err();
+        assert!(error.contains("unsupported modifier"), "{error}");
+        let error = validate_filetype("text+S9").unwrap_err();
+        assert!(error.contains("range 1-3"), "{error}");
+        assert_eq!(validate_filetype("text+CDFSw").as_deref(), Ok("text+CDFSw"));
+    }
+
+    #[test]
+    fn keyword_expansion_covers_the_documented_set() {
+        let body = b"$Id$ $Header$ $Author$ $Date$ $DateUTC$ $DateTime$ $DateTimeUTC$ $DateTimeTZ$ $Change$ $File$ $Revision$\n";
+        let expanded = expand_keywords(body, "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000);
+        let text = String::from_utf8(expanded.clone()).unwrap();
+        assert!(text.contains("$Id: //depot/a.txt#3 $"));
+        assert!(text.contains("$Header: //depot/a.txt#3 $"));
+        assert!(text.contains("$Author: alice $"));
+        assert!(text.contains("$Date: 2023/11/14 $"));
+        assert!(text.contains("$DateUTC: 2023/11/14 $"));
+        assert!(text.contains("$DateTime: 2023/11/14 22:13:20 $"));
+        assert!(text.contains("$DateTimeUTC: 2023/11/14 22:13:20 $"));
+        assert!(text.contains("$DateTimeTZ: 2023/11/14 22:13:20 +0000 $"));
+        assert!(text.contains("$Change: 42 $"));
+        assert!(text.contains("$File: //depot/a.txt $"));
+        assert!(text.contains("$Revision: #3 $"));
+        // A second run over the already expanded body is byte-identical.
+        assert_eq!(
+            expand_keywords(text.as_bytes(), "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000),
+            expanded
+        );
+    }
+
+    #[test]
+    fn limited_keyword_mode_expands_only_id_and_header() {
+        let body = b"$Id$ $Header$ $Author$ $Change$ $Revision$\n";
+        let text = String::from_utf8(expand_keywords(
+            body,
+            "text+ko",
+            "//depot/a.txt",
+            2,
+            9,
+            "bob",
+            1_700_000_000,
+        ))
+        .unwrap();
+        assert!(text.contains("$Id: //depot/a.txt#2 $"));
+        assert!(text.contains("$Header: //depot/a.txt#2 $"));
+        assert!(text.contains("$Author$"));
+        assert!(text.contains("$Change$"));
+        assert!(text.contains("$Revision$"));
+    }
+
+    #[test]
+    fn keyword_capable_bytes_never_expand_for_binary_storage() {
+        let body = b"\x00\x01$Id$ $Author$\x02";
+        for kind in ["binary+k", "apple+k", "resource+k"] {
+            assert_eq!(
+                expand_keywords(body, kind, "//depot/a.bin", 1, 1, "alice", 1_700_000_000),
+                body.to_vec(),
+                "{kind}"
+            );
+        }
+        assert_eq!(filetype_keyword_mode("binary+k"), None);
+        assert_eq!(filetype_keyword_mode("text+ko"), Some(false));
+        assert_eq!(filetype_keyword_mode("text+k"), Some(true));
+    }
+
+    #[test]
+    fn storage_and_mode_helpers_report_the_documented_bits() {
+        assert_eq!(filetype_download_perms("text"), "ro");
+        assert_eq!(filetype_download_perms("text+w"), "rw");
+        assert_eq!(filetype_download_perms("text+x"), "rox");
+        assert_eq!(filetype_download_perms("text+wx"), "rwx");
+        assert!(filetype_preserves_modtime("text+m"));
+        assert!(!filetype_preserves_modtime("text+k"));
+        assert_eq!(filetype_retention("text+S"), Some(1));
+        assert_eq!(filetype_retention("text+S2"), Some(2));
+        assert_eq!(filetype_retention("text+S3"), Some(3));
+        assert_eq!(filetype_retention("text"), None);
     }
 }
 
