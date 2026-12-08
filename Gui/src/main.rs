@@ -10237,7 +10237,1168 @@ fn render_markdown(ui: &mut egui::Ui, lines: &[String]) {
 /// Plain text preview: line-number gutter plus the line body, with both scroll
 /// axes enabled. Only rows intersecting the viewport are painted, so a 5k-line
 /// cap never turns into 5k widgets per frame.
-fn draw_text_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: bool) {
+// ---------------------------------------------------------------------------
+// Preview syntax highlighting (P1-3)
+//
+// Highlighting is a paint-only pass over the same decoded strings that the raw
+// preview shows. The tokenizer never rewrites a line: spans borrow byte ranges
+// from it, so selection, copy and the raw view keep the untouched content. Only
+// a small set of common source and configuration formats is recognised. An
+// unknown extension, a truncated preview or an unexpectedly long line falls
+// back to the original plain painter. There is no network access, no external
+// process and no bundled theme or asset.
+// ---------------------------------------------------------------------------
+
+const PREVIEW_SYNTAX_MAX_LINE_CHARS: usize = 2000;
+const PREVIEW_SYNTAX_MAX_SPANS: usize = 1200;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SyntaxLanguage {
+    Rust,
+    Python,
+    Shell,
+    Json,
+    Yaml,
+    Toml,
+    C,
+    Markdown,
+}
+
+impl SyntaxLanguage {
+    fn from_extension(ext: &str) -> Option<Self> {
+        let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        match ext.as_str() {
+            "rs" => Some(Self::Rust),
+            "py" | "pyw" => Some(Self::Python),
+            "sh" | "bash" | "zsh" | "ksh" => Some(Self::Shell),
+            "json" => Some(Self::Json),
+            "yaml" | "yml" => Some(Self::Yaml),
+            "toml" => Some(Self::Toml),
+            "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" => Some(Self::C),
+            "md" | "markdown" | "mdown" => Some(Self::Markdown),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::Shell => "Shell",
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+            Self::C => "C/C++",
+            Self::Markdown => "Markdown",
+        }
+    }
+}
+
+/// The language used for the *current* preview, or `None` for the exact plain
+/// fallback. A truncated payload is deliberately unhighlighted: the visible
+/// prefix may end inside a comment or string, and the task requires oversized
+/// files to stay raw rather than show a misleading half-token.
+fn preview_syntax_language(ext: &str, truncated: bool) -> Option<SyntaxLanguage> {
+    if truncated {
+        None
+    } else {
+        SyntaxLanguage::from_extension(ext)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SyntaxClass {
+    Plain,
+    Keyword,
+    String,
+    Comment,
+    Number,
+    Type,
+    Function,
+    Property,
+    Heading,
+    Link,
+    Punctuation,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SyntaxSpan {
+    start: usize,
+    end: usize,
+    class: SyntaxClass,
+}
+
+fn push_syntax_span(spans: &mut Vec<SyntaxSpan>, start: usize, end: usize, class: SyntaxClass) {
+    if start >= end || spans.len() >= PREVIEW_SYNTAX_MAX_SPANS {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.end == start && last.class == class {
+            last.end = end;
+            return;
+        }
+    }
+    spans.push(SyntaxSpan { start, end, class });
+}
+
+fn next_non_space_char(line: &str, mut pos: usize) -> Option<char> {
+    while pos < line.len() {
+        let ch = line[pos..].chars().next()?;
+        if !ch.is_whitespace() {
+            return Some(ch);
+        }
+        pos += ch.len_utf8();
+    }
+    None
+}
+
+fn word_is(word: &str, list: &[&str]) -> bool {
+    list.contains(&word)
+}
+
+fn c_char_literal_end(line: &str, start: usize) -> Option<usize> {
+    let tail = line.get(start + 1..)?;
+    let first = tail.chars().next()?;
+    let after_escape = if first == '\\' { 1 + first.len_utf8() } else { first.len_utf8() };
+    let body_start = start + 1 + after_escape;
+    if body_start > line.len() {
+        return None;
+    }
+    let limit = (body_start + 16).min(line.len());
+    let close = line[body_start..limit].find('\'')?;
+    Some(body_start + close + 1)
+}
+
+struct SyntaxScan<'a> {
+    line: &'a str,
+    pos: usize,
+    spans: Vec<SyntaxSpan>,
+}
+
+impl<'a> SyntaxScan<'a> {
+    fn new(line: &'a str) -> Self {
+        Self {
+            line,
+            pos: 0,
+            spans: Vec::new(),
+        }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.line[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn starts_with(&self, text: &str) -> bool {
+        self.rest().starts_with(text)
+    }
+
+    fn push(&mut self, start: usize, end: usize, class: SyntaxClass) {
+        push_syntax_span(&mut self.spans, start, end, class);
+    }
+
+    fn identifier(&mut self) -> Option<(usize, usize)> {
+        let start = self.pos;
+        let first = self.peek()?;
+        if !(first == '_' || first.is_alphabetic()) {
+            return None;
+        }
+        self.bump();
+        while let Some(ch) = self.peek() {
+            if ch == '_' || ch.is_alphanumeric() {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Some((start, self.pos))
+    }
+
+    fn number(&mut self) -> Option<(usize, usize)> {
+        let start = self.pos;
+        if !self.peek()?.is_ascii_digit() {
+            return None;
+        }
+        self.bump();
+        while let Some(ch) = self.peek() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_') {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Some((start, self.pos))
+    }
+
+    fn quoted(&mut self, quote: char, escapes: bool) -> Option<(usize, usize)> {
+        if self.peek() != Some(quote) {
+            return None;
+        }
+        let start = self.pos;
+        self.bump();
+        while let Some(ch) = self.peek() {
+            self.bump();
+            if escapes && ch == '\\' {
+                if self.peek().is_some() {
+                    self.bump();
+                }
+                continue;
+            }
+            if ch == quote {
+                break;
+            }
+        }
+        Some((start, self.pos))
+    }
+
+    fn triple_quoted(&mut self, quote: char) -> Option<(usize, usize)> {
+        let marker = if quote == '\'' { "'''" } else { "\"\"\"" };
+        if !self.starts_with(marker) {
+            return None;
+        }
+        let start = self.pos;
+        self.pos += marker.len();
+        while self.pos < self.line.len() {
+            if self.starts_with(marker) {
+                self.pos += marker.len();
+                break;
+            }
+            self.bump();
+        }
+        Some((start, self.pos))
+    }
+
+    /// `#` starts a comment only at the start of a line or after whitespace for
+    /// the formats where a hash can also appear inside a value.
+    fn hash_comment(&mut self, needs_space: bool) -> bool {
+        if self.peek() != Some('#') {
+            return false;
+        }
+        if needs_space {
+            let allowed = self.line[..self.pos]
+                .chars()
+                .last()
+                .map_or(true, |ch| ch.is_whitespace());
+            if !allowed {
+                return false;
+            }
+        }
+        let start = self.pos;
+        self.pos = self.line.len();
+        self.push(start, self.pos, SyntaxClass::Comment);
+        true
+    }
+
+    fn line_comment(&mut self, marker: &str) -> bool {
+        if !self.starts_with(marker) {
+            return false;
+        }
+        let start = self.pos;
+        self.pos = self.line.len();
+        self.push(start, self.pos, SyntaxClass::Comment);
+        true
+    }
+
+    fn block_comment(&mut self) -> bool {
+        if !self.starts_with("/*") {
+            return false;
+        }
+        let start = self.pos;
+        self.pos += 2;
+        if let Some(offset) = self.rest().find("*/") {
+            self.pos += offset + 2;
+        } else {
+            self.pos = self.line.len();
+        }
+        self.push(start, self.pos, SyntaxClass::Comment);
+        true
+    }
+
+    fn rust_raw_string(&mut self) -> bool {
+        let rest = self.rest();
+        let Some(after_r) = rest.strip_prefix('r') else {
+            return false;
+        };
+        let mut hash_count = 0usize;
+        let mut body = None;
+        for (index, ch) in after_r.char_indices() {
+            match ch {
+                '#' => hash_count += 1,
+                '"' => {
+                    body = Some(index + 1);
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        let Some(body_start) = body else {
+            return false;
+        };
+        let start = self.pos;
+        let tail = &after_r[body_start..];
+        let closing = format!("\"{}", "#".repeat(hash_count));
+        let body_len = tail
+            .find(&closing)
+            .map_or(tail.len(), |value| value + closing.len());
+        self.pos = (start + 1 + body_start + body_len).min(self.line.len());
+        self.push(start, self.pos, SyntaxClass::String);
+        true
+    }
+
+    fn shell_variable(&mut self) -> bool {
+        if self.peek() != Some('$') {
+            return false;
+        }
+        let start = self.pos;
+        self.bump();
+        match self.peek() {
+            Some('{') => {
+                self.bump();
+                while let Some(ch) = self.peek() {
+                    self.bump();
+                    if ch == '}' {
+                        break;
+                    }
+                }
+            }
+            Some(ch) if ch == '_' || ch.is_alphanumeric() => {
+                self.bump();
+                while let Some(ch) = self.peek() {
+                    if ch == '_' || ch.is_alphanumeric() {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                self.bump();
+            }
+            None => {}
+        }
+        self.push(start, self.pos, SyntaxClass::Property);
+        true
+    }
+}
+
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+    "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
+    "type", "unsafe", "use", "where", "while", "yield",
+];
+const RUST_TYPES: &[&str] = &[
+    "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize", "str", "String",
+    "u8", "u16", "u32", "u64", "u128", "usize", "Option", "Result", "Vec",
+];
+const PYTHON_KEYWORDS: &[&str] = &[
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+    "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return", "True",
+    "try", "while", "with", "yield",
+];
+const PYTHON_TYPES: &[&str] = &["bool", "bytes", "dict", "float", "int", "list", "object", "set", "str", "tuple"];
+const SHELL_KEYWORDS: &[&str] = &[
+    "case", "do", "done", "elif", "else", "esac", "fi", "for", "function", "if", "in",
+    "select", "then", "time", "until", "while",
+];
+const SHELL_TYPES: &[&str] = &["declare", "export", "local", "readonly", "typeset", "unset"];
+const JSON_KEYWORDS: &[&str] = &["false", "null", "true"];
+const JSON_TYPES: &[&str] = &[];
+const C_KEYWORDS: &[&str] = &[
+    "alignas", "alignof", "asm", "auto", "break", "case", "catch", "class", "const",
+    "constexpr", "continue", "default", "delete", "do", "else", "enum", "explicit", "extern",
+    "false", "for", "friend", "goto", "if", "inline", "mutable", "namespace", "new", "noexcept",
+    "nullptr", "operator", "override", "private", "protected", "public", "register", "return",
+    "sizeof", "static", "struct", "switch", "template", "this", "throw", "true", "try",
+    "typedef", "typename", "union", "using", "virtual", "volatile", "while",
+];
+const C_TYPES: &[&str] = &[
+    "bool", "char", "double", "float", "int", "long", "short", "signed", "size_t", "unsigned",
+    "void", "wchar_t",
+];
+
+struct CodeSyntaxConfig {
+    keywords: &'static [&'static str],
+    types: &'static [&'static str],
+    line_comment: Option<&'static str>,
+    hash_comment: Option<bool>,
+    block_comment: bool,
+    single_quoted: bool,
+    double_quoted: bool,
+    backtick_quoted: bool,
+    char_literal: bool,
+    triple_quoted: bool,
+    rust_raw: bool,
+    shell_vars: bool,
+    json_props: bool,
+    preprocessor: bool,
+    decorator: bool,
+}
+
+fn tokenize_c_preprocessor(line: &str, hash_at: usize) -> Vec<SyntaxSpan> {
+    let mut scan = SyntaxScan::new(line);
+    scan.pos = hash_at;
+    scan.bump();
+    while let Some(ch) = scan.peek() {
+        if ch.is_whitespace() {
+            scan.bump();
+        } else {
+            break;
+        }
+    }
+    let directive = scan.identifier();
+    let mut directive_name = "";
+    if let Some((start, end)) = directive {
+        directive_name = &line[start..end];
+        scan.push(start, end, SyntaxClass::Keyword);
+    }
+    if directive_name == "include" || directive_name == "import" {
+        while let Some(ch) = scan.peek() {
+            match ch {
+                '<' => {
+                    let start = scan.pos;
+                    while let Some(inner) = scan.bump() {
+                        if inner == '>' {
+                            break;
+                        }
+                    }
+                    scan.push(start, scan.pos, SyntaxClass::String);
+                }
+                '"' => {
+                    if let Some((start, end)) = scan.quoted('"', true) {
+                        scan.push(start, end, SyntaxClass::String);
+                    }
+                }
+                _ => {
+                    scan.bump();
+                }
+            }
+        }
+    } else if directive_name == "define" {
+        while let Some(ch) = scan.peek() {
+            if ch.is_whitespace() {
+                scan.bump();
+            } else {
+                break;
+            }
+        }
+        if let Some((start, end)) = scan.identifier() {
+            scan.push(start, end, SyntaxClass::Function);
+        }
+    }
+    scan.spans
+}
+
+fn tokenize_code(line: &str, cfg: CodeSyntaxConfig) -> Vec<SyntaxSpan> {
+    if cfg.preprocessor {
+        let lead = line.len() - line.trim_start().len();
+        if line[lead..].starts_with('#') {
+            return tokenize_c_preprocessor(line, lead);
+        }
+    }
+    let mut scan = SyntaxScan::new(line);
+    let mut pending_name: Option<SyntaxClass> = None;
+    while let Some(ch) = scan.peek() {
+        if ch.is_whitespace() {
+            scan.bump();
+            continue;
+        }
+        if let Some(marker) = cfg.line_comment {
+            if scan.line_comment(marker) {
+                break;
+            }
+        }
+        if cfg.block_comment && scan.block_comment() {
+            pending_name = None;
+            continue;
+        }
+        if let Some(needs_space) = cfg.hash_comment {
+            if scan.hash_comment(needs_space) {
+                break;
+            }
+        }
+        if cfg.shell_vars && scan.shell_variable() {
+            pending_name = None;
+            continue;
+        }
+        if cfg.rust_raw && scan.rust_raw_string() {
+            pending_name = None;
+            continue;
+        }
+        if cfg.triple_quoted && (ch == '\'' || ch == '"') {
+            let triple = if ch == '\'' {
+                scan.triple_quoted('\'')
+            } else {
+                scan.triple_quoted('"')
+            };
+            if triple.is_some() {
+                pending_name = None;
+                continue;
+            }
+        }
+        if cfg.double_quoted && ch == '"' {
+            if let Some((start, end)) = scan.quoted('"', true) {
+                let class = if cfg.json_props && next_non_space_char(line, end) == Some(':') {
+                    SyntaxClass::Property
+                } else {
+                    SyntaxClass::String
+                };
+                scan.push(start, end, class);
+                pending_name = None;
+                continue;
+            }
+        }
+        if cfg.char_literal && ch == '\'' {
+            let start = scan.pos;
+            if let Some(end) = c_char_literal_end(line, start) {
+                scan.pos = end;
+                scan.push(start, end, SyntaxClass::String);
+                pending_name = None;
+                continue;
+            }
+            scan.bump();
+            continue;
+        }
+        if cfg.single_quoted && ch == '\'' {
+            if let Some((start, end)) = scan.quoted('\'', true) {
+                scan.push(start, end, SyntaxClass::String);
+                pending_name = None;
+                continue;
+            }
+        }
+        if cfg.backtick_quoted && ch == '`' {
+            if let Some((start, end)) = scan.quoted('`', true) {
+                scan.push(start, end, SyntaxClass::String);
+                pending_name = None;
+                continue;
+            }
+        }
+        if cfg.decorator && ch == '@' {
+            scan.bump();
+            if let Some((start, end)) = scan.identifier() {
+                scan.push(start, end, SyntaxClass::Function);
+            }
+            pending_name = None;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            if let Some((start, end)) = scan.number() {
+                scan.push(start, end, SyntaxClass::Number);
+                pending_name = None;
+                continue;
+            }
+        }
+        if let Some((start, end)) = scan.identifier() {
+            let word = &line[start..end];
+            let next = next_non_space_char(line, end);
+            let class = if let Some(queued) = pending_name.take() {
+                queued
+            } else if word_is(word, cfg.types) {
+                SyntaxClass::Type
+            } else if word_is(word, cfg.keywords) {
+                SyntaxClass::Keyword
+            } else if cfg.json_props && next == Some(':') {
+                SyntaxClass::Property
+            } else if next == Some('(') {
+                SyntaxClass::Function
+            } else {
+                SyntaxClass::Plain
+            };
+            if class != SyntaxClass::Plain {
+                scan.push(start, end, class);
+            }
+            if matches!(word, "fn" | "def" | "function") {
+                pending_name = Some(SyntaxClass::Function);
+            } else if matches!(
+                word,
+                "class" | "struct" | "enum" | "trait" | "type" | "interface" | "namespace"
+            ) {
+                pending_name = Some(SyntaxClass::Type);
+            }
+            continue;
+        }
+        scan.bump();
+    }
+    scan.spans
+}
+
+fn tokenize_yaml(line: &str) -> Vec<SyntaxSpan> {
+    let mut scan = SyntaxScan::new(line);
+    while let Some(ch) = scan.peek() {
+        if ch.is_whitespace() {
+            scan.bump();
+            continue;
+        }
+        if scan.hash_comment(true) {
+            break;
+        }
+        if scan.starts_with("---") || scan.starts_with("...") {
+            let start = scan.pos;
+            scan.pos += 3;
+            scan.push(start, scan.pos, SyntaxClass::Punctuation);
+            continue;
+        }
+        let bullet = ch == '-'
+            && (scan.pos + 1 >= line.len()
+                || line[scan.pos + 1..]
+                    .chars()
+                    .next()
+                    .map_or(false, |next| next.is_whitespace()));
+        if bullet {
+            let start = scan.pos;
+            scan.bump();
+            scan.push(start, scan.pos, SyntaxClass::Punctuation);
+            continue;
+        }
+        if matches!(ch, '&' | '*' | '!') {
+            let start = scan.pos;
+            scan.bump();
+            while let Some(inner) = scan.peek() {
+                if inner == '_' || inner.is_alphanumeric() || inner == '-' {
+                    scan.bump();
+                } else {
+                    break;
+                }
+            }
+            scan.push(start, scan.pos, SyntaxClass::Type);
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            if let Some((start, end)) = scan.quoted(quote, true) {
+                let class = if next_non_space_char(line, end) == Some(':') {
+                    SyntaxClass::Property
+                } else {
+                    SyntaxClass::String
+                };
+                scan.push(start, end, class);
+                continue;
+            }
+        }
+        if ch.is_ascii_digit() {
+            if let Some((start, end)) = scan.number() {
+                scan.push(start, end, SyntaxClass::Number);
+                continue;
+            }
+        }
+        if let Some((start, end)) = scan.identifier() {
+            let word = &line[start..end];
+            let next = next_non_space_char(line, end);
+            let class = if next == Some(':') {
+                SyntaxClass::Property
+            } else if matches!(
+                word.to_ascii_lowercase().as_str(),
+                "true" | "false" | "null" | "yes" | "no" | "on" | "off"
+            ) {
+                SyntaxClass::Keyword
+            } else {
+                SyntaxClass::Plain
+            };
+            if class != SyntaxClass::Plain {
+                scan.push(start, end, class);
+            }
+            continue;
+        }
+        if matches!(ch, ':' | ',' | '[' | ']' | '{' | '}') {
+            let start = scan.pos;
+            scan.bump();
+            scan.push(start, scan.pos, SyntaxClass::Punctuation);
+            continue;
+        }
+        scan.bump();
+    }
+    scan.spans
+}
+
+fn tokenize_toml(line: &str) -> Vec<SyntaxSpan> {
+    let mut scan = SyntaxScan::new(line);
+    let lead = line.len() - line.trim_start().len();
+    if line[lead..].starts_with('[') {
+        let close = if line[lead..].starts_with("[[") {
+            line[lead..].find("]]").map(|offset| lead + offset + 2)
+        } else {
+            line[lead..].find(']').map(|offset| lead + offset + 1)
+        };
+        if let Some(end) = close {
+            scan.pos = end;
+            scan.push(lead, end, SyntaxClass::Heading);
+        }
+    }
+    while let Some(ch) = scan.peek() {
+        if ch.is_whitespace() {
+            scan.bump();
+            continue;
+        }
+        if scan.hash_comment(true) {
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let triple = if quote == '"' {
+                scan.triple_quoted('"')
+            } else {
+                scan.triple_quoted('\'')
+            };
+            if triple.is_some() {
+                continue;
+            }
+            if let Some((start, end)) = scan.quoted(quote, true) {
+                let class = if matches!(next_non_space_char(line, end), Some('=') | Some('.')) {
+                    SyntaxClass::Property
+                } else {
+                    SyntaxClass::String
+                };
+                scan.push(start, end, class);
+                continue;
+            }
+        }
+        if ch.is_ascii_digit() {
+            let start = scan.pos;
+            scan.bump();
+            while let Some(inner) = scan.peek() {
+                if inner.is_alphanumeric() || matches!(inner, '-' | '_' | ':' | '.' | '+') {
+                    scan.bump();
+                } else {
+                    break;
+                }
+            }
+            scan.push(start, scan.pos, SyntaxClass::Number);
+            continue;
+        }
+        if let Some((start, end)) = scan.identifier() {
+            let word = &line[start..end];
+            let next = next_non_space_char(line, end);
+            let class = if matches!(next, Some('=') | Some('.')) {
+                SyntaxClass::Property
+            } else if matches!(word, "true" | "false") {
+                SyntaxClass::Keyword
+            } else {
+                SyntaxClass::Plain
+            };
+            if class != SyntaxClass::Plain {
+                scan.push(start, end, class);
+            }
+            continue;
+        }
+        if matches!(ch, '=' | ',' | '[' | ']' | '{' | '}' | '.') {
+            let start = scan.pos;
+            scan.bump();
+            scan.push(start, scan.pos, SyntaxClass::Punctuation);
+            continue;
+        }
+        scan.bump();
+    }
+    scan.spans
+}
+
+fn tokenize_markdown(line: &str) -> Vec<SyntaxSpan> {
+    let trimmed = line.trim_start();
+    let lead = line.len() - trimmed.len();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        let start = lead;
+        let end = line.len();
+        let mut spans = Vec::new();
+        push_syntax_span(&mut spans, start, end, SyntaxClass::Punctuation);
+        return spans;
+    }
+    if (trimmed.starts_with("---") || trimmed.starts_with("***") || trimmed.starts_with("___"))
+        && trimmed
+            .chars()
+            .all(|ch| matches!(ch, '-' | '*' | '_' | ' ' | '\t'))
+    {
+        let mut spans = Vec::new();
+        push_syntax_span(&mut spans, lead, line.len(), SyntaxClass::Punctuation);
+        return spans;
+    }
+    let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
+    if hashes > 0 {
+        let after = &trimmed[hashes..];
+        if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
+            let mut spans = Vec::new();
+            push_syntax_span(&mut spans, lead, lead + hashes, SyntaxClass::Punctuation);
+            push_syntax_span(&mut spans, lead + hashes, line.len(), SyntaxClass::Heading);
+            return spans;
+        }
+    }
+    let mut scan = SyntaxScan::new(line);
+    scan.pos = lead;
+    if scan.peek() == Some('>') {
+        let start = scan.pos;
+        scan.bump();
+        scan.push(start, scan.pos, SyntaxClass::Punctuation);
+    }
+    let list_marker = {
+        let rest = scan.rest();
+        let mut chars = rest.chars();
+        let first = chars.next();
+        match first {
+            Some(mark) if matches!(mark, '-' | '*' | '+') => {
+                let next = chars.next();
+                next.map_or(false, |ch| ch.is_whitespace())
+            }
+            Some(digit) if digit.is_ascii_digit() => {
+                let mut digits = 1;
+                let mut next = chars.next();
+                while let Some(ch) = next {
+                    if ch.is_ascii_digit() {
+                        digits += 1;
+                        next = chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                digits > 0 && next == Some('.')
+            }
+            _ => false,
+        }
+    };
+    if list_marker {
+        let start = scan.pos;
+        if scan.peek().map_or(false, |ch| ch.is_ascii_digit()) {
+            while let Some(ch) = scan.peek() {
+                if ch.is_ascii_digit() {
+                    scan.bump();
+                } else {
+                    break;
+                }
+            }
+            if scan.peek() == Some('.') {
+                scan.bump();
+            }
+        } else {
+            scan.bump();
+        }
+        scan.push(start, scan.pos, SyntaxClass::Punctuation);
+    }
+    while let Some(ch) = scan.peek() {
+        if ch == '`' {
+            let start = scan.pos;
+            scan.bump();
+            while let Some(inner) = scan.peek() {
+                scan.bump();
+                if inner == '`' {
+                    break;
+                }
+            }
+            scan.push(start, scan.pos, SyntaxClass::String);
+            continue;
+        }
+        if ch == '<' {
+            let start = scan.pos;
+            scan.bump();
+            let mut close = false;
+            while let Some(inner) = scan.peek() {
+                scan.bump();
+                if inner == '>' {
+                    close = true;
+                    break;
+                }
+            }
+            if close {
+                scan.push(start, scan.pos, SyntaxClass::Link);
+            }
+            continue;
+        }
+        if ch == '!' && scan.rest().starts_with("![") {
+            scan.bump();
+        }
+        if ch == '[' {
+            let text_start = scan.pos;
+            scan.bump();
+            let mut close = None;
+            while let Some(inner) = scan.peek() {
+                if inner == ']' {
+                    close = Some(scan.pos);
+                    scan.bump();
+                    break;
+                }
+                scan.bump();
+            }
+            let Some(text_end) = close else {
+                continue;
+            };
+            let class = if text_start == scan.pos.saturating_sub(1) {
+                SyntaxClass::Plain
+            } else {
+                SyntaxClass::Link
+            };
+            if scan.peek() == Some('(') {
+                scan.bump();
+                let url_start = scan.pos;
+                while let Some(inner) = scan.peek() {
+                    if inner == ')' {
+                        break;
+                    }
+                    scan.bump();
+                }
+                let url_end = scan.pos;
+                if scan.peek() == Some(')') {
+                    scan.bump();
+                }
+                if class != SyntaxClass::Plain {
+                    scan.push(text_start + 1, text_end, class);
+                }
+                if url_start < url_end {
+                    scan.push(url_start, url_end, SyntaxClass::Link);
+                }
+            } else if class != SyntaxClass::Plain {
+                scan.push(text_start + 1, text_end, class);
+            }
+            continue;
+        }
+        if matches!(ch, '*' | '_' | '~' | '\\') {
+            let start = scan.pos;
+            scan.bump();
+            scan.push(start, scan.pos, SyntaxClass::Punctuation);
+            continue;
+        }
+        scan.bump();
+    }
+    scan.spans
+}
+
+fn tokenize_syntax_line(language: SyntaxLanguage, line: &str) -> Vec<SyntaxSpan> {
+    match language {
+        SyntaxLanguage::Rust => tokenize_code(
+            line,
+            CodeSyntaxConfig {
+                keywords: RUST_KEYWORDS,
+                types: RUST_TYPES,
+                line_comment: Some("//"),
+                hash_comment: None,
+                block_comment: true,
+                single_quoted: false,
+                double_quoted: true,
+                backtick_quoted: false,
+                char_literal: true,
+                triple_quoted: false,
+                rust_raw: true,
+                shell_vars: false,
+                json_props: false,
+                preprocessor: false,
+                decorator: false,
+            },
+        ),
+        SyntaxLanguage::Python => tokenize_code(
+            line,
+            CodeSyntaxConfig {
+                keywords: PYTHON_KEYWORDS,
+                types: PYTHON_TYPES,
+                line_comment: None,
+                hash_comment: Some(false),
+                block_comment: false,
+                single_quoted: true,
+                double_quoted: true,
+                backtick_quoted: false,
+                char_literal: false,
+                triple_quoted: true,
+                rust_raw: false,
+                shell_vars: false,
+                json_props: false,
+                preprocessor: false,
+                decorator: true,
+            },
+        ),
+        SyntaxLanguage::Shell => tokenize_code(
+            line,
+            CodeSyntaxConfig {
+                keywords: SHELL_KEYWORDS,
+                types: SHELL_TYPES,
+                line_comment: None,
+                hash_comment: Some(true),
+                block_comment: false,
+                single_quoted: true,
+                double_quoted: true,
+                backtick_quoted: true,
+                char_literal: false,
+                triple_quoted: false,
+                rust_raw: false,
+                shell_vars: true,
+                json_props: false,
+                preprocessor: false,
+                decorator: false,
+            },
+        ),
+        SyntaxLanguage::Json => tokenize_code(
+            line,
+            CodeSyntaxConfig {
+                keywords: JSON_KEYWORDS,
+                types: JSON_TYPES,
+                line_comment: None,
+                hash_comment: None,
+                block_comment: false,
+                single_quoted: false,
+                double_quoted: true,
+                backtick_quoted: false,
+                char_literal: false,
+                triple_quoted: false,
+                rust_raw: false,
+                shell_vars: false,
+                json_props: true,
+                preprocessor: false,
+                decorator: false,
+            },
+        ),
+        SyntaxLanguage::C => tokenize_code(
+            line,
+            CodeSyntaxConfig {
+                keywords: C_KEYWORDS,
+                types: C_TYPES,
+                line_comment: Some("//"),
+                hash_comment: None,
+                block_comment: true,
+                single_quoted: false,
+                double_quoted: true,
+                backtick_quoted: false,
+                char_literal: true,
+                triple_quoted: false,
+                rust_raw: false,
+                shell_vars: false,
+                json_props: false,
+                preprocessor: true,
+                decorator: false,
+            },
+        ),
+        SyntaxLanguage::Yaml => tokenize_yaml(line),
+        SyntaxLanguage::Toml => tokenize_toml(line),
+        SyntaxLanguage::Markdown => tokenize_markdown(line),
+    }
+}
+
+/// Fill the gaps between classified tokens with plain spans and merge adjacent
+/// identical classes. Every byte of the line is represented exactly once, which
+/// is what keeps the painted text identical to the decoded text.
+fn finish_syntax_spans(line: &str, mut spans: Vec<SyntaxSpan>) -> Vec<SyntaxSpan> {
+    let len = line.len();
+    spans.retain(|span| span.start < span.end && span.start < len);
+    for span in &mut spans {
+        span.start = span.start.min(len);
+        span.end = span.end.min(len);
+        while span.start < len && !line.is_char_boundary(span.start) {
+            span.start += 1;
+        }
+        while span.end > 0 && !line.is_char_boundary(span.end) {
+            span.end -= 1;
+        }
+    }
+    spans.retain(|span| span.start < span.end);
+    spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for span in spans {
+        if span.end <= cursor {
+            continue;
+        }
+        let start = span.start.max(cursor);
+        if start > cursor {
+            push_syntax_span(&mut out, cursor, start, SyntaxClass::Plain);
+        }
+        push_syntax_span(&mut out, start, span.end, span.class);
+        cursor = span.end;
+    }
+    if cursor < len {
+        push_syntax_span(&mut out, cursor, len, SyntaxClass::Plain);
+    }
+    out
+}
+
+fn syntax_spans(language: SyntaxLanguage, line: &str) -> Vec<SyntaxSpan> {
+    if line.is_empty() {
+        return Vec::new();
+    }
+    if line.chars().count() > PREVIEW_SYNTAX_MAX_LINE_CHARS {
+        return vec![SyntaxSpan {
+            start: 0,
+            end: line.len(),
+            class: SyntaxClass::Plain,
+        }];
+    }
+    let spans = finish_syntax_spans(line, tokenize_syntax_line(language, line));
+    if spans.len() > PREVIEW_SYNTAX_MAX_SPANS {
+        return vec![SyntaxSpan {
+            start: 0,
+            end: line.len(),
+            class: SyntaxClass::Plain,
+        }];
+    }
+    spans
+}
+
+/// Reassemble a line from its spans. Tests use this to prove that the tokenizer
+/// covers the source exactly and never drops or duplicates text.
+#[cfg(test)]
+fn syntax_plain_text(line: &str, spans: &[SyntaxSpan]) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    for span in spans {
+        if span.start > cursor {
+            out.push_str(&line[cursor..span.start]);
+        }
+        out.push_str(&line[span.start..span.end]);
+        cursor = span.end;
+    }
+    if cursor < line.len() {
+        out.push_str(&line[cursor..]);
+    }
+    out
+}
+
+fn syntax_color(class: SyntaxClass) -> Color32 {
+    match class {
+        SyntaxClass::Plain => theme_text_soft(),
+        SyntaxClass::Keyword => theme_accent(),
+        SyntaxClass::String => theme_diff_add(),
+        SyntaxClass::Comment => theme_text_muted(),
+        SyntaxClass::Number => theme_warning(),
+        SyntaxClass::Type => theme_accent(),
+        SyntaxClass::Function => theme_text(),
+        SyntaxClass::Property => theme_accent(),
+        SyntaxClass::Heading => theme_accent(),
+        SyntaxClass::Link => theme_accent(),
+        SyntaxClass::Punctuation => theme_text_dim(),
+    }
+}
+
+fn syntax_layout_job(line: &str, spans: &[SyntaxSpan]) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    for span in spans {
+        if span.start >= span.end || span.end > line.len() {
+            continue;
+        }
+        job.append(
+            &line[span.start..span.end],
+            0.0,
+            egui::TextFormat {
+                font_id: content_font(12.0),
+                color: syntax_color(span.class),
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+fn draw_text_preview(
+    ui: &mut egui::Ui,
+    key: &str,
+    lines: &[String],
+    truncated: bool,
+    language: Option<SyntaxLanguage>,
+) {
     if truncated {
         ui.label(
             RichText::new(format!(
@@ -10269,6 +11430,7 @@ fn draw_text_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: 
             let left = ui.max_rect().left();
             let first = (viewport.min.y / row_height).floor().max(0.0) as usize;
             let last = ((viewport.max.y / row_height).ceil() as usize + 1).min(total);
+            let ctx = ui.ctx().clone();
             let painter = ui.painter();
             for index in first..last {
                 let y = top + index as f32 * row_height;
@@ -10285,18 +11447,31 @@ fn draw_text_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: 
                 } else {
                     line.to_string()
                 };
-                painter.text(
-                    Pos2::new(left + gutter, y),
-                    Align2::LEFT_TOP,
-                    display,
-                    content_font(12.0),
-                    theme_text_soft(),
-                );
+                if let Some(language) = language {
+                    let spans = syntax_spans(language, &display);
+                    let job = syntax_layout_job(&display, &spans);
+                    let galley = ctx.fonts(|fonts| fonts.layout_job(job));
+                    painter.galley(Pos2::new(left + gutter, y), galley, theme_text_soft());
+                } else {
+                    painter.text(
+                        Pos2::new(left + gutter, y),
+                        Align2::LEFT_TOP,
+                        display,
+                        content_font(12.0),
+                        theme_text_soft(),
+                    );
+                }
             }
         });
 }
 
-fn draw_markdown_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: bool) {
+fn draw_markdown_preview(
+    ui: &mut egui::Ui,
+    key: &str,
+    lines: &[String],
+    truncated: bool,
+    language: Option<SyntaxLanguage>,
+) {
     if lines.len() > PREVIEW_MARKDOWN_MAX_LINES {
         ui.label(
             RichText::new(
@@ -10306,7 +11481,7 @@ fn draw_markdown_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncat
             .size(11.0)
             .color(theme_text_muted()),
         );
-        draw_text_preview(ui, key, lines, truncated);
+        draw_text_preview(ui, key, lines, truncated, language);
         return;
     }
     if truncated {
@@ -47784,6 +48959,7 @@ impl App {
             return;
         };
         self.ensure_preview(&target);
+        let language = preview_syntax_language(&target.ext, self.preview.truncated);
 
         let inner = rect.shrink2(Vec2::new(10.0, 4.0));
         let mut markdown = self.preview_markdown;
@@ -47803,6 +48979,13 @@ impl App {
                             .size(11.0)
                             .color(theme_text_dim()),
                     );
+                    if let Some(language) = language {
+                        ui.label(
+                            RichText::new(language.label())
+                                .size(11.0)
+                                .color(theme_text_dim()),
+                        );
+                    }
                     if target.kind == PreviewKind::Markdown
                         && ui.checkbox(&mut markdown, "Markdown").changed()
                     {
@@ -47912,6 +49095,7 @@ impl App {
                         &target.key,
                         &self.preview.lines,
                         self.preview.truncated,
+                        language,
                     );
                 } else {
                     draw_text_preview(
@@ -47919,6 +49103,7 @@ impl App {
                         &target.key,
                         &self.preview.lines,
                         self.preview.truncated,
+                        language,
                     );
                 }
             },
@@ -80759,6 +81944,273 @@ mod preview_limit_tests {
         .expect("small diff");
         assert_eq!(parsed.rows[1].kind, DiffLineKind::Remove);
         assert_eq!(parsed.rows[2].kind, DiffLineKind::Add);
+    }
+}
+
+#[cfg(test)]
+mod syntax_tests {
+    use super::{
+        cap_preview_lines, preview_syntax_language, syntax_plain_text, syntax_spans, SyntaxClass,
+        SyntaxLanguage, SyntaxSpan, PREVIEW_MAX_CHARS, PREVIEW_MAX_LINES,
+        PREVIEW_SYNTAX_MAX_LINE_CHARS,
+    };
+
+    fn text_for<'a>(
+        line: &'a str,
+        spans: &'a [SyntaxSpan],
+        class: SyntaxClass,
+    ) -> Vec<&'a str> {
+        spans
+            .iter()
+            .filter(|span| span.class == class)
+            .map(|span| &line[span.start..span.end])
+            .collect()
+    }
+
+    fn assert_exact_coverage(language: SyntaxLanguage, line: &str) {
+        let spans = syntax_spans(language, line);
+        assert_eq!(
+            syntax_plain_text(line, &spans),
+            line,
+            "{language:?} must not alter the source text"
+        );
+        let mut cursor = 0usize;
+        for span in &spans {
+            assert_eq!(span.start, cursor, "spans must be contiguous: {line:?}");
+            assert!(span.end > span.start, "spans must not be empty: {line:?}");
+            assert!(
+                line.is_char_boundary(span.start) && line.is_char_boundary(span.end),
+                "spans must sit on UTF-8 boundaries: {line:?}"
+            );
+            cursor = span.end;
+        }
+        assert_eq!(cursor, line.len(), "spans must cover the whole line: {line:?}");
+    }
+
+    #[test]
+    fn each_supported_format_tokenizes_and_preserves_the_line() {
+        let cases = [
+            (
+                SyntaxLanguage::Rust,
+                "pub fn main() { let x: u32 = 42; println!(\"hi\"); } // note",
+            ),
+            (
+                SyntaxLanguage::Python,
+                "def greet(name):  # note\n    return f\"hello {name}\"",
+            ),
+            (
+                SyntaxLanguage::Shell,
+                "if [ -f \"$file\" ]; then echo \"ok\"; fi # note",
+            ),
+            (
+                SyntaxLanguage::Json,
+                "{\"name\": \"force\", \"count\": 3, \"ok\": true}",
+            ),
+            (
+                SyntaxLanguage::Yaml,
+                "name: force # note\nenabled: true",
+            ),
+            (
+                SyntaxLanguage::Toml,
+                "[package]\nname = \"force\"\nport = 8080",
+            ),
+            (
+                SyntaxLanguage::C,
+                "int main(void) { return 0; } // note",
+            ),
+            (
+                SyntaxLanguage::Markdown,
+                "# Title\nSee [docs](https://example.invalid) and `code`.",
+            ),
+        ];
+        for (language, text) in cases {
+            for line in text.split('\n') {
+                assert_exact_coverage(language, line);
+            }
+        }
+    }
+
+    #[test]
+    fn rust_tokens_are_classified() {
+        let line = "pub fn main() { let x: u32 = 42; println!(\"hi\"); } // note";
+        let spans = syntax_spans(SyntaxLanguage::Rust, line);
+        for keyword in ["pub", "fn", "let"] {
+            assert!(
+                text_for(line, &spans, SyntaxClass::Keyword).contains(&keyword),
+                "missing Rust keyword {keyword:?}"
+            );
+        }
+        assert!(text_for(line, &spans, SyntaxClass::Function).contains(&"main"));
+        assert!(text_for(line, &spans, SyntaxClass::Type).contains(&"u32"));
+        assert!(text_for(line, &spans, SyntaxClass::Number).contains(&"42"));
+        assert!(text_for(line, &spans, SyntaxClass::String).contains(&"\"hi\""));
+        assert!(text_for(line, &spans, SyntaxClass::Comment).contains(&"// note"));
+    }
+
+    #[test]
+    fn python_tokens_are_classified() {
+        let line = "def greet(name):  # note";
+        let spans = syntax_spans(SyntaxLanguage::Python, line);
+        assert!(text_for(line, &spans, SyntaxClass::Keyword).contains(&"def"));
+        assert!(text_for(line, &spans, SyntaxClass::Function).contains(&"greet"));
+        assert!(text_for(line, &spans, SyntaxClass::Comment).contains(&"# note"));
+
+        let triple = "value = \"\"\"one\ntwo\"\"\"";
+        assert_exact_coverage(SyntaxLanguage::Python, triple);
+    }
+
+    #[test]
+    fn shell_tokens_are_classified() {
+        let line = "if [ -f $file ]; then echo \"ok\"; fi # note";
+        let spans = syntax_spans(SyntaxLanguage::Shell, line);
+        for keyword in ["if", "then", "fi"] {
+            assert!(
+                text_for(line, &spans, SyntaxClass::Keyword).contains(&keyword),
+                "missing shell keyword {keyword:?}"
+            );
+        }
+        assert!(text_for(line, &spans, SyntaxClass::Property).contains(&"$file"));
+        assert!(text_for(line, &spans, SyntaxClass::String).contains(&"\"ok\""));
+        assert!(text_for(line, &spans, SyntaxClass::Comment).contains(&"# note"));
+    }
+
+    #[test]
+    fn json_tokens_are_classified() {
+        let line = "{\"name\": \"force\", \"count\": 3, \"ok\": true}";
+        let spans = syntax_spans(SyntaxLanguage::Json, line);
+        assert!(text_for(line, &spans, SyntaxClass::Property).contains(&"\"name\""));
+        assert!(text_for(line, &spans, SyntaxClass::Property).contains(&"\"count\""));
+        assert!(text_for(line, &spans, SyntaxClass::Property).contains(&"\"ok\""));
+        assert!(text_for(line, &spans, SyntaxClass::String).contains(&"\"force\""));
+        assert!(text_for(line, &spans, SyntaxClass::Number).contains(&"3"));
+        assert!(text_for(line, &spans, SyntaxClass::Keyword).contains(&"true"));
+    }
+
+    #[test]
+    fn yaml_tokens_are_classified() {
+        let line = "enabled: true # note";
+        let spans = syntax_spans(SyntaxLanguage::Yaml, line);
+        assert!(text_for(line, &spans, SyntaxClass::Property).contains(&"enabled"));
+        assert!(text_for(line, &spans, SyntaxClass::Keyword).contains(&"true"));
+        assert!(text_for(line, &spans, SyntaxClass::Comment).contains(&"# note"));
+        assert_exact_coverage(SyntaxLanguage::Yaml, "- item");
+        assert_exact_coverage(SyntaxLanguage::Yaml, "url: https://example.invalid/#frag");
+    }
+
+    #[test]
+    fn toml_tokens_are_classified() {
+        let heading = "[package]";
+        let spans = syntax_spans(SyntaxLanguage::Toml, heading);
+        assert_eq!(
+            text_for(heading, &spans, SyntaxClass::Heading),
+            vec!["[package]"]
+        );
+
+        let line = "name = \"force\" # note";
+        let spans = syntax_spans(SyntaxLanguage::Toml, line);
+        assert!(text_for(line, &spans, SyntaxClass::Property).contains(&"name"));
+        assert!(text_for(line, &spans, SyntaxClass::String).contains(&"\"force\""));
+        assert!(text_for(line, &spans, SyntaxClass::Comment).contains(&"# note"));
+
+        let number = "port = 8080";
+        let spans = syntax_spans(SyntaxLanguage::Toml, number);
+        assert!(text_for(number, &spans, SyntaxClass::Number).contains(&"8080"));
+    }
+
+    #[test]
+    fn c_and_cpp_tokens_are_classified() {
+        let line = "int main(void) { return 0; } // note";
+        let spans = syntax_spans(SyntaxLanguage::C, line);
+        assert!(text_for(line, &spans, SyntaxClass::Type).contains(&"int"));
+        assert!(text_for(line, &spans, SyntaxClass::Keyword).contains(&"return"));
+        assert!(text_for(line, &spans, SyntaxClass::Function).contains(&"main"));
+        assert!(text_for(line, &spans, SyntaxClass::Number).contains(&"0"));
+        assert!(text_for(line, &spans, SyntaxClass::Comment).contains(&"// note"));
+
+        let include = "#include <stdio.h>";
+        let spans = syntax_spans(SyntaxLanguage::C, include);
+        assert!(text_for(include, &spans, SyntaxClass::Keyword).contains(&"include"));
+        assert!(text_for(include, &spans, SyntaxClass::String).contains(&"<stdio.h>"));
+
+        assert_exact_coverage(
+            SyntaxLanguage::C,
+            "std::string value = \"text\"; // C++ form",
+        );
+    }
+
+    #[test]
+    fn markdown_tokens_are_classified() {
+        let heading = "## Release notes";
+        let spans = syntax_spans(SyntaxLanguage::Markdown, heading);
+        assert!(
+            text_for(heading, &spans, SyntaxClass::Heading)
+                .iter()
+                .any(|text| text.trim() == "Release notes")
+        );
+
+        let line = "See [docs](https://example.invalid) and `code`.";
+        let spans = syntax_spans(SyntaxLanguage::Markdown, line);
+        assert!(text_for(line, &spans, SyntaxClass::Link).contains(&"docs"));
+        assert!(
+            text_for(line, &spans, SyntaxClass::Link).contains(&"https://example.invalid")
+        );
+        assert!(text_for(line, &spans, SyntaxClass::String).contains(&"`code`"));
+    }
+
+    #[test]
+    fn unknown_extension_uses_the_plain_fallback() {
+        assert_eq!(SyntaxLanguage::from_extension("bin"), None);
+        assert_eq!(SyntaxLanguage::from_extension("txt"), None);
+        assert_eq!(SyntaxLanguage::from_extension(""), None);
+        assert_eq!(preview_syntax_language("bin", false), None);
+        assert_eq!(
+            preview_syntax_language("rs", false),
+            Some(SyntaxLanguage::Rust)
+        );
+    }
+
+    #[test]
+    fn over_cap_previews_disable_highlighting_without_error() {
+        let many_lines = vec!["fn main() {}"; PREVIEW_MAX_LINES + 1].join("\n");
+        let (lines, truncated) = cap_preview_lines(&many_lines);
+        assert!(truncated);
+        assert_eq!(lines.len(), PREVIEW_MAX_LINES);
+        assert_eq!(preview_syntax_language("rs", truncated), None);
+
+        let long_text = "x".repeat(PREVIEW_MAX_CHARS + 1);
+        let (lines, truncated) = cap_preview_lines(&long_text);
+        assert!(truncated);
+        assert_eq!(preview_syntax_language("rs", truncated), None);
+        assert!(!lines.is_empty());
+
+        let long_line = "a".repeat(PREVIEW_SYNTAX_MAX_LINE_CHARS + 1);
+        let spans = syntax_spans(SyntaxLanguage::Rust, &long_line);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].class, SyntaxClass::Plain);
+        assert_eq!(
+            syntax_plain_text(&long_line, &spans),
+            long_line,
+            "the over-long line keeps every byte"
+        );
+    }
+
+    #[test]
+    fn raw_fallback_keeps_exact_text_including_unicode() {
+        let lines = [
+            ("let π = \"héllo\"; // ✓", SyntaxLanguage::Rust),
+            ("# commentaire accentué", SyntaxLanguage::Python),
+            ("echo \"naïve\"  # ✓", SyntaxLanguage::Shell),
+            ("{\"clé\": \"valeur\"}", SyntaxLanguage::Json),
+            ("clé: valeur # ✓", SyntaxLanguage::Yaml),
+            ("clé = \"valeur\"", SyntaxLanguage::Toml),
+            ("int café = 0; // ✓", SyntaxLanguage::C),
+            ("# Résumé ✓", SyntaxLanguage::Markdown),
+        ];
+        for (line, language) in lines {
+            assert_exact_coverage(language, line);
+        }
+        let raw = "plain text\twith a tab ✓";
+        assert_eq!(syntax_plain_text(raw, &[]), raw);
     }
 }
 
