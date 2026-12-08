@@ -1,0 +1,47 @@
+Typemap canonicalisation: reference storage-modifier matrix (issue #467)
+
+Same disposable reference server and workspace as 869. The rows probe an
+explicit compression modifier, the other storage modifiers and ordinary
+modifiers on text- and binary-storage bases.
+
+$ p4 typemap -i <<EOF
+TypeMap:
+	text+C //depot/....n1
+	text+D //depot/....n2
+	text+Dw //depot/....n3
+	text+F //depot/....n4
+	text+X //depot/....n5
+	text+l //depot/....n6
+	text+Sw //depot/....n7
+	text+ko //depot/....n8
+	binary+C //depot/....n9
+	binary+Cl //depot/....n10
+	apple+Cw //depot/....n11
+	resource+Ck //depot/....n12
+EOF
+Typemap saved.
+$ p4 add mod.n1 ... mod.n12
+$ p4 opened mod.n1 ... mod.n12
+//depot/mod.n1#1 - add default change (text+C)
+//depot/mod.n2#1 - add default change (text)
+//depot/mod.n3#1 - add default change (text+w)
+//depot/mod.n4#1 - add default change (text+F)
+//depot/mod.n5#1 - add default change (text+X)
+//depot/mod.n6#1 - add default change (text+Cl) *exclusive*
+//depot/mod.n7#1 - add default change (text+CSw)
+//depot/mod.n8#1 - add default change (text+Cko)
+//depot/mod.n9#1 - add default change (binary)
+//depot/mod.n10#1 - add default change (binary+l) *exclusive*
+//depot/mod.n11#1 - add default change (apple+w)
+//depot/mod.n12#1 - add default change (resource+k)
+
+$ p4 add -t text explicit.n1
+//depot/explicit.n1#1 - opened for add
+$ p4 opened explicit.n1
+//depot/explicit.n1#1 - add default change (text)
+
+Observation: `+C` is inserted before ordinary modifiers on text-storage
+bases. `+D` (delta) is removed from the reported type and suppresses `+C`;
+`+F` and `+X` are reported and also suppress `+C`. On binary-storage bases
+`+C` is dropped and the other modifiers survive. An explicit `add -t text`
+bypasses the typemap result and reports `text`.

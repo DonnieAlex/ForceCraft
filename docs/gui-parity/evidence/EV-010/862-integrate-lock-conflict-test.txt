@@ -1,0 +1,15 @@
+Integrate refused when another client holds the target lock
+Task: #463
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::integrate_refuses
+running 1 test
+test lock_enforcement_tests::integrate_refuses_a_target_locked_by_another_client ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+
+Client ws1 owns the exclusive open of the `+l` destination //depot/dst.bin.
+Client ws2 runs `user-integrate //depot/src.txt //depot/dst.bin`.
+
+The server emits "//depot/dst.bin - can't integrate exclusive file already
+opened" and "... //depot/dst.bin - also opened by alice@ws1". The state keeps
+only ws1's destination open: ws2 has no open row and no resolve record was
+created. The refusal therefore leaves no partial integrate mutation.

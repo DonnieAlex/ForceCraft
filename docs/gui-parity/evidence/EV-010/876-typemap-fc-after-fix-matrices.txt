@@ -1,0 +1,63 @@
+Typemap after the fix: ForceCraft base-type and modifier matrices (issue #467)
+
+Same ForceCraft server as 875. The first table repeats 871; the second
+repeats 872. ForceCraft's `p4 opened` sorts names lexically rather than
+numerically, which reorders the rows but not the types.
+
+$ p4 typemap -i <<EOF
+TypeMap:
+	text //depot/....m1
+	unicode //depot/....m2
+	utf8 //depot/....m3
+	utf16 //depot/....m4
+	symlink //depot/....m5
+	binary //depot/....m6
+	apple //depot/....m7
+	resource //depot/....m8
+EOF
+Typemap saved.
+$ p4 add fb.m1 fb.m2 fb.m3 fb.m4 fb.m5 fb.m6 fb.m7 fb.m8
+$ p4 opened fb.m1 fb.m2 fb.m3 fb.m4 fb.m5 fb.m6 fb.m7 fb.m8
+//depot/fb.m1#1 - add default change (text+C)
+//depot/fb.m2#1 - add default change (unicode+C)
+//depot/fb.m3#1 - add default change (utf8+C)
+//depot/fb.m4#1 - add default change (utf16+C)
+//depot/fb.m5#1 - add default change (symlink+C)
+//depot/fb.m6#1 - add default change (binary)
+//depot/fb.m7#1 - add default change (apple)
+//depot/fb.m8#1 - add default change (resource)
+
+$ p4 typemap -i <<EOF
+TypeMap:
+	text+C //depot/....n1
+	text+D //depot/....n2
+	text+Dw //depot/....n3
+	text+F //depot/....n4
+	text+X //depot/....n5
+	text+l //depot/....n6
+	text+Sw //depot/....n7
+	text+ko //depot/....n8
+	binary+C //depot/....n9
+	binary+Cl //depot/....n10
+	apple+Cw //depot/....n11
+	resource+Ck //depot/....n12
+EOF
+Typemap saved.
+$ p4 add fm.n1 fm.n2 fm.n3 fm.n4 fm.n5 fm.n6 fm.n7 fm.n8 fm.n9 fm.n10 fm.n11 fm.n12
+$ p4 opened fm.n1 fm.n2 fm.n3 fm.n4 fm.n5 fm.n6 fm.n7 fm.n8 fm.n9 fm.n10 fm.n11 fm.n12
+//depot/fm.n1#1 - add default change (text+C)
+//depot/fm.n10#1 - add default change (binary+l) *exclusive*
+//depot/fm.n11#1 - add default change (apple+w)
+//depot/fm.n12#1 - add default change (resource+k)
+//depot/fm.n2#1 - add default change (text)
+//depot/fm.n3#1 - add default change (text+w)
+//depot/fm.n4#1 - add default change (text+F)
+//depot/fm.n5#1 - add default change (text+X)
+//depot/fm.n6#1 - add default change (text+Cl) *exclusive*
+//depot/fm.n7#1 - add default change (text+CSw)
+//depot/fm.n8#1 - add default change (text+Cko)
+//depot/fm.n9#1 - add default change (binary)
+
+Observation: every type matches 871 and 872. The helper preserves the
+stored table, rewrites the effective type only at add time and leaves an
+explicit `-t` alone.

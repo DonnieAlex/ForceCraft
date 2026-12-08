@@ -5,11 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 868 numbered records are filed, 1–858 plus 889–898;
-records 859–888 are reserved for the #463/#467/#464 work that merges before
-#466, so the set is intentionally not contiguous yet. Every record filed here
-stays named below. The earlier 1–597 records are unchanged. Issue #466 adds the
-MFA management records 889–898. Issue #450
+Index status (2026-12-08): 888 numbered records are filed, 1–878 plus 889–898;
+records 879–888 are reserved for #464, which merges before #466, so the set is
+intentionally not contiguous yet. Every record filed here stays named below.
+The earlier 1–597 records are unchanged. Issue #466 adds the MFA management
+records 889–898. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
@@ -18,7 +18,9 @@ the lazy small-body record 778; issue #459 adds the launch-path records
 the streaming read-memory records 809–818; issue #455 adds the global-shelf
 records 819–828; issue #454 adds the first-write records 829–838; issue #457
 adds the Get Revision records 839–848; issue #465 adds the optional-column
-records 849–858. Issue #164
+records 849–858; issue #463 adds the lock enforcement and admin recovery
+records 859–868; issue #467 adds the typemap canonicalisation and case records
+869–878. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2415,6 +2417,59 @@ Residual: Submitted Jobs/Stream reads cover the 200 newest rows; older rows
 keep `—`. Shelf file counts appear only when the process learned the files;
 an older shelf shows `yes` instead of a guessed count. Only Linux X11 was
 exercised, and the server/wire replies were not changed.
+## Lock enforcement and administrative recovery (issue #463, 2026-12-08)
+
+Server-only change. `+l` is now checked on the source and destination of a
+move, and on the destination of integrate/copy using the destination type. An
+explicit `unlock -f -r <reason>` lets a super user recover a lock record only
+when it meets the documented orphan criterion (no client, or a client absent
+from the active map), and writes a `lock-recovery` JSON audit line naming the
+acting admin and the previous owner/client.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`859-lock-enforcement-design.txt`](859-lock-enforcement-design.txt) | #463 | Lock representation, move/integrate rules, target-type choice, supported orphan criterion, admin command, audit fields and unchanged normal-unlock behavior. |
+| [`860-move-lock-conflict-tests.txt`](860-move-lock-conflict-tests.txt) | #463 | Source and destination move conflicts refused with `alice@ws1`; two isolated tests pass and the opens stay unchanged. |
+| [`861-move-lock-holder-test.txt`](861-move-lock-holder-test.txt) | #463 | The lock holder's own move succeeds and produces ws1 move/delete plus move/add records. |
+| [`862-integrate-lock-conflict-test.txt`](862-integrate-lock-conflict-test.txt) | #463 | Integrate into another client's locked target is refused with the owner; no open or resolve is written. |
+| [`863-integrate-target-type-and-holder-tests.txt`](863-integrate-target-type-and-holder-tests.txt) | #463 | An existing `binary+l` target opens locked even when the source is plain text; the holder may copy its own file; merge follows the same target-type rule. |
+| [`864-lock-restart-persistence-test.txt`](864-lock-restart-persistence-test.txt) | #463 | A `+l` open persists through `metadata::load`; ws2 still gets the owner-attributed move refusal after restart. |
+| [`865-admin-lock-recovery-audit-test.txt`](865-admin-lock-recovery-audit-test.txt) | #463 | Orphaned open is removed, recovery names `unknown@orphan-ws`, and the JSON audit carries admin, previous owner/client, depot, reason and result. |
+| [`866-recovery-authorization-and-live-lock-tests.txt`](866-recovery-authorization-and-live-lock-tests.txt) | #463 | Non-admin `-f -r` is denied and leaves the orphan; an admin cannot recover a lock owned by a live client. |
+| [`867-normal-unlock-semantics-tests.txt`](867-normal-unlock-semantics-tests.txt) | #463 | Plain unlock and `unlock -f` without a reason still clear only the caller's own flag. |
+| [`868-lock-enforcement-checks.txt`](868-lock-enforcement-checks.txt) | #463 | Targeted lock suite, full server binary suite, `cargo check`, original-prose check, `git diff --check` and the expected 849–858 evidence-index gap. |
+
+Residual: the recovery action has no GUI surface and is a server/CLI form only;
+the orphan criterion recognises a missing client record, not a stale connection;
+an orphaned open's resolves and have rows are left untouched; the audit record
+uses the configured local JSON path and shipping queue, so an unconfigured
+server writes no audit line.
+
+## Typemap canonicalisation and case (issue #467, 2026-12-08)
+
+Two disposable loopback reference servers (one default, one started with `-C1`)
+and a disposable ForceCraft server on fresh roots. The fixtures use distinctive
+mapped types so a match is visible against the default `text` type, and the
+stored table is shown with the vendor comment header stripped.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`869-typemap-ref-bare-text.txt`](869-typemap-ref-bare-text.txt) | #467 | Reference: `typemap -o` keeps a bare `text` row verbatim; `add` reports `text+C`, `files`/`fstat` keep `text+C`, and an unmatched `.log` stays `text`. |
+| [`870-typemap-fc-before-fix.txt`](870-typemap-fc-before-fix.txt) | #467 | Pre-change ForceCraft on the same fixture reports `text` for the matched `.txt`, so the canonicalisation was missing. |
+| [`871-typemap-ref-base-types.txt`](871-typemap-ref-base-types.txt) | #467 | Reference base-type matrix: text/unicode/utf8/utf16/symlink gain `+C`; binary/apple/resource do not. |
+| [`872-typemap-ref-modifiers.txt`](872-typemap-ref-modifiers.txt) | #467 | Reference modifier matrix: `+C` is inserted before ordinary modifiers, `+D` is hidden and suppresses compression, `+F`/`+X` are shown, `+C` is dropped on binary-storage bases, and `add -t text` is left alone. |
+| [`873-typemap-ref-case-sensitive.txt`](873-typemap-ref-case-sensitive.txt) | #467 | Reference `Case Handling: sensitive`: `....aaa` matches only `a.aaa`, not `a.AAA`; unmatched files take `text`. |
+| [`874-typemap-ref-case-insensitive.txt`](874-typemap-ref-case-insensitive.txt) | #467 | Reference `-C1` (`Case Handling: insensitive`): every case variant matches and the effective type is canonical (`text+CSw`, `binary+l`, `unicode+C`, `utf8+C`). |
+| [`875-typemap-fc-after-fix-case.txt`](875-typemap-fc-after-fix-case.txt) | #467 | ForceCraft after the fix: bare `text` becomes `text+C`; exact-case matching matches 873 for every corresponding file. |
+| [`876-typemap-fc-after-fix-matrices.txt`](876-typemap-fc-after-fix-matrices.txt) | #467 | ForceCraft after the fix reproduces the 871/872 type matrices; only the lexical row order differs. |
+| [`877-typemap-checks.txt`](877-typemap-checks.txt) | #467 | 8 typemap-focused tests pass, the full server binary suite reports 335 passed, plus `cargo check`, original-prose and `git diff --check`. |
+| [`878-typemap-summary.txt`](878-typemap-summary.txt) | #467 | Decision, implementation and residual: case-insensitive server mode stays unsupported; wider ForceCraft-only base/modifier validation is unchanged. |
+
+Residual: ForceCraft has no `-C1` equivalent and always reports
+`Case Handling: sensitive`, so case-insensitive matching is a deliberate
+divergence. The reference rejects `utf16be`/`utf16le`/`utf32*` and `+E` in a
+typemap row while ForceCraft accepts them; that pre-existing validation gap was
+not changed.
 
 ## MFA management (issue #466, 2026-12-08)
 

@@ -1,0 +1,37 @@
+Typemap decision and residual (issue #467)
+
+Decision: match the observed reference behaviour rather than documenting a
+divergence.
+
+- `typemap -o` keeps the stored rows verbatim. A bare `text` row stays
+  `text`.
+- The type applied by `add` and reported by `opened`, `files` and `fstat` is
+  canonicalised for a typemap match: text-storage bases (`text`, `unicode`,
+  `utf8`, `utf16`, `symlink`) gain `+C` unless the row selects `+D`, `+F` or
+  `+X`; `+D` is not reported and suppresses `+C`; on binary-storage bases
+  (`binary`, `apple`, `resource`) `+C` is dropped. An explicit `add -t`
+  bypasses the canonicalisation.
+- Matching is exact-case on a case-sensitive server. ForceCraft matches the
+  reference here. On a reference server started with `-C1`
+  (`Case Handling: insensitive`) matching is case-insensitive; ForceCraft has
+  no case-insensitive server mode and always reports `Case Handling:
+  sensitive`, so this is a deliberate divergence.
+
+Implementation: `typemap_effective_type` in `Server/src/main.rs` maps the
+`typemap_lookup` result at the add site. `typemap_lookup` and the stored
+table are unchanged.
+
+Tests: two unit tests cover the base/modifier matrix and exact-case lookup;
+one protocol test drives `user-add` and asserts the opened types for `text`,
+`text+Sw`, `binary+l` and an unmatched case-mismatched file.
+
+Residual:
+
+- Case-insensitive server mode is unsupported; `Case Handling` stays
+  `sensitive` and typemap matching stays exact-case.
+- Reference typemap validation rejects `utf16be`, `utf16le`, `utf32`,
+  `utf32be`, `utf32le` and `+E`, while ForceCraft accepts them. That wider
+  validation predates this issue and was not changed; the effective type for
+  those ForceCraft-only rows is not reference-verified.
+- ForceCraft's `p4 opened` sorts names lexically where the reference listed
+  the fixture numerically. This is unrelated to typemap work.

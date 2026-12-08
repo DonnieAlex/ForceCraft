@@ -14,7 +14,8 @@ Checks (issue #466)
     cargo test -p forcecraft-gui
     363 passed; 0 failed
 
-Evidence-index note: records 889-898 are filed in order. The index check is
-expected to report the #463/#467/#464 gaps 859-888 until those issues merge;
-they own those numbers and this issue did not renumber or fill them. No parity
-or CI run was performed.
+Evidence-index note: records 889-898 are filed in order. After merging the
+current origin/master, records 859-878 (#463/#467) are present and the index
+check reports only the #464 gap 879-888; #464 merges before #466 and owns those
+numbers, so this issue did not renumber or fill them. No parity or CI run was
+performed.
