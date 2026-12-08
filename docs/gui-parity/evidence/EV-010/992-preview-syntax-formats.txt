@@ -1,0 +1,62 @@
+Preview syntax formats and token classes (#471)
+
+Recognised extensions
+---------------------
+Rust        rs
+Python      py, pyw
+Shell       sh, bash, zsh, ksh
+JSON        json
+YAML        yaml, yml
+TOML        toml
+C/C++       c, h, cc, cpp, cxx, c++, hh, hpp, hxx
+Markdown    md, markdown, mdown
+
+Per-format behaviour
+--------------------
+Rust
+  // line comments and single-line /* */ comments, normal and raw strings,
+  character literals, lifetimes left plain, keywords, primitive/library types,
+  numbers, functions, struct/enum/trait/type names and punctuation.
+
+Python
+  # comments, single/double and triple-quoted strings, decorators, keywords,
+  built-in types, numbers and def/class names.
+
+Shell
+  # comments at a word boundary, single/double/backtick strings, $name and
+  ${name} variables, keywords and built-in declarations.
+
+JSON
+  double-quoted strings, object keys (string followed by :), numbers and the
+  true/false/null literals. No comments are recognised, matching the format.
+
+YAML
+  # comments after whitespace, document markers, sequence bullets, anchors,
+  aliases and tags, quoted strings, keys before :, booleans/null words,
+  numbers and structural punctuation.
+
+TOML
+  [table] and [[array]] headings, # comments, keys before = or ., basic and
+  literal strings including triple quotes, booleans, numbers and dates held as
+  one numeric span.
+
+C/C++
+  // and single-line /* */ comments, #include/#define preprocessor lines,
+  strings, character literals, keywords, built-in types, functions and numbers.
+
+Markdown
+  ATX headings, fenced code markers, horizontal rules, blockquotes, ordered and
+  unordered list markers, inline code spans, link text and targets, and
+  emphasis/escape markers.
+
+Classification notes
+--------------------
+Built-in type names use the Type class; command and declaration words use
+Keyword. A name is classified Function when the next non-space character is an
+opening parenthesis, or when it directly follows fn/def/function. A name after
+class/struct/enum/trait/type/interface/namespace uses Type. These rules are
+line-local and deliberately shallow: this is a preview aid, not a parser.
+
+Unknown extensions
+------------------
+.bin, .txt, no extension and every other suffix keep the original plain style.
