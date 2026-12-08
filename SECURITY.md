@@ -14,7 +14,7 @@ vulnerability privately, what to expect after a report, and what is in scope.
 Linux x86_64 is the supported platform and the only one with a published release
 artifact. Windows is build groundwork without a supported installer or release
 archive; macOS is not supported. The platform scope is recorded in
-[decision 0006](docs/decisions/0006-macos-support.md). A report about shared
+[decision 0007](docs/decisions/0007-macos-support.md). A report about shared
 code on an unsupported platform is still useful, but the maintainers may treat
 support for that platform as out of scope.
 

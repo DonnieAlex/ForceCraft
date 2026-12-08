@@ -21,7 +21,7 @@ unimplemented.
   — no site or Pages workflow on `master`; dark-forge is the future design,
   Dossier is parked, and publication waits for a separate public site
   repository and the copy-audit gate.
-- [0006 — macOS is unsupported](0006-macos-support.md) — Linux x86_64 is the
+- [0007 — macOS is unsupported](0007-macos-support.md) — Linux x86_64 is the
   supported platform and Windows is build groundwork only; no macOS artifact or
   claim, and future support requires a build host, signing and notarization,
   packaging, service integration, CI and documented GUI backend assumptions.

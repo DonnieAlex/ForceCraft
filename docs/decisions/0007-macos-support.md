@@ -1,4 +1,4 @@
-# Decision 0006 — macOS is unsupported
+# Decision 0007 — macOS is unsupported
 
 Status: accepted, 2026-12-08. Issue: #481. Supersedes no earlier record.
 

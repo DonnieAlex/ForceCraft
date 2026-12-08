@@ -19,7 +19,7 @@ usual Wayland/X11 client libraries.
 
 Linux x86_64 is the supported target. Windows has build groundwork but no
 supported artifact, and macOS is not supported. See
-[decision 0006](../docs/decisions/0006-macos-support.md) for the scope and the
+[decision 0007](../docs/decisions/0007-macos-support.md) for the scope and the
 prerequisites for any future macOS support.
 
 The client can open a selected local file through a chosen program (**Open

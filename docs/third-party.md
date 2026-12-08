@@ -131,7 +131,7 @@ per-target backends through `security-framework` and `windows-sys`; both are
 permissive and are only pulled in on the targets that select them. They are
 dependency metadata, not a platform support claim: Linux x86_64 is the
 supported target, Windows is build groundwork only, and macOS is unsupported
-(see [decision 0006](decisions/0006-macos-support.md)).
+(see [decision 0007](decisions/0007-macos-support.md)).
 
 Remaining transitive crates are MIT, Apache-2.0, dual MIT/Apache-2.0, BSD-2/3,
 0BSD, Zlib or ISC. The audit script recomputes the set from the lockfile and
