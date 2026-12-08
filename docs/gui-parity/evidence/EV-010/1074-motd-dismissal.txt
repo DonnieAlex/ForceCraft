@@ -1,0 +1,29 @@
+Message of the Day dismissal (issue #474)
+Date: 2026-12-08
+
+The automatic notice is `NotificationDismiss::Session`. Dismissing it removes
+the row for this connection session and does not write a persistent dismissed
+id. The next connection session may show the notice again, which is the
+intended reminder behavior.
+
+`motd.notified` is separate from the notification list. It stays true after a
+dismissal so a manual refresh in the same session cannot recreate the notice.
+The full text stays available through Help > Show Message of the Day, the
+dashboard Notice entry, the Notification Center entry, or the notice action
+before it is dismissed.
+
+Focused GUI test:
+
+    test motd_tests::motd_notice_is_one_per_session_and_dismissal_holds ... ok
+    test result: ok. 4 passed; 0 failed
+
+Test sequence:
+1. `handle_motd_text` adds one `server-motd` notification.
+2. `dismiss_notification` removes it.
+3. A second `handle_motd_text` updates the text but does not re-add the notice.
+4. `reset_motd_session` removes any remaining notice and clears the session
+   flags.
+5. The next `handle_motd_text` adds the notice again.
+
+The existing notification-center tests still cover the persistent sources; this
+change does not alter their read/dismiss persistence.

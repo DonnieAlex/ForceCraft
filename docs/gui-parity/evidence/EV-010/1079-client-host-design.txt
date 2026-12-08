@@ -1,0 +1,59 @@
+Client host override (#513)
+
+Surface
+-------
+-H HOST / --host HOST sets the client host name for one invocation.
+P4HOST / FCCHOST supplies the same value through the environment or the merged
+P4CONFIG/P4ENVIRO settings. Precedence is command line, configured value, then
+the machine host name.
+
+Wire use
+--------
+The session configuration carries one host value. The protocol greeting sends
+it in the `host` field, and every command frame repeats it. The server's
+`info` output therefore reports the requested client host instead of the
+machine name.
+
+Validation
+----------
+The value must be a non-empty single token. Leading or trailing whitespace,
+embedded whitespace, and control characters are refused before a connection is
+opened, so a frame value cannot be split or made ambiguous. The host is an
+identity label only; it does not change the server address.
+
+Source map
+----------
+Options::host
+parse_args: -H, --host
+validate_host_value
+resolve_host
+Config::host
+net::greet(..., host)
+Session::run: cmd.put("host", self.cfg.host)
+
+Tests
+-----
+tests::host_option_and_environment_set_the_reported_host covers the short,
+long, attached and configured forms, precedence and invalid values.
+session::tests::configured_host_is_reported_in_greeting_and_command asserts the
+wire fields in both the greeting and the command frame.
+
+Live server check
+-----------------
+A disposable local server received the override in the greeting and reported it
+back through `info`:
+
+$ fcc -p 127.0.0.1:17799 -H build-01.example info
+User name: alessio.donazza
+Client name: alessio.donazza_almalinux-pc_O3DEMayaTools_5883
+Client host: build-01.example
+Client unknown.
+...
+
+$ P4HOST=env-build-02.example fcc -p 127.0.0.1:17799 info
+User name: alessio.donazza
+Client name: alessio.donazza_almalinux-pc_O3DEMayaTools_5883
+Client host: env-build-02.example
+Client unknown.
+...
+

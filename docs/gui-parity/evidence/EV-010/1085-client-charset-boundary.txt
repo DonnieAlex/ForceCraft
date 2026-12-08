@@ -1,0 +1,29 @@
+Charset boundary retained from decision 0009 (#513)
+
+Decision 0009 remains in force. #513 does not add a second meaning for the
+charset options and does not reopen conversion. The client always uses UTF-8
+(wire charset=1). The parser accepts only the UTF-8 spellings and refuses any
+other non-empty value before connecting.
+
+$ fcc -C iso8859-1 info
+fcc: -C 'iso8859-1' is not supported: this client always uses UTF-8 (wire charset=1) and does not convert other encodings (#513). Convert the text to UTF-8 before connecting.
+(exit 1)
+
+$ fcc -Q cp1252 info
+fcc: -Q 'cp1252' is not supported: this client always uses UTF-8 (wire charset=1) and does not convert other encodings (#513). Convert the text to UTF-8 before connecting.
+(exit 1)
+
+$ P4CHARSET=latin1 fcc -p 127.0.0.1:1 info
+fcc: P4CHARSET 'latin1' is not supported: this client always uses UTF-8 (wire charset=1) and does not convert other encodings (#513). Convert the text to UTF-8 before connecting.
+(exit 1)
+
+An accepted spelling proceeds to the ordinary connection path:
+
+$ fcc -C utf8 -p 127.0.0.1:1 info
+fcc: connect 127.0.0.1:1: Connection refused (os error 111)
+(exit 1)
+
+The refusal text, the UTF-8-only validation and the server's non-UTF-8
+argument refusal are unchanged from records 1049-1058. The help entry now sits
+beside the host, retry and language options so the full identity surface is
+visible in one place.
