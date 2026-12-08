@@ -1,0 +1,47 @@
+Issue #508 — -Mj line-delimited JSON
+
+Live disposable server and workspace. The client ran with -Mj and every stdout
+line was parsed by Python's json module.
+
+$ fcc -Mj files //depot/...
+{"action":"add","change":"change 1","depotFile":"//depot/a.txt","depotRev":"#1","message":"//depot/a.txt#1 - add change 1 (text)","recordType":"message","serverCode":"352327915","type":"text"}
+{"action":"add","change":"change 1","depotFile":"//depot/b.txt","depotRev":"#1","message":"//depot/b.txt#1 - add change 1 (text)","recordType":"message","serverCode":"352327915","type":"text"}
+
+$ fcc -Mj fstat //depot/a.txt
+{"clientFile":"/tmp/opencode/fc508-ev/ws/a.txt","depotFile":"//depot/a.txt","haveRev":"1","headAction":"add","headChange":"1","headModTime":"1796765914","headRev":"1","headTime":"1796765914","headType":"text","isMapped":"","recordType":"fstat"}
+
+$ fcc -Mj changes -m 1
+{"change":"Change 1","client":"ev-ws","date":"2026/12/08","description":" 'seed change'","message":"Change 1 on 2026/12/08 by tester@ev-ws 'seed change'","recordType":"message","serverCode":"352327886","user":"tester"}
+
+$ fcc -Mj print //depot/a.txt
+{"action":"add","change":"change 1","depotFile":"//depot/a.txt","depotRev":"#1","message":"//depot/a.txt#1 - add change 1 (text)","recordType":"message","serverCode":"352327915","type":"text"}
+{"data":"alpha\nbeta\n","encoding":"utf8","recordType":"data"}
+{"data":"","encoding":"utf8","recordType":"data"}
+
+$ fcc -Mj opened
+(stdout empty)
+
+$ fcc -Mj opened 2>&1 >/dev/null
+{"recordType":"warning","serverCode":"554768759","severity":"warning","warning":"File(s) not opened on this client."}
+
+Parser check:
+
+$ python3 - <<'PY'
+import json, os
+for name in ['files.mj','fstat.mj','changes.mj','print.mj','opened.mj','opened.mj.err']:
+    lines=[l for l in open(name, encoding='utf-8').read().splitlines() if l.strip()]
+    for line in lines:
+        json.loads(line)
+    print(f'{name}: {len(lines)} JSON line(s) ok')
+PY
+files.mj: 2 JSON line(s) ok
+fstat.mj: 1 JSON line(s) ok
+changes.mj: 1 JSON line(s) ok
+print.mj: 3 JSON line(s) ok
+opened.mj: 0 JSON line(s) ok
+opened.mj.err: 1 JSON line(s) ok
+
+Golden tests:
+- Client/tests/output_golden.rs parses every JSON line and compares
+  tests/golden/files.mj.jsonl, fstat.mj.jsonl, changes.mj.jsonl,
+  opened.mj.jsonl, print.mj.jsonl and error.mj.jsonl.

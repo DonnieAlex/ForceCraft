@@ -1,0 +1,36 @@
+Issue #508 — machine-readable and global output summary
+
+Implemented:
+- -Mj/--json: one JSON object per output unit on stdout; warning and error
+  records on stderr; every value is a string; keys are sorted; raw payloads use
+  utf8 or base64.
+- -z/--tagged: field value lines with a blank record separator, escaped
+  newlines and control characters.
+- -G/--marshalled: Python marshal version 2 dictionaries for record-producing
+  commands; raw-content commands are refused before connecting.
+- -s/--message-tags: info, warning, error, data and spec prefixes in human
+  output; blank separators stay blank.
+- -I/--progress: transfer progress on stderr only.
+- -x FILE/-b N: trimmed one-argument-per-line expansion, default batch 1,
+  grouped batches with -b.
+- Default human output is unchanged when no new option is used.
+
+Schemas:
+- message: recordType message, serverCode, the server data fields, message.
+- fstat: recordType fstat and the client-FstatInfo fields.
+- data: recordType data, encoding, data.
+- spec: recordType spec, spec.
+- warning: recordType warning, severity, warning, serverCode.
+- error: recordType error, severity, error, serverCode.
+
+Tests and docs:
+- Client/tests/output_golden.rs and Client/tests/golden/ hold representative
+  command and error records; JSON lines are parsed with serde_json.
+- docs/client-output.md documents each option, record shape and limitation.
+
+Residual:
+- -G intentionally supports record-producing commands only. Raw print, diff,
+  annotate/grep and graph payloads are refused rather than approximated.
+- Progress and diagnostic records share stderr; a consumer that wants only
+  error records should keep -I off or ignore lines beginning with `progress:`.
+- None of these options changes the wire command or the exit-status rules.

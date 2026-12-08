@@ -6,6 +6,7 @@
 pub mod config;
 pub mod mangle;
 pub mod net;
+pub mod output;
 pub mod protocol;
 pub mod session;
 pub mod stream;
