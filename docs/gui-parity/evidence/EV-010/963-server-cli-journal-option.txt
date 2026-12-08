@@ -1,0 +1,27 @@
+Journal path option (issue #506)
+Branch: issue/506-server-cli
+
+The journal option sets the active journal file for both server configuration
+and checkpoint rotation. A checkpoint run used a path outside the root:
+
+  forcecraft -r /tmp/opencode/fc-506/root \
+             -J /tmp/opencode/fc-506/custom.journal -jc
+
+Result:
+
+  -rw------- custom.journal      0 bytes
+  -rw------- custom.journal.1  945 bytes
+  -rw------- root/checkpoint.1.db
+
+The active journal at the requested path was truncated to zero bytes. The
+previous journal generation was written beside it as custom.journal.1. The
+checkpoint stayed under the explicit root.
+
+The server also makes the resolved path visible to `configure show` as the
+P4JOURNAL value, so an operator sees the same file the checkpoint modes use.
+
+Unit tests `checkpoint_and_journal_modes_parse`,
+`explicit_options_override_environment_and_environment_overrides_defaults`
+and integration test
+`checkpoint_uses_the_explicit_root_and_journal_and_never_listens` cover the
+option and its live effect.

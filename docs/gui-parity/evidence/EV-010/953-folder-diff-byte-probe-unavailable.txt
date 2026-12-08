@@ -1,0 +1,27 @@
+Unavailable probe (P2-3, issue #469)
+Date: 2026-12-08
+
+Case
+----
+One side cannot be read by `user-print`: the revision is missing, permission is
+refused, the connection reports an error, or the probe cannot start. A missing
+side is never treated as an empty side.
+
+Result
+------
+`folder_probe_relation(None, Some(b"right"), false)` and the symmetric case
+return `FolderDiffEquality::Unavailable`. The row keeps the Identical class,
+because the revision number and action still match, but the label is
+"Identical (revision only)".
+
+Wording
+-------
+The notice says the pair could not be read by the probe and that the row proves
+revision identity only. It never says the payloads match. Open Pair repeats the
+same limit for the selected row.
+
+Test
+----
+`folder_diff_tests::an_unavailable_probe_is_never_reported_as_byte_equality`
+asserts the result state and that the notice contains "revision identity only"
+and no claim that the payloads match.

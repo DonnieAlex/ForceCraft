@@ -1,0 +1,29 @@
+Probe size and pair caps (P2-3, issue #469)
+Date: 2026-12-08
+
+Caps
+----
+- 32 same-revision cross-root pairs per folder run.
+- 1 MiB per side; 1,048,576 bytes.
+- Rows past either bound keep the Identical class with the "revision only"
+  label.
+
+Per-file cap
+------------
+`append_folder_diff_probe` stops accepting bytes after 1 MiB, discards the
+partial payload and marks the row above the cap. On the other side the same
+check applies, so a pair is never reported equal from a truncated read.
+
+Notice
+------
+When any pair is above the cap, the result notice includes the count and the
+KiB limit and still ends with "those rows prove revision identity only, not
+byte equality." The 2,000-entry folder listing cap is separate and its existing
+warning is unchanged.
+
+Test
+----
+`folder_diff_tests::an_oversized_payload_is_capped_and_stays_revision_only`
+checks the result state and notice wording.
+`folder_diff_tests::probe_queue_is_bounded_and_rows_beyond_it_stay_revision_only`
+checks the 32-pair queue boundary.

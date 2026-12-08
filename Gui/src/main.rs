@@ -1013,6 +1013,11 @@ const FOLDER_DIFF_DEFAULT_SIZE: (f32, f32) = (1080.0, 650.0);
 const FOLDER_DIFF_DEFAULT_POS: (f32, f32) = (180.0, 110.0);
 const FOLDER_DIFF_MAX_RESULTS: usize = 2_000;
 const FOLDER_DIFF_MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+/// `user-files` reports no content digest, so cross-root rows are verified with
+/// a bounded `user-print -q <path>#<rev>` probe. Cap the number of pairs and the
+/// per-file payload so a folder run cannot turn into an unbounded transfer.
+const FOLDER_DIFF_MAX_PROBES: usize = 32;
+const FOLDER_DIFF_PROBE_MAX_BYTES: usize = 1024 * 1024;
 
 // Print/export (P1-11). The export dialog and print preview are ordinary
 // floating windows; their options and geometry live in the additive UI store.
@@ -2148,6 +2153,11 @@ enum Job {
     /// single worker never interleaves replies from the two queries.
     FolderDiffLeft,
     FolderDiffRight,
+    /// Bounded cross-root byte probe: one `user-print -q <path>#<rev>` per side
+    /// for a revision-identical pair. Only the first
+    /// `FOLDER_DIFF_MAX_PROBES` pairs are read.
+    FolderDiffProbeLeft,
+    FolderDiffProbeRight,
     Filelog,
     TlvFilelog,
     TlvPrint,
@@ -6753,6 +6763,24 @@ impl FolderDiffClass {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum FolderDiffEquality {
+    /// Same depot path and revision: immutable content identity, not a byte
+    /// probe.
+    SameRevision,
+    /// Both sides are available but the bounded byte probe has not run yet.
+    #[default]
+    Unprobed,
+    /// A bounded `user-print` probe compared both payloads and they match.
+    BytesEqual,
+    /// A bounded probe compared both payloads and they differ.
+    BytesDiffer,
+    /// One or both payloads could not be read, so only revision identity holds.
+    Unavailable,
+    /// At least one payload is above the per-file probe cap; not compared.
+    TooLarge,
+}
+
 #[derive(Clone, Debug)]
 struct FolderDiffSide {
     path: String,
@@ -6767,6 +6795,27 @@ struct FolderDiffRow {
     display: String,
     left: Option<FolderDiffSide>,
     right: Option<FolderDiffSide>,
+    equality: FolderDiffEquality,
+}
+
+impl FolderDiffRow {
+    /// Classification text the table shows. An `Identical` row never claims
+    /// byte equality unless the bounded probe actually compared both payloads.
+    fn classification_label(&self) -> String {
+        match (self.class, self.equality) {
+            (FolderDiffClass::Identical, FolderDiffEquality::BytesEqual) => {
+                "Identical (content verified)".to_string()
+            }
+            (FolderDiffClass::Identical, FolderDiffEquality::SameRevision) => {
+                "Identical (same revision)".to_string()
+            }
+            (FolderDiffClass::Identical, _) => "Identical (revision only)".to_string(),
+            (FolderDiffClass::Changed, FolderDiffEquality::BytesDiffer) => {
+                "Changed (bytes differ)".to_string()
+            }
+            (class, _) => class.label().to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -6774,6 +6823,38 @@ enum FolderDiffStage {
     Idle,
     Left,
     Right,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum FolderDiffProbeStage {
+    #[default]
+    Idle,
+    Left,
+    Right,
+}
+
+/// One bounded cross-root byte probe at a time. `user-print` streams one
+/// revision per job, so the left payload is held until the right side arrives
+/// and the two byte vectors are compared exactly.
+#[derive(Default)]
+struct FolderDiffProbeState {
+    queue: Vec<usize>,
+    cursor: usize,
+    row: Option<usize>,
+    stage: FolderDiffProbeStage,
+    buffer: Vec<u8>,
+    oversize: bool,
+    left_bytes: Option<Vec<u8>>,
+}
+
+impl FolderDiffProbeState {
+    fn active(&self) -> bool {
+        self.row.is_some() || self.cursor < self.queue.len()
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 #[derive(Clone, Default)]
@@ -6824,6 +6905,7 @@ struct FolderDiffWindow {
     counts: FolderDiffCounts,
     filter: FolderDiffFilter,
     selected: Option<usize>,
+    probe: FolderDiffProbeState,
     error: Option<String>,
     notice: Option<String>,
     geometry: Option<Rect>,
@@ -6849,6 +6931,7 @@ impl Default for FolderDiffWindow {
             counts: FolderDiffCounts::default(),
             filter: FolderDiffFilter::All,
             selected: None,
+            probe: FolderDiffProbeState::default(),
             error: None,
             notice: None,
             geometry: None,
@@ -6871,6 +6954,7 @@ impl FolderDiffWindow {
         self.rows.clear();
         self.counts = FolderDiffCounts::default();
         self.selected = None;
+        self.probe.clear();
         self.error = None;
         self.notice = None;
     }
@@ -12037,18 +12121,24 @@ fn classify_folder_diff(
         match (left_map.get(&rel), right_map.get(&rel)) {
             (Some(left), Some(right)) => {
                 // A revision number identifies immutable content only within
-                // one depot path; see `folder_diff_notice` for the cross-root
-                // limitation.
+                // one depot path; cross-root rows are marked unprobed until the
+                // bounded `user-print` probe compares their bytes.
                 let class = if left.rev == right.rev && left.action == right.action {
                     FolderDiffClass::Identical
                 } else {
                     FolderDiffClass::Changed
+                };
+                let equality = if left.path == right.path && left.rev == right.rev {
+                    FolderDiffEquality::SameRevision
+                } else {
+                    FolderDiffEquality::Unprobed
                 };
                 rows.push(FolderDiffRow {
                     class,
                     display: rel,
                     left: Some(left.clone()),
                     right: Some(right.clone()),
+                    equality,
                 });
             }
             (Some(left), None) => unique_left.push(left.clone()),
@@ -12073,6 +12163,7 @@ fn classify_folder_diff(
                 display: folder_move_pair_label(&left.rel, &right.rel),
                 left: Some(left),
                 right: Some(right.clone()),
+                equality: FolderDiffEquality::Unprobed,
             });
         } else {
             rows.push(FolderDiffRow {
@@ -12080,6 +12171,7 @@ fn classify_folder_diff(
                 display: left.rel.clone(),
                 left: Some(left),
                 right: None,
+                equality: FolderDiffEquality::Unprobed,
             });
         }
     }
@@ -12092,6 +12184,7 @@ fn classify_folder_diff(
             display: right.rel.clone(),
             left: None,
             right: Some(right),
+            equality: FolderDiffEquality::Unprobed,
         });
     }
     rows.sort_by(|a, b| a.display.cmp(&b.display));
@@ -12108,15 +12201,109 @@ fn classify_folder_diff(
     (rows, counts)
 }
 
+/// Aggregate state of the bounded cross-root byte probe. Counts describe
+/// revision-identical pairs only, which are the rows that could otherwise be
+/// mistaken for proven content equality.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FolderDiffProbeSummary {
+    cross_root_pairs: usize,
+    verified_equal: usize,
+    verified_different: usize,
+    unavailable: usize,
+    too_large: usize,
+    revision_only: usize,
+    pending: bool,
+}
+
+impl FolderDiffProbeSummary {
+    fn from_rows(rows: &[FolderDiffRow], pending: bool) -> Self {
+        let mut summary = FolderDiffProbeSummary {
+            pending,
+            ..FolderDiffProbeSummary::default()
+        };
+        for row in rows {
+            let (Some(left), Some(right)) = (row.left.as_ref(), row.right.as_ref()) else {
+                continue;
+            };
+            if left.path == right.path
+                || left.rev != right.rev
+                || left.action != right.action
+            {
+                continue;
+            }
+            if row.class != FolderDiffClass::Identical
+                && row.equality != FolderDiffEquality::BytesDiffer
+            {
+                continue;
+            }
+            summary.cross_root_pairs += 1;
+            match row.equality {
+                FolderDiffEquality::BytesEqual => summary.verified_equal += 1,
+                FolderDiffEquality::BytesDiffer => summary.verified_different += 1,
+                FolderDiffEquality::Unavailable => summary.unavailable += 1,
+                FolderDiffEquality::TooLarge => summary.too_large += 1,
+                FolderDiffEquality::Unprobed | FolderDiffEquality::SameRevision => {
+                    summary.revision_only += 1
+                }
+            }
+        }
+        summary
+    }
+}
+
+/// Compare two bounded payloads. `None` means the read was unavailable; the
+/// caller must not treat that as equality.
+fn folder_probe_relation(
+    left: Option<&[u8]>,
+    right: Option<&[u8]>,
+    too_large: bool,
+) -> FolderDiffEquality {
+    if too_large {
+        FolderDiffEquality::TooLarge
+    } else {
+        match (left, right) {
+            (Some(left), Some(right)) if left == right => FolderDiffEquality::BytesEqual,
+            (Some(_), Some(_)) => FolderDiffEquality::BytesDiffer,
+            _ => FolderDiffEquality::Unavailable,
+        }
+    }
+}
+
+/// Apply one probe result to a row. A same-revision pair whose bytes differ is
+/// no longer identical and must move to the Changed filter.
+fn apply_folder_probe(row: &mut FolderDiffRow, result: FolderDiffEquality) {
+    row.equality = result;
+    if result == FolderDiffEquality::BytesDiffer
+        && row.class == FolderDiffClass::Identical
+    {
+        row.class = FolderDiffClass::Changed;
+    }
+}
+
+fn folder_diff_counts_from_rows(rows: &[FolderDiffRow]) -> FolderDiffCounts {
+    let mut counts = FolderDiffCounts::default();
+    for row in rows {
+        match row.class {
+            FolderDiffClass::Identical => counts.identical += 1,
+            FolderDiffClass::Changed => counts.changed += 1,
+            FolderDiffClass::UniqueLeft => counts.unique_left += 1,
+            FolderDiffClass::UniqueRight => counts.unique_right += 1,
+            FolderDiffClass::Moved => counts.moved += 1,
+        }
+    }
+    counts
+}
+
 /// Build the single result notice. The cap warning comes first because the
-/// counts are incomplete; the cross-root clause separates revision identity
-/// from content equality when the core exposes no digest.
+/// counts are incomplete. The cross-root clause says exactly how many pairs
+/// were byte-probed and never presents an unprobed or unreadable pair as proven
+/// content equality.
 fn folder_diff_notice(
     counts: FolderDiffCounts,
     left_truncated: bool,
     right_truncated: bool,
     label_query: bool,
-    cross_root: bool,
+    summary: FolderDiffProbeSummary,
 ) -> Option<String> {
     if counts.total() == 0 {
         return Some("Both folder queries returned no files.".to_string());
@@ -12128,12 +12315,56 @@ fn folder_diff_notice(
              capture limit); the classification and counts may be incomplete."
         ));
     }
-    if cross_root {
-        parts.push(
-            "Identical means the same revision number and action on both sides; `user-files` \
-             reports no content digest, so cross-folder content equality is not proven."
-                .to_string(),
-        );
+    if summary.cross_root_pairs > 0 {
+        if summary.pending {
+            let probing = summary.cross_root_pairs.min(FOLDER_DIFF_MAX_PROBES);
+            parts.push(format!(
+                "Cross-root content equality is being probed for {probing} of {} same-revision \
+                 pair(s); rows without a result prove revision identity only.",
+                summary.cross_root_pairs
+            ));
+        } else if summary.verified_equal == summary.cross_root_pairs {
+            parts.push(format!(
+                "All {} cross-root same-revision pair(s) were probed and their printed payloads \
+                 match.",
+                summary.verified_equal
+            ));
+        } else {
+            let mut clause = format!(
+                "Identical means the same revision number and action. Of {} cross-root \
+                 same-revision pair(s), {} matched by payload probe",
+                summary.cross_root_pairs, summary.verified_equal
+            );
+            if summary.verified_different > 0 {
+                clause.push_str(&format!(
+                    ", {} differ by payload probe and moved to Changed",
+                    summary.verified_different
+                ));
+            }
+            if summary.unavailable > 0 {
+                clause.push_str(&format!(
+                    ", {} could not be read by the probe",
+                    summary.unavailable
+                ));
+            }
+            if summary.too_large > 0 {
+                clause.push_str(&format!(
+                    ", {} exceed the {} KiB probe cap",
+                    summary.too_large,
+                    FOLDER_DIFF_PROBE_MAX_BYTES / 1024
+                ));
+            }
+            if summary.revision_only > 0 {
+                clause.push_str(&format!(
+                    ", {} were not probed",
+                    summary.revision_only
+                ));
+            }
+            clause.push_str(
+                "; those rows prove revision identity only, not byte equality.",
+            );
+            parts.push(clause);
+        }
     }
     if label_query {
         parts.push(
@@ -25274,6 +25505,8 @@ impl App {
             Job::DiffImage => "Loading image revision…",
             Job::FolderDiffLeft => "Listing the left folder…",
             Job::FolderDiffRight => "Listing the right folder…",
+            Job::FolderDiffProbeLeft => "Probing left file bytes…",
+            Job::FolderDiffProbeRight => "Probing right file bytes…",
             Job::Filelog => "Reading file history…",
             Job::TlvFilelog => "Reading time-lapse history…",
             Job::TlvPrint => "Loading time-lapse revision…",
@@ -27209,6 +27442,11 @@ impl App {
                                 self.diff.image.fetch_buf.extend_from_slice(&data);
                             }
                         }
+                    } else if matches!(
+                        self.busy,
+                        Some(Job::FolderDiffProbeLeft) | Some(Job::FolderDiffProbeRight)
+                    ) {
+                        self.append_folder_diff_probe(&data);
                     } else if self.busy == Some(Job::Diff) {
                         let text = String::from_utf8_lossy(&data).into_owned();
                         self.append_diff_capture(&text);
@@ -27793,6 +28031,12 @@ impl App {
             }
             if job == Job::FolderDiffRight {
                 self.finish_folder_diff_right(error);
+            }
+            if job == Job::FolderDiffProbeLeft {
+                self.finish_folder_diff_probe(FolderDiffProbeStage::Left, error);
+            }
+            if job == Job::FolderDiffProbeRight {
+                self.finish_folder_diff_probe(FolderDiffProbeStage::Right, error);
             }
             if job == Job::Sync && !error {
                 self.refresh_status_after_sync = true;
@@ -34947,16 +35191,188 @@ impl App {
             &right_spec,
             &self.folder_diff.right_entries,
         );
-        self.folder_diff.notice = folder_diff_notice(
-            counts,
-            self.folder_diff.left_truncated,
-            self.folder_diff.right_truncated,
-            left_spec.label.is_some() || right_spec.label.is_some(),
-            left_spec.base != right_spec.base,
-        );
         self.folder_diff.counts = counts;
         self.folder_diff.rows = rows;
         self.folder_diff.selected = None;
+        self.reset_folder_diff_probe();
+        self.refresh_folder_diff_notice();
+        self.start_folder_diff_probe();
+    }
+
+    /// Rebuild the bounded probe queue from the classified rows. Same-path,
+    /// same-revision rows are immutable content identity. Cross-root rows whose
+    /// revision and action match are queued up to the pair cap; rows beyond the
+    /// cap stay `Unprobed` and are described as revision identity only.
+    fn reset_folder_diff_probe(&mut self) {
+        self.folder_diff.probe.clear();
+        let mut queue = Vec::new();
+        for (index, row) in self.folder_diff.rows.iter_mut().enumerate() {
+            row.equality = FolderDiffEquality::Unprobed;
+            let (Some(left), Some(right)) = (row.left.as_ref(), row.right.as_ref()) else {
+                continue;
+            };
+            if left.path == right.path {
+                if left.rev == right.rev {
+                    row.equality = FolderDiffEquality::SameRevision;
+                }
+                continue;
+            }
+            if left.rev == right.rev
+                && left.action == right.action
+                && row.class == FolderDiffClass::Identical
+                && queue.len() < FOLDER_DIFF_MAX_PROBES
+            {
+                queue.push(index);
+            }
+        }
+        self.folder_diff.probe.queue = queue;
+    }
+
+    fn refresh_folder_diff_notice(&mut self) {
+        let summary = FolderDiffProbeSummary::from_rows(
+            &self.folder_diff.rows,
+            self.folder_diff.probe.active(),
+        );
+        let label_query = self
+            .folder_diff
+            .left_spec
+            .as_ref()
+            .is_some_and(|spec| spec.label.is_some())
+            || self
+                .folder_diff
+                .right_spec
+                .as_ref()
+                .is_some_and(|spec| spec.label.is_some());
+        self.folder_diff.notice = folder_diff_notice(
+            self.folder_diff.counts,
+            self.folder_diff.left_truncated,
+            self.folder_diff.right_truncated,
+            label_query,
+            summary,
+        );
+    }
+
+    fn append_folder_diff_probe(&mut self, data: &[u8]) {
+        let probe = &mut self.folder_diff.probe;
+        if probe.row.is_none() || probe.oversize {
+            return;
+        }
+        let room = FOLDER_DIFF_PROBE_MAX_BYTES.saturating_sub(probe.buffer.len());
+        if data.len() > room {
+            probe.oversize = true;
+            probe.buffer.clear();
+        } else {
+            probe.buffer.extend_from_slice(data);
+        }
+    }
+
+    fn start_folder_diff_probe(&mut self) {
+        if self.busy.is_some() || self.folder_diff.probe.row.is_some() {
+            return;
+        }
+        loop {
+            let Some(&row_index) = self.folder_diff.probe.queue.get(self.folder_diff.probe.cursor)
+            else {
+                return;
+            };
+            let valid = self
+                .folder_diff
+                .rows
+                .get(row_index)
+                .and_then(|row| row.left.as_ref().zip(row.right.as_ref()))
+                .is_some();
+            if !valid {
+                self.folder_diff.probe.cursor += 1;
+                continue;
+            }
+            self.folder_diff.probe.row = Some(row_index);
+            self.folder_diff.probe.stage = FolderDiffProbeStage::Left;
+            self.folder_diff.probe.buffer.clear();
+            self.folder_diff.probe.oversize = false;
+            self.folder_diff.probe.left_bytes = None;
+            self.start_folder_diff_probe_side(FolderDiffProbeStage::Left);
+            return;
+        }
+    }
+
+    fn start_folder_diff_probe_side(&mut self, stage: FolderDiffProbeStage) {
+        let Some(row_index) = self.folder_diff.probe.row else {
+            return;
+        };
+        let Some(row) = self.folder_diff.rows.get(row_index).cloned() else {
+            self.finish_folder_diff_probe_row(row_index, FolderDiffEquality::Unavailable);
+            return;
+        };
+        let (side, job) = match stage {
+            FolderDiffProbeStage::Left => (row.left, Job::FolderDiffProbeLeft),
+            FolderDiffProbeStage::Right => (row.right, Job::FolderDiffProbeRight),
+            FolderDiffProbeStage::Idle => return,
+        };
+        let Some(side) = side else {
+            self.finish_folder_diff_probe_row(row_index, FolderDiffEquality::Unavailable);
+            return;
+        };
+        let spec = format!("{}#{}", side.path, side.rev);
+        self.folder_diff.probe.stage = stage;
+        self.folder_diff.probe.buffer.clear();
+        self.folder_diff.probe.oversize = false;
+        self.push(format!("fcc: user-print -q {spec}"), false);
+        self.start(job, "user-print", vec!["-q".to_string(), spec]);
+        if self.busy != Some(job) {
+            self.finish_folder_diff_probe_row(row_index, FolderDiffEquality::Unavailable);
+        }
+    }
+
+    fn finish_folder_diff_probe(&mut self, stage: FolderDiffProbeStage, error: bool) {
+        if self.folder_diff.probe.stage != stage {
+            return;
+        }
+        let Some(row_index) = self.folder_diff.probe.row else {
+            return;
+        };
+        let bytes = std::mem::take(&mut self.folder_diff.probe.buffer);
+        let oversize = std::mem::take(&mut self.folder_diff.probe.oversize);
+        if error || oversize {
+            let result = if oversize {
+                FolderDiffEquality::TooLarge
+            } else {
+                FolderDiffEquality::Unavailable
+            };
+            self.finish_folder_diff_probe_row(row_index, result);
+            return;
+        }
+        match stage {
+            FolderDiffProbeStage::Left => {
+                self.folder_diff.probe.left_bytes = Some(bytes);
+                self.start_folder_diff_probe_side(FolderDiffProbeStage::Right);
+            }
+            FolderDiffProbeStage::Right => {
+                let left = self.folder_diff.probe.left_bytes.take();
+                let result = folder_probe_relation(left.as_deref(), Some(&bytes), false);
+                self.finish_folder_diff_probe_row(row_index, result);
+            }
+            FolderDiffProbeStage::Idle => {}
+        }
+    }
+
+    fn finish_folder_diff_probe_row(
+        &mut self,
+        row_index: usize,
+        result: FolderDiffEquality,
+    ) {
+        if let Some(row) = self.folder_diff.rows.get_mut(row_index) {
+            apply_folder_probe(row, result);
+        }
+        self.folder_diff.probe.row = None;
+        self.folder_diff.probe.stage = FolderDiffProbeStage::Idle;
+        self.folder_diff.probe.left_bytes = None;
+        self.folder_diff.probe.buffer.clear();
+        self.folder_diff.probe.oversize = false;
+        self.folder_diff.probe.cursor += 1;
+        self.folder_diff.counts = folder_diff_counts_from_rows(&self.folder_diff.rows);
+        self.refresh_folder_diff_notice();
+        self.mark_ui_dirty();
+        self.start_folder_diff_probe();
     }
 
     fn folder_diff_visible(&self) -> Vec<usize> {
@@ -34975,6 +35391,14 @@ impl App {
         };
         match row.class {
             FolderDiffClass::Changed => {
+                if row.equality == FolderDiffEquality::BytesDiffer {
+                    self.status = format!(
+                        "{} keeps the same revision number and action on both sides, but the \
+                         bounded byte probe found different content; it is listed as Changed.",
+                        row.display
+                    );
+                    return;
+                }
                 let (Some(left), Some(right)) = (row.left, row.right) else {
                     self.status =
                         "This pair has a missing side, so there is no content diff.".to_string();
@@ -35009,10 +35433,38 @@ impl App {
                 );
             }
             FolderDiffClass::Identical => {
-                self.status = format!(
-                    "{} has the same revision and action on both sides; there is nothing to diff.",
-                    row.display
-                );
+                self.status = match row.equality {
+                    FolderDiffEquality::BytesEqual => format!(
+                        "{}: the bounded byte probe read both sides and the payloads match.",
+                        row.display
+                    ),
+                    FolderDiffEquality::SameRevision => format!(
+                        "{} is the same depot path and revision on both sides, so the immutable \
+                         content is the same.",
+                        row.display
+                    ),
+                    FolderDiffEquality::Unavailable => format!(
+                        "{} has the same revision and action, but the byte probe could not read \
+                         both sides; this is revision identity only.",
+                        row.display
+                    ),
+                    FolderDiffEquality::TooLarge => format!(
+                        "{} has the same revision and action but exceeds the {} KiB probe cap; \
+                         this is revision identity only.",
+                        row.display,
+                        FOLDER_DIFF_PROBE_MAX_BYTES / 1024
+                    ),
+                    FolderDiffEquality::BytesDiffer => format!(
+                        "{} has the same revision and action but the byte probe found different \
+                         content; it is listed as Changed.",
+                        row.display
+                    ),
+                    FolderDiffEquality::Unprobed => format!(
+                        "{} has the same revision and action; only the first {} same-revision \
+                         pairs are byte-probed, so this is revision identity only.",
+                        row.display, FOLDER_DIFF_MAX_PROBES
+                    ),
+                };
             }
             FolderDiffClass::UniqueLeft => {
                 self.status = format!(
@@ -35103,6 +35555,15 @@ impl App {
                             FolderDiffStage::Right => "Querying the right folder…",
                             FolderDiffStage::Idle => "Querying…",
                         });
+                    } else if self.folder_diff.probe.active() {
+                        ui.spinner();
+                        let done = self.folder_diff.probe.cursor.min(
+                            self.folder_diff.probe.queue.len(),
+                        );
+                        ui.label(format!(
+                            "Probing cross-root bytes ({done}/{} pairs)…",
+                            self.folder_diff.probe.queue.len()
+                        ));
                     }
                     if !self.connected {
                         ui.label(
@@ -35127,7 +35588,10 @@ impl App {
                     RichText::new(
                         "Pairing is by path relative to each folder root. `@label` queries all \
                          labelled files and filters them to the folder. A folder `#revision` is \
-                         not supported by `user-files` and is refused rather than guessed.",
+                         not supported by `user-files` and is refused rather than guessed. \
+                         Same-revision pairs across different roots are byte-probed with \
+                         `user-print` for up to 32 pairs and 1 MiB per file; other identical rows \
+                         are revision identity only.",
                     )
                     .size(10.0)
                     .color(theme_text_muted()),
@@ -35336,7 +35800,7 @@ impl App {
                                 row.display.clone(),
                                 folder_side_revision(row.left.as_ref()),
                                 folder_side_revision(row.right.as_ref()),
-                                row.class.label().to_string(),
+                                row.classification_label(),
                             ];
                             let colors = [theme_text(), theme_text_soft(), theme_text_soft(), row.class.color()];
                             let mut cx = row_rect.left();
@@ -87112,11 +87576,152 @@ mod folder_diff_tests {
         );
         assert_eq!(counts.identical, 1);
         assert_eq!(rows[0].class, FolderDiffClass::Identical);
+        assert_eq!(rows[0].equality, FolderDiffEquality::Unprobed);
+        assert_eq!(rows[0].classification_label(), "Identical (revision only)");
         assert_ne!(left.base, right.base);
-        let notice = folder_diff_notice(counts, false, false, false, true)
-            .expect("cross-root notice");
-        assert!(notice.contains("no content digest"), "{notice}");
-        assert!(notice.contains("not proven"), "{notice}");
+        let summary = FolderDiffProbeSummary::from_rows(&rows, false);
+        let notice =
+            folder_diff_notice(counts, false, false, false, summary).expect("cross-root notice");
+        assert!(notice.contains("revision identity only"), "{notice}");
+        assert!(notice.contains("not byte equality"), "{notice}");
+        assert!(!notice.contains("printed payloads match"), "{notice}");
+    }
+
+    #[test]
+    fn byte_probe_distinguishes_equal_and_different_payloads() {
+        assert_eq!(
+            folder_probe_relation(Some(b"same text"), Some(b"same text"), false),
+            FolderDiffEquality::BytesEqual
+        );
+        assert_eq!(
+            folder_probe_relation(Some(b"left"), Some(b"right"), false),
+            FolderDiffEquality::BytesDiffer
+        );
+        assert_eq!(
+            folder_probe_relation(Some(b""), Some(b""), false),
+            FolderDiffEquality::BytesEqual,
+            "two empty files are equal"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_probe_is_never_reported_as_byte_equality() {
+        assert_eq!(
+            folder_probe_relation(None, Some(b"right"), false),
+            FolderDiffEquality::Unavailable
+        );
+        assert_eq!(
+            folder_probe_relation(Some(b"left"), None, false),
+            FolderDiffEquality::Unavailable
+        );
+        let rows = vec![FolderDiffRow {
+            class: FolderDiffClass::Identical,
+            display: "shared.txt".to_string(),
+            left: Some(FolderDiffSide {
+                path: "//depot/left/shared.txt".to_string(),
+                rel: "shared.txt".to_string(),
+                rev: 1,
+                action: "add".to_string(),
+            }),
+            right: Some(FolderDiffSide {
+                path: "//depot/right/shared.txt".to_string(),
+                rel: "shared.txt".to_string(),
+                rev: 1,
+                action: "add".to_string(),
+            }),
+            equality: FolderDiffEquality::Unavailable,
+        }];
+        let summary = FolderDiffProbeSummary::from_rows(&rows, false);
+        let notice = folder_diff_notice(
+            FolderDiffCounts {
+                identical: 1,
+                ..FolderDiffCounts::default()
+            },
+            false,
+            false,
+            false,
+            summary,
+        )
+        .expect("notice");
+        assert!(notice.contains("could not be read"), "{notice}");
+        assert!(notice.contains("revision identity only"), "{notice}");
+        assert!(!notice.contains("bytes match"), "{notice}");
+    }
+
+    #[test]
+    fn an_oversized_payload_is_capped_and_stays_revision_only() {
+        assert_eq!(
+            folder_probe_relation(Some(b"left"), Some(b"right"), true),
+            FolderDiffEquality::TooLarge
+        );
+        let rows = vec![FolderDiffRow {
+            class: FolderDiffClass::Identical,
+            display: "big.bin".to_string(),
+            left: Some(FolderDiffSide {
+                path: "//depot/left/big.bin".to_string(),
+                rel: "big.bin".to_string(),
+                rev: 1,
+                action: "add".to_string(),
+            }),
+            right: Some(FolderDiffSide {
+                path: "//depot/right/big.bin".to_string(),
+                rel: "big.bin".to_string(),
+                rev: 1,
+                action: "add".to_string(),
+            }),
+            equality: FolderDiffEquality::TooLarge,
+        }];
+        let summary = FolderDiffProbeSummary::from_rows(&rows, false);
+        let notice = folder_diff_notice(
+            FolderDiffCounts {
+                identical: 1,
+                ..FolderDiffCounts::default()
+            },
+            false,
+            false,
+            false,
+            summary,
+        )
+        .expect("notice");
+        assert!(notice.contains("probe cap"), "{notice}");
+        assert!(notice.contains("revision identity only"), "{notice}");
+    }
+
+    #[test]
+    fn same_revision_text_pair_is_reclassified_when_the_probe_differs() {
+        let left = folder("//depot/left");
+        let right = folder("//depot/right");
+        let (mut rows, counts) = classify_folder_diff(
+            &left,
+            &[entry("//depot/left/shared.txt", 1, "add")],
+            &right,
+            &[entry("//depot/right/shared.txt", 1, "add")],
+        );
+        assert_eq!(counts.identical, 1);
+        apply_folder_probe(&mut rows[0], FolderDiffEquality::BytesDiffer);
+        assert_eq!(rows[0].class, FolderDiffClass::Changed);
+        assert_eq!(rows[0].classification_label(), "Changed (bytes differ)");
+        let counts = folder_diff_counts_from_rows(&rows);
+        assert_eq!(counts.identical, 0);
+        assert_eq!(counts.changed, 1);
+    }
+
+    #[test]
+    fn equal_probe_keeps_a_same_revision_text_row_identical() {
+        let left = folder("//depot/left");
+        let right = folder("//depot/right");
+        let (mut rows, _) = classify_folder_diff(
+            &left,
+            &[entry("//depot/left/shared.txt", 1, "add")],
+            &right,
+            &[entry("//depot/right/shared.txt", 1, "add")],
+        );
+        apply_folder_probe(&mut rows[0], FolderDiffEquality::BytesEqual);
+        assert_eq!(rows[0].class, FolderDiffClass::Identical);
+        assert_eq!(rows[0].classification_label(), "Identical (content verified)");
+        let counts = folder_diff_counts_from_rows(&rows);
+        assert_eq!(counts.identical, 1);
+        assert_eq!(counts.changed, 0);
     }
 
     #[test]
@@ -87125,18 +87730,83 @@ mod folder_diff_tests {
             identical: 1,
             ..FolderDiffCounts::default()
         };
-        let notice = folder_diff_notice(counts, true, false, true, true).expect("notice");
+        let rows = vec![FolderDiffRow {
+            class: FolderDiffClass::Identical,
+            display: "shared.txt".to_string(),
+            left: Some(FolderDiffSide {
+                path: "//depot/left/shared.txt".to_string(),
+                rel: "shared.txt".to_string(),
+                rev: 1,
+                action: "add".to_string(),
+            }),
+            right: Some(FolderDiffSide {
+                path: "//depot/right/shared.txt".to_string(),
+                rel: "shared.txt".to_string(),
+                rev: 1,
+                action: "add".to_string(),
+            }),
+            equality: FolderDiffEquality::Unprobed,
+        }];
+        let summary = FolderDiffProbeSummary::from_rows(&rows, false);
+        let notice = folder_diff_notice(counts, true, false, true, summary).expect("notice");
         assert!(notice.contains("capped at 2000"), "{notice}");
-        assert!(notice.contains("no content digest"), "{notice}");
+        assert!(notice.contains("revision identity only"), "{notice}");
         assert!(notice.contains("label query"), "{notice}");
         assert_eq!(
-            folder_diff_notice(FolderDiffCounts::default(), false, false, false, false),
+            folder_diff_notice(
+                FolderDiffCounts::default(),
+                false,
+                false,
+                false,
+                FolderDiffProbeSummary::default()
+            ),
             Some("Both folder queries returned no files.".to_string())
         );
         assert_eq!(
-            folder_diff_notice(counts, false, false, false, false),
+            folder_diff_notice(
+                counts,
+                false,
+                false,
+                false,
+                FolderDiffProbeSummary::default()
+            ),
             None
         );
+    }
+
+    #[test]
+    fn a_fully_probed_equal_set_is_reported_as_byte_verified() {
+        let rows = vec![FolderDiffRow {
+            class: FolderDiffClass::Identical,
+            display: "shared.txt".to_string(),
+            left: Some(FolderDiffSide {
+                path: "//depot/left/shared.txt".to_string(),
+                rel: "shared.txt".to_string(),
+                rev: 1,
+                action: "add".to_string(),
+            }),
+            right: Some(FolderDiffSide {
+                path: "//depot/right/shared.txt".to_string(),
+                rel: "shared.txt".to_string(),
+                rev: 1,
+                action: "add".to_string(),
+            }),
+            equality: FolderDiffEquality::BytesEqual,
+        }];
+        let summary = FolderDiffProbeSummary::from_rows(&rows, false);
+        let notice = folder_diff_notice(
+            FolderDiffCounts {
+                identical: 1,
+                ..FolderDiffCounts::default()
+            },
+            false,
+            false,
+            false,
+            summary,
+        )
+        .expect("notice");
+        assert!(notice.contains("printed payloads match"), "{notice}");
+        assert!(!notice.contains("revision identity only"), "{notice}");
     }
 
     fn capture_line(index: usize) -> String {
@@ -87210,6 +87880,7 @@ mod folder_diff_tests {
             display: "stale.txt".to_string(),
             left: None,
             right: None,
+            equality: FolderDiffEquality::Unprobed,
         }];
         app.folder_diff.counts = FolderDiffCounts {
             identical: 1,
@@ -87255,6 +87926,68 @@ mod folder_diff_tests {
             None,
             "a plain folder pair needs no refusal"
         );
+    }
+
+    #[test]
+    fn probe_queue_is_bounded_and_rows_beyond_it_stay_revision_only() {
+        let guard = SettingsTestGuard::new("folder-diff-probe-cap");
+        let mut app = App::new(egui::Context::default(), None);
+        app.folder_diff.rows = (0..(FOLDER_DIFF_MAX_PROBES + 8))
+            .map(|index| FolderDiffRow {
+                class: FolderDiffClass::Identical,
+                display: format!("f{index:02}.txt"),
+                left: Some(FolderDiffSide {
+                    path: format!("//depot/left/f{index:02}.txt"),
+                    rel: format!("f{index:02}.txt"),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                right: Some(FolderDiffSide {
+                    path: format!("//depot/right/f{index:02}.txt"),
+                    rel: format!("f{index:02}.txt"),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                equality: FolderDiffEquality::SameRevision,
+            })
+            .chain(std::iter::once(FolderDiffRow {
+                class: FolderDiffClass::Identical,
+                display: "same-path.txt".to_string(),
+                left: Some(FolderDiffSide {
+                    path: "//depot/shared/same-path.txt".to_string(),
+                    rel: "same-path.txt".to_string(),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                right: Some(FolderDiffSide {
+                    path: "//depot/shared/same-path.txt".to_string(),
+                    rel: "same-path.txt".to_string(),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                equality: FolderDiffEquality::Unprobed,
+            }))
+            .collect();
+        app.reset_folder_diff_probe();
+        assert_eq!(app.folder_diff.probe.queue.len(), FOLDER_DIFF_MAX_PROBES);
+        assert!(app
+            .folder_diff
+            .rows
+            .iter()
+            .all(|row| row.equality == FolderDiffEquality::Unprobed
+                || row.display == "same-path.txt"));
+        assert_eq!(
+            app.folder_diff
+                .rows
+                .last()
+                .map(|row| row.equality),
+            Some(FolderDiffEquality::SameRevision),
+            "the same depot path and revision is immutable content identity"
+        );
+        let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
+        assert_eq!(summary.cross_root_pairs, FOLDER_DIFF_MAX_PROBES + 8);
+        assert_eq!(summary.revision_only, FOLDER_DIFF_MAX_PROBES + 8);
+        drop(guard);
     }
 }
 

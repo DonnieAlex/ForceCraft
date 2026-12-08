@@ -1,0 +1,29 @@
+Server command-line parsing (issue #506)
+Branch: issue/506-server-cli
+Base: f144d8f
+
+The server now parses the documented option set before it reads a root,
+redirects output, writes a pid file or opens a listener. The parser records the
+operation, the explicit values, the compression request and the mode flags in
+one structure. It rejects an unknown option, a stray positional value, a missing
+value and a malformed combination with a usage message and exit status 2.
+
+Accepted forms checked by the binary tests:
+
+  -r ROOT, -p PORT or HOST:PORT, -L FILE, -J FILE, -A FILE, -q,
+  -d, --daemonsafe, -f, -i, -n, -v LEVEL, -V, --pid-file[=FILE],
+  -N THREADS, -jc [PREFIX], -jj [PREFIX], -jd FILE, -jv FILE, -z, -Z.
+
+The parser accepts listener text in these forms: PORT, HOST:PORT, :PORT,
+[V6]:PORT, and the tcp:, tcp4: and tcp64: prefixes. An ssl: listener text is
+refused with a message that points at the certificate environment.
+
+Focused run:
+
+  cargo test -p forcecraft --bin forcecraft launch_action_tests
+  running 14 tests
+  result: ok. 14 passed; 0 failed
+
+The module covers option parsing, missing values, unknown options, mode
+selection, compression combinations, port forms, help text and a checkpoint
+operation that writes and verifies files without calling the listener code.

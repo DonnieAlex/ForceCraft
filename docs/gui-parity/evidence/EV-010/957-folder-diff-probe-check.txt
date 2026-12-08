@@ -1,0 +1,31 @@
+Folder diff probe checks (P2-3, issue #469)
+Date: 2026-12-08
+Branch: issue/469-cross-root-equality
+Base: origin/master f9d2e30
+
+Commands and results
+--------------------
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft-gui
+  -> 382 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo check -p forcecraft-gui
+  -> Finished dev profile; no warnings
+
+./scripts/check-original-prose.sh
+  -> original-prose: ok
+
+git diff --check
+  -> clean
+
+scripts/check-evidence-index.sh
+  -> files 949-958 are present and named by the EV-010 index.
+     The contiguous check reports the 939-948 gap because that range belongs
+     to #477, which merges first. No record in this branch was renumbered.
+     The check is expected to pass once 939-948 land.
+
+Evidence scope
+--------------
+These are model and build checks, not a new live GUI session. A live progress
+frame for the probe remains outstanding.

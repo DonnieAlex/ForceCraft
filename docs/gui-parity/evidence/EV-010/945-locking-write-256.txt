@@ -1,0 +1,26 @@
+# Write-only persistent sessions, 256
+
+Flags: `--persistent --command user-files --arg //depot/... --write-every 1`.
+Three runs, median.
+
+| Commands | Req/s | p50 ms | p95 ms | p99 ms | Max ms | Server CPU |
+|---:|---:|---:|---:|---:|---:|---:|
+| 25,600 | 4,800 | 47.666 | 105.046 | 137.951 | 230.4 | 13.25 s |
+
+| Read blocked | Read wait avg | Read wait max | Read queue | Write blocked | Write wait avg | Write wait max | Write queue |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 27.34% | 6.378 ms | 120.459 ms | 255 | 58.94% | 1.684 ms | 82.034 ms | 252 |
+
+| Write acquisitions | Hold total | Hold average | Hold max | Held one core |
+|---:|---:|---:|---:|---:|
+| 128,511 | 4,530.3 ms | 0.035 ms | 1.668 ms | 0.85 |
+
+This row is the saturation point. Throughput is 4.8k commands/s, below the
+11.4k at 64 sessions and the 8.5k at 128. p50 is 47.7 ms and p99 is 138 ms, with
+one waiter per session in both queues. The server used 13.25 s of CPU over a
+5.33 s phase, about 2.5 of the 32 available cores, so the run is not CPU-bound.
+The write guard alone was held for 85 percent of wall time on one core.
+
+The command path is otherwise healthy: every one of 25,600 adds succeeded and
+the per-acquisition critical section remained 0.035 ms. The queue is caused by
+serialising many short writers, not by a long operation under the lock.

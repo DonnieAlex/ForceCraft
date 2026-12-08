@@ -1,0 +1,32 @@
+Live root, port and log options (issue #506)
+Branch: issue/506-server-cli
+
+A disposable loopback server was started with an explicit root, port, log file,
+journal path, audit file and pid file:
+
+  forcecraft -r /tmp/opencode/fc-506-live/root \
+             -p 127.0.0.1:18262 \
+             -L /tmp/opencode/fc-506-live/server.log \
+             -J /tmp/opencode/fc-506-live/custom.journal \
+             -A /tmp/opencode/fc-506-live/audit.log \
+             --pid-file=/tmp/opencode/fc-506-live/server.pid
+
+Observed:
+
+  pid file: 386368
+  listener: LISTEN 127.0.0.1:18262
+  log:
+    forcecraft: metadata flags lazy_revisions=false ...
+    forcecraft: listening on 127.0.0.1:18262 (root /tmp/opencode/fc-506-live/root)
+
+The listener answer came from the requested address, the log file received the
+startup record, the audit file was created at the requested path, and the pid
+file held the running process id. A normal stop removed the pid file and closed
+the port.
+
+A second run used the same root and a different port with `-q`. Its log file
+remained zero bytes, so quiet mode suppressed the startup notices while still
+redirecting diagnostics to the requested file.
+
+Integration test `explicit_root_port_log_and_journal_take_effect` repeats the
+root, port and log checks.
