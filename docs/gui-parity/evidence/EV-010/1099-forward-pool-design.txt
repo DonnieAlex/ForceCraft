@@ -1,0 +1,40 @@
+Bounded replica forwarding: design
+Issue #518
+
+Problem
+-------
+A read-only replica forwards a small metadata subset to the commit server.
+Before this change each forwarded command opened its own connection and held it
+until the reply's release frame. Every client on a replica could therefore
+start another commit-server connection at the same time, so one busy replica
+could multiply connection load on the single commit server without bound.
+
+Decision
+--------
+Keep one connection per forwarded request, but place a strict in-flight cap in
+front of it. The cap is shared by every replica connection thread and covers
+the whole request/reply exchange, including connection setup and the read of
+the final release frame.
+
+Two counters are enforced in one process:
+- a total in-flight ceiling for the replica;
+- a per-user in-flight ceiling inside that total.
+
+Configuration:
+- FORCECRAFT_FORWARD_MAX_INFLIGHT (default 8)
+- FORCECRAFT_FORWARD_MAX_INFLIGHT_PER_USER (default 2)
+
+A value of 0 refuses every forwarded request. A value that does not parse falls
+back to the default, so a typo cannot remove the bound.
+
+Invariants
+----------
+1. A permit is taken before the replica allocates a forwarding counter or opens
+   a socket.
+2. A permit is returned on every exit path: success, refusal, transport error,
+   timeout, oversized request or oversized reply.
+3. An over-cap request consumes no counter value and creates no commit state.
+4. Signature, replay counter, allowlist, command subset and permission checks
+   are unchanged and still run on the receiver.
+5. The cap is bounded and fail-closed: there is no unbounded or best-effort
+   bypass.

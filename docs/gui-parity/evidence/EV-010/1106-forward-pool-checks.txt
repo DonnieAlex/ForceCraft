@@ -1,0 +1,37 @@
+Bounded replica forwarding: targeted checks
+Issue #518
+
+Run from /home/alessio/OpenCodeProjects/p4d/fc-wt-518 with:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+
+1. cargo test -p forcecraft replication
+   Result: ok. 16 passed; 0 failed; 377 filtered out.
+   The replication_forward integration target ran 6 tests in this filter:
+     replication_forwarding_caps_concurrent_connections_and_refuses_excess
+     replication_forwarding_relays_a_write_and_lock_and_fails_closed
+     replication_forward_replay_is_refused_without_state_change
+     replication_forward_counter_survives_a_commit_server_restart
+     replication_forward_frame_outside_the_window_is_refused
+     replication_forward_plaintext_requires_explicit_opt_in
+   Two integration tests (end-user authentication and replica sync) do not
+   contain the filter word and were not selected here.
+
+2. cargo test -p forcecraft --bin forcecraft
+   Result: ok. 395 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out.
+   The binary suite grew by the new limiter unit test.
+
+3. cargo check -p forcecraft
+   Result: Finished dev profile, no warnings.
+
+4. ./scripts/check-original-prose.sh
+   Result: original-prose: ok
+
+5. git diff --check
+   Result: no output.
+
+6. ./scripts/check-evidence-index.sh
+   The 1099-1108 records are contiguous and named by the README. The full
+   1..1108 check is blocked in this worktree because the dependency ranges
+   1069-1078 (#474), 1079-1088 (#513) and 1089-1098 (#512) merge first and are
+   not present here yet. No record was renumbered; the check is expected to
+   pass after those three merges.

@@ -8669,6 +8669,115 @@ const FORWARD_MAX_REQUEST_BYTES: usize = 256 * 1024;
 const FORWARD_MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const FORWARD_MAX_REPLY_FRAMES: usize = 256;
 
+/// Default ceilings for simultaneous forwarded requests.
+///
+/// Each forwarded command owns one commit-server connection until its release
+/// frame arrives, so these counters bound the load a replica can push onto the
+/// commit server. The total is per replica process and the second value is
+/// applied per asserted user inside that process. Setting either value to 0
+/// refuses every forwarded request.
+const FORWARD_MAX_INFLIGHT_DEFAULT: usize = 8;
+const FORWARD_MAX_INFLIGHT_PER_USER_DEFAULT: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ForwardLimits {
+    total: usize,
+    per_user: usize,
+}
+
+fn forward_limit_from_env(name: &str, default: usize) -> usize {
+    match std::env::var(name) {
+        Ok(value) => value.trim().parse::<usize>().unwrap_or(default),
+        Err(_) => default,
+    }
+}
+
+fn forward_limits_from_env() -> ForwardLimits {
+    ForwardLimits {
+        total: forward_limit_from_env(
+            "FORCECRAFT_FORWARD_MAX_INFLIGHT",
+            FORWARD_MAX_INFLIGHT_DEFAULT,
+        ),
+        per_user: forward_limit_from_env(
+            "FORCECRAFT_FORWARD_MAX_INFLIGHT_PER_USER",
+            FORWARD_MAX_INFLIGHT_PER_USER_DEFAULT,
+        ),
+    }
+}
+
+/// In-flight accounting shared by every connection thread on a replica.
+struct ForwardInFlight {
+    limits: ForwardLimits,
+    total: usize,
+    per_user: HashMap<String, usize>,
+}
+
+impl ForwardInFlight {
+    fn new(limits: ForwardLimits) -> Self {
+        Self {
+            limits,
+            total: 0,
+            per_user: HashMap::new(),
+        }
+    }
+
+    fn try_acquire(&mut self, user: &str) -> Result<(), String> {
+        let user_count = self.per_user.get(user).copied().unwrap_or(0);
+        if self.total >= self.limits.total || user_count >= self.limits.per_user {
+            return Err(format!(
+                "forwarding capacity exceeded for user '{user}': this replica allows at \
+                 most {} concurrent forwarded commands and {} per user",
+                self.limits.total, self.limits.per_user
+            ));
+        }
+        self.total += 1;
+        *self.per_user.entry(user.to_string()).or_insert(0) += 1;
+        Ok(())
+    }
+
+    fn release(&mut self, user: &str) {
+        self.total = self.total.saturating_sub(1);
+        if let Some(count) = self.per_user.get_mut(user) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.per_user.remove(user);
+            }
+        }
+    }
+}
+
+static FORWARD_IN_FLIGHT: Mutex<Option<ForwardInFlight>> = Mutex::new(None);
+
+/// One unit of forwarding capacity. Dropping the permit returns the slot even
+/// when the connection fails, times out or the reply exceeds a size cap.
+struct ForwardPermit {
+    user: String,
+}
+
+impl ForwardPermit {
+    fn try_acquire(user: &str) -> Result<Self, String> {
+        let mut slot = FORWARD_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = slot.get_or_insert_with(|| ForwardInFlight::new(forward_limits_from_env()));
+        state.try_acquire(user)?;
+        Ok(Self {
+            user: user.to_string(),
+        })
+    }
+}
+
+impl Drop for ForwardPermit {
+    fn drop(&mut self) {
+        let mut slot = FORWARD_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = slot.as_mut() {
+            state.release(&self.user);
+        }
+    }
+}
+
 /// The bounded client-command subset a replica may forward to the commit
 /// server.
 ///
@@ -8857,6 +8966,8 @@ fn forward_to_commit(frame: &Message, root: &str) -> Result<Vec<Message>, String
     if bytes.len() > FORWARD_MAX_REQUEST_BYTES {
         return Err("forwarded command exceeds the size cap".to_string());
     }
+    let user = frame.get_str("user").unwrap_or("");
+    let _permit = ForwardPermit::try_acquire(user)?;
     let payload = hex_bytes(&bytes);
     let (replica, counter) = next_forward_sequence(root)?;
     let (timestamp, mac) =
@@ -31326,6 +31437,34 @@ mod replication_forward_tests {
         assert_eq!(persisted_seq, 2);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forward_inflight_limiter_bounds_total_and_per_user() {
+        let mut state = ForwardInFlight::new(ForwardLimits {
+            total: 3,
+            per_user: 1,
+        });
+        assert!(state.try_acquire("alice").is_ok());
+        let refused = state
+            .try_acquire("alice")
+            .expect_err("the second request from one user must be refused");
+        assert!(refused.contains("forwarding capacity exceeded"), "{refused}");
+        assert!(state.try_acquire("bob").is_ok());
+        assert!(state.try_acquire("carol").is_ok());
+        let refused = state
+            .try_acquire("dave")
+            .expect_err("the fourth holder must exceed the total cap");
+        assert!(refused.contains("forwarding capacity exceeded"), "{refused}");
+
+        // Releasing one holder frees both its user slot and the total slot.
+        state.release("alice");
+        assert!(state.try_acquire("alice").is_ok());
+        assert!(state.try_acquire("dave").is_err());
+        state.release("alice");
+        state.release("bob");
+        state.release("carol");
+        assert!(state.try_acquire("dave").is_ok());
     }
 }
 

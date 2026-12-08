@@ -5,10 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1068 numbered records, contiguous 1-1068, and every
+Index status (2026-12-08): 1108 numbered records, contiguous 1-1108, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
-1049-1058 (#473) and 1059-1068 (#515) were added in order. The earlier 1-597
+1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
+1089-1098 (#512) and 1099-1108 (#518) were added in order. The earlier 1-597
 records are unchanged. The batch 2account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
 GUI/client review records 909–918 cover MFA success classification, enrollment
