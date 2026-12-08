@@ -5,15 +5,12 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): records 1-1168 are contiguous. This client lane adds
-1179-1188; the server lane reserves 1169-1178 and merges first, so a local
-evidence-index run reports that range as missing until then. No record was
-renumbered. The ranges 989-998 (#471), 999-1008 (#508),
-1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
+Index status (2026-12-08): 1188 numbered records, contiguous 1-1188, and every
+record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
 1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
 1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
-1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510) and 1159-1168 (#478)
-were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
+1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478)
+and 1169-1178 (#549) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -3308,6 +3305,30 @@ change, job, group, property, spec owner or protection rule still names the
 old account, so the operator reassigns those objects first. `zip` and `unzip`
 remain client-side refusals before a session opens.
 
+## Final-review server fixes (2026-12-08, issue #549)
+
+Issue #549 fixes verified final-review findings on the server command surface,
+the audit log, the forwarded counter, rename paths, case-insensitive mode with
+the deferred store, reconcile collision checks, keyword quota accounting,
+malformed loadstate handling and the stop/restart audit line. Records
+1169-1178 follow the reserved 1149-1158 (#510) range.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1169-logrotate-failure.txt`](1169-logrotate-failure.txt) | #549 | Failed rotation returns an error and is not reported as success. |
+| [`1170-logappend-json.txt`](1170-logappend-json.txt) | #549 | Audit-only `logappend` writes a JSON record; audit verification stays valid. |
+| [`1171-forward-counter-durability.txt`](1171-forward-counter-durability.txt) | #549 | The forwarded counter syncs its parent directory after the rename. |
+| [`1172-renameclient-view-and-count.txt`](1172-renameclient-view-and-count.txt) | #549 | Rename rewrites the view and client-scoped records and counts one have row. |
+| [`1173-admin-options-and-logtail-count.txt`](1173-admin-options-and-logtail-count.txt) | #549 | Undocumented options and invalid `-n` values are refused with usage. |
+| [`1174-topology-store-count.txt`](1174-topology-store-count.txt) | #549 | Topology reports the store-backed file count in deferred mode. |
+| [`1175-obliterate-audit-and-format.txt`](1175-obliterate-audit-and-format.txt) | #549 | Refusal audit uses `user-obliterate`; duplicated blob reporting is removed. |
+| [`1176-change-explicit-unknown.txt`](1176-change-explicit-unknown.txt) | #549 | Explicit unknown changelists are refused instead of claimed created. |
+| [`1177-case-store-reconcile-uniform.txt`](1177-case-store-reconcile-uniform.txt) | #549 | Case mode loads the deferred store and all lookups use stored keys. |
+| [`1178-keyword-quota-loadstate-stop-checks.txt`](1178-keyword-quota-loadstate-stop-checks.txt) | #549 | Keyword quota, expansion cap, malformed loadstate, stop audit and checks. |
+
+Residual: the stop/restart audit line is verified by source inspection because
+the handler exits the test process. Reconcile collision coverage uses the
+worker/commit server paths in-process rather than a two-process transport run.
 ## Final-review client output and security fixes (issue #549, 2026-12-08)
 
 The client lane closes the verified final-review findings in the machine-output

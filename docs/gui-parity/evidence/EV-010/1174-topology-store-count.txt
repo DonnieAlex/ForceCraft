@@ -1,0 +1,12 @@
+topology reports the store-backed file count
+
+Problem: `topology` used `st.files.len()`. In store+lazy mode the in-memory map
+is deferred and empty, so the report said zero files.
+
+Fix: a shared `stored_file_count` helper answers from
+`metadata_store_reads()`/`count_files()` and falls back to the snapshot. Both
+`admin sysinfo` and `topology` use it.
+
+Test: `topology_counts_store_backed_files_in_deferred_mode` saves two rows,
+reloads with the store and lazy flags, confirms the map is deferred and checks
+the topology line says `files=2`.

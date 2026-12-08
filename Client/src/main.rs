@@ -3770,7 +3770,7 @@ const COMMAND_DOCS: &[CommandDoc] = &[
         topic: "logappend",
         summary: "append an operator note to the log",
         usage: "logappend MESSAGE ...",
-        detail: "Appends one timestamped line to the configured server log. When only the audit log is configured, the command is refused so a note cannot be written into the audit trail. The note is capped at 4096 characters and newlines are folded so one request cannot inject extra records.",
+        detail: "Appends one timestamped line to the configured server log. When only the audit log is configured, it writes a JSON audit record instead so the one-object-per-line format and any enabled hash chain stay intact. The note is capped at 4096 characters and newlines are folded so one request cannot inject extra records.",
     },
     CommandDoc {
         topic: "logrotate",
