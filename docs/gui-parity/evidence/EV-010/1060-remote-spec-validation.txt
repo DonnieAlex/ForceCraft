@@ -1,0 +1,43 @@
+Remote record shape: validation without storage
+
+Task: #515. Decision 0008 section 5.1 describes a remote as client-side
+configuration: a name, a server address, a repository path and an optional
+default branch. No client remote store exists, so the client cannot keep the
+record safely. `remote -i` therefore parses and validates the supplied form,
+reports whether it is well formed, and discards it.
+
+Accepted form fields:
+
+  Remote:   required, 1-64 characters, starts alphanumeric, then letters,
+            digits, dot, underscore or hyphen
+  Address:  required, host:port, tcp:host:port or ssl:host:port with a valid
+            numeric port; an IPv6 host uses [address]:port
+  Repo:     required, // depot path with at least two safe components
+  Branch:   optional, a full ref name starting with refs/ and containing no
+            whitespace
+
+Rejected before the refusal:
+
+  - a missing Remote, Address or Repo field;
+  - a duplicate field, an unknown field or a line without `Field: value`;
+  - Password, Passwd, Token, Secret, Private-Key, Privatekey, Credential or
+    Credentials fields;
+  - an Address containing `@`, which would embed URL userinfo;
+  - a non-// repository path, a `..` component, a backslash, a colon or NUL;
+  - a branch such as `master` that is not a full ref name;
+  - a remote name with spaces or a leading punctuation character.
+
+The parser returns a summary for the well-formed case but the command never
+persists it. There is no fallback that writes a configuration file or creates a
+directory. Because no record can be stored, `remote -o`, `remote -d` and
+`remotes` refuse without reading or writing any record.
+
+Examples:
+
+  well formed: Remote: origin / Address: ssl:example.invalid:1666 /
+               Repo: //depot/repo/alpha / Branch: refs/heads/main
+
+  rejected:    Password: hunter2 (credential field)
+  rejected:    Address: user@example.invalid:1666 (userinfo)
+  rejected:    Repo: depot/repo (not a // depot path)
+  rejected:    Branch: master (not a full ref name)

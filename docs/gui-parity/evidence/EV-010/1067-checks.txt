@@ -1,0 +1,28 @@
+DVCS refusals: checks
+
+Commands run on branch issue/515-dvcs-commands:
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft-client
+  ./scripts/check-original-prose.sh
+  git diff --check
+  ./scripts/check-evidence-index.sh --quiet
+
+Results:
+
+  cargo test   127 lib + 39 bin + 8 golden passed, 0 failed
+  cargo check  Finished, no warnings or errors
+  prose check  original-prose: ok
+  diff check   no whitespace errors
+
+Evidence-index note: this branch adds records 1059-1068. The stated merge order
+places #516 (1039-1048) and #473 (1049-1058) before this change, so the local
+check reports those twenty numbers as missing until the two earlier ranges
+land. The ten new files are unique, they do not reuse or renumber an existing
+record, and this index names every one. After the two earlier merges the set is
+contiguous.
+
+The full workspace gate and the round integration build remain with the
+orchestrator. No server, GUI or parity-harness file changed.
