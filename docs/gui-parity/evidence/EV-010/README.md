@@ -5,10 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1028 numbered records, contiguous 1-1028, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508) and
-1009-1018 (#517) were added before this change's 1019-1028. The earlier
-1-597 records are unchanged. The batch 2
+Index status (2026-12-08): 1068 numbered records, contiguous 1-1068 once the
+stated merge order lands, and every record stays named below. The ranges
+989-998 (#471), 999-1008 (#508), 1009-1018 (#517), 1019-1028 (#472),
+1029-1038 (#509), 1039-1048 (#516) and 1049-1058 (#473) land before this
+change's 1059-1068; the earlier 1-597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
@@ -2944,3 +2945,34 @@ inside a specification form. Ignore matching is case-sensitive and does not
 implement escaped trailing spaces. `set` edits the P4ENVIRO store, so a value
 supplied only by P4CONFIG is listed but not edited there. A ticket with no
 recorded expiry shows the field as unknown.
+
+## DVCS command refusals (2026-12-08)
+
+Issue #515 gives `remote`, `remotes`, `zip` and `unzip` precise refusals under
+decision 0008. None of them opens a connection or writes local state. `remote
+-i` validates a client-side record shape and discards it because no store
+exists. `zip` and `unzip` name the missing manifest, pack, digest, object
+closure, conflict rules and compatible archive layout. Help topics and the main
+command list state the same boundary, and the existing `init`, `clone` and
+`fetch` refusals keep their behavior.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1059-dvcs-refusals-design.txt`](1059-dvcs-refusals-design.txt) | #515 | Boundary, refusal properties, original prose and the no-simulation rule. |
+| [`1060-remote-spec-validation.txt`](1060-remote-spec-validation.txt) | #515 | Remote fields, accepted shapes and every rejected form; no storage. |
+| [`1061-remote-command-output.txt`](1061-remote-command-output.txt) | #515 | Live `remote`, `remote -o`, `remote -i`, `remote -d` and `remotes` refusals. |
+| [`1062-zip-command-output.txt`](1062-zip-command-output.txt) | #515 | Live export refusal, missing package contract and absent archive. |
+| [`1063-unzip-command-output.txt`](1063-unzip-command-output.txt) | #515 | Live import refusal, missing verification and unchanged target. |
+| [`1064-no-state-check.txt`](1064-no-state-check.txt) | #515 | Marker file, directory listing, absent archive and target after all four. |
+| [`1065-help-surface.txt`](1065-help-surface.txt) | #515 | Help for the four topics and the repository section of the main list. |
+| [`1066-tests.txt`](1066-tests.txt) | #515 | Three new command-level tests, coverage and exact counts. |
+| [`1067-checks.txt`](1067-checks.txt) | #515 | Test, check, prose, whitespace and evidence-index notes. |
+| [`1068-summary.txt`](1068-summary.txt) | #515 | Delivered behavior, file scope and residuals. |
+
+Residual: there is still no repository-scoped read or write authorization, no
+ref listing, no client object store, no pack or manifest format and no
+transport. P2-5 remains blocked. The remote parser is a validation aid, not a
+stable record format; no record can be saved until a store and a reopened
+decision exist. The two earlier evidence ranges 1039-1048 (#516) and 1049-1058
+(#473) must merge before this range, so the local evidence-index check reports
+those numbers as missing until then.

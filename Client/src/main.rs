@@ -251,7 +251,20 @@ fn real_main(
         return Ok(0);
     }
     if let Some(command) = command.as_deref() {
-        if let Some(reason) = unsupported_dvcs_message(command, &cmd_args) {
+        // `remote -i` carries its record on stdin. Reading it here proves the
+        // shape before the refusal; the text is never stored.
+        let remote_spec = if command == "remote" && cmd_args.iter().any(|arg| arg == "-i") {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|error| format!("read remote specification from stdin: {error}"))?;
+            Some(text)
+        } else {
+            None
+        };
+        if let Some(reason) =
+            unsupported_dvcs_message(command, &cmd_args, remote_spec.as_deref())
+        {
             return Err(reason);
         }
     }
@@ -1573,13 +1586,209 @@ fn unsupported_dvcs_reason(command: &str) -> Option<&'static str> {
             "fetch is not supported: the server has no Git fetch service, so there is no \
              remote connection, ref negotiation or object transfer to run",
         ),
+        "remote" => Some(
+            "remote is not supported: the client has no remote store, endpoint resolver or \
+             transport, so a named record would describe a destination that cannot be \
+             contacted",
+        ),
+        "remotes" => Some(
+            "remotes is not supported: the client has no remote store, so there are no \
+             remote records to list",
+        ),
+        "zip" => Some(
+            "zip is not supported: no repository package format or offline transport exists, \
+             so no archive can be produced",
+        ),
+        "unzip" => Some(
+            "unzip is not supported: no repository package format, manifest reader or offline \
+             transport exists, so an archive cannot be verified or installed",
+        ),
         _ => None,
+    }
+}
+
+/// A remote record is client-side configuration: a name, an address, a
+/// repository path and an optional branch. No store exists yet, so this parser
+/// only proves whether a supplied form could be stored safely. It never writes
+/// or returns a value to persist.
+#[derive(Debug)]
+struct RemoteRecord {
+    name: String,
+    address: String,
+    repo: String,
+    branch: Option<String>,
+}
+
+fn valid_remote_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && name.len() <= 64
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn credential_like_field(field: &str) -> bool {
+    matches!(
+        field.to_ascii_lowercase().as_str(),
+        "password"
+            | "passwd"
+            | "token"
+            | "secret"
+            | "private-key"
+            | "privatekey"
+            | "credential"
+            | "credentials"
+    )
+}
+
+fn parse_remote_record(spec: &str) -> Result<RemoteRecord, String> {
+    let mut name: Option<String> = None;
+    let mut address: Option<String> = None;
+    let mut repo: Option<String> = None;
+    let mut branch: Option<String> = None;
+
+    for (index, raw) in spec.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((field, value)) = line.split_once(':') else {
+            return Err(format!("line {} is not a 'Field: value' record", index + 1));
+        };
+        let field = field.trim();
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!("{field}: must not be empty"));
+        }
+        let slot = match field {
+            "Remote" => &mut name,
+            "Address" => &mut address,
+            "Repo" => &mut repo,
+            "Branch" => &mut branch,
+            other if credential_like_field(other) => {
+                return Err(format!(
+                    "field '{other}' would store a credential; a remote record carries no \
+                     password, token or key"
+                ))
+            }
+            other => {
+                return Err(format!(
+                    "unknown field '{other}'; expected Remote, Address, Repo and optional Branch"
+                ))
+            }
+        };
+        if slot.replace(value.to_string()).is_some() {
+            return Err(format!("field '{field}' appears more than once"));
+        }
+    }
+
+    let name = name.ok_or("missing the Remote: field")?;
+    let address = address.ok_or("missing the Address: field")?;
+    let repo = repo.ok_or("missing the Repo: field")?;
+
+    if !valid_remote_name(&name) {
+        return Err(format!(
+            "invalid remote name '{name}'; use letters, digits, dot, underscore or hyphen, \
+             starting with a letter or digit"
+        ));
+    }
+    if address.contains('@') {
+        return Err(format!(
+            "address '{address}' embeds user information; a remote record carries no \
+             credentials"
+        ));
+    }
+    ServerAddr::parse(&address).map_err(|error| format!("invalid Address: {error}"))?;
+    if !valid_repo_name(&repo) {
+        return Err(format!(
+            "invalid Repo '{repo}'; use a // depot path with at least two components, such as \
+             //depot/repo/name"
+        ));
+    }
+    if let Some(branch) = &branch {
+        if !branch.starts_with("refs/") || branch.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "invalid Branch '{branch}'; use a full ref name such as refs/heads/main"
+            ));
+        }
+    }
+
+    Ok(RemoteRecord {
+        name,
+        address,
+        repo,
+        branch,
+    })
+}
+
+fn remote_detail(args: &[String], spec: Option<&str>) -> String {
+    if let Some(spec) = spec {
+        return match parse_remote_record(spec) {
+            Ok(record) => {
+                let branch = record
+                    .branch
+                    .as_deref()
+                    .map(|branch| format!(" with default branch '{branch}'"))
+                    .unwrap_or_default();
+                format!(
+                    "the supplied record is well formed for remote '{}' at '{}' and repository \
+                     '{}'{} but nothing was stored",
+                    record.name, record.address, record.repo, branch
+                )
+            }
+            Err(error) => {
+                format!("the supplied record is invalid: {error}; nothing was stored")
+            }
+        };
+    }
+    let Some(name) = repo_positional_arg(args) else {
+        return "no remote name or specification was supplied and no record was read or \
+                written"
+            .to_string();
+    };
+    if valid_remote_name(name) {
+        format!("remote '{name}' was not read or written and no record was changed")
+    } else {
+        format!(
+            "remote name '{name}' is invalid: use letters, digits, dot, underscore or hyphen, \
+             starting with a letter or digit; no record was read or written"
+        )
+    }
+}
+
+fn package_requirements() -> &'static str {
+    "a future implementation needs a versioned manifest (format version, repository name, \
+     refs with object ids, default branch, object count, byte count and a SHA-256 digest over \
+     a pack), a pack writer and reader, object-closure verification, conflict rules that \
+     accept only an empty target or a fast-forward, an archive layout confirmed by a \
+     round-trip compatibility test, and a contract that excludes credentials, absolute \
+     server paths, configuration and hooks"
+}
+
+fn zip_detail(args: &[String]) -> String {
+    let requirements = package_requirements();
+    match repo_positional_arg(args) {
+        Some(path) => format!("{requirements}; no package was written to '{path}'"),
+        None => format!("{requirements}; no package file was created"),
+    }
+}
+
+fn unzip_detail(args: &[String]) -> String {
+    let requirements = package_requirements();
+    match repo_positional_arg(args) {
+        Some(path) => {
+            format!("{requirements}; no local target was created or changed at '{path}'")
+        }
+        None => format!("{requirements}; no local target was created or changed"),
     }
 }
 
 /// Add the caller's arguments to the fixed reason so a missing or supplied
 /// remote is named accurately instead of producing a generic refusal.
-fn unsupported_dvcs_message(command: &str, args: &[String]) -> Option<String> {
+fn unsupported_dvcs_message(
+    command: &str,
+    args: &[String],
+    remote_spec: Option<&str>,
+) -> Option<String> {
     let reason = unsupported_dvcs_reason(command)?;
     let target = args
         .iter()
@@ -1594,6 +1803,10 @@ fn unsupported_dvcs_message(command: &str, args: &[String]) -> Option<String> {
             Some(remote) => format!("remote '{remote}' was not contacted"),
             None => "no remote was supplied and no default remote exists".to_string(),
         },
+        "remote" => remote_detail(args, remote_spec),
+        "remotes" => "no records were read, written or created".to_string(),
+        "zip" => zip_detail(args),
+        "unzip" => unzip_detail(args),
         _ => "no local workspace was created or changed".to_string(),
     };
     Some(format!(
@@ -1958,13 +2171,25 @@ fn help_text(topic: Option<&str>) -> String {
             return text;
         }
         if let Some(reason) = unsupported_dvcs_reason(topic) {
-            let _ = writeln!(text, "usage: fcc [global options] {topic} [arguments]");
+            let usage = match topic {
+                "remote" => "fcc [global options] remote [-o|-i|-d] [NAME]",
+                "remotes" => "fcc [global options] remotes",
+                "zip" => "fcc [global options] zip [ARCHIVE]",
+                "unzip" => "fcc [global options] unzip [ARCHIVE] [TARGET]",
+                _ => "fcc [global options] {topic} [arguments]",
+            };
+            let _ = writeln!(text, "usage: {usage}");
             let _ = writeln!(text);
             let _ = writeln!(text, "{reason}.");
             let _ = writeln!(text);
             let _ = writeln!(
                 text,
                 "Supported repository commands: repo, repos, graph."
+            );
+            let _ = writeln!(text);
+            let _ = writeln!(
+                text,
+                "No connection is opened and no local state is written."
             );
             return text;
         }
@@ -2143,6 +2368,14 @@ fn help_text(topic: Option<&str>) -> String {
     let _ = writeln!(
         text,
         "  init, clone, fetch    unavailable here; each command states why"
+    );
+    let _ = writeln!(
+        text,
+        "  remote, remotes       no remote store; each command states why"
+    );
+    let _ = writeln!(
+        text,
+        "  zip, unzip            no verified package or transport; each states why"
     );
     let _ = writeln!(
         text,
@@ -2741,6 +2974,197 @@ mod tests {
     }
 
     #[test]
+    fn remote_and_package_commands_refuse_precisely() {
+        for (args, expected) in [
+            (&["remote"][..], "no remote name or specification was supplied"),
+            (
+                &["remote", "-o", "origin"][..],
+                "remote 'origin' was not read or written",
+            ),
+            (
+                &["remote", "-d", "bad name"][..],
+                "remote name 'bad name' is invalid",
+            ),
+            (
+                &["remotes"][..],
+                "no records were read, written or created",
+            ),
+            (
+                &["zip", "/tmp/example-package.zip"][..],
+                "no repository package format or offline transport",
+            ),
+            (
+                &["unzip", "/tmp/example-package.zip"][..],
+                "no repository package format, manifest reader or offline transport",
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&strings(args), &mut out, &mut err);
+            assert_eq!(code, 1, "{args:?}");
+            assert!(out.is_empty(), "{args:?} wrote to stdout");
+            let text = String::from_utf8_lossy(&err);
+            assert!(text.contains(expected), "{args:?}: {text}");
+            assert!(
+                text.contains("supported commands: repo, repos, graph"),
+                "{args:?}: {text}"
+            );
+        }
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["zip", "/tmp/example-package.zip"]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("versioned manifest"), "{text}");
+        assert!(text.contains("SHA-256 digest"), "{text}");
+        assert!(
+            text.contains("no package was written to '/tmp/example-package.zip'"),
+            "{text}"
+        );
+
+        out.clear();
+        err.clear();
+        let code = run_and_report(
+            &strings(&["unzip", "/tmp/example-package.zip", "/tmp/checkout"]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("fast-forward"), "{text}");
+        assert!(
+            text.contains("no local target was created or changed at '/tmp/checkout'"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn remote_record_shape_is_validated_without_storage() {
+        let record = parse_remote_record(
+            "Remote: origin\nAddress: ssl:example.invalid:1666\n\
+             Repo: //depot/repo/alpha\nBranch: refs/heads/main\n",
+        )
+        .expect("valid remote record");
+        assert_eq!(record.name, "origin");
+        assert_eq!(record.address, "ssl:example.invalid:1666");
+        assert_eq!(record.repo, "//depot/repo/alpha");
+        assert_eq!(record.branch.as_deref(), Some("refs/heads/main"));
+
+        for (spec, expected) in [
+            (
+                "Address: example.invalid:1666\nRepo: //depot/repo/alpha\n",
+                "missing the Remote: field",
+            ),
+            (
+                "Remote: origin\nRepo: //depot/repo/alpha\n",
+                "missing the Address: field",
+            ),
+            (
+                "Remote: origin\nAddress: example.invalid:1666\n",
+                "missing the Repo: field",
+            ),
+            (
+                "Remote: origin\nAddress: example.invalid:1666\nRepo: depot/repo\n",
+                "invalid Repo 'depot/repo'",
+            ),
+            (
+                "Remote: origin\nAddress: user@example.invalid:1666\n\
+                 Repo: //depot/repo/alpha\n",
+                "embeds user information",
+            ),
+            (
+                "Remote: origin\nAddress: example.invalid:1666\n\
+                 Repo: //depot/repo/alpha\nPassword: hunter2\n",
+                "would store a credential",
+            ),
+            (
+                "Remote: origin\nAddress: example.invalid:1666\n\
+                 Repo: //depot/repo/alpha\nBranch: master\n",
+                "invalid Branch 'master'",
+            ),
+            (
+                "Remote: origin\nAddress: example.invalid:1666\n\
+                 Repo: //depot/repo/alpha\nUnknown: value\n",
+                "unknown field 'Unknown'",
+            ),
+            (
+                "Remote: bad name\nAddress: example.invalid:1666\n\
+                 Repo: //depot/repo/alpha\n",
+                "invalid remote name 'bad name'",
+            ),
+        ] {
+            let error = parse_remote_record(spec).expect_err(spec);
+            assert!(error.contains(expected), "{spec}: {error}");
+        }
+
+        let detail = remote_detail(
+            &strings(&["-i"]),
+            Some(
+                "Remote: origin\nAddress: ssl:example.invalid:1666\n\
+                 Repo: //depot/repo/alpha\n",
+            ),
+        );
+        assert!(detail.contains("well formed"), "{detail}");
+        assert!(detail.contains("nothing was stored"), "{detail}");
+
+        let detail = remote_detail(&strings(&["-i"]), Some("Repo: depot/repo\n"));
+        assert!(detail.contains("the supplied record is invalid"), "{detail}");
+        assert!(detail.contains("nothing was stored"), "{detail}");
+    }
+
+    #[test]
+    fn refused_remote_and_package_commands_write_no_local_state() {
+        let dir = unique_dir("dvcs-refusal");
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker.txt");
+        std::fs::write(&marker, "unchanged").unwrap();
+        let archive = dir.join("repo.zip");
+        let target = dir.join("checkout");
+        let dir_arg = dir.to_string_lossy().into_owned();
+        let archive_arg = archive.to_string_lossy().into_owned();
+        let target_arg = target.to_string_lossy().into_owned();
+
+        let cases = [
+            strings(&["-d", &dir_arg, "remote", "-o", "origin"]),
+            strings(&["-d", &dir_arg, "remotes"]),
+            strings(&["-d", &dir_arg, "zip", &archive_arg]),
+            strings(&["-d", &dir_arg, "unzip", &archive_arg, &target_arg]),
+        ];
+        for args in cases {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&args, &mut out, &mut err);
+            assert_eq!(code, 1, "{args:?}");
+            assert!(out.is_empty(), "{args:?} wrote to stdout");
+            assert!(
+                String::from_utf8_lossy(&err).contains("not supported"),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&err)
+            );
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "unchanged",
+            "an existing local file was changed"
+        );
+        assert!(!archive.exists(), "a package archive was created");
+        assert!(!target.exists(), "an import target was created");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("marker.txt")]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn repository_names_use_the_depot_component_rule() {
         assert!(valid_repo_name("//depot/repo/alpha"));
         assert!(valid_repo_name("//depot/alpha"));
@@ -2806,6 +3230,8 @@ mod tests {
         let all = help_text(None);
         assert!(all.contains("repository (DVCS) commands:"), "{all}");
         assert!(all.contains("init, clone, fetch"), "{all}");
+        assert!(all.contains("remote, remotes"), "{all}");
+        assert!(all.contains("zip, unzip"), "{all}");
         assert!(all.contains("replica replication, not Git push/pull"), "{all}");
 
         let repo = help_text(Some("repo"));
@@ -2817,6 +3243,25 @@ mod tests {
 
         let fetch = help_text(Some("fetch"));
         assert!(fetch.contains("no Git fetch service"), "{fetch}");
+
+        for topic in ["remote", "remotes", "zip", "unzip"] {
+            let help = help_text(Some(topic));
+            assert!(
+                help.contains(&format!("{topic} is not supported")),
+                "{topic}: {help}"
+            );
+            assert!(help.contains("no local state is written"), "{topic}: {help}");
+        }
+
+        let remote = help_text(Some("remote"));
+        assert!(remote.contains("no remote store"), "{remote}");
+        assert!(remote.contains("remote [-o|-i|-d]"), "{remote}");
+
+        let zip = help_text(Some("zip"));
+        assert!(zip.contains("no repository package format"), "{zip}");
+
+        let unzip = help_text(Some("unzip"));
+        assert!(unzip.contains("manifest reader"), "{unzip}");
 
         let push = help_text(Some("push"));
         assert!(push.contains("not a Git repository push"), "{push}");

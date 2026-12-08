@@ -1,0 +1,19 @@
+Offline package export: live refusal output
+
+Date: 2026-12-08
+Branch: issue/515-dvcs-commands
+Client: target/debug/fcc SHA-256
+  28ed8b945a90784e3a0a0a9aea4bb2217762b4b7976f57193b4a5ea4ee695dfc
+
+The command names the archive path and then reports every missing part of the
+package contract. The refusal happens before any filesystem call, so the
+archive and its parent are unchanged. Exit status is 1; stdout is empty.
+
+$ fcc zip /tmp/opencode/fc-515-ev/package.zip
+fcc: zip is not supported: no repository package format or offline transport exists, so no archive can be produced; a future implementation needs a versioned manifest (format version, repository name, refs with object ids, default branch, object count, byte count and a SHA-256 digest over a pack), a pack writer and reader, object-closure verification, conflict rules that accept only an empty target or a fast-forward, an archive layout confirmed by a round-trip compatibility test, and a contract that excludes credentials, absolute server paths, configuration and hooks; no package was written to '/tmp/opencode/fc-515-ev/package.zip'; supported commands: repo, repos, graph
+[exit 1]
+
+The stated requirements match decision 0008 sections 5.4, 5.5 and 5.7: a
+versioned manifest, a pack, a declared digest, object closure, fast-forward-only
+import rules and a layout confirmed by a round-trip compatibility test. An
+archive of the bare repository directory is not offered as a substitute.
