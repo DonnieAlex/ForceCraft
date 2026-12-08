@@ -44,7 +44,9 @@ not need repository access to obtain it. Keep the source archive available for
 as long as the binary is offered. Withdrawing a release removes both archives
 together. See
 [decision 0004](decisions/0004-source-distribution.md) for the rejected
-alternatives, retention rules and the website/draft constraints.
+alternatives, retention rules and the website/draft constraints, and
+[decision 0005](decisions/0005-website-publication.md) for the unpublished site
+and its future separate public site repository.
 
 ## Modified network services
 

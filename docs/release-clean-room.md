@@ -293,7 +293,7 @@ in that sign-off.
 - `NOTICE` — trademark and clean-room notice.
 - `ASSETS.md` — asset provenance.
 - `docs/third-party.md` — dependency licences, notices and release actions.
-- `docs/decisions/0005-licence-text-fallback.md` — canonical fallback texts for
+- `docs/decisions/0006-licence-text-fallback.md` — canonical fallback texts for
   crates that ship no licence file.
 - `scripts/check-original-prose.sh` — source prose gate.
 - `scripts/check-evidence-index.sh` — numbered GUI evidence index gate.

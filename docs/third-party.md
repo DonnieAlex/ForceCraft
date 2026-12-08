@@ -94,7 +94,7 @@ The fallback set is deliberately small and expression-driven:
 [`third-party/licence-texts/README.md`](../third-party/licence-texts/README.md)
 records the provenance and maintenance steps. The policy decision and rejected
 alternatives are in
-[`docs/decisions/0005-licence-text-fallback.md`](decisions/0005-licence-text-fallback.md).
+[`docs/decisions/0006-licence-text-fallback.md`](decisions/0006-licence-text-fallback.md).
 
 ## 2. Direct dependencies
 

@@ -61,7 +61,8 @@ repository is publicly readable.
   configured; `docs/release-signing.md` records the checksum-only status.
 - **Website.** The dark-forge and Dossier drafts stay unpublished and
   `do-not-merge`. They must not claim a public repository, a public source
-  mirror or hosted source browsing. Publication is a separate decision.
+  mirror or hosted source browsing. Publication is a separate decision, now
+  [decision 0005](0005-website-publication.md).
 - **Network services.** An operator who modifies ForceCraft and offers it to
   network users still owes those users the Corresponding Source of the
   modified version; this decision does not shift that obligation.
@@ -69,5 +70,8 @@ repository is publicly readable.
 ## 5. What remains open
 
 - No public read-only source mirror exists.
-- The website publication path and the draft variants are still undecided.
+- The website publication path is [decision 0005](0005-website-publication.md):
+  keep the site local for now, carry the dark-forge design forward, and publish
+  from a separate public site repository when its copy gate is met. The draft
+  variants remain parked.
 - Release signing is checksum-only until a release key is configured (#461).

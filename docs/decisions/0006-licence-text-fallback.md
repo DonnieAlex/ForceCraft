@@ -1,4 +1,4 @@
-# Decision 0005 — Canonical licence-text fallback for crates without files
+# Decision 0006 — Canonical licence-text fallback for crates without files
 
 Status: accepted, 2026-12-08. Issue: #482. Supersedes no earlier record.
 

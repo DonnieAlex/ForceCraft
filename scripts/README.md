@@ -543,7 +543,7 @@ each crate package, and falls back to the canonical SPDX texts in
 `third-party/licence-texts/` when a package ships none. Generation fails when a
 declared licence has neither a shipped text nor a documented fallback. See
 [`docs/third-party.md`](../docs/third-party.md) and
-[`docs/decisions/0005-licence-text-fallback.md`](../docs/decisions/0005-licence-text-fallback.md).
+[`docs/decisions/0006-licence-text-fallback.md`](../docs/decisions/0006-licence-text-fallback.md).
 
 ```sh
 python3 scripts/generate-third-party-notices.py --output THIRD-PARTY-LICENSES.txt
