@@ -1,0 +1,69 @@
+Accessibility follow-up audit — summary (issue #478)
+
+Scope delivered
+  A live AT-SPI pass replaced the earlier "no assistive client" gap. The run
+  used pyatspi on the session AT-SPI bus, AT-SPI actions, XTest keyboard and
+  pointer input, and the built-in frame hook. The tree was read before and
+  after the fixes on the shell, Files list and grid, workspace tree, menu bar
+  and Help popup, Find Text, Jobs with per-job-view columns, Message of the
+  Day, and both MFA surfaces.
+
+Verified defects fixed in Gui/src/main.rs
+  - The root accesskit window node had no name; it now follows the live window
+    title, so the AT-SPI frame says "accept-ws,  <server>,  accept - ForceCraft".
+  - Menu-bar titles were unnamed clickable nodes. They now announce their label
+    and paint the accent focus ring.
+  - Menu popup items and submenus were unnamed. They now publish the item text,
+    shortcut, enabled state and checked state; submenus say "… submenu".
+  - The address entry, tree filter entry and the four Find Text fields were
+    unnamed entries. They now publish "Address bar", "Filter tree by name or
+    path", "Text to find", "Search scope", "Maximum result lines" and
+    "Filter results".
+  - The Depot/Workspace navigation tabs, tree sort/filter buttons, workspace
+    selector, filter disclosure, "clear job view" link, four filter-header icon
+    buttons and the status activity/update icons were unnamed and some had no
+    focus ring. They now publish a name, the selected/expanded state where it
+    applies, and a focus ring.
+  - Log and Dashboard bottom tabs and their close buttons were unnamed; they
+    now announce the panel, selected state and close action.
+  - Table rows and tree rows were unnamed click targets. Each row now carries a
+    name built from its visible cells (or node label, suffix and expansion
+    state) and its selected state.
+  - Thumbnail tiles were absent from the tree; each tile is now a named
+    selectable node with its caption and reason text.
+  - The Jobs job-view selector and quick filter were unnamed; the selector now
+    announces the active view and the filter field is named.
+  - The MFA login code field and the two management code fields were unnamed;
+    they now say "MFA code", "Confirmation code" and "Current code for
+    disabling MFA".
+
+Regression tests
+  Three new a11y tests cover the navigation tab names, the workspace selector
+  name and the bottom-panel tab names. The existing contrast, focus-ring and
+  toolbar-reason tests still pass. Full GUI suite 422 passed; cargo check clean;
+  original-prose and git diff --check clean.
+
+Residual limitations (honest)
+  - No screen-reader speech engine and no accerciser were available; the run
+    observes the live AT-SPI tree, roles, names, states and focus sequence, not
+    synthesised speech.
+  - egui window title bars are paint-only in this build. Dialog content and
+    controls are named, but the window container itself is an unnamed area for
+    Find Text, MOTD, MFA and the other egui windows.
+  - The scrollable table and tree containers remain single unnamed areas. Rows
+    are named, but the tree does not publish a grid/table relationship between
+    a row name and its columns.
+  - The log scroll viewport remains a focusable unnamed stop for keyboard
+    scrolling (focus-order steps 24-25). The log body itself is named and not a
+    focus stop.
+  - There are no live regions or announcement callbacks. Status-bar text is
+    painted, and new messages/notifications are read only when their surface is
+    opened; no assistive client is pushed a change announcement.
+  - Only Linux X11/Xwayland at one scale and the dark palette were exercised
+    live. Light and System palettes remain covered by the palette tests.
+  - The evidence-index check reports the reserved 1139-1158 gap until #511
+    (1139-1148) and #510 (1149-1158) merge; this range is 1159-1168 and no
+    record was renumbered.
+
+No unrelated UI was restyled. The code change is limited to the label, selected
+state and focus-ring hooks for the controls above plus the three tests.

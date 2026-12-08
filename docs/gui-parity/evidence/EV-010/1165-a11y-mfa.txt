@@ -1,0 +1,31 @@
+Accessibility follow-up audit — MFA surfaces (issue #478)
+
+Two MFA surfaces were opened against a second disposable loopback server with
+configure security=1, a local password, and a confirmed TOTP enrollment. The
+secret, one-time TOTP values and recovery codes are not written here.
+
+Management dialog (opened with FORCECRAFT_GUI_MFA_MANAGE after the initial
+load). The account, status, warning, code field and actions are all named:
+
+  label 'Account: accept' rect=823,218,95,18
+  label 'Status:' rect=823,247,42,18
+  label 'Enabled — 10 recovery code(s) remaining' rect=871,247,248,18
+  button 'Refresh Status' rect=1125,246,103,26
+  check box 'I understand that disabling removes the secret and every unused recovery code.' states=checkable rect=823,354,498,20
+  label 'Current code:' rect=823,379,82,18
+  entry 'Current code for disabling MFA' rect=915,380,212,18
+  button 'Disable MFA' rect=1137,378,90,26
+  button 'Close' rect=823,462,48,26
+
+Login prompt (opened with FORCECRAFT_GUI_LOGIN and an empty ticket store so
+the server sent the MFA challenge). The code field and both actions are named:
+
+  label 'Enter MFA code:' rect=823,218,98,18
+  label 'Code:' rect=823,248,35,18
+  entry 'MFA code' rect=827,272,322,18
+  button 'Continue' rect=823,302,71,26
+  button 'Cancel' rect=900,302,55,26
+
+Both dialogs are egui windows and therefore share the unnamed-window-container
+residual: the content and controls are named, the title bar is not a separate
+labelled node. No code value is exposed as a name, description or log line.

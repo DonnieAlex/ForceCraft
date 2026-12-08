@@ -1,0 +1,56 @@
+Accessibility follow-up audit — baseline AT-SPI gaps (issue #478)
+
+The first live AT-SPI walk of the pre-fix build showed the shell working but
+several custom-painted controls published no accessible name. The same tree
+also exposed table rows and menu entries only as unnamed clickable regions.
+Excerpts from the live tree, with bounds in display coordinates:
+
+  application name='' role='application'
+    frame name='' role='frame' states=active,focused
+      unknown name='' rect=6,23,30,24 actions=['click']        (File)
+      unknown name='' rect=42,23,33,24 actions=['click']       (Edit)
+      ... one unnamed node per menu title through Help rect=439,23,38,24
+      entry name='' ... rect=23,121,1492,23                    (address bar)
+      unknown name='' rect=1531,978,34,19 actions=['click']    (activity)
+      unknown name='' rect=1571,978,28,19 actions=['click']    (update)
+      unknown name='' rect=0,703,101,39 actions=['click']      (Log tab)
+      unknown name='' rect=77,714,16,16 actions=['click']      (Log close)
+      unknown name='' rect=0,152,87,37 actions=['click']       (Depot tab)
+      unknown name='' rect=87,152,118,37 actions=['click']     (Workspace tab)
+      unknown name='' rect=722,158,32,25 actions=['click']     (tree sort)
+      unknown name='' rect=760,159,24,23 actions=['click']     (tree filter)
+      unknown name='' rect=5,194,779,27 actions=['click']      (workspace combo)
+      unknown name='' rect=797,214,803,443                      (table body)
+
+The menu popup for Help was worse: the popup container and every item were
+unnamed clickable nodes. With the popup open at 439,47,244,287 the tree was:
+
+  unknown name='' rect=440,54,242,27 actions=['click']
+  unknown name='' rect=440,81,242,27 actions=['click']
+  ... ten identical unnamed rows through rect=440,300,242,27
+
+In List mode, the populated Files table exposed each row as an unnamed click
+target, for example:
+
+  unknown name='' rect=797,214,803,23 actions=['click']
+  unknown name='' rect=797,241,803,23 actions=['click']
+
+In 80-pixel thumbnail mode the grid body had one unnamed container and no tile
+nodes at all, so the PNG previews were invisible to the accessibility tree.
+
+Find Text already published its static labels, but the four editable fields
+were unnamed entries (the adjacent "Text:" and "Scope/root:" text is visual
+only):
+
+  entry name='' rect=311,257,438,22 text='seed'
+  entry name='' rect=311,286,308,22
+  entry name='' rect=488,314,72,22 text='500'
+  entry name='' rect=313,460,288,22
+
+The Jobs surface showed the same pattern for the job-view selector and the
+quick filter, and the four filter-header icon buttons were unnamed click
+targets with no focus ring. The MFA code fields used the same style of
+unlabelled TextEdit; the post-fix tree below confirms the new names.
+
+No defect was inferred from source alone: each item above was read from a live
+AT-SPI walk, then confirmed again after the fix.

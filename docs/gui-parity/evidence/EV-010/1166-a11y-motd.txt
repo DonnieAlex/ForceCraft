@@ -1,0 +1,21 @@
+Accessibility follow-up audit — Message of the Day (issue #478)
+
+The Message of the Day was set on the disposable server with `fcc motd -i`
+("Welcome to the ForceCraft audit server." plus a second line) and opened from
+Help > Show Message of the Day through an AT-SPI action on the real menu item.
+The live tree reads the body as one label and names every control:
+
+  button 'Refresh' rect=270,73,62,26
+  button 'Dismiss for this session' rect=338,73,155,26
+  button 'Close' rect=922,73,48,26
+  label 'Welcome to the ForceCraft audit server.\nSecond line for the notice.' rect=270,113,273,26
+  label 'Read 4.8s ago' rect=270,1018,61,13
+
+The body is a scrollable, selectable label, so the text is available in full
+without painting assumptions. The window title bar ("Message of the Day") is
+not a separate labelled node, matching the other egui windows; the content and
+controls are named. The supporting frame is saved as a11y-motd.png.
+
+The dialog has no live region or announcement callback; a new or changed
+message is not pushed to an assistive client, only exposed when the dialog or
+notification is opened. This is recorded as a residual.

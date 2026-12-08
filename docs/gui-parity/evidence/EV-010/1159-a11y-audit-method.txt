@@ -1,0 +1,57 @@
+Accessibility follow-up audit — method and environment (issue #478)
+
+Date: 2026-12-08
+Branch: issue/478-accessibility
+Worktree: ../fc-wt-478
+Base commit: 0ddc9e6e6d637b931781e3d9bd0e34681336e0a0 (origin/master)
+GUI: target/debug/forcecraft-gui, SHA-256
+     f6bbca9b4184b34f4744cf1c4c665a50fd8902e45b2a7a7c85b97850b5d6eed4
+Server: target/debug/forcecraft, SHA-256
+     86b848d8c738b3398fecd67990cdc3e9f8cbdc84e8b1cf77839a13610e84c623
+Client: target/debug/fcc, SHA-256
+     699b3cf31883ee27606b0993a52c0b59fc48e86f8f081b5410880743e3b30756
+
+Display and session
+  Private nested kwin_wayland virtual session at 1600x1000 with Xwayland on
+  DISPLAY=:1. The shared host display was not used. The GUI ran as an X11
+  client with WINIT_UNIX_BACKEND=x11. Settings and the single-instance socket
+  were isolated per launch; no user settings file was read or written.
+
+Server and seed
+  A disposable loopback server on a free 127.0.0.1 port, root under
+  /tmp/opencode/fc-478/srv, super user accept. Workspace accept-ws at
+  /tmp/opencode/fc-478/ws with view //depot/... //accept-ws/....
+  Seed: change 1 added src/hello.txt, src/main.rs, docs/readme.md and two PNGs
+  (assets/pixel.png, assets/wide.png); change 2 rewrote hello.txt; hello.txt
+  then had a pending edit. A label LAB-1, branch BR-1, job JOB-001 and group
+  accept-group were created. The Message of the Day was set with `fcc motd -i`.
+  A second disposable server used configure security=1, a local password and a
+  confirmed TOTP enrollment created through `fcc mfa enroll`/`confirm`; the
+  secret, TOTP and recovery codes are not recorded here.
+
+Accessibility method
+  This host has an AT-SPI bus (org.a11y.Bus under the session bus) and the
+  Python pyatspi module. accerciser is not installed. The run used:
+    - pyatspi.Registry.getDesktop(0) and a recursive walk of the live
+      application, printing role, name, description, states, actions, text,
+      table shape and on-screen bounds for every node;
+    - pyatspi Action.doAction to activate the Jobs tab and the Help menu item
+      "Show Message of the Day";
+    - XTest pointer and keyboard input through libXtst for a 50-step Tab order
+      pass and for address-bar entry;
+    - the built-in PPM frame hook and ImageMagick for the supporting frames.
+  No screen-reader speech engine was run: observations are the live AT-SPI
+  tree, roles, names, states and focus sequence, not synthesised speech.
+
+Coverage
+  Shell and Files list (row names, headers), the populated Files grid in
+  80-pixel thumbnail mode, workspace/depot tree rows, the menu bar and the open
+  Help popup, address bar, status bar, Log panel, Find Text, Jobs with the
+  per-job-view column set, the Message of the Day dialog, and both MFA surfaces
+  (management and login prompt). A 50-step forward Tab pass was recorded.
+
+Residual method limits
+  The host has no accerciser and no speech output. Only Linux X11/Xwayland at
+  one scale and the dark palette were exercised live; the light palette is
+  covered by the existing palette/contrast tests. Native Wayland, combo popups
+  and context-menu popups were not opened through AT-SPI in this run.

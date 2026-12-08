@@ -1,0 +1,56 @@
+Accessibility follow-up audit — shell, menu and navigation labels (issue #478)
+
+After the fixes the same live AT-SPI walk reports the window and every shell
+control with a name and state. The application node itself still has no name
+(the egui root is an application role); the frame now carries the live window
+title, which is what a screen reader announces for the window.
+
+  application name='' role='application'
+    frame name='accept-ws,  127.0.0.1:43873,  accept - ForceCraft'
+          states=active,focused rect=0,23,1600,977
+      button 'File' rect=6,23,30,24
+      button 'Edit' rect=42,23,33,24
+      button 'Search' rect=81,23,50,24
+      button 'View' rect=137,23,38,24
+      button 'Actions' rect=181,23,54,24
+      button 'Connection' rect=241,23,79,24
+      button 'Tools' rect=326,23,42,24
+      button 'Window' rect=374,23,59,24
+      button 'Help' rect=439,23,38,24
+      entry 'Address bar' rect=23,121,1492,23
+      button 'Address history' rect=1499,119,24,27
+      button 'Bookmarks for this connection' rect=1526,120,32,25
+      button 'Select folder to view' rect=1562,120,32,25
+      button 'Notifications: 1 unread' rect=1457,978,34,19
+      button 'Activity: 0 running, 0 queued' rect=1531,978,34,19
+      button 'Update check: local placeholder' rect=1571,978,28,19
+      toggle button 'Log panel tab, selected' states=pressed rect=0,703,101,39
+      button 'Close the Log panel' rect=77,714,16,16
+      toggle button 'Depot navigation tab, selected' states=pressed
+      toggle button 'Workspace navigation tab'
+      button 'Change the sort order of files' rect=722,158,32,25
+      button 'Filter workspace' rect=760,159,24,23
+      button 'Workspace: accept-ws' rect=5,194,779,27
+      entry 'Filter tree by name or path' rect=27,226,753,20
+
+The Help popup is now fully readable. Opening it with the acceptance menu hook
+or clicking the Help title produces named menu items; disabled entries stay in
+the tree with their enabled flag false:
+
+  unknown name='' rect=439,47,244,287                       (popup container)
+  toggle button 'System Info..., Ctrl+I' rect=440,54,242,27
+  toggle button 'Debugging Info...' rect=440,81,242,27
+  toggle button "What's New" rect=440,108,242,27
+  toggle button 'Help Contents / Documentation, F1' rect=440,136,242,27
+  toggle button 'Online Help' rect=440,163,242,27
+  toggle button 'Support' rect=440,190,242,27
+  toggle button 'Show Message of the Day' rect=440,217,242,27
+  toggle button 'Check for Updates (local placeholder)' rect=440,245,242,27
+  toggle button 'Notifications...' rect=440,272,242,27
+  toggle button 'About ForceCraft' rect=440,300,242,27
+
+The "Depot"/"Workspace" tab pair now announces the tab role and selected
+state; the tree sort and filter buttons name their action; the workspace
+selector carries the live workspace name. The menu popup container remains an
+unnamed area (egui does not give the popup a node of its own), but every item
+inside it is named, so the popup is usable by traversal.
