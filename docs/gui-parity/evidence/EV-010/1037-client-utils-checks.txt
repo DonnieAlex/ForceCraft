@@ -1,0 +1,27 @@
+Client utilities: checks
+
+Commands run on branch issue/509-client-utils:
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft-client
+  ./scripts/check-original-prose.sh
+  git diff --check
+
+Results:
+
+  cargo test   127 lib + 36 bin + 8 golden passed, 0 failed
+  cargo check  Finished, no warnings or errors
+  prose check  original-prose: ok
+  diff check   no whitespace errors
+
+The plain `cargo check -p forcecraft-client` result is included because the
+binary uses only the client crate. The full workspace gate remains with the
+orchestrator.
+
+Evidence-index note: the local branch contains the dependency range from #517
+(1009-1018). The #472 range (1019-1028) was still open when this record was
+written; that range must merge before this one, exactly as the stated merge
+order requires. The ten records 1029-1038 are unique and named in the EV-010
+README, so the index becomes contiguous once #472 lands.

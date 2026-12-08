@@ -1,0 +1,36 @@
+Client aliases: design
+
+Task: #509.
+
+The configured alias file is a local text file. P4ALIASES (or FCCALIASES)
+names it; without that variable the client checks the home directory and then
+the working directory for .forcecraft_aliases, .fccaliases and .p4aliases.
+Each non-comment line is `name = command [arguments]`. A later line for the
+same name wins. A missing file is not an error; the table is simply empty.
+
+The expansion runs after global options are parsed and before the command word
+is looked up as a wire function. It repeats until the word is no longer an
+alias, so an alias may name another alias. The four local utility names
+(aliases, ignores, set, tickets) and help/version/trust are reserved: they are
+never rewritten, so the stores that describe these settings stay reachable.
+
+Arguments are part of the expansion. An alias body may contain literal tokens
+and these substitutions:
+
+  $*          every argument supplied after the alias name
+  $1 ... $9   one positional argument
+
+Unused arguments are appended when the body contains no positional token. A
+positional reference beyond the supplied count is an error. Quoted tokens keep
+spaces, so an alias can carry a submit description.
+
+Recursion is reported as a cycle over alias names. A self reference whose body
+is exactly the same word and arguments is also a cycle. A body that begins with
+its own command word but adds default arguments is applied once and then
+dispatched, which lets a user add a standing option without an endless
+rewrite.
+
+The `aliases` command lists the parsed table in name order. Each human line is
+`name = expansion`; the machine form uses the fields alias and expansion.
+Malformed lines are reported on stderr and skipped rather than aborting the
+whole file.

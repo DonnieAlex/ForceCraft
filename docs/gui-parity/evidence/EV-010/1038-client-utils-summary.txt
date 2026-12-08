@@ -1,0 +1,40 @@
+Client utilities: summary and residual
+
+Task: #509 adds four local command line utilities and the scan filtering they
+control.
+
+Aliases
+  P4ALIASES/FCCALIASES, a home alias file or a working-directory file is parsed.
+  Expansion runs before dispatch, carries arguments and `$1`/`$*`, and reports
+  cycles. `fcc aliases` lists the effective table.
+
+Ignores
+  P4IGNORE/FCCIGNORE or discovered .p4ignore/.fccignore files supply ordered
+  patterns with negation, anchoring, directory matching and `*`/`?`/`**`.
+  `fcc ignores` lists each pattern with its source and line. The same rules
+  filter explicit add operands and the local file list used by add, reconcile,
+  status and rec scans.
+
+Set
+  `fcc set` lists client variables with the first source (command line,
+  environment, settings file or default). NAME=VALUE/NAME VALUE writes the
+  P4ENVIRO store; -u removes a name. Secret values are always hidden.
+
+Tickets
+  `fcc tickets` lists the current user's ticket metadata from the file or
+  keyring backend, including ISO and relative expiry, and never prints a ticket
+  value. `-a` includes other users.
+
+Files changed: Client/src/utils.rs (new), Client/src/main.rs, Client/src/lib.rs,
+Client/src/session.rs, Client/src/bin/fccload.rs, Client/tests/output_golden.rs,
+Client/README.md and this evidence range. No server file or wire message
+changed.
+
+Residual: alias expansion is not applied to the topic word of `fcc help` and
+does not expand inside a specification body. Ignore matching is byte-wise and
+case-sensitive, does not implement escaped trailing spaces, and does not read a
+global ignore file outside the configured files. `set` writes the P4ENVIRO
+file, so a value held only in P4CONFIG cannot be edited through this command;
+the listing still shows it. Ticket expiry is the local recorded epoch; an
+external writer that omits the expiry comment leaves the field unknown. Ticket
+values remain bearer credentials even though this command never prints them.
