@@ -40,4 +40,3 @@ test os_integration_tests::file_row_context_menu_resolves_open_with_from_the_dep
 test os_integration_tests::launch_path_selects_a_workspace_file_and_rejects_outside_missing_or_unmapped ... ok
 
 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 338 filtered out; finished in 0.03s
-

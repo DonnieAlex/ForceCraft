@@ -65,8 +65,8 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 767–777, #451 added 778, #459 added 779–798, #452 added 799–808, #453 added
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
-#466 added 889–898). The workspace test list is now 1053 tests (server 561,
-client 129, GUI 363) across nine unit targets, one replication integration
+#466 added 889–898). The workspace test list is now 1068 tests (server 569,
+client 129, GUI 370) across nine unit targets, one replication integration
 target and two doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
 client 69/69 and server 81/81 in both.
 
@@ -83,7 +83,7 @@ existing server commands.
 Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (898 numbered
 evidence items, contiguous 1–898). Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
-and store+lazy modes. Workspace tests: 1053 (server 561, client 129, GUI 363), nine unit
+and store+lazy modes. Workspace tests: 1068 (server 569, client 129, GUI 370), nine unit
 targets, one replication integration target and two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
@@ -202,7 +202,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P0-11 | B | Saved filters and filter parity: per-view fields/operators, case/whole-word, named filters, manage/clear/refresh, unloaded/shelved/deleted toggles | Verified (live, 2026-12-04) | unassigned (B) | Save a Pending "my workspace + shelved" filter, relaunch, apply it, get the same rows. | EV-010 `278`-`287`; EV-001 §10 P0-11; EV-002 `FilterState`, `filter_count` | `views/filters.rs`; now `main.rs:1333`, `main.rs:4800` | P0-1, **P0-0.5** |
 | P0-12 | A | View labels and tab lifecycle: reference labels, close/reopen/add, per-tab state preserved | Done (live verified 2026-12-04) | unassigned (A) | Close Pending, reopen it from "+"; its filters/columns/sort are unchanged. | EV-001 §10 P0-12; EV-002 `MainTab::label`, `draw_tab_strip`; EV-010 `298-tab-strip-labels.png`–`307-tab-lifecycle-live.txt` | `state/tabs.rs`, `shell/tabs_ui.rs`; now `main.rs:168`, `main.rs:3817` | P0-1 |
 | P0-13 † | A | Command dispatch parity: menu/toolbar/context/shortcut invoke one action path; no silent `Noop` on daily commands | Verified (live, 2026-12-04) | unassigned (A) | Every in-scope menu/toolbar item invokes a real handler or is explicitly disabled; one dispatch path is used. | EV-010 `308-toolbar-refresh-dispatch.png`–`317-live-command-dispatch.txt`; EV-002 `Action`, `handle_action`, `menu_defs`; EV-011 action inventory | `shell/menu.rs`, `shell/actions.rs`; now `main.rs:343`, `main.rs:2222`, `main.rs:2417` | — |
-| P0-14 † | B | Primary-view column and row-metadata parity: live file/changelist/stream/workspace fields, not placeholders | Verified (live, 2026-12-04; optional reply-backed columns live 2026-12-08) | unassigned (B) | Files shows paths, head/have, status, pending action, checked-out/locked, changelist; Pending/Submitted show client/stream/files/jobs/shelved; Streams/Workspaces show owner/date/options/root. | EV-001 §4.1; EV-002 `table_rows`, `MainTab::columns`; EV-010 `318`–`327`, `849`–`858` | `views/table.rs`, `views/*.rs`, `data/parsers.rs`; now `main.rs:224`, `main.rs:5395` | — |
+| P0-14 † | B | Primary-view column and row-metadata parity: live file/changelist/stream/workspace fields, not placeholders | Verified (live, 2026-12-04; optional reply-backed columns live 2026-12-08) | unassigned (B) | Files shows paths, head/have, status, pending action, checked-out/locked, changelist; Pending/Submitted show the optional client/stream/jobs/shelved columns; Workspaces show stream/options; Streams still lacks owner/date/options because `user-streams` does not return them. | EV-001 §4.1; EV-002 `table_rows`, `MainTab::columns`; EV-010 `318`–`327`, `849`–`858` | `views/table.rs`, `views/*.rs`, `data/parsers.rs`; now `main.rs:224`, `main.rs:5395` | — |
 
 ### P1 — important parity
 

@@ -43,7 +43,7 @@ DV-041,dialog,Open Connection,connection_dialog,self.server/user/client; dropdow
 DV-042,dialog,Preferences,preferences_dialog,pref_* fields (in-memory only),live-shell,"24 page entries; Connections, Display, Fonts live; other 21 show 'not available'",P0-1
 DV-043,pref-page,Connections,pref_connections_page,pref_launch/ip_tickets/logoff/no_expand/auto_updates/usage/reconnect,cosmetic,Controls bind to memory; never persisted or applied to launch/reconnect,P1-7
 DV-044,pref-page,Display,pref_display_page,pref_dates/time/icon_mode/icon_scale/scheme/language/encoding/item_count,live-partial,"Theme, date/time, icon scale, time zone and item counts apply and persist; language/encoding controls are disabled with reasons","P2-7,P2-9"
-DV-045,pref-page,Fonts,pref_fonts_page,pref_show_fixed_fonts; painted font combos,cosmetic,Font combos are empty egui ComboBoxes; only the fixed-font checkbox mutates memory,P2-7
+DV-045,pref-page,Fonts,pref_fonts_page,ui.fonts.*; installed font families,cosmetic,Live application/content/log family/style/size combos with installed-face fallback and live samples (#458),P2-7
 DV-046,dialog,Find,search_dialog,self.search_text,partial,Find writes the string into the address bar and refreshes Files,P0-11
 DV-047,dialog,Add Files,add_files_dialog,self.add_path,live,user-add on the typed local path; no wizard or preview,P0-3
 DV-048,dialog,Submit,submit_dialog,self.description + self.selected_change,live-minimal,"Description and optional -c only; no file list, jobs, shelved items, options or progress",P0-2
@@ -81,3 +81,4 @@ DV-079,popup,Workspace combo,draw_combo_popups,self.workspaces,live,Lists worksp
 DV-080,popup,Add-tab (+) popup,draw_combo_popups,MainTab::SECONDARY,live,"Opens Branch Mappings, Labels, Jobs, Stream Graph",P0-12
 DV-081,popup,View-mode popup,draw_combo_popups,active tab + booleans,cosmetic,List entries set booleans; thumbnail and filter entries are Noop,P2-4
 DV-082,popup,Address combo,draw_combo_popups,self.address/self.cwd,stub,"Three painted entries, all Noop",
+DV-083,dialog,Multi-Factor Authentication,mfa_management_dialog,user-mfa status/enroll/confirm/disable,live,Bounded status/enroll/disable dialog; secret and recovery codes stay in the dialog and are cleared on close (#466),P1-7
