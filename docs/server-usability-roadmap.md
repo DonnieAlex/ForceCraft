@@ -384,8 +384,8 @@ Verified against the reference server on 2026-12-08 (EV-010 869–878):
   `opened` reports the mapped type in canonical form (`text+CSw`,
   `unicode+C`, `binary+l`, …).
 - ForceCraft reports `Case Handling: sensitive` by default and matches depot
-  paths, typemap patterns and specification names exactly, so it matches the
-  reference on a case-sensitive server. Starting the server with `-C1`, or
+  paths, typemap patterns and specification names exactly, so it keeps the
+  exact-case behavior documented above. Starting the server with `-C1`, or
   setting `FORCECRAFT_CASE_HANDLING=insensitive`, selects an opt-in
   case-insensitive mode that reports `Case Handling: insensitive`; stored
   spellings are never rewritten. The selected mode is saved with the server
