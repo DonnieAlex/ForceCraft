@@ -51,7 +51,9 @@ P0: server startup options and checkpoint modes (#506); filetype semantics
 P1: client utility commands (#509); administrative and observability commands
 (#510); case-insensitive server mode (#511); help topics (#512); identity,
 locale, retry and scripting options (#513); per-command option surface (#514);
-DVCS packaging and remote commands (#515).
+DVCS packaging and remote commands (#515; [decision 0008](docs/decisions/0008-dvcs-transfer-boundary.md)
+keeps transfer out of scope for 0.2.x and leaves #515 the explicit refusal and
+help surface).
 
 ### Historical results
 
