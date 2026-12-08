@@ -5,8 +5,8 @@ Run from the issue worktree with the shared target directory:
   CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
 
 1. cargo test -p forcecraft replication
-   Result: ok. 14 passed; 0 failed; 376 filtered out.
-   Includes the three replication_forward_tests unit tests and the
+   Result: ok. 15 passed; 0 failed; 376 filtered out.
+   Includes the four replication_forward_tests unit tests and the
    replication_tests snapshot ordering suite. The integration file matched
    five forwarding tests under this filter; the remaining two were run with
    the dedicated test target below.
