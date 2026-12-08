@@ -18,3 +18,6 @@ restored
 Progress uses the debug/stderr sink. It is not written to stdout and therefore
 cannot enter a -Mj, -z or -G stdout stream. The machine formats themselves are
 selected independently of -I.
+
+Unit coverage:
+- progress_goes_to_the_debug_sink_and_not_the_data_sink

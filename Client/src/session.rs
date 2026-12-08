@@ -3955,6 +3955,68 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn progress_goes_to_the_debug_sink_and_not_the_data_sink() {
+        let dir = temp_dir("progress-output").canonicalize().unwrap();
+        let target = dir.join("file.txt");
+        let data = b"progress body\n".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+        let server_target = target.clone();
+        let body = data.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting_for(&mut stream, false, "user-sync");
+            send_message(
+                &mut stream,
+                &open_file_message(&server_target, size, &digest, false),
+            );
+            send_message(&mut stream, &write_file_message(&body));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        let mut ui = RecordingUi {
+            lines: Vec::new(),
+            texts: Vec::new(),
+            debug: Vec::new(),
+        };
+        let outcome = {
+            let session = Session::open(&cfg, &mut ui)
+                .unwrap()
+                .with_output(OutputOptions {
+                    format: crate::output::Format::Human,
+                    message_tags: false,
+                    progress: true,
+                });
+            session
+                .run("user-sync", &[String::from("//depot/file.txt")])
+                .unwrap()
+        };
+        server.join().unwrap();
+        assert!(!outcome.error);
+        assert_eq!(fs::read(&target).unwrap(), data);
+        assert!(ui.texts.is_empty(), "progress must not enter the data sink");
+        assert!(
+            ui.debug
+                .iter()
+                .any(|line| line.starts_with("progress:") && line.contains("downloading")),
+            "{:?}",
+            ui.debug
+        );
+        assert!(
+            ui.debug.iter().any(|line| line.contains("complete")),
+            "{:?}",
+            ui.debug
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn sync_config(port: u16, dir: &Path) -> Config {
         let mut cfg = test_config(port);
         cfg.cwd = dir.to_string_lossy().into_owned();
