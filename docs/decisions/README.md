@@ -25,3 +25,7 @@ unimplemented.
   — canonical SPDX texts under `third-party/licence-texts/` cover declared
   licences with no shipped file; no holder is fabricated and an unmapped
   identifier blocks the notice generator.
+- [0007 — macOS is unsupported](0007-macos-support.md) — Linux x86_64 is the
+  supported platform and Windows is build groundwork only; no macOS artifact or
+  claim, and future support requires a build host, signing and notarization,
+  packaging, service integration, CI and documented GUI backend assumptions.

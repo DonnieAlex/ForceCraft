@@ -37,7 +37,8 @@ cargo build --release -p forcecraft-gui
 Linux x86_64 is the supported target and the only platform with a published
 release artifact. Windows has build groundwork (a native-service installer and
 platform source branches) but no supported artifact and no release archive.
-macOS is not supported. See
+macOS is not supported. The scope is recorded in
+[decision 0007](docs/decisions/0007-macos-support.md). See
 [OS integration and platform support](docs/os-integration.md) for the desktop
 client's Open With, file-association and single-instance behaviour.
 
