@@ -4,8 +4,9 @@ $ CARGO_TARGET_DIR=<repo>/target cargo test -p forcecraft --bin forcecraft
 test result: ok. 390 passed; 0 failed
 
 $ CARGO_TARGET_DIR=<repo>/target cargo test -p forcecraft-client
-test result: ok. 33 passed (main tests)
-             ok. 8 passed (output_hidden golden tests)
+test result: ok. 127 passed (main unit tests)
+             ok. 38 passed (client tests)
+             ok. 8 passed (output goldens)
 
 $ CARGO_TARGET_DIR=<repo>/target cargo test -p forcecraft-gui
 test result: ok. 406 passed; 0 failed
@@ -16,6 +17,7 @@ original-prose: ok
 $ git diff --check
 (no output)
 
-Note: the full evidence-index check is expected to pass only after #509
-(1029-1038) and #516 (1039-1048) merge first, as required by the merge order
-for this batch. This change adds 1049-1058 and does not renumber.
+Note: the full evidence-index check is expected to pass only after #516
+(1039-1048) merges first, as required by the merge order for this batch.
+Records 1029-1038 (#509) are present at this head. This change adds 1049-1058
+and does not renumber.

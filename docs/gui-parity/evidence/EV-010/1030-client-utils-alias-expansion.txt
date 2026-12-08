@@ -1,0 +1,38 @@
+Client aliases: expansion and listing
+
+Environment: debug fcc built from branch issue/509-client-utils, disposable
+directory /tmp/opencode/fc-509-live.
+
+Alias file:
+
+  show = describe $1
+  all = changes $*
+  files = files -e
+  list-aliases = aliases
+  h = help
+
+Observed `fcc aliases` (name order):
+
+  all = changes $*
+  files = files -e
+  h = help
+  list-aliases = aliases
+  show = describe $1
+
+`fcc list-aliases` printed the same table, proving that the alias was rewritten
+to the local aliases command before dispatch. `fcc h` printed the global help
+heading, proving the rewrite to help. The alias with a standing option
+(`files = files -e`) listed once and did not re-enter the table; the `$1` and
+`$*` forms are covered by the unit tests in 1036 because they would open a
+server session when run live.
+
+Machine output for `fcc -Mj aliases`:
+
+  {"alias":"all","expansion":"changes $*"}
+  {"alias":"files","expansion":"files -e"}
+  {"alias":"h","expansion":"help"}
+  {"alias":"list-aliases","expansion":"aliases"}
+  {"alias":"show","expansion":"describe $1"}
+
+The JSON keys are sorted and one object is written per line. No network
+connection was made.

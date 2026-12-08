@@ -23140,6 +23140,7 @@ impl App {
 
     fn config(&self, input_spec: Option<String>) -> Result<Config, String> {
         let addr = net::ServerAddr::parse(&self.server)?;
+        let settings: BTreeMap<String, String> = load_settings().into_iter().collect();
         Ok(Config {
             addr,
             user: self.user.trim().to_string(),
@@ -23159,6 +23160,10 @@ impl App {
             ticket_store: net::TicketStoreMode::File,
             trust: net::trust_path(),
             print_output: None,
+            ignore_rules: forcecraft_client::utils::IgnoreRules::load(
+                &settings,
+                std::path::Path::new(&self.cwd),
+            ),
         })
     }
 

@@ -1,0 +1,29 @@
+Client ignores: add, reconcile and status exclusion
+
+The same effective rules are applied at three points:
+
+1. An explicit `fcc add path...` filters path operands before a connection is
+   opened. Option words and the value of `-t` stay in the operand list. A
+   skipped path is named on stderr; when no included path remains, the command
+   exits 0 without a session, because there is nothing to ask the server.
+2. The server-driven scan for add, reconcile, status and rec asks the client
+   to enumerate workspace files. The client removes ignored files before the
+   list is returned. A tracked file is still handled by the existing
+   reconcile-edit path; ignores only stop a new proposal.
+3. The ticket and trust files keep their existing exclusion from the scan.
+
+Observed with a workspace containing notes.txt, notes.tmp, keep.tmp,
+build/object.o and logs/deep/run.log:
+
+  `fcc add notes.tmp` exited 0 and wrote
+    fcc: notes.tmp - ignored by the workspace ignore rules
+  `fcc add logs/deep/run.log` exited 0 with the same notice.
+
+Unit cases in 1036 cover the directory pattern (build/ and a/build/), an
+anchored /secret.txt that does not match sub/secret.txt, `!keep.tmp` overriding
+`*.tmp`, and a nested one-level pattern that deliberately does not cross a
+separator. They also cover `-t text` surviving the filter and a mixed list
+where only the ignored operand is removed.
+
+No wire frame changed: the client simply omits an entry it would otherwise have
+put in `client-ReconcileAdd` or would have sent as a `user-add` operand.

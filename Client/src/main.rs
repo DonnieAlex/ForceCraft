@@ -9,6 +9,7 @@ use forcecraft_client::net::{self, ProxyConfig, ServerAddr, TrustStore};
 use forcecraft_client::output::{self, Format, OutputOptions, Record};
 use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
+use forcecraft_client::utils;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -205,12 +206,37 @@ fn real_main(
         print_help(None, out);
         return Ok(0);
     }
+
+    let cwd = match &opts.cwd {
+        Some(c) => c.clone(),
+        None => std::env::current_dir()
+            .map_err(|e| format!("current directory: {e}"))?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let settings = config::load_settings(Path::new(&cwd));
+
+    // A user alias replaces the command word before dispatch and may carry its
+    // own arguments. The commands that manage the local stores keep their names
+    // so the alias list stays reachable even when a file defines the same word.
+    let (command, cmd_args) = match command {
+        Some(name) if !is_local_utility(&name) => {
+            let table = utils::AliasTable::load(&settings, Path::new(&cwd));
+            let (name, args) = table.expand(&name, &cmd_args)?;
+            (Some(name), args)
+        }
+        other => (other, cmd_args),
+    };
+
     if command.as_deref() == Some("help") {
         let topic = cmd_args.first().map(String::as_str);
         if let Some(topic) = topic {
             if command_func(topic).is_none()
                 && unsupported_dvcs_reason(topic).is_none()
-                && !matches!(topic, "help" | "version" | "trust")
+                && !matches!(
+                    topic,
+                    "help" | "version" | "trust" | "aliases" | "ignores" | "set" | "tickets"
+                )
             {
                 return Err(format!(
                     "no help for '{topic}'; run `fcc help` for the command list"
@@ -229,15 +255,6 @@ fn real_main(
             return Err(reason);
         }
     }
-    let cwd = match &opts.cwd {
-        Some(c) => c.clone(),
-        None => std::env::current_dir()
-            .map_err(|e| format!("current directory: {e}"))?
-            .to_string_lossy()
-            .into_owned(),
-    };
-    let settings = config::load_settings(Path::new(&cwd));
-
     // Precedence: command line, environment, P4CONFIG/P4ENVIRO, defaults.
     // Both FCC* and P4* spellings are accepted; FCC wins when both are set.
     let lookup = |name: &str| config::resolve(name, &settings);
@@ -311,6 +328,26 @@ fn real_main(
         return cmd_trust(&port, &trust, &cmd_args, proxy.as_ref(), out);
     }
 
+    if let Some(local) = command.as_deref() {
+        match local {
+            "aliases" => return cmd_aliases(&opts, &settings, &cwd, out, err),
+            "ignores" => return cmd_ignores(&opts, &settings, &cwd, out, err),
+            "set" => return cmd_set(&opts, &settings, &cwd, &cmd_args, out, err),
+            "tickets" => {
+                return cmd_tickets(
+                    &opts,
+                    &user,
+                    &tickets,
+                    ticket_store,
+                    &cmd_args,
+                    out,
+                    err,
+                )
+            }
+            _ => {}
+        }
+    }
+
     let Some(command) = command else {
         print_help(None, out);
         return Ok(2);
@@ -352,6 +389,7 @@ fn real_main(
     };
 
     let addr = ServerAddr::parse(&port)?;
+    let ignore_rules = utils::IgnoreRules::load(&settings, Path::new(&cwd));
     let base = Config {
         addr,
         user,
@@ -367,6 +405,7 @@ fn real_main(
         ticket_store,
         trust,
         print_output: None,
+        ignore_rules,
     };
 
     let mut exit = 0;
@@ -522,6 +561,17 @@ fn run_one(
     } else {
         None
     };
+
+    // An explicit add still has to respect the workspace ignore files. Skip the
+    // ignored operands before connecting, and stay silent when nothing else was
+    // asked for rather than opening a session with no path.
+    if command == "add" {
+        let filtered = filter_add_arguments(&server_args, &base.ignore_rules, err);
+        if !filtered.skipped.is_empty() && !filtered.kept_path {
+            return Ok(0);
+        }
+        server_args = filtered.args;
+    }
 
     if command == "repo" {
         if let Some(error) = repo_validation_error(&server_args, input_spec.as_deref()) {
@@ -1083,6 +1133,408 @@ fn write_output(out: &mut impl Write, func: &str, data: &str) {
     }
 }
 
+/// Commands served entirely from local files or stores. They are never looked
+/// up as wire functions and aliases cannot shadow their names.
+fn is_local_utility(command: &str) -> bool {
+    matches!(
+        command,
+        "help" | "version" | "trust" | "aliases" | "ignores" | "set" | "tickets"
+    )
+}
+
+struct FilteredAdd {
+    args: Vec<String>,
+    skipped: Vec<String>,
+    kept_path: bool,
+}
+
+/// Remove ignored path operands from an add command without touching options or
+/// their values. Each removed path is named on stderr; the ticket and trust
+/// files keep their existing exclusion in the session scan.
+fn filter_add_arguments(
+    args: &[String],
+    rules: &utils::IgnoreRules,
+    err: &mut impl Write,
+) -> FilteredAdd {
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    let mut kept_path = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            out.push(arg.clone());
+            index += 1;
+            while index < args.len() {
+                let path = &args[index];
+                if rules.is_ignored(Path::new(path)) {
+                    skipped.push(path.clone());
+                } else {
+                    out.push(path.clone());
+                    kept_path = true;
+                }
+                index += 1;
+            }
+            break;
+        }
+        if arg == "-t" {
+            out.push(arg.clone());
+            if let Some(value) = args.get(index + 1) {
+                out.push(value.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            out.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if rules.is_ignored(Path::new(arg)) {
+            skipped.push(arg.clone());
+        } else {
+            out.push(arg.clone());
+            kept_path = true;
+        }
+        index += 1;
+    }
+    for path in &skipped {
+        let _ = writeln!(
+            err,
+            "fcc: {path} - ignored by the workspace ignore rules"
+        );
+    }
+    let _ = err.flush();
+    FilteredAdd {
+        args: out,
+        skipped,
+        kept_path,
+    }
+}
+
+fn write_utility_line(opts: &Options, out: &mut impl Write, text: &str) {
+    if opts.output.message_tags && !text.is_empty() {
+        let _ = writeln!(out, "info: {text}");
+    } else {
+        let _ = writeln!(out, "{text}");
+    }
+    let _ = out.flush();
+}
+
+fn write_utility_record(opts: &Options, out: &mut impl Write, record: &Record) {
+    if opts.output.is_machine() {
+        let _ = out.write_all(&output::render(opts.output.format, record));
+        let _ = out.flush();
+    }
+}
+
+fn cmd_aliases(
+    opts: &Options,
+    settings: &std::collections::BTreeMap<String, String>,
+    cwd: &str,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
+    let table = utils::AliasTable::load(settings, Path::new(cwd));
+    for warning in table.warnings() {
+        let _ = writeln!(err, "fcc: {warning}");
+    }
+    let _ = err.flush();
+
+    if opts.output.is_machine() {
+        for (name, expansion) in table.entries() {
+            let record = Record::new()
+                .field("alias", name)
+                .field("expansion", expansion.join(" "));
+            write_utility_record(opts, out, &record);
+        }
+    } else if table.is_empty() {
+        match table.path() {
+            Some(path) => write_utility_line(
+                opts,
+                out,
+                &format!("No aliases defined in {}.", path.display()),
+            ),
+            None => write_utility_line(opts, out, "No alias file is configured."),
+        }
+    } else {
+        for (name, expansion) in table.entries() {
+            write_utility_line(opts, out, &format!("{name} = {}", expansion.join(" ")));
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_ignores(
+    opts: &Options,
+    settings: &std::collections::BTreeMap<String, String>,
+    cwd: &str,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
+    let rules = utils::IgnoreRules::load(settings, Path::new(cwd));
+    for warning in rules.warnings() {
+        let _ = writeln!(err, "fcc: {warning}");
+    }
+    let _ = err.flush();
+
+    if opts.output.is_machine() {
+        for rule in rules.rules() {
+            let record = Record::new()
+                .field("pattern", rule.display_pattern())
+                .field("source", rule.source().display().to_string())
+                .field("line", rule.line().to_string())
+                .field("negated", if rule.negated() { "1" } else { "0" });
+            write_utility_record(opts, out, &record);
+        }
+    } else if rules.is_empty() {
+        write_utility_line(opts, out, "No ignore rules apply to this directory.");
+    } else {
+        for rule in rules.rules() {
+            let marker = if rule.negated() { "!" } else { "" };
+            write_utility_line(
+                opts,
+                out,
+                &format!(
+                    "{marker}{}\t{}:{}",
+                    rule.display_pattern(),
+                    rule.source().display(),
+                    rule.line()
+                ),
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn client_variables(
+    opts: &Options,
+    settings: &std::collections::BTreeMap<String, String>,
+    cwd: &str,
+) -> Vec<utils::VariableRow> {
+    const NAMES: &[&str] = &[
+        "P4PORT",
+        "P4USER",
+        "P4CLIENT",
+        "P4PASSWD",
+        "P4TICKETS",
+        "P4CONFIG",
+        "P4ENVIRO",
+        "P4ALIASES",
+        "P4IGNORE",
+        "P4TRUST",
+        "FORCECRAFT_TICKET_STORE",
+        "FORCECRAFT_TRUST",
+        "FORCECRAFT_CA_FILE",
+        "FORCECRAFT_PROXY",
+    ];
+
+    let aliases = utils::AliasTable::load(settings, Path::new(cwd));
+    let aliases_default = aliases
+        .path()
+        .map(|path| path.display().to_string());
+    let ignores = utils::IgnoreRules::load(settings, Path::new(cwd));
+    let ignores_default = if ignores.files().is_empty() {
+        None
+    } else {
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        Some(
+            ignores
+                .files()
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(&separator.to_string()),
+        )
+    };
+
+    NAMES
+        .iter()
+        .map(|name| {
+            let name: &'static str = *name;
+            let override_value = match name {
+                "P4PORT" if opts.port_cli => Some(opts.port.clone()),
+                "P4USER" => opts.user.clone(),
+                "P4CLIENT" => opts.client.clone(),
+                "P4PASSWD" => opts.password.clone(),
+                "FORCECRAFT_CA_FILE" => opts.ca_file.clone(),
+                "FORCECRAFT_PROXY" => opts.proxy.clone(),
+                "FORCECRAFT_TICKET_STORE" => opts.ticket_store.clone(),
+                _ => None,
+            };
+            let default = match name {
+                "P4PORT" => Some("localhost:1666".to_string()),
+                "P4USER" => Some(default_user()),
+                "P4CLIENT" => Some(net::hostname()),
+                "P4TICKETS" => Some(net::tickets_path().display().to_string()),
+                "P4TRUST" | "FORCECRAFT_TRUST" => {
+                    Some(net::trust_path().display().to_string())
+                }
+                "P4ALIASES" => aliases_default.clone(),
+                "P4IGNORE" => ignores_default.clone(),
+                "FORCECRAFT_TICKET_STORE" => Some("file".to_string()),
+                _ => None,
+            };
+            utils::variable_row(
+                name,
+                override_value,
+                config::env_p4(name),
+                settings,
+                default,
+            )
+        })
+        .collect()
+}
+
+fn cmd_set(
+    opts: &Options,
+    settings: &std::collections::BTreeMap<String, String>,
+    cwd: &str,
+    args: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
+    let store = utils::settings_store_path(settings, Path::new(cwd));
+    let mut action: Option<(String, Option<String>)> = None;
+
+    match args {
+        [] => {}
+        [flag, name] if flag == "-u" || flag == "--unset" => {
+            action = Some((name.clone(), None));
+        }
+        [one] if one.contains('=') => {
+            let (name, value) = one.split_once('=').unwrap();
+            action = Some((name.to_string(), Some(value.to_string())));
+        }
+        [name, value] => {
+            action = Some((name.clone(), Some(value.clone())));
+        }
+        [name] => {
+            return Err(format!(
+                "set {name} needs a value; use `fcc set -u {name}` to remove it"
+            ))
+        }
+        _ => return Err("usage: fcc set [NAME[=VALUE] | -u NAME]".to_string()),
+    }
+
+    if let Some((name, value)) = action {
+        utils::update_setting(&store, &name, value.as_deref())?;
+        if opts.output.is_machine() {
+            let record = Record::new()
+                .field("recordType", "setting")
+                .field("variable", name.as_str())
+                .field(
+                    "action",
+                    if value.is_some() { "set" } else { "unset" },
+                )
+                .field("source", "settings");
+            write_utility_record(opts, out, &record);
+        } else if value.is_some() {
+            write_utility_line(opts, out, &format!("Set {name}."));
+        } else {
+            write_utility_line(opts, out, &format!("Unset {name}."));
+        }
+        return Ok(0);
+    }
+
+    let rows = client_variables(opts, settings, cwd);
+    if opts.output.is_machine() {
+        for row in &rows {
+            let record = Record::new()
+                .field("variable", row.name)
+                .field("value", row.display_value().unwrap_or_default())
+                .field("source", row.source)
+                .field("secret", if row.secret { "1" } else { "0" });
+            write_utility_record(opts, out, &record);
+        }
+    } else {
+        for row in &rows {
+            match row.display_value() {
+                Some(value) => write_utility_line(
+                    opts,
+                    out,
+                    &format!("{}={} ({})", row.name, value, row.source),
+                ),
+                None => write_utility_line(opts, out, &format!("{} (unset)", row.name)),
+            }
+        }
+    }
+    let _ = err.flush();
+    Ok(0)
+}
+
+fn cmd_tickets(
+    opts: &Options,
+    user: &str,
+    path: &Path,
+    mode: net::TicketStoreMode,
+    args: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
+    let mut all = false;
+    for arg in args {
+        match arg.as_str() {
+            "-a" | "--all" => all = true,
+            other => {
+                return Err(format!(
+                    "tickets does not take '{other}'; use -a to include every user"
+                ))
+            }
+        }
+    }
+
+    let store = net::TicketStore::load_mode(path, mode);
+    if let Some(note) = store.fallback_notice() {
+        let _ = writeln!(err, "fcc: {note}");
+        let _ = err.flush();
+    }
+    let rows = utils::ticket_rows(&store, if all { None } else { Some(user) });
+    let now = utils::now();
+
+    if opts.output.is_machine() {
+        for row in &rows {
+            let expires = row.expires.map(utils::format_epoch).unwrap_or_default();
+            let epoch = row
+                .expires
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let record = Record::new()
+                .field("server", row.server.as_str())
+                .field("user", row.user.as_str())
+                .field("expires", expires)
+                .field("expiresEpoch", epoch)
+                .field("store", row.store);
+            write_utility_record(opts, out, &record);
+        }
+    } else if rows.is_empty() {
+        let subject = if all { String::new() } else { format!(" for {user}") };
+        write_utility_line(opts, out, &format!("No tickets stored{subject}."));
+    } else {
+        for row in &rows {
+            let expiry = match row.expires {
+                Some(value) => format!(
+                    "{} ({})",
+                    utils::format_epoch(value),
+                    utils::relative_expiry(value, now)
+                ),
+                None => "unknown".to_string(),
+            };
+            write_utility_line(
+                opts,
+                out,
+                &format!(
+                    "{} {} expires {} [{}]",
+                    row.server, row.user, expiry, row.store
+                ),
+            );
+        }
+    }
+    Ok(0)
+}
+
 fn cmd_trust(
     port: &str,
     trust: &Path,
@@ -1473,6 +1925,83 @@ fn help_text(topic: Option<&str>) -> String {
             );
             return text;
         }
+        if is_local_utility(topic) && !matches!(topic, "help" | "version" | "trust") {
+            match topic {
+                "aliases" => {
+                    let _ = writeln!(text, "usage: fcc aliases");
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "List the aliases read from P4ALIASES, a home alias file or the"
+                    );
+                    let _ = writeln!(
+                        text,
+                        "working directory. An alias replaces the command word and may add"
+                    );
+                    let _ = writeln!(
+                        text,
+                        "arguments; expansion stops with an error when the names form a cycle."
+                    );
+                }
+                "ignores" => {
+                    let _ = writeln!(text, "usage: fcc ignores");
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "List the ignore patterns that apply here and the file and line that"
+                    );
+                    let _ = writeln!(
+                        text,
+                        "supplied each one. Files matching a pattern are left out of add,"
+                    );
+                    let _ = writeln!(text, "reconcile and status scans.");
+                }
+                "set" => {
+                    let _ = writeln!(text, "usage: fcc set [NAME[=VALUE] | -u NAME]");
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "With no argument, list the client variables and whether each came"
+                    );
+                    let _ = writeln!(
+                        text,
+                        "from the command line, the environment, a settings file or a built-in"
+                    );
+                    let _ = writeln!(
+                        text,
+                        "default. Secret values are always shown as hidden."
+                    );
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "  -u, --unset NAME   remove NAME from the settings store"
+                    );
+                    let _ = writeln!(
+                        text,
+                        "NAME=VALUE or NAME VALUE writes NAME to the P4ENVIRO settings file."
+                    );
+                }
+                "tickets" => {
+                    let _ = writeln!(text, "usage: fcc tickets [-a]");
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "List the stored tickets for the current user with their server,"
+                    );
+                    let _ = writeln!(
+                        text,
+                        "expiry and storage backend. Ticket values are never printed."
+                    );
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "  -a, --all      include tickets belonging to other users"
+                    );
+                }
+                _ => {}
+            }
+            return text;
+        }
         if let Some(func) = command_func(topic).filter(|_| topic != "mfa") {
             let _ = writeln!(text, "usage: fcc [global options] {topic} [options] [arguments]");
             let _ = writeln!(text);
@@ -1690,6 +2219,12 @@ fn help_text(topic: Option<&str>) -> String {
         "  admin, key, keys, property, counter, counters, dbstat, verify, monitor"
     );
     let _ = writeln!(text);
+    let _ = writeln!(text, "client utilities:");
+    let _ = writeln!(text, "  aliases               list command aliases");
+    let _ = writeln!(text, "  ignores               list the ignore patterns that apply here");
+    let _ = writeln!(text, "  set [NAME[=VALUE]|-u NAME]  list or edit client variables");
+    let _ = writeln!(text, "  tickets [-a]          list stored ticket metadata");
+    let _ = writeln!(text);
     let _ = writeln!(
         text,
         "environment: P4PORT|FCCPORT, P4USER|FCCUSER, P4CLIENT|FCCCLIENT,"
@@ -1701,6 +2236,10 @@ fn help_text(topic: Option<&str>) -> String {
     let _ = writeln!(
         text,
         "             P4CHARSET|FCCCHARSET (UTF-8 only; other values are refused),"
+    );
+    let _ = writeln!(
+        text,
+        "             P4ALIASES|FCCALIASES, P4IGNORE|FCCIGNORE,"
     );
     let _ = writeln!(
         text,
@@ -2583,6 +3122,143 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected} in {text}");
         }
+    }
+
+    #[test]
+    fn aliases_command_lists_the_configured_file() {
+        let dir = unique_dir("aliases-command");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("aliases");
+        std::fs::write(&file, "show = describe $1\n").unwrap();
+        let mut settings = std::collections::BTreeMap::new();
+        settings.insert(
+            "FCCALIASES".to_string(),
+            file.to_string_lossy().into_owned(),
+        );
+        let opts = Options::default();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cmd_aliases(
+            &opts,
+            &settings,
+            &dir.to_string_lossy(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("show = describe $1"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignores_command_lists_patterns_with_their_source() {
+        let dir = unique_dir("ignores-command");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("custom.ignore");
+        std::fs::write(&file, "*.tmp\nbuild/\n").unwrap();
+        let mut settings = std::collections::BTreeMap::new();
+        settings.insert(
+            "FCCIGNORE".to_string(),
+            file.to_string_lossy().into_owned(),
+        );
+        let opts = Options::default();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cmd_ignores(
+            &opts,
+            &settings,
+            &dir.to_string_lossy(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("*.tmp"), "{text}");
+        assert!(text.contains("build/"), "{text}");
+        assert!(text.contains("custom.ignore:1"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_listing_hides_a_configured_password() {
+        let dir = unique_dir("set-command");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = std::collections::BTreeMap::new();
+        settings.insert("P4PASSWD".to_string(), "swordfish".to_string());
+        settings.insert("P4USER".to_string(), "alice".to_string());
+        let opts = Options::default();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cmd_set(
+            &opts,
+            &settings,
+            &dir.to_string_lossy(),
+            &[],
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("P4PASSWD=(hidden) ("), "{text}");
+        assert!(!text.contains("swordfish"), "{text}");
+        assert!(text.contains("P4USER="), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tickets_command_lists_metadata_without_the_value() {
+        let dir = unique_dir("tickets-command");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tickets");
+        std::fs::write(
+            &file,
+            "# forcecraft-ticket-expiry srv:1666 alice 4000000000\nsrv:1666=alice:TOPSECRET\n",
+        )
+        .unwrap();
+        let opts = Options::default();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cmd_tickets(
+            &opts,
+            "alice",
+            &file,
+            net::TicketStoreMode::File,
+            &[],
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("srv:1666 alice expires"), "{text}");
+        assert!(text.contains("2096-10-02T07:06:40Z"), "{text}");
+        assert!(!text.contains("TOPSECRET"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_filter_removes_ignored_operands_and_keeps_option_values() {
+        let dir = unique_dir("add-filter");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ignore = dir.join(".p4ignore");
+        std::fs::write(&ignore, "*.tmp\n").unwrap();
+        let rules = utils::IgnoreRules::load(
+            &std::collections::BTreeMap::new(),
+            &dir,
+        );
+        let args = strings(&["-t", "text", "keep.txt", "drop.tmp"]);
+        let mut err = Vec::new();
+        let filtered = filter_add_arguments(&args, &rules, &mut err);
+        assert_eq!(filtered.args, strings(&["-t", "text", "keep.txt"]));
+        assert_eq!(filtered.skipped, strings(&["drop.tmp"]));
+        assert!(filtered.kept_path);
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("drop.tmp"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

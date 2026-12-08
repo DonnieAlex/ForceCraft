@@ -11,6 +11,7 @@ pub mod protocol;
 pub mod session;
 pub mod stream;
 pub mod ui;
+pub mod utils;
 
 /// Seconds since the Unix epoch, used by protocol follow-ups.
 pub fn now_secs() -> u64 {

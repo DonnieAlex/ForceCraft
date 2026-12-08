@@ -1,0 +1,40 @@
+Client ignores: rule model and listing
+
+Task: #509.
+
+P4IGNORE (or FCCIGNORE) names one or more ignore files, separated by the
+platform path separator. When it is absent the client collects .p4ignore and
+.fccignore from the working directory and each parent, root first, so a nearer
+file can override an ancestor. A missing named file yields no rule instead of
+an error.
+
+Each rule keeps the pattern, the source path and line, and the directory the
+pattern is relative to. Supported syntax:
+
+  # comment
+  !pattern        restore a path excluded earlier
+  * ? **          wildcards; * and ? stop at a path separator and ** crosses it
+  /pattern        anchored to the ignore file's directory
+  pattern/        matches the directory and everything below it
+
+A pattern without a slash is matched against each path component. A pattern
+with a slash is matched against the path relative to its file's directory.
+Rules are applied in file order and a later matching rule wins, so `!keep.tmp`
+after `*.tmp` restores that name. The first path component of an absolute scan
+is stripped only for display; matching sees the workspace-relative path.
+
+`fcc ignores` lists every effective rule with its source and line. The human
+form is `pattern<TAB>source:line`, with `!` before a negated pattern. The
+machine form carries pattern, source, line and negated. Warnings about
+unreadable files go to stderr and do not hide the rules that did load.
+
+Observed live listing for a file containing `*.tmp`, `build/`, `!keep.tmp` and
+`logs/**/*.log`:
+
+  *.tmp            /tmp/opencode/fc-509-live/.p4ignore:2
+  build/           /tmp/opencode/fc-509-live/.p4ignore:3
+  !keep.tmp        /tmp/opencode/fc-509-live/.p4ignore:4
+  logs/**/*.log    /tmp/opencode/fc-509-live/.p4ignore:5
+
+The display keeps the trailing directory slash and the leading negation
+marker even though matching strips them.

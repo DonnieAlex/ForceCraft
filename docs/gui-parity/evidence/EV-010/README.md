@@ -6,10 +6,10 @@ dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
 Index status (2026-12-08): this change adds the numbered records 1049-1058
-(#473). Ranges 1029-1038 (#509) and 1039-1048 (#516) merge before it, so the
-merged set is contiguous 1-1058. Every record stays named below; the earlier
-1-1028 records, including 989-998 (#471), 999-1008 (#508), 1009-1018 (#517)
-and 1019-1028 (#472), are unchanged. The batch 2
+(#473). Records 1029-1038 (#509) are already merged and 1039-1048 (#516) merges
+before it, so the merged set is contiguous 1-1058. Every record stays named
+below; the earlier 1-1028 records, including 989-998 (#471), 999-1008 (#508),
+1009-1018 (#517) and 1019-1028 (#472), are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
@@ -2917,6 +2917,35 @@ Residual: the dm-* correlation value remains time-based but is never used as a
 credential. The forced-failure tests use the in-process handler rather than a
 two-process run with a broken OS source.
 
+## Client utility commands (2026-12-08)
+
+Issue #509 adds four local commands. `aliases` parses the configured alias file,
+expands an alias with its arguments before dispatch and reports cycles.
+`ignores` lists the ordered patterns with their source and line and applies the
+same rules to add, reconcile and status scans. `set` lists client variables
+with the first source and edits the settings store; secret values stay hidden.
+`tickets` lists the current user's ticket metadata from the file or keyring
+store without printing a ticket value.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1029-client-utils-aliases-design.txt`](1029-client-utils-aliases-design.txt) | #509 | Alias file discovery, grammar, expansion order, arguments, cycles and reserved utility names. |
+| [`1030-client-utils-alias-expansion.txt`](1030-client-utils-alias-expansion.txt) | #509 | Live listing, expansion to local commands and JSON records. |
+| [`1031-client-utils-alias-recursion.txt`](1031-client-utils-alias-recursion.txt) | #509 | Live two-name cycle, self-reference and malformed-line behavior. |
+| [`1032-client-utils-ignores-rules.txt`](1032-client-utils-ignores-rules.txt) | #509 | Pattern model, precedence, matching and live listing with sources. |
+| [`1033-client-utils-ignores-exclusion.txt`](1033-client-utils-ignores-exclusion.txt) | #509 | Add operand filtering and the reconcile/status scan exclusion. |
+| [`1034-client-utils-set-precedence.txt`](1034-client-utils-set-precedence.txt) | #509 | Command/env/config/default precedence, store editing and secret redaction. |
+| [`1035-client-utils-ticket-listing.txt`](1035-client-utils-ticket-listing.txt) | #509 | Current-user rows, expiry fields, backends and value redaction. |
+| [`1036-client-utils-tests.txt`](1036-client-utils-tests.txt) | #509 | New unit and command-level coverage; exact test counts. |
+| [`1037-client-utils-checks.txt`](1037-client-utils-checks.txt) | #509 | Test, check, prose and whitespace results plus the dependency range note. |
+| [`1038-client-utils-summary.txt`](1038-client-utils-summary.txt) | #509 | Delivered behavior, file scope and residuals. |
+
+Residual: alias expansion does not rewrite the topic word of `fcc help` or text
+inside a specification form. Ignore matching is case-sensitive and does not
+implement escaped trailing spaces. `set` edits the P4ENVIRO store, so a value
+supplied only by P4CONFIG is listed but not edited there. A ticket with no
+recorded expiry shows the field as unknown.
+
 ## Charset boundary (2026-12-08)
 
 Issue #473 resolves the charset boundary. [Decision
@@ -2926,8 +2955,8 @@ accept UTF-8 spellings only and refuse every other value before connecting
 (#513); the server refuses non-UTF-8 command arguments instead of replacing
 bytes; preview, diff, merged editing and form import keep their explicit
 non-UTF-8 errors. The GUI status text names the same limit. Records 1049-1058
-follow; ranges 1029-1038 (#509) and 1039-1048 (#516) merge before this change,
-so the merged set is contiguous 1-1058.
+follow; records 1029-1038 (#509) are already merged and 1039-1048 (#516) merges
+before this change, so the merged set is contiguous 1-1058.
 
 | Artifact | Task | Observation |
 |---|---|---|

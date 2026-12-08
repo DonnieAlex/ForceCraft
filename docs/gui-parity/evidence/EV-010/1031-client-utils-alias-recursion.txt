@@ -1,0 +1,26 @@
+Client aliases: recursion and bad input
+
+Environment: same disposable alias file as 1030.
+
+Two aliases formed a cycle:
+
+  cycle-a = cycle-b
+  cycle-b = cycle-a
+
+`fcc cycle-a` exited 1 and wrote this to stderr:
+
+  fcc: alias recursion detected: cycle-a -> cycle-b -> cycle-a
+
+No command was dispatched and no connection was opened. The unit suite also
+covers a direct self reference (`self = self`), which is rejected the same way,
+and a reference to `$2` with only one argument, which reports that the argument
+is missing.
+
+A body that repeats its own command word with different arguments
+(`files = files -e`) is not a cycle: it is applied once and then dispatched, so
+a standing option can be attached without an endless expansion.
+
+Malformed and unreadable alias files never stop other local commands. A line
+without `=`, an empty name, a name containing whitespace, or a body with no
+command is reported on stderr and skipped. A file that is not valid UTF-8 is
+reported as unreadable for the same reason.

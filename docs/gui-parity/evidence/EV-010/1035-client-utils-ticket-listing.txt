@@ -1,0 +1,31 @@
+Client tickets: listing without values
+
+Task: #509.
+
+`fcc tickets` reads the configured ticket store through the same backend the
+session uses: the private ticket file by default, or the OS keyring when
+FORCECRAFT_TICKET_STORE/--ticket-store selects it, with the file as fallback.
+The path comes from P4TICKETS, then FORCECRAFT_TICKETS, then the home default.
+
+By default the command lists only entries whose user matches the current user.
+`-a`/`--all` includes other users. Each human row reports the server, user,
+expiry and backend:
+
+  srv.example:1666 alice expires 2096-10-02T07:06:40Z (in 612009h 11m) [file]
+
+The expiry is the recorded epoch in ISO 8601 UTC plus a relative form. An entry
+without an expiry prints `expires unknown`. The machine form carries server,
+user, expires, expiresEpoch and store. No field contains the ticket value, and
+the value never leaves the store.
+
+The input used for this record was:
+
+  # forcecraft-ticket-expiry srv.example:1666 alice 4000000000
+  srv.example:1666=alice:TOPSECRET
+  other:1666=bob:OTHER
+
+`fcc tickets` printed only the alice row and did not print TOPSECRET. The unit
+suite also inserts two distinct secrets, filters to one user, asserts the
+expiry fields and asserts that neither secret appears in the rendered row. A
+keyring fallback notice is printed on stderr as a fixed reason that carries no
+ticket value or user name.

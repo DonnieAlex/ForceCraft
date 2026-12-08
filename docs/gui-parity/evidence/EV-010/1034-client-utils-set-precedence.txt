@@ -1,0 +1,47 @@
+Client variables: precedence, editing and redaction
+
+Task: #509.
+
+`fcc set` with no argument lists the effective client variables with the first
+source that supplied each value:
+
+  command line > environment > settings file > built-in default
+
+The listing covers P4PORT, P4USER, P4CLIENT, P4PASSWD, P4TICKETS, P4CONFIG,
+P4ENVIRO, P4ALIASES, P4IGNORE, P4TRUST, FORCECRAFT_TICKET_STORE,
+FORCECRAFT_TRUST, FORCECRAFT_CA_FILE and FORCECRAFT_PROXY. FCC spellings are
+read as the interchangeable form inside settings and the environment.
+
+`fcc set NAME=VALUE` and `fcc set NAME VALUE` write NAME to the P4ENVIRO
+settings file. `fcc set -u NAME` removes it. Without an explicit P4ENVIRO the
+store is the existing home .fccenviro/.p4enviro, or a new home .fccenviro.
+Unrelated lines and comments are preserved, and the file is set to 0600 where
+the platform supports mode bits. Setting and unsetting print only the name,
+never the value.
+
+Secret variables (P4PASSWD and any name containing PASSWD, PASSWORD, SECRET,
+TOKEN or a non-keyring KEY) are always printed as `(hidden)`, in the human and
+machine forms. A value read from the environment, a settings file or the
+command line is treated the same way. A proxy URL reduces embedded user info to
+`(credentials)` before it is printed.
+
+Observed with P4ENVIRO=/tmp/opencode/fc-509-set/enviro:
+
+  fcc set P4PORT=store.example:1666   -> Set P4PORT.
+  fcc set P4USER=alice                -> Set P4USER.
+  fcc set P4PASSWD=store-secret       -> Set P4PASSWD.
+  file mode 600, lines P4PORT, P4USER, P4PASSWD
+
+Listing from that store:
+
+  P4PORT=store.example:1666 (config)
+  P4USER=alice (config)
+  P4PASSWD=(hidden) (config)
+
+After `fcc set -u P4PASSWD` the listing shows `P4PASSWD (unset)`. With
+P4PORT=env.example:1666 in the environment the row becomes `(environment)`;
+adding `-p cli.example:1666` makes it `(command line)`. The source label moves
+with the first supplier while the value never crosses into a secret row.
+
+The machine form uses variable, value, source and secret. A hidden row has
+value `(hidden)` and secret `1`.

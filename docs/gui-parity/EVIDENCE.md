@@ -37,9 +37,10 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 | **EV-011** | Companion source audit: per-action wiring matrix, view/dialog states, filter facade, persistence surface, destructive-action risks, ownership hotspots. Includes `action-inventory.csv` (338 action rows) and `dialog-view-inventory.csv` (82 rows). | Implementation source audit | Available | [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md), [`action-inventory.csv`](action-inventory.csv), [`dialog-view-inventory.csv`](dialog-view-inventory.csv) | High for source anchors; medium for "live" semantics (command fired, reply not asserted) |
 
 > Index refresh (2026-12-08): this change adds the charset records 1049-1058
-> (#473). Ranges 1029-1038 (#509) and 1039-1048 (#516) merge before it, so the
-> merged set is contiguous 1-1058, and every record is named here or in
-> `evidence/EV-010/README.md`. Issue #164 added the stream workspace and
+> (#473). Records 1029-1038 (#509) are already merged and 1039-1048 (#516)
+> merges before it, so the merged set is contiguous 1-1058, and every record is
+> named here or in `evidence/EV-010/README.md`. Issue #164 added the stream
+> workspace and
 > CLI/GUI stream parity records 598–607; issue #210 added the strict-WAL
 > SIGKILL/counter records 608–609; issue #162 added the stream populate/import
 > records 610–614; issue #303 added the repository/DVCS command-surface records
