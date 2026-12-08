@@ -21,3 +21,7 @@ unimplemented.
   — no site or Pages workflow on `master`; dark-forge is the future design,
   Dossier is parked, and publication waits for a separate public site
   repository and the copy-audit gate.
+- [0006 — Canonical licence-text fallback for crates without files](0006-licence-text-fallback.md)
+  — canonical SPDX texts under `third-party/licence-texts/` cover declared
+  licences with no shipped file; no holder is fabricated and an unmapped
+  identifier blocks the notice generator.
