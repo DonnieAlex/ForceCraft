@@ -1,0 +1,23 @@
+Non-UTF-8 content is refused in text views and is never replaced.
+
+Text preview:
+- Input bytes: caf\xe9 (Latin-1 é) in a .txt selection.
+- Result: Err("Non-UTF-8 content: no text preview is available (the file may
+  use a legacy encoding).").
+- The error contains no U+FFFD.
+- A truncated read that ends inside a multi-byte character still keeps the
+  valid prefix ("ok ") and marks the preview truncated instead of treating the
+  whole file as non-UTF-8.
+
+Existing paths that keep the same rule (unchanged in this task):
+- text diff: "Binary or non-UTF-8 file: a text diff is not available. Use an
+  external tool to inspect it."
+- merged editing: "Workspace file is not valid UTF-8; merged editing is
+  disabled."
+- TypeMap import: "'<path>' is not valid UTF-8 text."
+- revision text: "Revision #N is not valid UTF-8 text."
+
+$ cargo test -p forcecraft-gui non_utf8_previews
+running 1 test
+test preview_limit_tests::non_utf8_previews_are_refused_without_replacement ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 405 filtered out

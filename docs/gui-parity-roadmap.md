@@ -41,7 +41,8 @@ Remaining partial or unsupported work:
   not yet install the association (#459,
   [`os-integration.md`](os-integration.md)).
 - Smaller residuals: P0-14 Streams owner/date/options and P0-10 Copy/Clear;
-  P1-3 syntax highlighting and audio/video, P1-7 charset, P1-17 MOTD;
+  P1-3 syntax highlighting and audio/video, P1-7 charset conversion (fixed
+  UTF-8; [decision 0009](decisions/0009-charset-boundary.md)), P1-17 MOTD;
   P2-2 per-job-view columns, P2-3 cross-root content equality, P2-4
   Maya/non-PNG thumbnails, and P2-10 live update check/analytics/MOTD.
 
@@ -615,7 +616,7 @@ Each item has a one-line acceptance check. Effort is relative, not in days.
 | P1-4 | Groups, Remote Mappings, Repos, Git References views with their basic actions | Each view lists live server data and its primary create/edit/delete or sync action works. |
 | P1-5 | Generic spec editor for Label, Job, Branch, Stream, Depot, User, Group | Create and edit one spec of each type; validation errors appear inline; save round-trips. |
 | P1-6 | Stream actions: create/edit/delete, copy/merge spec, populate, sparse/task, unload/reload, resolve stream | Create a child stream, populate it, and unload/reload it from the UI. |
-| P1-7 | Connection manager: recent/favourite connections, environment dialog, charset, password change, reconnect, MFA | Reconnect after a dropped session; switch charset; open a favourite connection. |
+| P1-7 | Connection manager: recent/favourite connections, environment dialog, charset, password change, reconnect, MFA | Reconnect after a dropped session; see the fixed-UTF-8 charset limit and its refusal; open a favourite connection. |
 | P1-8 | Multi-window/docking: tear off tabs and views, dock/undock, Window menu registry | Tear a Pending tab into its own window, dock it back, and see both in the Window menu. |
 | P1-9 | Bookmarks and Go To: add/manage bookmarks, jump by form name | Add a bookmark, restart, and navigate to it; Go To opens a named spec. |
 | P1-10 | Custom tools and HTML surface: tools manager, context-menu inclusion, HTML tabs/windows/actions/alerts, export/import | Add a custom tool that runs in the terminal and appears in the file context menu; add an HTML tab. |
@@ -634,7 +635,7 @@ Each item has a one-line acceptance check. Effort is relative, not in days.
 | P2-6 | Administration integration: launch `reference admin tool` for the current connection | `Tools > Administration` opens the admin tool on the active server. |
 | P2-7 | Theming parity: Light/Dark/system, icon scaling, app/content/log font pickers, item counts | Switch theme and icon scale without restart surprises (or with the documented restart). |
 | P2-8 | reference search and code review service/Code Review integration: search engine chooser, review actions, status links | Search indexed content and open/add a changelist to a review from the UI. |
-| P2-9 | Localisation/encoding/date-time parity: language picker, charset propagation, server/local time, date formats | Switch language and date format; dates render identically in all views. |
+| P2-9 | Localisation/encoding/date-time parity: language picker, charset handling, server/local time, date formats | Switch language and date format; dates render identically in all views; non-UTF-8 charset requests fail explicitly instead of being mangled. |
 | P2-10 | Update check and analytics toggles with MOTD persistence | “Check for Updates” reports up-to-date/available and honours the admin version cap. |
 
 ---

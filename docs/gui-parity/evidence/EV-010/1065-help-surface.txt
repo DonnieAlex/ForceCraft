@@ -1,0 +1,64 @@
+Help surface for the four refusals
+
+Date: 2026-12-08
+Branch: issue/515-dvcs-commands
+Client: target/debug/fcc SHA-256
+  28ed8b945a90784e3a0a0a9aea4bb2217762b4b7976f57193b4a5ea4ee695dfc
+
+Each topic is accepted by `fcc help` with exit status 0. The usage line names
+the options the refusal understands, and the note states that no connection is
+opened and no local state is written.
+
+$ fcc help remote
+usage: fcc [global options] remote [-o|-i|-d] [NAME]
+
+remote is not supported: the client has no remote store, endpoint resolver or transport, so a named record would describe a destination that cannot be contacted.
+
+Supported repository commands: repo, repos, graph.
+
+No connection is opened and no local state is written.
+[exit 0]
+
+$ fcc help remotes
+usage: fcc [global options] remotes
+
+remotes is not supported: the client has no remote store, so there are no remote records to list.
+
+Supported repository commands: repo, repos, graph.
+
+No connection is opened and no local state is written.
+[exit 0]
+
+$ fcc help zip
+usage: fcc [global options] zip [ARCHIVE]
+
+zip is not supported: no repository package format or offline transport exists, so no archive can be produced.
+
+Supported repository commands: repo, repos, graph.
+
+No connection is opened and no local state is written.
+[exit 0]
+
+$ fcc help unzip
+usage: fcc [global options] unzip [ARCHIVE] [TARGET]
+
+unzip is not supported: no repository package format, manifest reader or offline transport exists, so an archive cannot be verified or installed.
+
+Supported repository commands: repo, repos, graph.
+
+No connection is opened and no local state is written.
+[exit 0]
+
+$ fcc help | sed -n '/repository (DVCS)/,/^$/p'
+repository (DVCS) commands:
+  repo [-o|-i|-d]       read, save or delete a repository specification
+  repos [-e PATTERN]    list repositories
+  graph <subcommand>    read graph history or content; -n names the repo
+  init, clone, fetch    unavailable here; each command states why
+  remote, remotes       no remote store; each command states why
+  zip, unzip            no verified package or transport; each states why
+  push, pull            replica replication, not Git push/pull
+
+The three previous refusal topics (`init`, `clone`, `fetch`) keep their help
+and messages. Their topics now also state that no connection is opened and no
+local state is written.

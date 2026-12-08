@@ -1,0 +1,51 @@
+Rebuild, rotation and plaintext policy
+Issue #516
+
+Rebuild of a replica
+--------------------
+A replica rebuilt from an empty root has no forward.state. It generates a new
+random identity and begins at counter 1. The commit server treats it as a new
+replica, so no manual reset is required. Rows for the old identity remain but
+are no longer referenced; they are small and inert.
+
+Pinned identity
+---------------
+FORCECRAFT_REPLICA_ID pins a readable identity so a replacement replica can
+continue a known name. If the root is rebuilt while the pinned identity stays
+the same, the replica counter restarts at 1 while the commit server still holds
+the old floor. Every frame is then refused until the sequence passes the floor.
+The supported procedure is one of:
+  - choose a new identity for the rebuilt replica, or
+  - remove the commit-server row meta key 'forward-seq:<identity>' before the
+    rebuilt replica forwards again.
+
+Identities are not reused across rebuilds by default, and generated identities
+are never derived from a host name, user, timestamp or file content.
+
+Restored commit server
+----------------------
+Restoring the commit server from an older backup can roll stored counters back.
+A replica whose counter is already higher than the restored value is still
+accepted, because the check is strictly increasing. A replica that was below
+the restored value must wait for its sequence to pass it, or be rotated to a new
+identity. This is documented rather than guessed in code: the commit server
+cannot know that a restore happened.
+
+Plaintext
+---------
+Plaintext forwarding is refused unless the commit server operator sets
+FORCECRAFT_ALLOW_PLAIN_REPLICATION=1. TLS is the default because a plaintext
+peer can be observed, but the opt-in changes only confidentiality. The HMAC,
+the per-replica counter and the timestamp window still apply.
+
+When protection cannot be enforced the frame is refused:
+  - no replication secret: refuse
+  - no replica identity or malformed identity: refuse
+  - counter missing, zero or unparsable: refuse
+  - MAC mismatch: refuse
+  - timestamp outside FORCECRAFT_REPL_WINDOW_SECONDS: refuse
+  - counter store missing, unreadable or unwritable: refuse
+  - counter not strictly newer: refuse
+
+There is no legacy unsigned forwarding mode. The legacy snapshot opt-in for
+rolling upgrades does not extend to forwarded write or lock frames.

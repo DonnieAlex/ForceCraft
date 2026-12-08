@@ -5,12 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1028 numbered records, contiguous 1-1028, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508) and
-1009-1018 (#517) were added before this change's 1019-1028. The earlier
-1-597 records are unchanged. The batch 2
-server review records 899–908 cover replica authentication ordering, MFA
-account binding and redaction, `+l` type preservation, targeted unshelve
+Index status (2026-12-08): 1068 numbered records, contiguous 1-1068, and every
+record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
+1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
+1049-1058 (#473) and 1059-1068 (#515) were added in order. The earlier 1-597
+records are unchanged. The batch 2account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
 GUI/client review records 909–918 cover MFA success classification, enrollment
 capture clearing, shelf promotion acknowledgements, the unused-helper removal
@@ -2944,3 +2943,88 @@ inside a specification form. Ignore matching is case-sensitive and does not
 implement escaped trailing spaces. `set` edits the P4ENVIRO store, so a value
 supplied only by P4CONFIG is listed but not edited there. A ticket with no
 recorded expiry shows the field as unknown.
+
+## Forwarded-frame replay protection (2026-12-08)
+
+Issue #516 binds a per-replica identity and strictly increasing counter to every
+forwarded write or lock frame. Both values are inside the HMAC. The commit
+server persists the highest accepted counter in the authoritative metadata
+store, advances it in one transaction before the inner command runs, and refuses
+duplicate, stale and out-of-window frames. A captured frame therefore cannot be
+applied twice, including after a commit-server restart. Rebuild rotation and the
+plaintext policy are documented; the allowlist, command subset and fail-closed
+behaviour are unchanged.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1039-forward-replay-design.txt`](1039-forward-replay-design.txt) | #516 | Threat model, decision, invariants and why the clock window is retained. |
+| [`1040-forward-replay-signature.txt`](1040-forward-replay-signature.txt) | #516 | Outer fields, signed byte layout and the full verification order. |
+| [`1041-forward-replay-counter-store.txt`](1041-forward-replay-counter-store.txt) | #516 | Replica `forward.state` allocation and the atomic metadata-store row. |
+| [`1042-forward-replay-reset-plaintext.txt`](1042-forward-replay-reset-plaintext.txt) | #516 | Rebuild and rotation, restored-server case, plaintext and fail-closed list. |
+| [`1043-forward-replay-case.txt`](1043-forward-replay-case.txt) | #516 | Captured frame replayed after a newer write; refusal and unchanged value. |
+| [`1044-forward-replay-restart.txt`](1044-forward-replay-restart.txt) | #516 | Same root, new process: replay refused, fresh counter accepted. |
+| [`1045-forward-replay-unit-tests.txt`](1045-forward-replay-unit-tests.txt) | #516 | Signature, counter-store and replica-state unit coverage. |
+| [`1046-forward-replay-checks.txt`](1046-forward-replay-checks.txt) | #516 | Targeted test, check, prose and whitespace results. |
+| [`1047-forward-replay-docs.txt`](1047-forward-replay-docs.txt) | #516 | Replication, security and index documentation changes. |
+| [`1048-forward-replay-summary.txt`](1048-forward-replay-summary.txt) | #516 | Delivered behaviour, files and residual limits. |
+
+Residual: the counter protects captured frames, not a holder of the shared
+secret. A crash between the counter commit and the handler loses one legitimate
+command, which the client must retry with a fresh counter. Rows for abandoned
+identities are not pruned. A commit server restored from an older backup can
+leave a replica below the restored floor until the operator rotates that
+identity. Forwarding remains a bounded metadata-only subset.
+## Charset boundary (2026-12-08)
+
+Issue #473 resolves the charset boundary. [Decision
+0009](../../decisions/0009-charset-boundary.md) keeps per-connection conversion
+out of scope for the 0.2.x line. `-C`/`-Q` and the configured charset names
+accept UTF-8 spellings only and refuse every other value before connecting
+(#513); the server refuses non-UTF-8 command arguments instead of replacing
+bytes; preview, diff, merged editing and form import keep their explicit
+non-UTF-8 errors. The GUI status text names the same limit. Records 1049-1058
+follow; records 1029-1038 (#509) are already merged and 1039-1048 (#516) merges
+before this change, so the merged set is contiguous 1-1058.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1049-charset-decision.txt`](1049-charset-decision.txt) | #473 | Fixed-UTF-8 decision, refused conversion options and the reasons. |
+| [`1050-charset-cli-utf8.txt`](1050-charset-cli-utf8.txt) | #473 | UTF-8 aliases accepted through short, clustered and configured paths. |
+| [`1051-charset-cli-refusals.txt`](1051-charset-cli-refusals.txt) | #473 | `-C`, `-Q`, long forms and an empty value refused with #513. |
+| [`1052-charset-env-refusal.txt`](1052-charset-env-refusal.txt) | #473 | `P4CHARSET`/`P4COMMANDCHARSET` and `.p4config` refused before connecting. |
+| [`1053-charset-server-non-utf8-args.txt`](1053-charset-server-non-utf8-args.txt) | #473 | Non-UTF-8 command argument refused without replacement or handler entry. |
+| [`1054-charset-gui-status.txt`](1054-charset-gui-status.txt) | #473 | GUI status text and System Info row state the same boundary. |
+| [`1055-charset-preview-refusal.txt`](1055-charset-preview-refusal.txt) | #473 | Text preview refuses non-UTF-8 without U+FFFD; truncated prefix preserved. |
+| [`1056-charset-tests.txt`](1056-charset-tests.txt) | #473 | Focused client, server and GUI tests and their coverage. |
+| [`1057-charset-checks.txt`](1057-charset-checks.txt) | #473 | Three test suites, prose check, whitespace check and index-order note. |
+| [`1058-charset-summary.txt`](1058-charset-summary.txt) | #473 | Delivered behavior, documentation and residuals. |
+## DVCS command refusals (2026-12-08)
+
+Issue #515 gives `remote`, `remotes`, `zip` and `unzip` precise refusals under
+decision 0008. None of them opens a connection or writes local state. `remote
+-i` validates a client-side record shape and discards it because no store
+exists. `zip` and `unzip` name the missing manifest, pack, digest, object
+closure, conflict rules and compatible archive layout. Help topics and the main
+command list state the same boundary, and the existing `init`, `clone` and
+`fetch` refusals keep their behavior.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1059-dvcs-refusals-design.txt`](1059-dvcs-refusals-design.txt) | #515 | Boundary, refusal properties, original prose and the no-simulation rule. |
+| [`1060-remote-spec-validation.txt`](1060-remote-spec-validation.txt) | #515 | Remote fields, accepted shapes and every rejected form; no storage. |
+| [`1061-remote-command-output.txt`](1061-remote-command-output.txt) | #515 | Live `remote`, `remote -o`, `remote -i`, `remote -d` and `remotes` refusals. |
+| [`1062-zip-command-output.txt`](1062-zip-command-output.txt) | #515 | Live export refusal, missing package contract and absent archive. |
+| [`1063-unzip-command-output.txt`](1063-unzip-command-output.txt) | #515 | Live import refusal, missing verification and unchanged target. |
+| [`1064-no-state-check.txt`](1064-no-state-check.txt) | #515 | Marker file, directory listing, absent archive and target after all four. |
+| [`1065-help-surface.txt`](1065-help-surface.txt) | #515 | Help for the four topics and the repository section of the main list. |
+| [`1066-tests.txt`](1066-tests.txt) | #515 | Three new command-level tests, coverage and exact counts. |
+| [`1067-checks.txt`](1067-checks.txt) | #515 | Test, check, prose, whitespace and evidence-index notes. |
+| [`1068-summary.txt`](1068-summary.txt) | #515 | Delivered behavior, file scope and residuals. |
+
+Residual: there is still no repository-scoped read or write authorization, no
+ref listing, no client object store, no pack or manifest format and no
+transport. P2-5 remains blocked. The remote parser is a validation aid, not a
+stable record format; no record can be saved until a store and a reopened
+decision exist. The two earlier evidence ranges 1039-1048 (#516) and 1049-1058
+(#473) must merge before this range, so the local evidence-index check reports
+those numbers as missing until then.

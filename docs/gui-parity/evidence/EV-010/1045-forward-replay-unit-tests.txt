@@ -1,0 +1,47 @@
+Focused unit tests for the counter and signature
+Issue #516
+
+Server/src/repl.rs (#[cfg(test)] mod tests)
+-------------------------------------------
+forward_signed_input_binds_replica_counter_timestamp_and_payload
+  Checks the exact signed byte layout and that changing identity, counter,
+  timestamp or payload changes the tag.
+
+forward_frame_roundtrip_and_counter_substitution
+  A fresh signed frame verifies. Re-labelling the same MAC with counter + 1 or
+  a different replica identity fails.
+
+forward_frame_rejects_bad_fields_and_window
+  Empty and colon-bearing identities, counter zero, an empty secret and a
+  timestamp outside the window are refused. The window error names the window.
+
+generated_replica_ids_are_valid_and_distinct
+  Two generated identifiers are valid and different; empty, space-bearing,
+  colon-bearing and over-long identifiers are invalid.
+
+The existing snapshot signing tests remain unchanged and pass. Forwarding uses
+forward_signed_input(), not the snapshot signed_input(), so the wire format of
+snapshots is untouched.
+
+Server/src/metadata.rs (#[cfg(test)] mod tests)
+-----------------------------------------------
+forwarded_counter_is_strictly_increasing_and_durable
+  Starts with no row. Accepts 1, then 2. Refuses 2 (duplicate) and 1 (stale).
+  Each call opens the database again, so the value comes from disk rather than
+  an in-memory field. Accepts a gap (9) and an independent sequence for a
+  second identity. Refuses zero, a colon-bearing identity and an empty
+  identity.
+
+Server/src/main.rs (#[cfg(test)] mod replication_forward_tests)
+---------------------------------------------------------------
+forwarded_counter_is_allocated_and_persisted
+  Allocates 1 then 2 for the same generated identity, then reads forward.state
+  independently and confirms the persisted identity and counter. A restarted
+  process would resume at 3 rather than reuse 1.
+
+Existing coverage retained
+--------------------------
+forwarded_subset_is_bounded and forwarded_user_allowlist_fails_closed still
+pin the command subset and the fail-closed allowlist. The allowlist and HMAC
+ordering in decode_forward_request() is unchanged; the counter check is added
+after signature verification.
