@@ -1,0 +1,23 @@
+Replica forwarding unit tests (issue #464) — 2026-12-08
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft replication_forward_tests
+
+Result:
+  running 2 tests
+  test replication_forward_tests::forwarded_user_allowlist_fails_closed ... ok
+  test replication_forward_tests::forwarded_subset_is_bounded ... ok
+  test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 332 filtered out
+
+Covered:
+
+- lock/unlock/property/change-delete accepted forms;
+- add, edit, delete, submit, shelve, lock options, property list, property add
+  without -v, change -i and change -d without a number refused;
+- the allowlist is fail-closed for empty/blank configuration, accepts exact
+  names and comma-separated entries, rejects a different user, and treats *
+  as an explicit trust decision.
+
+The two tests do not mutate process environment; the allowlist check is a pure
+function so parallel tests cannot race it.

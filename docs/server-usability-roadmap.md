@@ -35,10 +35,11 @@ Delivered:
   lazy CAS hydration, archive hardlinks, and per-file, per-user and per-depot
   quotas. See [`transfer-resume.md`](transfer-resume.md) and
   [`server-quotas.md`](server-quotas.md).
-- Replication, 4/4 scoped items: read-only replica mode, signed replay-window
-  and idempotent snapshots, replica blob pull/push, and multi-GiB replica
-  transfers. Transparent in-server replication/lock forwarding remains
-  unimplemented. See [`server-replication.md`](server-replication.md).
+- Replication, 4/4 scoped items plus bounded forwarding: read-only replica mode,
+  signed replay-window and idempotent snapshots, replica blob pull/push,
+  multi-GiB replica transfers, and an authenticated in-server relay for a small
+  metadata write/lock subset. Depot-content forwarding and a journal transport
+  remain unimplemented. See [`server-replication.md`](server-replication.md).
 - Security/auth/TLS, 27/27 scoped items: LDAP simple bind, TOTP MFA, audit
   shipping over TLS, quota edge cases, client-certificate map reload and
   revocation, SIGTERM drain, login-backoff/admission diagnostics, mutual TLS
@@ -47,7 +48,8 @@ Delivered:
   [`server-mfa.md`](server-mfa.md) and
   [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
 
-Remaining: transparent replication forwarding; optional striped/row locking
+Remaining: journal-backed forwarding of depot-content writes (the bounded
+in-server metadata/lock relay is implemented); optional striped/row locking
 (only if a persistent-session harness shows saturation); promoting store+lazy
 from opt-in to the default path; `fstat` match-set materialization for wildcard
 and bare-basename inputs; hosted search/review, DVCS clone/fetch/push and OS
@@ -144,9 +146,11 @@ snapshot as historical.
 ### Replication and security
 - Read-only replica mode rejects writes and lock decisions before any handler
   and serves reads; replica pull/push verifies signed snapshots, a replay
-  window, idempotency and CAS blob transport. Four scoped replication items
-  are delivered; transparent in-server forwarding is still blocked on a
-  journal transport. See [`server-replication.md`](server-replication.md).
+  window, idempotency and CAS blob transport. One bounded in-server relay
+  forwards locks, property writes and changelist deletes over that signed
+  channel and relays the commit server's reply. Depot-content forwarding is
+  still blocked on a journal transport. See
+  [`server-replication.md`](server-replication.md).
 - The scoped security/auth/TLS backlog is 27/27 delivered: LDAP simple bind,
   TOTP MFA, audit shipping over TLS, quota edge cases, client-certificate map
   reload and revocation, SIGTERM drain, backoff/admission diagnostics and the
@@ -283,7 +287,9 @@ Targets:
 - Open/edit/delete/reopen/move/integrate consult the lock table inside the same
   transaction that creates the open record.
 - Replica/multi-server: locks are owned by the commit server; replicas must
-  route lock/open decisions upstream rather than deciding locally.
+  route lock/open decisions upstream rather than deciding locally. The bounded
+  relay forwards only the documented metadata subset; everything else stays on
+  the broker or the commit server.
 - No time-based lease expiry by default (reference locks persist); leases only
   for orphan detection and admin recovery.
 
@@ -390,7 +396,8 @@ Targets:
 - [x] Metadata-scale fixes: dirty-only save scans, on-demand blob manifest, targeted read clones and a zero-quota fast path; 1M-file submit 2.1 s -> 6 ms.
 - [x] Server `TCP_NODELAY` removes a ~40 ms per-command delayed-ACK penalty for `fcc`.
 - [x] Read-only replica mode (`FORCECRAFT_REPLICA=1`): reads only, writes/locks rejected, no local open/lock records; broker routes write commands to the commit server. See [`server-replication.md`](server-replication.md).
-- [ ] Transparent in-server replication/lock forwarding (blocked on a replication transport; not implemented).
+- [x] Bounded in-server forwarding for locks, property writes and changelist deletes over the signed replication channel, with a commit-server user allowlist and fail-closed transport errors (#464, EV-010 879–888).
+- [ ] Depot-content and multi-frame write forwarding (blocked on a journal/workspace transport; not implemented).
 
 ### M8 — acceptance status (2026-12-07)
 
@@ -454,8 +461,8 @@ remains opt-in; the default path keeps the whole-map snapshot.
 - [x] M8 parity rerun: 1M/10M runs and load profiles are recorded, and the
       client/server matrices are green in both metadata modes (#450, EV-010
       760–761).
-- [ ] Transparent in-server replication/lock forwarding (blocked on a journal
-      transport).
+- [ ] Depot-content and multi-frame write forwarding through the in-server
+      relay (blocked on a journal/workspace transport).
 - [ ] Further striped/row locking only if a persistent-session harness shows
       server saturation; current benchmarks are client-process-bound.
 - [x] Lazy bodies and a bounded LRU: revision, shelf and archive bodies are

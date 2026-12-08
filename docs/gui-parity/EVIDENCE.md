@@ -58,6 +58,13 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > 762–766; issue #456 added the cancel build/live/test records 767–777.
 > The nested 738–759 records are the context-menu, localisation and screenshot
 > helper sets named in `evidence/EV-010/README.md`.
+>
+> Issue #464 adds the bounded replica write/lock forwarding records 879–888
+> (design, supported subset, unit tests, two-server acceptance run, per-case
+> state checks, checks and summary). Records 849–878 are reserved for the
+> in-flight #465/#463/#467 work and are not filled here; the numbered set is
+> therefore not contiguous until those merge. See
+> [`evidence/EV-010/README.md`](evidence/EV-010/README.md#replica-writelock-forwarding-issue-464-2026-12-08).
 > At this branch the client suite is 127 tests (103 lib + 24 fcc) and the GUI
 > suite is 341; `cargo check -p forcecraft-gui` is clean. The server suite and
 > parity matrix were not rerun for this GUI/client change; 69/69 client and

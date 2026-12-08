@@ -1,0 +1,21 @@
+Out-of-subset refusal (issue #464) — 2026-12-08
+
+Command sent to the replica:
+
+  edit a.txt
+
+Reply observed on the client connection:
+
+  This server is a read-only replica; user-edit is not in the forwarded
+  write/lock subset.
+
+Checks:
+
+- the commit server received no edit request;
+- the replica `opened` output still shows the replicated add and no edit
+  action for //depot/a.txt;
+- no local handler ran, so no open, lock, revision, change or property row was
+  touched.
+
+The refusal happens before the dispatcher and before prepare_write_files. The
+message names the supported path instead of implying that every write works.

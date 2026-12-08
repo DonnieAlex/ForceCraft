@@ -1,0 +1,24 @@
+Replica forwarding checks (issue #464) — 2026-12-08
+
+Run in /home/alessio/OpenCodeProjects/p4d/fc-wt-464 with
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target.
+
+cargo test -p forcecraft replication
+  replication_forward_tests (2) and replication_tests::* passed;
+  test result: ok. 14 passed; 0 failed; 320 filtered out (server bin),
+  then 1 passed on tests/replication_forward.rs.
+
+cargo test -p forcecraft --bin forcecraft
+  test result: ok. 334 passed; 0 failed; 0 ignored; 0 measured.
+
+cargo check -p forcecraft
+  Finished dev profile; no errors.
+
+./scripts/check-original-prose.sh
+  original-prose: ok
+
+git diff --check
+  no output, exit 0.
+
+The only compiler warning in the binary test build is the pre-existing
+unused-mut at Server/src/main.rs:27008, outside this change.

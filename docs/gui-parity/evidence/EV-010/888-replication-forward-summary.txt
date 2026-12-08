@@ -1,0 +1,39 @@
+Replica forwarding summary (issue #464) — 2026-12-08
+
+Commit mapping
+
+- Server/src/main.rs
+  - forward_target(), forwarded_command_allowed(), forwarded_user_allowed(),
+    forward_allowlist_contains(), decode_forward_request(),
+    forward_to_commit() and relay_forwarded_command();
+  - fc-forward unwrap before authentication and dispatch;
+  - replica routing before prepare_write_files;
+  - user-pull allowed on a replica so the snapshot can be refreshed;
+  - tiered startup log for configured and unconfigured forwarding.
+- Server/tests/replication_forward.rs: two-process loopback test.
+- docs/server-replication.md: topology, subset, authentication, operator
+  configuration and remaining limits.
+- docs/server-usability-roadmap.md: replication status and checklist.
+
+Verified
+
+- one forwarded lock decision reaches the commit server and the replica keeps
+  its previous unlocked snapshot;
+- one forwarded property write and one forwarded changelist delete reach the
+  commit server, relay the real reply and leave the replica snapshot untouched;
+- an out-of-subset edit gets an explicit routing error and creates nothing;
+- an unreachable commit produces a precise error and creates nothing locally;
+- the signed replication channel is reused; no new protocol or listener.
+
+Residual
+
+- Depot-content and multi-frame writes (add, edit, submit, shelve, resolve,
+  integrate, ...) are not forwarded. They still need the broker or a direct
+  commit-server connection.
+- A successful forward is not reflected on the replica until the next p4 pull;
+  there are no read-your-writes guarantees.
+- Forwarding is disabled by default on the commit server until
+  FORCECRAFT_FORWARD_USERS is set. The allowlist trusts the replica's asserted
+  user; restrict it to accounts whose replica-side use is intended.
+- Multi-commit-server failover, lock transfer and journal shipping remain out
+  of scope.

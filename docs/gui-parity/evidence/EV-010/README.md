@@ -5,8 +5,13 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 848 numbered records, contiguous 1–848, and every
-record stays named below. The earlier 1–597 records are unchanged. Issue #450
+Index status (2026-12-08): 858 numbered records are present, 1–848 plus the
+issue #464 forwarding records 879–888. Records 849–878 belong to issues
+#465/#463/#467, which are still in flight, so the set is intentionally not
+contiguous yet; do not renumber or fill those gaps from this issue. Issue #464
+adds the bounded replica write/lock forwarding design, subset, unit tests,
+two-server acceptance run, per-case state checks, checks and summary
+(879–888). The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
@@ -2378,3 +2383,29 @@ directory expansion applies to every matched file. The standalone dialog
 requires an explicit suffix. No live GUI frame was captured; its action,
 parser and finish status are unit-tested and the protocol path is live-verified
 from the CLI.
+
+## Replica write/lock forwarding (issue #464, 2026-12-08)
+
+A read replica can forward a small metadata subset to the commit server over
+the existing signed replication channel: lock/unlock, property add/delete and
+changelist delete. The replica relays the commit server's real reply and never
+applies the command locally. Everything else returns an explicit routing error;
+an unreachable or failed commit leaves the replica snapshot unchanged.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`879-replication-forward-design.txt`](879-replication-forward-design.txt) | #464 | Topology, transport reuse and the fail-closed boundary. |
+| [`880-replication-forward-supported-subset.txt`](880-replication-forward-supported-subset.txt) | #464 | Exact supported forms, refusals, authentication and operator configuration. |
+| [`881-replication-forward-unit-tests.txt`](881-replication-forward-unit-tests.txt) | #464 | Subset and fail-closed allowlist tests: 2 passed. |
+| [`882-replication-forward-two-server-test.txt`](882-replication-forward-two-server-test.txt) | #464 | Two real processes on loopback: seed, pull, forward, refuse and fail closed. |
+| [`883-replication-forward-lock.txt`](883-replication-forward-lock.txt) | #464 | Forwarded lock: commit is locked, replica snapshot stays unlocked. |
+| [`884-replication-forward-write.txt`](884-replication-forward-write.txt) | #464 | Forwarded property write and changelist delete; commit owns the row, replica does not. |
+| [`885-replication-forward-out-of-subset.txt`](885-replication-forward-out-of-subset.txt) | #464 | `edit` gets the explicit routing error and no local open change. |
+| [`886-replication-forward-unreachable.txt`](886-replication-forward-unreachable.txt) | #464 | Stopped commit: precise error, no local row, unchanged change/open state. |
+| [`887-replication-forward-checks.txt`](887-replication-forward-checks.txt) | #464 | Targeted tests, 334-test binary suite, `cargo check`, prose and diff checks. |
+| [`888-replication-forward-summary.txt`](888-replication-forward-summary.txt) | #464 | Commit map, verified behavior and residuals. |
+
+Residual: depot-content/multi-frame writes are not forwarded; successful
+forwards appear on the replica only after the next pull; forwarding is disabled
+until the commit server's `FORCECRAFT_FORWARD_USERS` allowlist is set. See
+[`server-replication.md`](../../../server-replication.md) for the topology.

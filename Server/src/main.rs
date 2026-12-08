@@ -4454,10 +4454,18 @@ fn run_server() -> std::io::Result<()> {
         if replica { ", read-only replica" } else { "" }
     );
     if replica {
-        eprintln!(
-            "forcecraft: replica mode: writes and lock decisions are rejected; \
-             route them to the commit server (for example through forcecraft-broker)"
-        );
+        match forward_target() {
+            Some(target) => eprintln!(
+                "forcecraft: replica mode: supported writes and lock decisions are \
+                 forwarded to {target}; everything else is rejected locally"
+            ),
+            None => eprintln!(
+                "forcecraft: replica mode: writes and lock decisions are rejected; \
+                 set FORCECRAFT_COMMIT_SERVER (or FORCECRAFT_MASTER) and \
+                 FORCECRAFT_REPL_SECRET to forward the supported subset, or route \
+                 commands through forcecraft-broker"
+            ),
+        }
     }
 
     // Shared state, loaded from disk if a previous run left one.
@@ -7206,6 +7214,287 @@ fn peer_stream(addr: &str) -> Result<PeerStream, String> {
     }
 }
 
+/// Address of the commit server a replica forwards supported writes to.
+///
+/// `FORCECRAFT_COMMIT_SERVER` is the explicit name; `FORCECRAFT_MASTER` is the
+/// address the existing pull path already uses. Keeping both means an operator
+/// who configured a replica for `p4 pull` gets forwarding without a second
+/// host entry.
+fn forward_target() -> Option<String> {
+    for name in ["FORCECRAFT_COMMIT_SERVER", "FORCECRAFT_MASTER"] {
+        if let Ok(value) = std::env::var(name) {
+            let value = value.trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Upper bounds for one forwarded request and its complete reply.
+///
+/// The supported subset is metadata-only, so these caps are far above any real
+/// request and stop a misbehaving peer from turning the relay into an
+/// unbounded buffer.
+const FORWARD_MAX_REQUEST_BYTES: usize = 256 * 1024;
+const FORWARD_MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+const FORWARD_MAX_REPLY_FRAMES: usize = 256;
+
+/// The bounded client-command subset a replica may forward to the commit
+/// server.
+///
+/// This deliberately contains only commands that a normal client completes in
+/// one request/reply exchange and that do not need a workspace content
+/// transfer or a second client round trip. Everything else is refused with an
+/// explicit routing error instead of being executed locally.
+fn forwarded_command_allowed(msg: &Message) -> Result<(), String> {
+    let func = msg.func().unwrap_or("");
+    let args: Vec<String> = msg
+        .args()
+        .iter()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    let flags: Vec<&str> = args
+        .iter()
+        .filter(|arg| arg.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    match func {
+        "user-lock" | "user-unlock" => {
+            if !flags.is_empty() {
+                return Err(format!("{func} options are not in the forwarded subset"));
+            }
+            if args.is_empty() {
+                return Err(format!("{func} needs at least one file argument"));
+            }
+            Ok(())
+        }
+        "user-property" => {
+            let add = has("-a");
+            let delete = has("-d");
+            if add == delete {
+                return Err(
+                    "a forwarded property write needs exactly one of -a or -d".to_string(),
+                );
+            }
+            if !has("-n") {
+                return Err("a forwarded property write needs -n".to_string());
+            }
+            if add && !has("-v") {
+                return Err("a forwarded property add needs -v".to_string());
+            }
+            for flag in flags {
+                if !matches!(flag, "-a" | "-d" | "-n" | "-v" | "-s") {
+                    return Err(format!("property option {flag} is not in the forwarded subset"));
+                }
+            }
+            Ok(())
+        }
+        "user-change" => {
+            if !has("-d") {
+                return Err("only 'change -d' is in the forwarded subset".to_string());
+            }
+            for flag in flags {
+                if flag != "-d" {
+                    return Err(format!("change option {flag} is not in the forwarded subset"));
+                }
+            }
+            if args.iter().filter(|arg| !arg.starts_with('-')).count() != 1 {
+                return Err("a forwarded change delete needs exactly one change number".to_string());
+            }
+            Ok(())
+        }
+        _ => Err(format!("{func} is not in the forwarded subset")),
+    }
+}
+
+/// Whether the commit server trusts this asserted user on the forwarding path.
+///
+/// Empty configuration rejects every forwarded request. The allowlist is the
+/// authorization boundary: the replica's HMAC only proves that a configured
+/// peer sent the frame, and the commit server still applies the normal
+/// protection checks to the asserted user.
+fn forwarded_user_allowed(user: &str) -> bool {
+    let configured = std::env::var("FORCECRAFT_FORWARD_USERS").unwrap_or_default();
+    forward_allowlist_contains(&configured, user)
+}
+
+/// Pure allowlist check so the fail-closed rule is testable without mutating
+/// process environment.
+fn forward_allowlist_contains(configured: &str, user: &str) -> bool {
+    if user.trim().is_empty() {
+        return false;
+    }
+    configured.split(',').map(str::trim).any(|entry| {
+        !entry.is_empty() && (entry == "*" || entry == user)
+    })
+}
+
+/// Verify and unwrap one `fc-forward` request from an authenticated replica.
+///
+/// The outer frame carries a hex-encoded client frame in `data`, signed with
+/// the same timestamp/HMAC construction as the snapshot endpoints. Forwarding
+/// requires a signature (legacy unsigned mode is refused) and the decoded
+/// command must be inside [`forwarded_command_allowed`].
+fn decode_forward_request(msg: &Message, tls: bool) -> Result<Message, String> {
+    if !tls && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
+        return Err(
+            "forwarding requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1)".to_string(),
+        );
+    }
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    let data = msg
+        .get_str("data")
+        .ok_or_else(|| "missing forwarded payload".to_string())?;
+    if data.len() > FORWARD_MAX_REQUEST_BYTES * 2 {
+        return Err("forwarded payload exceeds the size cap".to_string());
+    }
+    let auth = forcecraft::repl::verify_frame(
+        &secret,
+        msg.get_str("ts").unwrap_or_default(),
+        msg.get_str("mac").unwrap_or_default(),
+        data,
+        forcecraft::repl::window_seconds_from_env(),
+        false,
+    )
+    .map_err(|error| format!("forwarded request authentication failed: {error}"))?;
+    if auth != forcecraft::repl::FrameAuth::Signed {
+        return Err("forwarded requests must be signed".to_string());
+    }
+    let bytes = decode_hex(data).map_err(|_| "forwarded payload is not valid hex".to_string())?;
+    if bytes.len() > FORWARD_MAX_REQUEST_BYTES {
+        return Err("forwarded frame exceeds the size cap".to_string());
+    }
+    let mut cursor = std::io::Cursor::new(bytes);
+    let inner = decode(&mut cursor)
+        .map_err(|error| format!("forwarded frame is malformed: {error}"))?
+        .ok_or_else(|| "forwarded frame is empty".to_string())?;
+    if cursor.position() != cursor.get_ref().len() as u64 {
+        return Err("forwarded frame has trailing bytes".to_string());
+    }
+    forwarded_command_allowed(&inner)?;
+    let user = inner.get_str("user").unwrap_or("");
+    if !forwarded_user_allowed(user) {
+        return Err(format!(
+            "forwarded writes for user '{user}' are not enabled on this commit server \
+             (set FORCECRAFT_FORWARD_USERS)"
+        ));
+    }
+    Ok(inner)
+}
+
+/// Send one command to the commit server over the authenticated replication
+/// channel and return every reply frame up to and including its `release`.
+fn forward_to_commit(frame: &Message) -> Result<Vec<Message>, String> {
+    let target = forward_target().ok_or_else(|| {
+        "no commit server is configured (set FORCECRAFT_COMMIT_SERVER or FORCECRAFT_MASTER)"
+            .to_string()
+    })?;
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    let bytes = encode(frame);
+    if bytes.len() > FORWARD_MAX_REQUEST_BYTES {
+        return Err("forwarded command exceeds the size cap".to_string());
+    }
+    let payload = hex_bytes(&bytes);
+    let (timestamp, mac) = forcecraft::repl::sign_frame(&secret, &payload);
+    let mut request = Message::new();
+    request
+        .put("func", "fc-forward")
+        .put("data", payload)
+        .put("ts", timestamp.to_string())
+        .put("mac", mac);
+
+    let mut stream = peer_stream(&target)
+        .map_err(|error| format!("commit server {target} is unreachable: {error}"))?;
+    stream
+        .write_all(&encode(&request))
+        .and_then(|()| stream.flush())
+        .map_err(|error| format!("commit server {target} rejected the connection: {error}"))?;
+
+    let mut replies = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let reply = match decode(&mut stream) {
+            Ok(Some(reply)) => reply,
+            Ok(None) => {
+                return Err(format!(
+                    "commit server {target} closed the connection before a release frame"
+                ))
+            }
+            Err(error) => {
+                let kind = error.kind();
+                if matches!(kind, std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+                    return Err(format!("commit server {target} did not reply before the timeout"));
+                }
+                return Err(format!("commit server {target} reply failed: {error}"));
+            }
+        };
+        total += encode(&reply).len();
+        if total > FORWARD_MAX_REPLY_BYTES {
+            return Err("commit server reply exceeds the size cap".to_string());
+        }
+        let released = matches!(reply.func(), Some("release") | Some("release2"));
+        replies.push(reply);
+        if released {
+            return Ok(replies);
+        }
+        if replies.len() > FORWARD_MAX_REPLY_FRAMES {
+            return Err("commit server reply exceeds the frame cap".to_string());
+        }
+    }
+}
+
+/// Relay the commit server's real reply for one forwarded write or lock.
+///
+/// The client identity is copied from the replica's authenticated session so
+/// the commit server evaluates the same user, client and workspace. A transport
+/// failure becomes one explicit error line and a release; no handler ran on the
+/// replica, so no local open, lock, revision, change or property row can be
+/// created by the failed attempt.
+fn relay_forwarded_command(
+    stream: &mut impl Write,
+    msg: &Message,
+    user: &str,
+    client: &str,
+    cwd: &str,
+    host: &str,
+    prog: &str,
+) -> std::io::Result<()> {
+    let mut frame = msg.clone();
+    frame
+        .put("user", user)
+        .put("client", client)
+        .put("cwd", cwd)
+        .put("host", host)
+        .put("prog", prog);
+    match forward_to_commit(&frame) {
+        Ok(replies) => {
+            for reply in replies {
+                send(stream, &reply)?;
+            }
+        }
+        Err(error) => {
+            let target = forward_target().unwrap_or_else(|| "commit".to_string());
+            send_message_line(
+                stream,
+                "822220069",
+                "%path% - forwarded command failed: %error%",
+                &[("path", &target), ("error", &error)],
+            )?;
+            send_release(stream)?;
+        }
+    }
+    Ok(())
+}
+
 /// A state snapshot returned by a master, plus the signed frame timestamp it
 /// arrived with.
 struct PulledSnapshot {
@@ -7623,14 +7912,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut certificate_user: Option<String> = None;
     let mut certificate_checked = false;
     let mut mutated = false;
+    let mut forwarded_request;
     'session: loop {
+        forwarded_request = false;
         if shutdown.load(Ordering::SeqCst) {
             if std::env::var("FORCECRAFT_DEBUG").is_ok() {
                 eprintln!("forcecraft[{}]: shutdown requested; closing after the last request", conn_id);
             }
             break;
         }
-        let msg = match deferred.pop() {
+        let mut msg = match deferred.pop() {
             Some(m) => m,
             None => match decode(&mut stream) {
                 Ok(Some(m)) => {
@@ -7683,6 +7974,41 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
             },
         };
+
+        // A replica sends supported writes and lock decisions over the same
+        // signed server-to-server channel as replication. Verify and unwrap the
+        // envelope before authentication and dispatch so the normal handler
+        // sees the original client command and applies its own permissions.
+        if msg.func() == Some("fc-forward") {
+            if replica {
+                eprintln!("forcecraft: rejected fc-forward on a read-only replica");
+                send_message_line(
+                    &mut stream,
+                    "822220069",
+                    "This server is a read-only replica and cannot accept forwarded writes.",
+                    &[],
+                )?;
+                send_release(&mut stream)?;
+                continue 'session;
+            }
+            match decode_forward_request(&msg, stream.is_tls()) {
+                Ok(inner) => {
+                    msg = inner;
+                    forwarded_request = true;
+                }
+                Err(error) => {
+                    eprintln!("forcecraft: rejected fc-forward: {error}");
+                    send_message_line(
+                        &mut stream,
+                        "822220069",
+                        "%path% - forwarded command rejected: %error%",
+                        &[("path", &forward_target().unwrap_or_else(|| "forward".to_string())), ("error", &error)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
+            }
+        }
 
         if !certificate_checked {
             certificate_checked = true;
@@ -7750,23 +8076,29 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
         }
 
-        if let Some(cert_user) = certificate_user.as_deref() {
-            if user.is_empty() {
-                user = cert_user.to_string();
-            }
-            if user != cert_user {
-                send_message_line(
-                    &mut stream,
-                    "805705769",
-                    "Client certificate identity '%cert%' does not match user '%user%'.",
-                    &[("cert", cert_user), ("user", &user)],
-                )?;
-                send_release(&mut stream)?;
-                continue;
-            }
-            if !auth_ok {
-                auth_ok = true;
-                auth_user = Some(cert_user.to_string());
+        // A forwarded frame is authenticated by the replica HMAC, not by the
+        // client certificate on this hop. Do not bind it to a certificate
+        // identity; the commit handler still evaluates the asserted user
+        // against FORCECRAFT_FORWARD_USERS and the normal protections.
+        if !forwarded_request {
+            if let Some(cert_user) = certificate_user.as_deref() {
+                if user.is_empty() {
+                    user = cert_user.to_string();
+                }
+                if user != cert_user {
+                    send_message_line(
+                        &mut stream,
+                        "805705769",
+                        "Client certificate identity '%cert%' does not match user '%user%'.",
+                        &[("cert", cert_user), ("user", &user)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if !auth_ok {
+                    auth_ok = true;
+                    auth_user = Some(cert_user.to_string());
+                }
             }
         }
 
@@ -7865,6 +8197,41 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
         };
         let fname = msg.func().unwrap_or("").to_string();
         let read_only = message_is_read_only(&msg);
+        // Authentication handshakes are local to the replica and do not change
+        // depot content or locks, so they remain available in replica mode.
+        let replica_allowed = read_only
+            || matches!(
+                fname.as_str(),
+                "user-login"
+                    | "dm-Login"
+                    | "dm-Mfa"
+                    | "user-logout"
+                    | "crypto"
+                    | "client-Crypto"
+                    // Refreshing the local snapshot is a replica-local
+                    // administrative action; the commit decision still lives
+                    // on the master. Forwarding must not reject it.
+                    | "user-pull"
+            );
+        if replica && !replica_allowed {
+            // A supported write or lock decision is sent to the commit server
+            // before any local handler, store read or state mutation runs here.
+            // Everything else gets an explicit routing error.
+            if forwarded_command_allowed(&msg).is_ok() {
+                relay_forwarded_command(
+                    &mut stream, &msg, &user, &client, &cwd, &host, &prog,
+                )?;
+            } else {
+                send_message_line(
+                    &mut stream,
+                    "819997140",
+                    "This server is a read-only replica; %command% is not in the forwarded write/lock subset.",
+                    &[("command", &fname)],
+                )?;
+                send_release(&mut stream)?;
+            }
+            continue 'session;
+        }
         // A flag-on load defers the file/revision map. Read-only commands use
         // the store, and their unmatched patterns call the explicit fallback.
         // The open/submit/shelve write family primes only the depots it can
@@ -7878,23 +8245,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             )
         {
             prepare_write_files(state, root, &fname, &msg, &cwd, &client);
-        }
-        // Authentication handshakes are local to the replica and do not change
-        // depot content or locks, so they remain available in replica mode.
-        let replica_allowed = read_only
-            || matches!(
-                fname.as_str(),
-                "user-login" | "dm-Login" | "dm-Mfa" | "user-logout" | "crypto" | "client-Crypto"
-            );
-        if replica && !replica_allowed {
-            send_message_line(
-                &mut stream,
-                "819997140",
-                "This server is a read-only replica; %command% requires the commit server.",
-                &[("command", &fname)],
-            )?;
-            send_release(&mut stream)?;
-            continue;
         }
         if !fname.is_empty()
             && fname != "protocol"
@@ -7967,7 +8317,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 && st.passwords.get(&user).is_none()
                 && (st.provisioned_users.contains(&user) || env_super)
         };
-        if security >= 1 && !auth_ok && !exempt && !initial_password {
+        if security >= 1 && !auth_ok && !exempt && !initial_password && !forwarded_request {
             if auth_failed || challenge_sent {
                 send_message_line(
                     &mut stream,
@@ -27109,6 +27459,69 @@ mod storage_blob_tests {
         let rec = st.files.get("//depot/large.bin").unwrap();
         assert!(rec.content.is_empty());
         assert_eq!(rec.content_size, large.len() as u64);
+    }
+}
+
+#[cfg(test)]
+mod replication_forward_tests {
+    use super::*;
+
+    fn frame(func: &str, args: &[&str]) -> Message {
+        let mut message = Message::new();
+        for arg in args {
+            message.put("", *arg);
+        }
+        message.put("func", func);
+        message
+    }
+
+    #[test]
+    fn forwarded_subset_is_bounded() {
+        for (func, args) in [
+            ("user-lock", vec!["a.txt"]),
+            ("user-unlock", vec!["a.txt"]),
+            ("user-property", vec!["-a", "-n", "k", "-v", "v"]),
+            ("user-property", vec!["-d", "-n", "k"]),
+            ("user-change", vec!["-d", "1"]),
+        ] {
+            assert!(
+                forwarded_command_allowed(&frame(func, &args)).is_ok(),
+                "{func} {args:?} should be forwardable"
+            );
+        }
+
+        for (func, args) in [
+            ("user-add", vec!["a.txt"]),
+            ("user-edit", vec!["a.txt"]),
+            ("user-delete", vec!["a.txt"]),
+            ("user-submit", vec!["-d", "x"]),
+            ("user-shelve", vec![]),
+            ("user-lock", vec!["-n", "a.txt"]),
+            ("user-lock", vec![]),
+            ("user-property", vec!["-l", "-n", "k"]),
+            ("user-property", vec!["-a", "-n", "k"]),
+            ("user-change", vec!["-i"]),
+            ("user-change", vec!["-d"]),
+        ] {
+            assert!(
+                forwarded_command_allowed(&frame(func, &args)).is_err(),
+                "{func} {args:?} must not be forwardable"
+            );
+        }
+        // A read-only command never reaches the forwarding decision, but the
+        // subset helper must still refuse it rather than widen by accident.
+        assert!(forwarded_command_allowed(&frame("user-files", &[])).is_err());
+    }
+
+    #[test]
+    fn forwarded_user_allowlist_fails_closed() {
+        assert!(!forward_allowlist_contains("", "alice"));
+        assert!(!forward_allowlist_contains(" , ", "alice"));
+        assert!(forward_allowlist_contains("alice", "alice"));
+        assert!(forward_allowlist_contains("bob, alice", "alice"));
+        assert!(!forward_allowlist_contains("bob, alice", "carol"));
+        assert!(!forward_allowlist_contains("*", ""));
+        assert!(forward_allowlist_contains("*", "carol"));
     }
 }
 
