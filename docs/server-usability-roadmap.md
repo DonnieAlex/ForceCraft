@@ -383,11 +383,23 @@ Verified against the reference server on 2026-12-08 (EV-010 869–878):
   (`Case Handling: insensitive`) the same fixture matches both spellings and
   `opened` reports the mapped type in canonical form (`text+CSw`,
   `unicode+C`, `binary+l`, …).
-- ForceCraft always reports `Case Handling: sensitive` and matches depot
-  paths and typemap patterns exactly, so it matches the reference on a
-  case-sensitive server. Case-insensitive server mode is a deliberate
-  divergence for now; the GUI "test a path" mirror uses the same exact-case
-  rule.
+- ForceCraft reports `Case Handling: sensitive` by default and matches depot
+  paths, typemap patterns and specification names exactly, so it keeps the
+  exact-case behavior documented above. Starting the server with `-C1`, or
+  setting `FORCECRAFT_CASE_HANDLING=insensitive`, selects an opt-in
+  case-insensitive mode that reports `Case Handling: insensitive`; stored
+  spellings are never rewritten. The selected mode is saved with the server
+  state, so a restart without the option keeps it. `FORCECRAFT_CASE_INSENSITIVE`
+  is accepted as an alias for the same switch.
+- In the case-insensitive mode a new path or specification that differs only
+  by case from an existing one is refused on add, move, branch, label, depot
+  and stream save instead of merging or shadowing the stored entry. A
+  case-only rename of the same path is the one allowed exception. Typemap rows
+  whose patterns differ only by case are also refused on save.
+- The GUI "test a path" mirror still applies the exact-case rule; it does not
+  read the server mode yet, so a case-insensitive fixture is checked through
+  the server. The remaining divergence is therefore the GUI mirror, not the
+  server.
 - ForceCraft additionally accepts `utf16be`, `utf16le`, `utf32`, `utf32be`
   and `utf32le` rows. The reference rejected those in the fixture, so they are
   not reference-verified and are not treated as text storage for `+C`; only
@@ -550,9 +562,10 @@ remains opt-in; the default path keeps the whole-map snapshot.
 
 ## 9. Open questions
 
-- Case-insensitive server mode (`-C1`) is unsupported: ForceCraft always
-  reports `Case Handling: sensitive` and typemap matching is exact-case,
-  which matches the reference on a case-sensitive server (§6.5).
+- Case-insensitive server mode (`-C1`) is implemented and persisted; the
+  remaining gap is the GUI "test a path" mirror, which still uses the
+  exact-case rule because it does not read the server mode (§6.5, EV-010
+  1139–1148).
 - Lock semantics for `move`/`integrate` when source and target have different
   types.
 - Whether multi-server deployments need lock leases or commit-server forwarding

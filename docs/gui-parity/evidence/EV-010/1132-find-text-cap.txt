@@ -1,0 +1,19 @@
+Find Text cap and truncation
+============================
+
+The core's content command has no `-m` result cap: it streams every matching
+line for the requested filespec. The desktop therefore bounds collection:
+
+* `record_find_text_match` increments `received` for every parsed match and
+  pushes a row only while `results.len() < cap`.
+* The cap is the parsed Max lines value clamped to 1..5000, with a default of
+  500. Memory and table work stay bounded even when the reply is much larger.
+* `finish_find_text` sets `more_results` when `received > results.len()`.
+* The summary always says `Showing N of at most C matching line(s)`.
+* When more rows arrived, the view names the received count and the kept count
+  and repeats the cap note. When the received count exactly reaches the cap,
+  the view says the cap was reached and suggests refining the text or raising
+  Max lines; it does not claim more rows exist.
+
+Tests cover five received lines with a cap of two (first two kept, more-results
+true) and an exact-cap reply (two received, two kept, more-results false).

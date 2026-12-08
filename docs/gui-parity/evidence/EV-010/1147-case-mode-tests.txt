@@ -1,0 +1,29 @@
+Case-insensitive server mode: focused tests (issue #511)
+
+New cases
+
+  launch_action_tests::case_insensitive_mode_is_accepted
+  typemap_tests::case_mode_flag_and_environment_resolution
+  typemap_tests::typemap_matching_is_case_insensitive_when_enabled
+  typemap_tests::duplicate_typemap_patterns_differing_only_by_case_are_refused
+  stream_creation_tests::case_insensitive_mode_matches_files_fstat_add_sync_and_typemap
+  stream_creation_tests::case_insensitive_mode_refuses_case_only_add_and_move_collisions
+  stream_creation_tests::case_insensitive_mode_refuses_case_only_branch_and_label_saves
+  stream_creation_tests::default_mode_stays_exact_and_info_reports_sensitive
+  stream_creation_tests::case_insensitive_mode_persists_across_reload
+
+Coverage
+
+- Mixed-case files and fstat queries preserve the stored spelling.
+- A mixed-case add applies a typemap row and keeps the requested path spelling.
+- Sync selects the stored path and records the have row under that spelling.
+- Case-only add and move collisions are refused without a partial open.
+- Branch and label saves refuse a case-only duplicate and still fetch the
+  stored spelling by a different-case name.
+- The default mode remains exact and reports sensitive.
+- A saved mode survives a metadata reload and is reported by user-info.
+
+Observed run
+
+  cargo test -p forcecraft --bin forcecraft
+  test result: ok. 404 passed; 0 failed

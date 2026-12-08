@@ -3188,6 +3188,60 @@ share one body, store+lazy remains opt-in, and the profiles are loopback only.
 The evidence-index check is green at this branch head: merging origin/master
 brought the reserved 1069-1118 ranges from #474, #513, #512, #518 and #514, and
 this range adds 1119-1128.
+## Local content-result view (2026-12-08)
+
+Issue #475 fills the desktop content-search gap with a local Find Text view
+over the existing `user-grep` command. The view parses numbered line records,
+keeps a capped result set with an explicit more-results state, jumps to the
+matched file and revision in the Files view, and handles changed or missing
+files. Search Service and Code Review Service stay disabled under decision
+0003 and no network call was added. Records 1109-1118 (#514) and 1119-1128
+(#479) merge before this range, so the merged set is contiguous 1-1138.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1129-find-text-design.txt`](1129-find-text-design.txt) | #475 | Problem, separate state, local cap decision and no-network boundary. |
+| [`1130-find-text-parsing.txt`](1130-find-text-parsing.txt) | #475 | Parser shape, colon handling, rejected inputs and live loopback records. |
+| [`1131-find-text-results-view.txt`](1131-find-text-results-view.txt) | #475 | Tabs, query fields, result columns, filter, empty state and controls. |
+| [`1132-find-text-cap.txt`](1132-find-text-cap.txt) | #475 | Local cap, received-count accounting, more-results and exact-cap states. |
+| [`1133-find-text-navigation.txt`](1133-find-text-navigation.txt) | #475 | Folder listing, row selection, revision pin and one-shot line reveal. |
+| [`1134-find-text-changed-file.txt`](1134-find-text-changed-file.txt) | #475 | Head-move notice, pinned preview and missing-row error. |
+| [`1135-find-text-skips-errors.txt`](1135-find-text-skips-errors.txt) | #475 | Skipped bodies, no matches, core errors and disabled hosted controls. |
+| [`1136-find-text-tests.txt`](1136-find-text-tests.txt) | #475 | Ten new tests plus the updated search-boundary assertions. |
+| [`1137-find-text-checks.txt`](1137-find-text-checks.txt) | #475 | Test, check, prose, evidence-order and whitespace results. |
+| [`1138-find-text-summary.txt`](1138-find-text-summary.txt) | #475 | Delivered behavior, files and residual limits. |
+
+Residual: the hosted search index and review actions remain out of scope. The
+content query is not persisted, skip counts cannot be read from the core, and
+the line reveal is one-shot per jump. The local evidence-index check reports
+1109-1128 as missing until #514 and #479 merge; no record was renumbered.
+## Case-insensitive server mode (2026-12-08)
+
+Issue #511 adds an opt-in server mode selected by `-C1` or
+`FORCECRAFT_CASE_HANDLING=insensitive`. Depot paths, typemap patterns and
+branch/label/depot/stream names then match without regard to ASCII case while
+the stored spelling is preserved. `p4 info` reports `Case Handling:
+insensitive`; the default stays `sensitive`. A new path or specification that
+differs only by case from an existing one is refused on add, move, branch,
+label, depot and stream save. The selected mode is persisted with the server
+state.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1139-case-mode-design.txt`](1139-case-mode-design.txt) | #511 | Mode scope, persisted flag, per-connection matcher and the snapshot read fallback. |
+| [`1140-case-mode-config.txt`](1140-case-mode-config.txt) | #511 | `-C1`, environment values, precedence and the `p4 info` report. |
+| [`1141-case-mode-path-matching.txt`](1141-case-mode-path-matching.txt) | #511 | Mixed-case `files` and `fstat` return the stored spelling. |
+| [`1142-case-mode-add-sync-typemap.txt`](1142-case-mode-add-sync-typemap.txt) | #511 | Cross-case typemap match on add, effective type and sync have row. |
+| [`1143-case-mode-collisions.txt`](1143-case-mode-collisions.txt) | #511 | Add and move refuse a case-only target with no partial open. |
+| [`1144-case-mode-spec-collisions.txt`](1144-case-mode-spec-collisions.txt) | #511 | Branch and label saves refuse a case-only duplicate; fetch keeps stored spelling. |
+| [`1145-case-mode-default.txt`](1145-case-mode-default.txt) | #511 | Default mode remains exact, reports `sensitive` and keeps the indexed read path. |
+| [`1146-case-mode-restart.txt`](1146-case-mode-restart.txt) | #511 | The saved mode reloads and is reported after restart. |
+| [`1147-case-mode-tests.txt`](1147-case-mode-tests.txt) | #511 | Focused cases and the 404-test binary run. |
+| [`1148-case-mode-checks.txt`](1148-case-mode-checks.txt) | #511 | Test, check, prose and whitespace results; ASCII-only and GUI-mirror residual. |
+
+The ranges 1119-1128 (#479) and 1129-1138 (#475) merge before this range. No
+record was renumbered.
+
 ## Administrative command surface (2026-12-08, issue #510)
 
 Issue #510 adds the operational command surface that the help text had
