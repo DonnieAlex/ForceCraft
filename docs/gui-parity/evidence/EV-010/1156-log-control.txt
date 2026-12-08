@@ -1,0 +1,33 @@
+Log and cache control: logappend, logtail, logparse, logstat, logrotate
+
+$ fcc -p 127.0.0.1:17910 -u alice logappend 'release window opens at 18:00'
+Appended one line to /tmp/opencode/fc-admin-510/server.log.
+
+$ fcc -p 127.0.0.1:17910 -u alice logtail -n 4
+Log /tmp/opencode/fc-admin-510/server.log: showing 4 line(s).
+forcecraft: metadata flags lazy_revisions=false store=false shadow=false shadow_sample=1000 shadow_store=false shadow_store_sample=1000 stats_secs=0 cache_entries=10000 cache_bytes=67108864
+forcecraft: listening on 127.0.0.1:17910 (root /tmp/opencode/fc-admin-510)
+2026/12/08 22:51:49 operator=alice operator note for the evidence run
+2026/12/08 22:52:41 operator=alice release window opens at 18:00
+
+$ fcc -p 127.0.0.1:17910 -u alice logparse -n 3
+Log /tmp/opencode/fc-admin-510/server.log: showing 3 line(s).
+not-json forcecraft: listening on 127.0.0.1:17910 (root /tmp/opencode/fc-admin-510)
+not-json 2026/12/08 22:51:49 operator=alice operator note for the evidence run
+not-json 2026/12/08 22:52:41 operator=alice release window opens at 18:00
+
+$ fcc -p 127.0.0.1:17910 -u alice logstat
+Server log /tmp/opencode/fc-admin-510/server.log: 400 bytes, modified 2026/12/08 22:52:41, lines 4.
+Audit log /tmp/opencode/fc-admin-510/audit.log: 3730 bytes, modified 2026/12/08 22:52:41, lines 26.
+
+$ fcc -p 127.0.0.1:17910 -u alice logrotate
+Rotated /tmp/opencode/fc-admin-510/audit.log through up to 4 backup(s).
+
+Audit log backups after rotation:
+-rw-------. 1 alessio alessio  128 Dec  8 22:52 /tmp/opencode/fc-admin-510/audit.log
+-rw-------. 1 alessio alessio 3730 Dec  8 22:52 /tmp/opencode/fc-admin-510/audit.log.1
+-rw-------. 1 alessio alessio 1498 Dec  8 22:51 /tmp/opencode/fc-admin-510/audit.log.2
+
+The rotated segment is still readable:
+{"args":"","client":"ws1","func":"user-logrotate","ip":"127.0.0.1","result":"no-state-change","time":1796770313,"user":"alice"}
+{"args":"-i","client":"ws1","func":"user-job","ip":"127.0.0.1","result":"no-state-change","time":1796770316,"user":"alice"}

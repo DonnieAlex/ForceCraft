@@ -1,0 +1,13 @@
+renameclient: success, collision and foreign-owner refusal
+
+A second workspace ws2 exists so the target name can collide.
+$ fcc -p 127.0.0.1:17910 -u alice renameclient workbench ws1
+Client workbench (owner alice) renamed to ws1: 0 open file(s), 0 change(s), 0 have record(s).
+
+$ fcc -p 127.0.0.1:17910 -u alice renameclient ws1 ws2   # target exists
+Client ws2 already exists; choose another name. Nothing was changed.
+
+$ fcc -p 127.0.0.1:17910 -u bob renameclient ws1 elsewhere   # bob is not the owner
+You don't have permission for this operation.
+
+The collision and ownership attempts leave ws1 and ws2 in place.

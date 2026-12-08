@@ -1943,6 +1943,7 @@ fn emits_spec(func: &str) -> bool {
             | "user-server"
             | "user-repo"
             | "user-job"
+            | "user-jobspec"
             | "user-spec"
             | "user-protect"
             | "user-triggers"
@@ -2430,6 +2431,7 @@ fn is_spec_command(cmd: &str) -> bool {
             | "server"
             | "repo"
             | "job"
+            | "jobspec"
             | "spec"
             | "protect"
             | "triggers"
@@ -2845,6 +2847,35 @@ fn command_func(cmd: &str) -> Option<&'static str> {
         "triggers" => "user-triggers",
         "typemap" => "user-typemap",
         "admin" => "user-admin",
+        "journals" => "user-journals",
+        "logtail" => "user-logtail",
+        "logparse" => "user-logparse",
+        "logstat" => "user-logstat",
+        "logschema" => "user-logschema",
+        "logappend" => "user-logappend",
+        "logrotate" => "user-logrotate",
+        "diskspace" => "user-diskspace",
+        "dbverify" => "user-dbverify",
+        "dbschema" => "user-dbschema",
+        "lockstat" => "user-lockstat",
+        "storage" => "user-storage",
+        "upgrades" => "user-upgrades",
+        "ping" => "user-ping",
+        "heartbeat" => "user-heartbeat",
+        "topology" => "user-topology",
+        "bgtask" => "user-bgtask",
+        "cachepurge" => "user-cachepurge",
+        "renameclient" => "user-renameclient",
+        "renameuser" => "user-renameuser",
+        "jobspec" => "user-jobspec",
+        "license" => "user-license",
+        "obliterate" => "user-obliterate",
+        "extension" => "user-extension",
+        "ldap" => "user-ldap",
+        "ldaps" => "user-ldaps",
+        "ldapsync" => "user-ldapsync",
+        "failover" => "user-failover",
+        "failback" => "user-failback",
         "key" => "user-key",
         "keys" => "user-keys",
         "property" => "user-property",
@@ -3581,6 +3612,180 @@ const COMMAND_DOCS: &[CommandDoc] = &[
         detail: "Runs a supported server operation and needs a super user. `checkpoint` writes a numbered SQLite checkpoint, `journal` writes a journal snapshot, `gcblobs` removes unreferenced blobs, `verifyblobs` checks a manifest, `verifymeta` compares the store with the loaded state, and `typemaphistory` lists or shows a saved typemap change. `sysinfo`, `stop` and `restart` report or control the process. `quota` uses `--list`, `--user NAME`, `--depot PATH`, `--max-file-size BYTES`, `--max-bytes BYTES` and `--delete`. Parallel, multifile and compressed checkpoint options are not implemented; the unsupported subcommands are named by `fcc help administration`.",
     },
     CommandDoc {
+        topic: "journals",
+        summary: "list journal and checkpoint artifacts",
+        usage: "journals",
+        detail: "Lists the configured journal plus journal and checkpoint files in the server root with size and modification time. It reads metadata only and changes nothing.",
+    },
+    CommandDoc {
+        topic: "logtail",
+        summary: "show the end of a server or audit log",
+        usage: "logtail [-n LINES]",
+        detail: "Prints the last lines of the configured server log or, when no server log is set, the audit log. `-n` accepts 1-200 lines. The server reads a bounded tail window and never accepts an arbitrary path.",
+    },
+    CommandDoc {
+        topic: "logparse",
+        summary: "check audit log lines as JSON",
+        usage: "logparse [-n LINES]",
+        detail: "Reads the same bounded tail as `logtail` and marks each line `json-ok` or `not-json`. It is a read-only sanity check for the JSON-per-line audit format.",
+    },
+    CommandDoc {
+        topic: "logstat",
+        summary: "report log size and line count",
+        usage: "logstat",
+        detail: "Reports the size, modification time and a bounded line count for the configured server and audit logs. A line count is reported as unknown when the file is larger than the scan window.",
+    },
+    CommandDoc {
+        topic: "logschema",
+        summary: "describe the audit log record schema",
+        usage: "logschema",
+        detail: "Prints the audit record fields, the optional chain fields and the meaning of the `result` value. It describes the format without reading or changing a log.",
+    },
+    CommandDoc {
+        topic: "logappend",
+        summary: "append an operator note to the log",
+        usage: "logappend MESSAGE ...",
+        detail: "Appends one timestamped line to the configured server log or, when no server log is set, the audit log. The note is capped at 4096 characters and newlines are folded so one request cannot inject extra records.",
+    },
+    CommandDoc {
+        topic: "logrotate",
+        summary: "rotate the audit log",
+        usage: "logrotate",
+        detail: "Rotates a configured audit log through the same numbered backups the server uses at its size cap. Rotating the process output log is refused because the running server still holds it open.",
+    },
+    CommandDoc {
+        topic: "diskspace",
+        summary: "report filesystem and store usage",
+        usage: "diskspace",
+        detail: "Reports filesystem total, free and available bytes for the server root together with metadata and blob sizes. The blob walk has a fixed entry cap and reports a partial result instead of scanning without bound.",
+    },
+    CommandDoc {
+        topic: "dbverify",
+        summary: "run a quick metadata database check",
+        usage: "dbverify",
+        detail: "Opens the SQLite metadata database read-only and runs `quick_check`. A missing database is reported as a legacy JSON root rather than created.",
+    },
+    CommandDoc {
+        topic: "dbschema",
+        summary: "show metadata tables and columns",
+        usage: "dbschema",
+        detail: "Lists the metadata tables, primary keys and indexes through a read-only connection. The legacy JSON root is named when no database exists.",
+    },
+    CommandDoc {
+        topic: "lockstat",
+        summary: "report state-lock instrumentation",
+        usage: "lockstat",
+        detail: "Prints the cumulative read/write lock counters and whether instrumentation is enabled. Zero counters with instrumentation disabled are labelled as such.",
+    },
+    CommandDoc {
+        topic: "storage",
+        summary: "report storage layout",
+        usage: "storage [--list]",
+        detail: "Reports the metadata database, CAS blob store, journal artifacts and legacy snapshot. The read form accepts `--list`; conversion or rewrite requests are refused with no change.",
+    },
+    CommandDoc {
+        topic: "upgrades",
+        summary: "report version and upgrade state",
+        usage: "upgrades",
+        detail: "Reports the server version, whether the SQLite store or legacy snapshot is in use, and the supported import path. No online schema migration is implied.",
+    },
+    CommandDoc {
+        topic: "ping",
+        summary: "check that the server is responding",
+        usage: "ping",
+        detail: "Returns a short `pong` line with the server version and uptime. It changes no state.",
+    },
+    CommandDoc {
+        topic: "heartbeat",
+        summary: "report a timestamped server heartbeat",
+        usage: "heartbeat",
+        detail: "Prints the current server time, uptime, active connection count and the admission counters. It changes no state.",
+    },
+    CommandDoc {
+        topic: "topology",
+        summary: "describe the server topology",
+        usage: "topology",
+        detail: "Reports the single-node role, replica or commit mode and the replication boundary. No failover group is invented when none exists.",
+    },
+    CommandDoc {
+        topic: "bgtask",
+        summary: "list known background services",
+        usage: "bgtask",
+        detail: "Lists the persistence writer, stale-spool sweeper, admission summary and manual maintenance jobs with their actual behavior. It does not schedule or start work.",
+    },
+    CommandDoc {
+        topic: "cachepurge",
+        summary: "drop the in-memory content cache",
+        usage: "cachepurge",
+        detail: "Clears cached revision bodies from server memory. The CAS store is untouched and later reads reload from it.",
+    },
+    CommandDoc {
+        topic: "renameclient",
+        summary: "rename a workspace and its records",
+        usage: "renameclient OLD NEW",
+        detail: "Renames a workspace owned by the caller or by a super user after checking that the new name is free. Open files, changelists, have records, resolves, streams and an archived copy move with it.",
+    },
+    CommandDoc {
+        topic: "renameuser",
+        summary: "rename an account with no remaining references",
+        usage: "renameuser OLD NEW",
+        detail: "Renames the account records after checking the target name and refusing while any client, change, job, group, property, spec owner or protection rule still names the old user.",
+    },
+    CommandDoc {
+        topic: "jobspec",
+        summary: "read or write the job template",
+        usage: "jobspec [-i]",
+        detail: "Prints the stored job template, or saves one read from standard input with `-i`. A saved template must contain a Job field and is limited to 64 KiB.",
+    },
+    CommandDoc {
+        topic: "license",
+        summary: "report license status",
+        usage: "license",
+        detail: "Reports that this build has no license model, seat count, expiry or feature entitlement. Access remains governed by protections and configuration.",
+    },
+    CommandDoc {
+        topic: "obliterate",
+        summary: "explain the purge refusal",
+        usage: "obliterate [-y] PATH",
+        detail: "Returns the precise refusal: the immutable CAS store has no transaction that can purge revisions, change references, labels, shelves and blobs together. No target is changed.",
+    },
+    CommandDoc {
+        topic: "extension",
+        summary: "explain the extension surface",
+        usage: "extension",
+        detail: "Returns the precise refusal: this server advertises protocol capability flags only and has no extension registry or load path.",
+    },
+    CommandDoc {
+        topic: "ldap",
+        summary: "show LDAP configuration",
+        usage: "ldap",
+        detail: "Reports whether LDAP is enabled, the directory URL, search base, user filter and attribute mapping. The service bind password and CA path are never printed.",
+    },
+    CommandDoc {
+        topic: "ldaps",
+        summary: "show secure LDAP configuration",
+        usage: "ldaps",
+        detail: "Reports whether the directory URL uses `ldaps://` and whether the required private CA is configured. It does not connect to the directory.",
+    },
+    CommandDoc {
+        topic: "ldapsync",
+        summary: "report directory synchronization limits",
+        usage: "ldapsync",
+        detail: "Reports that no directory synchronization job exists. Group membership is applied additively at login and directory-side removal is not synchronized.",
+    },
+    CommandDoc {
+        topic: "failover",
+        summary: "explain the failover refusal",
+        usage: "failover",
+        detail: "Returns the precise refusal: this server is single-node and has no standby, promotion or failover-group workflow. No state is changed.",
+    },
+    CommandDoc {
+        topic: "failback",
+        summary: "explain the failback refusal",
+        usage: "failback",
+        detail: "Returns the precise refusal: this server is single-node and has no demotion or return-to-primary workflow. No state is changed.",
+    },
+    CommandDoc {
         topic: "key",
         summary: "read, set or delete a key",
         usage: "key [-d] NAME [VALUE]",
@@ -3792,7 +3997,12 @@ const ADMIN_TOPICS: &[&str] = &[
     "admin", "archive", "restore", "configure", "counter", "counters", "dbstat",
     "key", "keys", "monitor", "property", "protect", "protects", "triggers",
     "typemap", "unload", "reload", "unloaded", "verify", "journalcopy", "pull",
-    "push", "mfa",
+    "push", "mfa", "journals", "logtail", "logparse", "logstat", "logschema",
+    "logappend", "logrotate", "diskspace", "dbverify", "dbschema", "lockstat",
+    "storage", "upgrades", "ping", "heartbeat", "topology", "bgtask",
+    "cachepurge", "renameclient", "renameuser", "jobspec", "license",
+    "obliterate", "extension", "ldap", "ldaps", "ldapsync", "failover",
+    "failback",
 ];
 
 const DVCS_TOPICS: &[&str] = &["repo", "repos", "graph"];
@@ -3857,10 +4067,34 @@ fn administration_help() -> String {
     let _ = writeln!(text);
     let _ = writeln!(
         text,
-        "Administration commands that exist in this build. Most require a super user."
+        "Administration commands that exist in this build. Read-only diagnostics need an administrator; mutations need a super user and are audited."
     );
     let _ = writeln!(text);
-    render_command_group(&mut text, "Server operations", &["admin", "dbstat", "verify", "monitor", "journalcopy", "pull", "push"]);
+    render_command_group(&mut text, "Server operations", &["admin", "dbstat", "verify", "monitor", "journalcopy", "pull", "push", "ping", "heartbeat", "topology", "bgtask"]);
+    let _ = writeln!(text);
+    render_command_group(
+        &mut text,
+        "Diagnostics and storage",
+        &["journals", "logtail", "logparse", "logstat", "logschema", "diskspace", "dbverify", "dbschema", "lockstat", "storage", "upgrades"],
+    );
+    let _ = writeln!(text);
+    render_command_group(
+        &mut text,
+        "Log and cache control",
+        &["logappend", "logrotate", "cachepurge"],
+    );
+    let _ = writeln!(text);
+    render_command_group(
+        &mut text,
+        "Identity and account data",
+        &["renameclient", "renameuser", "jobspec", "license"],
+    );
+    let _ = writeln!(text);
+    render_command_group(
+        &mut text,
+        "Directory services",
+        &["ldap", "ldaps", "ldapsync"],
+    );
     let _ = writeln!(text);
     render_command_group(
         &mut text,
@@ -3904,7 +4138,11 @@ fn administration_help() -> String {
     );
     let _ = writeln!(
         text,
-        "  Parallel, multifile and compressed checkpoint options, checkpoint prefixes, LDAP administration, license handling, obliterate, renameclient/renameuser, failover/failback, topology/upgrades, storage conversion, extension/bgtask/cachepurge, ping/heartbeat, diskspace/dbschema/dbverify, log rotation/parsing/append tools and server-side resource monitoring are not implemented."
+        "  Refused with a precise reason: obliterate, extension installation or listing, failover and failback, and LDAP write/synchronization jobs. These commands report why they cannot act and change nothing."
+    );
+    let _ = writeln!(
+        text,
+        "  Still outside this build: license enforcement, storage conversion, parallel or compressed checkpoint options, server-side resource monitoring and direct LDAP administration writes. `zip` and `unzip` are refused by the client before a session opens."
     );
     let _ = writeln!(
         text,
@@ -4936,6 +5174,12 @@ mod tests {
             "istat", "cstat", "interchanges", "integrated", "list", "graph",
             "login", "login2", "logout", "passwd", "mfa", "streamlog",
             "streamspec", "labelsync", "flush", "broker",
+            "journals", "logtail", "logparse", "logstat", "logschema",
+            "logappend", "logrotate", "diskspace", "dbverify", "dbschema",
+            "lockstat", "storage", "upgrades", "ping", "heartbeat", "topology",
+            "bgtask", "cachepurge", "renameclient", "renameuser", "jobspec",
+            "license", "obliterate", "extension", "ldap", "ldaps", "ldapsync",
+            "failover", "failback",
         ] {
             assert_eq!(
                 command_func(topic).is_some(),
@@ -5005,7 +5249,11 @@ mod tests {
             "admin", "checkpoint", "journal", "gcblobs", "verifyblobs",
             "verifymeta", "typemaphistory", "sysinfo", "quota", "dbstat",
             "monitor", "property", "typemap", "unload", "reload", "verify",
-            "pull", "push",
+            "pull", "push", "journals", "logtail", "logstat", "logschema",
+            "diskspace", "dbverify", "dbschema", "lockstat", "storage",
+            "upgrades", "ping", "heartbeat", "topology", "bgtask", "cachepurge",
+            "renameclient", "renameuser", "jobspec", "license", "ldap", "ldaps",
+            "ldapsync",
         ] {
             assert!(text.contains(supported), "administration omits {supported}: {text}");
         }

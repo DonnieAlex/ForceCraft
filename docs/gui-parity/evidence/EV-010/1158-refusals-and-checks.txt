@@ -1,0 +1,33 @@
+Explicit refusals, permission checks and checks summary
+
+$ fcc -p 127.0.0.1:17910 -u alice failover
+failover is not supported: this server is single-node and has no standby, promotion or failover-group state machine. Replica mode serves reads only and never promotes. Nothing was changed.
+
+$ fcc -p 127.0.0.1:17910 -u alice failback
+failback is not supported: this server is single-node and has no demotion or return-to-primary workflow. Nothing was changed.
+
+$ fcc zip   # client-side refusal, no session opens
+fcc: zip is not supported: no repository package format or offline transport exists, so no archive can be produced; a future implementation needs a versioned manifest (format version, repository name, refs with object ids, default branch, object count, byte count and a SHA-256 digest over a pack), a pack writer and reader, object-closure verification, conflict rules that accept only an empty target or a fast-forward, an archive layout confirmed by a round-trip compatibility test, and a contract that excludes credentials, absolute server paths, configuration and hooks; no package file was created; supported commands: repo, repos, graph
+
+$ fcc unzip   # client-side refusal, no session opens
+fcc: unzip is not supported: no repository package format, manifest reader or offline transport exists, so an archive cannot be verified or installed; a future implementation needs a versioned manifest (format version, repository name, refs with object ids, default branch, object count, byte count and a SHA-256 digest over a pack), a pack writer and reader, object-closure verification, conflict rules that accept only an empty target or a fast-forward, an archive layout confirmed by a round-trip compatibility test, and a contract that excludes credentials, absolute server paths, configuration and hooks; no local target was created or changed; supported commands: repo, repos, graph
+
+$ fcc -p 127.0.0.1:17910 -u bob -c bob-ws ping
+You don't have permission for this operation.
+
+$ fcc -p 127.0.0.1:17910 -u bob -c bob-ws logappend nope
+You don't have permission for this operation.
+
+Targeted checks:
+  CARGO_TARGET_DIR=... cargo test -p forcecraft --bin forcecraft
+    403 passed, 0 failed (includes 7 new admin_surface_tests)
+  CARGO_TARGET_DIR=... cargo check -p forcecraft
+    clean
+  ./scripts/check-original-prose.sh
+    ok
+  git diff --check
+    clean
+
+The new tests cover every read-only diagnostic, each refusal, the admin
+permission gate, renameclient/renameuser success and refusal paths, the
+jobspec round-trip, logappend/logrotate and cachepurge.

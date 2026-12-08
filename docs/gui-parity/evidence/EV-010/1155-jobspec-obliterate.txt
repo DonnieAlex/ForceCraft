@@ -1,0 +1,33 @@
+jobspec template read/write and the obliterate refusal
+
+$ fcc -p 127.0.0.1:17910 -u alice jobspec
+Job:	new
+
+Status:	open
+
+Description:
+	<describe the work>
+
+
+$ printf 'Job:...Description: <review the change>' | fcc -p 127.0.0.1:17910 -u alice jobspec -i
+Job template saved.
+
+$ fcc -p 127.0.0.1:17910 -u alice jobspec
+Job:	new
+
+Status:	open
+
+Description:
+	<review the change>
+
+
+$ fcc -p 127.0.0.1:17910 -u alice obliterate -y //depot/x
+obliterate is not supported: this server keeps immutable revisions in a CAS store and has no single transaction that could purge one path's revisions, change references, labels, shelves and blobs together. Nothing was changed.
+
+Audit lines for the template save and the refused purge:
+{"args":"workbench ws1","client":"alessio.donazza_almalinux-pc_O3DEMayaTools_5883","func":"user-renameclient","ip":"127.0.0.1","result":"state-changed","time":1796770353,"user":"alice"}
+{"args":"ws1 ws2","client":"alessio.donazza_almalinux-pc_O3DEMayaTools_5883","func":"user-renameclient","ip":"127.0.0.1","result":"no-state-change","time":1796770353,"user":"alice"}
+{"args":"ws1 elsewhere","client":"alessio.donazza_almalinux-pc_O3DEMayaTools_5883","func":"user-renameclient","ip":"127.0.0.1","result":"no-state-change","time":1796770353,"user":"bob"}
+{"args":"-i","client":"ws1","func":"user-jobspec","ip":"127.0.0.1","result":"no-state-change","time":1796770357,"user":"alice"}
+{"args":"","client":"ws1","func":"dm-UpdateJobTemplate","ip":"127.0.0.1","result":"state-changed","time":1796770357,"user":"alice"}
+{"args":"-y //depot/x","client":"ws1","func":"obliterate","ip":"127.0.0.1","result":"no-state-change","time":1796770357,"user":"alice"}

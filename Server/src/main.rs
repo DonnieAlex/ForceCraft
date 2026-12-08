@@ -6394,6 +6394,16 @@ impl ContentCache {
         self.compact_order();
     }
 
+    /// Drop every cached body and report how many entries were removed. The
+    /// contents remain in the CAS store; only the in-memory read cache is lost.
+    fn clear(&mut self) -> usize {
+        let removed = self.map.len();
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+        removed
+    }
+
     /// Order entries only exist to find the least-recently-used key; reads add
     /// duplicates, so periodically rebuild from the live map.
     fn compact_order(&mut self) {
@@ -9358,6 +9368,379 @@ fn sysinfo_lines(
         format!("State: files={files} changes={changes} clients={clients} users={users}"),
         format!("Admission: {admission}"),
     ]
+}
+
+/// Operator-facing log paths. The server exposes only the path it was started
+/// with; a command never accepts an arbitrary filesystem path.
+fn server_log_path() -> Option<String> {
+    std::env::var("P4LOG")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn audit_log_path() -> Option<String> {
+    std::env::var("FORCECRAFT_AUDIT_LOG")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Read the last `want` lines of a bounded tail window. The full file is never
+/// loaded, so a large log cannot turn a read-only command into a memory spike.
+fn tail_file_lines(path: &str, want: usize) -> std::io::Result<(Vec<String>, bool)> {
+    const WINDOW: u64 = 256 * 1024;
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let take = len.min(WINDOW);
+    file.seek(SeekFrom::Start(len.saturating_sub(take)))?;
+    let mut buffer = vec![0u8; take as usize];
+    file.read_exact(&mut buffer)?;
+    let text = String::from_utf8_lossy(&buffer);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if take < len && !lines.is_empty() {
+        // The window starts mid-line; drop the fragment.
+        lines.remove(0);
+    }
+    let truncated = take < len;
+    let skip = lines.len().saturating_sub(want);
+    Ok((
+        lines.into_iter().skip(skip).map(str::to_string).collect(),
+        truncated,
+    ))
+}
+
+/// Count newlines in a bounded prefix. A larger file reports an unknown count
+/// instead of scanning it in full.
+fn count_file_lines(path: &str) -> std::io::Result<Option<usize>> {
+    const WINDOW: u64 = 8 * 1024 * 1024;
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let take = len.min(WINDOW);
+    let mut buffer = vec![0u8; take as usize];
+    file.read_exact(&mut buffer)?;
+    let count = buffer.iter().filter(|byte| **byte == b'\n').count();
+    Ok(if take < len { None } else { Some(count) })
+}
+
+/// Recursive directory usage with a hard entry cap. A truncated result is
+/// reported instead of walking a multi-million blob tree on a request thread.
+fn bounded_dir_usage(path: &Path, max_entries: u64) -> (u64, u64, bool) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if files >= max_entries {
+                return (files, bytes, true);
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                stack.push(entry.path());
+            } else if metadata.is_file() || metadata.file_type().is_symlink() {
+                files += 1;
+                bytes = bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    (files, bytes, false)
+}
+
+#[cfg(unix)]
+fn filesystem_space(path: &str) -> Option<(u64, u64, u64)> {
+    let Ok(raw) = std::ffi::CString::new(path) else {
+        return None;
+    };
+    // SAFETY: `statvfs` writes the whole struct on success; the path is a valid
+    // NUL-terminated string and the pointer is valid for this call.
+    unsafe {
+        let mut info: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(raw.as_ptr(), &mut info) != 0 {
+            return None;
+        }
+        let unit = if info.f_frsize > 0 { info.f_frsize } else { info.f_bsize } as u64;
+        Some((
+            (info.f_blocks as u64).saturating_mul(unit),
+            (info.f_bfree as u64).saturating_mul(unit),
+            (info.f_bavail as u64).saturating_mul(unit),
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+fn filesystem_space(_path: &str) -> Option<(u64, u64, u64)> {
+    None
+}
+
+fn mtime_text(path: &Path) -> String {
+    path.metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| fmt_date_time(duration.as_secs() as i64))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn file_size_text(path: &Path) -> u64 {
+    path.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+}
+
+/// Journal and checkpoint artifacts in the server root. The configured journal
+/// path is included even when it lives outside the root; no other path is read.
+fn journal_entries(root: &str) -> Vec<String> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "journal"
+                || name.starts_with("journal.")
+                || name.starts_with("checkpoint.")
+            {
+                names.insert(entry.path().to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Ok(journal) = std::env::var("P4JOURNAL") {
+        if !journal.trim().is_empty() && Path::new(&journal).is_file() {
+            names.insert(journal);
+        }
+    }
+    let mut rows = Vec::new();
+    for name in names {
+        let path = Path::new(&name);
+        let size = file_size_text(path);
+        let modified = mtime_text(path);
+        rows.push(format!(
+            "Journal artifact {}: {} bytes, modified {}.",
+            name, size, modified
+        ));
+    }
+    rows
+}
+
+/// The SQLite store's table and index shape, read through a read-only
+/// connection so listing the schema never writes WAL pages.
+fn database_schema_lines(root: &str) -> Vec<String> {
+    if !metadata::exists(root) {
+        return vec![
+            "Database schema: no metadata.db exists; this root uses the legacy JSON snapshot."
+                .to_string(),
+        ];
+    }
+    let path = metadata::db_path(root);
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(&path, flags) else {
+        return vec!["Database schema: metadata.db could not be opened read-only.".to_string()];
+    };
+    let mut rows = Vec::new();
+    let Ok(mut statement) = conn.prepare(
+        "SELECT type, name FROM sqlite_master \
+         WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' \
+         ORDER BY type, name",
+    ) else {
+        return vec!["Database schema: sqlite_master could not be read.".to_string()];
+    };
+    let Ok(entries) = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return vec!["Database schema: sqlite_master rows could not be decoded.".to_string()];
+    };
+    for entry in entries.flatten().take(64) {
+        let (kind, name) = entry;
+        if kind != "table" {
+            rows.push(format!("Database index {} exists.", name));
+            continue;
+        }
+        let mut columns = Vec::new();
+        if let Ok(mut info) = conn.prepare(&format!("PRAGMA table_info({name})")) {
+            if let Ok(fields) = info.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            }) {
+                for field in fields.flatten() {
+                    let (column, type_name, not_null, pk) = field;
+                    let mut parts = vec![column];
+                    if !type_name.is_empty() {
+                        parts.push(type_name);
+                    }
+                    if pk > 0 {
+                        parts.push("primary-key".to_string());
+                    } else if not_null != 0 {
+                        parts.push("not-null".to_string());
+                    }
+                    columns.push(parts.join(" "));
+                }
+            }
+        }
+        rows.push(format!("Database table {}: {}.", name, columns.join(", ")));
+    }
+    if rows.is_empty() {
+        rows.push("Database schema: sqlite_master reports no user tables.".to_string());
+    }
+    rows
+}
+
+fn database_quick_check(root: &str) -> Result<String, String> {
+    if !metadata::exists(root) {
+        return Err("metadata.db is missing; this root uses the legacy JSON snapshot".to_string());
+    }
+    let path = metadata::db_path(root);
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let conn = rusqlite::Connection::open_with_flags(&path, flags).map_err(|e| e.to_string())?;
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if check.eq_ignore_ascii_case("ok") {
+        Ok("quick_check ok".to_string())
+    } else {
+        Err(format!("quick_check failed: {check}"))
+    }
+}
+
+/// Describe the directory configuration without echoing the bind password.
+fn ldap_summary_lines() -> Vec<String> {
+    let env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let url = env("FORCECRAFT_LDAP_URL");
+    let any = url.is_some()
+        || env("FORCECRAFT_LDAP_BIND_DN").is_some()
+        || env("FORCECRAFT_LDAP_BASE_DN").is_some();
+    if !any {
+        return vec![
+            "LDAP: disabled (no FORCECRAFT_LDAP_URL or related variable is set).".to_string(),
+        ];
+    }
+    let mut lines = Vec::new();
+    match forcecraft::ldap::LdapConfig::from_env() {
+        Ok(Some(_)) => lines.push("LDAP: enabled and configuration parses.".to_string()),
+        Ok(None) => lines.push("LDAP: disabled.".to_string()),
+        Err(error) => lines.push(format!("LDAP: configuration error: {error}.")),
+    }
+    if let Some(url) = url {
+        lines.push(format!("LDAP URL: {url}."));
+    }
+    if let Some(base) = env("FORCECRAFT_LDAP_BASE_DN") {
+        lines.push(format!("LDAP search base: {base}."));
+    }
+    if let Some(filter) = env("FORCECRAFT_LDAP_USER_FILTER") {
+        lines.push(format!("LDAP user filter: {filter}."));
+    }
+    if let Some(attribute) = env("FORCECRAFT_LDAP_USER_ATTRIBUTE") {
+        lines.push(format!("LDAP user attribute: {attribute}."));
+    }
+    if let Some(attribute) = env("FORCECRAFT_LDAP_GROUP_ATTRIBUTE") {
+        lines.push(format!("LDAP group attribute: {attribute}."));
+    }
+    if env("FORCECRAFT_LDAP_BIND_DN").is_some() {
+        lines.push("LDAP service bind DN: configured (value not shown).".to_string());
+    }
+    if env("FORCECRAFT_LDAP_CA").is_some() {
+        lines.push("LDAP CA file: configured (path not shown).".to_string());
+    }
+    if env("FORCECRAFT_LDAP_ALLOW_PLAINTEXT").is_some() {
+        lines.push("LDAP cleartext network path: explicitly allowed.".to_string());
+    }
+    lines
+}
+
+fn default_job_template() -> String {
+    format!(
+        "{}\nJob:\tnew\n\nStatus:\topen\n\nDescription:\n\t<enter description here>\n",
+        spec_help::JOB.trim_end()
+    )
+}
+
+/// Name the first stored object that still refers to `user`. Rename refuses
+/// while any reference remains so a rename cannot leave an owner string or a
+/// protection rule pointing at an account that no longer exists.
+fn user_reference(st: &State, user: &str) -> Option<String> {
+    for (client, spec) in st.clients.iter() {
+        if spec_field(spec, "Owner").as_deref() == Some(user) {
+            return Some(format!("client {client}"));
+        }
+    }
+    for (client, archived) in st.archived_clients.iter() {
+        if archived.owner == user {
+            return Some(format!("archived client {client}"));
+        }
+    }
+    for (number, change) in st.changes.iter() {
+        if change.user == user {
+            return Some(format!("change {number}"));
+        }
+    }
+    for (name, job) in st.jobs.iter() {
+        if job.user == user {
+            return Some(format!("job {name}"));
+        }
+    }
+    for (name, fixes) in st.fixes.iter() {
+        if fixes.iter().any(|fix| fix.user == user) {
+            return Some(format!("fixes on job {name}"));
+        }
+    }
+    for (name, group) in st.groups.iter() {
+        if group.owners.iter().any(|owner| owner == user)
+            || group.users.iter().any(|member| member == user)
+        {
+            return Some(format!("group {name}"));
+        }
+    }
+    for property in st.properties.iter() {
+        if property.user == user {
+            return Some(format!("property {}", property.name));
+        }
+    }
+    for (name, label) in st.label_specs.iter() {
+        if label.owner == user {
+            return Some(format!("label {name}"));
+        }
+    }
+    for (name, branch) in st.branches.iter() {
+        if branch.owner == user {
+            return Some(format!("branch {name}"));
+        }
+    }
+    for (name, stream) in st.streams.iter() {
+        if stream.owner == user {
+            return Some(format!("stream {name}"));
+        }
+    }
+    for (name, repo) in st.repos.iter() {
+        if repo.owner == user {
+            return Some(format!("repository {name}"));
+        }
+    }
+    for (name, archived) in st.archived_labels.iter() {
+        if archived.record.owner == user {
+            return Some(format!("archived label {name}"));
+        }
+    }
+    for (name, archived) in st.archived_streams.iter() {
+        if archived.record.owner == user {
+            return Some(format!("archived stream {name}"));
+        }
+    }
+    for line in st.protects.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 5 && parts[1] == "user" && parts[2] == user {
+            return Some("protection table".to_string());
+        }
+    }
+    None
 }
 
 /// Periodic admission summary interval. `0` disables the line; the default
@@ -17577,6 +17960,1079 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
             }
 
+            "user-journals" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let rows = journal_entries(root);
+                if rows.is_empty() {
+                    send_message_line(
+                        &mut stream,
+                        "301998001",
+                        "No journal or checkpoint artifacts exist in %root%.",
+                        &[("root", root)],
+                    )?;
+                } else {
+                    for line in rows {
+                        send_message_line(
+                            &mut stream,
+                            "301998002",
+                            "%line%",
+                            &[("line", &line)],
+                        )?;
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-logtail" | "user-logparse" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let want = flag_value(&msg.args(), "-n")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(20)
+                    .clamp(1, 200);
+                let path = server_log_path().or_else(audit_log_path);
+                let Some(path) = path else {
+                    send_message_line(
+                        &mut stream,
+                        "301998003",
+                        "Log tail unavailable: no P4LOG or FORCECRAFT_AUDIT_LOG is configured. Nothing was changed.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                match tail_file_lines(&path, want) {
+                    Ok((lines, truncated)) => {
+                        send_message_line(
+                            &mut stream,
+                            "301998004",
+                            "Log %path%: showing %count% line(s)%window%.",
+                            &[
+                                ("path", &path),
+                                ("count", &lines.len().to_string()),
+                                (
+                                    "window",
+                                    if truncated { " (tail window; older data omitted)" } else { "" },
+                                ),
+                            ],
+                        )?;
+                        for line in lines {
+                            if msg.func() == Some("user-logparse") {
+                                let parsed = serde_json::from_str::<serde_json::Value>(&line);
+                                let status = if parsed.is_ok() { "json-ok" } else { "not-json" };
+                                send_message_line(
+                                    &mut stream,
+                                    "301998005",
+                                    "%status% %line%",
+                                    &[("status", status), ("line", &line)],
+                                )?;
+                            } else {
+                                send_message_line(
+                                    &mut stream,
+                                    "301998006",
+                                    "%line%",
+                                    &[("line", &line)],
+                                )?;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        send_message_line(
+                            &mut stream,
+                            "301998007",
+                            "Log tail failed for %path%: %error%. Nothing was changed.",
+                            &[("path", &path), ("error", &error.to_string())],
+                        )?;
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-logstat" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let mut rows = Vec::new();
+                for (kind, path) in [
+                    ("Server log", server_log_path()),
+                    ("Audit log", audit_log_path()),
+                ] {
+                    let Some(path) = path else {
+                        rows.push(format!("{kind}: not configured."));
+                        continue;
+                    };
+                    let file = Path::new(&path);
+                    let lines = count_file_lines(&path)
+                        .ok()
+                        .flatten()
+                        .map(|count| count.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    rows.push(format!(
+                        "{kind} {}: {} bytes, modified {}, lines {}.",
+                        path,
+                        file_size_text(file),
+                        mtime_text(file),
+                        lines
+                    ));
+                }
+                for line in rows {
+                    send_message_line(&mut stream, "301998008", "%line%", &[("line", &line)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-logschema" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                for line in [
+                    "Server log (P4LOG): free-form text emitted by the process; no structured record schema.",
+                    "Audit log (FORCECRAFT_AUDIT_LOG): one JSON object per line.",
+                    "Audit fields: time, user, client, func, ip, args, result.",
+                    "result is state-changed or no-state-change and describes tracked state, not authorization.",
+                    "Optional audit fields: seq, prev and hash when chaining is enabled; reason, depot, previousUser and previousClient on dedicated records.",
+                    "The chain anchor is the sidecar <log>.head; verification covers edits, reorders, gaps and a shortened tail.",
+                ] {
+                    send_message_line(&mut stream, "301998009", "%line%", &[("line", line)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-diskspace" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let (blob_files, blob_bytes, blob_truncated) =
+                    bounded_dir_usage(&Path::new(root).join("blobs"), 100_000);
+                let mut rows = vec![format!("Server root: {root}.")];
+                match filesystem_space(root) {
+                    Some((total, free, available)) => rows.push(format!(
+                        "Filesystem: total {total} bytes, free {free} bytes, available to this process {available} bytes."
+                    )),
+                    None => rows.push(
+                        "Filesystem capacity: unavailable on this platform or path.".to_string(),
+                    ),
+                }
+                rows.push(format!(
+                    "Metadata database: {} bytes.",
+                    file_size_text(&metadata::db_path(root))
+                ));
+                rows.push(format!(
+                    "Blob store: {blob_files} file(s), {blob_bytes} bytes{}{}.",
+                    if blob_truncated { " (partial; entry cap reached)" } else { "" },
+                    ""
+                ));
+                if let Some(path) = audit_log_path() {
+                    rows.push(format!(
+                        "Audit log {}: {} bytes.",
+                        path,
+                        file_size_text(Path::new(&path))
+                    ));
+                }
+                for line in rows {
+                    send_message_line(&mut stream, "301998010", "%line%", &[("line", &line)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-dbverify" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let size = file_size_text(&metadata::db_path(root));
+                match database_quick_check(root) {
+                    Ok(detail) => {
+                        send_message_line(
+                            &mut stream,
+                            "301998011",
+                            "Database verify: ok (%detail%); metadata.db is %size% bytes.",
+                            &[("detail", &detail), ("size", &size.to_string())],
+                        )?;
+                    }
+                    Err(error) => {
+                        send_message_line(
+                            &mut stream,
+                            "301998012",
+                            "Database verify: failed: %error%. Nothing was changed.",
+                            &[("error", &error)],
+                        )?;
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-dbschema" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                for line in database_schema_lines(root) {
+                    send_message_line(&mut stream, "301998013", "%line%", &[("line", &line)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-lockstat" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let state_text = if lockstat::enabled() {
+                    format!(
+                        "Lock instrumentation: enabled, interval {} second(s).",
+                        lockstat::interval_secs()
+                    )
+                } else {
+                    "Lock instrumentation: disabled (set FORCECRAFT_LOCK_STATS_SECS to enable)."
+                        .to_string()
+                };
+                send_message_line(&mut stream, "301998014", "%line%", &[("line", &state_text)])?;
+                send_message_line(
+                    &mut stream,
+                    "301998015",
+                    "Lock counters: %counters%",
+                    &[("counters", &lockstat::snapshot())],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-storage" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let read_form = args.is_empty()
+                    || args
+                        .iter()
+                        .all(|arg| matches!(arg.as_str(), "--list" | "-l" | "list"));
+                if !read_form {
+                    send_message_line(
+                        &mut stream,
+                        "301998016",
+                        "Storage conversion or rewrite is not supported: this server has one CAS-backed store and no conversion command. The read form is `storage` or `storage --list`. Nothing was changed.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let (blob_files, blob_bytes, blob_truncated) =
+                    bounded_dir_usage(&Path::new(root).join("blobs"), 100_000);
+                let journals = journal_entries(root).len();
+                let rows = vec![
+                    format!("Storage root: {root}."),
+                    format!(
+                        "Metadata database: {} bytes (SQLite: {}).",
+                        file_size_text(&metadata::db_path(root)),
+                        if metadata::exists(root) { "present" } else { "absent" }
+                    ),
+                    format!(
+                        "CAS blob store: {blob_files} file(s), {blob_bytes} bytes{}{}.",
+                        if blob_truncated { " (partial; entry cap reached)" } else { "" },
+                        ""
+                    ),
+                    format!("Journal and checkpoint artifacts: {journals}."),
+                    format!(
+                        "Legacy JSON snapshot: {}.",
+                        if Path::new(root).join("state.json").is_file() {
+                            "present"
+                        } else {
+                            "absent"
+                        }
+                    ),
+                ];
+                for line in rows {
+                    send_message_line(&mut stream, "301998017", "%line%", &[("line", &line)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-upgrades" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let rows = vec![
+                    format!("Server version: {SERVER_VERSION} ({SERVER_VERSION_DATE})."),
+                    format!(
+                        "SQLite metadata store: {}.",
+                        if metadata::exists(root) { "present" } else { "absent (legacy JSON)" }
+                    ),
+                    format!(
+                        "Legacy JSON snapshot: {}.",
+                        if Path::new(root).join("state.json").is_file() {
+                            "present"
+                        } else {
+                            "absent"
+                        }
+                    ),
+                    "Supported upgrade path: import a legacy state.json into metadata.db, then run `admin verifymeta`.".to_string(),
+                    "No online schema-version migration or in-place binary downgrade is exposed; use a verified checkpoint or backup to move between versions.".to_string(),
+                ];
+                for line in rows {
+                    send_message_line(&mut stream, "301998018", "%line%", &[("line", &line)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-ping" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let uptime = SERVER_START
+                    .get()
+                    .map(|started| started.elapsed().as_secs())
+                    .unwrap_or(0);
+                send_message_line(
+                    &mut stream,
+                    "301998019",
+                    "pong %version% uptime %uptime%.",
+                    &[
+                        ("version", SERVER_VERSION),
+                        ("uptime", &format_uptime(uptime)),
+                    ],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-heartbeat" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let uptime = SERVER_START
+                    .get()
+                    .map(|started| started.elapsed().as_secs())
+                    .unwrap_or(0);
+                let active = SERVER_ACTIVE
+                    .get()
+                    .map(|active| active.load(Ordering::Relaxed))
+                    .unwrap_or(0);
+                let admission = SERVER_ADMISSION
+                    .get()
+                    .map(|stats| {
+                        let (backoff_active, backoff_max) = login_backoff_window();
+                        stats.snapshot(active, backoff_active, backoff_max)
+                    })
+                    .unwrap_or_else(|| format!("active={active}"));
+                send_message_line(
+                    &mut stream,
+                    "301998020",
+                    "Heartbeat %time%: uptime %uptime%, active %active%.",
+                    &[
+                        ("time", &fmt_date_time(unix_now())),
+                        ("uptime", &format_uptime(uptime)),
+                        ("active", &active.to_string()),
+                    ],
+                )?;
+                send_message_line(&mut stream, "301998021", "Admission: %admission%", &[("admission", &admission)])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-topology" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let (files, clients) = {
+                    let st = state.read_ok();
+                    (st.files.len(), st.clients.len())
+                };
+                let rows = vec![
+                    "Topology: single node. No failover group, standby or cluster membership is configured.".to_string(),
+                    format!("Role: {}.", if replica { "read-only replica" } else { "commit server" }),
+                    format!("State: files={files} clients={clients}."),
+                    "Replication: signed snapshot and bounded metadata/lock relay only; there is no automatic promotion or failback.".to_string(),
+                ];
+                for line in rows {
+                    send_message_line(&mut stream, "301998022", "%line%", &[("line", &line)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-bgtask" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let stats = admission_stats_secs();
+                let rows = vec![
+                    "Background services known to this build:".to_string(),
+                    format!(
+                        "  persistence writer: active; coalescing commits{}.",
+                        if strict_wal_enabled() {
+                            "; strict WAL overrides it with a commit per command"
+                        } else {
+                            ""
+                        }
+                    ),
+                    "  stale upload sweeper: hourly, removes parts older than 24 hours.".to_string(),
+                    format!(
+                        "  admission summary: every {stats} second(s) when enabled."
+                    ),
+                    "  blob garbage collection: manual through `admin gcblobs`.".to_string(),
+                    "  checkpoint and journal writing: manual through the server command line and `admin`.".to_string(),
+                    "No general task scheduler or queued user task list exists; this is the complete set.".to_string(),
+                ];
+                for line in rows {
+                    send_message_line(&mut stream, "301998023", "%line%", &[("line", &line)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-cachepurge" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
+                let removed = content_cache()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clear();
+                send_message_line(
+                    &mut stream,
+                    "301998024",
+                    "Purged %count% cached content object(s); the CAS store is unchanged.",
+                    &[("count", &removed.to_string())],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-extension" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                send_message_line(
+                    &mut stream,
+                    "301998025",
+                    "extension is not supported: this server advertises protocol capability flags only and has no extension registry, install, load or list path. Nothing was changed.",
+                    &[],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-ldap" | "user-ldaps" | "user-ldapsync" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let func = msg.func().unwrap_or("");
+                let mut rows = Vec::new();
+                if func == "user-ldap" {
+                    rows = ldap_summary_lines();
+                } else if func == "user-ldaps" {
+                    let url = std::env::var("FORCECRAFT_LDAP_URL").unwrap_or_default();
+                    if url.trim().is_empty() {
+                        rows.push("LDAPS: disabled (no FORCECRAFT_LDAP_URL is set).".to_string());
+                    } else if url.starts_with("ldaps://") {
+                        rows.push("LDAPS: configured for a TLS directory.".to_string());
+                        rows.push(format!(
+                            "LDAPS CA file: {}.",
+                            if std::env::var("FORCECRAFT_LDAP_CA")
+                                .map(|value| !value.trim().is_empty())
+                                .unwrap_or(false)
+                            {
+                                "configured"
+                            } else {
+                                "missing (configuration is rejected)"
+                            }
+                        ));
+                    } else {
+                        rows.push(
+                            "LDAPS: not configured; the directory URL uses cleartext ldap://."
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    let url = std::env::var("FORCECRAFT_LDAP_URL").unwrap_or_default();
+                    if url.trim().is_empty() {
+                        rows.push(
+                            "LDAP sync: unavailable because LDAP is not configured.".to_string(),
+                        );
+                    } else {
+                        rows.push(
+                            "LDAP sync: no directory synchronization job exists in this server."
+                                .to_string(),
+                        );
+                        rows.push(
+                            "Group membership from the configured group attribute is applied additively at login; directory-side removal and nested groups are not synchronized."
+                                .to_string(),
+                        );
+                    }
+                }
+                for line in rows {
+                    send_message_line(&mut stream, "301998026", "%line%", &[("line", &line)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-renameclient" => {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .filter(|arg| !arg.starts_with('-'))
+                    .collect();
+                if args.len() != 2 {
+                    send_message_line(
+                        &mut stream,
+                        "301998027",
+                        "Usage: renameclient OLD NEW",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let (old, new) = (&args[0], &args[1]);
+                if old == new {
+                    send_message_line(
+                        &mut stream,
+                        "301998028",
+                        "The old and new client names are the same; nothing was changed.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let (allowed, exists, collision, owner) = {
+                    let st = state.read_ok();
+                    let super_user = is_super_user(&st, &user);
+                    let existing = st.clients.get(old).cloned();
+                    let owner = existing
+                        .as_deref()
+                        .and_then(|spec| spec_field(spec, "Owner"));
+                    let allowed = super_user || owner.as_deref() == Some(user.as_str());
+                    (
+                        allowed,
+                        existing.is_some(),
+                        st.clients.contains_key(new) || st.archived_clients.contains_key(new),
+                        owner,
+                    )
+                };
+                if !allowed {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if !exists {
+                    send_message_line(
+                        &mut stream,
+                        "301998029",
+                        "Client %client% doesn't exist; nothing was changed.",
+                        &[("client", old)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if collision {
+                    send_message_line(
+                        &mut stream,
+                        "301998030",
+                        "Client %client% already exists; choose another name. Nothing was changed.",
+                        &[("client", new)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let (opens, changes, haves) = {
+                    let mut st = state.write_ok();
+                    let Some(spec) = st.clients.remove(old) else {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "301998029",
+                            "Client %client% doesn't exist; nothing was changed.",
+                            &[("client", old)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    };
+                    let spec = set_spec_field(&spec, "Client", new);
+                    st.clients.insert(new.to_string(), spec);
+                    let open_keys: Vec<String> = st
+                        .opened
+                        .iter()
+                        .filter(|(_, open)| open.client == *old)
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    for key in &open_keys {
+                        if let Some(open) = st.opened.get_mut(key) {
+                            open.client = new.clone();
+                        }
+                    }
+                    let change_numbers: Vec<u32> = st
+                        .changes
+                        .iter()
+                        .filter(|(_, change)| change.client == *old)
+                        .map(|(number, _)| *number)
+                        .collect();
+                    for number in &change_numbers {
+                        if let Some(change) = st.changes.get_mut(number) {
+                            change.client = new.clone();
+                        }
+                    }
+                    let have_entries: Vec<(String, String, String)> = st
+                        .have
+                        .iter()
+                        .filter_map(|(key, local)| {
+                            let mut parts = key.splitn(2, '\u{1}');
+                            if parts.next() != Some(old) {
+                                return None;
+                            }
+                            Some((
+                                key.clone(),
+                                parts.next().unwrap_or("").to_string(),
+                                local.clone(),
+                            ))
+                        })
+                        .collect();
+                    for (key, depot, local) in &have_entries {
+                        st.have.remove(key);
+                        st.have.insert(have_key(new, depot), local.clone());
+                    }
+                    let have_rev_entries: Vec<(String, String, u32)> = st
+                        .have_rev
+                        .iter()
+                        .filter_map(|(key, rev)| {
+                            let mut parts = key.splitn(2, '\u{1}');
+                            if parts.next() != Some(old) {
+                                return None;
+                            }
+                            Some((
+                                key.clone(),
+                                parts.next().unwrap_or("").to_string(),
+                                *rev,
+                            ))
+                        })
+                        .collect();
+                    for (key, depot, rev) in &have_rev_entries {
+                        st.have_rev.remove(key);
+                        st.have_rev.insert(have_key(new, depot), *rev);
+                    }
+                    let resolve_entries: Vec<(String, ResolveRecord)> = st
+                        .resolves
+                        .iter()
+                        .filter_map(|(key, record)| {
+                            let mut parts = key.splitn(2, '\u{1}');
+                            if parts.next() != Some(old) {
+                                return None;
+                            }
+                            let mut record = record.clone();
+                            record.client = new.clone();
+                            Some((key.clone(), record))
+                        })
+                        .collect();
+                    for (key, record) in resolve_entries {
+                        let depot = record.depot.clone();
+                        st.resolves.remove(&key);
+                        st.resolves.insert(resolve_key(new, &depot), record);
+                    }
+                    let stream_keys: Vec<String> = st
+                        .streams
+                        .iter()
+                        .filter(|(_, stream)| stream.client == *old)
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    for key in &stream_keys {
+                        if let Some(stream) = st.streams.get_mut(key) {
+                            stream.client = new.clone();
+                        }
+                    }
+                    if let Some(mut archived) = st.archived_clients.remove(old) {
+                        archived.spec = set_spec_field(&archived.spec, "Client", new);
+                        st.archived_clients.insert(new.to_string(), archived);
+                    }
+                    (
+                        open_keys.len(),
+                        change_numbers.len(),
+                        have_entries.len() + have_rev_entries.len(),
+                    )
+                };
+                if let Some(owner) = owner {
+                    send_message_line(
+                        &mut stream,
+                        "301998031",
+                        "Client %old% (owner %owner%) renamed to %new%: %opens% open file(s), %changes% change(s), %haves% have record(s).",
+                        &[
+                            ("old", old),
+                            ("owner", &owner),
+                            ("new", new),
+                            ("opens", &opens.to_string()),
+                            ("changes", &changes.to_string()),
+                            ("haves", &haves.to_string()),
+                        ],
+                    )?;
+                } else {
+                    send_message_line(
+                        &mut stream,
+                        "301998032",
+                        "Client %old% renamed to %new%: %opens% open file(s), %changes% change(s), %haves% have record(s).",
+                        &[
+                            ("old", old),
+                            ("new", new),
+                            ("opens", &opens.to_string()),
+                            ("changes", &changes.to_string()),
+                            ("haves", &haves.to_string()),
+                        ],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-renameuser" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .filter(|arg| !arg.starts_with('-'))
+                    .collect();
+                if args.len() != 2 {
+                    send_message_line(
+                        &mut stream,
+                        "301998033",
+                        "Usage: renameuser OLD NEW",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let (old, new) = (&args[0], &args[1]);
+                if old == new {
+                    send_message_line(
+                        &mut stream,
+                        "301998034",
+                        "The old and new user names are the same; nothing was changed.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let (exists, collision, reference) = {
+                    let st = state.read_ok();
+                    let exists = st.users.contains_key(old)
+                        || st.user_specs.contains_key(old)
+                        || st.passwords.contains_key(old)
+                        || st.mfa.contains_key(old);
+                    let collision = st.users.contains_key(new)
+                        || st.user_specs.contains_key(new)
+                        || st.passwords.contains_key(new)
+                        || st.mfa.contains_key(new)
+                        || st.provisioned_users.contains(new);
+                    (exists, collision, user_reference(&st, old))
+                };
+                if !exists {
+                    send_message_line(
+                        &mut stream,
+                        "301998035",
+                        "User %user% doesn't exist; nothing was changed.",
+                        &[("user", old)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if collision {
+                    send_message_line(
+                        &mut stream,
+                        "301998036",
+                        "User %user% already exists; choose another name. Nothing was changed.",
+                        &[("user", new)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if let Some(reference) = reference {
+                    send_message_line(
+                        &mut stream,
+                        "301998037",
+                        "Refusing to rename user %user%: stored data still references it (%reference%). Reassign or delete those objects first; nothing was changed.",
+                        &[("user", old), ("reference", &reference)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                {
+                    let mut st = state.write_ok();
+                    if let Some(email) = st.users.remove(old) {
+                        st.users.insert(new.to_string(), email);
+                    }
+                    if let Some(mut spec) = st.user_specs.remove(old) {
+                        spec.name = new.clone();
+                        st.user_specs.insert(new.to_string(), spec);
+                    }
+                    if let Some(password) = st.passwords.remove(old) {
+                        st.passwords.insert(new.to_string(), password);
+                    }
+                    if let Some(record) = st.mfa.remove(old) {
+                        st.mfa.insert(new.to_string(), record);
+                    }
+                    if st.provisioned_users.remove(old) {
+                        st.provisioned_users.insert(new.to_string());
+                    }
+                    if let Some(ticket) = st.tickets.remove(old) {
+                        st.tickets.insert(new.to_string(), ticket);
+                    }
+                    if let Some(expiry) = st.ticket_expiry.remove(old) {
+                        st.ticket_expiry.insert(new.to_string(), expiry);
+                    }
+                    if st.bootstrap_super.as_deref() == Some(old) {
+                        st.bootstrap_super = Some(new.clone());
+                    }
+                }
+                send_message_line(
+                    &mut stream,
+                    "301998038",
+                    "User %old% renamed to %new%.",
+                    &[("old", old), ("new", new)],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-jobspec" => {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                if args.iter().any(|arg| arg == "-i") {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateJobTemplate")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0")
+                        .put("fseq", fseq.to_string())
+                        .put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                    continue;
+                }
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                if !args.is_empty() {
+                    send_message_line(
+                        &mut stream,
+                        "301998039",
+                        "Usage: jobspec [-i]",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let template = {
+                    let st = state.read_ok();
+                    st.config.get("jobspec.template").cloned()
+                }
+                .unwrap_or_else(default_job_template);
+                send_spec(&mut stream, &template)?;
+            }
+
+            "dm-UpdateJobTemplate" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
+                if let Some(data) = msg.get(b"data") {
+                    let template = String::from_utf8_lossy(data).into_owned();
+                    if template.len() > 64 * 1024 {
+                        send_message_line(
+                            &mut stream,
+                            "301998040",
+                            "Job template is too large (limit 65536 bytes); nothing was saved.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    if spec_field(&template, "Job").is_none() {
+                        send_message_line(
+                            &mut stream,
+                            "301998041",
+                            "Job template must contain a Job field; nothing was saved.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let mut st = state.write_ok();
+                    st.config
+                        .insert("jobspec.template".to_string(), template);
+                    drop(st);
+                    send_message_line(
+                        &mut stream,
+                        "301998042",
+                        "Job template saved.",
+                        &[],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-license" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                send_message_line(
+                    &mut stream,
+                    "301998043",
+                    "License: none. This build has no license model, seat count, expiry or feature entitlement; access is controlled by the protections table and server configuration.",
+                    &[],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-obliterate" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
+                // A purge would have to remove revisions, change references,
+                // labels, shelves and blobs together. The store has no such
+                // transaction, so refuse explicitly and leave every row intact.
+                audit_record(
+                    &user,
+                    &client,
+                    "obliterate",
+                    &audit_args(&msg),
+                    peer,
+                    AUDIT_NO_STATE_CHANGE,
+                );
+                send_message_line(
+                    &mut stream,
+                    "301998044",
+                    "obliterate is not supported: this server keeps immutable revisions in a CAS store and has no single transaction that could purge one path's revisions, change references, labels, shelves and blobs together. Nothing was changed.",
+                    &[],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-logappend" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
+                let message = msg
+                    .args()
+                    .iter()
+                    .filter(|arg| !String::from_utf8_lossy(arg).starts_with('-'))
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace(['\r', '\n'], " ");
+                let message: String = message.chars().take(4096).collect();
+                if message.trim().is_empty() {
+                    send_message_line(
+                        &mut stream,
+                        "301998045",
+                        "Usage: logappend MESSAGE",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let path = server_log_path().or_else(audit_log_path);
+                let Some(path) = path else {
+                    send_message_line(
+                        &mut stream,
+                        "301998046",
+                        "Log append unavailable: no P4LOG or FORCECRAFT_AUDIT_LOG is configured. Nothing was changed.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let line = format!("{} operator={} {}\n", fmt_date_time(unix_now()), user, message);
+                let written = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(line.as_bytes()));
+                match written {
+                    Ok(()) => send_message_line(
+                        &mut stream,
+                        "301998047",
+                        "Appended one line to %path%.",
+                        &[("path", &path)],
+                    )?,
+                    Err(error) => send_message_line(
+                        &mut stream,
+                        "301998048",
+                        "Log append failed for %path%: %error%. Nothing was changed.",
+                        &[("path", &path), ("error", &error.to_string())],
+                    )?,
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-logrotate" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
+                let Some(path) = audit_log_path() else {
+                    send_message_line(
+                        &mut stream,
+                        "301998049",
+                        "Log rotation is available only for a configured FORCECRAFT_AUDIT_LOG; rotating the process output log is not safe while the server holds it open. Nothing was changed.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let backups = std::env::var("FORCECRAFT_AUDIT_MAX_BACKUPS")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(4);
+                {
+                    let slot = AUDIT_LOG.get_or_init(|| Mutex::new(None));
+                    let mut guard = slot
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    *guard = None;
+                    rotate_audit_log(&path, backups);
+                }
+                send_message_line(
+                    &mut stream,
+                    "301998050",
+                    "Rotated %path% through up to %backups% backup(s).",
+                    &[("path", &path), ("backups", &backups.to_string())],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-failover" | "user-failback" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let detail = if msg.func() == Some("user-failover") {
+                    "failover is not supported: this server is single-node and has no standby, promotion or failover-group state machine. Replica mode serves reads only and never promotes. Nothing was changed."
+                } else {
+                    "failback is not supported: this server is single-node and has no demotion or return-to-primary workflow. Nothing was changed."
+                };
+                send_message_line(&mut stream, "301998051", detail, &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-zip" | "user-unzip" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let detail = if msg.func() == Some("user-zip") {
+                    "zip is not supported: the server has no repository package format or offline transport that could produce an archive. Nothing was changed."
+                } else {
+                    "unzip is not supported: the server has no package manifest reader or offline transport that could verify and install an archive. Nothing was changed."
+                };
+                send_message_line(&mut stream, "301998052", detail, &[])?;
+                send_release(&mut stream)?;
+            }
+
             "user-admin" => {
                 let args: Vec<String> = msg
                     .args()
@@ -20909,7 +22365,17 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "user-servers" | "user-repos" | "user-protects" | "user-counters"
         | "user-spec" | "user-list" | "user-review" | "user-reviews"
         | "user-logger" | "user-graph" | "user-unloaded" | "user-streamspec"
-        | "fc-dumpstate" | "fc-fetchblob" => true,
+        | "fc-dumpstate" | "fc-fetchblob"
+        | "user-journals" | "user-logtail" | "user-logstat" | "user-logschema"
+        | "user-logparse" | "user-diskspace" | "user-dbverify" | "user-dbschema"
+        | "user-lockstat" | "user-storage" | "user-upgrades" | "user-ping"
+        | "user-heartbeat" | "user-topology" | "user-bgtask" | "user-license"
+        | "user-extension" | "user-ldap" | "user-ldaps" | "user-ldapsync"
+        | "user-obliterate" | "user-failover" | "user-failback" | "user-zip"
+        | "user-unzip" => true,
+        // The template read is side-effect free; `-i` asks the server for the
+        // input form and the follow-up save is a separate mutating request.
+        "user-jobspec" => !has("-i"),
         // Spec commands are read-only without write/delete flags.
         "user-client" | "user-user" | "user-group" | "user-label" | "user-branch"
         | "user-stream" | "user-depot" | "user-server" | "user-repo" | "user-job"
@@ -43288,6 +44754,550 @@ mod launch_action_tests {
         let verify_config = resolve_server_config(&verify, &HashMap::new()).unwrap();
         run_cli_operation(&verify, &verify_config).unwrap();
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod admin_surface_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-admin-surface-{tag}-{}-{}",
+            std::process::id(),
+            random_hex(6).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn admin_state() -> Arc<RwLock<State>> {
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.protects = "super user alice * //...\n".to_string();
+            st.users.insert("alice".to_string(), "alice@example.com".to_string());
+            st.users.insert("bob".to_string(), "bob@example.com".to_string());
+        }
+        state
+    }
+
+    fn request(func: &str, user: &str, client: &str) -> Message {
+        let mut message = Message::new();
+        message
+            .put("func", func)
+            .put("user", user)
+            .put("client", client)
+            .put("cwd", "/tmp");
+        message
+    }
+
+    fn with_args(func: &str, args: &[&str]) -> Message {
+        let mut message = request(func, "alice", "wsa");
+        for arg in args {
+            message.put("", *arg);
+        }
+        message
+    }
+
+    fn update_template(data: &str) -> Message {
+        let mut message = request("dm-UpdateJobTemplate", "alice", "wsa");
+        message.put("data", data);
+        message
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn run(root: &std::path::Path, state: &Arc<RwLock<State>>, messages: &[Message]) -> Vec<Message> {
+        let root = root.to_string_lossy().into_owned();
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let cert_map: Option<Arc<ClientCertMap>> = None;
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream,
+            None,
+            None,
+            &root,
+            state,
+            &monitors,
+            1,
+            &persist,
+            false,
+            cert_map,
+            &admission,
+        )
+        .unwrap();
+        drop(persist);
+        let bytes = output.lock().unwrap().clone();
+        decode_all(&bytes)
+    }
+
+    fn text(frames: &[Message]) -> String {
+        let mut out = Vec::new();
+        for message in frames {
+            if let Some(fmt) = message.get_str("fmt0") {
+                let mut rendered = fmt.to_string();
+                for (key, value) in &message.fields {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    rendered = rendered.replace(
+                        &format!("%{}%", String::from_utf8_lossy(key)),
+                        &String::from_utf8_lossy(value),
+                    );
+                }
+                out.push(rendered);
+            } else if let Some(data) = message.get_str("data") {
+                out.push(data.to_string());
+            } else {
+                out.extend(
+                    message
+                        .fields
+                        .iter()
+                        .map(|(_, value)| String::from_utf8_lossy(value).into_owned()),
+                );
+            }
+        }
+        out.join("\n")
+    }
+
+    fn spec_output(frames: &[Message]) -> String {
+        frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OutputData"))
+            .and_then(|frame| frame.get_str("data"))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn file_record(content: &str) -> FileRecord {
+        let digest = md5_hex(content.as_bytes());
+        FileRecord {
+            head_rev: 1,
+            head_action: "add".to_string(),
+            head_type: "text".to_string(),
+            head_time: 1,
+            head_change: 1,
+            head_mod_time: 1,
+            client_file: String::new(),
+            content: content.as_bytes().to_vec(),
+            content_id: String::new(),
+            content_size: content.len() as u64,
+            content_digest: digest.clone(),
+            revisions: vec![Revision {
+                rev: 1,
+                action: "add".to_string(),
+                change: 1,
+                time: 1,
+                content: content.as_bytes().to_vec(),
+                content_id: String::new(),
+                content_size: content.len() as u64,
+                content_digest: digest,
+            }],
+            history_lazy: false,
+        }
+    }
+
+    fn client_spec(client: &str, owner: &str) -> String {
+        format!(
+            "Client:\t{client}\n\nOwner:\t{owner}\n\nRoot:\t/ws/{client}\n\nView:\n\t//depot/... //{client}/...\n"
+        )
+    }
+
+    fn persist_metadata(root: &std::path::Path, state: &Arc<RwLock<State>>) {
+        let root = root.to_string_lossy().into_owned();
+        let mut st = state.write_ok();
+        metadata::save(&root, &mut st).unwrap();
+    }
+
+    /// Log and directory configuration is process-wide, and the audit tests
+    /// already serialize every request that reads it. Holding their lock for
+    /// the whole test also keeps this module's setup from clearing a path a
+    /// concurrent audit test is still using.
+    fn env_guard() -> MutexGuard<'static, ()> {
+        super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn clear_log_env() {
+        std::env::remove_var("P4LOG");
+        std::env::remove_var("FORCECRAFT_AUDIT_LOG");
+        std::env::remove_var("FORCECRAFT_LDAP_URL");
+        reset_audit_log_for_tests();
+    }
+
+    #[test]
+    fn read_only_admin_commands_report_a_shape_and_never_mutate_state() {
+        let _env = env_guard();
+        let root = scratch("diagnostics");
+        clear_log_env();
+        std::fs::write(root.join("journal"), b"journal seed\n").unwrap();
+        let state = admin_state();
+        persist_metadata(&root, &state);
+        let before = serde_json::to_value(&*state.read_ok()).unwrap();
+
+        let cases: &[(&str, &[&str], &str)] = &[
+            ("user-journals", &[], "Journal artifact"),
+            ("user-logtail", &[], "Log tail unavailable"),
+            ("user-logparse", &[], "Log tail unavailable"),
+            ("user-logstat", &[], "Server log: not configured"),
+            ("user-logschema", &[], "Audit log (FORCECRAFT_AUDIT_LOG)"),
+            ("user-diskspace", &[], "Server root"),
+            ("user-dbverify", &[], "Database verify"),
+            ("user-dbschema", &[], "Database table"),
+            ("user-lockstat", &[], "Lock instrumentation"),
+            ("user-storage", &[], "Storage root"),
+            ("user-upgrades", &[], "Server version"),
+            ("user-ping", &[], "pong"),
+            ("user-heartbeat", &[], "Heartbeat"),
+            ("user-topology", &[], "Topology: single node"),
+            ("user-bgtask", &[], "Background services"),
+            ("user-license", &[], "License: none"),
+            ("user-extension", &[], "extension is not supported"),
+            ("user-ldap", &[], "LDAP: disabled"),
+            ("user-ldaps", &[], "LDAPS: disabled"),
+            ("user-ldapsync", &[], "LDAP sync: unavailable"),
+            ("user-obliterate", &["-y", "//depot/a.txt"], "obliterate is not supported"),
+            ("user-failover", &[], "failover is not supported"),
+            ("user-failback", &[], "failback is not supported"),
+            ("user-zip", &[], "zip is not supported"),
+            ("user-unzip", &[], "unzip is not supported"),
+        ];
+        for (func, args, expected) in cases {
+            let frames = run(&root, &state, &[with_args(func, args)]);
+            let rendered = text(&frames);
+            assert!(
+                rendered.contains(expected),
+                "{func} output did not contain {expected:?}: {rendered}"
+            );
+        }
+
+        let after = serde_json::to_value(&*state.read_ok()).unwrap();
+        assert_eq!(before, after, "read-only commands changed tracked state");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_only_admin_commands_require_an_administrator() {
+        let _env = env_guard();
+        let root = scratch("perm");
+        clear_log_env();
+        let state = admin_state();
+        for func in ["user-ping", "user-diskspace", "user-ldap", "user-failover"] {
+            let frames = run(&root, &state, &[request(func, "bob", "wsb")]);
+            assert!(
+                text(&frames).contains("You don't have permission"),
+                "{func} was not denied for bob: {}",
+                text(&frames)
+            );
+        }
+        assert_eq!(state.read_ok().clients.len(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renameclient_moves_client_scoped_records() {
+        let _env = env_guard();
+        let root = scratch("rename-client");
+        clear_log_env();
+        let state = admin_state();
+        {
+            let mut st = state.write_ok();
+            st.clients.insert("ws1".to_string(), client_spec("ws1", "alice"));
+            st.clients.insert("ws2".to_string(), client_spec("ws2", "bob"));
+            st.files.insert("//depot/a.txt".to_string(), file_record("one"));
+            st.opened.insert(
+                "ws1|//depot/a.txt".to_string(),
+                OpenedFile {
+                    depot_file: "//depot/a.txt".to_string(),
+                    action: "edit".to_string(),
+                    local_file: "/ws/ws1/a.txt".to_string(),
+                    change: 7,
+                    locked: false,
+                    client: "ws1".to_string(),
+                    file_type: "text".to_string(),
+                },
+            );
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "ws1".to_string(),
+                    time: 1,
+                    description: "work".to_string(),
+                    files: vec!["//depot/a.txt".to_string()],
+                    status: "pending".to_string(),
+                    shelved: Vec::new(),
+                    unsubmitted: false,
+                    global: false,
+                },
+            );
+            st.have
+                .insert(have_key("ws1", "//depot/a.txt"), "/ws/ws1/a.txt".to_string());
+            st.have_rev
+                .insert(have_key("ws1", "//depot/a.txt"), 1);
+        }
+
+        let frames = run(&root, &state, &[with_args("user-renameclient", &["ws1", "ws9"])]);
+        let rendered = text(&frames);
+        assert!(rendered.contains("renamed to ws9"), "{rendered}");
+
+        let st = state.read_ok();
+        assert!(st.clients.contains_key("ws9"));
+        assert!(!st.clients.contains_key("ws1"));
+        assert!(spec_field(&st.clients["ws9"], "Client").as_deref() == Some("ws9"));
+        assert_eq!(st.opened["ws1|//depot/a.txt"].client, "ws9");
+        assert_eq!(st.changes[&7].client, "ws9");
+        assert!(st.have.contains_key(&have_key("ws9", "//depot/a.txt")));
+        assert!(!st.have.contains_key(&have_key("ws1", "//depot/a.txt")));
+        assert!(st.have_rev.contains_key(&have_key("ws9", "//depot/a.txt")));
+        drop(st);
+
+        let frames = run(&root, &state, &[with_args("user-renameclient", &["ws9", "ws2"])]);
+        assert!(text(&frames).contains("already exists"), "{}", text(&frames));
+        let st = state.read_ok();
+        assert!(st.clients.contains_key("ws9"));
+        assert!(st.clients.contains_key("ws2"));
+        drop(st);
+
+        let mut foreign = with_args("user-renameclient", &["ws9", "ws8"]);
+        foreign.put("user", "bob");
+        foreign.put("client", "wsb");
+        let frames = run(&root, &state, &[foreign]);
+        // bob is not the owner of ws9 and is not super.
+        assert!(
+            text(&frames).contains("You don't have permission"),
+            "{}",
+            text(&frames)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renameuser_renames_only_unreferenced_account_records() {
+        let _env = env_guard();
+        let root = scratch("rename-user");
+        clear_log_env();
+        let state = admin_state();
+        {
+            let mut st = state.write_ok();
+            st.users.insert("carol".to_string(), "carol@example.com".to_string());
+            st.user_specs.insert(
+                "carol".to_string(),
+                UserRecord {
+                    name: "carol".to_string(),
+                    email: "carol@example.com".to_string(),
+                    full_name: "Carol".to_string(),
+                    update: 1,
+                    access: 1,
+                },
+            );
+            st.passwords.insert("carol".to_string(), "hash".to_string());
+        }
+
+        let frames = run(&root, &state, &[with_args("user-renameuser", &["carol", "dana"])]);
+        assert!(text(&frames).contains("renamed to dana"), "{}", text(&frames));
+        let st = state.read_ok();
+        assert!(st.users.contains_key("dana"));
+        assert!(!st.users.contains_key("carol"));
+        assert_eq!(st.user_specs["dana"].name, "dana");
+        assert!(st.passwords.contains_key("dana"));
+        drop(st);
+
+        let frames = run(&root, &state, &[with_args("user-renameuser", &["dana", "alice"])]);
+        assert!(text(&frames).contains("already exists"), "{}", text(&frames));
+
+        {
+            let mut st = state.write_ok();
+            st.jobs.insert(
+                "job000001".to_string(),
+                JobRecord {
+                    name: "job000001".to_string(),
+                    status: "open".to_string(),
+                    user: "dana".to_string(),
+                    time: 1,
+                    description: String::new(),
+                },
+            );
+        }
+        let frames = run(&root, &state, &[with_args("user-renameuser", &["dana", "erin"])]);
+        assert!(
+            text(&frames).contains("still references"),
+            "{}",
+            text(&frames)
+        );
+        let st = state.read_ok();
+        assert!(st.users.contains_key("dana"));
+        assert!(!st.users.contains_key("erin"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jobspec_round_trips_a_super_user_template() {
+        let _env = env_guard();
+        let root = scratch("jobspec");
+        clear_log_env();
+        let state = admin_state();
+
+        let frames = run(&root, &state, &[with_args("user-jobspec", &[])]);
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Job:"), "{spec}");
+        assert!(spec.contains("Description:"), "{spec}");
+
+        let template = format!(
+            "{}\nJob:\tnew\n\nStatus:\topen\n\nDescription:\n\t<describe the work>\n",
+            spec_help::JOB.trim_end()
+        );
+        let frames = run(&root, &state, &[update_template(&template)]);
+        assert!(text(&frames).contains("Job template saved"), "{}", text(&frames));
+        assert_eq!(state.read_ok().config["jobspec.template"], template);
+
+        let frames = run(&root, &state, &[with_args("user-jobspec", &[])]);
+        assert!(spec_output(&frames).contains("<describe the work>"));
+
+        let mut denied = update_template("Job:\tnew\n");
+        denied.put("user", "bob");
+        denied.put("client", "wsb");
+        let frames = run(&root, &state, &[denied]);
+        assert!(
+            text(&frames).contains("You don't have permission"),
+            "{}",
+            text(&frames)
+        );
+        assert_ne!(state.read_ok().config["jobspec.template"], "Job:\tnew\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn logappend_and_logrotate_change_only_the_configured_logs() {
+        let _env = env_guard();
+        let root = scratch("log-control");
+        clear_log_env();
+        let server_log = root.join("server.log");
+        let audit_log = root.join("audit.log");
+        std::fs::write(&audit_log, b"seed-before-rotation\n").unwrap();
+        std::env::set_var("P4LOG", server_log.to_string_lossy().into_owned());
+        std::env::set_var(
+            "FORCECRAFT_AUDIT_LOG",
+            audit_log.to_string_lossy().into_owned(),
+        );
+        reset_audit_log_for_tests();
+        let state = admin_state();
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-logappend", &["deployment", "note"])],
+        );
+        assert!(text(&frames).contains("Appended one line"), "{}", text(&frames));
+        let written = std::fs::read_to_string(&server_log).unwrap();
+        assert!(written.contains("deployment note"), "{written}");
+
+        let frames = run(&root, &state, &[with_args("user-logrotate", &[])]);
+        assert!(text(&frames).contains("Rotated"), "{}", text(&frames));
+        let backup = std::path::PathBuf::from(format!("{}.1", audit_log.display()));
+        assert!(backup.is_file(), "audit backup missing at {}", backup.display());
+        assert!(std::fs::read_to_string(&backup)
+            .unwrap()
+            .contains("seed-before-rotation"));
+
+        let mut denied = with_args("user-logappend", &["should-not-land"]);
+        denied.put("user", "bob");
+        denied.put("client", "wsb");
+        let frames = run(&root, &state, &[denied]);
+        assert!(
+            text(&frames).contains("You don't have permission"),
+            "{}",
+            text(&frames)
+        );
+        assert!(!std::fs::read_to_string(&server_log)
+            .unwrap()
+            .contains("should-not-land"));
+        clear_log_env();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cachepurge_is_super_only_and_empties_the_memory_cache() {
+        let _env = env_guard();
+        let root = scratch("cachepurge");
+        clear_log_env();
+        let state = admin_state();
+        {
+            let mut cache = content_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            cache.clear();
+            cache.put("blob-id", b"cached body");
+        }
+        let frames = run(&root, &state, &[with_args("user-cachepurge", &[])]);
+        assert!(text(&frames).contains("Purged"), "{}", text(&frames));
+        assert_eq!(
+            content_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .map
+                .len(),
+            0
+        );
+
+        let frames = run(&root, &state, &[request("user-cachepurge", "bob", "wsb")]);
+        assert!(
+            text(&frames).contains("You don't have permission"),
+            "{}",
+            text(&frames)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,0 +1,16 @@
+renameuser: success, collision and reference refusal
+
+A fresh account gina is created:
+  User gina saved.
+
+$ fcc -p 127.0.0.1:17910 -u alice renameuser gina helen
+User gina renamed to helen.
+
+$ fcc -p 127.0.0.1:17910 -u alice renameuser helen alice   # target exists
+User alice already exists; choose another name. Nothing was changed.
+
+An account erin is still named by job j1:
+$ fcc -p 127.0.0.1:17910 -u alice renameuser erin iris
+Refusing to rename user erin: stored data still references it (job j1). Reassign or delete those objects first; nothing was changed.
+
+The reference check names the first object and leaves every account unchanged.
