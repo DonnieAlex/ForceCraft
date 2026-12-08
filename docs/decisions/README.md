@@ -17,3 +17,7 @@ unimplemented.
 - [0004 — Private repository, per-release corresponding source](0004-source-distribution.md)
   — the repository stays private; every release attaches the source archive
   from the released commit, and the pair is retained or withdrawn together.
+- [0005 — The website stays local; publish from a separate site repository later](0005-website-publication.md)
+  — no site or Pages workflow on `master`; dark-forge is the future design,
+  Dossier is parked, and publication waits for a separate public site
+  repository and the copy-audit gate.
