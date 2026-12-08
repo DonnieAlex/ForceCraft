@@ -1,0 +1,60 @@
+# Decision: keep the current state lock
+
+Issue #477 asked for a measured decision, not a speculative rewrite. The
+measurement is in records 939-946.
+
+## What the data shows
+
+- Read-only persistent sessions never block on the shared lock at 1, 64 or 256
+  sessions. The 64-session row reaches 242,551 commands/s at p99 0.206 ms and
+  the 256-session row stays at p99 0.581 ms. There is no shared-lock saturation
+  to remove.
+- A realistic mixed load (25 percent writes) reaches 52,798 commands/s at p99
+  3.4 ms with 64 sessions and 16,018 commands/s at p99 27.4 ms with 256
+  sessions. All commands succeed. The 256-session command time is well inside
+  the roadmap's 250 ms p95 target.
+- The all-write storm is the only shape that saturates. Throughput is 11,404
+  commands/s at 64 sessions, 8,497 at 128 and 4,800 at 256. p99 rises from
+  10.1 ms to 32.2 ms to 138.0 ms, the write queue reaches 252 and the write
+  guard is held for 0.85 of one core. The server still uses only about 2.5 of
+  32 cores, so the limit is the exclusive gate, not CPU.
+
+## Why striping is not the bounded change
+
+`State` is one aggregate, not a set of independent rows. A single `user-add`
+reads `files`, `opened` and `typemap` under short write guards and then inserts
+an open record; submit, move, integrate, resolve and lock recovery span the
+same maps. A per-map or per-row lock would have to preserve those cross-map
+checks and the consistent snapshot taken by the persistence writer and the
+group-commit path. The codebase has about 220 write-guard and 315 read-guard
+call sites, and the measured guard itself is only 0.035 ms on average.
+
+That is a schema-and-ownership redesign, not a bounded lock swap. Splitting
+the lock without that design would trade a measured queue for unmeasured
+consistency risk.
+
+## Decision
+
+Keep `Arc<RwLock<State>>`.
+
+The roadmap statement "further striped/row locking only if a persistent-session
+harness shows server saturation" is now answered: saturation exists only for an
+all-write storm above 128 sessions, and it does not justify an unbounded rewrite
+of the state model. The current lock is correct for the measured read-mostly
+and 25-percent-write workloads.
+
+## If an all-write target appears
+
+Revisit only after a bounded first step:
+
+1. Coalesce the five or six short write-guard acquisitions in `user-add` into
+   one guard and re-measure. This is local to one handler and reduces queueing
+   without changing the state shape.
+2. If that still misses the target, open a design issue for per-map ownership,
+   with a prototype and a consistency argument for `save_state` and the
+   group-commit writer.
+3. Treat this measurement as the baseline: all-write persistent sessions above
+   128, p99 command time above 30 ms, write-lock hold above 0.7 of one core or
+   a write queue near the session count.
+
+No striping code is included in this change.

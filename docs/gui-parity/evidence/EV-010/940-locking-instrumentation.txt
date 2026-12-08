@@ -1,0 +1,74 @@
+# Lock instrumentation and build
+
+Issue #477. The measured build is commit
+`304541bd77434c4189dd192ac9a88b3849955c9e` on `issue/477-locking-eval`.
+
+## Instrumented path
+
+`Server/src/main.rs` now returns `StateReadGuard` and `StateWriteGuard` from the
+`LockExt` helpers. Each wrapper dereferences to the original guard and records
+the hold duration on drop when statistics are enabled.
+
+`Server/src/lockstat.rs` owns the counters. A blocked acquisition increments
+the matching waiter counter before entering `read()`/`write()`, records the
+elapsed wait after the guard is acquired and decrements the waiter counter. An
+uncontended acquisition uses `try_read`/`try_write` and records only the total.
+
+The printed line has these fields:
+
+```
+read        total, blocked, wait_ms, wait_max_ms, queue, queue_max,
+            held_ms, held_max_ms
+write       total, blocked, wait_ms, wait_max_ms, queue, queue_max,
+            held_ms, held_max_ms
+```
+
+`wait_ms` and `held_ms` are sums across threads. A blocked acquisition is one
+that hit `WouldBlock` on the first attempt; a fast acquisition is not counted
+as waiting even if another thread held the lock at an unrelated moment.
+
+## Default behavior
+
+With `FORCECRAFT_LOCK_STATS_SECS` unset:
+
+- `lockstat::enabled()` is a cached boolean and returns false;
+- the original blocking `read()`/`write()` path runs;
+- the guard wrapper carries `held_since: None` and the drop path does nothing;
+- no snapshot thread starts.
+
+Setting the variable to a positive integer enables the counters and starts a
+printer in `run_server`.
+
+## Build and test
+
+```
+cargo build --release -p forcecraft -p forcecraft-client
+cargo test -p forcecraft
+```
+
+Release build completed in 1m 06s for the server and 1m 12s for the combined
+first build. `cargo test -p forcecraft` at the measured commit:
+
+```
+test result: ok. 210 passed; 0 failed
+test result: ok. 373 passed; 0 failed
+test result: ok. 3 passed; 0 failed (tests/replication_forward.rs)
+```
+
+All other test binaries reported zero failures. The full gate is for the
+integration round; this record covers the issue's targeted check.
+
+## Harness flag
+
+`fccload` gained `--persistent` and `--write-every N`:
+
+- `--persistent` keeps one connection and runs `--iterations` commands on it;
+- `--write-every N` replaces every Nth iteration with `user-add` on a distinct
+  `storm-<session>-<iteration>.txt`;
+- without either flag the existing one-command-per-connection behavior is
+  unchanged.
+
+The persistent path answers `client-CheckFile` by reporting whether the local
+file exists, because `user-add` emits that frame after the open record. It also
+answers `flush1` and ignores output frames. It never sends `release2`; the
+connection closes when the thread returns after the final iteration.
