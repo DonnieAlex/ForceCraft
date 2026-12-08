@@ -1,0 +1,28 @@
+Unknown option and unsupported case mode (issue #506)
+Branch: issue/506-server-cli
+
+An unknown option is rejected during parsing, before a root is touched or a
+socket is bound.
+
+  forcecraft -r /tmp/opencode/fc-506/unknown-root \
+             -p 127.0.0.1:18261 --bogus
+  rc=2
+  forcecraft: unknown option '--bogus'
+  forcecraft: try 'forcecraft --help' for the supported options
+
+The root /tmp/opencode/fc-506/unknown-root did not exist afterwards. A separate
+listener bound to 127.0.0.1:18261 immediately after the command, so the failed
+run left the port free.
+
+Case-insensitive mode is not implemented. Rather than accepting and ignoring
+`-C1`, the server refuses it explicitly:
+
+  forcecraft -C1
+  rc=2
+  forcecraft: -C1 requests case-insensitive name handling; that mode is not implemented
+  forcecraft: try 'forcecraft --help' for the supported options
+
+Integration test `unknown_option_exits_nonzero_before_creating_a_root_or_binding`
+checks the non-zero exit, the absent root and the free port. Unit tests
+`unknown_options_and_stray_values_are_rejected` and
+`case_insensitive_mode_is_explicitly_rejected` cover the parser paths.

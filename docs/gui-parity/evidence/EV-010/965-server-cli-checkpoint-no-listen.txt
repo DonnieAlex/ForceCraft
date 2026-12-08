@@ -1,0 +1,25 @@
+Checkpoint mode does not listen (issue #506)
+Branch: issue/506-server-cli
+
+The integration test holds a TCP listener on the requested port and then asks
+the binary for a checkpoint on that same port:
+
+  let held = TcpListener::bind(("127.0.0.1", port));
+  forcecraft -r ROOT -J custom.journal -p 127.0.0.1:PORT -jc
+
+The command exits 0 and writes the checkpoint and journal. If checkpoint mode
+had tried to bind the requested address, the held listener would have made the
+run fail. The held socket remains the only listener on that port for the whole
+test.
+
+The same test also sets FORCECRAFT_ROOT to a second directory and confirms that
+the explicit root receives checkpoint.1.db while the environment root is never
+created.
+
+Integration run:
+
+  cargo test -p forcecraft --test server_cli
+  running 5 tests
+  result: ok. 5 passed; 0 failed
+
+Included: `checkpoint_uses_the_explicit_root_and_journal_and_never_listens`.

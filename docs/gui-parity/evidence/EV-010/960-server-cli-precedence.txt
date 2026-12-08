@@ -1,0 +1,30 @@
+Option and environment precedence (issue #506)
+Branch: issue/506-server-cli
+
+The resolution order is explicit option, then environment, then built-in
+default. The server resolves all values before it applies them, so a malformed
+environment value fails with a clear message instead of being overwritten by
+the CLI halfway through startup.
+
+Unit case: FORCECRAFT_ROOT=/env/root, FORCECRAFT_BIND=10.0.0.5,
+FORCECRAFT_PORT=1777, P4JOURNAL=/env/journal, P4LOG=/env/log and
+FORCECRAFT_AUDIT_LOG=/env/audit.
+
+  forcecraft -r /cli/root -p 127.0.0.1:1888 -L /cli/log -J /cli/journal \
+             -A /cli/audit
+
+Resolved: root /cli/root, bind 127.0.0.1, port 1888, log /cli/log,
+journal /cli/journal, audit /cli/audit. Without the options the same
+environment resolves to /env/root, bind 10.0.0.5, port 1777,
+journal /env/journal, log /env/log and audit /env/audit.
+
+Live case:
+
+  FORCECRAFT_ROOT=/tmp/opencode/fc-506/env-root \
+    forcecraft -r /tmp/opencode/fc-506/root -jc
+
+Result: /tmp/opencode/fc-506/root/checkpoint.3.db exists and the environment
+root has no checkpoint. The explicit root won.
+
+The test module `explicit_options_override_environment_and_environment_overrides_defaults`
+covers both halves of this rule.

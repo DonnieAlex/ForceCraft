@@ -1,0 +1,40 @@
+Server command-line summary and limits (issue #506)
+Branch: issue/506-server-cli
+
+Help and version keep their early-exit behavior. `--help` lists the supported
+subset and `--version` prints the package version and build tag. Both work
+without a root, a log file or a listener.
+
+Implemented server options:
+
+  -r ROOT, -p PORT or HOST:PORT, -L FILE, -J FILE, -A FILE, -q,
+  -d / --daemonsafe, -f, -i, -n, -v LEVEL, -N THREADS,
+  --pid-file[=FILE].
+
+Implemented state operations:
+
+  -jc [PREFIX], -jj [PREFIX], -jd FILE, -jv FILE, -z, -Z.
+
+Observations outside the test suite:
+
+  - `--daemonsafe` returned 0 in the parent, the child listened on the requested
+    port, wrote its pid file and the log, and closed the port when killed.
+  - `-i` with closed standard input exited 0 after one empty connection and
+    never bound a socket.
+  - `-q` kept the requested log at zero bytes while the listener still opened.
+  - `-n` sets maintenance mode. The request path refuses commands that are not
+    classified read-only, apart from login, logout and crypto handshakes.
+  - `-N THREADS` is validated and exported as the requested thread count. The
+    current connection model remains thread-per-connection, so the value does
+    not resize a worker pool.
+
+Deliberately rejected: `-C1` (case-insensitive names). The server reports the
+mode as unimplemented and exits 2 instead of accepting and ignoring it. A TLS
+listener written as `ssl:...` in `-p` is also refused because TLS is still
+selected through the certificate environment.
+
+Residual: journal snapshots are full JSON state snapshots, not an append-only
+record stream, so a journal restore mode is not offered. The checkpoint and
+journal tests use empty disposable roots; they prove operation and file shape,
+not recovery of a large depot. Gzip output depends on a system `gzip` binary and
+fails clearly when it is absent.

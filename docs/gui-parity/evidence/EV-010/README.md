@@ -5,8 +5,9 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 938 numbered records, contiguous 1–938, and every
-record stays named below. The earlier 1–597 records are unchanged. The batch 2
+Index status (2026-12-08): 968 numbered records, contiguous 1–968, and every
+record stays named below. The earlier 1–597 records are unchanged. Issue #506
+adds the server command-line and checkpoint records 959–968. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
@@ -2650,3 +2651,30 @@ and these documents; no server or client-core code changed.
 Residual: the per-view switching is verified through the in-process GUI model
 and the settings round-trip, not a new live server frame. Sort order remains
 per tab, and only the Jobs table has saved views.
+
+## Server command line and checkpoint modes (2026-12-08)
+
+Issue #506 replaces the permissive startup that ignored unknown arguments. The
+server parses the documented option set, resolves explicit option over
+environment over default, rejects an unknown option before touching a root or
+binding a socket, and runs checkpoint/journal modes without entering the
+listener loop. Case-insensitive mode is refused explicitly because it is not
+implemented.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`959-server-cli-parse.txt`](959-server-cli-parse.txt) | #506 | Parser coverage for the supported options, values, ports and mode flags. |
+| [`960-server-cli-precedence.txt`](960-server-cli-precedence.txt) | #506 | Explicit option beats environment; environment beats the default. |
+| [`961-server-cli-unknown-option.txt`](961-server-cli-unknown-option.txt) | #506 | Unknown option exits 2 with no root and no listener; `-C1` is rejected. |
+| [`962-server-cli-live-root-port-log.txt`](962-server-cli-live-root-port-log.txt) | #506 | Live `-r`, `-p`, `-L`, `-J`, pid file and quiet startup. |
+| [`963-server-cli-journal-option.txt`](963-server-cli-journal-option.txt) | #506 | `-J` selects the active journal and the rotated generation. |
+| [`964-server-cli-checkpoint.txt`](964-server-cli-checkpoint.txt) | #506 | `-jc` writes a SQLite checkpoint, manifests and a truncated journal. |
+| [`965-server-cli-checkpoint-no-listen.txt`](965-server-cli-checkpoint-no-listen.txt) | #506 | A held port proves checkpoint mode never binds. |
+| [`966-server-cli-journal-rotate.txt`](966-server-cli-journal-rotate.txt) | #506 | `-jj` writes numbered journal generations and truncates the active file. |
+| [`967-server-cli-dump-verify-gzip.txt`](967-server-cli-dump-verify-gzip.txt) | #506 | `-jd`, `-z`, `-Z` and `-jv` cover plain and compressed snapshots. |
+| [`968-server-cli-help-and-residual.txt`](968-server-cli-help-and-residual.txt) | #506 | Help text, daemon/inetd/maintenance behavior and the remaining limits. |
+
+Residual: journal snapshots remain full JSON state snapshots rather than an
+append-only record stream, so no journal restore mode is offered. Gzip output
+uses the system `gzip` command. The live runs used empty disposable roots; a
+large-root recovery drill is not part of this record.
