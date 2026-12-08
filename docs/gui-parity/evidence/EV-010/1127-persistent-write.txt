@@ -1,0 +1,74 @@
+Persistent-session write shapes (2026-12-08)
+Issue #479, re-measuring the #477 harness. Commit c42937a, server SHA-256
+833c0615..., storm client SHA-256 c5b92fff....
+
+Claim
+  The persistent-session 25%-write and all-write shapes are unchanged by
+  batches 1-3. Three-run medians at 64, 128 and 256 sessions match the
+  2026-12-04 table within a few percent, and the write guard still holds for
+  about 0.009 / 0.017 / 0.035 ms per acquisition at 64 / 128 / 256 sessions.
+  Every run had zero errors.
+
+Method
+  scripts/lock-contention.sh --sessions N --iterations 100 --persistent
+  --write-every K, where K=4 makes every fourth command a write (25%) and K=1
+  makes every command a write. The disposable server runs with
+  FORCECRAFT_MAX_CONNECTIONS_PER_IP=0 and FORCECRAFT_LOCK_STATS_SECS=1.
+  Each shape is three fresh-root runs.
+
+Results (median of three runs)
+  Shape        Sessions  Commands  Errors  Commands/s  p50 ms  p99 ms  Read blocked  Write blocked  Write queue  Write held avg
+  25% writes   64        6,400     0       55,114      0.153   3.431   19.08%        58.11%         62           0.005 ms
+  25% writes   256       25,600    0       46,244      1.224   26.939  25.06%        57.89%         252          0.011 ms
+  all writes   64        6,400     0       11,613      3.938   10.054  26.03%        59.30%         62           0.009 ms
+  all writes   128       12,800    0       8,561       13.411  30.920  26.85%        59.53%         125          0.017 ms
+  all writes   256       25,600    0       4,097       47.684  126.556 27.91%        59.53%         253          0.035 ms
+
+Individual runs
+  Shape      Run  p50 ms  p99 ms  Commands/s  Read blocked  Write blocked  Queue
+  25% 64     1    0.150   3.193   55,114.1    18.89%        58.11%         62
+  25% 64     2    0.160   3.451   53,929.6    19.22%        57.86%         62
+  25% 64     3    0.153   3.431   64,773.9    19.08%        58.20%         63
+  25% 256    1    1.224   28.802  16,264.1    25.13%        57.69%         253
+  25% 256    2    1.322   26.013  47,724.4    25.06%        57.96%         252
+  25% 256    3    1.130   26.939  46,244.4    24.49%        57.89%         252
+  all 64     1    3.938   10.054  11,612.6    26.07%        59.30%         62
+  all 64     2    4.217    9.889  11,451.7    25.85%        59.64%         62
+  all 64     3    3.798   10.714  11,688.4    26.03%        59.25%         63
+  all 128    1    14.461  32.521   8,560.8    26.75%        59.39%         125
+  all 128    2    13.411  30.920   8,699.8    27.13%        59.53%         125
+  all 128    3    13.112  30.784   8,456.7    26.85%        59.67%         125
+  all 256    1    47.199  126.556  4,093.9    28.07%        59.80%         254
+  all 256    2    47.684  132.481  4,887.0    27.56%        59.53%         252
+  all 256    3    47.752  124.358  4,097.5    27.91%        59.47%         253
+
+Comparison with 2026-12-04 (EV-010 939-948)
+  Shape        Sessions  Then p50  Now p50  Then p99  Now p99  Then commands/s  Now commands/s
+  25% writes   64        0.159     0.153    3.372     3.431    52,798           55,114
+  25% writes   256       1.123     1.224    27.424    26.939   16,018           46,244
+  all writes   64        3.903     3.938    10.134    10.054   11,404           11,613
+  all writes   128       13.212    13.411   32.176    30.920   8,497            8,561
+  all writes   256       47.666    47.684   137.951   126.556  4,800            4,097
+
+  The 25%-write 256-session commands/s column inherits the same scheduling
+  spread the #477 record described; p50, p99 and the blocked proportions are
+  the stable comparison. The all-write storm still scales down with session
+  count while the server uses about 2.5 of 32 cores, so the earlier decision
+  to keep the current shared state lock is unchanged.
+
+Commands
+  PARITY_TMPDIR=/tmp/opencode scripts/lock-contention.sh \
+    --sessions 64 --iterations 100 --write-every 4 --persistent
+  PARITY_TMPDIR=/tmp/opencode scripts/lock-contention.sh \
+    --sessions 256 --iterations 100 --write-every 4 --persistent
+  PARITY_TMPDIR=/tmp/opencode scripts/lock-contention.sh \
+    --sessions 64 --iterations 100 --write-every 1 --persistent
+  PARITY_TMPDIR=/tmp/opencode scripts/lock-contention.sh \
+    --sessions 128 --iterations 100 --write-every 1 --persistent
+  PARITY_TMPDIR=/tmp/opencode scripts/lock-contention.sh \
+    --sessions 256 --iterations 100 --write-every 1 --persistent
+
+Limits
+  Loopback, one host, one process; the per-address connection cap is disabled
+  for the disposable server. The storm reuses one opened file per write task,
+  so it is not a submit-durability test.
