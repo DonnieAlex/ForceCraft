@@ -1,0 +1,30 @@
+# Options that keep their existing wire path (#514)
+
+Some named options already have a handler on the server or in the client. They
+are listed in the contract as implemented and are forwarded unchanged.
+
+| Command | Option | What acts on it |
+| --- | --- | --- |
+| fstat | `-T FIELDS` | the fstat reply is filtered to the named fields |
+| fstat | `-O` | attribute fields are added to the reply |
+| submit | `-c CHANGE` | the server selects the opens assigned to the change |
+| submit | `-r` | the server reopens the submitted files after the commit |
+| submit | `-d TEXT` | the description is sent with the submit |
+| changes | `-c CLIENT` | the server filters changes by workspace |
+| changes | `-l` | the server emits the full description |
+| changes | `-m MAX` | the server truncates the list |
+| changes | `-s STATUS` | the server selects pending, shelved or submitted records |
+| changes | `-u USER` | the server filters changes by user |
+| describe | `-d` | the server includes differences |
+| describe | `-ds` | the server emits a difference summary |
+| describe | `-s` | the server omits the difference section |
+| reconcile | `-n` | the server previews proposed actions and writes nothing |
+| shelve | `-c`, `-d`, `-g` | the server targets, deletes or promotes the shelf |
+| unshelve | `-s`, `-c` | the server reads the shelf and selects the target change |
+| reshelve | `-s`, `-c` | the server copies the shelf to the target change |
+| stream | `-o`, `-i`, `-d`, `-t`, `-P` | the server reads, writes, deletes or creates the stream |
+
+The option-contract test drives each of these combinations through
+`validate_command_options` and requires success. The same test drives every
+refused option and requires an error that names the option and the missing
+field.

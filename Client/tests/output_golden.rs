@@ -8,7 +8,7 @@
 use forcecraft_client::net::{ServerAddr, TicketStoreMode};
 use forcecraft_client::output::{Format, OutputOptions};
 use forcecraft_client::protocol::{decode, encode, Message};
-use forcecraft_client::session::{Config, Session};
+use forcecraft_client::session::{Config, PrintRange, Session};
 use forcecraft_client::ui::Ui;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -102,6 +102,16 @@ fn run_case(
     format: Format,
     messages: Vec<Message>,
 ) -> (Vec<u8>, Vec<u8>, bool) {
+    run_case_range(func, args, format, messages, None)
+}
+
+fn run_case_range(
+    func: &str,
+    args: &[&str],
+    format: Format,
+    messages: Vec<Message>,
+    print_range: Option<PrintRange>,
+) -> (Vec<u8>, Vec<u8>, bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let expected = func.to_string();
@@ -141,6 +151,7 @@ fn run_case(
         ticket_store: TicketStoreMode::File,
         trust: temporary.join("trust"),
         print_output: None,
+        print_range,
         ignore_rules: forcecraft_client::utils::IgnoreRules::empty(&temporary),
     };
     let mut ui = CaptureUi {
@@ -303,6 +314,29 @@ fn print_json_keeps_the_header_and_the_payload_records() {
     assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
     assert_jsonl(&out);
     assert_golden("print.mj.jsonl", &out);
+}
+
+#[test]
+fn print_offset_and_size_window_each_body() {
+    let (out, err, error) = run_case_range(
+        "user-print",
+        &["--offset", "2", "--size", "4", "//depot/a.txt", "//depot/b.txt"],
+        Format::Human,
+        vec![
+            output(b"0123456789"),
+            // An empty text chunk separates two print bodies and rolls the
+            // window back to its starting offset.
+            output(b""),
+            output(b"abcdefghij"),
+        ],
+        Some(PrintRange {
+            offset: 2,
+            size: Some(4),
+        }),
+    );
+    assert!(!error);
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    assert_eq!(String::from_utf8_lossy(&out), "2345cdef");
 }
 
 #[test]

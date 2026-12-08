@@ -1,0 +1,28 @@
+# Help surface for the option contract (#514)
+
+Each command topic now states the options it honors and the options it refuses.
+`fcc help print` prints:
+
+    usage: fcc [global options] print [options] [arguments]
+
+    Wire command: user-print
+
+    options:
+      -q              omit the revision status line
+      -a              print every revision of the named files
+      -o FILE         write the body to FILE instead of standard output
+      -T TRAIT        print the value of one attribute instead of content
+      --offset N      start each printed body at byte N (client-side)
+      --size N        print at most N bytes of each body (client-side)
+      -A, -K, -U, -m  refused: the print reply has no field for an alternate
+       revision set, a keep-local copy, line-ending conversion
+       or different multi-file framing
+
+Topics with a detailed contract: print, fstat, sync, submit, changes, describe,
+trust, passwd, reconcile, shelve, unshelve, reshelve, stream, dirs, files and
+have. The global command list also shows the main implemented spellings so a
+reader can find the detailed topic.
+
+`help_names_each_implemented_and_refused_command_option` reads every topic and
+asserts that its implemented and refused spellings appear. `trust` is checked
+separately because it is a local utility topic.

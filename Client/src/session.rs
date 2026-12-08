@@ -228,6 +228,15 @@ fn reconcile_status_from(
     }
 }
 
+/// Byte window for `print --offset/--size`. The window applies to each printed
+/// file body independently; the status line that names the revision is not
+/// trimmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrintRange {
+    pub offset: u64,
+    pub size: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub addr: ServerAddr,
@@ -249,6 +258,8 @@ pub struct Config {
     /// Local destination for `print -o`. When set, print bodies go to this
     /// file instead of the terminal sink and may use download resume.
     pub print_output: Option<PathBuf>,
+    /// Byte window for `print --offset/--size`, applied to each file body.
+    pub print_range: Option<PrintRange>,
     /// Effective ignore rules used when the server asks the client to enumerate
     /// workspace files for add, reconcile or status.
     pub ignore_rules: crate::utils::IgnoreRules,
@@ -351,6 +362,10 @@ struct Download {
     /// later retry instead of deleting it when the connection drops.
     resumable: bool,
     keep_part: bool,
+    /// Print window state for a file-backed `print -o` body.
+    print_range: Option<PrintRange>,
+    print_skip: u64,
+    print_remaining: Option<u64>,
 }
 
 impl Drop for Download {
@@ -368,6 +383,39 @@ impl Drop for Download {
 /// status.
 fn is_warning_or_error(code: &str) -> bool {
     code.starts_with('5') || code.starts_with('8')
+}
+
+/// Select the bytes a print body contributes inside its `--offset/--size`
+/// window. The skip count is consumed across chunks; the remaining size is
+/// `None` when the caller did not name one. A fully consumed window returns
+/// `None`, which lets the caller drop the chunk without copying it.
+fn window_bytes(
+    skip: &mut u64,
+    remaining: &mut Option<u64>,
+    data: &[u8],
+) -> Option<(usize, usize)> {
+    let mut start = 0usize;
+    if *skip > 0 {
+        let dropped = (*skip).min(data.len() as u64) as usize;
+        *skip -= dropped as u64;
+        start = dropped;
+        if start == data.len() {
+            return None;
+        }
+    }
+    let mut end = data.len();
+    if let Some(left) = *remaining {
+        if left == 0 {
+            return None;
+        }
+        let take = left.min((end - start) as u64) as usize;
+        end = start + take;
+        *remaining = Some(left - take as u64);
+        if end == start {
+            return None;
+        }
+    }
+    Some((start, end))
 }
 
 pub struct Session<'a> {
@@ -401,6 +449,10 @@ pub struct Session<'a> {
     /// Append-only sink for a non-resumable `print -o` body. A resumable open
     /// takes over through the normal download part and this file is dropped.
     print_sink: Option<fs::File>,
+    /// Remaining bytes to discard and emit for the current streamed print
+    /// body. The state is reset at every print boundary.
+    print_skip: u64,
+    print_remaining: Option<u64>,
     /// Optional front-end prompt for the MFA challenge.
     mfa_prompt: Option<MfaPromptHook>,
     /// Machine-readable and global output controls. The default is the
@@ -499,6 +551,8 @@ impl<'a> Session<'a> {
             commit_requested: None,
             download_resume,
             print_sink: None,
+            print_skip: 0,
+            print_remaining: None,
             mfa_prompt: None,
             output: OutputOptions::default(),
         })
@@ -556,9 +610,36 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Start a fresh print window. A print command can carry several files or
+    /// revisions, so the offset and size apply again at each body boundary.
+    fn reset_print_window(&mut self) {
+        if let Some(range) = self.cfg.print_range {
+            self.print_skip = range.offset;
+            self.print_remaining = range.size;
+        }
+    }
+
     /// Route raw output to the `print -o` file when one is open, otherwise to
     /// the front-end sink. Print bodies are streamed, so this stays bounded.
     fn emit_output(&mut self, data: &[u8]) {
+        if self.cfg.print_range.is_some() && self.active_command == "user-print" {
+            if data.is_empty() {
+                // The server separates print bodies with an empty text chunk.
+                self.reset_print_window();
+                return;
+            }
+            let Some((start, end)) =
+                window_bytes(&mut self.print_skip, &mut self.print_remaining, data)
+            else {
+                return;
+            };
+            self.emit_output_windowed(&data[start..end]);
+            return;
+        }
+        self.emit_output_windowed(data);
+    }
+
+    fn emit_output_windowed(&mut self, data: &[u8]) {
         match self.print_sink.as_mut().map(|sink| sink.write_all(data)) {
             Some(Ok(())) => {}
             Some(Err(error)) => {
@@ -601,6 +682,7 @@ impl<'a> Session<'a> {
         args: &[String],
     ) -> Result<Outcome, RunFailure> {
         self.active_command = func.to_string();
+        self.reset_print_window();
         let mut cmd = Message::new();
         for arg in args {
             cmd.put("", arg.as_str());
@@ -723,10 +805,23 @@ impl<'a> Session<'a> {
                 "release2" => return Ok(()),
                 "flush1" => self.answer_flush(&msg)?,
                 "flush2" | "client-Stats" => {}
-                "client-Message" => self.show_message(&msg),
+                "client-Message" => {
+                    if self.cfg.print_range.is_some() && self.active_command == "user-print" {
+                        // A status line precedes each file or revision body.
+                        self.reset_print_window();
+                    }
+                    self.show_message(&msg);
+                }
                 "client-OutputText" | "client-OutputBinary" => {
                     if let Some(data) = msg.get(b"data") {
                         self.emit_output(data);
+                    }
+                    if func == "client-OutputBinary"
+                        && msg.get(b"commit").is_some()
+                        && self.cfg.print_range.is_some()
+                        && self.active_command == "user-print"
+                    {
+                        self.reset_print_window();
                     }
                 }
                 "client-OutputData" => {
@@ -1109,7 +1204,15 @@ impl<'a> Session<'a> {
         let negotiate_resume = self.download_resume
             && msg.get_str("resumeSupported") == Some("1")
             && msg.get_str("resolveAck") != Some("1");
-        let want_resume = negotiate_resume && expected_size.is_some() && !expected_digest.is_empty();
+        // A window writes a byte range rather than the advertised whole body,
+        // so a partial part could not be verified against the file digest.
+        // Negotiation still runs with offset zero because the server waits for
+        // the reply once it advertises the capability.
+        let want_resume = negotiate_resume
+            && expected_size.is_some()
+            && !expected_digest.is_empty()
+            && !(print_open && self.cfg.print_range.is_some());
+        let print_range = if print_open { self.cfg.print_range } else { None };
         let mut file = None;
         let mut temp = None;
         let mut bytes = 0u64;
@@ -1184,6 +1287,9 @@ impl<'a> Session<'a> {
                 ack_resolve: msg.get_str("resolveAck") == Some("1"),
                 resumable,
                 keep_part: resumable,
+                print_range,
+                print_skip: print_range.map_or(0, |range| range.offset),
+                print_remaining: print_range.and_then(|range| range.size),
             },
         );
         self.progress(&format!("{progress_path}: downloading ({progress_total})"));
@@ -1254,6 +1360,16 @@ impl<'a> Session<'a> {
             if dl.rejected {
                 return;
             }
+            let data = if dl.print_range.is_some() {
+                let Some((start, end)) =
+                    window_bytes(&mut dl.print_skip, &mut dl.print_remaining, data)
+                else {
+                    return;
+                };
+                &data[start..end]
+            } else {
+                data
+            };
             if let Some(file) = dl.file.as_mut() {
                 if dl
                     .expected_size
@@ -1320,11 +1436,15 @@ impl<'a> Session<'a> {
                     file.sync_all()
                         .map_err(|e| format!("sync {}: {e}", target.display()))?;
                 }
-                let size_ok = dl
-                    .expected_size
-                    .map(|expected| dl.bytes == expected)
-                    .unwrap_or(true);
-                let digest_ok = if dl.expected_digest.is_empty() {
+                // A print window writes only the selected byte range, so the
+                // advertised file size and digest describe a body this command
+                // intentionally did not store in full.
+                let size_ok = dl.print_range.is_some()
+                    || dl
+                        .expected_size
+                        .map(|expected| dl.bytes == expected)
+                        .unwrap_or(true);
+                let digest_ok = if dl.print_range.is_some() || dl.expected_digest.is_empty() {
                     true
                 } else {
                     let actual = dl
@@ -1735,6 +1855,9 @@ impl<'a> Session<'a> {
                 ack_resolve: false,
                 resumable: false,
                 keep_part: false,
+                print_range: None,
+                print_skip: 0,
+                print_remaining: None,
             },
         );
     }
@@ -2766,6 +2889,30 @@ mod tests {
     }
 
     #[test]
+    fn print_window_spans_chunks_and_stops_at_the_size() {
+        let mut skip = 3u64;
+        let mut remaining = Some(4u64);
+        assert_eq!(window_bytes(&mut skip, &mut remaining, b"ab"), None);
+        assert_eq!(skip, 1);
+        assert_eq!(
+            window_bytes(&mut skip, &mut remaining, b"cdefg"),
+            Some((1, 5))
+        );
+        assert_eq!(remaining, Some(0));
+        assert_eq!(window_bytes(&mut skip, &mut remaining, b"hij"), None);
+    }
+
+    #[test]
+    fn print_window_without_a_size_runs_to_the_end() {
+        let mut skip = 0u64;
+        let mut remaining = None;
+        assert_eq!(
+            window_bytes(&mut skip, &mut remaining, b"abcdef"),
+            Some((0, 6))
+        );
+    }
+
+    #[test]
     fn renders_substitutions_and_plural_groups() {
         let m = msg(&[
             ("path", "//depot/a.txt"),
@@ -3248,6 +3395,7 @@ mod tests {
             ticket_store: net::TicketStoreMode::File,
             trust: std::env::temp_dir().join(format!("fc-trust-{suffix}")),
             print_output: None,
+            print_range: None,
             ignore_rules: crate::utils::IgnoreRules::empty(std::env::temp_dir()),
         }
     }

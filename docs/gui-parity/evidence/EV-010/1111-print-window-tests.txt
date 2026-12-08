@@ -1,0 +1,35 @@
+# print window tests (#514)
+
+## Argument parsing
+
+`print_byte_window_is_removed_from_server_arguments` checks:
+
+- `--offset 4 --size=3 //depot/a.bin` leaves only the path in the request and
+  yields offset 4, size 3.
+- `--size 10` defaults the offset to zero.
+- A negative count is rejected with "non-negative byte count".
+- A window combined with `-T mode` is rejected before a session exists.
+
+The existing `-o` split test still checks that the destination is removed from
+the request.
+
+## Window arithmetic
+
+`print_window_spans_chunks_and_stops_at_the_size` crosses a chunk boundary: the
+first chunk ends inside the skipped prefix, the second chunk supplies the
+selected bytes and the remaining counter reaches zero.
+
+`print_window_without_a_size_runs_to_the_end` checks that a lone offset passes
+the rest of the body unchanged.
+
+## Loopback differential
+
+`print_offset_and_size_window_each_body` runs a real session against a loopback
+server. The server sends two text bodies separated by the empty chunk that
+normally ends a print body. With offset 2 and size 4 the client writes exactly:
+
+    2345cdef
+
+The first body contributes bytes 2 through 5 and the second body contributes
+bytes 2 through 5 again. This proves the window resets per body instead of
+continuing across the separator.

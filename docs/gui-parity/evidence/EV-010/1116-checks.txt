@@ -1,0 +1,17 @@
+# Checks for #514
+
+    $ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+        cargo check -p forcecraft-client
+        Checking forcecraft-client v0.2.0 (.../fc-wt-514/Client)
+        Finished `dev` profile [unoptimized + debuginfo] target(s)
+
+    $ ./scripts/check-original-prose.sh
+    original-prose: ok
+
+    $ git diff --check
+    git diff --check: clean
+
+The shared target directory held earlier client artifacts, so the test run was
+preceded by one `cargo clean -p forcecraft-client` in that directory. The clean
+removed only this package's build products and forced the library and both test
+binaries to rebuild from the current worktree.
