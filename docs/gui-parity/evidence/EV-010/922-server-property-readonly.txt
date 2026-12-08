@@ -1,0 +1,26 @@
+Finding 4 - property -l with -a or -d is not read-only
+
+Changed path: Server/src/main.rs, command_is_read_only.
+
+The classifier previously accepted any user-property command carrying -l as a
+read. A replica therefore served a local add or delete without forwarding or
+rejecting it, and the audit and persist guards were skipped.
+
+The command is now read-only only when -l is present and neither -a nor -d is.
+A replica will reject a combined -l -a or -l -d through the forwarding subset
+policy. A normal server classifies it as a mutation, writes the audit record
+and persists the property row.
+
+Tests:
+
+  - read_only_tests::common_reads_do_not_save_state: -l alone remains a read;
+    -l -a and -l -d are refused as reads.
+  - read_only_tests::writes_and_mutations_save_state: both combined forms are
+    mutations.
+  - replication_forward_tests::forwarded_subset_is_bounded: both combined forms
+    are not forwardable.
+  - audit_tests::property_list_with_add_is_audited_and_persisted: property
+    -l -a -n review.key -v 7 produces one audit record with the changed result,
+    updates state and survives the store round-trip.
+
+Result: passed.

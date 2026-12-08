@@ -1,0 +1,24 @@
+Finding 8 - lock recovery revalidates and removes under one guard
+
+Changed path: Server/src/main.rs, user-unlock recovery and
+recover_orphaned_locks.
+
+Recovery previously validated every target under a read guard, dropped it, then
+removed the opens under a separate write guard. A client record that became
+live in that gap could still lose its lock.
+
+The handler now primes the target histories, then validates all paths and
+removes all matching opens inside one write guard. The criterion is evaluated
+against the same state that performs the removal, and all paths are validated
+before any removal so a failure still leaves every open in place.
+
+Test:
+lock_enforcement_tests::lock_recovery_revalidates_against_live_clients_before_removing.
+
+  - A lock record names an absent client, so the first observation is orphaned.
+  - The client record is then made live.
+  - The guarded recovery pass refuses with the still-owned message and keeps
+    the open.
+  - Removing the client record again makes the same pass recover and remove it.
+
+Result: passed.

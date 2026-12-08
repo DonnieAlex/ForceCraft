@@ -1,0 +1,20 @@
+Finding 1 - shelf metadata visibility in change -o and describe
+
+Changed paths: Server/src/main.rs, send_change_form and send_describe.
+
+A change is treated as a shelf when its status is "shelved" or its status is
+"pending" and it carries shelved files. Both read paths now call
+shelf_visible_to before emitting any metadata. The helper allows the owner, a
+super user, or a global shelf whose shelved files are all readable through
+has_read_access. A hidden shelf gets the normal unknown or no-such-changelist
+reply, so its description and file rows are never composed.
+
+Test: lazy_write_tests::shelf_metadata_is_gated_in_change_form_and_describe.
+
+  - Bob runs user-change -o 7 and user-describe 7 against Alice's private
+    shelf: neither reply contains the private description or //depot/a.txt.
+  - Bob runs the same two commands against a global shelf whose file he may
+    read: both replies contain the description and the file.
+  - Alice still sees her own private shelf through both commands.
+
+Result: passed.

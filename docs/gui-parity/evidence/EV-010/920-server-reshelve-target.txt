@@ -1,0 +1,26 @@
+Finding 2 - reshelve target authorization and allocation
+
+Changed path: Server/src/main.rs, user-reshelve.
+
+Only the source shelf owner or a super user was checked before. An explicit -c
+could name another user's change, a submitted change, or a number that did not
+exist, and the last case silently inserted a record without advancing
+next_change.
+
+The handler now validates an explicit target first: it must exist, be owned by
+the calling user or a super user, and have status "pending" or "shelved". A
+refused target sends the normal ownership error and changes nothing. With no
+-c the target is still allocated from next_change and the counter advances.
+
+Test: lazy_write_tests::reshelve_requires_an_existing_owned_pending_target.
+
+  - Alice -s 7 -c 9 where 9 belongs to Bob: refused; change 9 keeps its single
+    original shelved file; next_change stays 20.
+  - Alice -s 7 -c 10 where 10 is submitted: refused; change 10 stays submitted
+    with no shelved files.
+  - Alice -s 7 -c 99 where 99 does not exist: refused; no change 99 is inserted
+    and next_change stays 20.
+  - Alice -s 7 with no -c: change 20 is created with shelved files and
+    next_change becomes 21.
+
+Result: passed.

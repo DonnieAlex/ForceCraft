@@ -1,0 +1,21 @@
+Finding 6 - move requires an open source owned by this client
+
+Changed path: Server/src/main.rs, user-move.
+
+The handler could create a move/add destination even when no open existed for
+the source, which produced an inconsistent move without a move/delete side.
+
+After the existing view, permission and exclusive-lock checks, the handler now
+requires an open at the source depot file owned by the calling client, with one
+of the suitable actions edit, add, branch or move/add. Anything else gets the
+normal "%path% - file(s) not opened on this client." reply before either open
+is changed. The preview path is subject to the same check.
+
+Test: lock_enforcement_tests::move_without_an_open_source_is_refused.
+
+  - A move from //depot/src.txt to //depot/renamed.txt with no open source is
+    refused with the not-opened message.
+  - State has no move/add open and no source open.
+  - The existing move_allows_the_lock_holder test still performs a real move.
+
+Result: passed.

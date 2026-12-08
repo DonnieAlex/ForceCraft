@@ -1,0 +1,40 @@
+Focused and full checks for the eight protocol fixes
+
+Commands run from the fix/review-server-protocol worktree with the shared
+target directory:
+
+  cargo test -p forcecraft --bin forcecraft
+    Result: 364 passed, 0 failed, 0 ignored.
+
+  cargo test -p forcecraft shelf
+    Result: 6 passed in the binary suite; the helper binaries and the
+    replication_forward integration target had 0 selected tests.
+
+  cargo check -p forcecraft
+    Result: clean.
+
+  ./scripts/check-original-prose.sh
+    Result: original-prose: ok.
+
+  git diff --check
+    Result: clean.
+
+  ./scripts/check-evidence-index.sh
+    Result after adding 919-928: 928 numbered files, contiguous 1..928, all
+    indexed.
+
+New focused tests:
+
+  lazy_write_tests::shelf_metadata_is_gated_in_change_form_and_describe
+  lazy_write_tests::reshelve_requires_an_existing_owned_pending_target
+  lazy_write_tests::unshelve_cannot_add_opens_to_another_users_private_change
+  read_only_tests::common_reads_do_not_save_state (extended)
+  read_only_tests::writes_and_mutations_save_state (extended)
+  replication_forward_tests::forwarded_subset_is_bounded (extended)
+  audit_tests::property_list_with_add_is_audited_and_persisted
+  lazy_write_tests::qualified_sync_revision_does_not_cross_sync_same_basename_files
+  lock_enforcement_tests::move_without_an_open_source_is_refused
+  lazy_write_tests::sync_preview_does_not_persist_a_resolve_record
+  lock_enforcement_tests::lock_recovery_revalidates_against_live_clients_before_removing
+
+No client or GUI file was edited.

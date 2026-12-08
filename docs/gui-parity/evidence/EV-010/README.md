@@ -5,14 +5,17 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 918 numbered records, contiguous 1–918, and every
+Index status (2026-12-08): 928 numbered records, contiguous 1–928, and every
 record stays named below. The earlier 1–597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
 GUI/client review records 909–918 cover MFA success classification, enrollment
 capture clearing, shelf promotion acknowledgements, the unused-helper removal
-and their checks. Issue #450
+and their checks. The batch 2 server protocol review records 919–928 cover
+shelf metadata visibility, reshelve and unshelve target authorization, the
+property read-only classifier, qualified sync matching, move source opens,
+sync preview resolve state, lock-recovery revalidation and their checks. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
@@ -2584,3 +2587,37 @@ merges first and owns records 899–908.
 | [`916-gui-client-check-and-tests.txt`](916-gui-client-check-and-tests.txt) | Review batch 2 | GUI 370 passed, client 104 + 25 passed, `cargo check` clean. |
 | [`917-mfa-account-target-and-redaction.txt`](917-mfa-account-target-and-redaction.txt) | Review batch 2 | No other-user operand; secret, URI and codes stay out of settings, logs, status and errors. |
 | [`918-review-fix-summary.txt`](918-review-fix-summary.txt) | Review batch 2 | Finding map, checks, evidence-index gap and residuals. |
+
+## Batch 2 server protocol review (2026-12-08)
+
+Eight verified protocol findings from the independent batch 2 review are fixed
+on `fix/review-server-protocol`. Shelf metadata now follows the owner and
+global-read rule in the change form and describe paths. Reshelve and unshelve
+validate the target change before copying or opening anything. The property
+listen flag no longer hides an accompanying add or delete from the read-only
+classifier. A qualified `sync #rev` operand matches only the named path, a move
+needs an open source owned by the caller, a sync preview leaves resolve state
+alone, and administrative lock recovery revalidates the orphan criterion under
+the same write guard that removes the open.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`919-server-shelf-metadata-gating.txt`](919-server-shelf-metadata-gating.txt) | server protocol review | Finding 1: change form and describe apply the shelf visibility rule; private hidden, readable global visible, owner visible. |
+| [`920-server-reshelve-target.txt`](920-server-reshelve-target.txt) | server protocol review | Finding 2: reshelve validates an explicit target or allocates one; cross-user, submitted and missing targets are refused without inserts. |
+| [`921-server-unshelve-target-owner.txt`](921-server-unshelve-target-owner.txt) | server protocol review | Finding 3: `-c` must name a visible target before opens are added. |
+| [`922-server-property-readonly.txt`](922-server-property-readonly.txt) | server protocol review | Finding 4: `-l` alone stays read-only; `-l` with `-a` or `-d` is a mutation, audited and persisted. |
+| [`923-server-qualified-sync.txt`](923-server-qualified-sync.txt) | server protocol review | Finding 5: basename fallback only for unqualified operands; qualified `#rev` touches one path. |
+| [`924-server-move-source-open.txt`](924-server-move-source-open.txt) | server protocol review | Finding 6: move refuses without an open source on this client and writes no destination open. |
+| [`925-server-sync-preview-resolve.txt`](925-server-sync-preview-resolve.txt) | server protocol review | Finding 7: `sync -n` computes the open-file preview without upserting a resolve row. |
+| [`926-server-unlock-recovery-toctou.txt`](926-server-unlock-recovery-toctou.txt) | server protocol review | Finding 8: orphan revalidation and removal share one write guard; a live second pass is refused. |
+| [`927-server-protocol-fix-tests.txt`](927-server-protocol-fix-tests.txt) | server protocol review | Focused and full binary runs, check, prose and diff results. |
+| [`928-server-protocol-fix-summary.txt`](928-server-protocol-fix-summary.txt) | server protocol review | Finding map, deferred items, residual risks and file scope. |
+
+Deferred for separate issues: forwarded-frame replay inside the 300 s window
+still needs a persisted monotonic counter or nonce; a `getrandom` failure still
+falls back instead of failing closed; forwarding still opens one commit
+connection per command. None of these were changed here.
+
+Residual: the tests drive the in-process handler, not a live multi-process
+server. The lock-recovery test simulates the second pass by making the client
+record live before the guarded removal rather than pausing a real thread.
