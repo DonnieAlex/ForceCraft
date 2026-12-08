@@ -1,0 +1,33 @@
+EV-010 905 — replica serves sync/update from its snapshot (finding 7)
+
+Problem
+-------
+`user-sync` is classified as a write command, so the replica's local-only
+allowlist rejected it. A workspace could read metadata from a replica but could
+not materialize the files it already had in the replica CAS snapshot.
+
+Change
+------
+`user-sync` and `user-update` are now in the replica-local allowlist. They run
+the normal sync handler against the replica snapshot: they stream file content
+and update the replica's have/workspace view. They do not forward anything, do
+not change depot content and do not create or alter lock records. The commit
+server's forwarded subset is unchanged.
+
+Docs
+----
+docs/server-replication.md now lists `sync`/`update` in the locally served read
+set, states that they only update the workspace/have view, and notes that the
+end user authenticates on the replica before any forwarding decision.
+
+Test
+----
+Server/tests/replication_forward.rs:
+replica_serves_sync_from_its_local_snapshot
+
+Two real processes: the commit server receives a submitted //depot/sync.txt, the
+replica pulls it, then `sync -f sync.txt` is served from the replica. The test
+asserts the routing error is absent, a client-OpenFile for the file is streamed,
+the replica has no lock after sync, and the commit server has no lock.
+
+Result: passed (3/3 integration tests in the file passed).

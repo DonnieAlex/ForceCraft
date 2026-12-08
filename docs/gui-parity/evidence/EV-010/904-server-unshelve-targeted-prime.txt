@@ -1,0 +1,26 @@
+EV-010 904 — unshelve primes only the named shelf (finding 6)
+
+Problem
+-------
+prepare_write_files treated every `user-unshelve` as a reason to copy every
+change's shelved depot paths into the priming list. A first unshelve therefore
+read every shelf's file rows even though the handler opens only the shelf named
+by `-s`.
+
+Change
+------
+For `user-unshelve`, the preparation now parses the shelf target the same way
+the handler does: `-s <n>` first, otherwise the numeric changelist argument.
+Only that change's shelved depot paths are added. An absent or unparsable shelf
+adds nothing from the shelf table. `-c` remains the destination changelist and
+is not treated as a shelf.
+
+Test
+----
+lazy_write_tests::unshelve_primes_only_the_named_shelf_in_the_store
+
+A deferred store fixture seeds shelf 7 (//depot/shelf7.txt) and shelf 8
+(//depot/shelf8.txt). prepare_write_files for `unshelve -s 7` asserts shelf7 is
+present in the primed map and shelf8 is still only in the store.
+
+Result: passed.

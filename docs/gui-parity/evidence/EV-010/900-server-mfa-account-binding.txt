@@ -1,0 +1,36 @@
+EV-010 900 — MFA challenge bound to the password account (finding 2)
+
+Problem
+-------
+dm-Login set mfa_pending for the account whose password was accepted, but
+dm-Mfa verified the code and issued the ticket for the `user` named in the
+dm-Mfa frame. Carol's password plus Bob's TOTP could therefore complete Bob's
+login.
+
+Change
+------
+A new connection-local mfa_pending_user is stored when the password step
+accepts MFA. dm-Mfa now:
+
+- reads the stored account, not the frame's user;
+- rejects a frame that names another user with an explicit message, records a
+  login failure, clears the pending state and sends a release;
+- verifies the code, applies pending LDAP groups, issues the ticket/challenge
+  and writes the login audit record for the stored account;
+- uses the stored account for the login backoff key as well.
+
+The pending user is cleared on a new dm-Login attempt, on success and on
+logout, alongside the existing pending flags.
+
+Test
+----
+mfa_protocol_tests::mfa_code_must_belong_to_the_account_that_supplied_the_password
+
+With MFA enabled for both Bob and Carol:
+- Carol's password followed by a dm-Mfa naming Bob and carrying Bob's current
+  code is refused and no Bob ticket exists;
+- Carol's own password + code succeeds and issues Carol's ticket;
+- Bob's own password + code still succeeds, proving the mismatched attempt did
+  not consume his code.
+
+Result: passed. The focused `mfa` filter ran 14 tests with 0 failures.

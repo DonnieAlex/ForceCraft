@@ -1,0 +1,42 @@
+EV-010 899 — replica forwarding requires end-user authentication (finding 1)
+
+Status: FIXED on fix/review-server-security; verified by the two-server test
+named below.
+
+Problem
+-------
+handle_client_until_shutdown ran the replica forwarding/rejection branch before
+the `security >= 1 && !auth_ok` challenge. A connection with no ticket could
+therefore forward lock, unlock, property and change -d as any allowlisted user.
+The replica HMAC proves the peer server, not the end user.
+
+Change
+------
+The request is classified before registration or forwarding: security, fname,
+read_only and replica_allowed are computed once. The authentication challenge
+block now runs immediately before the replica decision. Consequences:
+
+- security >= 1 and no ticket: the normal client-Crypto challenge is sent and
+  the original frame is deferred; a failed proof gets the normal "session has
+  expired" refusal. Nothing is forwarded.
+- security == 0: there is no end-user identity to enforce, so a supported
+  forwarded command proceeds exactly as before.
+- A forwarded frame on the commit server (forwarded_request) still skips the
+  interactive challenge: the replica HMAC is the peer authentication, the
+  forwarded subset is unchanged, and the HMAC/allowlist check is unchanged.
+- The commit server still evaluates the asserted user against
+  FORCECRAFT_FORWARD_USERS and the normal protections.
+
+Test
+----
+Server/tests/replication_forward.rs:
+replica_forwarding_requires_end_user_authentication_at_security_two
+
+The test seeds an open before security is enabled, sets the alice password,
+sets security=2, pulls the replica, then:
+1. sends an unauthenticated lock and a bad crypto proof, asserting the
+   "session has expired" refusal and that the commit open is still unlocked;
+2. authenticates the same user on the replica, forwards the lock, and asserts
+   the commit open becomes locked while the replica snapshot stays unlocked.
+
+Result: passed (3/3 integration tests in the file passed).
