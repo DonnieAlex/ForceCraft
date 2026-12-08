@@ -31,12 +31,32 @@ store+lazy mode (`FORCECRAFT_METADATA_STORE=1`,
 | Server | `p4d` `2025.2/2882317` | `forcecraft` `0.2.0` | 81 | **81** | **0** | 2026-12-07 |
 | Client | `p4` `2025.2/2882317` | `fcc` `0.2.0` | 69 | **69** | **0** | 2026-12-07 |
 
-Both suites exit `0`. The workspace suite is **1068 tests** (server 569, client 129,
+Both suites exit `0`. The workspace suite is **1076 tests** (server 577, client 129,
 GUI 370). These numbers are a measured status, not a claim of complete
 parity. The server suite covers an 81-case read/write-command matrix after an
 identical two-revision write flow; the client suite covers 69 client-focused
 cases. Other harnesses cover commands, authorization, daemons, and topology (see
 [Coverage](#coverage)).
+
+## Known compatibility gaps — 2026-12-08
+
+An REA-assisted audit of the shipped 0.2.0 tree against the reference
+`P4D`/`P4` 2025.2/2882317 found three severe differences and seven missing
+feature areas. The full method and evidence index are in
+[`docs/parity-audit-2026-12-08.md`](docs/parity-audit-2026-12-08.md).
+
+P0 (severe): server CLI options are silently ignored and checkpoint modes start
+a normal server (#506); filetype semantics are incomplete for `+k`, `+x` and
+auto-detection (#507); client machine-readable/global options (`-Mj`, `-G`,
+`-z`, `-s`, `-I`, `-x`) are rejected (#508).
+
+P1 (missing features): client utility commands (#509); 31 administrative and
+observability commands (#510); case-insensitive server mode (#511); server-served
+help topics (#512); identity/locale/retry/scripting options (#513); per-command
+option surface (#514); DVCS packaging/remote commands (#515).
+
+Open review hardening: forwarded-frame replay protection (#516), fail-closed
+randomness (#517) and forwarding connection pooling (#518).
 
 ### Historical results
 
@@ -101,7 +121,7 @@ wording or unsupported tunables; all of them are now fixed.
 | [`scripts/parity-authz.sh`](scripts/parity-authz.sh) | 70 | Protections, security levels, ownership, and restricted commands. |
 | [`scripts/daemons.sh`](scripts/daemons.sh) | — | Proxy and broker pass-through smoke tests. |
 | [`scripts/topology.sh`](scripts/topology.sh) | — | Broker → proxy → server integrated smoke test. |
-| `cargo test --workspace` | 1068 | Server 569 (566 unit + 3 replication integration), client 129, GUI 370. |
+| `cargo test --workspace` | 1076 | Server 577 (574 unit + 3 replication integration), client 129, GUI 370. |
 
 All of the above pass at the recorded heads; the server suite is 81/81 and the
 client suite is 69/69.
