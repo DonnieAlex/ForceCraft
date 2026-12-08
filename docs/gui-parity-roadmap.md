@@ -1,6 +1,6 @@
 # ForceCraft desktop GUI — parity roadmap vs. reference client 2025.4
 
-Status: static analysis 2026-11-26 · completion tracked through 2026-12-07 ·
+Status: static analysis 2026-11-26 · completion tracked through 2026-12-08 ·
 client UI only (server and `fcc` CLI parity are tracked separately in
 `PARITY.md`).
 
@@ -40,9 +40,10 @@ Remaining partial or unsupported work:
   and a per-user Linux `.desktop` registration work; the release tarball does
   not yet install the association (#459,
   [`os-integration.md`](os-integration.md)).
-- Smaller residuals: P1-3 syntax highlighting and audio/video, P1-7 charset,
-  P1-17 MOTD; P2-2 per-job-view columns, P2-3 cross-root content equality,
-  P2-4 Maya/non-PNG thumbnails, and P2-10 live update check/analytics/MOTD.
+- Smaller residuals: P0-14 Streams owner/date/options and P0-10 Copy/Clear;
+  P1-3 syntax highlighting and audio/video, P1-7 charset, P1-17 MOTD;
+  P2-2 per-job-view columns, P2-3 cross-root content equality, P2-4
+  Maya/non-PNG thumbnails, and P2-10 live update check/analytics/MOTD.
 
 Platform scope: Linux x86_64 is supported. The Windows live service smoke
 remains open (#235), and macOS is unsupported. See

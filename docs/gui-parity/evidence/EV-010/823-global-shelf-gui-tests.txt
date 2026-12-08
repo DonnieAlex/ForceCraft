@@ -276,4 +276,3 @@ test shelf_workflow_tests::shelve_records_the_reported_files_as_a_shelf_row ... 
 test shelf_workflow_tests::unshelve_rule_and_failure_keep_the_shelf_contents ... ok
 
 test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 334 filtered out; finished in 0.14s
-
