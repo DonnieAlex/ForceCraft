@@ -20,7 +20,7 @@ You don't have permission for this operation.
 
 Targeted checks:
   CARGO_TARGET_DIR=... cargo test -p forcecraft --bin forcecraft
-    403 passed, 0 failed (includes 7 new admin_surface_tests)
+    411 passed, 0 failed after merging origin/master (includes 7 new admin_surface_tests)
   CARGO_TARGET_DIR=... cargo check -p forcecraft
     clean
   ./scripts/check-original-prose.sh
