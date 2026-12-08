@@ -1,0 +1,27 @@
+Live CLI run: enrollment, confirmation and status (issue #466)
+
+Disposable loopback server, `security=1`, super user `admin`, ordinary user
+`mfa-live` with a local password. The GUI uses the same `user-mfa` command and
+session path, so this run verifies the server semantics behind the dialog.
+
+Commands (as `mfa-live` unless noted):
+  fcc mfa status
+  fcc mfa enroll
+  fcc mfa confirm <current TOTP>
+  fcc mfa status
+
+Observed output, with the one-time values redacted:
+  MFA status for mfa-live: disabled.
+  MFA enrollment for mfa-live
+  Secret: <redacted 32-character base32 secret>
+  URI: otpauth://totp/ForceCraft:<redacted>
+  Recovery codes (each works once):
+    <ten redacted one-time recovery codes>
+  MFA enabled for mfa-live.
+  MFA status for mfa-live: enabled.
+  Recovery codes remaining: 10
+
+The current code was generated from the returned secret with the RFC 6238
+SHA-1/6-digit/30-second parameters. `confirm` succeeded and `status` reported
+enabled with all ten recovery codes remaining. The CLI exited 1 on the confirm
+success record; the acknowledgement text is the success signal (see 898).

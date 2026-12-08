@@ -5,8 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 858 numbered records, contiguous 1–858, and every
-record stays named below. The earlier 1–597 records are unchanged. Issue #450
+Index status (2026-12-08): 868 numbered records are filed, 1–858 plus 889–898;
+records 859–888 are reserved for the #463/#467/#464 work that merges before
+#466, so the set is intentionally not contiguous yet. Every record filed here
+stays named below. The earlier 1–597 records are unchanged. Issue #466 adds the
+MFA management records 889–898. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
@@ -2412,3 +2415,31 @@ Residual: Submitted Jobs/Stream reads cover the 200 newest rows; older rows
 keep `—`. Shelf file counts appear only when the process learned the files;
 an older shelf shows `yes` instead of a guessed count. Only Linux X11 was
 exercised, and the server/wire replies were not changed.
+
+## MFA management (issue #466, 2026-12-08)
+
+Connection > Multi-Factor Authentication now opens a native status, enrollment
+and disable dialog. It uses the same `user-mfa` command and session path as the
+CLI. The one-time secret, otpauth URI and recovery codes are shown only in the
+bounded dialog, never in settings or the log ring, and are cleared on close.
+Disable requires a current code and an explicit warning checkbox. No
+server-side change was made.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`889-gui-mfa-status.png`](889-gui-mfa-status.png) | #466 | Live GUI frame: enabled status, ten recovery codes remaining, disable controls, no secret. |
+| [`890-mfa-gui-design.txt`](890-mfa-gui-design.txt) | #466 | Surface, state machine, bounded capture, redaction and source map. |
+| [`891-mfa-gui-tests.txt`](891-mfa-gui-tests.txt) | #466 | Focused MFA tests: 14 passed, including routing, refusal, confirmation and redaction. |
+| [`892-mfa-gui-suite-and-check.txt`](892-mfa-gui-suite-and-check.txt) | #466 | Full GUI suite: 363 passed; `cargo check` clean. |
+| [`893-mfa-live-enroll-confirm.txt`](893-mfa-live-enroll-confirm.txt) | #466 | Live disposable-server enrollment, confirmation and status with redacted one-time values. |
+| [`894-mfa-live-wrong-code-disable.txt`](894-mfa-live-wrong-code-disable.txt) | #466 | Live wrong-code refusal, MFA login with a fresh code, disable and post-disable status. |
+| [`895-mfa-gui-live-status.txt`](895-mfa-gui-live-status.txt) | #466 | Frame 889 environment and visible state; enrollment frame intentionally omitted because it carries the secret. |
+| [`896-mfa-redaction-proof.txt`](896-mfa-redaction-proof.txt) | #466 | Unit and live proof that secret, URI and codes do not reach settings, logs or command labels. |
+| [`897-mfa-checks.txt`](897-mfa-checks.txt) | #466 | Prose, diff, check and test results; expected 859–888 evidence gap. |
+| [`898-mfa-summary.txt`](898-mfa-summary.txt) | #466 | Behavior, verified counts, server-change decision and residuals. |
+
+Residual: the CLI exits 1 on a successful confirm/disable because the server
+acknowledgement uses an 8-prefixed message id; the GUI uses the acknowledgement
+text. The enrollment surface is unit-tested rather than captured live because
+the live frame would contain the real one-time secret. Only Linux X11 was
+exercised for the GUI frame.

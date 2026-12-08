@@ -1,0 +1,29 @@
+Redaction proof (issue #466)
+
+Unit test:
+  mfa_tests::mfa_secrets_and_codes_never_reach_settings_or_the_log_ring
+
+It feeds the exact enrollment reply through the same bounded capture path used
+by the poll loop, parses it, sets a confirmation code, calls `persist_settings`
+and `persist_ui_state`, then checks:
+- the settings file contains no secret, otpauth URI, recovery code or code;
+- the log ring contains none of those values;
+- `close()` drops the enrollment and both code inputs.
+
+Command-label test:
+  enroll_then_confirm_routes_and_redacts_the_code
+  disable_requires_the_explicit_checkbox_and_a_current_code
+
+They assert the rendered labels:
+  fcc user-mfa confirm <redacted>
+  fcc user-mfa disable -c <redacted>
+
+Live checks from the runs in 893/894/895, counting exact secret occurrences:
+  server log: 0
+  GUI log:    0
+  settings:   0
+
+The enrollment Text record is intercepted before the generic push-to-log path;
+the raw capture is cleared once the structured fields are parsed. Error records
+and status text carry only the server's short refusal/status wording, never the
+code or secret.

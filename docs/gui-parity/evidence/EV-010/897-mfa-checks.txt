@@ -1,0 +1,20 @@
+Checks (issue #466)
+
+  ./scripts/check-original-prose.sh
+    original-prose: ok
+
+  git diff --check
+    no output (clean)
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft-gui
+    Finished `dev` profile
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui
+    363 passed; 0 failed
+
+Evidence-index note: records 889-898 are filed in order. The index check is
+expected to report the #463/#467/#464 gaps 859-888 until those issues merge;
+they own those numbers and this issue did not renumber or fill them. No parity
+or CI run was performed.

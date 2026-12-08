@@ -1,0 +1,30 @@
+Live CLI run: wrong code, login and disable (issue #466)
+
+Continuing the disposable server from 893 as the ordinary user `mfa-live`.
+MFA was enabled with ten recovery codes remaining.
+
+Commands:
+  fcc mfa disable -c 000000
+  fcc mfa status
+  FORCECRAFT_MFA_CODE=<fresh TOTP> fcc -P <password> login
+  fcc login -s
+  fcc mfa disable -c <fresh TOTP>
+  fcc -P <password> login
+  fcc mfa status
+
+Observed output (one-time values redacted):
+  MFA code invalid or expired.
+  MFA status for mfa-live: enabled.
+  Recovery codes remaining: 10
+  User mfa-live logged in.
+  User mfa-live ticket expires in 12 hours 0 minutes.
+  MFA disabled for mfa-live.
+  User mfa-live logged in.
+  MFA status for mfa-live: disabled.
+
+The wrong disable code was refused and left the record enabled. A fresh TOTP
+code completed a login and issued a ticket. Disabling with a later fresh code
+removed the record; a normal password login then worked and status reported
+disabled. The CLI again exited 1 on the disable success record.
+
+No secret or recovery code appeared in the server log (see 896).

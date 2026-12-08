@@ -1,0 +1,59 @@
+MFA management in the GUI (issue #466)
+
+Surface
+-------
+Connection > Multi-Factor Authentication... opens a bounded, non-resizable
+dialog for the active user. The menu item is now an ordinary action; the old
+"CLI-only" disabled reason is gone. The same dialog is reachable from the
+Connection menu only, so it inherits the active server/user/workspace and the
+existing Session configuration.
+
+State machine
+-------------
+open            -> request `user-mfa status`
+status          -> enabled / pending / disabled plus remaining recovery codes
+enroll          -> request `user-mfa enroll`; the one-time reply is parsed into
+                   the secret, otpauth URI and recovery codes
+confirm         -> `user-mfa confirm <code>`; only available while an in-memory
+                   enrollment exists and the code has the documented shape
+disable         -> `user-mfa disable -c <code>`; requires the explicit warning
+                   checkbox and a current code
+close or cancel -> every transient field, including the secret, URI, recovery
+                   codes and both code inputs, is cleared
+
+The dialog calls the same `user-mfa` command through the existing `Session`
+worker and `start`/`Job` plumbing as the CLI. No server-side change was made.
+
+Data handling
+-------------
+- The enrollment reply arrives as `client-OutputText`. While an MFA job owns
+  the worker, the poll loop routes it to a bounded capture (16 KiB) instead of
+  the Log, so the secret and recovery codes never enter the log ring.
+- The raw capture is dropped as soon as the structured fields are parsed.
+- `command_text` redacts the positional confirmation code and the value after
+  `-c`, so Activity, Log and error records show `<redacted>`.
+- The confirmation/disable success records use the server wording
+  ("MFA enabled for", "MFA disabled for") to decide success. The client's
+  numeric-code classification marks those records as errors; the GUI neither
+  records them as failures nor hides the acknowledgement.
+- Status shows only enabled/pending/disabled and the remaining recovery-code
+  count. It never renders or stores the secret.
+- There is no settings key, no evidence field and no status string carrying a
+  secret, recovery code or TOTP code.
+
+Source map (Gui/src/main.rs)
+----------------------------
+- Action::MfaManagement, Connection-menu item
+- MfaManageDialog, MfaStatus, MfaEnrollment
+- parse_mfa_status, parse_mfa_enrollment
+- request_mfa_status / request_mfa_enroll / request_mfa_confirm /
+  request_mfa_disable
+- mfa_management_dialog, poll Text/Line routing, finish handling
+- command_text redaction
+- connection_environment_rows MFA row now names the dialog instead of claiming
+  enrollment is CLI-only
+
+Residual: the CLI returns exit status 1 for a successful confirm/disable because
+the server records use an 8-prefixed message id; the GUI reads the
+acknowledgement text instead of that status. This is existing client
+classification, not a server behavior change.
