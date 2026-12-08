@@ -1,0 +1,20 @@
+case mode with the deferred store, reconcile collisions and uniform lookups
+
+Problem: `metadata_store_reads()` is false in case-insensitive mode, so a
+startup map deferred by FORCECRAFT_METADATA_STORE was never loaded. Listings,
+fstat, print, grep, sync and verifymeta saw an empty repository and add accepted
+an existing path. Reconcile checked only `opened`, so it could create a
+case-only duplicate. Some client, user and switch lookups used exact keys.
+
+Fix: the deferred map is now loaded from the store whenever the store mode
+deferred it, independent of the case-query helper. In case mode the write path
+loads the full map so its matcher owns collision checks. Reconcile adds use the
+same case-aware existence check as `user-add`; client registration, spec saves,
+rename paths, `client -o/-d`, `user -d`, `switch` and both rename commands use
+the stored-key helpers and report a case variant instead of creating a second
+spelling.
+
+Tests: `case_mode_with_store_loads_the_deferred_map_for_reads_writes_and_replica_install`
+covers files, fstat, sync, add, verifymeta and replica replacement;
+`case_mode_reconcile_add_refuses_a_case_only_duplicate` covers reconcile; the
+existing case-mode test continues to cover add, sync and typemap matching.

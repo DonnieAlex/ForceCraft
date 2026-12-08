@@ -1,0 +1,22 @@
+keyword quota, malformed loadstate, stop audit and checks
+
+Problem: quota and max-file checks used the uploaded size, then `+k` expansion
+could multiply the stored body past the limit. A malformed `fc-loadstate` body
+silently succeeded. `admin stop` and `admin restart` called `process::exit`
+before the request audit guard could drop.
+
+Fix: quota projection applies the same keyword expansion and keeps the larger
+of uploaded and expanded bytes; the expander caps output at 16 times the input
+plus 4 KiB, and at 64 MiB, returning the uploaded bytes past the cap. A
+malformed loadstate body sends an explicit replication error and audits a
+no-state-change refusal. Stop and restart emit their `user-admin` audit record
+before exiting.
+
+Tests: `keyword_expansion_counts_against_the_file_limit` and
+`keyword_expansion_caps_unbounded_output` cover quota and the cap;
+`malformed_loadstate_is_refused_and_audited` covers the replication refusal.
+The stop/restart path cannot run inside the test process because it exits.
+
+Checks: `cargo test -p forcecraft --bin forcecraft` (424 passed),
+`cargo test -p forcecraft --test server_cli`, `cargo check -p forcecraft`,
+`./scripts/check-original-prose.sh` and `git diff --check`.
