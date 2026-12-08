@@ -1,0 +1,37 @@
+Summary of the batch 2 server protocol fixes
+
+Scope: Server/src/main.rs and the EV-010 evidence index. No client or GUI file
+was changed.
+
+Finding map:
+
+  1  shelf metadata visibility in change -o and describe.
+  2  reshelve target existence, ownership, status and allocation.
+  3  unshelve -c target existence and ownership.
+  4  property -l combined with -a or -d is a mutation.
+  5  qualified sync operands do not basename-match other directories.
+  6  move requires an open source owned by this client.
+  7  sync preview does not persist resolve state.
+  8  administrative lock recovery revalidates and removes under one write
+     guard.
+
+Deferred items, to be tracked as separate issues and not changed here:
+
+  - A forwarded frame replayed inside the 300 s window still needs a persisted
+    monotonic counter or nonce.
+  - A getrandom failure still falls back instead of failing closed.
+  - Forwarding still opens one commit connection per command.
+
+Residual risks:
+
+  - The tests drive the in-process handler. They do not stand up a live
+    multi-process server for these paths.
+  - The lock-recovery race test makes the client record live before the guarded
+    second pass. It proves the revalidation order without pausing a real
+    thread between an earlier check and the removal.
+  - The property audit test uses the local audit sink and a super user in the
+    protections table; it does not exercise a remote replica process.
+
+Compatibility: command names, field names, flag syntax and short functional
+reply strings were preserved. The new refusals reuse the existing not-opened,
+not-owned, no-such-changelist and permission messages.

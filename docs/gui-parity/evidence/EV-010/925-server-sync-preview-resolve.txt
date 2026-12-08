@@ -1,0 +1,20 @@
+Finding 7 - sync -n preview does not persist resolve state
+
+Changed path: Server/src/main.rs, user-sync preview branch.
+
+The preview branch called sync_keeps_opened_file, which upserts a ResolveRecord
+when an open file has a new head. A preview therefore changed resolve state
+even though it transferred nothing.
+
+Preview now performs the same open-file decision with a read guard and never
+calls the upserting helper. A real sync still records the conflict. The change
+covers both the label-driven path and the ordinary path-selection loop.
+
+Test: lazy_write_tests::sync_preview_does_not_persist_a_resolve_record.
+
+  - An open file has have revision 1 and head revision 2.
+  - user-sync -n a.txt sends no client-OpenFile, leaves resolves empty and
+    leaves have_rev at 1.
+  - A real user-sync a.txt records the resolve key for the client and depot.
+
+Result: passed.

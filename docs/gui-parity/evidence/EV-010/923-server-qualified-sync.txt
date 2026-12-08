@@ -1,0 +1,23 @@
+Finding 5 - qualified sync operands do not basename-match elsewhere
+
+Changed path: Server/src/main.rs, sync_pattern_matches and the sync pattern
+list.
+
+Each sync operand now records whether the original spelling was unqualified.
+The third tuple field is true only when the operand contains no slash. The
+matching helper accepts an exact path, a depot pattern, or the basename of an
+unqualified workspace name. Fully qualified inputs such as
+//depot/a/file.txt#1 no longer fall through to a same-basename file in another
+directory. The file prefilter and revision hydration use the same flag, so they
+do not admit a file the selection step would reject.
+
+Test:
+lazy_write_tests::qualified_sync_revision_does_not_cross_sync_same_basename_files.
+
+  - //depot/a/file.txt and //depot/b/file.txt both exist at revision 1.
+  - sync //depot/a/file.txt#1 sends exactly one client-OpenFile for
+    /ws/a/file.txt and none for /ws/b/file.txt.
+  - A direct check confirms a qualified pattern does not basename-match and an
+    unqualified name still does.
+
+Result: passed.

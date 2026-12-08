@@ -10400,15 +10400,20 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // directory (depot or workspace spelling) to dir/... so a
                 // folder selection transfers its contents. A `#rev` suffix is
                 // split off first so it never becomes part of the depot path.
-                let sync_patterns: Vec<(String, SyncRev)> = {
+                // The third field records whether the operand was an
+                // unqualified workspace name; only those may match another
+                // directory by basename, never a qualified path such as
+                // `//depot/a/file.txt#1`.
+                let sync_patterns: Vec<(String, SyncRev, bool)> = {
                     let st = state.read_ok();
                     let mut expanded = Vec::new();
                     for pattern in raw_patterns {
                         if pattern.starts_with('@') {
-                            expanded.push((pattern, SyncRev::Head));
+                            expanded.push((pattern, SyncRev::Head, false));
                             continue;
                         }
                         let (path, rev) = split_sync_rev(&pattern);
+                        let allow_basename = !path.contains('/');
                         let depot = if path.starts_with("//") {
                             path.to_string()
                         } else {
@@ -10423,16 +10428,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             && !trimmed.contains('*')
                             && has_children
                         {
-                            expanded.push((format!("{trimmed}/..."), rev));
+                            expanded.push((format!("{trimmed}/..."), rev, allow_basename));
                         } else {
-                            expanded.push((depot, rev));
+                            expanded.push((depot, rev, allow_basename));
                         }
                     }
                     expanded
                 };
                 let patterns: Vec<String> = sync_patterns
                     .iter()
-                    .map(|(pattern, _)| pattern.clone())
+                    .map(|(pattern, _, _)| pattern.clone())
                     .collect();
                 // `sync @label` checks out the revisions recorded in a label.
                 if let Some(lbl) = patterns.iter().find(|p| p.starts_with('@')).cloned() {
@@ -10551,10 +10556,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 continue;
                             }
                         } else {
-                            let mut st = state.write_ok();
-                            let base_rev = have_rev.get(&hk).copied().unwrap_or(0);
-                            if sync_keeps_opened_file(&mut st, &client, &local, &depot, rv.rev, base_rev)
-                            {
+                            // A preview only reports what a real sync would do;
+                            // it must not upsert a resolve record.
+                            let opened = {
+                                let st = state.read_ok();
+                                st.opened.values().any(|open| {
+                                    open.client == client && open.depot_file == depot
+                                })
+                            };
+                            if opened {
                                 continue;
                             }
                         }
@@ -10641,16 +10651,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // has no revision rows until the store is read.
                 if sync_patterns
                     .iter()
-                    .any(|(_, rev)| matches!(rev, SyncRev::Number(_)))
+                    .any(|(_, rev, _)| matches!(rev, SyncRev::Number(_)))
                 {
                     let targets: Vec<String> = {
                         let st = state.read_ok();
                         st.files
                             .keys()
                             .filter(|depot| {
-                                sync_patterns.iter().any(|(pattern, _)| {
+                                sync_patterns.iter().any(|(pattern, _, allow_basename)| {
                                     !pattern.starts_with('@')
-                                        && sync_pattern_matches(pattern, depot)
+                                        && sync_pattern_matches(pattern, depot, *allow_basename)
                                 })
                             })
                             .cloned()
@@ -10667,10 +10677,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .iter()
                         .filter(|(depot, _)| {
                             patterns.is_empty()
-                                || patterns.iter().any(|p| {
+                                || sync_patterns.iter().any(|(p, _, allow_basename)| {
                                     depot_matches(p, depot)
-                                        || basename(p) == basename(depot)
-                                        || (p.contains('*') && depot_matches(p, depot))
+                                        || (*allow_basename && basename(p) == basename(depot))
                                 })
                         })
                         .map(|(depot, record)| (depot.clone(), record.without_content()))
@@ -10756,8 +10765,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     // the last synced row and a bare path stays at the head.
                     let mut targets: Vec<u32> = Vec::new();
                     let mut selected_any = false;
-                    for (pattern, selector) in &sync_patterns {
-                        if pattern.starts_with('@') || !sync_pattern_matches(pattern, &depot) {
+                    for (pattern, selector, allow_basename) in &sync_patterns {
+                        if pattern.starts_with('@')
+                            || !sync_pattern_matches(pattern, &depot, *allow_basename)
+                        {
                             continue;
                         }
                         selected_any = true;
@@ -10817,44 +10828,53 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         // A forced sync of an open file that already tracks the
                         // target changes nothing; report it as up-to-date
                         // instead of re-reporting the conflict.
-                        let opened_at_target = {
+                        let opened = {
                             let st = state.read_ok();
                             st.opened.values().any(|open| {
                                 open.client == client && open.depot_file == depot
-                            }) && have_rev.get(&hk) == Some(&target_rev)
+                            })
                         };
+                        let opened_at_target = opened && have_rev.get(&hk) == Some(&target_rev);
                         if opened_at_target {
                             continue;
                         }
                         up_to_date = false;
                         let rev = format!("#{target_rev}");
-                        let kept = {
-                            let mut st = state.write_ok();
-                            let kept = sync_keeps_opened_file(
-                                &mut st, &client, &local, &depot, target_rev, base_rev,
-                            );
+                        if preview {
+                            // A preview only reports what a real sync would do;
+                            // it must not upsert a resolve record.
+                            if opened {
+                                continue;
+                            }
+                        } else {
+                            let kept = {
+                                let mut st = state.write_ok();
+                                let kept = sync_keeps_opened_file(
+                                    &mut st, &client, &local, &depot, target_rev, base_rev,
+                                );
+                                if kept {
+                                    st.have.insert(hk.clone(), local.clone());
+                                    st.have_rev.insert(hk.clone(), target_rev);
+                                }
+                                kept
+                            };
                             if kept {
-                                st.have.insert(hk.clone(), local.clone());
-                                st.have_rev.insert(hk.clone(), target_rev);
+                                if !quiet {
+                                    send_message_line(
+                                        &mut stream,
+                                        "402659753",
+                                        "%depotFile%%depotRev% - is opened and not being changed",
+                                        &[("depotFile", &depot), ("depotRev", &rev)],
+                                    )?;
+                                    send_message_line(
+                                        &mut stream,
+                                        "352327942",
+                                        "... %depotFile% - must resolve %depotRev% before submitting",
+                                        &[("depotFile", &depot), ("depotRev", &rev)],
+                                    )?;
+                                }
+                                continue;
                             }
-                            kept
-                        };
-                        if kept {
-                            if !quiet {
-                                send_message_line(
-                                    &mut stream,
-                                    "402659753",
-                                    "%depotFile%%depotRev% - is opened and not being changed",
-                                    &[("depotFile", &depot), ("depotRev", &rev)],
-                                )?;
-                                send_message_line(
-                                    &mut stream,
-                                    "352327942",
-                                    "... %depotFile% - must resolve %depotRev% before submitting",
-                                    &[("depotFile", &depot), ("depotRev", &rev)],
-                                )?;
-                            }
-                            continue;
                         }
                         if !quiet {
                             send_message_line(
@@ -11376,6 +11396,30 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             ("user", &owner),
                             ("client", &other_client),
                         ],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
+                // A move requires an existing open for the source owned by this
+                // client. Without one there is nothing to turn into
+                // `move/delete`, so refuse before writing either open.
+                let source_open = {
+                    let st = state.read_ok();
+                    st.opened.values().any(|open| {
+                        open.depot_file == from_depot
+                            && open.client == client
+                            && matches!(
+                                open.action.as_str(),
+                                "edit" | "add" | "branch" | "move/add"
+                            )
+                    })
+                };
+                if !source_open {
+                    send_message_line(
+                        &mut stream,
+                        "805379470",
+                        "%path% - file(s) not opened on this client.",
+                        &[("path", from)],
                     )?;
                     send_release(&mut stream)?;
                     continue 'session;
@@ -12458,6 +12502,32 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 };
+                // `-c` selects the changelist that receives the opened files.
+                // Refuse another user's private change before adding opens to
+                // it; a global shelf follows the normal read-visibility rule.
+                if target_change != 0 {
+                    let (target_exists, target_ok) = {
+                        let st = state.read_ok();
+                        match st.changes.get(&target_change) {
+                            Some(target) => (true, shelf_visible_to(&st, &user, target)),
+                            None => (false, false),
+                        }
+                    };
+                    if !target_ok {
+                        if target_exists {
+                            deny_permission(&mut stream)?;
+                        } else {
+                            send_message_line(
+                                &mut stream,
+                                "554768749",
+                                "[%argc% - no|No] such changelist.",
+                                &[("argc", &target_change.to_string())],
+                            )?;
+                        }
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 let rec = { state.write_ok().changes.get(&n).cloned() };
                 let visible = {
                     let st = state.write_ok();
@@ -13047,8 +13117,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue 'session;
                     }
-                    let mut targets = Vec::new();
-                    let mut failure = None;
                     {
                         // Recovery may run against a store-backed deferred file
                         // map; prime each target so an empty open `file_type`
@@ -13059,38 +13127,31 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             ensure_history_for_write(&mut st, root, &depot);
                         }
                     }
-                    {
-                        let st = state.read_ok();
-                        for arg in &paths {
-                            let depot = depot_for(&cwd, arg);
-                            match orphaned_lock_record(&st, &depot) {
-                                Ok((local, previous_user, previous_client)) => {
-                                    targets.push((depot, local, previous_user, previous_client));
-                                }
-                                Err(message) => {
-                                    failure = Some((depot, message));
-                                    break;
-                                }
+                    // Validate and remove under the same write guard. A client
+                    // record that becomes live between an earlier check and the
+                    // removal is seen here and the recovery is refused.
+                    let depots: Vec<String> = paths
+                        .iter()
+                        .map(|arg| depot_for(&cwd, arg))
+                        .collect();
+                    let targets = {
+                        let mut st = state.write_ok();
+                        match recover_orphaned_locks(&mut st, &depots) {
+                            Ok(targets) => targets,
+                            Err((depot, message)) => {
+                                drop(st);
+                                send_message_line(
+                                    &mut stream,
+                                    "805379477",
+                                    "%depotFile% - %reason%",
+                                    &[("depotFile", &depot), ("reason", &message)],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue 'session;
                             }
                         }
-                    }
-                    if let Some((depot, message)) = failure {
-                        send_message_line(
-                            &mut stream,
-                            "805379477",
-                            "%depotFile% - %reason%",
-                            &[("depotFile", &depot), ("reason", &message)],
-                        )?;
-                        send_release(&mut stream)?;
-                        continue 'session;
-                    }
-                    {
-                        let mut st = state.write_ok();
-                        for (_, local, _, _) in &targets {
-                            st.opened.remove(local);
-                        }
-                    }
-                    for (depot, _, previous_user, previous_client) in targets {
+                    };
+                    for (depot, _local, previous_user, previous_client) in targets {
                         audit_lock_recovery(
                             &user,
                             &client,
@@ -14685,7 +14746,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue;
                 }
                 let target = match target_arg {
-                    Some(t) => t,
+                    Some(t) => {
+                        let super_user = is_super_user(&st, &user);
+                        let valid = st.changes.get(&t).map_or(false, |rec| {
+                            (rec.user == user || super_user)
+                                && (rec.status == "pending" || rec.status == "shelved")
+                        });
+                        if !valid {
+                            drop(st);
+                            send_message_line(
+                                &mut stream,
+                                "805379467",
+                                "Change %change% does not exist or is not owned by %user%.",
+                                &[("change", &t.to_string()), ("user", &user)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        t
+                    }
                     None => {
                         let n = st.next_change;
                         st.next_change += 1;
@@ -18835,7 +18914,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
             let positional = args.iter().filter(|arg| !arg.starts_with('-')).count();
             positional < 2 && !has("-d")
         }
-        "user-property" => has("-l"),
+        "user-property" => has("-l") && !has("-a") && !has("-d"),
         _ => false,
     }
 }
@@ -22592,6 +22671,26 @@ fn send_change_form(
             let rec = { state.read_ok().changes.get(&n).cloned() };
             match rec {
                 Some(rec) => {
+                    // Shelf metadata follows the same owner/global-read rule as
+                    // the listing and unshelve paths, so a private shelf's
+                    // description and files cannot leak through `change -o`.
+                    let is_shelf = rec.status == "shelved"
+                        || (rec.status == "pending" && !rec.shelved.is_empty());
+                    if is_shelf {
+                        let visible = {
+                            let st = state.read_ok();
+                            shelf_visible_to(&st, user, &rec)
+                        };
+                        if !visible {
+                            send_message_line(
+                                stream,
+                                "822220069",
+                                "Change %change% unknown.",
+                                &[("change", &n.to_string())],
+                            )?;
+                            return send_release(stream);
+                        }
+                    }
                     let status = if rec.status.is_empty() { "submitted" } else { &rec.status };
                     header(
                         &n.to_string(),
@@ -22915,6 +23014,26 @@ fn send_describe(
         )?;
         return send_release(stream);
     };
+    // A private shelf's metadata is owner-only; a global shelf is readable by
+    // anyone who may read every file it contains. Apply the same rule as the
+    // listing and unshelve paths before emitting the header or file list.
+    let is_shelf = rec.status == "shelved"
+        || (rec.status == "pending" && !rec.shelved.is_empty());
+    if is_shelf {
+        let visible = {
+            let st = state.read_ok();
+            shelf_visible_to(&st, user, &rec)
+        };
+        if !visible {
+            send_message_line(
+                stream,
+                "554768749",
+                "[%argc% - no|No] such changelist.",
+                &[("argc", &num.to_string())],
+            )?;
+            return send_release(stream);
+        }
+    }
     let header = format!(
         "Change {} by {}@{} on {}\n\n\t{}\n\n",
         rec.number,
@@ -23091,9 +23210,12 @@ fn split_sync_rev(p: &str) -> (&str, SyncRev) {
 }
 
 /// Match a sync operand path the same way the sync selection does: recursive
-/// `...`, `*` wildcards, a bare basename, or an exact depot path.
-fn sync_pattern_matches(pattern: &str, depot: &str) -> bool {
-    depot_matches(pattern, depot) || basename(pattern) == basename(depot) || pattern == depot
+/// `...`, `*` wildcards, or an exact depot path. A bare basename also matches,
+/// but only when the caller marks the original operand unqualified.
+fn sync_pattern_matches(pattern: &str, depot: &str, allow_basename: bool) -> bool {
+    depot_matches(pattern, depot)
+        || pattern == depot
+        || (allow_basename && basename(pattern) == basename(depot))
 }
 
 /// Text and revision number for one `diff2` operand. A requested revision that
@@ -24612,6 +24734,32 @@ fn orphaned_lock_record(st: &State, depot: &str) -> Result<(String, String, Stri
         }
         _ => Err("more than one active lock record exists for this path".to_string()),
     }
+}
+
+/// Re-validate and remove the orphaned lock records for `depots` under one
+/// caller-held write guard.
+///
+/// The criterion is checked against the same state that performs the removal,
+/// so a lock whose client record becomes live between an earlier check and the
+/// removal is refused rather than recovered. All paths are validated before
+/// any open is removed, preserving the all-or-nothing behaviour on failure.
+fn recover_orphaned_locks(
+    st: &mut State,
+    depots: &[String],
+) -> Result<Vec<(String, String, String, String)>, (String, String)> {
+    let mut targets = Vec::new();
+    for depot in depots {
+        match orphaned_lock_record(st, depot) {
+            Ok((local, previous_user, previous_client)) => {
+                targets.push((depot.clone(), local, previous_user, previous_client));
+            }
+            Err(message) => return Err((depot.clone(), message)),
+        }
+    }
+    for (_, local, _, _) in &targets {
+        st.opened.remove(local);
+    }
+    Ok(targets)
 }
 
 fn send_opened(
@@ -26615,6 +26763,31 @@ mod lock_enforcement_tests {
     }
 
     #[test]
+    fn move_without_an_open_source_is_refused() {
+        let fixture = fixture("move-no-open", |_, _, _| {});
+        let mut move_request = message("user-move", "alice", "ws1", &fixture.ws1);
+        move_request
+            .put("", "//depot/src.txt")
+            .put("", "//depot/renamed.txt");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[move_request]);
+
+        assert!(saw(&frames, "file(s) not opened on this client"));
+        let st = fixture.state.read_ok();
+        assert!(
+            !st.opened.values().any(|entry| entry.action == "move/add"),
+            "a refused move must not create a destination open"
+        );
+        assert!(
+            !st.opened
+                .values()
+                .any(|entry| entry.depot_file == "//depot/src.txt"),
+            "a refused move must not alter the source"
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
     fn normal_unlock_only_changes_the_callers_own_lock() {
         let fixture = fixture("unlock", |state, ws1, _| {
             state.opened.insert(
@@ -26797,6 +26970,44 @@ mod lock_enforcement_tests {
             .values()
             .any(|entry| entry.client == "ws1" && entry.locked));
         let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn lock_recovery_revalidates_against_live_clients_before_removing() {
+        let mut st = default_state();
+        st.opened.insert(
+            "/old/orphan.bin".to_string(),
+            opened_record(
+                "//depot/a.bin",
+                "orphan-ws",
+                "/old/orphan.bin",
+                true,
+                "binary+l",
+            ),
+        );
+        let depots = vec!["//depot/a.bin".to_string()];
+
+        // The first pass sees an orphan, then the workspace record becomes
+        // live before removal. The guarded second pass must refuse rather than
+        // acting on the stale observation.
+        assert!(orphaned_lock_record(&st, &depots[0]).is_ok());
+        st.clients.insert(
+            "orphan-ws".to_string(),
+            "Client:\torphan-ws\n\nOwner:\talice\n".to_string(),
+        );
+        let (depot, reason) = recover_orphaned_locks(&mut st, &depots).unwrap_err();
+        assert_eq!(depot, "//depot/a.bin");
+        assert!(reason.contains("still owned by alice@orphan-ws"), "{reason}");
+        assert!(
+            st.opened.contains_key("/old/orphan.bin"),
+            "a live lock must survive the recovery pass"
+        );
+
+        // Once the record is orphaned again the same guarded pass removes it.
+        st.clients.remove("orphan-ws");
+        let removed = recover_orphaned_locks(&mut st, &depots).expect("orphan recoverable");
+        assert_eq!(removed.len(), 1);
+        assert!(!st.opened.contains_key("/old/orphan.bin"));
     }
 }
 
@@ -28738,6 +28949,8 @@ mod replication_forward_tests {
             ("user-lock", vec![]),
             ("user-property", vec!["-l", "-n", "k"]),
             ("user-property", vec!["-a", "-n", "k"]),
+            ("user-property", vec!["-l", "-a", "-n", "k", "-v", "v"]),
+            ("user-property", vec!["-l", "-d", "-n", "k"]),
             ("user-change", vec!["-i"]),
             ("user-change", vec!["-d"]),
         ] {
@@ -28788,6 +29001,15 @@ mod read_only_tests {
         assert!(command_is_read_only("user-resolve", &args(&["-n"])));
         assert!(command_is_read_only("user-typemap", &args(&["-o"])));
         assert!(command_is_read_only("user-client", &args(&["-o", "w"])));
+        assert!(command_is_read_only("user-property", &args(&["-l"])));
+        assert!(
+            !command_is_read_only("user-property", &args(&["-l", "-a"])),
+            "property -l -a performs the same write as -a"
+        );
+        assert!(
+            !command_is_read_only("user-property", &args(&["-l", "-d"])),
+            "property -l -d performs the same write as -d"
+        );
     }
 
     #[test]
@@ -28799,6 +29021,8 @@ mod read_only_tests {
             ("user-client", args(&["-i"])),
             ("user-typemap", args(&["-i"])),
             ("user-resolve", args(&["-at", "a.txt"])),
+            ("user-property", args(&["-l", "-a", "-n", "k", "-v", "v"])),
+            ("user-property", args(&["-l", "-d", "-n", "k"])),
             ("unknown-command", args(&[])),
         ] {
             assert!(!command_is_read_only(func, &args), "{func}");
@@ -32601,6 +32825,55 @@ mod audit_tests {
         assert!(
             !auditchain::anchor_path(&log).exists(),
             "disabled mode must not leave a chain anchor"
+        );
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn property_list_with_add_is_audited_and_persisted() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("property-list-add");
+        let root_s = root.to_string_lossy().into_owned();
+        let log = root.join("audit.log");
+        start_audit(&log);
+
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.protects = "super user alice * //...\n".to_string();
+        }
+
+        let mut property = request("user-property", "alice", "wsa");
+        property
+            .put("", "-l")
+            .put("", "-a")
+            .put("", "-n")
+            .put("", "review.key")
+            .put("", "-v")
+            .put("", "7");
+        run(&root, &state, &[property]);
+
+        let lines = audit_lines(&log);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(lines[0]["func"], "user-property");
+        assert_eq!(lines[0]["result"], AUDIT_STATE_CHANGED);
+        assert!(
+            state
+                .read_ok()
+                .properties
+                .iter()
+                .any(|p| p.name == "review.key" && p.value == "7"),
+            "the local write must reach state"
+        );
+        let loaded = metadata::load(&root_s).expect("property write persisted");
+        assert!(
+            loaded
+                .properties
+                .iter()
+                .any(|p| p.name == "review.key" && p.value == "7"),
+            "the local write must reach the store"
         );
 
         stop_audit();
@@ -36573,6 +36846,225 @@ mod lazy_write_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn output_text(frames: &[Message]) -> String {
+        let mut text = String::new();
+        for frame in frames {
+            if let Some(data) = frame.get_str("data") {
+                text.push_str(data);
+            }
+            if let Some(fmt) = frame.get_str("fmt0") {
+                text.push_str(fmt);
+            }
+            if let Some(depot) = frame.get_str("depotFile") {
+                text.push_str(depot);
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn shelf_metadata_is_gated_in_change_form_and_describe() {
+        let root = scratch("shelf-metadata");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.files.insert(
+                "//depot/a.txt".to_string(),
+                file_with_blob(&root_s, "one", "add", 7),
+            );
+            let mut private = shelf_change(&root_s, "alice", false);
+            private.description = "alice-private-shelf".to_string();
+            state.changes.insert(7, private);
+            let mut global = shelf_change(&root_s, "alice", true);
+            global.number = 8;
+            global.description = "alice-global-shelf".to_string();
+            state.changes.insert(8, global);
+        });
+
+        // A private shelf stays invisible to another user through both the
+        // change form and describe, including its description and file list.
+        for (func, flag) in [("user-change", "-o"), ("user-describe", "")] {
+            let mut request = message(func, "bob", "ws2", "/ws");
+            if !flag.is_empty() {
+                request.put("", flag);
+            }
+            request.put("", "7");
+            let text = output_text(&decode_all(&run(&root_s, &state, &[request])));
+            assert!(
+                !text.contains("alice-private-shelf"),
+                "{func} leaked a private shelf description: {text}"
+            );
+            assert!(
+                !text.contains("//depot/a.txt"),
+                "{func} leaked a private shelf file: {text}"
+            );
+        }
+
+        // A global shelf whose files the user can read remains visible.
+        for (func, flag) in [("user-change", "-o"), ("user-describe", "")] {
+            let mut request = message(func, "bob", "ws2", "/ws");
+            if !flag.is_empty() {
+                request.put("", flag);
+            }
+            request.put("", "8");
+            let text = output_text(&decode_all(&run(&root_s, &state, &[request])));
+            assert!(
+                text.contains("alice-global-shelf"),
+                "{func} hid a readable global shelf: {text}"
+            );
+            assert!(
+                text.contains("//depot/a.txt"),
+                "{func} omitted a readable global shelf file: {text}"
+            );
+        }
+
+        // The owner still sees her own private shelf.
+        for (func, flag) in [("user-change", "-o"), ("user-describe", "")] {
+            let mut request = message(func, "alice", "ws1", "/ws");
+            if !flag.is_empty() {
+                request.put("", flag);
+            }
+            request.put("", "7");
+            let text = output_text(&decode_all(&run(&root_s, &state, &[request])));
+            assert!(
+                text.contains("alice-private-shelf"),
+                "{func} hid the owner's own shelf: {text}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reshelve_requires_an_existing_owned_pending_target() {
+        let root = scratch("reshelve-target");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.files.insert(
+                "//depot/a.txt".to_string(),
+                file_with_blob(&root_s, "one", "add", 7),
+            );
+            state.changes.insert(7, shelf_change(&root_s, "alice", false));
+            let mut cross_user = shelf_change(&root_s, "bob", false);
+            cross_user.number = 9;
+            cross_user.client = "ws2".to_string();
+            state.changes.insert(9, cross_user);
+            state.changes.insert(
+                10,
+                ChangeRecord {
+                    number: 10,
+                    user: "alice".to_string(),
+                    client: "ws1".to_string(),
+                    time: 1,
+                    description: "submitted".to_string(),
+                    files: Vec::new(),
+                    status: "submitted".to_string(),
+                    shelved: Vec::new(),
+                    unsubmitted: false,
+                    global: false,
+                },
+            );
+            state.next_change = 20;
+        });
+
+        let mut cross = message("user-reshelve", "alice", "ws1", "/ws");
+        cross.put("", "-s").put("", "7").put("", "-c").put("", "9");
+        let frames = decode_all(&run(&root_s, &state, &[cross]));
+        assert!(frames.iter().any(|frame| frame
+            .get_str("fmt0")
+            .is_some_and(|text| text.contains("not owned by"))));
+        {
+            let st = state.read_ok();
+            assert_eq!(
+                st.changes.get(&9).unwrap().shelved.len(),
+                1,
+                "a cross-user target must not gain shelved files"
+            );
+            assert_eq!(st.next_change, 20);
+        }
+
+        let mut submitted = message("user-reshelve", "alice", "ws1", "/ws");
+        submitted.put("", "-s").put("", "7").put("", "-c").put("", "10");
+        let frames = decode_all(&run(&root_s, &state, &[submitted]));
+        assert!(frames.iter().any(|frame| frame
+            .get_str("fmt0")
+            .is_some_and(|text| text.contains("not owned by"))));
+        {
+            let st = state.read_ok();
+            assert_eq!(st.changes.get(&10).unwrap().status, "submitted");
+            assert!(st.changes.get(&10).unwrap().shelved.is_empty());
+        }
+
+        let mut missing = message("user-reshelve", "alice", "ws1", "/ws");
+        missing.put("", "-s").put("", "7").put("", "-c").put("", "99");
+        let frames = decode_all(&run(&root_s, &state, &[missing]));
+        assert!(frames.iter().any(|frame| frame
+            .get_str("fmt0")
+            .is_some_and(|text| text.contains("not owned by"))));
+        {
+            let st = state.read_ok();
+            assert!(
+                !st.changes.contains_key(&99),
+                "an explicit missing target must not be inserted"
+            );
+            assert_eq!(st.next_change, 20, "a refused target must not advance the counter");
+        }
+
+        // Without -c the server allocates the next change and advances it.
+        let mut allocated = message("user-reshelve", "alice", "ws1", "/ws");
+        allocated.put("", "-s").put("", "7");
+        let frames = decode_all(&run(&root_s, &state, &[allocated]));
+        assert!(frames.iter().any(|frame| frame
+            .get_str("fmt0")
+            .is_some_and(|text| text.contains("files shelved"))));
+        {
+            let st = state.read_ok();
+            let target = st.changes.get(&20).expect("allocated target");
+            assert!(!target.shelved.is_empty());
+            assert_eq!(st.next_change, 21);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unshelve_cannot_add_opens_to_another_users_private_change() {
+        let root = scratch("unshelve-target-owner");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.files.insert(
+                "//depot/a.txt".to_string(),
+                file_with_blob(&root_s, "one", "add", 7),
+            );
+            state.changes.insert(7, shelf_change(&root_s, "alice", true));
+            let mut private = shelf_change(&root_s, "alice", false);
+            private.number = 9;
+            state.changes.insert(9, private);
+        });
+
+        let mut unshelve = message("user-unshelve", "bob", "ws2", "/ws");
+        unshelve
+            .put("", "-s")
+            .put("", "7")
+            .put("", "-c")
+            .put("", "9");
+        let frames = decode_all(&run(&root_s, &state, &[unshelve]));
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-OpenFile")),
+            "an unauthorized target must not receive an open"
+        );
+        assert!(frames.iter().any(|frame| frame
+            .get_str("fmt0")
+            .is_some_and(|text| text.contains("don't have permission"))));
+        assert!(state.read_ok().opened.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn change_record_without_a_global_field_deserializes_as_private() {
         let json = r#"{"number":7,"user":"alice","client":"ws1","time":1,"description":"shelf","files":["//depot/a.txt"],"status":"shelved","shelved":[{"depot_file":"//depot/a.txt","action":"edit"}],"unsubmitted":false}"#;
@@ -36626,6 +37118,136 @@ mod lazy_write_tests {
             "the excluded path must not be recorded as synced"
         );
         drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qualified_sync_revision_does_not_cross_sync_same_basename_files() {
+        let root = scratch("sync-qualified");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            state
+                .clients
+                .insert("ws1".to_string(), client_spec("ws1", "alice", "/ws"));
+            state.files.insert(
+                "//depot/a/file.txt".to_string(),
+                file_with_blob(&root_s, "one", "add", 1),
+            );
+            state.files.insert(
+                "//depot/b/file.txt".to_string(),
+                file_with_blob(&root_s, "two", "add", 1),
+            );
+        });
+
+        let mut sync = message("user-sync", "alice", "ws1", "/ws");
+        sync.put("", "//depot/a/file.txt#1");
+        let frames = decode_all(&run(&root_s, &state, &[sync]));
+        let paths: Vec<String> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-OpenFile"))
+            .filter_map(|frame| frame.get_str("path"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/ws/a/file.txt".to_string()],
+            "a qualified #rev must not refresh a same-basename file"
+        );
+
+        // The basename fallback remains available to an unqualified name.
+        assert!(!sync_pattern_matches(
+            "//depot/a/file.txt",
+            "//depot/b/file.txt",
+            false
+        ));
+        assert!(sync_pattern_matches(
+            "file.txt",
+            "//depot/b/file.txt",
+            true
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_preview_does_not_persist_a_resolve_record() {
+        let root = scratch("sync-preview-resolve");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/a.txt";
+        let local = "/ws/a.txt";
+        let state = loaded_for_write(&root_s, false, |state| {
+            state
+                .clients
+                .insert("ws1".to_string(), client_spec("ws1", "alice", "/ws"));
+            let two_id = write_blob(&root_s, b"two").unwrap();
+            let one_id = write_blob(&root_s, b"one").unwrap();
+            let mut record = file_with_blob(&root_s, "two", "edit", 2);
+            record.head_rev = 2;
+            record.head_change = 2;
+            record.revisions[0].rev = 1;
+            record.revisions[0].action = "add".to_string();
+            record.revisions[0].change = 1;
+            record.revisions[0].content_id = one_id;
+            record.revisions[0].content_size = 3;
+            record.revisions[0].content_digest = md5_hex(b"one");
+            record.revisions.push(Revision {
+                rev: 2,
+                action: "edit".to_string(),
+                change: 2,
+                time: 2,
+                content: Vec::new(),
+                content_id: two_id,
+                content_size: 3,
+                content_digest: md5_hex(b"two"),
+            });
+            state.files.insert(depot.to_string(), record);
+            state.opened.insert(
+                local.to_string(),
+                OpenedFile {
+                    depot_file: depot.to_string(),
+                    action: "edit".to_string(),
+                    local_file: local.to_string(),
+                    change: 0,
+                    locked: false,
+                    client: "ws1".to_string(),
+                    file_type: "text".to_string(),
+                },
+            );
+            let key = have_key("ws1", depot);
+            state.have.insert(key.clone(), local.to_string());
+            state.have_rev.insert(key, 1);
+        });
+
+        let mut preview = message("user-sync", "alice", "ws1", "/ws");
+        preview.put("", "-n").put("", "a.txt");
+        let frames = decode_all(&run(&root_s, &state, &[preview]));
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-OpenFile")),
+            "a preview must not transfer the file"
+        );
+        assert!(
+            state.read_ok().resolves.is_empty(),
+            "a preview must not persist a resolve record"
+        );
+        assert_eq!(
+            state.read_ok().have_rev.get(&have_key("ws1", depot)).copied(),
+            Some(1),
+            "a preview must not advance the have revision"
+        );
+
+        let mut real = message("user-sync", "alice", "ws1", "/ws");
+        real.put("", "a.txt");
+        run(&root_s, &state, &[real]);
+        assert!(
+            state
+                .read_ok()
+                .resolves
+                .contains_key(&resolve_key("ws1", depot)),
+            "a real sync of an open, changed file records the resolve"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

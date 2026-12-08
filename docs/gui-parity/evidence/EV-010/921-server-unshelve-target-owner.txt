@@ -1,0 +1,22 @@
+Finding 3 - unshelve -c target authorization
+
+Changed path: Server/src/main.rs, user-unshelve.
+
+The source shelf was already checked with shelf_visible_to, but the optional -c
+target received opens without any check. A caller could therefore add opens to
+another user's private change.
+
+The handler now validates a nonzero target before touching opens. The target
+must exist and be visible through the same owner, super-user and readable
+global-shelf rule. A missing target returns the normal no-such-changelist
+reply; an existing but invisible target returns the permission denial. The
+default change (no -c, target zero) is unchanged.
+
+Test: lazy_write_tests::unshelve_cannot_add_opens_to_another_users_private_change.
+
+  - Bob unshelves Alice's readable global shelf with -c 9, where 9 is Alice's
+    private change.
+  - No client-OpenFile frame is sent, the permission denial is returned, and
+    no open is recorded in state.
+
+Result: passed.
