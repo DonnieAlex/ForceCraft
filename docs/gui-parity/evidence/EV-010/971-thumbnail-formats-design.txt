@@ -1,0 +1,52 @@
+Thumbnail formats and stored previews — design (2026-12-08)
+
+Issue #470 expands the Files thumbnail grid beyond PNG and adds previews for
+Maya-style scene files. The change is confined to `Gui/src/main.rs` and these
+documents; no server or client-core code changed.
+
+Source priority
+  1. A stored `thumb` revision attribute for the row's head revision. This is
+     the preview slot the service already keeps, so the grid uses it instead of
+     inventing a sidecar or a new preview file type.
+  2. The workspace image, decoded locally.
+  3. An explicit reason icon. Missing, broken and over-limit inputs never
+     become a blank tile.
+
+Format paths
+  - PNG: read within the per-file cap, parse the header, check the side and
+    pixel caps, validate with the installed loader, then hand the bytes to the
+    texture cache.
+  - JPEG/JPG, GIF, BMP, WebP: read within the same per-file cap, parse the
+    source header, apply the same side/pixel caps before any conversion, then
+    convert to a PNG no larger than 160 px per side and validate the result.
+  - Other extensions: the type icon with "not an image".
+  - `.ma`/`.mb`: only the stored attribute can produce a preview; without one
+    the tile says the preview is unavailable. No preview format is invented.
+
+Bounds kept from the existing grid
+  - Per-file read cap: `ui.files.thumbs.max_mb` (1..24 MiB, default 8).
+  - Source side cap: 8,192 px per side.
+  - Source decode cap: 16,000,000 pixels.
+  - Cache caps: 256 entries, 64 MiB held bytes and 48,000,000 decoded pixels,
+    with the existing `(last_used, key)` eviction plan and visible-frame
+    protection.
+  - Conversion output: at most 160 px per side, at most 10 s wall clock and at
+    most 8 MiB of output; the temporary file is removed on success, failure and
+    timeout.
+  - Stored-attribute table: one folder pass, pruned to the current revision
+    keys, hard-capped at 1,024 entries or 32 MiB of attribute text.
+
+Presentation
+  List, 80, 120 and 160 modes keep their existing layout, selection, context
+  menu, keyboard and scroll behavior. The accounting line still reports
+  entries, held MiB and decoded megapixels against the caps.
+
+Failure reasons kept explicit
+  - "not an image" for text/binary rows.
+  - "not local" when no stored preview exists and the workspace copy is gone.
+  - The source header, side, pixel and byte messages for broken or oversized
+    images.
+  - "Maya scene preview is unavailable: the server stores no thumbnail for this
+    revision" for a scene row without a stored preview.
+  - Converter-start, converter-failure and converter-timeout messages when the
+    local conversion path cannot run.

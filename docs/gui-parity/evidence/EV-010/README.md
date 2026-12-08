@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 968 numbered records, contiguous 1–968, and every
+Index status (2026-12-08): 978 numbered records, contiguous 1–978, and every
 record stays named below. The earlier 1–597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
@@ -2737,3 +2737,28 @@ Residual: journal snapshots remain full JSON state snapshots rather than an
 append-only record stream, so no journal restore mode is offered. Gzip output
 uses the system `gzip` command. The live runs used empty disposable roots; a
 large-root recovery drill is not part of this record.
+## Expanded thumbnail formats and scene previews (2026-12-08)
+
+Issue #470 keeps the list/80/120/160 grid and extends its pixel sources. PNG
+decodes directly, JPEG/GIF/BMP/WebP use a bounded conversion to a 160 px PNG,
+and a stored `thumb` revision attribute supplies a preview for any row that has
+one, including `.ma`/`.mb` scene files. A scene row without a stored preview
+keeps an explicit reason. The source byte/side/pixel caps and the 256-entry,
+64 MiB and 48-megapixel cache caps are unchanged.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`969-live-thumb80-formats.png`](969-live-thumb80-formats.png) | #470 | Live 80 px grid: PNG, GIF, BMP, JPEG, WebP and a stored scene preview render; broken PNG and missing scene preview are explicit. |
+| [`970-live-thumb160-formats.png`](970-live-thumb160-formats.png) | #470 | Live 160 px grid with the same sources and the full reason lines. |
+| [`971-thumbnail-formats-design.txt`](971-thumbnail-formats-design.txt) | #470 | Source priority, format paths, bounds and refusal vocabulary. |
+| [`972-thumbnail-conversion-path.txt`](972-thumbnail-conversion-path.txt) | #470 | Converter selection, limits, timeout, output validation and cleanup. |
+| [`973-thumbnail-stored-attribute.txt`](973-thumbnail-stored-attribute.txt) | #470 | Folder fstat pass, hex PNG attribute, cache accounting and table bounds. |
+| [`974-thumbnail-maya-missing.txt`](974-thumbnail-maya-missing.txt) | #470 | Missing scene preview reason and the live `nothumb.ma` check. |
+| [`975-thumbnail-tests.txt`](975-thumbnail-tests.txt) | #470 | Focused 17-test run and the new coverage. |
+| [`976-thumbnail-full-check.txt`](976-thumbnail-full-check.txt) | #470 | Full GUI suite, check, prose, diff and the reserved evidence range. |
+| [`977-live-thumbnail-formats.txt`](977-live-thumbnail-formats.txt) | #470 | Live environment, seed, observed frames and cache lines. |
+| [`978-thumbnail-summary.txt`](978-thumbnail-summary.txt) | #470 | Behavior summary, checks and residuals. |
+
+Residual: local non-PNG decoding needs a local converter; without one the tile
+is an explicit reason. The stored-preview pass is limited to listings that
+contain a scene file. Only X11 was exercised.
