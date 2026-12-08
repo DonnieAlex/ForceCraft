@@ -5,20 +5,21 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 858 numbered records are present, 1–848 plus the
-issue #464 forwarding records 879–888. Records 849–878 belong to issues
-#465/#463/#467, which are still in flight, so the set is intentionally not
-contiguous yet; do not renumber or fill those gaps from this issue. Issue #464
-adds the bounded replica write/lock forwarding design, subset, unit tests,
-two-server acceptance run, per-case state checks, checks and summary
-(879–888). The earlier 1–597 records are unchanged. Issue #450
+Index status (2026-12-08): 888 numbered records, contiguous 1–888, and every
+record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
 the lazy small-body record 778; issue #459 adds the launch-path records
 779–798; issue #452 adds the wildcard listing records 799–808; issue #453 adds
 the streaming read-memory records 809–818; issue #455 adds the global-shelf
-records 819–828; issue #454 adds the first-write records 829–838. Issue #164
+records 819–828; issue #454 adds the first-write records 829–838; issue #457
+adds the Get Revision records 839–848; issue #465 adds the optional-column
+records 849–858; issue #463 adds the lock enforcement and admin recovery
+records 859–868; issue #467 adds the typemap canonicalisation and case records
+869–878; issue #464 adds the bounded replica write/lock forwarding design,
+subset, unit tests, two-server acceptance run, per-case state checks, checks
+and summary (879–888). Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2384,6 +2385,91 @@ requires an explicit suffix. No live GUI frame was captured; its action,
 parser and finish status are unit-tested and the protocol path is live-verified
 from the CLI.
 
+## Optional per-view columns (issue #465, 2026-12-08)
+
+Pending and Submitted can now show the reply-backed Client, Stream, Jobs and
+Shelved fields, and Workspaces can show Stream and Options. The list replies
+still omit most of these fields, so the values are read with the existing
+`user-client -o`, `user-fixes -c` and `changes -s shelved` commands. Optional
+columns start hidden, persist order/width/visibility with the existing column
+state, and are reconciled into old or damaged layouts. A field whose reply has
+not arrived shows `—`; a read empty field stays blank. Submitted Shelved is
+disabled with a stated reason because submitted changes are not shelves.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`849-optional-columns-design.txt`](849-optional-columns-design.txt) | #465 | Column/data-source matrix, absence rules, source map, persistence compatibility, test list and concurrency note. |
+| [`850-optional-columns-focused-tests.txt`](850-optional-columns-focused-tests.txt) | #465 | Focused `optional_column` transcript: 6 passed. |
+| [`851-optional-columns-gui-suite.txt`](851-optional-columns-gui-suite.txt) | #465 | Full `cargo test -p forcecraft-gui`: 357 passed. |
+| [`852-optional-columns-check-and-build.txt`](852-optional-columns-check-and-build.txt) | #465 | `cargo check`, debug build and GUI/server/fcc SHA-256 values. |
+| [`853-optional-columns-checks.txt`](853-optional-columns-checks.txt) | #465 | Original-prose check, evidence-index check and `git diff --check` transcript. |
+| [`854-optional-columns-live-seed.txt`](854-optional-columns-live-seed.txt) | #465 | Disposable server, two workspaces, pending/shelved/submitted seed and server read-back. |
+| [`855-optional-columns-live-pending.txt`](855-optional-columns-live-pending.txt) | #465 | Pending frame values: Client, real empty Stream, JOB-001 and Shelved yes; placeholder transition. |
+| [`856-optional-columns-live-submitted-workspaces.txt`](856-optional-columns-live-submitted-workspaces.txt) | #465 | Submitted Client/Stream/Jobs values and Workspaces Stream/Options values. |
+| [`857-optional-columns-pending.png`](857-optional-columns-pending.png) | #465 | Live Pending Changelists frame with Change/User/Description/Files/Client/Stream/Jobs/Shelved. |
+| [`858-optional-columns-summary.txt`](858-optional-columns-summary.txt) | #465 | Change summary, test counts, verified behavior and residuals. |
+
+Support frames: [`optional-columns-submitted.png`](optional-columns-submitted.png)
+and [`optional-columns-workspaces.png`](optional-columns-workspaces.png).
+
+Residual: Submitted Jobs/Stream reads cover the 200 newest rows; older rows
+keep `—`. Shelf file counts appear only when the process learned the files;
+an older shelf shows `yes` instead of a guessed count. Only Linux X11 was
+exercised, and the server/wire replies were not changed.
+## Lock enforcement and administrative recovery (issue #463, 2026-12-08)
+
+Server-only change. `+l` is now checked on the source and destination of a
+move, and on the destination of integrate/copy using the destination type. An
+explicit `unlock -f -r <reason>` lets a super user recover a lock record only
+when it meets the documented orphan criterion (no client, or a client absent
+from the active map), and writes a `lock-recovery` JSON audit line naming the
+acting admin and the previous owner/client.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`859-lock-enforcement-design.txt`](859-lock-enforcement-design.txt) | #463 | Lock representation, move/integrate rules, target-type choice, supported orphan criterion, admin command, audit fields and unchanged normal-unlock behavior. |
+| [`860-move-lock-conflict-tests.txt`](860-move-lock-conflict-tests.txt) | #463 | Source and destination move conflicts refused with `alice@ws1`; two isolated tests pass and the opens stay unchanged. |
+| [`861-move-lock-holder-test.txt`](861-move-lock-holder-test.txt) | #463 | The lock holder's own move succeeds and produces ws1 move/delete plus move/add records. |
+| [`862-integrate-lock-conflict-test.txt`](862-integrate-lock-conflict-test.txt) | #463 | Integrate into another client's locked target is refused with the owner; no open or resolve is written. |
+| [`863-integrate-target-type-and-holder-tests.txt`](863-integrate-target-type-and-holder-tests.txt) | #463 | An existing `binary+l` target opens locked even when the source is plain text; the holder may copy its own file; merge follows the same target-type rule. |
+| [`864-lock-restart-persistence-test.txt`](864-lock-restart-persistence-test.txt) | #463 | A `+l` open persists through `metadata::load`; ws2 still gets the owner-attributed move refusal after restart. |
+| [`865-admin-lock-recovery-audit-test.txt`](865-admin-lock-recovery-audit-test.txt) | #463 | Orphaned open is removed, recovery names `unknown@orphan-ws`, and the JSON audit carries admin, previous owner/client, depot, reason and result. |
+| [`866-recovery-authorization-and-live-lock-tests.txt`](866-recovery-authorization-and-live-lock-tests.txt) | #463 | Non-admin `-f -r` is denied and leaves the orphan; an admin cannot recover a lock owned by a live client. |
+| [`867-normal-unlock-semantics-tests.txt`](867-normal-unlock-semantics-tests.txt) | #463 | Plain unlock and `unlock -f` without a reason still clear only the caller's own flag. |
+| [`868-lock-enforcement-checks.txt`](868-lock-enforcement-checks.txt) | #463 | Targeted lock suite, full server binary suite, `cargo check`, original-prose check, `git diff --check` and the expected 849–858 evidence-index gap. |
+
+Residual: the recovery action has no GUI surface and is a server/CLI form only;
+the orphan criterion recognises a missing client record, not a stale connection;
+an orphaned open's resolves and have rows are left untouched; the audit record
+uses the configured local JSON path and shipping queue, so an unconfigured
+server writes no audit line.
+
+## Typemap canonicalisation and case (issue #467, 2026-12-08)
+
+Two disposable loopback reference servers (one default, one started with `-C1`)
+and a disposable ForceCraft server on fresh roots. The fixtures use distinctive
+mapped types so a match is visible against the default `text` type, and the
+stored table is shown with the vendor comment header stripped.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`869-typemap-ref-bare-text.txt`](869-typemap-ref-bare-text.txt) | #467 | Reference: `typemap -o` keeps a bare `text` row verbatim; `add` reports `text+C`, `files`/`fstat` keep `text+C`, and an unmatched `.log` stays `text`. |
+| [`870-typemap-fc-before-fix.txt`](870-typemap-fc-before-fix.txt) | #467 | Pre-change ForceCraft on the same fixture reports `text` for the matched `.txt`, so the canonicalisation was missing. |
+| [`871-typemap-ref-base-types.txt`](871-typemap-ref-base-types.txt) | #467 | Reference base-type matrix: text/unicode/utf8/utf16/symlink gain `+C`; binary/apple/resource do not. |
+| [`872-typemap-ref-modifiers.txt`](872-typemap-ref-modifiers.txt) | #467 | Reference modifier matrix: `+C` is inserted before ordinary modifiers, `+D` is hidden and suppresses compression, `+F`/`+X` are shown, `+C` is dropped on binary-storage bases, and `add -t text` is left alone. |
+| [`873-typemap-ref-case-sensitive.txt`](873-typemap-ref-case-sensitive.txt) | #467 | Reference `Case Handling: sensitive`: `....aaa` matches only `a.aaa`, not `a.AAA`; unmatched files take `text`. |
+| [`874-typemap-ref-case-insensitive.txt`](874-typemap-ref-case-insensitive.txt) | #467 | Reference `-C1` (`Case Handling: insensitive`): every case variant matches and the effective type is canonical (`text+CSw`, `binary+l`, `unicode+C`, `utf8+C`). |
+| [`875-typemap-fc-after-fix-case.txt`](875-typemap-fc-after-fix-case.txt) | #467 | ForceCraft after the fix: bare `text` becomes `text+C`; exact-case matching matches 873 for every corresponding file. |
+| [`876-typemap-fc-after-fix-matrices.txt`](876-typemap-fc-after-fix-matrices.txt) | #467 | ForceCraft after the fix reproduces the 871/872 type matrices; only the lexical row order differs. |
+| [`877-typemap-checks.txt`](877-typemap-checks.txt) | #467 | 8 typemap-focused tests pass, the full server binary suite reports 335 passed, plus `cargo check`, original-prose and `git diff --check`. |
+| [`878-typemap-summary.txt`](878-typemap-summary.txt) | #467 | Decision, implementation and residual: case-insensitive server mode stays unsupported; wider ForceCraft-only base/modifier validation is unchanged. |
+
+Residual: ForceCraft has no `-C1` equivalent and always reports
+`Case Handling: sensitive`, so case-insensitive matching is a deliberate
+divergence. The reference rejects `utf16be`/`utf16le`/`utf32*` and `+E` in a
+typemap row while ForceCraft accepts them; that pre-existing validation gap was
+not changed.
+
 ## Replica write/lock forwarding (issue #464, 2026-12-08)
 
 A read replica can forward a small metadata subset to the commit server over
@@ -2402,7 +2488,7 @@ an unreachable or failed commit leaves the replica snapshot unchanged.
 | [`884-replication-forward-write.txt`](884-replication-forward-write.txt) | #464 | Forwarded property write and changelist delete; commit owns the row, replica does not. |
 | [`885-replication-forward-out-of-subset.txt`](885-replication-forward-out-of-subset.txt) | #464 | `edit` gets the explicit routing error and no local open change. |
 | [`886-replication-forward-unreachable.txt`](886-replication-forward-unreachable.txt) | #464 | Stopped commit: precise error, no local row, unchanged change/open state. |
-| [`887-replication-forward-checks.txt`](887-replication-forward-checks.txt) | #464 | Targeted tests, 334-test binary suite, `cargo check`, prose and diff checks. |
+| [`887-replication-forward-checks.txt`](887-replication-forward-checks.txt) | #464 | Targeted tests, post-merge 350-test binary suite, `cargo check`, prose and diff checks. |
 | [`888-replication-forward-summary.txt`](888-replication-forward-summary.txt) | #464 | Commit map, verified behavior and residuals. |
 
 Residual: depot-content/multi-frame writes are not forwarded; successful

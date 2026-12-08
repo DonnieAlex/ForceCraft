@@ -1,0 +1,70 @@
+Lock enforcement and administrative recovery design
+Task: #463
+Branch: issue/463-lock-enforcement
+Base commit: d552dcb (origin/master when the worktree was created)
+Implementation: Server/src/main.rs only; no GUI or schema change.
+
+Lock representation
+-------------------
+The active lock is the server-side `opened` row keyed by the client-local
+path. `OpenedFile.locked` records an explicit lock; a `+l` file type means the
+open owns the exclusive lock even if an explicit unlock cleared the flag. The
+existing record already carries depot, client, action, change, locked and type,
+so no lock table or new persisted field was added.
+
+Move and integrate
+------------------
+`user-move`/`user-rename` now checks the destination and the source before it
+sends the acceptance line or changes either open. A move records a
+move/delete for the source, so another client's lock on the source refuses the
+move exactly as a destination lock does.
+
+`user-integrate`/`user-copy` checks the destination. The destination's own
+file type decides whether the new open is exclusive; a new destination inherits
+the source type. This closes the case where a `+l` target was opened through a
+non-exclusive source without a lock. The same-client check excludes the caller,
+so the current lock holder may continue to move or copy its own file.
+
+The refusal is the existing two-line record: the target path followed by
+"... <path> - also opened by <owner>@<client>". Both lines are emitted before
+any open mutation. The merge handler follows the same destination-type rule so
+its open is consistent with integrate/copy.
+
+Administrative recovery
+-----------------------
+Supported form: `unlock -f -r <reason> <depot-or-client-path>`.
+
+- Super-user only, checked with `is_super_user`.
+- The reason is mandatory, trimmed, and bounded to 1..=512 characters.
+- Recovery is valid only for an orphaned lock record. Supported orphan
+  criterion: the record names no client, or names a client absent from the
+  active client map. An unloaded client's archived spec may supply the previous
+  owner for attribution. A workspace being offline or unreachable is not a
+  criterion; connectivity is not stored on the lock record.
+- A live lock is refused with its owner and client, even with `-f`.
+- Validation of every path completes before any record is removed, so a
+  multi-path recovery cannot partially mutate.
+- Success removes the orphaned open row (and therefore its lock) and writes a
+  `lock-recovery` JSON line to the configured local audit path. Fields: acting
+  `user` and `client`, `depot`, `previousUser`, `previousClient`, `reason`,
+  `result: state-changed`, time and peer IP.
+- Ordinary `unlock` keeps the old ownership check. `unlock -f` without `-r`
+  also keeps the old behavior; only the explicit `-f -r` pair enters the
+  recovery path.
+
+Restart and normal use
+----------------------
+Locks remain ordinary persisted open rows, so the existing restart path keeps
+them. Normal unlock only changes the caller's own record and does not transfer
+ownership to another client.
+
+Source locations at this revision
+---------------------------------
+Server/src/main.rs:10792  user-move/user-rename handler
+Server/src/main.rs:12470  user-lock/user-unlock handler, including recovery
+Server/src/main.rs:12638  user-integrate/user-copy handler
+Server/src/main.rs:1288   audit_lock_recovery
+Server/src/main.rs:23978  exclusive_open_conflict
+Server/src/main.rs:23994  opened_record_holds_lock
+Server/src/main.rs:24016  lock_record_is_orphaned
+Server/src/main.rs:24026  orphaned_lock_record

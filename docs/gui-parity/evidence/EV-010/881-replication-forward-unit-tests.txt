@@ -8,7 +8,7 @@ Result:
   running 2 tests
   test replication_forward_tests::forwarded_user_allowlist_fails_closed ... ok
   test replication_forward_tests::forwarded_subset_is_bounded ... ok
-  test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 332 filtered out
+  test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 348 filtered out
 
 Covered:
 

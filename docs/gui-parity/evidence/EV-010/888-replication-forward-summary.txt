@@ -10,7 +10,8 @@ Commit mapping
   - replica routing before prepare_write_files;
   - user-pull allowed on a replica so the snapshot can be refreshed;
   - tiered startup log for configured and unconfigured forwarding.
-- Server/tests/replication_forward.rs: two-process loopback test.
+- Server/tests/replication_forward.rs: two-process loopback test; the branch
+  also merges origin/master with #465/#463/#467 before pushing.
 - docs/server-replication.md: topology, subset, authentication, operator
   configuration and remaining limits.
 - docs/server-usability-roadmap.md: replication status and checklist.
