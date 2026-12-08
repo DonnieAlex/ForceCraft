@@ -1,0 +1,29 @@
+Case-insensitive server mode: flag, environment and info (issue #511)
+
+Accepted inputs
+
+  forcecraft -C1 -r <root> -p <host:port>
+  FORCECRAFT_CASE_HANDLING=insensitive forcecraft -r <root> -p <host:port>
+  FORCECRAFT_CASE_INSENSITIVE=1 forcecraft -r <root> -p <host:port>
+
+Values for FORCECRAFT_CASE_HANDLING are sensitive and insensitive (the
+spellings 1/true/yes and 0/false/no are also accepted). A value outside that
+set is refused during startup instead of silently selecting a mode.
+
+Precedence
+
+1. -C1 on the command line.
+2. FORCECRAFT_CASE_HANDLING, then FORCECRAFT_CASE_INSENSITIVE.
+3. The mode stored with the server state.
+
+The resolved value is visible as FORCECRAFT_CASE_HANDLING in the running
+server environment.
+
+Observed report
+
+  $ p4 info | grep "Case Handling"
+  Case Handling: sensitive        # default, or FORCECRAFT_CASE_HANDLING=sensitive
+  Case Handling: insensitive      # -C1 or an insensitive environment value
+
+The user-info handler builds the field from the stored flag, so a restart
+without an explicit value reports the same mode that was saved.

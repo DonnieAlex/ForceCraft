@@ -1,0 +1,20 @@
+Case-insensitive server mode: default regression (issue #511)
+
+The default server has the stored flag false, so the path and name matchers
+take their original exact branch. No new comparison runs unless the mode is
+on.
+
+Observed
+
+- A repository stores //depot/Case.txt. `p4 files //depot/case.txt` returns
+  no file row.
+- `p4 info` reports Case Handling: sensitive.
+- The exact-case typemap test still matches `....aaa` only to `a.aaa` and not
+  to `a.AAA`.
+- The prior add test still applies a matching typemap row and leaves a
+  mismatched-case extension at the plain text default.
+- In exact mode the indexed metadata query path is selected as before; the
+  case-insensitive snapshot fallback is not used.
+
+The existing test suite beyond the new cases is green, so the default output
+and stored paths remain unchanged.

@@ -1,0 +1,29 @@
+Case-insensitive server mode: files and fstat (issue #511)
+
+Fixture
+
+Stored path: //depot/Mixed/Case.TXT with one revision. The client view maps
+//depot/... to the workspace, and the server runs in case-insensitive mode.
+
+Commands
+
+  p4 files //depot/mixed/case.txt
+  p4 fstat //depot/mixed/case.txt
+
+Observed
+
+  //depot/Mixed/Case.TXT#1 - add change 1 (text)
+
+  ... depotFile //depot/Mixed/Case.TXT
+  ... headAction add
+  ... headRev 1
+
+The query spelling is lower case while the stored spelling keeps the original
+mixed case. The same behaviour applies to a wildcard or bare basename query
+because the snapshot matcher applies the active case rule to every comparison.
+
+Default mode
+
+With the flag off the same query returns no row: the stored path and the query
+are compared byte-for-byte. The default-mode regression test asserts that the
+row is absent and that user-info still reports sensitive.
