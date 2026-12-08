@@ -5,11 +5,14 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1068 numbered records, contiguous 1-1068, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
+Index status (2026-12-08): 1068 numbered records are present plus this branch's
+1119-1128 performance records. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
-1049-1058 (#473) and 1059-1068 (#515) were added in order. The earlier 1-597
-records are unchanged. The batch 2account binding and redaction, `+l` type preservation, targeted unshelve
+1049-1058 (#473) and 1059-1068 (#515) were added in order. Records 1069-1118
+belong to #474 (1069-1078), #513 (1079-1088), #512 (1089-1098), #518
+(1099-1108) and #514 (1109-1118), which merge before this change; the merged
+set is contiguous 1-1128. The earlier 1-597
+records are unchanged. The batch 2 account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
 GUI/client review records 909–918 cover MFA success classification, enrollment
 capture clearing, shelf promotion acknowledgements, the unused-helper removal
@@ -2977,7 +2980,7 @@ identity. Forwarding remains a bounded metadata-only subset.
 ## Charset boundary (2026-12-08)
 
 Issue #473 resolves the charset boundary. [Decision
-0009](../../decisions/0009-charset-boundary.md) keeps per-connection conversion
+0009](../../../decisions/0009-charset-boundary.md) keeps per-connection conversion
 out of scope for the 0.2.x line. `-C`/`-Q` and the configured charset names
 accept UTF-8 spellings only and refuse every other value before connecting
 (#513); the server refuses non-UTF-8 command arguments instead of replacing
@@ -3028,3 +3031,37 @@ stable record format; no record can be saved until a store and a reopened
 decision exist. The two earlier evidence ranges 1039-1048 (#516) and 1049-1058
 (#473) must merge before this range, so the local evidence-index check reports
 those numbers as missing until then.
+
+## Performance baseline refresh (2026-12-08, issue #479)
+
+Issue #479 re-runs the dated server baseline on commit `c42937a` after batches
+1-3. The 2026-12-04 rows remain in
+[`../../../load-benchmarks.md`](../../../load-benchmarks.md) as the historical
+baseline; the new 2026-12-08 table leads that page. The 1M/10M acceptance,
+64-client full profile, mixed 300-session storm and the persistent-session
+read/write shapes were measured with the same harnesses and flags. First-write
+priming and persistent-session locking match their earlier values; the
+store+lazy fork-per-command read path uses about five times the server CPU of
+the 2026-12-04 row, and the 64-client peak RSS is now dominated by
+cache-retained 1 MiB bodies. Records 1119-1128.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1119-perf-baseline-method.txt`](1119-perf-baseline-method.txt) | #479 | Commit, binary hashes, host state, exact commands and profile flags. |
+| [`1120-1m-acceptance.txt`](1120-1m-acceptance.txt) | #479 | 1M store+lazy startup, listing, restart, restore and the first add/submit. |
+| [`1121-10m-acceptance.txt`](1121-10m-acceptance.txt) | #479 | 10M store+lazy startup, listing, restart, memory and restore. |
+| [`1122-64-client-default.txt`](1122-64-client-default.txt) | #479 | 64-client default path for both clients, three-run medians and the cache-off RSS diagnostic. |
+| [`1123-64-client-store-lazy.txt`](1123-64-client-store-lazy.txt) | #479 | 64-client store+lazy path, the read-CPU increase and the cache-off diagnostic. |
+| [`1124-mixed-300-default.txt`](1124-mixed-300-default.txt) | #479 | Mixed 300-session default run, three-run medians and host noise. |
+| [`1125-mixed-300-store-lazy.txt`](1125-mixed-300-store-lazy.txt) | #479 | Mixed 300-session store+lazy run and the p50 comparison. |
+| [`1126-persistent-read.txt`](1126-persistent-read.txt) | #479 | Persistent read-only shapes at 64 and 256 sessions; unchanged. |
+| [`1127-persistent-write.txt`](1127-persistent-write.txt) | #479 | Persistent 25%-write and all-write shapes at 64, 128 and 256 sessions; unchanged. |
+| [`1128-perf-baseline-summary.txt`](1128-perf-baseline-summary.txt) | #479 | Measured effect of the batch 1-3 paths, checks and residual limits. |
+
+Residual: the host was shared during the session, so absolute throughput is a
+conservative figure; CPU time and the cache-off diagnostic carry the
+regression signal. The store+lazy read CPU increase is narrowed to the
+store-backed read handlers but not attributed to one command. Synthetic rows
+share one body, store+lazy remains opt-in, and the profiles are loopback only.
+The local evidence-index check reports 1069-1118 missing until #474, #513,
+#512, #518 and #514 merge ahead of this range.

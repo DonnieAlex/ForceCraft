@@ -1,0 +1,62 @@
+Performance baseline refresh — summary (2026-12-08)
+Issue #479. Records 1119-1128. Commit c42937a.
+
+Delivered
+  The 2026-12-04 baseline tables were re-run on the current tree and a dated
+  2026-12-08 table now leads docs/load-benchmarks.md. The older rows are kept
+  and labelled as the historical 2026-12-04 baseline. The persistent-session
+  read and write shapes from #477 were re-run on the same commit and match
+  their earlier values. No product source, test or workflow file changed.
+
+Changed read and write paths in batches 1-3
+  - Streaming reads (#452, #453): wildcard, bare-basename and unbounded
+    print/grep/sizes now scan the store and decode one head record at a time.
+  - First-write priming (#454): open/submit/shelve prime only the depots and
+    rows the command touches instead of materializing the deferred map.
+  - Filetype semantics (#507): type keywords, mode bits, aliases and
+    auto-detection change classification in the client and preview surfaces,
+    not the server read/write handlers measured here.
+
+Measured effect
+  - First-write priming holds: at 1M rows the first add is 14 ms and the first
+    submit 13 ms at a 9.6 MiB HWM, with byte-exact restart and restore. That is
+    the same result as the 2026-12-07 record.
+  - Memory stays flat with row count: 1M starts at 8.0 MiB and lists at
+    9.8 MiB HWM; 10M starts at 8.1 MiB and lists at 9.6 MiB HWM.
+  - The store+lazy fork-per-command read path is the one measured regression.
+    The same 64-client profile that used 2.35-2.51 s of server CPU on
+    2026-12-04 now uses 12.1-13.4 s, and read p50 rises from about 14 ms to
+    32-33 ms. The default path still uses about 2 s, and the persistent
+    in-process read shape is unchanged at 0.038/0.122 ms p50. The cost is
+    therefore in the store-backed command handlers, not in the shared lock or
+    the client.
+  - Peak RSS in the 64-client profile rises from 52-60 MiB to 174-188 MiB.
+    Bounding the lazy-body and metadata caches to one entry drops it to
+    66.4 MiB (default) and 70.4 MiB (store+lazy) without changing throughput.
+    The delta is cache-retained 1 MiB bodies, not a metadata map.
+  - Filetype work has no measured signal in these profiles: the load and storm
+    harnesses do not invoke preview, type detection or the GUI.
+
+Checks at this commit
+  ./scripts/check-original-prose.sh   ok
+  git diff --check                    ok
+  scripts/check-evidence-index.sh     1: expected contiguous-set failure only
+
+  The index check reports numbers 1069-1118 missing and the new 1119-1128
+  files as unseen until this README update. The range 1069-1118 is reserved for
+  #474 (1069-1078), #513 (1079-1088), #512 (1089-1098), #518 (1099-1108) and
+  #514 (1109-1118); those merge before this change, so the merged set is
+  contiguous 1-1128. No record was renumbered.
+
+Residual limits
+  - The host was shared: one-minute load stayed near 10-15 and five-minute load
+    near 34-58, so absolute throughput and p50 understate an idle-host result.
+    Medians, blocked proportions and CPU time are the comparison figures.
+  - The 64-client and mixed profiles are loopback and fork a client process per
+    operation; TLS, real disk and multi-host networking are not covered.
+  - The 1M/10M acceptance rows are synthetic and every row shares one body.
+  - The cause of the store+lazy read CPU increase is not isolated to one
+    command in this refresh; the evidence narrows it to the store-backed read
+    handlers and excludes the cache and the shared lock. It remains a follow-up
+    measurement target.
+  - Store+lazy remains opt-in and the default whole-map path is unchanged.

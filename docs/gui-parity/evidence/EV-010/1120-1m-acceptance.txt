@@ -1,0 +1,61 @@
+1M store+lazy acceptance and first write (2026-12-08)
+Issue #479. Commit c42937a, server SHA-256 833c0615..., client SHA-256
+c7b61abd....
+
+Claim
+  At 1,000,001 synthetic rows on the store+lazy path, the current tree starts
+  in 429 ms at 8.0 MiB RSS, lists all 1,000,001 rows in 4.0 s at a 9.8 MiB
+  high-water mark, restarts in 418 ms, and passes backup/restore. A separate
+  run with --first-write keeps the batch 1 priming result: the first add is
+  14 ms at a 9.6 MiB high-water mark and the first submit is 13 ms, and the
+  written file survives a restart with a byte-exact print.
+
+Runs
+  Two roots, each seeded by scripts/acceptance-1m.sh after a real fcc submit of
+  //depot/seed.txt. The synthetic rows are clones of that file and share its
+  body; --body-bytes was not set. Both runs reported failures=0.
+
+  Measurement               Read-only run       First-write run
+  synthetic rows            1,000,001           1,000,001
+  metadata seed             8,502 ms            8,254 ms
+  startup                   429 ms              432 ms
+  startup RSS / HWM         8.0 / 8.0 MiB       7.8 / 7.9 MiB
+  full listing              4,041 ms            4,006 ms
+  listing lines             1,000,001           1,000,001
+  full-listing HWM          9.8 MiB             9.6 MiB
+  files -m 1000             10 ms               22 ms
+  targeted fstat            20/20, 18.4 ms avg  20/20, 18.3 ms avg
+  restart                   418 ms, 8.0 MiB     417 ms, 8.0 MiB
+  backup copy               passed (180 ms)     passed
+  restore files -m 1        passed (18 ms)      passed (18 ms)
+
+First write
+  Pre-write RSS / HWM       8.4 / 9.6 MiB
+  First add                 14 ms, 8.8 / 9.6 MiB
+  First submit              13 ms, 8.9 / 9.6 MiB
+  Restart durability        one row, print exact
+
+Comparison
+  The 2026-12-03 M7 record (EV-010 124) reported 389 ms startup at 7.4 MiB,
+  4.1 s for the full listing at 8.9 MiB HWM and a 384 ms restart. The
+  2026-12-07 first-write record (EV-010 832-835) reported 14 ms first add,
+  13 ms first submit and a 9.2 MiB HWM. The current values are within the
+  expected host variance for startup and listing, and first-write priming is
+  unchanged. Startup and listing work remain flat in memory as the row count
+  grows.
+
+Commands
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    TMPDIR=/tmp/opencode SERVER_BIN=target/release/forcecraft \
+    FCC=target/release/fcc \
+    scripts/acceptance-1m.sh --files 1000000 --timeout 1800 --keep
+
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    TMPDIR=/tmp/opencode SERVER_BIN=target/release/forcecraft \
+    FCC=target/release/fcc \
+    scripts/acceptance-1m.sh --files 1000000 --timeout 1800 \
+      --first-write --keep
+
+Limits
+  Synthetic single-host store; every row shares one body. Store+lazy remains
+  an opt-in path and the default whole-map path is not part of this record.
