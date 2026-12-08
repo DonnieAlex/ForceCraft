@@ -14,3 +14,6 @@ unimplemented.
 - [0003 — Local search only; no hosted search or review service](0003-search-review-boundary.md)
   — Find File, `fcc grep` and the History filter are the supported search
   surfaces; hosted search and review stay disabled with no endpoint or upload.
+- [0004 — Private repository, per-release corresponding source](0004-source-distribution.md)
+  — the repository stays private; every release attaches the source archive
+  from the released commit, and the pair is retained or withdrawn together.

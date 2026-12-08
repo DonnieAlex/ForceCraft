@@ -13,6 +13,15 @@ release gate and sign-off table live in
 [`release-clean-room.md`](release-clean-room.md). Read both before changing a
 key.
 
+## Current release status
+
+`v0.2.0`, the first public release, is **checksum-only**. No
+`FORCECRAFT_SIGNING_KEY` secret is configured, so the release publishes SHA-256
+files and no `.asc` assets. The v0.2.0 notes and the sign-off table in
+[`release-clean-room.md`](release-clean-room.md) state this explicitly.
+Configuring a key remains open in issue #461; until then, do not describe a
+ForceCraft release as signed.
+
 ## 0. Policy at a glance
 
 - **Unsigned by default.** The release job publishes
