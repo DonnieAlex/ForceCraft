@@ -1,0 +1,31 @@
+Checkpoint mode (issue #506)
+Branch: issue/506-server-cli
+
+`-jc` reuses the administrative checkpoint path: it flushes the current state
+to the primary store, asks the metadata layer for a consistent SQLite snapshot,
+writes the blob manifests and rotates the journal. It exits after the work; it
+never enters the listener loop.
+
+  forcecraft -r /tmp/opencode/fc-506/root \
+             -J /tmp/opencode/fc-506/custom.journal -jc
+  forcecraft: journal /tmp/opencode/fc-506/custom.journal.1
+  forcecraft: checkpoint /tmp/opencode/fc-506/root/checkpoint.1.db
+
+Files:
+
+  root/checkpoint.1.db      98304 bytes, mode 0600
+  root/checkpoint.1.blobs       0 bytes, mode 0600
+  custom.journal                0 bytes, mode 0600
+  custom.journal.1            945 bytes, mode 0600
+
+The checkpoint verifies with the same binary:
+
+  forcecraft -r /tmp/opencode/fc-506/root \
+             -jv /tmp/opencode/fc-506/root/checkpoint.1.db
+  forcecraft: verified /tmp/opencode/fc-506/root/checkpoint.1.db
+
+The operation created no server process, no pid file and no listener. A second
+run advanced the checkpoint number instead of overwriting the first file.
+
+Unit test `checkpoint_mode_writes_files_and_verifies_without_a_server` covers
+the file set and verification.

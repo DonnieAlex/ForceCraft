@@ -11,10 +11,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
@@ -4421,15 +4422,116 @@ fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfi
 
 /// What the command line asks the executable to do before any server state,
 /// configuration or environment is read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum LaunchAction {
+    #[default]
     Run,
     Version,
     Help,
 }
 
-/// Pick the first recognized option. Unknown arguments keep the historical
-/// no-argument startup so existing service wrappers are unaffected.
+/// The high-level operation selected by the command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum CliMode {
+    #[default]
+    Serve,
+    Checkpoint,
+    JournalRotate,
+    DumpCheckpoint,
+    VerifySnapshot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Compression {
+    #[default]
+    None,
+    Both,
+    Checkpoint,
+}
+
+/// Parsed server command line. Missing values and unknown options are errors;
+/// nothing in this structure touches the filesystem or opens a socket.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ServerCli {
+    mode: CliMode,
+    root: Option<String>,
+    port: Option<String>,
+    log: Option<String>,
+    journal: Option<String>,
+    audit: Option<String>,
+    debug: Option<String>,
+    prefix: Option<String>,
+    snapshot_file: Option<String>,
+    pid_file: Option<Option<String>>,
+    threads: Option<usize>,
+    quiet: bool,
+    daemon: bool,
+    daemon_safe: bool,
+    single_threaded: bool,
+    inetd: bool,
+    maintenance: bool,
+    case_insensitive: bool,
+    compression: Compression,
+}
+
+/// Effective server settings after applying the documented precedence:
+/// explicit option, then environment, then built-in default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedConfig {
+    root: String,
+    bind: String,
+    port: u16,
+    journal: String,
+    log: Option<String>,
+    audit: Option<String>,
+    debug: Option<String>,
+    threads: Option<usize>,
+    quiet: bool,
+}
+
+const SERVER_HELP: &str = "\
+Usage:
+  forcecraft [SERVER OPTIONS]
+  forcecraft -jc [-z|-Z] [PREFIX]
+  forcecraft -jj [-z] [PREFIX]
+  forcecraft -jd [-z] FILE
+  forcecraft -jv FILE
+
+Start the server (default):
+  -r ROOT            Store server state under ROOT.
+  -p PORT            Listen on PORT or on HOST:PORT.
+  -L FILE            Write diagnostics to FILE instead of standard error.
+  -J FILE            Use FILE for journal snapshots.
+  -A FILE            Append command audit records to FILE.
+  -q                 Do not print startup notices.
+  -d, --daemonsafe   Continue in the background; --daemonsafe also closes stdio.
+  -f                 Stay in one process and keep standard input untouched.
+  -i                 Serve one connection over standard input and output.
+  -n                 Start in maintenance mode and refuse write commands.
+  -v LEVEL           Set the debug-level text shown by configuration commands.
+  -N THREADS         Request THREADS worker threads.
+  --pid-file[=FILE]  Write the process id to FILE (default ROOT/server.pid).
+  -C1                Request case-insensitive names (rejected: not implemented).
+
+Checkpoint and journal:
+  -jc [PREFIX]       Write a checkpoint, rotate the journal and truncate it.
+  -jj [PREFIX]       Rotate the journal without writing a checkpoint.
+  -jd FILE           Write a checkpoint to FILE.
+  -jv FILE           Check a checkpoint or journal, including a .gz file.
+  -z                 Compress the checkpoint and journal output.
+  -Z                 Compress the checkpoint and leave the journal plain.
+
+General:
+  -h, --help         Show this text.
+  -V, --version      Show the version.
+
+An explicit option overrides the matching environment variable, and the
+environment overrides the built-in default. Starting with no options uses the
+FORCECRAFT_* and P4* environment described in the server documentation.
+";
+
+/// Pick the first recognized early-exit option. Help and version still win
+/// over an unknown argument, matching the previous command-line behavior.
 fn launch_action(arguments: &[String]) -> LaunchAction {
     for argument in arguments {
         match argument.as_str() {
@@ -4451,17 +4553,336 @@ fn handle_launch_action(action: LaunchAction, out: &mut impl Write) -> bool {
             true
         }
         LaunchAction::Help => {
-            let _ = writeln!(
-                out,
-                "forcecraft {SERVER_VERSION}\n\n\
-                 Usage: forcecraft [--version|-V] [--help|-h]\n\n\
-                 Run without arguments to start the server. Configuration comes from the\n\
-                 FORCECRAFT_PORT, FORCECRAFT_ROOT, FORCECRAFT_BIND and related environment\n\
-                 variables."
-            );
+            let _ = writeln!(out, "forcecraft {SERVER_VERSION}\n");
+            let _ = write!(out, "{SERVER_HELP}");
             true
         }
     }
+}
+
+fn take_option_value(
+    arguments: &[String],
+    index: &mut usize,
+    option: &str,
+) -> Result<String, String> {
+    let Some(value) = arguments.get(*index + 1) else {
+        return Err(format!("option {option} needs a value"));
+    };
+    if value.starts_with('-') && value.len() > 1 {
+        return Err(format!("option {option} needs a value"));
+    }
+    *index += 1;
+    Ok(value.clone())
+}
+
+fn take_optional_prefix(arguments: &[String], index: &mut usize) -> Option<String> {
+    let Some(value) = arguments.get(*index + 1) else {
+        return None;
+    };
+    if value.starts_with('-') {
+        return None;
+    }
+    *index += 1;
+    Some(value.clone())
+}
+
+fn set_cli_mode(cli: &mut ServerCli, mode: CliMode, option: &str) -> Result<(), String> {
+    if cli.mode != CliMode::Serve && cli.mode != mode {
+        return Err(format!(
+            "{option} cannot be combined with another checkpoint or journal mode"
+        ));
+    }
+    cli.mode = mode;
+    Ok(())
+}
+
+fn parse_server_cli(arguments: &[String]) -> Result<ServerCli, String> {
+    let mut cli = ServerCli::default();
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let argument = arguments[index].clone();
+        match argument.as_str() {
+            "-h" | "--help" | "-V" | "--version" => {}
+            "-r" => cli.root = Some(take_option_value(arguments, &mut index, "-r")?),
+            "-p" => cli.port = Some(take_option_value(arguments, &mut index, "-p")?),
+            "-L" => cli.log = Some(take_option_value(arguments, &mut index, "-L")?),
+            "-J" => cli.journal = Some(take_option_value(arguments, &mut index, "-J")?),
+            "-A" => cli.audit = Some(take_option_value(arguments, &mut index, "-A")?),
+            "-v" => cli.debug = Some(take_option_value(arguments, &mut index, "-v")?),
+            "-N" => {
+                let value = take_option_value(arguments, &mut index, "-N")?;
+                let threads = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("option -N needs a positive thread count, got '{value}'"))?;
+                if threads == 0 {
+                    return Err("option -N needs a positive thread count".to_string());
+                }
+                cli.threads = Some(threads);
+            }
+            "-q" => cli.quiet = true,
+            "-d" => cli.daemon = true,
+            "--daemonsafe" => {
+                cli.daemon = true;
+                cli.daemon_safe = true;
+            }
+            "-f" => cli.single_threaded = true,
+            "-i" => cli.inetd = true,
+            "-n" => cli.maintenance = true,
+            "-C1" => cli.case_insensitive = true,
+            "--pid-file" => cli.pid_file = Some(None),
+            "-jc" => {
+                set_cli_mode(&mut cli, CliMode::Checkpoint, "-jc")?;
+                cli.prefix = take_optional_prefix(arguments, &mut index);
+            }
+            "-jj" => {
+                set_cli_mode(&mut cli, CliMode::JournalRotate, "-jj")?;
+                cli.prefix = take_optional_prefix(arguments, &mut index);
+            }
+            "-jd" => {
+                set_cli_mode(&mut cli, CliMode::DumpCheckpoint, "-jd")?;
+                cli.snapshot_file =
+                    Some(take_option_value(arguments, &mut index, "-jd")?);
+            }
+            "-jv" => {
+                set_cli_mode(&mut cli, CliMode::VerifySnapshot, "-jv")?;
+                cli.snapshot_file =
+                    Some(take_option_value(arguments, &mut index, "-jv")?);
+            }
+            "-z" => {
+                if cli.compression == Compression::Checkpoint {
+                    return Err("-z and -Z cannot be combined".to_string());
+                }
+                cli.compression = Compression::Both;
+            }
+            "-Z" => {
+                if cli.compression == Compression::Both {
+                    return Err("-z and -Z cannot be combined".to_string());
+                }
+                cli.compression = Compression::Checkpoint;
+            }
+            value if value.starts_with("--pid-file=") => {
+                let name = value.trim_start_matches("--pid-file=").to_string();
+                if name.is_empty() {
+                    return Err("option --pid-file= needs a file name".to_string());
+                }
+                cli.pid_file = Some(Some(name));
+            }
+            value if value.starts_with('-') => {
+                return Err(format!("unknown option '{value}'"));
+            }
+            value => return Err(format!("unexpected argument '{value}'")),
+        }
+        index += 1;
+    }
+
+    if cli.case_insensitive {
+        return Err(
+            "-C1 requests case-insensitive name handling; that mode is not implemented"
+                .to_string(),
+        );
+    }
+    if cli.compression != Compression::None && cli.mode == CliMode::Serve {
+        return Err("-z and -Z need a checkpoint or journal mode".to_string());
+    }
+    if cli.compression != Compression::None && cli.mode == CliMode::VerifySnapshot {
+        return Err("-jv checks compressed input itself; do not add -z or -Z".to_string());
+    }
+    if cli.mode != CliMode::Serve && cli.daemon {
+        return Err("daemon mode cannot be combined with a checkpoint or journal mode".to_string());
+    }
+    if cli.mode != CliMode::Serve && cli.inetd {
+        return Err("inetd mode cannot be combined with a checkpoint or journal mode".to_string());
+    }
+    if cli.mode != CliMode::Serve && cli.pid_file.is_some() {
+        return Err("--pid-file needs a running server, not a checkpoint or journal mode".to_string());
+    }
+    if cli.inetd && cli.daemon {
+        return Err("-i cannot be combined with -d or --daemonsafe".to_string());
+    }
+    if cli.single_threaded && cli.daemon {
+        return Err("-f cannot be combined with -d or --daemonsafe".to_string());
+    }
+    if cli.mode == CliMode::DumpCheckpoint && cli.snapshot_file.is_none() {
+        return Err("-jd needs a checkpoint file".to_string());
+    }
+    if cli.mode == CliMode::VerifySnapshot && cli.snapshot_file.is_none() {
+        return Err("-jv needs a checkpoint or journal file".to_string());
+    }
+    Ok(cli)
+}
+
+/// Parse the accepted listener forms: PORT, HOST:PORT, [V6]:PORT, and a
+/// `tcp:`, `tcp4:` or `tcp64:` prefix. TLS listeners keep using the existing
+/// certificate environment variables and are refused here rather than silently
+/// downgraded to plaintext.
+fn parse_port_spec(value: &str) -> Result<(Option<String>, u16), String> {
+    let text = value.trim();
+    if text.is_empty() {
+        return Err("empty port specification".to_string());
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut rest = text;
+    for prefix in ["tcp64:", "tcp4:", "tcp:"] {
+        if lower.starts_with(prefix) {
+            rest = &text[prefix.len()..];
+            break;
+        }
+    }
+    if lower.starts_with("ssl") {
+        return Err(format!(
+            "TLS listener '{value}' is not configured here; use the FORCECRAFT_TLS_* environment"
+        ));
+    }
+    let (host, port_text) = if rest.starts_with('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(format!("invalid IPv6 listener '{value}'"));
+        };
+        let host = &rest[1..end];
+        let tail = &rest[end + 1..];
+        let port = tail.strip_prefix(':').unwrap_or(tail);
+        (Some(host.to_string()), port)
+    } else if let Some((host, port)) = rest.rsplit_once(':') {
+        (Some(host.to_string()), port)
+    } else {
+        (None, rest)
+    };
+    let port: u16 = port_text
+        .parse()
+        .map_err(|_| format!("invalid port '{port_text}' in '{value}'"))?;
+    let host = match host.as_deref() {
+        Some("") => Some("0.0.0.0".to_string()),
+        Some("*") => Some("0.0.0.0".to_string()),
+        Some(host) => Some(host.to_string()),
+        None => None,
+    };
+    Ok((host, port))
+}
+
+fn env_nonempty(env: &HashMap<String, String>, name: &str) -> Option<String> {
+    env.get(name).filter(|value| !value.is_empty()).cloned()
+}
+
+fn env_flag_value(env: &HashMap<String, String>, name: &str) -> bool {
+    match env.get(name).map(|value| value.as_str()) {
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("on") => true,
+        _ => false,
+    }
+}
+
+fn join_path(base: &str, leaf: &str) -> String {
+    if base.ends_with('/') {
+        format!("{base}{leaf}")
+    } else {
+        format!("{base}/{leaf}")
+    }
+}
+
+fn resolve_server_config(
+    cli: &ServerCli,
+    env: &HashMap<String, String>,
+) -> Result<ResolvedConfig, String> {
+    let root = cli
+        .root
+        .clone()
+        .or_else(|| env_nonempty(env, "FORCECRAFT_ROOT"))
+        .or_else(|| env_nonempty(env, "P4ROOT"))
+        .unwrap_or_else(|| "/tmp/forcecraft-root".to_string());
+
+    let explicit_port = cli.port.is_some();
+    let port_spec = cli
+        .port
+        .clone()
+        .or_else(|| env_nonempty(env, "FORCECRAFT_PORT"))
+        .or_else(|| env_nonempty(env, "P4PORT"));
+    let (host, port) = match port_spec.as_deref() {
+        Some(value) => parse_port_spec(value)?,
+        None => (None, 1666),
+    };
+    let explicit_host = if explicit_port { host.clone() } else { None };
+    let bind = explicit_host
+        .or_else(|| env_nonempty(env, "FORCECRAFT_BIND"))
+        .or(host)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+
+    let journal = cli
+        .journal
+        .clone()
+        .or_else(|| env_nonempty(env, "P4JOURNAL"))
+        .or_else(|| env_nonempty(env, "FORCECRAFT_JOURNAL"))
+        .unwrap_or_else(|| join_path(&root, "journal"));
+    let log = cli.log.clone().or_else(|| env_nonempty(env, "P4LOG"));
+    let audit = cli
+        .audit
+        .clone()
+        .or_else(|| env_nonempty(env, "FORCECRAFT_AUDIT_LOG"))
+        .or_else(|| env_nonempty(env, "P4AUDIT"));
+    let debug = cli.debug.clone().or_else(|| env_nonempty(env, "P4DEBUG"));
+    let threads = cli.threads.or_else(|| {
+        env_nonempty(env, "FORCECRAFT_THREADS").and_then(|value| value.parse::<usize>().ok())
+    });
+    let quiet = cli.quiet || env_flag_value(env, "FORCECRAFT_QUIET");
+
+    Ok(ResolvedConfig {
+        root,
+        bind,
+        port,
+        journal,
+        log,
+        audit,
+        debug,
+        threads,
+        quiet,
+    })
+}
+
+fn display_port(bind: &str, port: u16) -> String {
+    if bind.contains(':') && !bind.starts_with('[') {
+        format!("[{bind}]:{port}")
+    } else {
+        format!("{bind}:{port}")
+    }
+}
+
+/// Copy the resolved values into the environment read by the running server
+/// and by configuration listings. The explicit option has already won in
+/// [`resolve_server_config`], so this only makes the winner visible.
+fn apply_server_config(config: &ResolvedConfig, cli: &ServerCli) {
+    std::env::set_var("FORCECRAFT_ROOT", &config.root);
+    std::env::set_var("P4ROOT", &config.root);
+    std::env::set_var("FORCECRAFT_BIND", &config.bind);
+    std::env::set_var("FORCECRAFT_PORT", config.port.to_string());
+    std::env::set_var("P4PORT", display_port(&config.bind, config.port));
+    std::env::set_var("P4JOURNAL", &config.journal);
+    if let Some(log) = &config.log {
+        std::env::set_var("P4LOG", log);
+    }
+    if let Some(audit) = &config.audit {
+        std::env::set_var("FORCECRAFT_AUDIT_LOG", audit);
+        std::env::set_var("P4AUDIT", audit);
+    }
+    if let Some(debug) = &config.debug {
+        std::env::set_var("P4DEBUG", debug);
+    }
+    if let Some(threads) = config.threads {
+        std::env::set_var("FORCECRAFT_THREADS", threads.to_string());
+    }
+    if config.quiet {
+        std::env::set_var("FORCECRAFT_QUIET", "1");
+    } else {
+        std::env::remove_var("FORCECRAFT_QUIET");
+    }
+    if cli.maintenance {
+        std::env::set_var("FORCECRAFT_MAINTENANCE", "1");
+    }
+    if cli.single_threaded {
+        std::env::set_var("FORCECRAFT_SINGLE_THREADED", "1");
+    }
+}
+
+fn usage_failure(message: &str) -> ! {
+    eprintln!("forcecraft: {message}");
+    eprintln!("forcecraft: try 'forcecraft --help' for the supported options");
+    std::process::exit(2);
 }
 
 fn main() -> std::io::Result<()> {
@@ -4478,7 +4899,589 @@ fn main() -> std::io::Result<()> {
             return Ok(());
         }
     }
-    run_server()
+
+    let cli = match parse_server_cli(&arguments) {
+        Ok(cli) => cli,
+        Err(error) => usage_failure(&error),
+    };
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let config = match resolve_server_config(&cli, &env) {
+        Ok(config) => config,
+        Err(error) => usage_failure(&error),
+    };
+    apply_server_config(&config, &cli);
+
+    if cli.mode != CliMode::Serve {
+        if let Some(log) = config.log.as_deref() {
+            redirect_output_to_log(log)?;
+        }
+        if let Some(audit) = config.audit.as_deref() {
+            prepare_audit_log(audit)?;
+        }
+        return run_cli_operation(&cli, &config);
+    }
+
+    if cli.inetd {
+        if let Some(log) = config.log.as_deref() {
+            redirect_output_to_log(log)?;
+        }
+        if let Some(audit) = config.audit.as_deref() {
+            prepare_audit_log(audit)?;
+        }
+        return run_inetd_server(&config);
+    }
+
+    if cli.daemon {
+        daemonize(cli.daemon_safe)?;
+    }
+    if let Some(log) = config.log.as_deref() {
+        redirect_output_to_log(log)?;
+    }
+    if let Some(audit) = config.audit.as_deref() {
+        prepare_audit_log(audit)?;
+    }
+
+    let pid_path = cli.pid_file.as_ref().map(|value| match value {
+        Some(path) => PathBuf::from(path),
+        None => Path::new(&config.root).join("server.pid"),
+    });
+    if let Some(path) = &pid_path {
+        write_pid_file(path)?;
+    }
+    let result = run_server();
+    if let Some(path) = &pid_path {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+fn write_pid_file(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, format!("{}\n", std::process::id()))
+}
+
+fn prepare_audit_log(path: &str) -> std::io::Result<()> {
+    let path = Path::new(path);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn redirect_output_to_log(path: &str) -> std::io::Result<()> {
+    use std::os::unix::io::IntoRawFd;
+    let path = Path::new(path);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let descriptor = file.into_raw_fd();
+    for target in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        if unsafe { libc::dup2(descriptor, target) } < 0 {
+            let error = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(descriptor);
+            }
+            return Err(error);
+        }
+    }
+    unsafe {
+        libc::close(descriptor);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn redirect_output_to_log(path: &str) -> std::io::Result<()> {
+    let path = Path::new(path);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    OpenOptions::new().create(true).append(true).open(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn daemonize(close_stdio: bool) -> std::io::Result<()> {
+    use std::os::unix::io::IntoRawFd;
+    unsafe {
+        match libc::fork() {
+            -1 => return Err(std::io::Error::last_os_error()),
+            0 => {}
+            _ => std::process::exit(0),
+        }
+        if libc::setsid() < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        match libc::fork() {
+            -1 => return Err(std::io::Error::last_os_error()),
+            0 => {}
+            _ => std::process::exit(0),
+        }
+        let null = OpenOptions::new().read(true).write(true).open("/dev/null")?;
+        let descriptor = null.into_raw_fd();
+        if libc::dup2(descriptor, libc::STDIN_FILENO) < 0 {
+            let error = std::io::Error::last_os_error();
+            libc::close(descriptor);
+            return Err(error);
+        }
+        if close_stdio {
+            for target in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+                if libc::dup2(descriptor, target) < 0 {
+                    let error = std::io::Error::last_os_error();
+                    libc::close(descriptor);
+                    return Err(error);
+                }
+            }
+        }
+        libc::close(descriptor);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn daemonize(_close_stdio: bool) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "background mode is not supported on this platform",
+    ))
+}
+
+fn run_cli_operation(cli: &ServerCli, config: &ResolvedConfig) -> std::io::Result<()> {
+    match cli.mode {
+        CliMode::Checkpoint => write_checkpoint_and_rotate(cli, config),
+        CliMode::JournalRotate => rotate_journal_only(cli, config),
+        CliMode::DumpCheckpoint => dump_checkpoint(cli, config),
+        CliMode::VerifySnapshot => verify_snapshot_path(cli, config),
+        CliMode::Serve => Ok(()),
+    }
+}
+
+fn checkpoint_base(root: &str, prefix: Option<&str>) -> PathBuf {
+    match prefix {
+        Some(prefix) if prefix.ends_with('/') || Path::new(prefix).is_dir() => {
+            Path::new(prefix).join("checkpoint")
+        }
+        Some(prefix) => PathBuf::from(prefix),
+        None => Path::new(root).join("checkpoint"),
+    }
+}
+
+fn next_checkpoint_path(root: &str, prefix: Option<&str>) -> PathBuf {
+    let base = checkpoint_base(root, prefix);
+    let directory = base
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stem = base
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "checkpoint".to_string());
+    let mut number = 1u32;
+    if let Ok(entries) = std::fs::read_dir(&directory) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix(&format!("{stem}.")) else {
+                continue;
+            };
+            let digits = rest.split('.').next().unwrap_or("");
+            if let Ok(value) = digits.parse::<u32>() {
+                number = number.max(value + 1);
+            }
+        }
+    }
+    PathBuf::from(format!("{}.{}.db", base.display(), number))
+}
+
+fn next_journal_path(journal: &Path, prefix: Option<&str>) -> PathBuf {
+    let base = match prefix {
+        Some(prefix) if prefix.ends_with('/') || Path::new(prefix).is_dir() => {
+            Path::new(prefix).join("journal")
+        }
+        Some(prefix) => PathBuf::from(prefix),
+        None => journal.to_path_buf(),
+    };
+    let directory = base
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stem = base
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "journal".to_string());
+    let mut number = 1u32;
+    if let Ok(entries) = std::fs::read_dir(&directory) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix(&format!("{stem}.")) else {
+                continue;
+            };
+            let digits = rest.split('.').next().unwrap_or("");
+            if let Ok(value) = digits.parse::<u32>() {
+                number = number.max(value + 1);
+            }
+        }
+    }
+    PathBuf::from(format!("{}.{}", base.display(), number))
+}
+
+fn write_checkpoint_and_rotate(cli: &ServerCli, config: &ResolvedConfig) -> std::io::Result<()> {
+    let state = Arc::new(RwLock::new(load_state(&config.root)));
+    save_state_to(&config.root, "state.json", &state)?;
+    let destination = next_checkpoint_path(&config.root, cli.prefix.as_deref());
+    metadata::checkpoint(&config.root, &destination)?;
+    write_checkpoint_manifests(&config.root, &state, &destination)?;
+    let compressed = matches!(
+        cli.compression,
+        Compression::Both | Compression::Checkpoint
+    );
+    let written = if compressed {
+        gzip_file(&destination)?
+    } else {
+        destination
+    };
+    rotate_journal(
+        cli,
+        config,
+        &state,
+        cli.compression == Compression::Both,
+    )?;
+    if !config.quiet {
+        println!("forcecraft: checkpoint {}", written.display());
+    }
+    Ok(())
+}
+
+fn dump_checkpoint(cli: &ServerCli, config: &ResolvedConfig) -> std::io::Result<()> {
+    let Some(file) = cli.snapshot_file.as_deref() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "-jd needs a checkpoint file",
+        ));
+    };
+    let state = Arc::new(RwLock::new(load_state(&config.root)));
+    save_state_to(&config.root, "state.json", &state)?;
+    let destination = PathBuf::from(file);
+    metadata::checkpoint(&config.root, &destination)?;
+    write_checkpoint_manifests(&config.root, &state, &destination)?;
+    let compressed = cli.compression != Compression::None;
+    let written = if compressed {
+        gzip_file(&destination)?
+    } else {
+        destination
+    };
+    if !config.quiet {
+        println!("forcecraft: checkpoint {}", written.display());
+    }
+    Ok(())
+}
+
+fn write_checkpoint_manifests(
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    checkpoint: &Path,
+) -> std::io::Result<()> {
+    let st = state.read_ok();
+    write_blob_manifest(root, &st)?;
+    let manifest = checkpoint.with_extension("blobs");
+    write_text_atomic(&manifest, &manifest_text(root, &st))
+}
+
+fn rotate_journal_only(cli: &ServerCli, config: &ResolvedConfig) -> std::io::Result<()> {
+    let state = Arc::new(RwLock::new(load_state(&config.root)));
+    rotate_journal(
+        cli,
+        config,
+        &state,
+        cli.compression == Compression::Both,
+    )
+}
+
+fn rotate_journal(
+    cli: &ServerCli,
+    config: &ResolvedConfig,
+    state: &Arc<RwLock<State>>,
+    compress: bool,
+) -> std::io::Result<()> {
+    if config.journal.is_empty() || config.journal == "off" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "journal rotation needs a journal file; P4JOURNAL is disabled",
+        ));
+    }
+    let journal = PathBuf::from(&config.journal);
+    let rotated = next_journal_path(&journal, cli.prefix.as_deref());
+    if journal.is_file() && std::fs::metadata(&journal)?.len() > 0 {
+        if let Some(parent) = rotated.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::copy(&journal, &rotated)?;
+    } else {
+        write_state_snapshot(&config.root, &rotated, state)?;
+    }
+    let written = if compress {
+        gzip_file(&rotated)?
+    } else {
+        rotated
+    };
+    truncate_journal(&journal)?;
+    if !config.quiet {
+        println!("forcecraft: journal {}", written.display());
+    }
+    Ok(())
+}
+
+fn truncate_journal(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn write_state_snapshot(
+    root: &str,
+    path: &Path,
+    state: &Arc<RwLock<State>>,
+) -> std::io::Result<()> {
+    let body = {
+        let mut st = state.write_ok();
+        store_blobs_dirty(root, &mut st)?;
+        trim_large_content_dirty(&mut st);
+        if !st.files_loaded {
+            let files = metadata::load_files(root)?;
+            let removed = st.files.removed_keys().clone();
+            for (depot, record) in files {
+                if removed.contains(&depot) || st.files.contains_key(&depot) {
+                    continue;
+                }
+                st.files.insert_untracked(depot, record);
+            }
+            st.files_loaded = true;
+        }
+        if metadata::exists(root) {
+            metadata::hydrate_all_histories(&mut st, root)?;
+        }
+        serde_json::to_string_pretty(&*st).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })?
+    };
+    write_text_atomic(path, &body)
+}
+
+fn gzip_file(path: &Path) -> std::io::Result<PathBuf> {
+    let compressed = PathBuf::from(format!("{}.gz", path.display()));
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let output = options.open(&compressed)?;
+    let status = std::process::Command::new("gzip")
+        .arg("-n")
+        .arg("-c")
+        .arg(path)
+        .stdout(output)
+        .status()
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("cannot run gzip for compression: {error}"),
+            )
+        })?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&compressed);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("gzip could not compress {}", path.display()),
+        ));
+    }
+    std::fs::remove_file(path)?;
+    Ok(compressed)
+}
+
+fn verify_snapshot_path(cli: &ServerCli, config: &ResolvedConfig) -> std::io::Result<()> {
+    let Some(file) = cli.snapshot_file.as_deref() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "-jv needs a checkpoint or journal file",
+        ));
+    };
+    let path = PathBuf::from(file);
+    if !path.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no such checkpoint or journal: {}", path.display()),
+        ));
+    }
+    let compressed = path.extension().and_then(|value| value.to_str()) == Some("gz");
+    let temporary = if compressed {
+        let temporary = std::env::temp_dir().join(format!(
+            "forcecraft-verify-{}.snapshot",
+            new_token()
+        ));
+        let output = File::create(&temporary)?;
+        let status = std::process::Command::new("gzip")
+            .arg("-dc")
+            .arg(&path)
+            .stdout(output)
+            .status()
+            .map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("cannot run gzip to read {}: {error}", path.display()),
+                )
+            })?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("gzip could not read {}", path.display()),
+            ));
+        }
+        Some(temporary)
+    } else {
+        None
+    };
+    let target = temporary.as_deref().unwrap_or(&path);
+    let result = verify_uncompressed_snapshot(target);
+    if let Some(temporary) = temporary {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result?;
+    if !config.quiet {
+        println!("forcecraft: verified {}", path.display());
+    }
+    Ok(())
+}
+
+fn verify_uncompressed_snapshot(path: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(b"SQLite format 3\0") {
+        let connection = rusqlite::Connection::open(path)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let check: String = connection
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if !check.eq_ignore_ascii_case("ok") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("SQLite quick_check failed: {check}"),
+            ));
+        }
+        return Ok(());
+    }
+    serde_json::from_slice::<State>(&bytes).map(|_| ()).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("not a checkpoint or journal: {error}"),
+        )
+    })
+}
+
+/// One connection over standard input/output for inetd-style supervision.
+struct StdioClient {
+    input: BufReader<std::io::Stdin>,
+    output: std::io::Stdout,
+}
+
+impl StdioClient {
+    fn new() -> Self {
+        Self {
+            input: BufReader::new(std::io::stdin()),
+            output: std::io::stdout(),
+        }
+    }
+}
+
+impl Read for StdioClient {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.input.read(buffer)
+    }
+}
+
+impl Write for StdioClient {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.output.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.output.flush()
+    }
+}
+
+impl ClientIo for StdioClient {
+    fn finish(&mut self) {
+        let _ = self.output.flush();
+    }
+
+    fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn run_inetd_server(config: &ResolvedConfig) -> std::io::Result<()> {
+    let root = config.root.clone();
+    set_blob_root(&root);
+    clean_stale_spools(&root);
+    let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
+    let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(&state));
+    let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
+    let admission = Arc::new(AdmissionStats::default());
+    let replica = std::env::var("FORCECRAFT_REPLICA")
+        .or_else(|_| std::env::var("FORCECRAFT_READ_ONLY"))
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let result = handle_client(
+        StdioClient::new(),
+        None,
+        None,
+        &root,
+        &state,
+        &monitors,
+        std::process::id(),
+        &persist,
+        replica,
+        None,
+        &admission,
+    );
+    save_state(&root, &state);
+    result
 }
 
 #[cfg(windows)]
@@ -4635,6 +5638,7 @@ fn drain_active_connections(active: &AtomicUsize, timeout: Duration) -> DrainOut
 }
 
 fn run_server() -> std::io::Result<()> {
+    let quiet = env_flag("FORCECRAFT_QUIET");
     let port = std::env::var("FORCECRAFT_PORT").unwrap_or_else(|_| "1666".to_string());
     let root = std::env::var("FORCECRAFT_ROOT").unwrap_or_else(|_| "/tmp/forcecraft-root".to_string());
 
@@ -4654,7 +5658,9 @@ fn run_server() -> std::io::Result<()> {
     set_blob_root(&root);
     clean_stale_spools(&root);
     let metadata_flags = metadata::Flags::from_env();
-    metadata_flags.log();
+    if !quiet {
+        metadata_flags.log();
+    }
     if strict_wal_enabled() {
         eprintln!(
             "forcecraft: strict WAL mode enabled: each mutating command commits before \
@@ -4670,20 +5676,24 @@ fn run_server() -> std::io::Result<()> {
     }
     if lockstat::enabled() {
         let secs = lockstat::interval_secs().max(1);
-        eprintln!("forcecraft: lock stats enabled every {secs}s");
+        if !quiet {
+            eprintln!("forcecraft: lock stats enabled every {secs}s");
+        }
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(secs));
             println!("forcecraft: lockstats {}", lockstat::snapshot());
         });
     }
-    eprintln!(
-        "forcecraft: listening on {}:{} (root {}{}{})",
-        bind_addr,
-        port,
-        root,
-        if tls_config.is_some() { ", TLS" } else { "" },
-        if replica { ", read-only replica" } else { "" }
-    );
+    if !quiet {
+        eprintln!(
+            "forcecraft: listening on {}:{} (root {}{}{})",
+            bind_addr,
+            port,
+            root,
+            if tls_config.is_some() { ", TLS" } else { "" },
+            if replica { ", read-only replica" } else { "" }
+        );
+    }
     if replica {
         match forward_target() {
             Some(target) => eprintln!(
@@ -8369,6 +9379,29 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     | "user-sync"
                     | "user-update"
             );
+
+        // Maintenance mode keeps authentication and read-only inspection
+        // available but refuses commands that can change depot state.
+        let maintenance_allowed = read_only
+            || matches!(
+                fname.as_str(),
+                "user-login"
+                    | "dm-Login"
+                    | "dm-Mfa"
+                    | "user-logout"
+                    | "crypto"
+                    | "client-Crypto"
+            );
+        if env_flag("FORCECRAFT_MAINTENANCE") && !maintenance_allowed {
+            send_message_line(
+                &mut stream,
+                "805379871",
+                "Server is in maintenance mode; write commands are refused.",
+                &[],
+            )?;
+            send_release(&mut stream)?;
+            continue;
+        }
 
         // Register the user and client the first time they speak. The common
         // case (already registered) needs only a read guard so concurrent
@@ -40080,6 +41113,24 @@ mod launch_action_tests {
         values.iter().map(|value| value.to_string()).collect()
     }
 
+    fn env(values: &[(&str, &str)]) -> HashMap<String, String> {
+        values
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("forcecraft-cli-{name}-{nanos}"));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
     #[test]
     fn version_flags_select_the_version_action() {
         assert_eq!(launch_action(&args(&["--version"])), LaunchAction::Version);
@@ -40097,13 +41148,168 @@ mod launch_action_tests {
     }
 
     #[test]
-    fn no_or_unknown_arguments_still_start_the_server() {
+    fn no_arguments_start_the_server() {
         assert_eq!(launch_action(&args(&[])), LaunchAction::Run);
-        assert_eq!(launch_action(&args(&["--service"])), LaunchAction::Run);
+        assert_eq!(parse_server_cli(&args(&[])).unwrap().mode, CliMode::Serve);
+    }
+
+    #[test]
+    fn unknown_options_and_stray_values_are_rejected() {
+        let error = parse_server_cli(&args(&["--not-an-option"])).unwrap_err();
+        assert!(error.contains("unknown option"), "{error}");
+        let error = parse_server_cli(&args(&["stray"])).unwrap_err();
+        assert!(error.contains("unexpected argument"), "{error}");
+    }
+
+    #[test]
+    fn missing_option_values_fail_clearly() {
+        for option in ["-r", "-p", "-L", "-J", "-A", "-v", "-N", "-jd", "-jv"] {
+            let error = parse_server_cli(&args(&[option])).unwrap_err();
+            assert!(error.contains("needs a value"), "{option}: {error}");
+        }
+        let error = parse_server_cli(&args(&["--pid-file="])).unwrap_err();
+        assert!(error.contains("needs a file name"), "{error}");
+    }
+
+    #[test]
+    fn parses_the_documented_server_options() {
+        let cli = parse_server_cli(&args(&[
+            "-r",
+            "/srv/root",
+            "-p",
+            "127.0.0.1:18120",
+            "-L",
+            "/srv/log",
+            "-J",
+            "/srv/journal",
+            "-A",
+            "/srv/audit",
+            "-q",
+            "-f",
+            "-n",
+            "-v",
+            "server=3",
+            "-N",
+            "8",
+            "--pid-file=/run/forcecraft.pid",
+        ]))
+        .unwrap();
+        assert_eq!(cli.mode, CliMode::Serve);
+        assert_eq!(cli.root.as_deref(), Some("/srv/root"));
+        assert_eq!(cli.port.as_deref(), Some("127.0.0.1:18120"));
+        assert_eq!(cli.log.as_deref(), Some("/srv/log"));
+        assert_eq!(cli.journal.as_deref(), Some("/srv/journal"));
+        assert_eq!(cli.audit.as_deref(), Some("/srv/audit"));
+        assert!(cli.quiet);
+        assert!(cli.single_threaded);
+        assert!(cli.maintenance);
+        assert_eq!(cli.debug.as_deref(), Some("server=3"));
+        assert_eq!(cli.threads, Some(8));
+        assert_eq!(cli.pid_file, Some(Some("/run/forcecraft.pid".to_string())));
+    }
+
+    #[test]
+    fn checkpoint_and_journal_modes_parse() {
+        let checkpoint = parse_server_cli(&args(&["-jc"])).unwrap();
+        assert_eq!(checkpoint.mode, CliMode::Checkpoint);
+        assert!(checkpoint.prefix.is_none());
+
+        let prefixed = parse_server_cli(&args(&["-jc", "/srv/snap"])).unwrap();
+        assert_eq!(prefixed.prefix.as_deref(), Some("/srv/snap"));
+
+        let journal = parse_server_cli(&args(&["-jj", "daily"])).unwrap();
+        assert_eq!(journal.mode, CliMode::JournalRotate);
+        assert_eq!(journal.prefix.as_deref(), Some("daily"));
+
+        let dump = parse_server_cli(&args(&["-jd", "/srv/backup.db"])).unwrap();
+        assert_eq!(dump.mode, CliMode::DumpCheckpoint);
+        assert_eq!(dump.snapshot_file.as_deref(), Some("/srv/backup.db"));
+
+        let verify = parse_server_cli(&args(&["-jv", "/srv/backup.db.gz"])).unwrap();
+        assert_eq!(verify.mode, CliMode::VerifySnapshot);
+        assert_eq!(verify.snapshot_file.as_deref(), Some("/srv/backup.db.gz"));
+    }
+
+    #[test]
+    fn malformed_combinations_are_rejected() {
+        assert!(parse_server_cli(&args(&["-z"])).is_err());
+        assert!(parse_server_cli(&args(&["-jc", "-jj"])).is_err());
+        assert!(parse_server_cli(&args(&["-i", "-d"])).is_err());
+        assert!(parse_server_cli(&args(&["-f", "-d"])).is_err());
+        assert!(parse_server_cli(&args(&["-jc", "-d"])).is_err());
+        assert!(parse_server_cli(&args(&["-jd", "x", "--pid-file"])).is_err());
+        assert!(parse_server_cli(&args(&["-N", "0"])).is_err());
+        assert!(parse_server_cli(&args(&["-jc", "-z", "-Z"])).is_err());
+    }
+
+    #[test]
+    fn case_insensitive_mode_is_explicitly_rejected() {
+        let error = parse_server_cli(&args(&["-C1"])).unwrap_err();
+        assert!(error.contains("not implemented"), "{error}");
+    }
+
+    #[test]
+    fn explicit_options_override_environment_and_environment_overrides_defaults() {
+        let environment = env(&[
+            ("FORCECRAFT_ROOT", "/env/root"),
+            ("FORCECRAFT_BIND", "10.0.0.5"),
+            ("FORCECRAFT_PORT", "1777"),
+            ("P4JOURNAL", "/env/journal"),
+            ("P4LOG", "/env/log"),
+            ("FORCECRAFT_AUDIT_LOG", "/env/audit"),
+        ]);
+        let cli = parse_server_cli(&args(&[
+            "-r",
+            "/cli/root",
+            "-p",
+            "127.0.0.1:1888",
+            "-L",
+            "/cli/log",
+            "-J",
+            "/cli/journal",
+            "-A",
+            "/cli/audit",
+        ]))
+        .unwrap();
+        let config = resolve_server_config(&cli, &environment).unwrap();
+        assert_eq!(config.root, "/cli/root");
+        assert_eq!(config.bind, "127.0.0.1");
+        assert_eq!(config.port, 1888);
+        assert_eq!(config.log.as_deref(), Some("/cli/log"));
+        assert_eq!(config.journal, "/cli/journal");
+        assert_eq!(config.audit.as_deref(), Some("/cli/audit"));
+
+        let cli = parse_server_cli(&args(&[])).unwrap();
+        let config = resolve_server_config(&cli, &environment).unwrap();
+        assert_eq!(config.root, "/env/root");
+        assert_eq!(config.bind, "10.0.0.5");
+        assert_eq!(config.port, 1777);
+        assert_eq!(config.journal, "/env/journal");
+        assert_eq!(config.log.as_deref(), Some("/env/log"));
+        assert_eq!(config.audit.as_deref(), Some("/env/audit"));
+    }
+
+    #[test]
+    fn port_specifications_cover_bare_host_and_ipv6_forms() {
+        assert_eq!(parse_port_spec("1666").unwrap(), (None, 1666));
         assert_eq!(
-            launch_action(&args(&["FORCECRAFT_PORT=1666"])),
-            LaunchAction::Run
+            parse_port_spec("127.0.0.1:18120").unwrap(),
+            (Some("127.0.0.1".to_string()), 18120)
         );
+        assert_eq!(
+            parse_port_spec("tcp::1667").unwrap(),
+            (Some("0.0.0.0".to_string()), 1667)
+        );
+        assert_eq!(
+            parse_port_spec("[::1]:1668").unwrap(),
+            (Some("::1".to_string()), 1668)
+        );
+        assert_eq!(
+            parse_port_spec("tcp64:[::]:1669").unwrap(),
+            (Some("::".to_string()), 1669)
+        );
+        assert!(parse_port_spec("ssl:1666").is_err());
+        assert!(parse_port_spec("not-a-port").is_err());
     }
 
     #[test]
@@ -40116,14 +41322,46 @@ mod launch_action_tests {
     }
 
     #[test]
-    fn help_exits_early_with_usage_and_run_writes_nothing() {
+    fn help_lists_the_supported_subset_and_run_writes_nothing() {
         let mut help = Vec::new();
         assert!(handle_launch_action(LaunchAction::Help, &mut help));
         let text = String::from_utf8(help).expect("help output is UTF-8");
-        assert!(text.contains("Usage: forcecraft"), "{text}");
+        for supported in ["-r ROOT", "-p PORT", "-jc", "-jj", "-jd FILE", "-jv FILE", "-C1"] {
+            assert!(text.contains(supported), "help omitted {supported}: {text}");
+        }
 
         let mut run = Vec::new();
         assert!(!handle_launch_action(LaunchAction::Run, &mut run));
         assert!(run.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_mode_writes_files_and_verifies_without_a_server() {
+        let root = scratch("checkpoint");
+        let cli = parse_server_cli(&args(&[
+            "-r",
+            root.to_str().unwrap(),
+            "-jc",
+        ]))
+        .unwrap();
+        let config = resolve_server_config(&cli, &HashMap::new()).unwrap();
+        run_cli_operation(&cli, &config).unwrap();
+
+        let checkpoint = root.join("checkpoint.1.db");
+        assert!(checkpoint.is_file(), "checkpoint missing at {}", checkpoint.display());
+        assert!(root.join("journal").is_file(), "truncated journal missing");
+        assert!(root.join("journal.1").is_file(), "rotated journal missing");
+
+        let verify = parse_server_cli(&args(&[
+            "-r",
+            root.to_str().unwrap(),
+            "-jv",
+            checkpoint.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let verify_config = resolve_server_config(&verify, &HashMap::new()).unwrap();
+        run_cli_operation(&verify, &verify_config).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
