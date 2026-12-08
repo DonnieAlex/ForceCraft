@@ -1,0 +1,31 @@
+Typemap case matching: reference case-insensitive server (issue #467)
+
+A second disposable reference server, same fixture and clean workspace, was
+started with the case-insensitive option:
+
+  p4d -C1 -r <root> -p 127.0.0.1:<port> -L <root>/p4d.log -J <root>/journal -q
+
+$ p4 info | grep "Case Handling"
+Case Handling: insensitive
+$ p4 typemap -o | sed -n "/^TypeMap:/,\$p"
+TypeMap:
+	text+Sw //depot/....aaa
+	binary+l //depot/....BBB
+	unicode //depot/....ccc
+	utf8 //depot/....DDD
+
+$ p4 add u1.AAA u2.aaa u3.BBB u4.bbb u5.CCC u6.ccc u7.DDD u8.ddd
+$ p4 opened u1.AAA u2.aaa u3.BBB u4.bbb u5.CCC u6.ccc u7.DDD u8.ddd
+//depot/u1.AAA#1 - add default change (text+CSw)
+//depot/u2.aaa#1 - add default change (text+CSw)
+//depot/u3.BBB#1 - add default change (binary+l) *exclusive*
+//depot/u4.bbb#1 - add default change (binary+l) *exclusive*
+//depot/u5.CCC#1 - add default change (unicode+C)
+//depot/u6.ccc#1 - add default change (unicode+C)
+//depot/u7.DDD#1 - add default change (utf8+C)
+//depot/u8.ddd#1 - add default change (utf8+C)
+
+Observation: on a case-insensitive server every case variant matches, even
+though the stored pattern keeps its original case. The effective type is the
+canonical mapped form (`text+CSw`, `binary+l`, `unicode+C`, `utf8+C`). The
+depot path in `opened` keeps the spelling used by the first add.

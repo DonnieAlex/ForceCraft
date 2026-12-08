@@ -10547,10 +10547,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue 'session;
                     }
-                    let filetype = explicit_type.clone().unwrap_or_else(|| {
-                        let st = state.write_ok();
-                        typemap_lookup(&st.typemap, &depot).unwrap_or_else(|| "text".to_string())
-                    });
+                    let filetype = match explicit_type.clone() {
+                        Some(kind) => kind,
+                        None => {
+                            let mapped = {
+                                let st = state.write_ok();
+                                typemap_lookup(&st.typemap, &depot)
+                            };
+                            match mapped {
+                                Some(kind) => typemap_effective_type(&kind),
+                                None => "text".to_string(),
+                            }
+                        }
+                    };
                     let exclusive = filetype_is_exclusive(&filetype);
                     let conflict = {
                         let st = state.write_ok();
@@ -24622,6 +24631,46 @@ fn validate_typemap_table(table: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Effective file type for a path matched by the server TypeMap.
+///
+/// The reference server stores the table text verbatim, so `typemap -o` echoes
+/// a bare `text` unchanged. The type applied by `add` is canonicalised: a
+/// text-storage base carries the compressed-storage modifier unless the row
+/// already selects another storage form, and a compression modifier on a
+/// binary-storage base is dropped. An explicit `add -t` bypasses this helper.
+/// Observed against the reference server in EV-010 869-878.
+fn typemap_effective_type(kind: &str) -> String {
+    const TEXT_STORAGE: &[&str] = &["text", "unicode", "utf8", "utf16", "symlink"];
+    let (base, modifiers) = match kind.split_once('+') {
+        Some((base, modifiers)) => (base, modifiers),
+        None => (kind, ""),
+    };
+    let text_storage = TEXT_STORAGE
+        .iter()
+        .any(|known| base.eq_ignore_ascii_case(known));
+    let storage = |wanted: &[char]| modifiers.chars().any(|ch| wanted.contains(&ch));
+    let mut canonical = String::new();
+    if text_storage {
+        // +D selects delta storage, +F full storage and +X uncompressed
+        // storage; each suppresses compression. Delta is not reported in the
+        // effective type, while +F and +X are.
+        let has_delta = storage(&['D']);
+        if !has_delta && !storage(&['C', 'F', 'X']) {
+            canonical.push('C');
+        }
+        canonical.extend(modifiers.chars().filter(|ch| *ch != 'D'));
+    } else {
+        // Compression is meaningless for the binary-storage bases; the
+        // reference drops +C and reports the remaining modifiers.
+        canonical.extend(modifiers.chars().filter(|ch| *ch != 'C'));
+    }
+    if canonical.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}+{canonical}")
+    }
+}
+
 /// Resolve a file type from a typemap table for a depot path.
 fn typemap_lookup(table: &str, depot: &str) -> Option<String> {
     for line in table.lines() {
@@ -26394,6 +26443,53 @@ mod stream_creation_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn add_applies_typemap_storage_and_keeps_matching_case_sensitive() {
+        let root = scratch("typemap-add");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_s = workspace.to_string_lossy().into_owned();
+        let state = admin_state();
+        state.write_ok().clients.insert(
+            "wsa".to_string(),
+            format!(
+                "Client:\twsa\n\nOwner:\talice\n\nRoot:\t{workspace_s}\n\nView:\n\t//depot/... //wsa/...\n"
+            ),
+        );
+        state.write_ok().typemap =
+            "text //depot/....txt\ntext+Sw //depot/....sw\nbinary+l //depot/....BBB".to_string();
+        let mut locals = Vec::new();
+        for name in ["a.txt", "b.sw", "z.BBB", "w.bbb"] {
+            let local = workspace.join(name);
+            std::fs::write(&local, b"x\n").unwrap();
+            locals.push(local.to_string_lossy().into_owned());
+        }
+        let args: Vec<&str> = locals.iter().map(String::as_str).collect();
+
+        let frames = run(&root, &state, &[cwd_args("user-add", &workspace_s, &args)]);
+        assert!(frames
+            .iter()
+            .filter(|frame| frame.get_str("action") == Some("add"))
+            .count()
+            == 4);
+
+        let st = state.read_ok();
+        let kind = |depot: &str| {
+            st.opened
+                .values()
+                .find(|opened| opened.depot_file == depot)
+                .map(|opened| opened.file_type.clone())
+        };
+        assert_eq!(kind("//depot/a.txt").as_deref(), Some("text+C"));
+        assert_eq!(kind("//depot/b.sw").as_deref(), Some("text+CSw"));
+        assert_eq!(kind("//depot/z.BBB").as_deref(), Some("binary+l"));
+        // A mismatched-case extension is not matched and takes the default.
+        assert_eq!(kind("//depot/w.bbb").as_deref(), Some("text"));
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -27344,6 +27440,52 @@ mod typemap_tests {
         assert!(validate_typemap_table("binary //depot/....png\ntext //depot/....png")
             .unwrap_err()
             .contains("duplicates"));
+    }
+
+    #[test]
+    fn typemap_text_types_gain_compressed_storage_on_add() {
+        // A bare text-storage row is stored unchanged but applied with +C.
+        for (mapped, effective) in [
+            ("text", "text+C"),
+            ("unicode", "unicode+C"),
+            ("utf8", "utf8+C"),
+            ("utf16", "utf16+C"),
+            ("symlink", "symlink+C"),
+            ("text+C", "text+C"),
+            ("text+l", "text+Cl"),
+            ("text+Sw", "text+CSw"),
+            ("text+ko", "text+Cko"),
+            // +D selects delta storage and is not reported; it also suppresses
+            // compression. +F and +X select other storage forms.
+            ("text+D", "text"),
+            ("text+Dw", "text+w"),
+            ("text+F", "text+F"),
+            ("text+X", "text+X"),
+            // Binary-storage bases never carry compression.
+            ("binary", "binary"),
+            ("binary+C", "binary"),
+            ("binary+Cl", "binary+l"),
+            ("apple+Cw", "apple+w"),
+            ("resource+Ck", "resource+k"),
+            ("binary+D", "binary+D"),
+        ] {
+            assert_eq!(typemap_effective_type(mapped), effective, "mapped {mapped}");
+        }
+    }
+
+    #[test]
+    fn typemap_matching_is_case_sensitive() {
+        let table = "binary+l //depot/....BBB\ntext //depot/....aaa";
+        assert_eq!(
+            typemap_lookup(table, "//depot/z.BBB").as_deref(),
+            Some("binary+l")
+        );
+        assert_eq!(typemap_lookup(table, "//depot/w.bbb"), None);
+        assert_eq!(
+            typemap_lookup(table, "//depot/y.aaa").as_deref(),
+            Some("text")
+        );
+        assert_eq!(typemap_lookup(table, "//depot/x.AAA"), None);
     }
 }
 

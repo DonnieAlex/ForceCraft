@@ -5,8 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 848 numbered records, contiguous 1–848, and every
-record stays named below. The earlier 1–597 records are unchanged. Issue #450
+Index status (2026-12-08): records 1–848 are unchanged. Issue #467 adds
+869–878; issue #465 owns 849–858 and issue #463 owns 859–868 and both merge
+before it. The numbered set is contiguous once those records land. The earlier
+1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
@@ -2378,3 +2380,30 @@ directory expansion applies to every matched file. The standalone dialog
 requires an explicit suffix. No live GUI frame was captured; its action,
 parser and finish status are unit-tested and the protocol path is live-verified
 from the CLI.
+
+## Typemap canonicalisation and case (issue #467, 2026-12-08)
+
+Two disposable loopback reference servers (one default, one started with `-C1`)
+and a disposable ForceCraft server on fresh roots. The fixtures use distinctive
+mapped types so a match is visible against the default `text` type, and the
+stored table is shown with the vendor comment header stripped.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`869-typemap-ref-bare-text.txt`](869-typemap-ref-bare-text.txt) | #467 | Reference: `typemap -o` keeps a bare `text` row verbatim; `add` reports `text+C`, `files`/`fstat` keep `text+C`, and an unmatched `.log` stays `text`. |
+| [`870-typemap-fc-before-fix.txt`](870-typemap-fc-before-fix.txt) | #467 | Pre-change ForceCraft on the same fixture reports `text` for the matched `.txt`, so the canonicalisation was missing. |
+| [`871-typemap-ref-base-types.txt`](871-typemap-ref-base-types.txt) | #467 | Reference base-type matrix: text/unicode/utf8/utf16/symlink gain `+C`; binary/apple/resource do not. |
+| [`872-typemap-ref-modifiers.txt`](872-typemap-ref-modifiers.txt) | #467 | Reference modifier matrix: `+C` is inserted before ordinary modifiers, `+D` is hidden and suppresses compression, `+F`/`+X` are shown, `+C` is dropped on binary-storage bases, and `add -t text` is left alone. |
+| [`873-typemap-ref-case-sensitive.txt`](873-typemap-ref-case-sensitive.txt) | #467 | Reference `Case Handling: sensitive`: `....aaa` matches only `a.aaa`, not `a.AAA`; unmatched files take `text`. |
+| [`874-typemap-ref-case-insensitive.txt`](874-typemap-ref-case-insensitive.txt) | #467 | Reference `-C1` (`Case Handling: insensitive`): every case variant matches and the effective type is canonical (`text+CSw`, `binary+l`, `unicode+C`, `utf8+C`). |
+| [`875-typemap-fc-after-fix-case.txt`](875-typemap-fc-after-fix-case.txt) | #467 | ForceCraft after the fix: bare `text` becomes `text+C`; exact-case matching matches 873 for every corresponding file. |
+| [`876-typemap-fc-after-fix-matrices.txt`](876-typemap-fc-after-fix-matrices.txt) | #467 | ForceCraft after the fix reproduces the 871/872 type matrices; only the lexical row order differs. |
+| [`877-typemap-checks.txt`](877-typemap-checks.txt) | #467 | 8 typemap-focused tests pass, the full server binary suite reports 335 passed, plus `cargo check`, original-prose and `git diff --check`. |
+| [`878-typemap-summary.txt`](878-typemap-summary.txt) | #467 | Decision, implementation and residual: case-insensitive server mode stays unsupported; wider ForceCraft-only base/modifier validation is unchanged. |
+
+Residual: ForceCraft has no `-C1` equivalent and always reports
+`Case Handling: sensitive`, so case-insensitive matching is a deliberate
+divergence. The reference rejects `utf16be`/`utf16le`/`utf32*` and `+E` in a
+typemap row while ForceCraft accepts them; that pre-existing validation gap was
+not changed.
+

@@ -1,0 +1,27 @@
+Typemap canonicalisation: ForceCraft before the fix (issue #467)
+
+Captured on 2026-12-07 at commit a7bea52 with the pre-change
+target/debug/forcecraft binary, fresh root and disposable admin/workspace.
+The fixture is the same as 869: a bare `text` row for the `.txt` extension
+and an unmatched `.log` file.
+
+$ p4 typemap -i <<EOF
+TypeMap:
+	text //depot/....txt
+EOF
+Typemap saved.
+$ p4 typemap -o | sed -n "/^TypeMap:/,\$p"
+TypeMap:
+	text //depot/....txt
+
+$ p4 add a.txt b.log
+//depot/a.txt#1 - opened for add
+//depot/b.log#1 - opened for add
+$ p4 opened a.txt b.log
+//depot/a.txt#1 - add default change (text)
+//depot/b.log#1 - add default change (text)
+
+Observation: the stored table was correct, but the add path returned the row
+verbatim, so the reference's `text+C` canonicalisation was missing. After the
+fix, the same fixture reports `text+C` for a.txt (875) while b.log stays
+`text`.
