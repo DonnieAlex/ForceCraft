@@ -5,10 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1028 numbered records, contiguous 1-1028, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508) and
-1009-1018 (#517) were added before this change's 1019-1028. The earlier
-1-597 records are unchanged. The batch 2
+Index status (2026-12-08): this change adds the numbered records 1049-1058
+(#473). Ranges 1029-1038 (#509) and 1039-1048 (#516) merge before it, so the
+merged set is contiguous 1-1058. Every record stays named below; the earlier
+1-1028 records, including 989-998 (#471), 999-1008 (#508), 1009-1018 (#517)
+and 1019-1028 (#472), are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
@@ -2915,3 +2916,28 @@ credential.
 Residual: the dm-* correlation value remains time-based but is never used as a
 credential. The forced-failure tests use the in-process handler rather than a
 two-process run with a broken OS source.
+
+## Charset boundary (2026-12-08)
+
+Issue #473 resolves the charset boundary. [Decision
+0009](../../decisions/0009-charset-boundary.md) keeps per-connection conversion
+out of scope for the 0.2.x line. `-C`/`-Q` and the configured charset names
+accept UTF-8 spellings only and refuse every other value before connecting
+(#513); the server refuses non-UTF-8 command arguments instead of replacing
+bytes; preview, diff, merged editing and form import keep their explicit
+non-UTF-8 errors. The GUI status text names the same limit. Records 1049-1058
+follow; ranges 1029-1038 (#509) and 1039-1048 (#516) merge before this change,
+so the merged set is contiguous 1-1058.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1049-charset-decision.txt`](1049-charset-decision.txt) | #473 | Fixed-UTF-8 decision, refused conversion options and the reasons. |
+| [`1050-charset-cli-utf8.txt`](1050-charset-cli-utf8.txt) | #473 | UTF-8 aliases accepted through short, clustered and configured paths. |
+| [`1051-charset-cli-refusals.txt`](1051-charset-cli-refusals.txt) | #473 | `-C`, `-Q`, long forms and an empty value refused with #513. |
+| [`1052-charset-env-refusal.txt`](1052-charset-env-refusal.txt) | #473 | `P4CHARSET`/`P4COMMANDCHARSET` and `.p4config` refused before connecting. |
+| [`1053-charset-server-non-utf8-args.txt`](1053-charset-server-non-utf8-args.txt) | #473 | Non-UTF-8 command argument refused without replacement or handler entry. |
+| [`1054-charset-gui-status.txt`](1054-charset-gui-status.txt) | #473 | GUI status text and System Info row state the same boundary. |
+| [`1055-charset-preview-refusal.txt`](1055-charset-preview-refusal.txt) | #473 | Text preview refuses non-UTF-8 without U+FFFD; truncated prefix preserved. |
+| [`1056-charset-tests.txt`](1056-charset-tests.txt) | #473 | Focused client, server and GUI tests and their coverage. |
+| [`1057-charset-checks.txt`](1057-charset-checks.txt) | #473 | Three test suites, prose check, whitespace check and index-order note. |
+| [`1058-charset-summary.txt`](1058-charset-summary.txt) | #473 | Delivered behavior, documentation and residuals. |

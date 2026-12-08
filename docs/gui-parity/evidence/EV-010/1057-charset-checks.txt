@@ -1,0 +1,21 @@
+Checks run for #473 on issue/473-charset.
+
+$ CARGO_TARGET_DIR=<repo>/target cargo test -p forcecraft --bin forcecraft
+test result: ok. 390 passed; 0 failed
+
+$ CARGO_TARGET_DIR=<repo>/target cargo test -p forcecraft-client
+test result: ok. 33 passed (main tests)
+             ok. 8 passed (output_hidden golden tests)
+
+$ CARGO_TARGET_DIR=<repo>/target cargo test -p forcecraft-gui
+test result: ok. 406 passed; 0 failed
+
+$ ./scripts/check-original-prose.sh
+original-prose: ok
+
+$ git diff --check
+(no output)
+
+Note: the full evidence-index check is expected to pass only after #509
+(1029-1038) and #516 (1039-1048) merge first, as required by the merge order
+for this batch. This change adds 1049-1058 and does not renumber.

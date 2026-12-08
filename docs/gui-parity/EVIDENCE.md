@@ -33,11 +33,12 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 | **EV-007** | Settings persistence inspection: only `server`, `user`, `client`, `cwd`, `insecure` are saved; layout/tabs/columns/filters are not | Implementation source | Available | `Gui/src/main.rs` anchors `settings_path`, `load_settings`, `save_settings`, `App::new`, `persist_settings` | Direct source |
 | **EV-008** | Command/menu coverage inspection: `Action::Noop` remains; 161 `Noop` references in menu definitions; many commands are shells | Implementation source | Available | `Gui/src/main.rs` anchors `Action`, `handle_action`, `menu_defs` | Direct source |
 | **EV-009** | Build/check of the GUI after the P0-0 safety gate | Build | Available | `cargo build -p forcecraft-gui` clean at commit `3c7fb86` | Direct build |
-| **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-08): disposable server/workspace, 1028 numbered records, contiguous 1–1028 across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary (re-verified), theme re-verification, the GUI accessibility audit (focus order, labels, disabled reasons and contrast), the GUI MFA login challenge and the fixed-UTF-8 charset limits, the GUI thumbnail cache eviction pass, the expanded thumbnail formats and stored scene previews, the HTML tab sanitizer tests, the image/folder diff edge cases (dimensions, unreadable and oversized images, cross-root caveat, classification, cap and folder revision refusal), the dashboard partial-refresh and reconnect recovery run, the theme surface, the client-boundary sync/submit cancel run, optional per-view columns, per-job-view column layouts, bounded Preview syntax highlighting, bounded PCM WAV media preview and codec blockers, GUI MFA management, administrative lock recovery, typemap canonicalisation, documented filetype semantics and bounded replica write/lock forwarding, and the P0/P1/P2 acceptance checks | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
+| **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-08): disposable server/workspace, numbered records through 1058 after the ordered batch additions, across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary (re-verified), theme re-verification, the GUI accessibility audit (focus order, labels, disabled reasons and contrast), the GUI MFA login challenge and the fixed-UTF-8 charset limits, the GUI thumbnail cache eviction pass, the expanded thumbnail formats and stored scene previews, the HTML tab sanitizer tests, the image/folder diff edge cases (dimensions, unreadable and oversized images, cross-root caveat, classification, cap and folder revision refusal), the dashboard partial-refresh and reconnect recovery run, the theme surface, the client-boundary sync/submit cancel run, optional per-view columns, per-job-view column layouts, bounded Preview syntax highlighting, bounded PCM WAV media preview and codec blockers, GUI MFA management, administrative lock recovery, typemap canonicalisation, documented filetype semantics, bounded replica write/lock forwarding, and the fixed-UTF-8 charset refusals | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
 | **EV-011** | Companion source audit: per-action wiring matrix, view/dialog states, filter facade, persistence surface, destructive-action risks, ownership hotspots. Includes `action-inventory.csv` (338 action rows) and `dialog-view-inventory.csv` (82 rows). | Implementation source audit | Available | [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md), [`action-inventory.csv`](action-inventory.csv), [`dialog-view-inventory.csv`](dialog-view-inventory.csv) | High for source anchors; medium for "live" semantics (command fired, reply not asserted) |
 
-> Index refresh (2026-12-08): the EV-010 numbered set is complete at 1028
-> records, contiguous 1–1028, and every record is named here or in
+> Index refresh (2026-12-08): this change adds the charset records 1049-1058
+> (#473). Ranges 1029-1038 (#509) and 1039-1048 (#516) merge before it, so the
+> merged set is contiguous 1-1058, and every record is named here or in
 > `evidence/EV-010/README.md`. Issue #164 added the stream workspace and
 > CLI/GUI stream parity records 598–607; issue #210 added the strict-WAL
 > SIGKILL/counter records 608–609; issue #162 added the stream populate/import
@@ -86,11 +87,16 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > waveform, unsupported codec, time cap, over-cap refusal, missing local copy,
 > focused tests, check and summary). See
 > [`evidence/EV-010/README.md`](evidence/EV-010/README.md#bounded-media-preview-2026-12-08).
-> At this head the GUI suite is 405 tests; the earlier full workspace total was
-> 1076 (server 577 including the three replication integration tests, client
-> 129, GUI 370); `cargo check -p forcecraft-gui` is clean, and the 42/42
-> command, 70/70 authorization, daemon and topology harnesses plus 69/69 client
-> and 81/81 server parity were green in the batch-2 gate.
+> Issue #473 adds the fixed-UTF-8 decision records 1049-1058 (decision,
+> command-line and configured-value refusals, non-UTF-8 argument and preview
+> failures, focused tests, checks and summary). See
+> [`evidence/EV-010/README.md`](evidence/EV-010/README.md#charset-boundary-2026-12-08).
+> At this change's head the GUI suite passes 406 tests; the earlier full
+> workspace total was 1076 (server 577 including the three replication
+> integration tests, client 129, GUI 370); `cargo check -p forcecraft-gui` is
+> clean, and the 42/42 command, 70/70 authorization, daemon and topology
+> harnesses plus 69/69 client and 81/81 server parity were green in the batch-2
+> gate.
 
 > EV-006 is deliberately a directory link. The parallel RE effort owns its file
 > names; do not invent or create files under `docs/re/`. When a file lands, add

@@ -19114,9 +19114,11 @@ mod l10n {
 
     /// Why the encoding controls are read-only.
     pub const CHARSET_UNAVAILABLE: &str =
-        "The client core is fixed to UTF-8 (wire charset=1) and the GUI does not \
-         propagate a charset override to commands or decode paths, so this \
-         per-connection control stays disabled.";
+        "The client core is fixed to UTF-8 (wire charset=1). There is no \
+         per-connection conversion: the command-line -C/-Q options and \
+         P4CHARSET are refused unless they name UTF-8 (#513), and non-UTF-8 \
+         content is reported as an error rather than replaced. This control \
+         stays disabled.";
 
     /// Stable identifiers for the strings a catalogue would translate. Keys are
     /// never the English text, so a translation can change wording without
@@ -83354,6 +83356,24 @@ mod preview_limit_tests {
     }
 
     #[test]
+    fn non_utf8_previews_are_refused_without_replacement() {
+        // Latin-1 `café` is not valid UTF-8; the preview must name the limit
+        // rather than turning the byte into U+FFFD.
+        let reason = decode_preview_text(b"caf\xe9\n", false, "txt")
+            .expect_err("non-UTF-8 text has no text preview");
+        assert!(reason.contains("Non-UTF-8 content"), "{reason}");
+        assert!(reason.contains("no text preview"), "{reason}");
+        assert!(!reason.contains('\u{FFFD}'), "{reason}");
+
+        // A truncated multi-byte tail keeps the valid prefix; it is not a
+        // reason to report the whole file as non-UTF-8.
+        let (lines, truncated) =
+            decode_preview_text(b"ok \xe2\x82", true, "txt").expect("truncated UTF-8 prefix");
+        assert_eq!(lines, vec!["ok ".to_string()]);
+        assert!(truncated);
+    }
+
+    #[test]
     fn pcm_wav_preview_decodes_a_bounded_waveform() {
         let bytes = pcm_wav(1, 8_000, 1, 16, 32);
         let audio = decode_audio_preview("wav", &bytes).expect("PCM WAV preview");
@@ -84807,7 +84827,8 @@ mod mfa_tests {
         assert_eq!(CLIENT_CORE_CHARSET, "UTF-8");
         let charset_reason = l10n::text(l10n::TextKey::EncodingUnavailable);
         assert!(charset_reason.contains("fixed to UTF-8"));
-        assert!(charset_reason.contains("does not propagate a charset override"));
+        assert!(charset_reason.contains("no per-connection conversion"));
+        assert!(charset_reason.contains("#513"));
 
         let _guard = SettingsTestGuard::new("mfa-connection-rows");
         let app = App::new(egui::Context::default(), None);
@@ -88339,8 +88360,9 @@ mod localisation_tests {
         assert_eq!(reason, l10n::CHARSET_UNAVAILABLE);
         assert!(reason.contains("fixed to UTF-8"));
         assert!(reason.contains("wire charset=1"));
-        assert!(reason.contains("does not propagate a charset override"));
-        assert!(reason.contains("per-connection control stays disabled"));
+        assert!(reason.contains("no per-connection conversion"));
+        assert!(reason.contains("reported as an error rather than replaced"));
+        assert!(reason.contains("control stays disabled"));
         assert_eq!(CLIENT_CORE_CHARSET, "UTF-8");
     }
 
