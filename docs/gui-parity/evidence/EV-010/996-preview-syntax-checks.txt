@@ -16,10 +16,13 @@ scripts/check-evidence-index.sh
 This branch adds the reserved records 989-998. The documented merge order puts
 issue #507 (records 979-988) immediately before this one. In this standalone
 worktree #507 has not merged yet, so the script reports the expected contiguous
-gap 979-988; once the preceding batch-3 branches land in order, the set runs
-1-998 with no gap or orphan. Records 989-998 are named in the EV-010 README and
-in docs/gui-parity/EVIDENCE.md, so the only missing part is the predecessor
-range owned by another issue.
+gap 979-988. A throwaway integration worktree merged origin/master, the #507
+branch and this branch; there the same script reports:
+
+  evidence-index: ok: 998 numbered files, contiguous 1..998, all indexed
+
+So records 989-998 are named correctly and the only missing part in the
+standalone tree is the predecessor range owned by #507.
 
 Commit scope
 ------------
