@@ -2215,6 +2215,12 @@ enum Job {
     /// One read for the administration panel; `AdminPanel::pending` selects the
     /// section that receives the reply.
     Admin,
+    /// MFA management: status, one-time enrollment output, confirmation and
+    /// disable. The enrollment reply is captured by the dialog, never the log.
+    MfaStatus,
+    MfaEnroll,
+    MfaConfirm,
+    MfaDisable,
 }
 
 /// Number of entries in `MainTab::ALL_TABS`. Every fixed-size per-view array
@@ -3126,6 +3132,8 @@ enum Action {
     Reconnect,
     CloseConnection,
     ChangePassword,
+    /// Open the MFA status, enrollment and disable surface for the account.
+    MfaManagement,
     Preferences,
     Search,
     FindFile,
@@ -3486,6 +3494,384 @@ impl MfaPromptState {
     }
 }
 
+/// Upper bound on the raw reply kept for the MFA status and enrollment jobs.
+/// The server output is small; the cap only protects the window from a
+/// misbehaving peer.
+const MFA_REPLY_CAPTURE_MAX: usize = 16 * 1024;
+/// The server prints ten recovery codes. Accept a smaller set so a future
+/// policy change does not hide a valid enrollment, but never grow the dialog
+/// with an unbounded list.
+const MFA_MAX_RECOVERY_CODES: usize = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MfaStatus {
+    enabled: bool,
+    pending: bool,
+    remaining: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MfaEnrollment {
+    secret: String,
+    uri: String,
+    recovery_codes: Vec<String>,
+}
+
+/// The MFA management surface. It is a window-owned transient value: none of
+/// its fields are part of the persisted settings map or the command log. The
+/// secret and recovery codes live only while the enrollment section is open and
+/// are dropped when the dialog closes or confirmation succeeds.
+#[derive(Default)]
+struct MfaManageDialog {
+    open: bool,
+    capture: String,
+    status: Option<MfaStatus>,
+    status_error: Option<String>,
+    enrollment: Option<MfaEnrollment>,
+    enroll_error: Option<String>,
+    confirm_code: String,
+    confirm_error: Option<String>,
+    disable_code: String,
+    disable_confirmed: bool,
+    disable_error: Option<String>,
+    notice: Option<String>,
+}
+
+impl MfaManageDialog {
+    fn open(&mut self) {
+        *self = Self {
+            open: true,
+            ..Self::default()
+        };
+    }
+
+    fn close(&mut self) {
+        self.capture.clear();
+        self.status = None;
+        self.status_error = None;
+        self.enrollment = None;
+        self.enroll_error = None;
+        self.confirm_code.clear();
+        self.confirm_error = None;
+        self.disable_code.clear();
+        self.disable_confirmed = false;
+        self.disable_error = None;
+        self.notice = None;
+        self.open = false;
+    }
+
+    fn begin_capture(&mut self) {
+        self.capture.clear();
+    }
+
+    /// Append a chunk of raw server output without formatting it into the log.
+    fn push_capture(&mut self, text: &str) {
+        if !self.open || self.capture.len() >= MFA_REPLY_CAPTURE_MAX {
+            return;
+        }
+        let room = MFA_REPLY_CAPTURE_MAX - self.capture.len();
+        let mut end = text.len().min(room);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.capture.push_str(&text[..end]);
+    }
+
+    fn parse_capture_as_status(&mut self, error: bool) -> bool {
+        if error {
+            if self.status_error.is_none() {
+                self.status_error =
+                    Some("The server did not return the MFA status.".to_string());
+            }
+            return true;
+        }
+        let parsed = parse_mfa_status(&self.capture);
+        self.capture.clear();
+        match parsed {
+            Ok(status) => {
+                self.status = Some(status);
+                self.status_error = None;
+                false
+            }
+            Err(message) => {
+                self.status_error = Some(message);
+                true
+            }
+        }
+    }
+
+    fn parse_capture_as_enrollment(&mut self, error: bool) -> bool {
+        if error {
+            if self.enroll_error.is_none() {
+                self.enroll_error =
+                    Some("The server did not start the MFA enrollment.".to_string());
+            }
+            return true;
+        }
+        let parsed = parse_mfa_enrollment(&self.capture);
+        // The raw reply held the secret and every recovery code; drop that copy
+        // as soon as the structured fields are available.
+        self.capture.clear();
+        match parsed {
+            Ok(enrollment) => {
+                self.enrollment = Some(enrollment);
+                self.enroll_error = None;
+                self.confirm_error = None;
+                self.notice = None;
+                self.status = Some(MfaStatus {
+                    enabled: false,
+                    pending: true,
+                    remaining: None,
+                });
+                false
+            }
+            Err(message) => {
+                self.enroll_error = Some(message);
+                true
+            }
+        }
+    }
+
+    /// Validate the enrollment confirmation and return the exact command args.
+    /// A missing in-memory enrollment cannot be confirmed by accident.
+    fn confirm_args(&self) -> Result<Vec<String>, String> {
+        if self.enrollment.is_none() {
+            return Err("Start an enrollment before confirming a code.".to_string());
+        }
+        let code = validate_mfa_code(&self.confirm_code)?;
+        Ok(mfa_confirm_args(&code))
+    }
+
+    /// Disable is allowed only after the explicit warning checkbox and a code
+    /// that has the documented shape.
+    fn disable_args(&self) -> Result<Vec<String>, String> {
+        if !self.disable_confirmed {
+            return Err(
+                "Confirm that disabling MFA removes the secret and recovery codes.".to_string(),
+            );
+        }
+        let code = validate_mfa_code(&self.disable_code)?;
+        Ok(mfa_disable_args(&code))
+    }
+
+    fn note_line(&mut self, job: Job, text: &str, error: bool) {
+        let line = text.trim();
+        if !self.open || line.is_empty() {
+            return;
+        }
+        match job {
+            Job::MfaStatus => {
+                if error {
+                    self.status_error = Some(line.to_string());
+                }
+            }
+            Job::MfaEnroll => {
+                if error {
+                    self.enroll_error = Some(line.to_string());
+                }
+            }
+            Job::MfaConfirm => {
+                if is_mfa_confirm_success(line) {
+                    self.confirm_error = None;
+                    self.notice = Some(line.to_string());
+                } else if error {
+                    self.confirm_error = Some(line.to_string());
+                }
+            }
+            Job::MfaDisable => {
+                if is_mfa_disable_success(line) {
+                    self.disable_error = None;
+                    self.notice = Some(line.to_string());
+                } else if error {
+                    self.disable_error = Some(line.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Finish one MFA job. Returns the error flag the rest of the window should
+    /// use: the server emits the success records for confirm/disable with a
+    /// numeric code the client classifies as an error, so the acknowledgement
+    /// text decides that path instead of the transport flag alone.
+    fn finish(&mut self, job: Job, error: bool) -> bool {
+        if !self.open {
+            // A late reply after the user closed the dialog must not restore
+            // the secret or recovery codes into a hidden window.
+            self.capture.clear();
+            self.enrollment = None;
+            self.confirm_code.clear();
+            self.disable_code.clear();
+            return error;
+        }
+        match job {
+            Job::MfaStatus => self.parse_capture_as_status(error),
+            Job::MfaEnroll => self.parse_capture_as_enrollment(error),
+            Job::MfaConfirm => {
+                if self.notice.as_deref().is_some_and(is_mfa_confirm_success) {
+                    self.capture.clear();
+                    self.enrollment = None;
+                    self.confirm_code.clear();
+                    self.confirm_error = None;
+                    self.status = Some(MfaStatus {
+                        enabled: true,
+                        pending: false,
+                        remaining: None,
+                    });
+                    false
+                } else {
+                    if self.confirm_error.is_none() {
+                        self.confirm_error = Some(
+                            "The server did not confirm the MFA enrollment.".to_string(),
+                        );
+                    }
+                    true
+                }
+            }
+            Job::MfaDisable => {
+                if self.notice.as_deref().is_some_and(is_mfa_disable_success) {
+                    self.capture.clear();
+                    self.enrollment = None;
+                    self.confirm_code.clear();
+                    self.disable_code.clear();
+                    self.disable_confirmed = false;
+                    self.disable_error = None;
+                    self.status = Some(MfaStatus {
+                        enabled: false,
+                        pending: false,
+                        remaining: None,
+                    });
+                    false
+                } else {
+                    if self.disable_error.is_none() {
+                        self.disable_error =
+                            Some("The server did not disable MFA.".to_string());
+                    }
+                    true
+                }
+            }
+            _ => error,
+        }
+    }
+}
+
+fn mfa_confirm_args(code: &str) -> Vec<String> {
+    vec!["confirm".to_string(), code.to_string()]
+}
+
+fn mfa_disable_args(code: &str) -> Vec<String> {
+    vec!["disable".to_string(), "-c".to_string(), code.to_string()]
+}
+
+fn is_mfa_confirm_success(text: &str) -> bool {
+    text.contains("MFA enabled for ")
+}
+
+fn is_mfa_disable_success(text: &str) -> bool {
+    text.contains("MFA disabled for ")
+}
+
+/// Parse the three status shapes the server prints. Any unknown shape is a
+/// failure so the dialog does not present a guessed state.
+fn parse_mfa_status(text: &str) -> Result<MfaStatus, String> {
+    let mut found = false;
+    let mut enabled = false;
+    let mut pending = false;
+    let mut remaining = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("MFA status for ") {
+            found = true;
+            if line.contains(": enabled.") {
+                enabled = true;
+            } else if line.contains(": enrollment is pending.") || line.contains(": pending.") {
+                pending = true;
+            } else if line.contains(": disabled.") {
+                // Explicit disabled record; the defaults already describe it.
+            } else {
+                return Err("The server returned an unrecognised MFA status.".to_string());
+            }
+        } else if let Some(value) = line.strip_prefix("Recovery codes remaining:") {
+            remaining = value
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .map(|count| count.min(MFA_MAX_RECOVERY_CODES as u32));
+        }
+    }
+    if !found {
+        return Err("The server did not return an MFA status.".to_string());
+    }
+    Ok(MfaStatus {
+        enabled,
+        pending: pending && !enabled,
+        remaining,
+    })
+}
+
+/// Parse the one-time enrollment block. Every error is deliberately generic:
+/// a malformed line must not echo a secret or a recovery code into a dialog
+/// error or the log.
+fn parse_mfa_enrollment(text: &str) -> Result<MfaEnrollment, String> {
+    let mut secret = None;
+    let mut uri = None;
+    let mut codes = Vec::new();
+    let mut in_codes = false;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if let Some(value) = line.strip_prefix("Secret:") {
+            secret = Some(value.trim().to_string());
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("URI:") {
+            uri = Some(value.trim().to_string());
+            continue;
+        }
+        if line.trim_start().starts_with("Recovery codes") {
+            in_codes = true;
+            continue;
+        }
+        if in_codes {
+            let candidate = line.trim();
+            if candidate.is_empty() {
+                continue;
+            }
+            if codes.len() >= MFA_MAX_RECOVERY_CODES {
+                break;
+            }
+            if candidate.len() <= 64
+                && !candidate.contains(':')
+                && candidate.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || character == '-'
+                })
+            {
+                codes.push(candidate.to_string());
+            }
+        }
+    }
+    let secret = secret.ok_or_else(|| {
+        "The enrollment reply did not contain a secret; nothing was stored.".to_string()
+    })?;
+    if secret.len() != 32 || !secret.chars().all(|character| character.is_ascii_alphanumeric()) {
+        return Err("The enrollment secret had an unexpected shape; nothing was stored.".to_string());
+    }
+    let uri = uri.ok_or_else(|| {
+        "The enrollment reply did not contain an otpauth URI; nothing was stored.".to_string()
+    })?;
+    if !uri.starts_with("otpauth://") || uri.len() > 512 {
+        return Err("The enrollment URI had an unexpected shape; nothing was stored.".to_string());
+    }
+    if codes.is_empty() {
+        return Err("The enrollment reply did not contain recovery codes; nothing was stored."
+            .to_string());
+    }
+    Ok(MfaEnrollment {
+        secret,
+        uri,
+        recovery_codes: codes,
+    })
+}
+
 struct LogLine {
     text: String,
     error: bool,
@@ -3802,9 +4188,22 @@ fn command_text(func: &str, args: &[String]) -> String {
         text.push(' ');
         text.push_str(func);
     }
-    for arg in args {
+    // MFA one-time codes are command input, not part of the command label.
+    // Keep them out of the Activity entry, the Log and any error record even
+    // though they are still sent to the server.
+    let confirm_code_index = (func == "user-mfa"
+        && args.first().map(String::as_str) == Some("confirm"))
+        .then_some(1);
+    let mut redact_next = false;
+    for (index, arg) in args.iter().enumerate() {
         text.push(' ');
-        text.push_str(arg);
+        let redact = redact_next || Some(index) == confirm_code_index;
+        redact_next = func == "user-mfa" && arg == "-c";
+        if redact {
+            text.push_str("<redacted>");
+        } else {
+            text.push_str(arg);
+        }
     }
     text
 }
@@ -16687,9 +17086,6 @@ const MAX_RECENT_CONNECTIONS: usize = 10;
 const MAX_FAVORITE_CONNECTIONS: usize = 30;
 const MAX_CONNECTION_NAME_CHARS: usize = 80;
 const CLIENT_CORE_CHARSET: &str = "UTF-8";
-const MFA_UNAVAILABLE: &str =
-    "MFA is prompted during login with a 6-digit or recovery code. Account \
-     enrollment and recovery-code management are CLI-only (`fcc mfa ...`).";
 const SSL_UNAVAILABLE: &str =
     "TLS is selected by the ssl: server prefix. The core exposes certificate \
      pinning through Trust Certificate, but no other SSL settings.";
@@ -18323,6 +18719,9 @@ struct App {
     mfa_cancelled: bool,
     mfa_login_error: Option<String>,
     mfa_failed_job: Option<Job>,
+    /// Account MFA management. The enrollment secret and recovery codes are
+    /// held only in this transient dialog and are dropped when it closes.
+    mfa_manage: MfaManageDialog,
     pending_connection_record: bool,
     reconnect_pending: bool,
     /// The last reconnect attempt reached the server but failed. Kept separate
@@ -20465,6 +20864,7 @@ impl App {
             mfa_cancelled: false,
             mfa_login_error: None,
             mfa_failed_job: None,
+            mfa_manage: MfaManageDialog::default(),
             pending_connection_record: false,
             reconnect_pending: false,
             reconnect_failed: false,
@@ -23824,7 +24224,7 @@ impl App {
             (
                 "Multi-factor authentication".to_string(),
                 "prompted during login (TOTP or recovery code)".to_string(),
-                "client core (`dm-Mfa`); enrollment is CLI-only (`fcc mfa ...`)"
+                "client core (`dm-Mfa`); manage in Connection > Multi-Factor Authentication"
                     .to_string(),
             ),
             (
@@ -24091,6 +24491,73 @@ impl App {
         self.reconnect_pending = false;
         self.pending_connection_record = false;
         self.start(Job::Logout, "user-logout", vec![]);
+    }
+
+    fn open_mfa_management(&mut self) {
+        self.mfa_manage.open();
+        self.request_mfa_status();
+    }
+
+    fn request_mfa_status(&mut self) {
+        self.mfa_manage.status = None;
+        self.mfa_manage.status_error = None;
+        self.mfa_manage.begin_capture();
+        self.start(Job::MfaStatus, "user-mfa", vec!["status".to_string()]);
+    }
+
+    fn request_mfa_enroll(&mut self) {
+        if self.busy.is_some() {
+            self.mfa_manage.enroll_error =
+                Some("Another operation is running; wait for it to finish.".to_string());
+            return;
+        }
+        self.mfa_manage.enrollment = None;
+        self.mfa_manage.enroll_error = None;
+        self.mfa_manage.confirm_code.clear();
+        self.mfa_manage.confirm_error = None;
+        self.mfa_manage.notice = None;
+        self.mfa_manage.status = None;
+        self.mfa_manage.status_error = None;
+        self.mfa_manage.begin_capture();
+        self.start(Job::MfaEnroll, "user-mfa", vec!["enroll".to_string()]);
+    }
+
+    fn request_mfa_confirm(&mut self) {
+        if self.busy.is_some() {
+            self.mfa_manage.confirm_error =
+                Some("Another operation is running; wait for it to finish.".to_string());
+            return;
+        }
+        let args = match self.mfa_manage.confirm_args() {
+            Ok(args) => args,
+            Err(error) => {
+                self.mfa_manage.confirm_error = Some(error);
+                return;
+            }
+        };
+        self.mfa_manage.confirm_code.clear();
+        self.mfa_manage.confirm_error = None;
+        self.mfa_manage.notice = None;
+        self.start(Job::MfaConfirm, "user-mfa", args);
+    }
+
+    fn request_mfa_disable(&mut self) {
+        if self.busy.is_some() {
+            self.mfa_manage.disable_error =
+                Some("Another operation is running; wait for it to finish.".to_string());
+            return;
+        }
+        let args = match self.mfa_manage.disable_args() {
+            Ok(args) => args,
+            Err(error) => {
+                self.mfa_manage.disable_error = Some(error);
+                return;
+            }
+        };
+        self.mfa_manage.disable_code.clear();
+        self.mfa_manage.disable_error = None;
+        self.mfa_manage.notice = None;
+        self.start(Job::MfaDisable, "user-mfa", args);
     }
 
     fn submit_password_change(&mut self) {
@@ -24465,6 +24932,10 @@ impl App {
             Job::PopulateStream => "Populating stream…",
             Job::SwitchStream => "Switching stream…",
             Job::Admin => "Reading server administration data…",
+            Job::MfaStatus => "Reading MFA status…",
+            Job::MfaEnroll => "Starting MFA enrollment…",
+            Job::MfaConfirm => "Confirming the MFA code…",
+            Job::MfaDisable => "Disabling MFA…",
         }
         .to_string();
         match job {
@@ -25634,10 +26105,29 @@ impl App {
                 UiEvent::Line { text, error } => {
                     // A user cancellation of the MFA prompt is an intentional
                     // outcome, not a command failure; keep it informational.
-                    let error = error
+                    let mut error = error
                         && !(self.busy == Some(Job::Login)
                             && self.mfa_cancelled
                             && text.contains(net::CANCELLED));
+                    // The server emits its MFA success acknowledgement with a
+                    // numeric code the client classifies as an error record.
+                    // Treat the documented success wording as information.
+                    if matches!(self.busy, Some(Job::MfaConfirm) | Some(Job::MfaDisable))
+                        && (is_mfa_confirm_success(&text) || is_mfa_disable_success(&text))
+                    {
+                        error = false;
+                    }
+                    if matches!(
+                        self.busy,
+                        Some(Job::MfaStatus)
+                            | Some(Job::MfaEnroll)
+                            | Some(Job::MfaConfirm)
+                            | Some(Job::MfaDisable)
+                    ) {
+                        if let Some(job) = self.busy {
+                            self.mfa_manage.note_line(job, &text, error);
+                        }
+                    }
                     // A login error that names the MFA challenge means the
                     // server refused the second factor (wrong, replayed or
                     // expired code) or refused a client that did not
@@ -26157,7 +26647,19 @@ impl App {
                     self.push(text, error && !informational);
                 }
                 UiEvent::Text(data) => {
-                    if self.busy == Some(Job::Admin) {
+                    if matches!(
+                        self.busy,
+                        Some(Job::MfaStatus)
+                            | Some(Job::MfaEnroll)
+                            | Some(Job::MfaConfirm)
+                            | Some(Job::MfaDisable)
+                    ) {
+                        // The enrollment block contains the secret and recovery
+                        // codes. It belongs to the bounded dialog capture only,
+                        // never the command log or the settings store.
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        self.mfa_manage.push_capture(&text);
+                    } else if self.busy == Some(Job::Admin) {
                         let text = String::from_utf8_lossy(&data).into_owned();
                         if let Some(section) = self.admin.pending {
                             self.admin.push_text(section, &text);
@@ -26387,6 +26889,22 @@ impl App {
             }
         }
         if let Some((job, error, cancelled, cancel)) = finished {
+            let mut error = error;
+            let mut mfa_refresh_status = false;
+            // Update the management dialog before Activity and the generic job
+            // status see the (possibly code-classified) transport flag. A
+            // successful confirm/disable needs a follow-up status read so the
+            // remaining recovery-code count comes from the server, not a guess.
+            if matches!(
+                job,
+                Job::MfaStatus | Job::MfaEnroll | Job::MfaConfirm | Job::MfaDisable
+            ) {
+                let adjusted = self.mfa_manage.finish(job, error);
+                if !adjusted && matches!(job, Job::MfaConfirm | Job::MfaDisable) {
+                    mfa_refresh_status = true;
+                }
+                error = adjusted;
+            }
             if error
                 && !(self.mfa_cancelled && job == Job::Login && cancelled)
                 && self.active_activity_errors() == 0
@@ -26402,6 +26920,9 @@ impl App {
             self.rx = None;
             self.cancel_token = None;
             self.in_finish = true;
+            if mfa_refresh_status && self.mfa_manage.open {
+                self.request_mfa_status();
+            }
             // Close the MFA window with the worker that owned it. A failed
             // login keeps the dialog open in a retry state with the server's
             // refusal; a successful login or a cancelled prompt closes it.
@@ -28417,6 +28938,19 @@ impl App {
                 },
                 _ => {}
             }
+        }
+        // Acceptance hook: open the account MFA dialog once the initial load
+        // has settled so a capture can record the real server status. Inert
+        // unless FORCECRAFT_GUI_MFA_MANAGE is set.
+        static MFA_MANAGE_OPENED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if std::env::var_os("FORCECRAFT_GUI_MFA_MANAGE").is_some()
+            && self.started
+            && self.busy.is_none()
+            && self.queued.is_empty()
+            && !MFA_MANAGE_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.open_mfa_management();
         }
         static APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
@@ -35925,6 +36459,7 @@ impl App {
             || self.environment_open
             || self.password_open
             || self.mfa_prompt.is_some()
+            || self.mfa_manage.open
             || self.preferences_open
             || self.find.open
             || self.bookmarks_open
@@ -36014,6 +36549,7 @@ impl App {
                 self.password_new.clear();
                 self.password_confirm.clear();
             }
+            Action::MfaManagement => self.open_mfa_management(),
             Action::Preferences => self.preferences_open = true,
             Action::Search => self.open_find(FindMode::Text),
             Action::FindFile => self.open_find(FindMode::File),
@@ -37605,11 +38141,7 @@ impl App {
                 l10n::text(l10n::TextKey::EncodingUnavailable),
             ),
             item_disabled_reason("SSL Settings...", "", SSL_UNAVAILABLE),
-            item_disabled_reason(
-                "Multi-Factor Authentication...",
-                "",
-                MFA_UNAVAILABLE,
-            ),
+            item("Multi-Factor Authentication...", Action::MfaManagement),
             separator(),
             item("Switch to Workspace...", Action::EditClientSpec),
             item("Edit Current Workspace...", Action::EditClientSpec),
@@ -59936,6 +60468,224 @@ impl App {
         }
     }
 
+    fn mfa_management_dialog(&mut self, ctx: &egui::Context) {
+        if !self.mfa_manage.open {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let mut refresh = false;
+        let mut enroll = false;
+        let mut confirm = false;
+        let mut disable = false;
+        let busy = self.busy.is_some();
+        let status_reading = self.busy == Some(Job::MfaStatus);
+        let enroll_reading = self.busy == Some(Job::MfaEnroll);
+        let confirm_reading = self.busy == Some(Job::MfaConfirm);
+        let disable_reading = self.busy == Some(Job::MfaDisable);
+        // Clone the transient display values so the UI can edit the code fields
+        // without overlapping borrows. The clones live only for this frame.
+        let status = self.mfa_manage.status.clone();
+        let status_error = self.mfa_manage.status_error.clone();
+        let enrollment = self.mfa_manage.enrollment.clone();
+        let enroll_error = self.mfa_manage.enroll_error.clone();
+        let confirm_error = self.mfa_manage.confirm_error.clone();
+        let disable_error = self.mfa_manage.disable_error.clone();
+        let notice = self.mfa_manage.notice.clone();
+        egui::Window::new("Multi-Factor Authentication")
+            .open(&mut open)
+            .fixed_size([720.0, 620.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(format!("Account: {}", self.user));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Status:").strong());
+                    if status_reading {
+                        ui.spinner();
+                        ui.label(RichText::new("Reading…").color(theme_text_soft()));
+                    } else if let Some(error) = &status_error {
+                        ui.label(RichText::new(error).color(theme_error()));
+                    } else if let Some(status) = &status {
+                        if status.enabled {
+                            let remaining = status
+                                .remaining
+                                .map(|count| format!("{count} recovery code(s) remaining"))
+                                .unwrap_or_else(|| "enabled".to_string());
+                            ui.label(format!("Enabled — {remaining}"));
+                        } else if status.pending {
+                            ui.label("Enrollment is pending; confirm a current code to activate MFA.");
+                        } else {
+                            ui.label("Disabled");
+                        }
+                    } else {
+                        ui.label(RichText::new("Not loaded").color(theme_text_dim()));
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Refresh Status"))
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                });
+                if let Some(notice) = &notice {
+                    ui.label(RichText::new(notice).color(theme_accent()));
+                }
+                ui.separator();
+                let enabled = status.as_ref().is_some_and(|status| status.enabled);
+                let pending = status.as_ref().is_some_and(|status| status.pending);
+                if let Some(enrollment) = &enrollment {
+                    ui.label(RichText::new("Enrollment secret").strong());
+                    ui.label(RichText::new(&enrollment.secret).monospace());
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Authenticator URI").strong());
+                    ui.label(RichText::new(&enrollment.uri).monospace());
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Recovery codes (each works once)").strong());
+                    egui::ScrollArea::vertical()
+                        .id_salt("mfa-recovery-codes")
+                        .max_height(130.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for code in &enrollment.recovery_codes {
+                                ui.label(RichText::new(code).monospace());
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Store the secret and recovery codes now. They are shown once and \
+                             this window keeps them only in memory until you close it or \
+                             confirm. They are never written to settings or the command log.",
+                        )
+                        .size(11.0)
+                        .color(theme_text_dim()),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Current code:");
+                        ui.add_sized(
+                            [220.0, 22.0],
+                            egui::TextEdit::singleline(&mut self.mfa_manage.confirm_code)
+                                .hint_text("6 digits or recovery code"),
+                        );
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Confirm Enrollment"))
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if confirm_reading {
+                            ui.spinner();
+                            ui.label(RichText::new("Checking…").color(theme_text_soft()));
+                        }
+                    });
+                    if let Some(error) = &confirm_error {
+                        ui.label(RichText::new(error).color(theme_error()));
+                    }
+                } else if enabled {
+                    ui.label(
+                        "MFA is enabled for this account. The enrollment secret is not shown \
+                         again; use a recovery code if the authenticator is unavailable.",
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Disable MFA").strong());
+                    ui.checkbox(
+                        &mut self.mfa_manage.disable_confirmed,
+                        "I understand that disabling removes the secret and every unused recovery code.",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Current code:");
+                        ui.add_sized(
+                            [220.0, 22.0],
+                            egui::TextEdit::singleline(&mut self.mfa_manage.disable_code)
+                                .hint_text("6 digits or recovery code"),
+                        );
+                        if ui
+                            .add_enabled(
+                                !busy && self.mfa_manage.disable_confirmed,
+                                egui::Button::new("Disable MFA"),
+                            )
+                            .clicked()
+                        {
+                            disable = true;
+                        }
+                        if disable_reading {
+                            ui.spinner();
+                            ui.label(RichText::new("Disabling…").color(theme_text_soft()));
+                        }
+                    });
+                    if let Some(error) = &disable_error {
+                        ui.label(RichText::new(error).color(theme_error()));
+                    }
+                } else {
+                    ui.label(if pending {
+                        "An enrollment is pending. Restarting replaces the old secret and recovery codes."
+                    } else {
+                        "MFA is disabled for this account. Enrollment prints a secret and one-time recovery codes for the authenticator."
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(if pending {
+                                    "Restart Enrollment"
+                                } else {
+                                    "Start Enrollment"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            enroll = true;
+                        }
+                        if enroll_reading {
+                            ui.spinner();
+                            ui.label(RichText::new("Waiting for the server…").color(theme_text_soft()));
+                        }
+                    });
+                    if let Some(error) = &enroll_error {
+                        ui.label(RichText::new(error).color(theme_error()));
+                    }
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(
+                        "MFA is a per-account server setting. The GUI sends the same `user-mfa` \
+                         command as the CLI and keeps codes, secrets and recovery codes out of \
+                         settings, the log and error records.",
+                    )
+                    .size(11.0)
+                    .color(theme_text_dim()),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open || close {
+            self.mfa_manage.close();
+            return;
+        }
+        if refresh {
+            self.request_mfa_status();
+        }
+        if enroll {
+            self.request_mfa_enroll();
+        }
+        if confirm {
+            self.request_mfa_confirm();
+        }
+        if disable {
+            self.request_mfa_disable();
+        }
+    }
+
     /// Handle local files dropped from the desktop. Tracked files are selected
     /// in the Files view; untracked files are queued for a single `add`. The
     /// internal file-on-file drag gestures remain unsupported because the
@@ -71554,6 +72304,7 @@ impl eframe::App for App {
         self.environment_dialog(ctx);
         self.change_password_dialog(ctx);
         self.mfa_prompt_dialog(ctx);
+        self.mfa_management_dialog(ctx);
         self.preferences_dialog(ctx);
         self.search_dialog(ctx);
         self.submit_dialog(ctx);
@@ -80666,8 +81417,6 @@ mod mfa_tests {
         let charset_reason = l10n::text(l10n::TextKey::EncodingUnavailable);
         assert!(charset_reason.contains("fixed to UTF-8"));
         assert!(charset_reason.contains("does not propagate a charset override"));
-        assert!(MFA_UNAVAILABLE.contains("prompted during login"));
-        assert!(MFA_UNAVAILABLE.contains("CLI-only"));
 
         let _guard = SettingsTestGuard::new("mfa-connection-rows");
         let app = App::new(egui::Context::default(), None);
@@ -80683,7 +81432,195 @@ mod mfa_tests {
             .find(|(label, _, _)| label == "Multi-factor authentication")
             .expect("MFA row");
         assert!(mfa.1.contains("prompted during login"));
-        assert!(mfa.2.contains("fcc mfa"));
+        assert!(mfa.2.contains("Multi-Factor Authentication"));
+    }
+
+    const ENROLL_REPLY: &str = "MFA enrollment for alice\n\nSecret: ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\nAlgorithm: SHA1\nDigits: 6\nPeriod: 30 seconds\nURI: otpauth://totp/ForceCraft:alice?secret=ABCDEFGHIJKLMNOPQRSTUVWXYZ234567&issuer=ForceCraft&algorithm=SHA1&digits=6&period=30\n\nRecovery codes (each works once):\n  11111-11111\n  22222-22222\n\nStore the secret and recovery codes now.\n";
+
+    fn enrolled_dialog() -> MfaManageDialog {
+        let mut dialog = MfaManageDialog {
+            open: true,
+            ..MfaManageDialog::default()
+        };
+        dialog.begin_capture();
+        dialog.push_capture(ENROLL_REPLY);
+        assert!(!dialog.finish(Job::MfaEnroll, false));
+        assert!(dialog.enrollment.is_some(), "enrollment parsed");
+        dialog
+    }
+
+    #[test]
+    fn mfa_status_parses_enabled_pending_and_disabled() {
+        let enabled = parse_mfa_status(
+            "MFA status for alice: enabled.\nRecovery codes remaining: 7\n",
+        )
+        .unwrap();
+        assert_eq!(
+            enabled,
+            MfaStatus {
+                enabled: true,
+                pending: false,
+                remaining: Some(7),
+            }
+        );
+
+        let pending = parse_mfa_status(
+            "MFA status for alice: enrollment is pending. Run `fcc mfa confirm CODE`.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            pending,
+            MfaStatus {
+                enabled: false,
+                pending: true,
+                remaining: None,
+            }
+        );
+
+        let disabled = parse_mfa_status("MFA status for alice: disabled.\n").unwrap();
+        assert_eq!(
+            disabled,
+            MfaStatus {
+                enabled: false,
+                pending: false,
+                remaining: None,
+            }
+        );
+        assert!(parse_mfa_status("not an MFA reply").is_err());
+    }
+
+    #[test]
+    fn mfa_enrollment_parses_bounded_secret_uri_and_codes() {
+        let enrollment = parse_mfa_enrollment(ENROLL_REPLY).unwrap();
+        assert_eq!(enrollment.secret, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567");
+        assert!(enrollment.uri.starts_with("otpauth://totp/"));
+        assert_eq!(
+            enrollment.recovery_codes,
+            vec!["11111-11111".to_string(), "22222-22222".to_string()]
+        );
+
+        // A malformed reply errors without echoing the value it saw.
+        let secret = "short-secret-value";
+        let error = parse_mfa_enrollment(&format!(
+            "MFA enrollment for alice\n\nSecret: {secret}\n"
+        ))
+        .unwrap_err();
+        assert!(!error.contains(secret), "{error}");
+        assert!(error.contains("nothing was stored"));
+    }
+
+    #[test]
+    fn enroll_then_confirm_routes_and_redacts_the_code() {
+        let mut dialog = enrolled_dialog();
+        dialog.confirm_code = "123456".to_string();
+        let args = dialog.confirm_args().unwrap();
+        assert_eq!(args, vec!["confirm".to_string(), "123456".to_string()]);
+        assert_eq!(
+            command_text("user-mfa", &args),
+            "fcc user-mfa confirm <redacted>"
+        );
+
+        // A code cannot confirm anything without an in-memory enrollment.
+        dialog.enrollment = None;
+        assert!(dialog.confirm_args().is_err());
+    }
+
+    #[test]
+    fn wrong_mfa_code_keeps_the_enrollment_open_and_reports_the_refusal() {
+        let mut dialog = enrolled_dialog();
+        dialog.confirm_code = "123456".to_string();
+        dialog.note_line(Job::MfaConfirm, "MFA code invalid or expired.", true);
+        assert!(dialog.finish(Job::MfaConfirm, true));
+        assert!(
+            dialog.enrollment.is_some(),
+            "a refused code must not drop the pending enrollment"
+        );
+        assert_eq!(
+            dialog.confirm_error.as_deref(),
+            Some("MFA code invalid or expired.")
+        );
+        assert!(!dialog.status.as_ref().is_some_and(|status| status.enabled));
+        assert!(dialog.notice.is_none());
+    }
+
+    #[test]
+    fn disable_requires_the_explicit_checkbox_and_a_current_code() {
+        let mut dialog = MfaManageDialog {
+            open: true,
+            disable_code: "123456".to_string(),
+            ..MfaManageDialog::default()
+        };
+        assert!(dialog.disable_args().is_err(), "checkbox is required");
+        dialog.disable_confirmed = true;
+        let args = dialog.disable_args().unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "disable".to_string(),
+                "-c".to_string(),
+                "123456".to_string()
+            ]
+        );
+        assert_eq!(
+            command_text("user-mfa", &args),
+            "fcc user-mfa disable -c <redacted>"
+        );
+        dialog.disable_code = "not-a-code".to_string();
+        assert!(dialog.disable_args().is_err());
+    }
+
+    #[test]
+    fn mfa_secrets_and_codes_never_reach_settings_or_the_log_ring() {
+        let guard = SettingsTestGuard::new("mfa-redaction");
+        let mut app = App::new(egui::Context::default(), None);
+        app.user = "alice".to_string();
+        app.mfa_manage.open();
+        app.busy = Some(Job::MfaEnroll);
+        // This is the exact branch the poll loop uses for MFA output.
+        let text = String::from_utf8_lossy(ENROLL_REPLY.as_bytes()).into_owned();
+        app.mfa_manage.push_capture(&text);
+        app.busy = None;
+        assert!(!app.mfa_manage.finish(Job::MfaEnroll, false));
+        let enrollment = app.mfa_manage.enrollment.clone().expect("enrollment");
+        app.mfa_manage.confirm_code = "123456".to_string();
+        app.persist_settings();
+        app.persist_ui_state();
+
+        let settings = std::fs::read_to_string(guard.path()).unwrap_or_default();
+        assert!(!settings.contains(&enrollment.secret), "secret in settings");
+        assert!(!settings.contains(&enrollment.uri), "URI in settings");
+        for code in &enrollment.recovery_codes {
+            assert!(!settings.contains(code), "recovery code in settings");
+        }
+        assert!(!settings.contains("123456"), "confirmation code in settings");
+        assert!(
+            app.log
+                .iter()
+                .all(|line| !line.text.contains(&enrollment.secret)),
+            "secret in the log ring"
+        );
+        assert!(
+            app.log
+                .iter()
+                .all(|line| !line.text.contains(&enrollment.uri)),
+            "URI in the log ring"
+        );
+        for code in &enrollment.recovery_codes {
+            assert!(
+                app.log.iter().all(|line| !line.text.contains(code)),
+                "recovery code in the log ring"
+            );
+        }
+        assert!(
+            app.log.iter().all(|line| !line.text.contains("123456")),
+            "confirmation code in the log ring"
+        );
+
+        // Closing drops the transient values rather than leaving a hidden copy.
+        app.mfa_manage.close();
+        assert!(app.mfa_manage.enrollment.is_none());
+        assert!(app.mfa_manage.confirm_code.is_empty());
+        assert!(app.mfa_manage.disable_code.is_empty());
     }
 }
 

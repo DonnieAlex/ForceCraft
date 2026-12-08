@@ -1,0 +1,16 @@
+Full GUI suite and compile checks (issue #466)
+
+Commands:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft-gui
+
+Results:
+  cargo test  -> 363 passed; 0 failed; 0 ignored
+  cargo check -> Finished `dev` profile
+
+The suite count rose from 357 to 363 with the six new management tests; the
+existing login MFA prompt tests, settings persistence, and connection-manager
+tests remain green. The capture hook used by 889 is inert unless its environment
+variable is set.

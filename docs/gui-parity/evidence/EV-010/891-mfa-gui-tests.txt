@@ -1,0 +1,32 @@
+Focused MFA tests (issue #466)
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui mfa
+
+Result: 14 passed, 0 failed, 349 filtered out.
+
+Tests added or extended for the management surface:
+  mfa_status_parses_enabled_pending_and_disabled
+  mfa_enrollment_parses_bounded_secret_uri_and_codes
+  enroll_then_confirm_routes_and_redacts_the_code
+  wrong_mfa_code_keeps_the_enrollment_open_and_reports_the_refusal
+  disable_requires_the_explicit_checkbox_and_a_current_code
+  mfa_secrets_and_codes_never_reach_settings_or_the_log_ring
+  charset_and_mfa_management_controls_state_the_exact_limits
+
+What the focused tests prove:
+- Status parsing accepts the three server shapes and rejects an unknown reply.
+- Enrollment parsing accepts a 32-character secret, an otpauth URI and up to
+  ten recovery codes; a malformed secret error does not echo the value.
+- Enroll -> confirm returns the exact `["confirm", "<code>"]` args and the
+  command label renders the code as `<redacted>`.
+- A refused confirmation keeps the pending enrollment and surfaces the server
+  refusal text.
+- Disable returns no args until the explicit checkbox is set; it also rejects a
+  malformed code.
+- Settings and UI-state writes contain no secret, URI, recovery code or
+  confirmation code, and the log ring does not contain them either.
+- Closing the dialog drops the transient enrollment and code fields.
+
+Existing login-prompt tests still pass unchanged.

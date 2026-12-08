@@ -1,0 +1,34 @@
+Summary (issue #466)
+
+Added a native MFA management dialog to `Gui/src/main.rs`:
+- Connection > Multi-Factor Authentication... now opens the dialog.
+- Status reads `user-mfa status` and shows enabled/pending/disabled plus the
+  remaining recovery-code count.
+- Enroll reads `user-mfa enroll`, shows the one-time secret, otpauth URI and
+  recovery codes in a bounded dialog, and confirms with the current code.
+- Disable requires the explicit warning checkbox and a current code, then sends
+  `user-mfa disable -c <code>`.
+- Closing the dialog clears the secret, URI, recovery codes and both code
+  fields; late replies after close cannot restore them.
+- The enrollment reply never reaches the log ring. Command labels redact the
+  confirmation and disable codes.
+- The connection Environment row now points at the dialog instead of calling
+  enrollment CLI-only.
+
+Verified behavior:
+- focused MFA tests 14 passed;
+- full GUI suite 363 passed;
+- cargo check clean; original-prose and diff checks clean;
+- live CLI disposable-server run: enroll, confirm, wrong-code refusal, login
+  with a fresh TOTP code, disable with a fresh code, and status transitions;
+- live GUI status frame 889 against the same server semantics;
+- exact secret hits: server log 0, GUI log 0, settings 0.
+
+Residual:
+- The CLI exits 1 for a successful confirm/disable because the server success
+  records use an 8-prefixed message id. The GUI decides success from the
+  acknowledgement wording. No server change was needed or made.
+- The enrollment dialog itself was not captured live because it displays the
+  real one-time secret; its parsing, display data, confirm routing and
+  redaction are unit-tested. The live status/disable surface is captured.
+- Only Linux X11 was exercised for the GUI frame.

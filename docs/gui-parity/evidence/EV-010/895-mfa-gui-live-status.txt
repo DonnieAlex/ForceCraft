@@ -1,0 +1,25 @@
+Live GUI status frame (issue #466)
+
+Frame: 889-gui-mfa-status.png (1600x1000, 220841 bytes,
+SHA-256 a616ea390f7d4fa027efc570b1ae43f6c68ec6f9c5655db90b8e7c38202d99e7).
+
+Run: disposable loopback server with security=1, ordinary user `mfa-live` with
+MFA already confirmed through the CLI, a real workspace `mfa-ws`, and the debug
+GUI built from this branch. The GUI used the existing ticket store and the
+acceptance hook `FORCECRAFT_GUI_MFA_MANAGE=1` to open the dialog after the
+initial load settled; the frame was captured at the configured delay.
+
+Visible state:
+- Account: mfa-live
+- Status: Enabled - 10 recovery code(s) remaining, with a Refresh Status button
+- MFA is enabled text, with no secret or URI displayed
+- Disable MFA section: the warning checkbox is unchecked; the Current code field
+  is empty; the Disable MFA button is present
+- Closing note: the GUI sends the same `user-mfa` command as the CLI and keeps
+  codes, secrets and recovery codes out of settings, the log and error records
+
+The frame contains no enrollment secret or recovery code. It verifies the live
+status query, the enabled wording, the recovery-code count and the disable
+controls against a real server. The enrollment panel itself was not captured
+because it displays the real one-time secret; its parsing, display data and
+confirmation routing are covered by the unit tests in 891.
