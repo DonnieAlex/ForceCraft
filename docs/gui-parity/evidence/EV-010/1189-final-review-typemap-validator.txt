@@ -1,0 +1,27 @@
+Final-review GUI fix — typemap modifier validation (issue #549)
+
+Problem
+  The TypeMap editor's local validator and the server accepted different
+  modifier sets. The GUI accepted +E and +X, which the server refuses, and it
+  refused +S1 through +S3, which the server accepts. A table that passed the
+  local preview could therefore be rejected on save, and a valid retention row
+  was flagged before it ever reached the server.
+
+Server rule mirrored
+  The server expands a file type into a base plus modifier tokens and accepts:
+    +l, +S, +S1, +S2, +S3, +C, +w, +x, +k, +ko, +m, +D, +F
+  +E and +X are refused with an archive-trigger reason because no archive
+  trigger runs. Unknown tokens are refused as unsupported.
+
+Change in Gui/src/main.rs
+  - TYPEMAP_MODIFIERS now carries the same accepted tokens as the server,
+    including the S1..S3 retention spellings and no E or X.
+  - validate_typemap_filetype() gives +E and +X the archive-trigger refusal
+    instead of treating them as known modifiers.
+  - The rejection message still lists the accepted set, so the editor explains
+    the retention range without a separate source of truth.
+
+Scope
+  The local base-type list and the existing duplicate/empty/whitespace checks
+  are unchanged. Server-side validation remains authoritative; this change
+  removes the preventable preview disagreement only.

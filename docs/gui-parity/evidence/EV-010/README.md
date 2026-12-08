@@ -5,8 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1168 numbered records, contiguous 1-1168, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
+Index status (2026-12-08): the set extends to 1198 numbered records. The
+records 1-1168 are present below and every record stays named. The server
+review range 1169-1178 and the client review range 1179-1188 merge before this
+range; this change adds 1189-1198. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
 1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
 1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
@@ -3305,3 +3307,31 @@ server holds it open is refused. `renameuser` refuses while any client,
 change, job, group, property, spec owner or protection rule still names the
 old account, so the operator reassigns those objects first. `zip` and `unzip`
 remain client-side refusals before a session opens.
+
+## Final-review GUI fixes (2026-12-08, issue #549)
+
+Issue #549 closes three verified GUI review findings. The TypeMap editor now
+accepts the same filetype modifiers as the server, a manual Message of the Day
+open waits for a connection instead of starting a doomed read, and the local
+What's New heading matches the newest entry it lists. Records 1189-1198 follow
+the server review range 1169-1178 and the client review range 1179-1188, which
+merge before this range; no record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1189-final-review-typemap-validator.txt`](1189-final-review-typemap-validator.txt) | #549 | Accepted modifier table, server rule and the archive-trigger refusal. |
+| [`1190-typemap-modifier-tests.txt`](1190-typemap-modifier-tests.txt) | #549 | text+E and text+X refused; text+S through text+S3 accepted; S4 boundary. |
+| [`1191-typemap-help-prose.txt`](1191-typemap-help-prose.txt) | #549 | +D as delta storage, the S1..S3 retention range and the +X archive reason. |
+| [`1192-motd-open-gate.txt`](1192-motd-open-gate.txt) | #549 | Manual open requires configured and connected before it queues a read. |
+| [`1193-motd-gate-test.txt`](1193-motd-gate-test.txt) | #549 | Configured-but-disconnected open states the precondition and starts nothing. |
+| [`1194-whats-new-date.txt`](1194-whats-new-date.txt) | #549 | The local What's New date now matches its 2026-12-08 entries. |
+| [`1195-gui-tests.txt`](1195-gui-tests.txt) | #549 | Full GUI suite: 425 passed, 0 failed. |
+| [`1196-gui-check.txt`](1196-gui-check.txt) | #549 | `cargo check -p forcecraft-gui` finished clean. |
+| [`1197-prose-and-whitespace.txt`](1197-prose-and-whitespace.txt) | #549 | Original-prose check ok, whitespace clean and the reserved index gap noted. |
+| [`1198-summary.txt`](1198-summary.txt) | #549 | Delivered fixes, checks and the honest residual list. |
+
+Residual: the GUI keeps its own base-type and modifier list; the server remains
+authoritative and validates every saved table. Historic base-type aliases stay
+server-only and are not offered by the local preview. The MOTD fixes are unit
+tested, not live-run on a disposable server, and the evidence-index check still
+reports the reserved 1169-1188 gap until those two ranges merge.

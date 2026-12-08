@@ -1,0 +1,19 @@
+Final-review GUI fix — typemap help sentence (issue #549)
+
+The Types window help line described +D as "deleted", +E as "archive" and +X
+as "exclusive variant". Those descriptions did not match the server. The line
+now says:
+
+  First matching row wins. Base types: text, binary, symlink, apple, resource,
+  unicode, utf8/16/32 variants. Modifiers: +l exclusive open (one client may
+  edit/delete), +S head-only (or +S1..+S3 to retain that many revisions), +C
+  compressed, +w writable, +x executable, +k/+ko keyword, +m modtime, +D delta
+  storage, +F full storage. +X needs an archive trigger, which this server does
+  not run, so it is not accepted.
+
++D now names delta storage. The retention range is explicit. +X is described
+as unavailable instead of being offered as a selectable modifier; +E is not
+advertised at all because the same archive-trigger rule applies and the
+validator test covers both tokens.
+
+The sentence is original ForceCraft prose. No reference help text was copied.

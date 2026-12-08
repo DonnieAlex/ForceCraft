@@ -1,0 +1,7 @@
+Final-review GUI fix — What's New date (issue #549)
+
+HELP_WHATS_NEW_UPDATED was "2026-11-27" while the entry list already included
+changes dated 2026-12-08. The constant is now "2026-12-08", so the local
+What's New header matches the newest entry it presents.
+
+No entry text changed and no network path was added.

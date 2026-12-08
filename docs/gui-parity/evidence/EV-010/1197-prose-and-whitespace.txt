@@ -1,0 +1,13 @@
+Final-review GUI fix — prose, whitespace and index checks (issue #549)
+
+./scripts/check-original-prose.sh
+  original-prose: ok
+
+git diff --check
+  no output (clean)
+
+./scripts/check-evidence-index.sh
+  Reports the reserved gap 1169-1188, which belongs to the server review
+  records 1169-1178 and the client review records 1179-1188. Those ranges merge
+  before this one. This change adds 1189-1198 and renumbers nothing. Once the
+  two earlier ranges land, the numbered set is contiguous through 1198.

@@ -1,0 +1,30 @@
+Final-review GUI fix — summary (issue #549)
+
+Delivered in Gui/src/main.rs
+  - The TypeMap validator accepts the same modifier tokens as the server:
+    +l, +S, +S1..+S3, +C, +w, +x, +k, +ko, +m, +D, +F. +E and +X are refused
+    with the archive-trigger reason. Tests cover text+E, text+X and text+S2,
+    plus the S4 boundary.
+  - The TypeMap help sentence names +D as delta storage, states the S1..S3
+    retention range and explains that +X needs an archive trigger and is not
+    accepted here.
+  - A manual Message of the Day open now requires a connection before it starts
+    a read, so a disconnected open states the precondition instead of reporting
+    that the server did not answer. A test covers configured but disconnected.
+  - HELP_WHATS_NEW_UPDATED now matches the newest entry: 2026-12-08.
+
+Checks
+  cargo test -p forcecraft-gui: 425 passed, 0 failed.
+  cargo check -p forcecraft-gui: clean.
+  scripts/check-original-prose.sh: ok.
+  git diff --check: clean.
+
+Residual
+  The GUI keeps its own base-type and modifier list rather than importing a
+  server table; the server stays authoritative and still validates every saved
+  table. Historic base-type aliases (for example xtext) remain server-only and
+  are not offered by the local preview. The optional live Message of the Day
+  read is still only exercised by unit tests in this change; no disposable
+  server run was performed for the three fixes. The evidence-index check reports
+  the reserved 1169-1188 gap until the server and client review ranges merge;
+  no record was renumbered.

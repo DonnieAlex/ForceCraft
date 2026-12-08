@@ -1348,10 +1348,12 @@ const TYPEMAP_BASE_TYPES: [&str; 13] = [
     "utf32be",
     "utf32le",
 ];
-/// Modifiers accepted by the local core's fstat/filetype handling. Modifiers
-/// are case-sensitive; `+ko` is a single modifier, not `+k` followed by `+o`.
-const TYPEMAP_MODIFIERS: [&str; 12] = [
-    "l", "S", "C", "w", "x", "k", "ko", "m", "D", "E", "F", "X",
+/// Modifiers accepted by the server's filetype parser. Modifiers are
+/// case-sensitive; `+ko` is a single modifier, not `+k` followed by `+o`, and
+/// retention keeps the `+S1`..`+S3` spelling. `+E` and `+X` need an archive
+/// trigger that this server does not run, so they are rejected explicitly.
+const TYPEMAP_MODIFIERS: [&str; 13] = [
+    "l", "S", "S1", "S2", "S3", "C", "w", "x", "k", "ko", "m", "D", "F",
 ];
 const TYPEMAP_HEADER: &str = "# File Type Mapping Specifications.\n\
 #\n\
@@ -1441,7 +1443,7 @@ const HELP_DEFAULT_SIZE: (f32, f32) = (820.0, 580.0);
 const HELP_DEBUG_LINES_DEFAULT: usize = 80;
 const HELP_DEBUG_LINES_MIN: usize = 5;
 const HELP_DEBUG_LINES_MAX: usize = 500;
-const HELP_WHATS_NEW_UPDATED: &str = "2026-11-27";
+const HELP_WHATS_NEW_UPDATED: &str = "2026-12-08";
 const HELP_DOCS_UNAVAILABLE: &str =
     "Unavailable: no local documentation file could be resolved. The client does not open \
      a URL or contact a help server.";
@@ -16522,6 +16524,10 @@ fn validate_typemap_filetype(filetype: &str, errors: &mut Vec<String>) {
     for modifier in parts {
         if modifier.is_empty() {
             errors.push("Empty modifier after '+'.".to_string());
+        } else if modifier == "E" || modifier == "X" {
+            errors.push(format!(
+                "Modifier '+{modifier}' needs an archive trigger, which the server does not run."
+            ));
         } else if !TYPEMAP_MODIFIERS.iter().any(|known| *known == modifier) {
             errors.push(format!(
                 "Unsupported modifier '+{modifier}'. Supported: +{}.",
@@ -28260,7 +28266,7 @@ impl App {
         if self.motd.checked || self.motd.loading {
             return;
         }
-        if !self.configured {
+        if !self.configured || !self.connected {
             self.motd.error = Some("Configure and connect to a server first.".to_string());
             return;
         }
@@ -67520,9 +67526,10 @@ impl App {
                     RichText::new(
                         "First matching row wins. Base types: text, binary, symlink, apple, \
                          resource, unicode, utf8/16/32 variants. Modifiers: +l exclusive open (one \
-                         client may edit/delete), +S head-only, +C compressed, +w writable, +x \
-                         executable, +k/+ko keyword, +m modtime, +D deleted, +E archive, +F full, \
-                         +X exclusive variant.",
+                         client may edit/delete), +S head-only (or +S1..+S3 to retain that many \
+                         revisions), +C compressed, +w writable, +x executable, +k/+ko keyword, \
+                         +m modtime, +D delta storage, +F full storage. +X needs an archive \
+                         trigger, which this server does not run, so it is not accepted.",
                     )
                     .small()
                     .color(theme_text_muted()),
@@ -80478,6 +80485,24 @@ mod motd_tests {
             .contains("Configure and connect"));
         assert!(app.busy.is_none());
     }
+
+    #[test]
+    fn motd_configured_but_disconnected_waits_instead_of_starting_a_job() {
+        let (mut app, _settings) = test_app("motd-disconnected");
+        app.configured = true;
+        app.connected = false;
+        app.open_motd();
+        assert!(app.motd.open);
+        assert!(!app.motd.loading);
+        assert!(!app.motd.open_when_ready);
+        assert!(app
+            .motd
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Configure and connect"));
+        assert!(app.busy.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -88992,6 +89017,54 @@ mod file_ops_tests {
         assert_eq!(row_value(&rows, "Size (depot)"), "not reported by fstat");
         assert_eq!(row_value(&rows, "Size (workspace)"), "8 bytes");
         assert_eq!(row_value(&rows, "Digest"), "not reported by fstat");
+    }
+}
+
+#[cfg(test)]
+mod typemap_validation_tests {
+    use super::*;
+
+    fn errors_for(filetype: &str) -> Vec<String> {
+        let rows = vec![TypemapLine::Entry {
+            filetype: filetype.to_string(),
+            pattern: "//depot/...".to_string(),
+        }];
+        typemap_validate(&rows)
+            .errors
+            .into_iter()
+            .map(|(_, error)| error)
+            .collect()
+    }
+
+    #[test]
+    fn archive_storage_modifiers_are_rejected_like_the_server() {
+        for modifier in ["E", "X"] {
+            let errors = errors_for(&format!("text+{modifier}"));
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("needs an archive trigger")),
+                "text+{modifier} should be refused: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retention_modifiers_accept_the_server_range() {
+        for modifier in ["S", "S1", "S2", "S3"] {
+            let errors = errors_for(&format!("text+{modifier}"));
+            assert!(
+                errors.is_empty(),
+                "text+{modifier} should be accepted: {errors:?}"
+            );
+        }
+        let errors = errors_for("text+S4");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("Unsupported modifier '+S4'")),
+            "{errors:?}"
+        );
     }
 }
 
