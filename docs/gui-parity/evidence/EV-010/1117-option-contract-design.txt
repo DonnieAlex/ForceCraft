@@ -1,0 +1,43 @@
+# Option contract design (#514)
+
+## Data-driven table
+
+Each covered command maps to a table of option specs. A spec records the
+spelling, whether the option consumes a value and whether it is refused. The
+table is the single source for validation; the help text is checked against it
+by tests.
+
+## Matching rules
+
+- A boolean option matches its exact spelling.
+- A short option that takes a value also accepts an attached value (`-c5`).
+- A long option that takes a value also accepts `=VALUE` (`--size=5`).
+- When an option consumes a separate value, the validator skips that value so a
+  value beginning with `-` is never treated as another option.
+- `--` ends option scanning; later arguments are operands.
+- A refused boolean short option is detected inside a cluster (`-qA`), so a
+  cluster cannot hide a documented option that the client would otherwise
+  ignore.
+- Options that are not in the table keep their previous path. This change is
+  limited to the documented option set named by the task, so unrelated server
+  options are not disturbed.
+
+## Refusal record
+
+The sentence always contains three parts:
+
+1. the command and the option spelling,
+2. the protocol field or capability that is missing, with a supported route
+   when one exists,
+3. the issue tag `(#514)`.
+
+The refusal is returned as an ordinary command error, so the global output
+modes still apply: a machine format writes one error record and the human path
+writes one `fcc:` line.
+
+## Destructive options
+
+`stream --obliterate` is refused rather than mapped to the ordinary delete
+path. The ordinary path already enforces the existing permission and
+child-stream checks. A purge mode would need its own confirmation and audit
+rules, which do not exist here, so the client will not invent them.
