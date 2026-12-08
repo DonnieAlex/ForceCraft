@@ -1,0 +1,45 @@
+Replica forwarding supported subset (issue #464) — 2026-12-08
+
+Only metadata commands that complete in one request/reply exchange are
+forwarded. The check is implemented in forwarded_command_allowed().
+
+Supported
+
+| Command                 | Accepted form                                  | Commit decision                        |
+|-------------------------|------------------------------------------------|----------------------------------------|
+| lock / unlock           | one or more file arguments, no options         | write access, open ownership, lock bit |
+| property -a             | -n NAME -v VALUE, optional -s N                | admin/super check, property row        |
+| property -d             | -n NAME, optional -s N                         | admin/super check, property row        |
+| change -d               | exactly one change number                      | owner/super, open-file guard, change   |
+
+Refused explicitly
+
+Everything else, including add, edit, delete, move, submit, shelve, unshelve,
+resolve, revert, integrate, merge, reopen and sync. These commands need
+multi-frame client interaction or blob transfer and are not carried by this
+relay. The broker whole-command redirect remains the path for them.
+
+Reply
+
+  This server is a read-only replica; <command> is not in the forwarded
+  write/lock subset.
+
+Authentication and operator configuration
+
+Replica:
+- FORCECRAFT_REPLICA=1 (or FORCECRAFT_READ_ONLY=1)
+- FORCECRAFT_COMMIT_SERVER=host:port, or the existing FORCECRAFT_MASTER
+- FORCECRAFT_REPL_SECRET, matching the commit server
+- FORCECRAFT_ALLOW_PLAIN_REPLICATION=1 only for loopback/test; otherwise ssl:
+  with FORCECRAFT_SSL_CA
+
+Commit:
+- FORCECRAFT_REPL_SECRET configured (otherwise every forward fails)
+- FORCECRAFT_FORWARD_USERS=alice,bob (empty/absent disables forwarding; * trusts
+  any asserted user)
+- normal protections remain in force; the replica cannot grant a permission the
+  commit server would refuse.
+
+The forwarded frame carries the replica session's user, client, workspace and
+program. The commit server evaluates those values against its own state and
+protections.

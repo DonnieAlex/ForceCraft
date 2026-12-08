@@ -1,0 +1,31 @@
+Two-server replica forwarding test (issue #464) — 2026-12-08
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --test replication_forward -- --nocapture
+
+Result:
+  running 1 test
+  test replication_forwarding_relays_a_write_and_lock_and_fails_closed ... ok
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+The test starts two real forcecraft processes on loopback:
+
+- commit: FORCECRAFT_FORWARD_USERS=alice,bob, FORCECRAFT_SUPERUSER=alice,
+  FORCECRAFT_REPL_SECRET=<test secret>, plain replication enabled on loopback;
+- replica: FORCECRAFT_REPLICA=1, FORCECRAFT_MASTER and
+  FORCECRAFT_COMMIT_SERVER pointing at the commit listener, same secret.
+
+It seeds a pending change and an open on the commit server through normal
+protocol commands, pulls the signed snapshot to the replica, then exercises:
+
+1. forwarded lock decision;
+2. forwarded metadata property write and forwarded changelist delete;
+3. a denied property write from an allowlisted but non-admin user, proving the
+   commit server's own protection check still applies;
+4. a refused out-of-subset command;
+5. a commit server that is stopped, followed by a failed forward.
+
+Every assertion reads state back through the protocol on the intended server,
+so the test distinguishes a commit-side decision from a local replica mutation.
+No process is left running after the test; both roots are removed.

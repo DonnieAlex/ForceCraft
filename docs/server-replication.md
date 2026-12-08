@@ -1,11 +1,16 @@
 # Replicas and lock ownership
 
-Status: read-only replica mode implemented · transparent replication blocked
+Status: read-only replica mode · bounded in-server write/lock forwarding
+implemented · depot-content forwarding blocked
 
 ForceCraft has a single authoritative server process. That process owns depot
 content, changelists, opens and **all lock decisions**. There is no journal
 shipping or multi-master replication transport in this codebase, so a replica
 must not pretend to own locks or accept writes locally.
+
+A replica can forward a small, explicitly bounded metadata subset to the commit
+server over the authenticated replication channel. The commit server still makes
+the decision; the replica never applies the forwarded command itself.
 
 ## Read-only replica mode
 
@@ -20,27 +25,97 @@ FORCECRAFT_PORT=1667 forcecraft
 
 ```text
 forcecraft: listening on 0.0.0.0:1667 (root ..., read-only replica)
-forcecraft: replica mode: writes and lock decisions are rejected; route them to the commit server (for example through forcecraft-broker)
+forcecraft: replica mode: supported writes and lock decisions are forwarded to
+commit:1666; everything else is rejected locally
 ```
+
+With no forwarding target configured, the second line names the missing
+configuration and keeps the old fail-closed behavior.
 
 In replica mode:
 
 - Read commands (`files`, `fstat`, `print`, `filelog`, `annotate`, `changes`,
   `describe`, `sync`, `opened`, `have`, `where`, `dirs`, `sizes`, spec reads and
   the other read-only commands) are served normally.
-- Authentication handshakes remain available so clients can connect.
-- Every command that could change state, content or locks is rejected before it
-  reaches a handler:
+- Authentication handshakes and `p4 pull` remain available so clients can
+  connect and the local snapshot can be refreshed.
+- A command outside the forwarded subset that could change state, content or
+  locks is rejected before it reaches a handler:
 
   ```text
-  This server is a read-only replica; user-edit requires the commit server.
+  This server is a read-only replica; user-edit is not in the forwarded write/lock subset.
   ```
 
   The client receives an error record and a non-zero exit status. Add, edit,
-  delete, move, lock, unlock, submit, shelve, resolve, revert, admin and spec
-  writes are all covered.
+  delete, move, submit, shelve, resolve, revert, admin and spec writes are all
+  covered.
 - No open or lock record is created locally. Rejected `add`/`edit`/`lock`
-  attempts leave `opened` empty on the replica.
+  attempts leave `opened` empty on the replica unless the command was in the
+  forwarded subset and the commit server accepted it.
+- A forwarded command is sent before any local handler, store read or state
+  mutation runs. Its real reply frames are relayed unchanged. A transport
+  failure produces one explicit error and a release; the replica snapshot stays
+  as it was.
+
+## Forwarded write and lock subset
+
+The supported subset is deliberately metadata-only and single-round-trip:
+
+| Command | Accepted form | Commit-server decision |
+|---|---|---|
+| `lock`, `unlock` | one or more file arguments, no options | Permissions, the open record and lock state |
+| `property -a` | `-n <name> -v <value>` with optional `-s <n>` | Admin/super check, property row |
+| `property -d` | `-n <name>` with optional `-s <n>` | Admin/super check, property row |
+| `change -d` | exactly one change number | Ownership/super check, open-file guard, change row |
+
+Everything else is outside the subset and returns the routing error above. In
+particular, content and workspace commands (`add`, `edit`, `delete`, `move`,
+`submit`, `shelve`, `unshelve`, `resolve`, `revert`, `integrate`, `merge`,
+`reopen`, `sync`) need multi-frame client interaction or blob transfer and are
+not forwarded by this path. Use the broker whole-command redirect for them, or
+perform them directly against the commit server.
+
+### Topology and configuration
+
+```text
+client ──> replica:1667 ── reads ──> local snapshot
+                    │
+                    └── fc-forward (signed) ──> commit:1666 ──> decision + reply
+```
+
+Replica side:
+
+- `FORCECRAFT_REPLICA=1` (or `FORCECRAFT_READ_ONLY=1`) enables replica mode.
+- `FORCECRAFT_COMMIT_SERVER=host:port` names the commit server. When it is not
+  set, the existing `FORCECRAFT_MASTER` address is used.
+- `FORCECRAFT_REPL_SECRET` must match the commit server. Forwarded requests
+  carry a timestamp and HMAC-SHA256 tag over the encoded client frame, using the
+  same construction as the snapshot endpoints. Plain TCP is refused unless
+  `FORCECRAFT_ALLOW_PLAIN_REPLICATION=1`; a normal deployment uses `ssl:` and
+  the existing `FORCECRAFT_SSL_CA` setting.
+- The replica sends the authenticated session's user, client, workspace and
+  program with the frame. Those values are the ones the commit server evaluates.
+
+Commit-server side:
+
+- `FORCECRAFT_REPL_SECRET` must be configured; without it the forwarding
+  endpoint refuses every request.
+- `FORCECRAFT_FORWARD_USERS=alice,bob` is the authorization allowlist. An empty
+  or absent value disables forwarding completely. `*` trusts any asserted user.
+  Only add service accounts or users whose replica-side use you intend; the
+  allowlist is the trust boundary.
+- The handler runs with `ticket`/`super` checks as usual. A user that is not an
+  administrator still cannot use `property -a`/`-d`, and lock/unlock still
+  requires write access or ownership of the open record. The replica cannot
+  grant a permission the commit server would refuse.
+- Under `security>=1`, a forwarded frame skips the interactive ticket
+  challenge because the HMAC is the peer authentication. The target user must
+  still exist and pass the normal protection checks, and the client spec must
+  already exist if the command needs workspace context.
+
+Forwarding requires both sides to share the replication secret and the commit
+server to list the user. Without that configuration the subset returns a
+precise failure and never runs locally.
 
 ## Populating a replica
 
@@ -129,17 +204,26 @@ command: ^(add|edit|delete|move|lock|unlock|revert|submit|shelve|unshelve|reopen
 ```
 
 Reads stay on `target` (the replica); the listed commands go to the commit
-server, which makes the lock/open decision. This is broker-level routing, not
-in-server forwarding: the replica never decides a lock locally.
+server, which makes the lock/open decision. This is broker-level routing and is
+still the supported path for the full command surface.
+
+The in-server subset above is different: the client talks only to the replica,
+the replica relays the command over the signed replication channel, and the
+commit server's real reply is returned to the client. Both paths leave the lock
+and open decision on the commit server.
 
 ## What is not implemented
 
 - Journal/replication transport from commit to replicas.
-- Transparent in-server proxy of a lock/open decision to an upstream commit
-  server (the broker can route the whole command, which is the supported path).
-- Replica consistency checks or read-your-writes guarantees.
-- Multi-commit-server failover or lock transfer.
+- Forwarding depot-content or multi-frame write commands (`add`, `edit`,
+  `submit`, `shelve`, `resolve`, `integrate`, and the rest of the write family).
+  They need a workspace/blob exchange that this relay does not carry; use the
+  broker or the commit server directly.
+- Applying a successful forwarded decision to the replica snapshot. The replica
+  keeps its previous snapshot until the next `p4 pull`; there are no
+  read-your-writes guarantees on the replica.
+- Replica consistency checks, multi-commit-server failover or lock transfer.
 
 Those require a replication protocol and conflict model that do not exist in
-this codebase. The read-only mode above is deliberately fail-closed: a replica
-cannot silently create divergent opens or locks.
+this codebase. Replica mode is deliberately fail-closed: a replica cannot
+silently create divergent opens or locks.

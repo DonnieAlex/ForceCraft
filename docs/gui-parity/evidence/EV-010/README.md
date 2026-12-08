@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 878 numbered records, contiguous 1–878, and every
+Index status (2026-12-08): 888 numbered records, contiguous 1–888, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
@@ -17,7 +17,9 @@ records 819–828; issue #454 adds the first-write records 829–838; issue #457
 adds the Get Revision records 839–848; issue #465 adds the optional-column
 records 849–858; issue #463 adds the lock enforcement and admin recovery
 records 859–868; issue #467 adds the typemap canonicalisation and case records
-869–878. Issue #164
+869–878; issue #464 adds the bounded replica write/lock forwarding design,
+subset, unit tests, two-server acceptance run, per-case state checks, checks
+and summary (879–888). Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2467,3 +2469,29 @@ Residual: ForceCraft has no `-C1` equivalent and always reports
 divergence. The reference rejects `utf16be`/`utf16le`/`utf32*` and `+E` in a
 typemap row while ForceCraft accepts them; that pre-existing validation gap was
 not changed.
+
+## Replica write/lock forwarding (issue #464, 2026-12-08)
+
+A read replica can forward a small metadata subset to the commit server over
+the existing signed replication channel: lock/unlock, property add/delete and
+changelist delete. The replica relays the commit server's real reply and never
+applies the command locally. Everything else returns an explicit routing error;
+an unreachable or failed commit leaves the replica snapshot unchanged.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`879-replication-forward-design.txt`](879-replication-forward-design.txt) | #464 | Topology, transport reuse and the fail-closed boundary. |
+| [`880-replication-forward-supported-subset.txt`](880-replication-forward-supported-subset.txt) | #464 | Exact supported forms, refusals, authentication and operator configuration. |
+| [`881-replication-forward-unit-tests.txt`](881-replication-forward-unit-tests.txt) | #464 | Subset and fail-closed allowlist tests: 2 passed. |
+| [`882-replication-forward-two-server-test.txt`](882-replication-forward-two-server-test.txt) | #464 | Two real processes on loopback: seed, pull, forward, refuse and fail closed. |
+| [`883-replication-forward-lock.txt`](883-replication-forward-lock.txt) | #464 | Forwarded lock: commit is locked, replica snapshot stays unlocked. |
+| [`884-replication-forward-write.txt`](884-replication-forward-write.txt) | #464 | Forwarded property write and changelist delete; commit owns the row, replica does not. |
+| [`885-replication-forward-out-of-subset.txt`](885-replication-forward-out-of-subset.txt) | #464 | `edit` gets the explicit routing error and no local open change. |
+| [`886-replication-forward-unreachable.txt`](886-replication-forward-unreachable.txt) | #464 | Stopped commit: precise error, no local row, unchanged change/open state. |
+| [`887-replication-forward-checks.txt`](887-replication-forward-checks.txt) | #464 | Targeted tests, post-merge 350-test binary suite, `cargo check`, prose and diff checks. |
+| [`888-replication-forward-summary.txt`](888-replication-forward-summary.txt) | #464 | Commit map, verified behavior and residuals. |
+
+Residual: depot-content/multi-frame writes are not forwarded; successful
+forwards appear on the replica only after the next pull; forwarding is disabled
+until the commit server's `FORCECRAFT_FORWARD_USERS` allowlist is set. See
+[`server-replication.md`](../../../server-replication.md) for the topology.

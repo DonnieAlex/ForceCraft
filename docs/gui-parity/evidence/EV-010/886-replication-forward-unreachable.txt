@@ -1,0 +1,25 @@
+Unreachable commit server failure (issue #464) — 2026-12-08
+
+The two-server test stops the commit process after the successful cases, then
+sends this supported command to the still-running replica:
+
+  property -a -n replica.unreachable -v 1
+
+Reply observed:
+
+  <commit address> - forwarded command failed: commit server <address> is
+  unreachable: Connection refused (os error 111)
+
+Checks after the failure:
+
+- replica `property -l -n replica.unreachable` has no matching row;
+- replica `changes -s pending` still lists change 1, unchanged from the last
+  pull;
+- replica `opened` still shows the previous unlocked add;
+- no release or success reply from a commit handler is fabricated.
+
+The failed forward created no local open, lock, revision, change or property
+row. When no target is configured at all, the same path reports:
+
+  no commit server is configured (set FORCECRAFT_COMMIT_SERVER or
+  FORCECRAFT_MASTER)
