@@ -5,9 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1028 numbered records, contiguous 1-1028, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508) and
-1009-1018 (#517) were added before this change's 1019-1028. The earlier
+Index status (2026-12-08): records 1-1028 are present, and issue #516 adds
+1039-1048. The range 1029-1038 is reserved for issue #509 and merges before this
+change, making the final set contiguous 1-1048. Every record is named below. The
+ranges 989-998 (#471), 999-1008 (#508) and 1009-1018 (#517) were added before
+this change's 1019-1028. The earlier
 1-597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
@@ -2915,3 +2917,34 @@ credential.
 Residual: the dm-* correlation value remains time-based but is never used as a
 credential. The forced-failure tests use the in-process handler rather than a
 two-process run with a broken OS source.
+
+## Forwarded-frame replay protection (2026-12-08)
+
+Issue #516 binds a per-replica identity and strictly increasing counter to every
+forwarded write or lock frame. Both values are inside the HMAC. The commit
+server persists the highest accepted counter in the authoritative metadata
+store, advances it in one transaction before the inner command runs, and refuses
+duplicate, stale and out-of-window frames. A captured frame therefore cannot be
+applied twice, including after a commit-server restart. Rebuild rotation and the
+plaintext policy are documented; the allowlist, command subset and fail-closed
+behaviour are unchanged.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1039-forward-replay-design.txt`](1039-forward-replay-design.txt) | #516 | Threat model, decision, invariants and why the clock window is retained. |
+| [`1040-forward-replay-signature.txt`](1040-forward-replay-signature.txt) | #516 | Outer fields, signed byte layout and the full verification order. |
+| [`1041-forward-replay-counter-store.txt`](1041-forward-replay-counter-store.txt) | #516 | Replica `forward.state` allocation and the atomic metadata-store row. |
+| [`1042-forward-replay-reset-plaintext.txt`](1042-forward-replay-reset-plaintext.txt) | #516 | Rebuild and rotation, restored-server case, plaintext and fail-closed list. |
+| [`1043-forward-replay-case.txt`](1043-forward-replay-case.txt) | #516 | Captured frame replayed after a newer write; refusal and unchanged value. |
+| [`1044-forward-replay-restart.txt`](1044-forward-replay-restart.txt) | #516 | Same root, new process: replay refused, fresh counter accepted. |
+| [`1045-forward-replay-unit-tests.txt`](1045-forward-replay-unit-tests.txt) | #516 | Signature, counter-store and replica-state unit coverage. |
+| [`1046-forward-replay-checks.txt`](1046-forward-replay-checks.txt) | #516 | Targeted test, check, prose and whitespace results. |
+| [`1047-forward-replay-docs.txt`](1047-forward-replay-docs.txt) | #516 | Replication, security and index documentation changes. |
+| [`1048-forward-replay-summary.txt`](1048-forward-replay-summary.txt) | #516 | Delivered behaviour, files and residual limits. |
+
+Residual: the counter protects captured frames, not a holder of the shared
+secret. A crash between the counter commit and the handler loses one legitimate
+command, which the client must retry with a fresh counter. Rows for abandoned
+identities are not pruned. A commit server restored from an older backup can
+leave a replica below the restored floor until the operator rotates that
+identity. Forwarding remains a bounded metadata-only subset.

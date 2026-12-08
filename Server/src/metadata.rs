@@ -14,7 +14,7 @@
 //! cutover. Named checkpoints/journals continue to use JSON snapshots.
 
 use crate::{ChangeRecord, DirtyMap, DirtySet, FileRecord, OpenedFile, Revision, State};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -316,6 +316,96 @@ fn open_existing(root: &str) -> io::Result<Option<Connection>> {
         return Ok(None);
     }
     open(root).map(Some)
+}
+
+/// Reserved `meta` key prefix for the replay counter of one forwarded replica.
+///
+/// The counter is receiver-local bookkeeping, like `replication.stamp`: it is
+/// never part of `State` and is never replicated to a peer. Keeping it in the
+/// same SQLite store as the rest of the authoritative metadata makes the value
+/// durable across restarts and shared by every connection thread.
+const FORWARD_COUNTER_PREFIX: &str = "forward-seq:";
+
+fn forward_counter_key(replica: &str) -> io::Result<String> {
+    if !forcecraft::repl::valid_replica_id(replica) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid forwarded replica identifier",
+        ));
+    }
+    Ok(format!("{FORWARD_COUNTER_PREFIX}{replica}"))
+}
+
+/// Last counter accepted from `replica`, if one has been recorded.
+#[allow(dead_code)] // read by tests and available for diagnostics
+pub fn forward_counter(root: &str, replica: &str) -> io::Result<Option<u64>> {
+    let key = forward_counter_key(replica)?;
+    let conn = open(root)?;
+    let body: Option<String> = conn
+        .query_row(
+            "SELECT body FROM meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    body.map(|text| {
+        text.trim().parse::<u64>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stored forwarded counter is not a number",
+            )
+        })
+    })
+    .transpose()
+}
+
+/// Atomically accept `seq` for `replica` when it is strictly newer than the
+/// last accepted value, and persist it before returning.
+///
+/// An `IMMEDIATE` transaction takes the write lock before the read, so two
+/// concurrent frames from the same replica cannot both observe the old value.
+/// A false result means the frame is a duplicate or a stale replay and must be
+/// refused before any command state changes. An I/O error fails closed at the
+/// caller as well.
+pub fn accept_forward_counter(root: &str, replica: &str, seq: u64) -> io::Result<bool> {
+    let key = forward_counter_key(replica)?;
+    if seq == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "forwarded counter must be positive",
+        ));
+    }
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io_err)?;
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT body FROM meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    if let Some(text) = previous {
+        let last = text.trim().parse::<u64>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stored forwarded counter is not a number",
+            )
+        })?;
+        if seq <= last {
+            return Ok(false);
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![key, seq.to_string()],
+    )
+    .map_err(io_err)?;
+    tx.commit().map_err(io_err)?;
+    Ok(true)
 }
 
 /// Insert or replace one quota row.
@@ -2560,6 +2650,46 @@ mod tests {
             client: "ws".to_string(),
             file_type: "text".to_string(),
         }
+    }
+
+    #[test]
+    fn forwarded_counter_is_strictly_increasing_and_durable() {
+        let root = scratch("forward-counter");
+        std::fs::create_dir_all(&root).expect("create scratch root");
+        let root_s = root.to_string_lossy().into_owned();
+        let replica = "replica-test";
+
+        assert_eq!(forward_counter(&root_s, replica).expect("read counter"), None);
+        assert!(accept_forward_counter(&root_s, replica, 1).expect("accept 1"));
+        assert!(accept_forward_counter(&root_s, replica, 2).expect("accept 2"));
+        // Duplicate and stale values are refused without changing the stored
+        // value; each call opens the database again, so the checks also prove
+        // the value is read back from disk rather than kept in memory.
+        assert!(!accept_forward_counter(&root_s, replica, 2).expect("reject duplicate"));
+        assert!(!accept_forward_counter(&root_s, replica, 1).expect("reject stale"));
+        assert_eq!(
+            forward_counter(&root_s, replica).expect("read counter"),
+            Some(2)
+        );
+        assert!(accept_forward_counter(&root_s, replica, 9).expect("accept gap"));
+        assert_eq!(
+            forward_counter(&root_s, replica).expect("read counter"),
+            Some(9)
+        );
+
+        // Another replica has an independent sequence.
+        assert!(accept_forward_counter(&root_s, "replica-other", 1).expect("accept other"));
+        assert_eq!(
+            forward_counter(&root_s, "replica-other").expect("read other"),
+            Some(1)
+        );
+
+        // Zero and malformed identifiers fail closed.
+        assert!(accept_forward_counter(&root_s, replica, 0).is_err());
+        assert!(accept_forward_counter(&root_s, "bad:id", 3).is_err());
+        assert!(forward_counter(&root_s, "").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

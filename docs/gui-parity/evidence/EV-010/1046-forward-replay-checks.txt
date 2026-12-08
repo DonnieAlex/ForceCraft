@@ -1,0 +1,46 @@
+Targeted checks for forwarded-frame replay protection
+Issue #516
+
+Run from the issue worktree with the shared target directory:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+
+1. cargo test -p forcecraft replication
+   Result: ok. 14 passed; 0 failed; 376 filtered out.
+   Includes the three replication_forward_tests unit tests and the
+   replication_tests snapshot ordering suite. The integration file matched
+   five forwarding tests under this filter; the remaining two were run with
+   the dedicated test target below.
+
+2. cargo test -p forcecraft --test replication_forward
+   Result: ok. 7 passed; 0 failed.
+     replication_forwarding_relays_a_write_and_lock_and_fails_closed
+     replication_forward_replay_is_refused_without_state_change
+     replication_forward_counter_survives_a_commit_server_restart
+     replication_forward_frame_outside_the_window_is_refused
+     replication_forward_plaintext_requires_explicit_opt_in
+     replica_forwarding_requires_end_user_authentication_at_security_two
+     replica_serves_sync_from_its_local_snapshot
+
+3. cargo test -p forcecraft --bin forcecraft
+   Result: ok. 391 passed; 0 failed; 0 ignored.
+   The binary count grew from the 389 baseline by the metadata counter test and
+   the replica-counter allocation test. The library signature tests run under
+   the lib target.
+
+4. cargo check -p forcecraft
+   Result: Finished dev profile, no warnings.
+
+5. ./scripts/check-original-prose.sh
+   Result: original-prose: ok
+
+6. git diff --check
+   Result: no output.
+
+7. ./scripts/check-evidence-index.sh
+   This branch reserves 1039-1048 while 1029-1038 belong to issue #509, which
+   merges first. On this branch alone the checker reports exactly that ten-file
+   gap and nothing else; the merged result is contiguous. No record was
+   renumbered to hide the dependency.
+
+The integration tests spawn real server processes and query state through
+protocol reads. No test reaches into another process's memory or files.

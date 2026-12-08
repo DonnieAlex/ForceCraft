@@ -1,0 +1,43 @@
+Forwarded-frame replay protection: design
+Issue #516
+
+Problem
+-------
+A replica forwards a small metadata subset to the commit server over the
+signed replication channel. The signature covered a timestamp and the encoded
+command, and the receiver checked only that the timestamp was inside a clock
+window. Nothing tied a frame to a one-time use. A captured frame could
+therefore be sent again inside the same window. Property writes, lock and
+unlock decisions, and changelist deletes are all in the subset, so a replay
+could change a lock decision or revert a property value.
+
+Threat model
+------------
+The attacker may read traffic and may retain a complete forwarded frame.
+The attacker does not know the shared secret and cannot compute a new MAC.
+The commit server is the single owner of lock and metadata decisions. A valid
+frame may be applied once; every later copy of that frame must be refused
+without touching state.
+
+Decision
+--------
+Add a strictly increasing counter per replica. The replica identity and the
+counter travel in the outer frame and are both covered by the HMAC. The commit
+server persists the highest accepted counter for each identity and advances it
+in one database transaction before the inner command is decoded. A duplicate or
+older counter is a replay and is refused.
+
+The existing clock window remains a second gate. It bounds how long a frame
+that was never accepted can still be used, while the counter prevents a frame
+that was accepted once from being used again. Neither gate replaces the other.
+
+Invariants
+----------
+1. A counter value is never signed twice by the same replica identity.
+2. The commit server never lowers a stored counter.
+3. The counter and identity cannot be changed without invalidating the MAC.
+4. The counter is durable before the command is dispatched, so a crash cannot
+   make an accepted frame replayable.
+5. Missing secret, invalid identity, zero counter, bad MAC, stale counter,
+   out-of-window timestamp, and an unwritable store all fail closed.
+6. Forwarding never silently falls back to an unsigned or unprotected path.

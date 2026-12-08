@@ -83,6 +83,139 @@ pub fn sign_frame(secret: &str, payload: &str) -> (u64, String) {
     (timestamp, compute_mac(secret, timestamp, payload))
 }
 
+/// Longest accepted replica identifier. Replica identifiers are lowercase hex
+/// when ForceCraft generates them, but an operator may pin a readable name.
+pub const MAX_REPLICA_ID_BYTES: usize = 128;
+
+/// Whether `replica` is a safe identifier for the forwarding counter store and
+/// the signed input.
+///
+/// The MAC input joins the identifier, counter, timestamp and payload with
+/// colons, so the identifier itself must not contain one: only ASCII letters,
+/// digits, `.`, `-` and `_` are accepted.
+pub fn valid_replica_id(replica: &str) -> bool {
+    !replica.is_empty()
+        && replica.len() <= MAX_REPLICA_ID_BYTES
+        && replica
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+/// Generate a fresh replica identifier from the operating-system random
+/// source. A failure is returned rather than replaced with a predictable value.
+pub fn random_replica_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|_| "operating-system randomness is unavailable".to_string())?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Build the exact bytes covered by the MAC of a forwarded replica frame:
+///
+/// ```text
+/// replica || ":" || counter || ":" || timestamp || ":" || payload
+/// ```
+///
+/// The replica identifier is validated separately and cannot contain `:`;
+/// the counter and timestamp are decimal digits, so each delimiter is
+/// unambiguous. Binding the counter here is what makes a captured frame
+/// unusable after the commit server has advanced past it.
+pub fn forward_signed_input(
+    replica: &str,
+    counter: u64,
+    timestamp: u64,
+    payload: &str,
+) -> Vec<u8> {
+    let mut input = Vec::with_capacity(replica.len() + payload.len() + 48);
+    input.extend_from_slice(replica.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(counter.to_string().as_bytes());
+    input.push(b':');
+    input.extend_from_slice(timestamp.to_string().as_bytes());
+    input.push(b':');
+    input.extend_from_slice(payload.as_bytes());
+    input
+}
+
+/// Lowercase-hex HMAC-SHA256 tag for one forwarded replica frame.
+pub fn compute_forward_mac(
+    secret: &str,
+    replica: &str,
+    counter: u64,
+    timestamp: u64,
+    payload: &str,
+) -> String {
+    let tag = hmac_sha256(
+        secret.as_bytes(),
+        &forward_signed_input(replica, counter, timestamp, payload),
+    );
+    tag.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Timestamp and MAC for a forwarded frame carrying `payload` as replica
+/// `replica` at counter `counter`.
+pub fn sign_forward_frame(
+    secret: &str,
+    replica: &str,
+    counter: u64,
+    payload: &str,
+) -> (u64, String) {
+    let timestamp = now_unix();
+    (
+        timestamp,
+        compute_forward_mac(secret, replica, counter, timestamp, payload),
+    )
+}
+
+/// Verify the signature and clock window of one forwarded replica frame.
+///
+/// The counter is part of the signed input, so changing either the counter or
+/// the replica identifier invalidates the MAC. Counter monotonicity itself is a
+/// receiver-side decision and lives with the persisted store, not here.
+pub fn verify_forward_frame(
+    secret: &str,
+    replica: &str,
+    counter: u64,
+    timestamp: &str,
+    mac: &str,
+    payload: &str,
+    window_seconds: u64,
+) -> Result<(), String> {
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    if !valid_replica_id(replica) {
+        return Err("invalid forwarded replica identifier".to_string());
+    }
+    if counter == 0 {
+        return Err("forwarded counter must be positive".to_string());
+    }
+    let timestamp_text = timestamp.trim();
+    if timestamp_text.is_empty() {
+        return Err("missing replication timestamp".to_string());
+    }
+    let timestamp_value: u64 = timestamp_text
+        .parse()
+        .map_err(|_| "invalid replication timestamp".to_string())?;
+    let mac = mac.trim();
+    if mac.is_empty() {
+        return Err("missing replication MAC".to_string());
+    }
+    let received = decode_hex_32(mac).ok_or_else(|| "invalid replication MAC".to_string())?;
+    let expected_hex = compute_forward_mac(secret, replica, counter, timestamp_value, payload);
+    let expected = decode_hex_32(&expected_hex).expect("computed MAC is always 64 hex digits");
+    if !constant_time_eq(&expected, &received) {
+        return Err("replication MAC mismatch".to_string());
+    }
+    let now = now_unix();
+    if now.abs_diff(timestamp_value) > window_seconds {
+        return Err(format!(
+            "replication timestamp is outside the {window_seconds}s window"
+        ));
+    }
+    Ok(())
+}
+
 /// Build an `fc-dumpstate` request.
 ///
 /// Signed mode sends only `func`, `ts`, and `mac`; the MAC covers
@@ -428,6 +561,145 @@ mod tests {
         let load = loadstate_request("s3cret", "payload", true);
         assert_eq!(load.get_str("secret"), Some("s3cret"));
         assert!(load.get_str("mac").is_some());
+    }
+
+    #[test]
+    fn forward_signed_input_binds_replica_counter_timestamp_and_payload() {
+        assert_eq!(
+            forward_signed_input("replica-a", 7, 1_700_000_000, "{\"a\":1}"),
+            b"replica-a:7:1700000000:{\"a\":1}"
+        );
+        // The signature covers the identifier and counter, not only the body.
+        let base = compute_forward_mac("s3cret", "replica-a", 7, 1_700_000_000, "body");
+        assert_ne!(
+            base,
+            compute_forward_mac("s3cret", "replica-b", 7, 1_700_000_000, "body")
+        );
+        assert_ne!(
+            base,
+            compute_forward_mac("s3cret", "replica-a", 8, 1_700_000_000, "body")
+        );
+        assert_ne!(
+            base,
+            compute_forward_mac("s3cret", "replica-a", 7, 1_700_000_001, "body")
+        );
+        assert_ne!(
+            base,
+            compute_forward_mac("s3cret", "replica-a", 7, 1_700_000_000, "other")
+        );
+    }
+
+    #[test]
+    fn forward_frame_roundtrip_and_counter_substitution() {
+        let now = now_unix();
+        let payload = "{\"change\":1}";
+        let mac = compute_forward_mac("s3cret", "replica-a", 11, now, payload);
+        assert_eq!(
+            verify_forward_frame(
+                "s3cret",
+                "replica-a",
+                11,
+                &now.to_string(),
+                &mac,
+                payload,
+                300
+            ),
+            Ok(())
+        );
+        // A stale counter cannot be re-labelled as a fresh one.
+        assert!(verify_forward_frame(
+            "s3cret",
+            "replica-a",
+            12,
+            &now.to_string(),
+            &mac,
+            payload,
+            300
+        )
+        .is_err());
+        assert!(verify_forward_frame(
+            "s3cret",
+            "replica-b",
+            11,
+            &now.to_string(),
+            &mac,
+            payload,
+            300
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn forward_frame_rejects_bad_fields_and_window() {
+        let now = now_unix();
+        let payload = "body";
+        let mac = compute_forward_mac("s3cret", "replica-a", 1, now, payload);
+        assert!(verify_forward_frame(
+            "s3cret",
+            "",
+            1,
+            &now.to_string(),
+            &mac,
+            payload,
+            300
+        )
+        .is_err());
+        assert!(verify_forward_frame(
+            "s3cret",
+            "replica:a",
+            1,
+            &now.to_string(),
+            &mac,
+            payload,
+            300
+        )
+        .is_err());
+        assert!(verify_forward_frame(
+            "s3cret",
+            "replica-a",
+            0,
+            &now.to_string(),
+            &mac,
+            payload,
+            300
+        )
+        .is_err());
+        let stale = now.saturating_sub(301);
+        let stale_mac = compute_forward_mac("s3cret", "replica-a", 1, stale, payload);
+        let error = verify_forward_frame(
+            "s3cret",
+            "replica-a",
+            1,
+            &stale.to_string(),
+            &stale_mac,
+            payload,
+            300,
+        )
+        .expect_err("out-of-window frame must be rejected");
+        assert!(error.contains("window"), "{error}");
+        assert!(verify_forward_frame(
+            "",
+            "replica-a",
+            1,
+            &now.to_string(),
+            &mac,
+            payload,
+            300
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn generated_replica_ids_are_valid_and_distinct() {
+        let first = random_replica_id().expect("generate replica id");
+        let second = random_replica_id().expect("generate replica id");
+        assert!(valid_replica_id(&first));
+        assert!(valid_replica_id(&second));
+        assert_ne!(first, second);
+        assert!(!valid_replica_id(""));
+        assert!(!valid_replica_id("with space"));
+        assert!(!valid_replica_id("with:colon"));
+        assert!(!valid_replica_id(&"a".repeat(MAX_REPLICA_ID_BYTES + 1)));
     }
 
     #[test]

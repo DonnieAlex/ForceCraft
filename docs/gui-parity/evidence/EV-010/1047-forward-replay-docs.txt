@@ -1,0 +1,32 @@
+Documentation and index updates
+Issue #516
+
+docs/server-replication.md
+--------------------------
+Added "Forwarded-frame replay protection" under the forwarding topology:
+  - the outer fields and the signed byte layout;
+  - replica-side forward.state identity and counter persistence;
+  - commit-side meta row and atomic acceptance;
+  - the clock window and its relationship to the counter;
+  - rebuild and rotation behaviour, including pinned identities and a restored
+    commit server;
+  - plaintext policy and the eight fail-closed conditions.
+
+The existing snapshot replay text is unchanged. Snapshot ordering still uses
+replication.stamp and a strictly older timestamp; forwarded frames now have
+their own per-replica counter and do not consult or advance that file.
+
+docs/server-security.md
+-----------------------
+The replication paragraph now states that forwarded frames carry a signed
+per-replica counter persisted by the commit server, so a captured frame cannot
+be applied twice.
+
+docs/gui-parity/evidence/EV-010/README.md
+-----------------------------------------
+Added the 1039-1048 row group for this issue and updated the index status line.
+No earlier number was renamed, moved or reused. The reserved ranges 1019-1028
+(#472) and 1029-1038 (#509) are left to their owners.
+
+Code comments and prose are original. The only compatibility tokens in the
+change are existing wire/function names and environment variable names.

@@ -1,0 +1,50 @@
+Per-replica counter storage
+Issue #516
+
+Replica side
+------------
+File: <replica root>/forward.state
+Mode: 0600, written with a temporary file, fsync and atomic rename.
+Contents: one identity line followed by one decimal counter line.
+
+Allocation:
+  1. lock the process-wide allocation mutex
+  2. read the stored identity and counter
+  3. choose the identity: FORCECRAFT_REPLICA_ID when set, otherwise the stored
+     identity, otherwise a fresh 128-bit value from the operating-system random
+     source rendered as lowercase hex
+  4. if the stored identity differs from the chosen identity, restart at 1;
+     otherwise use stored + 1 with an overflow check
+  5. write and fsync the new identity and counter
+  6. return the value for signing
+
+The counter is persisted before the request leaves the process. A crash between
+the write and the network send burns a value. The commit server accepts gaps, so
+burning a value is harmless; reusing one is not possible.
+
+Commit-server side
+------------------
+File: <root>/metadata.db, table meta
+Key:  forward-seq:<replica>
+Body: decimal counter text
+
+API in Server/src/metadata.rs:
+  forward_counter(root, replica)             read the stored value
+  accept_forward_counter(root, replica, n)   compare and advance atomically
+
+accept_forward_counter() opens the authoritative metadata database, starts an
+IMMEDIATE transaction, reads the stored row, parses it, refuses when n is not
+strictly greater, writes the new value and commits. The write lock is taken
+before the read, so two connection threads cannot both observe the old value.
+A malformed stored body is an error, not a reset to zero. An I/O error is
+returned to the forwarding check, which refuses the frame.
+
+The row is receiver-local control data. It is not part of State, is not copied
+by a snapshot install, is not sent to a peer, and is never removed by the
+ordinary state save because that save only replaces meta key 'state'.
+
+Durability
+----------
+SQLite runs in WAL mode. The default synchronous mode is FULL, so the counter
+commit is fsynced before the function returns. Restarting the commit server and
+replaying the same frame was exercised in the two-process test.
