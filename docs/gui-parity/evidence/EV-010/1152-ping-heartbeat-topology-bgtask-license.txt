@@ -1,0 +1,25 @@
+Read-only diagnostics: ping, heartbeat, topology, bgtask, license
+$ fcc -p 127.0.0.1:17910 -u alice ping
+pong ForceCraft/LINUX26X86_64/0.2.0 uptime 00:00:31.
+
+$ fcc -p 127.0.0.1:17910 -u alice heartbeat
+Heartbeat 2026/12/08 22:52:15: uptime 00:00:31, active 1.
+Admission: accepted=54 rejected_global=0 rejected_per_ip=0 tls_failures=0 auth_failures=0 idle_timeouts=0 disconnects=0 active=1 backoff_activations=0 backoff_active=0 backoff_max_remaining_secs=0 backoff_resets=0
+
+$ fcc -p 127.0.0.1:17910 -u alice topology
+Topology: single node. No failover group, standby or cluster membership is configured.
+Role: commit server.
+State: files=0 clients=1.
+Replication: signed snapshot and bounded metadata/lock relay only; there is no automatic promotion or failback.
+
+$ fcc -p 127.0.0.1:17910 -u alice bgtask
+Background services known to this build:
+  persistence writer: active; coalescing commits.
+  stale upload sweeper: hourly, removes parts older than 24 hours.
+  admission summary: every 60 second(s) when enabled.
+  blob garbage collection: manual through `admin gcblobs`.
+  checkpoint and journal writing: manual through the server command line and `admin`.
+No general task scheduler or queued user task list exists; this is the complete set.
+
+$ fcc -p 127.0.0.1:17910 -u alice license
+License: none. This build has no license model, seat count, expiry or feature entitlement; access is controlled by the protections table and server configuration.

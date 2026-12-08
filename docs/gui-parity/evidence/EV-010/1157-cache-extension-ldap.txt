@@ -1,0 +1,35 @@
+Cache, extension and directory-services reads
+
+$ fcc -p 127.0.0.1:17910 -u alice cachepurge
+Purged 0 cached content object(s); the CAS store is unchanged.
+
+$ fcc -p 127.0.0.1:17910 -u alice extension
+extension is not supported: this server advertises protocol capability flags only and has no extension registry, install, load or list path. Nothing was changed.
+
+$ fcc -p 127.0.0.1:17910 -u alice ldap
+LDAP: disabled (no FORCECRAFT_LDAP_URL or related variable is set).
+
+$ fcc -p 127.0.0.1:17910 -u alice ldaps
+LDAPS: disabled (no FORCECRAFT_LDAP_URL is set).
+
+$ fcc -p 127.0.0.1:17910 -u alice ldapsync
+LDAP sync: unavailable because LDAP is not configured.
+
+No LDAP variable was set for this run, so all three report the disabled
+state instead of inventing a directory connection.
+
+Configured-directory read on a second disposable server:
+$ fcc -p 127.0.0.1:17911 -u alice ldap
+LDAP: enabled and configuration parses.
+LDAP URL: ldap://127.0.0.1:1389.
+LDAP search base: dc=example,dc=com.
+LDAP user filter: (uid={user}).
+LDAP group attribute: memberOf.
+LDAP service bind DN: configured (value not shown).
+
+$ fcc -p 127.0.0.1:17911 -u alice ldaps
+LDAPS: not configured; the directory URL uses cleartext ldap://.
+
+$ fcc -p 127.0.0.1:17911 -u alice ldapsync
+LDAP sync: no directory synchronization job exists in this server.
+Group membership from the configured group attribute is applied additively at login; directory-side removal and nested groups are not synchronized.

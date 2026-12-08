@@ -5,12 +5,12 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1138 numbered records, contiguous 1-1138, and every
+Index status (2026-12-08): 1158 numbered records, contiguous 1-1158, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
 1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
-1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479)
-and 1129-1138 (#475) were added in order. The earlier 1-597 records are unchanged. The batch 2
+1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
+1129-1138 (#475), 1139-1148 (#511) and 1149-1158 (#510) were added in order. The earlier 1-597 records are unchanged. The batch 2
 records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
@@ -3241,3 +3241,34 @@ state.
 
 The ranges 1119-1128 (#479) and 1129-1138 (#475) merge before this range. No
 record was renumbered.
+
+## Administrative command surface (2026-12-08, issue #510)
+
+Issue #510 adds the operational command surface that the help text had
+previously listed as missing. Read-only diagnostics answer from the running
+state, the configured logs or a read-only SQLite connection; mutations are
+super-user checks that leave an audit record. Commands that the storage or
+topology cannot support return a precise refusal and change nothing. Records
+1149-1158 follow the reserved 1129-1138 (#475) and 1139-1148 (#511) ranges.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1149-admin-surface-design.txt`](1149-admin-surface-design.txt) | #510 | Command groups, permission model and the audit rule for refusals. |
+| [`1150-diagnostics-logs-diskspace.txt`](1150-diagnostics-logs-diskspace.txt) | #510 | `journals`, `logtail`, `logstat`, `logschema` and `diskspace` output. |
+| [`1151-db-storage-lock-upgrades.txt`](1151-db-storage-lock-upgrades.txt) | #510 | `dbverify`, `dbschema`, `lockstat`, `storage` and `upgrades` output. |
+| [`1152-ping-heartbeat-topology-bgtask-license.txt`](1152-ping-heartbeat-topology-bgtask-license.txt) | #510 | Liveness, heartbeat, single-node topology, background services and license display. |
+| [`1153-renameclient.txt`](1153-renameclient.txt) | #510 | Workspace rename, target collision and foreign-owner denial. |
+| [`1154-renameuser.txt`](1154-renameuser.txt) | #510 | Account rename, target collision and reference refusal. |
+| [`1155-jobspec-obliterate.txt`](1155-jobspec-obliterate.txt) | #510 | Job template read/write and the bounded purge refusal plus audit lines. |
+| [`1156-log-control.txt`](1156-log-control.txt) | #510 | `logappend`, `logtail`, `logparse`, `logstat` and audit-log rotation. |
+| [`1157-cache-extension-ldap.txt`](1157-cache-extension-ldap.txt) | #510 | Cache purge, extension refusal and LDAP reads with and without configuration. |
+| [`1158-refusals-and-checks.txt`](1158-refusals-and-checks.txt) | #510 | Failover/failback and client-side package refusals, permission denials and checks. |
+
+Residual: `obliterate`, `extension`, `failover` and `failback` are explicit
+refusals, not implemented operations. `ldapsync` reports the login-time
+additive group behavior because no directory-sync job exists. `logrotate`
+rotates a configured audit log only; rotating the process output log while the
+server holds it open is refused. `renameuser` refuses while any client,
+change, job, group, property, spec owner or protection rule still names the
+old account, so the operator reassigns those objects first. `zip` and `unzip`
+remain client-side refusals before a session opens.
