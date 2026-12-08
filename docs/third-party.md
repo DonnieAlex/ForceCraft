@@ -7,8 +7,11 @@ advice; a distribution or commercial decision still needs counsel.
 ForceCraft itself is licensed under AGPL-3.0-only (`LICENSE`). All registry
 dependencies below are consumed unmodified from crates.io. Their source and
 licence metadata remain available from the crate registry, so the repository
-does not duplicate their licence texts. The generated release artifact
-`THIRD-PARTY-LICENSES.txt` does carry the full texts, and this page records the
+does not duplicate crate-specific licence files. The one exception is the small
+set of canonical SPDX texts in `third-party/licence-texts/`, used when a crate
+declares a licence but ships no licence file; that directory records its
+provenance and selection policy. The generated release artifact
+`THIRD-PARTY-LICENSES.txt` carries the complete texts, and this page records the
 obligation that applies when a binary is redistributed.
 
 ## 1. How this inventory is produced
@@ -49,11 +52,13 @@ places it inside the tarball. Regenerate it whenever `Cargo.lock` changes.
 deterministic combined `THIRD-PARTY-LICENSES.txt`. For each resolved registry
 package it reads the licence, copying, notice, Unlicense, OFL and UFL files
 shipped inside the crate package, including the `fonts/` notices of
-`epaint_default_fonts`. The output has a component and licence index sorted by
-package name and version, then the unique licence texts grouped by content hash
-with the packages that use each text. It contains no timestamps or host paths,
-so a rerun over an unchanged lockfile is byte-identical. The file is a release
-artifact, not committed source:
+`epaint_default_fonts`. When a package ships no licence file, the generator uses
+the canonical text for the declared expression from `third-party/licence-texts/`
+and marks the entry as a fallback in the index. The output has a component and
+licence index sorted by package name and version, then the unique licence texts
+grouped by content hash with the packages that use each text. It contains no
+timestamps or host paths, so a rerun over an unchanged lockfile is
+byte-identical. The file is a release artifact, not committed source:
 
 ```sh
 python3 scripts/generate-third-party-notices.py --output THIRD-PARTY-LICENSES.txt
@@ -61,9 +66,35 @@ python3 scripts/generate-third-party-notices.py --check \
     --output THIRD-PARTY-LICENSES.txt
 ```
 
-`--check` fails when the output is empty or lacks the Apache-2.0, MIT, MPL-2.0,
-OFL-1.1 or UFL-1.0 texts. It needs the resolved packages in the local Cargo
-cache; run `cargo fetch --locked` once on a cold checkout.
+`--check` fails when a declared licence has neither a shipped text nor a
+documented fallback, when the output is empty, or when it lacks the Apache-2.0,
+MIT, MPL-2.0, OFL-1.1 or UFL-1.0 texts. It needs the resolved packages in the
+local Cargo cache; run `cargo fetch --locked` once on a cold checkout.
+`scripts/tests/test-generate-third-party-notices.py` covers the expression
+parsing, the fallback files and the coverage check without Cargo.
+
+### Fallback rules
+
+The fallback set is deliberately small and expression-driven:
+
+- A package that ships a usable licence file keeps that text; no fallback is
+  added for it.
+- For `OR`, every permissive option in the declared expression contributes its
+  canonical text. `MIT OR Apache-2.0` therefore carries both.
+- A copyleft alternative that ForceCraft does not rely on is excluded when a
+  permissive option exists. The `LGPL-2.1-or-later` option in `r-efi` is the
+  only current example; the project relies on MIT or Apache-2.0.
+- For `AND`, every operand needs a text or a fallback.
+- The MIT, Apache-2.0 and Zlib texts retain their placeholder year and holder
+  fields. The generator never fills in a holder and never copies a
+  crate-specific copyright line.
+- An identifier with no mapping is a release-blocking gap. Add the canonical
+  text and mapping instead of omitting the notice.
+
+[`third-party/licence-texts/README.md`](../third-party/licence-texts/README.md)
+records the provenance and maintenance steps. The policy decision and rejected
+alternatives are in
+[`docs/decisions/0006-licence-text-fallback.md`](decisions/0006-licence-text-fallback.md).
 
 ## 2. Direct dependencies
 
@@ -148,6 +179,9 @@ would fail on an incompatible addition.
   the GUI must include an MPL-2.0 notice with the source location.
 - OFL-1.1/UFL-1.0 apply to embedded font data, not to the ForceCraft code. The
   release notice must identify the fonts and their licence.
+- The canonical fallback texts cover only permissive identifiers already
+  accepted below. They do not add a new licence option to the distribution; they
+  supply the standard text for an option the crate already declares.
 - No GPL, AGPL, SSPL or other copyleft-only third-party dependency is present.
   The only LGPL mention is an unused alternative in `r-efi`'s triple licence.
   The project's own AGPL-3.0-only choice is separate from the dependency set.

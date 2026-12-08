@@ -68,7 +68,9 @@ later.
       deterministic index of resolved registry packages and the full licence
       texts. It is generated from the locked graph with
       `scripts/generate-third-party-notices.py`, verified with `--check`, and
-      published beside the tarball as well.
+      published beside the tarball as well. A package without a shipped licence
+      file uses the canonical fallback under `third-party/licence-texts/`;
+      `--check` fails if any declared licence has neither source.
 
 ## 4. Build and package contents
 
@@ -278,6 +280,12 @@ Record the release version, commit, reviewer, date and any accepted exception:
 | Signature (optional) | None: checksum-only release |
 | Signing key fingerprint | Not applicable: no release key is configured |
 
+The counts above record the 0.2.0 sign-off. The notice generator now includes
+canonical fallback texts for crates that ship no licence file: as of 2026-12-08
+it reports 477 registry packages, 250 unique texts and 838,050 bytes.
+Regenerate the artifact for the next release and record the then-current counts
+in that sign-off.
+
 ## 9. Where the policy lives
 
 - `docs/clean-room.md` — the standing clean-room and compatibility policy.
@@ -285,6 +293,8 @@ Record the release version, commit, reviewer, date and any accepted exception:
 - `NOTICE` — trademark and clean-room notice.
 - `ASSETS.md` — asset provenance.
 - `docs/third-party.md` — dependency licences, notices and release actions.
+- `docs/decisions/0006-licence-text-fallback.md` — canonical fallback texts for
+  crates that ship no licence file.
 - `scripts/check-original-prose.sh` — source prose gate.
 - `scripts/check-evidence-index.sh` — numbered GUI evidence index gate.
 - `scripts/audit-third-party.sh` — locked dependency licence audit.
