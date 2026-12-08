@@ -1,0 +1,28 @@
+EV-010 902 — MFA one-time codes removed from audit arguments (finding 4)
+
+Problem
+-------
+`user-mfa confirm CODE` and `disable -c CODE` were recorded verbatim in the
+generic audit record's `args`, so a one-time factor reached the audit log.
+
+Change
+------
+audit_args now special-cases `user-mfa`:
+- the subcommand remains readable;
+- `-u USER` keeps both the flag and the target user;
+- every `-c` value is replaced with `<redacted>`;
+- the second positional (the `confirm` code) is replaced with `<redacted>`;
+- the generic renderer for every other command is unchanged.
+
+Test
+----
+audit_tests::user_mfa_one_time_codes_are_redacted_from_audit_arguments
+
+The test writes two audit records through audit_command for
+`user-mfa confirm 123456 -u bob` and `user-mfa disable -c 654321`, then asserts:
+- func `user-mfa` and user `alice` are present;
+- `confirm`, `bob` and `disable` remain;
+- `<redacted>` is present;
+- neither `123456` nor `654321` appears anywhere in the records.
+
+Result: passed.
