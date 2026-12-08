@@ -1,7 +1,9 @@
 # OS integration and platform support
 
 Status: **Linux x86_64 is the supported target.** Windows has build groundwork
-but no supported artifact. macOS is not supported.
+but no supported artifact. macOS is not supported; the scope and the
+prerequisites for any future support are recorded in
+[decision 0006](decisions/0006-macos-support.md).
 
 This page records what the desktop client and the installers actually do with
 the operating system: file associations, launch paths, the in-app Open With
@@ -15,7 +17,7 @@ cannot do.
 |---|---|---|
 | Linux x86_64 | Supported | The only published artifact: `forcecraft-linux-x86_64.tar.gz` with the server, proxy, broker, `fcc`, `forcecraft-gui` and the Linux systemd installer. CI builds and tests on Rocky Linux 9. |
 | Windows x86_64 | Build groundwork only, not a supported target | A native-service PowerShell installer and Windows-specific source branches exist in the tree. No release archive is published, the Windows installer is not in the tarball, and no CI job builds or runs it. Treat any Windows result as unverified work in progress. |
-| macOS | Not supported | No build, package, installer, service definition, association metadata or CI target. The few platform branches in the source are unmaintained fallbacks, not a support claim. |
+| macOS | Not supported | No build, package, installer, service definition, association metadata or CI target. The few platform branches in the source are unmaintained fallbacks, not a support claim. See [decision 0006](decisions/0006-macos-support.md). |
 
 The server guide states the same support boundary for service installation:
 [`Server/INSTALLATION_INSTRUCTIONS.md`](../Server/INSTALLATION_INSTRUCTIONS.md).

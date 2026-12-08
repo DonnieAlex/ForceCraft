@@ -18,15 +18,19 @@ usual Wayland/X11 client libraries.
 ## Platform support and OS integration
 
 Linux x86_64 is the supported target. Windows has build groundwork but no
-supported artifact, and macOS is not supported.
+supported artifact, and macOS is not supported. See
+[decision 0006](../docs/decisions/0006-macos-support.md) for the scope and the
+prerequisites for any future macOS support.
 
 The client can open a selected local file through a chosen program (**Open
 With…**), remember that choice per extension, and reveal a path in the tree or
-the desktop file manager (**Show In**). It does not register file associations
-with the OS: no installer or package writes a `.desktop` association, MIME
-definition or registry entry, and the **Register File Associations with the
-OS…** menu item is disabled. The client reads no launch path arguments, so an
-association would raise the window without opening the file.
+the desktop file manager (**Show In**). It does not register a file association
+by itself: the **Register File Associations with the OS…** menu item is
+disabled. Linux has an explicit per-user desktop-entry script that advertises
+Open With without changing the default, but no installer or package hook ships
+it yet, and there is no registry or macOS document-type registration.
+`forcecraft-gui [--] PATH...` accepts a local launch path and selects it in the
+running window.
 
 On Unix a second launch focuses the running window through a private per-user
 socket (mode `0600`, path derived from `XDG_RUNTIME_DIR` or overridable with

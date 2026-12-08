@@ -14,7 +14,7 @@ This guide takes a clean server host to a ForceCraft server that is:
 |---|---|
 | Linux x86_64 | **Supported.** The only platform with a published artifact and a supported installer. |
 | Windows x86_64 | **Build groundwork only.** The PowerShell installer and service code exist in the tree, but no Windows release archive is published, the installer is not in the release tarball, and no CI job builds or runs it. Do not treat a Windows install as supported. |
-| macOS | **Not supported.** There is no build, package, installer or service integration. |
+| macOS | **Not supported.** There is no build, package, installer or service integration. See [decision 0006](../docs/decisions/0006-macos-support.md). |
 
 The desktop client follows the same boundary. Its launch paths, per-user Linux
 desktop registration, Open With and single-instance behaviour are documented in
@@ -107,7 +107,7 @@ where you prefer to install the unit/service by hand.
 |---|---|
 | Linux | x86_64, supported target. CI builds and tests in a Rocky Linux 9 container; the released tarball targets Rocky 9 / glibc 2.34 or newer. |
 | Windows | Build groundwork only, not a supported target. The native service script and Windows source branches are unverified work in progress; no release archive is published. |
-| macOS | Not supported: no build, package, installer or service integration. |
+| macOS | Not supported: no build, package, installer or service integration ([decision 0006](../docs/decisions/0006-macos-support.md)). |
 | Rust toolchain | Only when building from source (`cargo`, `rustc`). |
 | Official `p4` client | Needed on the admin workstation for every administrative command. |
 | OpenSSL | To create certificates or inspect them. |
