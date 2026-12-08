@@ -1,0 +1,81 @@
+Optional per-view columns — design and source map (issue #465)
+2026-12-08, worktree /home/alessio/OpenCodeProjects/p4d/fc-wt-465
+
+This record describes the reply-backed optional columns. It is the design and
+source map for 850-858. The server was not modified; #463 owns
+Server/src/main.rs.
+
+Column matrix
+-------------
+
+| View | Column | Data source | Default | Absence rule |
+|---|---|---|---|---|
+| Pending | Client | `user-changes`/`changes -s pending` line, already parsed into ChangeEntry.client; the default row uses the connected client | hidden | no fabricated user: an empty client stays empty |
+| Pending | Stream | existing `user-client -o <client>` reply, Stream field | hidden | "—" until that spec has been read; a read classic workspace shows its real empty value |
+| Pending | Jobs | existing `user-fixes -c <change>` reply | hidden | "—" until read; a completed empty reply shows a real empty cell |
+| Pending | Shelved | existing `changes -s shelved` listing plus the per-change shelf record | hidden | "—" until the shelf listing completed; then yes/no; file count only when the reply carried the files |
+| Submitted | Client | `user-changes` line, already a visible column before this change | visible | empty client stays empty |
+| Submitted | Stream | existing `user-client -o <client>` reply | hidden | "—" until read; classic workspace stays empty |
+| Submitted | Jobs | existing `user-fixes -c <change>` reply | hidden | "—" until read; completed empty reply stays empty |
+| Submitted | Shelved | none: submitted changes are not shelves in this core | hidden, disabled | chooser states: "Submitted changes are not shelves; the changes reply carries no shelf state for them." |
+| Workspaces | Stream | existing `user-client -o <name>` reply, Stream field | hidden | "—" until read; a classic workspace shows its real empty value |
+| Workspaces | Options | existing `user-client -o <name>` reply, Options field | hidden | "—" until read |
+
+`—` is the explicit placeholder for "this reply has not provided the field".
+The tests cover the transition from the placeholder to real data and the
+difference between "not read" and "read with an empty value".
+
+Source map (Gui/src/main.rs)
+----------------------------
+
+- `Column` gained `default_visible` use plus `unavailable: Option<&'static str>`
+  and the `Column::optional` / `Column::unavailable` constructors.
+- `MainTab::Pending.columns()` appends `client`, `stream`, `jobs`, `shelved`.
+- `MainTab::Submitted.columns()` appends `stream`, `jobs`, and the disabled
+  `shelved` entry with its reason.
+- `MainTab::Workspaces.columns()` appends `stream`, `options`.
+- `default_column_state` and `reconcile_column_state` keep optional columns
+  hidden by default, force unavailable columns hidden, drop unknown ids and
+  append missing schema ids. `visible_columns_for` also refuses an unavailable
+  column even if a stale saved layout marked it visible.
+- `WorkspaceEntry` gained `stream` and `options`; `ClientSpecInfo` caches one
+  `user-client -o` reply. Presence in `client_specs` is the "read" marker.
+- `App::change_jobs` / `change_jobs_requested` cache `user-fixes -c` replies;
+  `App::shelves_loaded` marks a completed shelf listing.
+- `start_optional_column_metadata` starts only the reads a visible optional
+  column needs. Per-record reads reuse the existing `Job::ClientHost` spec
+  parser and the new `Job::ChangeJobs` fixes parser. Requested numbers and
+  clients are de-duplicated, and `start_or_queue_batch` keeps a second metadata
+  batch alive when another one is already running.
+- Pending/Submitted rows fill the columns through `cells_for`, so hiding,
+  reordering and sorting keep the stable column ids. Workspaces use the same
+  path.
+- The Submitted per-change scan is capped at `CHANGE_META_SCAN_LIMIT` (200)
+  newest rows. Older rows keep `—` instead of issuing one command per row.
+- `draw_column_chooser` disables the checkbox for `unavailable` columns, shows
+  the reason, and states that `—` means the reply has not provided the field.
+
+Persistence format and compatibility
+------------------------------------
+
+The existing `ui.view.<view>.columns=id:width:visible;...` value is unchanged.
+Persisted order is the sequence, width is the stored value and visibility is
+the flag. No new key is needed, so a saved layout from before this change is
+read normally: unknown/removed ids are dropped, the four new optional ids are
+appended hidden, and the rest of the view keeps its order and widths. Reset
+uses `default_column_state`, which includes every schema column and leaves the
+optional ones off.
+
+Tests added
+-----------
+
+- optional_columns_default_off_and_can_be_enabled_and_disabled
+- optional_visibility_order_and_width_survive_a_relaunch_and_reset_hides_them
+- saved_layout_before_the_change_and_unknown_entries_keep_the_view
+- unavailable_column_is_reported_and_cannot_be_reenabled
+- missing_metadata_shows_a_placeholder_and_a_real_reply_fills_the_cell
+- workspace_and_pending_placeholders_follow_the_loaded_replies
+
+The server, client core and wire replies are unchanged. All new reads use
+commands that already existed (`user-client -o`, `user-fixes -c`,
+`changes -s shelved`).
