@@ -1,0 +1,37 @@
+Saved job view columns — focused test run (issue #468)
+2026-12-08
+
+Command
+-------
+
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft-gui saved_job_view
+
+Output (tail)
+-------------
+
+running 12 tests
+test job_view_query_tests::saved_job_view_encoding_rejects_malformed_rows ... ok
+test job_view_query_tests::saved_job_view_columns_leave_the_global_chooser_layout_alone ... ok
+test job_view_query_tests::saved_job_view_empty_result_and_default_query_do_not_panic ... ok
+test job_view_query_tests::saved_job_view_columns_save_apply_and_relaunch ... ok
+test job_view_query_tests::saved_job_view_restore_skips_malformed_entries_deterministically ... ok
+test job_view_query_tests::saved_job_view_columns_drop_unknown_ids_and_append_current_schema ... ok
+test job_view_query_tests::saved_job_view_crud_applies_and_keeps_the_default_view ... ok
+test job_view_query_tests::saved_job_view_reset_restores_the_view_layout ... ok
+test job_view_query_tests::saved_job_view_names_reject_empty_and_duplicate_values ... ok
+test job_view_query_tests::saved_job_view_malformed_columns_fall_back_to_the_chooser ... ok
+test job_view_query_tests::saved_job_view_persistence_round_trips_per_connection ... ok
+test job_view_query_tests::saved_job_view_schema_mismatch_is_read_only ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 363 filtered out;
+finished in 0.20s
+
+Coverage added by this issue
+----------------------------
+
+- saved_job_view_columns_save_apply_and_relaunch
+- saved_job_view_malformed_columns_fall_back_to_the_chooser
+- saved_job_view_columns_drop_unknown_ids_and_append_current_schema
+- saved_job_view_reset_restores_the_view_layout
+- saved_job_view_columns_leave_the_global_chooser_layout_alone

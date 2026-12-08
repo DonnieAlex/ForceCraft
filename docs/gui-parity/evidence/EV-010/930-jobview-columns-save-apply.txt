@@ -1,0 +1,34 @@
+Saved job view columns — save and apply (issue #468)
+2026-12-08
+
+Behavior
+--------
+
+Saving a new view snapshots the live Jobs layout at that moment: order, widths
+and visibility. Editing an existing view changes only its conditions and keeps
+the layout it already owns; a view that predates this change keeps its None
+layout and continues to use the global fallback. Renaming carries the layout
+with the record. Deleting the active view restores the global fallback instead
+of leaving the deleted view's columns on screen.
+
+Applying a saved view reconciles its stored layout against the current Jobs
+schema and installs it on the Jobs table. The same path runs when a view is
+selected and applied from the Jobs action row or the View menu.
+
+Table rendering already reads `column_state_for`, so hidden columns disappear,
+reordered columns move, and stored widths apply without a separate row path.
+
+Focused test
+------------
+
+`job_view_query_tests::saved_job_view_columns_save_apply_and_relaunch` saves
+two views with different layouts, checks the stored `cols` values, relaunches
+the settings-backed App, checks the last applied view's layout, then applies
+the other view and checks its layout. The run is recorded in 936.
+
+Source anchors
+--------------
+
+- `App::commit_job_view` (new snapshot vs existing layout).
+- `App::apply_job_view_choice` and `App::apply_job_view_columns`.
+- `App::table_rows(MainTab::Jobs)` through `cells_for` and `visible_columns_for`.

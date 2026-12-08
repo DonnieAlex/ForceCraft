@@ -1,0 +1,42 @@
+Saved job view columns — summary and residuals (issue #468)
+2026-12-08
+
+What changed
+------------
+
+- Each saved job view can own a Jobs column layout: order, widths and
+  visibility, stored under `ui.jobviews.v1.<conn>.cols.<name>`.
+- Saving a new view snapshots the live Jobs layout; editing conditions keeps
+  the existing layout; renaming carries it.
+- Applying a view installs its reconciled layout. Applying Default, deleting
+  the active view, or applying a view with no layout installs the global
+  fallback.
+- The global chooser still edits the Jobs table. With Default active it edits
+  and persists `ui.view.jobs.columns`; with a saved view active it edits that
+  view's layout.
+- Reset restores the applied view's layout when it owns one and the schema
+  defaults otherwise.
+- Old views with no `cols` entry, damaged `cols` entries, removed ids and ids
+  from a newer column schema all keep the view. Unknown ids are dropped and
+  current ids are appended when the layout is used.
+
+Verification
+------------
+
+Focused job-view tests: 12 passed, including the five cases added here. Full
+GUI suite: 375 passed. `cargo check -p forcecraft-gui` clean. Original-prose,
+evidence-index and `git diff --check` pass. Transcripts are 936 and 937.
+
+Residual
+--------
+
+- The behavior is verified through the in-process GUI model and settings
+  round-trip, not a new live server frame. The existing live P2-2 records
+  508-517 still cover the builder, saved query and Pending bridge; a live frame
+  of per-view column switching remains `[PENDING]`.
+- A `cols` value that a display format change makes unreadable is ignored as a
+  whole and the view falls back to the global layout. The condition rows are
+  not affected.
+- Sort order is still per tab, not per saved view, and remains unchanged.
+- Only the Jobs table gained per-view layouts; no other view has saved views.
+- No server, client core or wire reply was modified.
