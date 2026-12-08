@@ -1,0 +1,27 @@
+MFA success classification tests (batch 2 review, GUI/client)
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui mfa
+
+Result: 19 passed, 0 failed, 351 filtered out.
+
+Tests added or adjusted for this finding:
+  mfa_success_uses_the_command_flag_and_shows_the_acknowledgement
+  mfa_success_without_an_ack_still_reports_success_when_the_dialog_closed
+  mfa_real_error_still_fails_with_both_operations
+  wrong_mfa_code_keeps_the_enrollment_open_and_reports_the_refusal
+
+What they prove:
+- A normal non-error confirm acknowledgement, with the command flag false,
+  reports success, drops the enrollment, shows the server sentence and sets the
+  enabled status.
+- The same holds for disable: success, cleared code and checkbox, and the
+  disabled status.
+- A successful reply that arrives after the dialog closed still reports success
+  and leaves no captured value in the hidden dialog.
+- A real error with the error flag true still fails, keeps the pending
+  enrollment for confirm, keeps the refusal text for disable and does not set a
+  success status.
+- The old wording helpers are gone; the test with a non-matching success
+  sentence still passes because only the flag is consulted.

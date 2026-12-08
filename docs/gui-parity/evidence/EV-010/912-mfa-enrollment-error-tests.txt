@@ -1,0 +1,20 @@
+MFA partial-capture tests (batch 2 review, GUI/client)
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui mfa
+
+Result: 19 passed, 0 failed, 351 filtered out.
+
+Test: mfa_enrollment_error_drops_a_partial_secret_capture
+
+The test pushes a partial enrollment block that contains only a secret and then
+finishes the job twice:
+
+- with the transport error flag true;
+- with the flag false, which reaches the malformed-reply parse error.
+
+In both cases it asserts that the raw capture buffer is empty, that no
+enrollment was stored and that the error text does not contain the secret
+value. The focused suite also keeps the existing parser test that a malformed
+secret is rejected without echoing the value.

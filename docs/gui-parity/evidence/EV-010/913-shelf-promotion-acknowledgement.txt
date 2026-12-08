@@ -1,0 +1,22 @@
+Shelf promotion acknowledgement (batch 2 review, GUI/client)
+
+`finish_promote_shelf` treated any reply without the error flag as a promotion.
+The server uses ordinary informational records for three different outcomes:
+the success record, "has no shelved files" and "already a global shelf". Only
+the first changes the shelf, so the empty and already-global cases were
+reported as "Change N is now a global shelf".
+
+The app now keeps a bounded `promote_ack` list. Every line that arrives while
+the `PromoteShelf` job is active is appended, and `start_promote_shelf` clears
+the list before the command starts. The completion path trims and joins the
+captured lines:
+
+- The dialog closes and the visible status shows the server's own success
+  sentence only when the acknowledgement contains the success record.
+- Any other non-error acknowledgement is shown verbatim in the confirmation
+  dialog, which stays open. That covers "has no shelved files", "already a
+  global shelf" and an unexpected reply.
+- A reply with the error flag still uses the collected server errors and keeps
+  the dialog open as before.
+
+No claim of promotion is made from the absence of an error alone.

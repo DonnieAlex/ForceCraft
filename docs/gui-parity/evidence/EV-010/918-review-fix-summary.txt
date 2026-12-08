@@ -1,0 +1,35 @@
+Batch 2 review fix summary (GUI/client)
+
+Branch: fix/review-gui-client, based on master 1857537. No server source file
+was edited on this branch.
+
+Finding map:
+- MFA success classification: the GUI uses the command error flag and the
+  normal enabled/disabled status; the acknowledgement sentence is displayed but
+  does not decide success. A closed dialog with no captured acknowledgement
+  still succeeds on the flag, and a real error still fails. Records 909-910.
+- MFA enrollment capture on error: every error path clears the raw capture;
+  `MfaEnrollment` no longer derives Debug; a partial secret cannot survive an
+  error. Records 911-912.
+- Shelf promotion false success: the promotion reply is captured and only the
+  real success record closes the dialog and claims promotion. The empty-shelf
+  and already-global records are shown verbatim and keep the dialog open.
+  Records 913-914.
+- Unused helper: `CancelReport::before_start` was removed; cancellation
+  behavior and report fields are unchanged. Record 915.
+- MFA account target and redaction: no other-user operand exists, and the
+  secret, URI and codes do not reach settings, logs, status or error text.
+  Record 917.
+- Checks: GUI 370 passed, client 104 + 25 passed, `cargo check` clean, prose
+  check ok, `git diff --check` clean. Record 916.
+
+Evidence index: this branch adds records 909-918. Records 899-908 belong to the
+server review branch, which changes the MFA acknowledgement ids and must merge
+first. The index check is expected to report the 899-908 gap until that branch
+lands; this branch does not renumber or fill those records.
+
+Residual: the MFA success tests exercise the dialog state machine, not a live
+server round trip on this branch, because the server change is owned by the
+server review branch. The shelf promotion reply is verified from the exact
+server records in unit tests, not a fresh live capture. GUI frames remain
+Linux/X11 only.

@@ -3510,7 +3510,7 @@ struct MfaStatus {
     remaining: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct MfaEnrollment {
     secret: String,
     uri: String,
@@ -3602,6 +3602,10 @@ impl MfaManageDialog {
 
     fn parse_capture_as_enrollment(&mut self, error: bool) -> bool {
         if error {
+            // A failed enrollment reply can still contain part of the secret
+            // or recovery-code block before the transport error. Drop the raw
+            // copy before returning so no one-time value survives in state.
+            self.capture.clear();
             if self.enroll_error.is_none() {
                 self.enroll_error =
                     Some("The server did not start the MFA enrollment.".to_string());
@@ -3671,19 +3675,21 @@ impl MfaManageDialog {
                 }
             }
             Job::MfaConfirm => {
-                if is_mfa_confirm_success(line) {
+                if error {
+                    self.confirm_error = Some(line.to_string());
+                    self.notice = None;
+                } else {
                     self.confirm_error = None;
                     self.notice = Some(line.to_string());
-                } else if error {
-                    self.confirm_error = Some(line.to_string());
                 }
             }
             Job::MfaDisable => {
-                if is_mfa_disable_success(line) {
+                if error {
+                    self.disable_error = Some(line.to_string());
+                    self.notice = None;
+                } else {
                     self.disable_error = None;
                     self.notice = Some(line.to_string());
-                } else if error {
-                    self.disable_error = Some(line.to_string());
                 }
             }
             _ => {}
@@ -3691,9 +3697,11 @@ impl MfaManageDialog {
     }
 
     /// Finish one MFA job. Returns the error flag the rest of the window should
-    /// use: the server emits the success records for confirm/disable with a
-    /// numeric code the client classifies as an error, so the acknowledgement
-    /// text decides that path instead of the transport flag alone.
+    /// use. A successful confirm/disable is the normal command success: the
+    /// server acknowledgement is informational and the transport flag is false.
+    /// The acknowledgement text, when it arrived, is shown verbatim; when the
+    /// dialog was closed first and the text is absent, the flag still decides
+    /// and the dialog uses a local success notice instead.
     fn finish(&mut self, job: Job, error: bool) -> bool {
         if !self.open {
             // A late reply after the user closed the dialog must not restore
@@ -3708,46 +3716,52 @@ impl MfaManageDialog {
             Job::MfaStatus => self.parse_capture_as_status(error),
             Job::MfaEnroll => self.parse_capture_as_enrollment(error),
             Job::MfaConfirm => {
-                if self.notice.as_deref().is_some_and(is_mfa_confirm_success) {
-                    self.capture.clear();
-                    self.enrollment = None;
-                    self.confirm_code.clear();
-                    self.confirm_error = None;
-                    self.status = Some(MfaStatus {
-                        enabled: true,
-                        pending: false,
-                        remaining: None,
-                    });
-                    false
-                } else {
+                if error {
                     if self.confirm_error.is_none() {
                         self.confirm_error = Some(
                             "The server did not confirm the MFA enrollment.".to_string(),
                         );
                     }
                     true
+                } else {
+                    self.capture.clear();
+                    self.enrollment = None;
+                    self.confirm_code.clear();
+                    self.confirm_error = None;
+                    if self.notice.is_none() {
+                        self.notice = Some("MFA is now enabled for this account.".to_string());
+                    }
+                    self.status = Some(MfaStatus {
+                        enabled: true,
+                        pending: false,
+                        remaining: None,
+                    });
+                    false
                 }
             }
             Job::MfaDisable => {
-                if self.notice.as_deref().is_some_and(is_mfa_disable_success) {
+                if error {
+                    if self.disable_error.is_none() {
+                        self.disable_error =
+                            Some("The server did not disable MFA.".to_string());
+                    }
+                    true
+                } else {
                     self.capture.clear();
                     self.enrollment = None;
                     self.confirm_code.clear();
                     self.disable_code.clear();
                     self.disable_confirmed = false;
                     self.disable_error = None;
+                    if self.notice.is_none() {
+                        self.notice = Some("MFA is now disabled for this account.".to_string());
+                    }
                     self.status = Some(MfaStatus {
                         enabled: false,
                         pending: false,
                         remaining: None,
                     });
                     false
-                } else {
-                    if self.disable_error.is_none() {
-                        self.disable_error =
-                            Some("The server did not disable MFA.".to_string());
-                    }
-                    true
                 }
             }
             _ => error,
@@ -3761,14 +3775,6 @@ fn mfa_confirm_args(code: &str) -> Vec<String> {
 
 fn mfa_disable_args(code: &str) -> Vec<String> {
     vec!["disable".to_string(), "-c".to_string(), code.to_string()]
-}
-
-fn is_mfa_confirm_success(text: &str) -> bool {
-    text.contains("MFA enabled for ")
-}
-
-fn is_mfa_disable_success(text: &str) -> bool {
-    text.contains("MFA disabled for ")
 }
 
 /// Parse the three status shapes the server prints. Any unknown shape is a
@@ -18643,6 +18649,11 @@ struct App {
     shelves: BTreeMap<u32, ShelfInfo>,
     shelf_scan: BTreeSet<u32>,
     shelf_errors: Vec<String>,
+    /// Raw acknowledgement lines from the last global-shelf promotion. The
+    /// server reports "no shelved files" and "already global" as ordinary
+    /// informational records, so the completion path inspects this text instead
+    /// of assuming every non-error reply promoted the shelf.
+    promote_ack: Vec<String>,
     /// Previous shelf contents before a replacement shelve clears the row, so
     /// a failed attempt can restore the state the user last saw.
     shelf_files_before_replace: Option<(u32, Option<Vec<String>>)>,
@@ -20796,6 +20807,7 @@ impl App {
             shelves: BTreeMap::new(),
             shelf_scan: BTreeSet::new(),
             shelf_errors: Vec::new(),
+            promote_ack: Vec::new(),
             shelf_files_before_replace: None,
             shelf_stage: ShelfStage::Idle,
             shelve: None,
@@ -26105,18 +26117,10 @@ impl App {
                 UiEvent::Line { text, error } => {
                     // A user cancellation of the MFA prompt is an intentional
                     // outcome, not a command failure; keep it informational.
-                    let mut error = error
+                    let error = error
                         && !(self.busy == Some(Job::Login)
                             && self.mfa_cancelled
                             && text.contains(net::CANCELLED));
-                    // The server emits its MFA success acknowledgement with a
-                    // numeric code the client classifies as an error record.
-                    // Treat the documented success wording as information.
-                    if matches!(self.busy, Some(Job::MfaConfirm) | Some(Job::MfaDisable))
-                        && (is_mfa_confirm_success(&text) || is_mfa_disable_success(&text))
-                    {
-                        error = false;
-                    }
                     if matches!(
                         self.busy,
                         Some(Job::MfaStatus)
@@ -26209,6 +26213,13 @@ impl App {
                     }
                     if error && self.shelf_stage != ShelfStage::Idle {
                         self.shelf_errors.push(text.clone());
+                    }
+                    // Keep the promotion's actual reply. The server uses a
+                    // normal informational record for "no shelved files" and
+                    // "already a global shelf" as well as for the success, so
+                    // the completion path cannot use the error flag alone.
+                    if self.busy == Some(Job::PromoteShelf) && self.promote_ack.len() < 8 {
+                        self.promote_ack.push(text.clone());
                     }
                     if error && self.busy == Some(Job::FindFiles) {
                         self.find.error = Some(text.clone());
@@ -30977,6 +30988,7 @@ impl App {
             return false;
         }
         self.shelf_errors.clear();
+        self.promote_ack.clear();
         self.shelf_stage = ShelfStage::Promoting;
         self.start(
             Job::PromoteShelf,
@@ -30992,6 +31004,13 @@ impl App {
 
     fn finish_promote_shelf(&mut self, error: bool) {
         self.shelf_stage = ShelfStage::Idle;
+        let ack = std::mem::take(&mut self.promote_ack);
+        let ack_text = ack
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         let Some(change) = self
             .global_shelf_confirm
             .as_ref()
@@ -31007,8 +31026,33 @@ impl App {
             return;
         }
         self.shelf_errors.clear();
-        self.global_shelf_confirm = None;
-        self.status = format!("Change {change} is now a global shelf");
+        if Self::is_promote_shelf_success(&ack_text) {
+            self.global_shelf_confirm = None;
+            self.status = if ack_text.is_empty() {
+                format!("Change {change} is now a global shelf")
+            } else {
+                ack_text
+            };
+        } else {
+            // "has no shelved files" and "already a global shelf" arrive as
+            // ordinary records. Show the server's own sentence and leave the
+            // confirmation open; neither record proves a promotion happened.
+            let message = if ack_text.is_empty() {
+                "The server did not confirm the global shelf promotion.".to_string()
+            } else {
+                ack_text
+            };
+            if let Some(confirm) = self.global_shelf_confirm.as_mut() {
+                confirm.error = Some(message);
+            }
+        }
+    }
+
+    /// The server's success record is the only acknowledgement that proves the
+    /// promotion changed the shelf. The other records describe a refused or
+    /// already-satisfied request.
+    fn is_promote_shelf_success(text: &str) -> bool {
+        text.contains("is now a global shelf")
     }
 
     fn depot_target(&self) -> String {
@@ -77292,7 +77336,7 @@ mod shelf_workflow_tests {
     }
 
     #[test]
-    fn global_shelf_promotion_success_sets_the_status() {
+    fn global_shelf_promotion_success_sets_the_server_acknowledgement() {
         let (mut app, _settings) = test_app("shelf-global-success");
         app.shelves
             .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
@@ -77300,11 +77344,70 @@ mod shelf_workflow_tests {
 
         app.busy = Some(Job::PromoteShelf);
         app.shelf_stage = ShelfStage::Promoting;
+        app.promote_ack
+            .push("Change 7 is now a global shelf.".to_string());
         app.finish_promote_shelf(false);
 
         assert!(app.global_shelf_confirm.is_none());
-        assert_eq!(app.status, "Change 7 is now a global shelf");
+        assert_eq!(app.status, "Change 7 is now a global shelf.");
         assert!(matches!(app.shelf_stage, ShelfStage::Idle));
+        assert!(app.shelves.contains_key(&7));
+    }
+
+    #[test]
+    fn global_shelf_without_shelved_files_is_not_reported_as_promoted() {
+        let (mut app, _settings) = test_app("shelf-global-empty");
+        app.shelves.insert(7, shelf(7, &[]));
+        app.open_global_shelf_dialog(Some(7));
+
+        app.busy = Some(Job::PromoteShelf);
+        app.shelf_stage = ShelfStage::Promoting;
+        app.promote_ack
+            .push("Change 7 has no shelved files.".to_string());
+        app.finish_promote_shelf(false);
+
+        let confirm = app
+            .global_shelf_confirm
+            .as_ref()
+            .expect("a non-success record keeps the dialog open");
+        assert_eq!(
+            confirm.error.as_deref(),
+            Some("Change 7 has no shelved files.")
+        );
+        assert!(
+            !app.status.contains("is now a global shelf"),
+            "an empty shelf was reported as promoted: {}",
+            app.status
+        );
+        assert!(app.shelves.contains_key(&7));
+    }
+
+    #[test]
+    fn global_shelf_already_global_is_not_reported_as_newly_promoted() {
+        let (mut app, _settings) = test_app("shelf-global-already");
+        app.shelves
+            .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
+        app.open_global_shelf_dialog(Some(7));
+
+        app.busy = Some(Job::PromoteShelf);
+        app.shelf_stage = ShelfStage::Promoting;
+        app.promote_ack
+            .push("Change 7 is already a global shelf.".to_string());
+        app.finish_promote_shelf(false);
+
+        let confirm = app
+            .global_shelf_confirm
+            .as_ref()
+            .expect("an already-global record keeps the dialog open");
+        assert_eq!(
+            confirm.error.as_deref(),
+            Some("Change 7 is already a global shelf.")
+        );
+        assert!(
+            !app.status.contains("is now a global shelf"),
+            "an already-global shelf was reported as newly promoted: {}",
+            app.status
+        );
         assert!(app.shelves.contains_key(&7));
     }
 
@@ -81501,12 +81604,55 @@ mod mfa_tests {
 
         // A malformed reply errors without echoing the value it saw.
         let secret = "short-secret-value";
-        let error = parse_mfa_enrollment(&format!(
+        let Err(error) = parse_mfa_enrollment(&format!(
             "MFA enrollment for alice\n\nSecret: {secret}\n"
-        ))
-        .unwrap_err();
+        )) else {
+            panic!("a partial enrollment must not parse");
+        };
         assert!(!error.contains(secret), "{error}");
         assert!(error.contains("nothing was stored"));
+    }
+
+    #[test]
+    fn mfa_enrollment_error_drops_a_partial_secret_capture() {
+        let secret = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let partial = format!("MFA enrollment for alice\n\nSecret: {secret}\n");
+
+        // A transport error can arrive after part of the block was captured.
+        let mut dialog = MfaManageDialog {
+            open: true,
+            ..MfaManageDialog::default()
+        };
+        dialog.begin_capture();
+        dialog.push_capture(&partial);
+        assert!(dialog.finish(Job::MfaEnroll, true));
+        assert!(
+            dialog.capture.is_empty(),
+            "the raw secret survived a transport error"
+        );
+        assert!(dialog.enrollment.is_none());
+        assert!(dialog
+            .enroll_error
+            .as_deref()
+            .is_some_and(|error| !error.contains(secret)));
+
+        // A malformed partial block is an error path too.
+        let mut dialog = MfaManageDialog {
+            open: true,
+            ..MfaManageDialog::default()
+        };
+        dialog.begin_capture();
+        dialog.push_capture(&partial);
+        assert!(dialog.finish(Job::MfaEnroll, false));
+        assert!(
+            dialog.capture.is_empty(),
+            "the raw secret survived a parse error"
+        );
+        assert!(dialog.enrollment.is_none());
+        assert!(dialog
+            .enroll_error
+            .as_deref()
+            .is_some_and(|error| !error.contains(secret)));
     }
 
     #[test]
@@ -81544,6 +81690,80 @@ mod mfa_tests {
     }
 
     #[test]
+    fn mfa_success_uses_the_command_flag_and_shows_the_acknowledgement() {
+        let mut confirm = enrolled_dialog();
+        confirm.confirm_code = "123456".to_string();
+        confirm.note_line(Job::MfaConfirm, "MFA enabled for alice.", false);
+        assert!(!confirm.finish(Job::MfaConfirm, false));
+        assert!(confirm.enrollment.is_none());
+        assert!(confirm.confirm_code.is_empty());
+        assert!(confirm.confirm_error.is_none());
+        assert_eq!(confirm.notice.as_deref(), Some("MFA enabled for alice."));
+        assert!(confirm.status.as_ref().is_some_and(|status| status.enabled));
+
+        let mut disable = MfaManageDialog {
+            open: true,
+            disable_code: "123456".to_string(),
+            disable_confirmed: true,
+            ..MfaManageDialog::default()
+        };
+        disable.note_line(Job::MfaDisable, "MFA disabled for alice.", false);
+        assert!(!disable.finish(Job::MfaDisable, false));
+        assert!(disable.disable_code.is_empty());
+        assert!(!disable.disable_confirmed);
+        assert!(disable.disable_error.is_none());
+        assert_eq!(disable.notice.as_deref(), Some("MFA disabled for alice."));
+        assert!(disable.status.as_ref().is_some_and(|status| !status.enabled));
+    }
+
+    #[test]
+    fn mfa_success_without_an_ack_still_reports_success_when_the_dialog_closed() {
+        // The dialog was closed before the reply arrived, so the acknowledgement
+        // text was never captured. The command flag still decides the outcome.
+        let mut confirm = enrolled_dialog();
+        confirm.confirm_code = "123456".to_string();
+        confirm.open = false;
+        assert!(!confirm.finish(Job::MfaConfirm, false));
+        assert!(confirm.capture.is_empty());
+        assert!(confirm.enrollment.is_none());
+
+        let mut disable = MfaManageDialog {
+            open: false,
+            disable_code: "123456".to_string(),
+            disable_confirmed: true,
+            ..MfaManageDialog::default()
+        };
+        assert!(!disable.finish(Job::MfaDisable, false));
+        assert!(disable.capture.is_empty());
+        assert!(disable.disable_code.is_empty());
+    }
+
+    #[test]
+    fn mfa_real_error_still_fails_with_both_operations() {
+        let mut confirm = enrolled_dialog();
+        confirm.confirm_code = "123456".to_string();
+        confirm.note_line(Job::MfaConfirm, "MFA code invalid or expired.", true);
+        assert!(confirm.finish(Job::MfaConfirm, true));
+        assert!(confirm.enrollment.is_some());
+        assert!(confirm.notice.is_none());
+
+        let mut disable = MfaManageDialog {
+            open: true,
+            disable_code: "123456".to_string(),
+            disable_confirmed: true,
+            ..MfaManageDialog::default()
+        };
+        disable.note_line(Job::MfaDisable, "MFA code invalid or expired.", true);
+        assert!(disable.finish(Job::MfaDisable, true));
+        assert_eq!(
+            disable.disable_error.as_deref(),
+            Some("MFA code invalid or expired.")
+        );
+        assert!(disable.notice.is_none());
+        assert!(disable.status.is_none());
+    }
+
+    #[test]
     fn disable_requires_the_explicit_checkbox_and_a_current_code() {
         let mut dialog = MfaManageDialog {
             open: true,
@@ -81567,6 +81787,31 @@ mod mfa_tests {
         );
         dialog.disable_code = "not-a-code".to_string();
         assert!(dialog.disable_args().is_err());
+    }
+
+    #[test]
+    fn mfa_commands_only_target_the_connected_account() {
+        let confirm = mfa_confirm_args("123456");
+        let disable = mfa_disable_args("123456");
+        for args in [
+            vec!["status".to_string()],
+            vec!["enroll".to_string()],
+            confirm.clone(),
+            disable.clone(),
+        ] {
+            assert!(
+                !args.iter().any(|arg| arg == "-u" || arg == "--user"),
+                "an MFA command tried to name another account: {args:?}"
+            );
+        }
+        assert_eq!(
+            command_text("user-mfa", &confirm),
+            "fcc user-mfa confirm <redacted>"
+        );
+        assert_eq!(
+            command_text("user-mfa", &disable),
+            "fcc user-mfa disable -c <redacted>"
+        );
     }
 
     #[test]
@@ -81615,6 +81860,25 @@ mod mfa_tests {
             app.log.iter().all(|line| !line.text.contains("123456")),
             "confirmation code in the log ring"
         );
+
+        // Status, notice and error text are rendered in the dialog; none may
+        // carry a one-time value.
+        let texts = [
+            Some(&app.status),
+            app.mfa_manage.notice.as_ref(),
+            app.mfa_manage.status_error.as_ref(),
+            app.mfa_manage.enroll_error.as_ref(),
+            app.mfa_manage.confirm_error.as_ref(),
+            app.mfa_manage.disable_error.as_ref(),
+        ];
+        for text in texts.into_iter().flatten() {
+            assert!(!text.contains(&enrollment.secret), "secret in status text");
+            assert!(!text.contains(&enrollment.uri), "URI in status text");
+            for code in &enrollment.recovery_codes {
+                assert!(!text.contains(code), "recovery code in status text");
+            }
+            assert!(!text.contains("123456"), "confirmation code in status text");
+        }
 
         // Closing drops the transient values rather than leaving a hidden copy.
         app.mfa_manage.close();

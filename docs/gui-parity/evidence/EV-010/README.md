@@ -5,8 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 898 numbered records, contiguous 1–898, and every
-record stays named below. The earlier 1–597 records are unchanged. Issue #450
+Index status (2026-12-08): 898 numbered records plus the batch 2 review
+records 909–918, and every record stays named below. Records 899–908 belong to
+the server review branch and are intentionally absent here until that branch
+merges; this branch does not renumber or fill them. The earlier 1–597 records
+are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
@@ -2517,8 +2520,31 @@ server-side change was made.
 | [`897-mfa-checks.txt`](897-mfa-checks.txt) | #466 | Prose, diff, check and test results; expected 859–888 evidence gap. |
 | [`898-mfa-summary.txt`](898-mfa-summary.txt) | #466 | Behavior, verified counts, server-change decision and residuals. |
 
-Residual: the CLI exits 1 on a successful confirm/disable because the server
-acknowledgement uses an 8-prefixed message id; the GUI uses the acknowledgement
-text. The enrollment surface is unit-tested rather than captured live because
-the live frame would contain the real one-time secret. Only Linux X11 was
-exercised for the GUI frame.
+Residual: the server review branch changes the successful confirm/disable
+acknowledgement to the normal success prefix; until it merges, a CLI run of
+those two commands still exits 1. The GUI no longer depends on the sentence and
+uses the command flag. The enrollment surface is unit-tested rather than
+captured live because the live frame would contain the real one-time secret.
+Only Linux X11 was exercised for the GUI frame.
+
+## Batch 2 review fixes (GUI/client, 2026-12-08)
+
+The GUI/client review fixes remove the MFA wording-based success path, clear a
+partial enrollment capture on every error, stop treating every non-error shelf
+promotion reply as a promotion, and drop an unused cancel report constructor.
+No server source file was edited here. The MFA success tests exercise the
+dialog state machine; the server branch that changes the acknowledgement ids
+merges first and owns records 899–908.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`909-mfa-success-classification.txt`](909-mfa-success-classification.txt) | Review batch 2 | The GUI uses the command error flag and the normal status; the acknowledgement is displayed, not matched. |
+| [`910-mfa-success-tests.txt`](910-mfa-success-tests.txt) | Review batch 2 | Focused MFA suite: 19 passed; normal ack, closed-dialog and real-error cases. |
+| [`911-mfa-enrollment-error-capture.txt`](911-mfa-enrollment-error-capture.txt) | Review batch 2 | Every enrollment error path clears the raw capture; `MfaEnrollment` no longer derives Debug. |
+| [`912-mfa-enrollment-error-tests.txt`](912-mfa-enrollment-error-tests.txt) | Review batch 2 | Partial-capture test: a transport error and a parse error both leave no secret. |
+| [`913-shelf-promotion-acknowledgement.txt`](913-shelf-promotion-acknowledgement.txt) | Review batch 2 | The promotion reply is captured; only the real success record closes the dialog and claims promotion. |
+| [`914-shelf-promotion-tests.txt`](914-shelf-promotion-tests.txt) | Review batch 2 | Focused shelf suite: 5 passed, including no-shelved-files and already-global. |
+| [`915-cancel-report-helper-removal.txt`](915-cancel-report-helper-removal.txt) | Review batch 2 | `CancelReport::before_start` removed; client 104 + 25 tests pass; cancellation behavior unchanged. |
+| [`916-gui-client-check-and-tests.txt`](916-gui-client-check-and-tests.txt) | Review batch 2 | GUI 370 passed, client 104 + 25 passed, `cargo check` clean. |
+| [`917-mfa-account-target-and-redaction.txt`](917-mfa-account-target-and-redaction.txt) | Review batch 2 | No other-user operand; secret, URI and codes stay out of settings, logs, status and errors. |
+| [`918-review-fix-summary.txt`](918-review-fix-summary.txt) | Review batch 2 | Finding map, checks, evidence-index gap and residuals. |

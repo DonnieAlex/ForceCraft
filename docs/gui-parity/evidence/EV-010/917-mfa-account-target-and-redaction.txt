@@ -1,0 +1,23 @@
+MFA account target and redaction re-check (batch 2 review, GUI/client)
+
+The management dialog still cannot name another account. Status and enroll send
+only the `status` and `enroll` subcommands; confirm sends the code and disable
+sends `-c CODE`. No request adds `-u`, `--user` or any other account operand, so
+the server applies the command to the connected user. The new test
+`mfa_commands_only_target_the_connected_account` asserts that none of the four
+argument lists contains a user option and that the command label renders the
+one-time values as `<redacted>`.
+
+The existing redaction test was extended to cover status text in addition to
+settings, UI state and the log ring. After a successful enrollment it checks
+the global status line, the dialog notice and every dialog error field and
+asserts that none contains the secret, the otpauth URI, a recovery code or the
+confirmation code. It also proves that closing the dialog drops the transient
+enrollment and code fields.
+
+Focused result:
+  cargo test -p forcecraft-gui mfa
+  19 passed, 0 failed
+
+No secret, URI or recovery code is written to the settings file, the log ring
+or the visible status and error text by these paths.
