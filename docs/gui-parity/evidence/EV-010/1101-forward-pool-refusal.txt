@@ -1,0 +1,18 @@
+Bounded replica forwarding: refusal behaviour
+Issue #518
+
+When both a total and a per-user slot are unavailable, the replica refuses the
+command locally before any socket is opened.
+
+Observed client output shape:
+  <commit target> - forwarded command failed: forwarding capacity exceeded for
+  user '<user>': this replica allows at most <total> concurrent forwarded
+  commands and <per-user> per user
+
+The client receives that error record and a release frame. The replica does not
+allocate a forwarding counter, does not contact the commit server, and does not
+create a local open, lock, property or change row. The command therefore fails
+closed: it is neither applied locally nor accepted by the commit server.
+
+The same refusal path applies when the limit is configured to 0, which is the
+documented way to turn forwarding off without removing the endpoint.

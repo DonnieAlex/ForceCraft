@@ -1,0 +1,36 @@
+Retry classification and non-retryable path (#513)
+
+Count validation
+----------------
+$ fcc -r 11 info
+fcc: option -r needs a retry count from 0 to 10 (0 disables connection retries)
+(exit 1)
+
+$ fcc -r -1 info
+fcc: option -r needs a retry count from 0 to 10 (0 disables connection retries)
+(exit 1)
+
+A refused connection is not a timeout
+-------------------------------------
+$ fcc -r 3 -p 127.0.0.1:1 info
+fcc: connect 127.0.0.1:1: Connection refused (os error 111)
+(exit 1)
+
+Only one attempt is made and no retry warning appears. A refused address is a
+fatal configuration or service result, not a transient timeout.
+
+Tested decision table
+---------------------
+tests::retry_count_is_bounded_and_only_timeouts_are_retried passes and checks:
+
+- timeout, operation-would-block and temporarily-unavailable errors are
+  retryable;
+- connection refused, certificate failure and an unexpected handshake are not;
+- three timeout failures with a limit of two make exactly three attempts and
+  two retries;
+- a non-retryable error stops even when the limit is larger;
+- a limit of zero stops at the first failure;
+- the post-command timeout message contains the no-replay sentence.
+
+The bound is enforced twice: the parser refuses a value above ten, and the
+loop guard increments only when the used count is below the limit.

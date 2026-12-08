@@ -1,0 +1,29 @@
+Bounded replica forwarding: limiter implementation
+Issue #518
+
+Source: Server/src/main.rs
+
+ForwardLimits + ForwardInFlight
+- ForwardLimits carries the total and per-user ceilings.
+- ForwardInFlight keeps the current total and a per-user count map.
+- try_acquire refuses when either ceiling is reached and returns an explicit
+  message:
+    "forwarding capacity exceeded for user '<user>': this replica allows at
+     most <total> concurrent forwarded commands and <per-user> per user"
+- release decrements the total and the user entry, removing the entry at zero.
+
+ForwardPermit
+- try_acquire takes the process-wide static mutex, lazily builds the limiter
+  from the environment, and reserves one slot.
+- Drop returns the slot. Because the permit is a guard, a transport failure or
+  an early return cannot leak capacity.
+
+forward_to_commit
+- Reads the asserted user from the framed command.
+- Takes the permit after the request-size check and before
+  next_forward_sequence, so a refused request burns no counter.
+- Holds the permit until every reply frame through release has been read.
+
+Configuration is per replica process. The per-user key is the asserted user
+copied from the authenticated replica session, so a user cannot increase the
+total by opening many client connections.

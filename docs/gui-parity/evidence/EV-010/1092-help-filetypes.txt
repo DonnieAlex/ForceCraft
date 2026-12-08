@@ -1,0 +1,36 @@
+`fcc help filetypes` (issue #512)
+
+Date: 2026-12-08
+Client SHA-256: 5ed61b5b063af3f956591ee8b2d48287c1daa585360b913f40f58da29e2c5025
+
+Live output: 49 lines.
+
+Base types
+  text, binary, symlink, apple, resource, unicode, utf8, utf16 (with
+  utf16be/utf16le), utf32 (with utf32be/utf32le).
+
+Modifiers accepted
+  +k, +ko, +l, +w, +x, +m, +C, +D, +F, bare +S and +S1..+S3.
+  Keyword expansion applies only to text-like bases; a keyword modifier on a
+  binary base leaves the bytes unchanged. The supported retention range is
+  1-3, with bare +S keeping one revision.
+
+Modifiers refused
+  +X and +E require an archive trigger that the server does not run.
+  +S0, +S4 and every retention above 3 are outside the supported range.
+  Any other letter is rejected as an unsupported modifier; nothing is stored
+  silently.
+
+Historical aliases
+  xtext, ktext, kxtext, ctext, cxtext, ltext, xltext, xbinary, ubinary,
+  uxbinary, tempobj, ctempobj, xtempobj, uresource, xunicode, xutf16,
+  xutf16be, xutf16le, xutf32, xutf32be and xutf32le are listed with their
+  canonical base and modifiers.
+
+Detection boundary
+  Without -t, add and reconcile inspect content and permission bits and choose
+  text, binary or text+x. edit -t auto and every unknown base are refused.
+
+The topic matches the server's canonical validation path: aliases expand
+before modifiers are parsed, and unsupported tokens fail instead of being
+stored.

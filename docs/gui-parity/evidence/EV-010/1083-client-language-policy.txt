@@ -1,0 +1,43 @@
+Message language boundary (#513)
+
+Policy
+------
+The client ships English messages only. There is no catalog, no locale lookup
+and no translated dialog text. The selector is bounded rather than ignored:
+spellings that name English are accepted and every other non-empty value is
+refused before a connection.
+
+Accepted: en, EN, en_US, en-US.UTF-8, C, POSIX.
+Refused: fr, de_DE, ja, klingon and every other language tag.
+An empty value is refused as a missing name.
+
+Command line
+------------
+$ fcc -L fr info
+fcc: -L 'fr' is not supported: this client ships English messages only and has no translation catalog. Use en or unset -L (#513).
+(exit 1)
+
+$ fcc --language=de_DE info
+fcc: --language 'de_DE' is not supported: this client ships English messages only and has no translation catalog. Use en or unset --language (#513).
+(exit 1)
+
+$ fcc -L "" info
+fcc: -L needs a language name; English (en) is the only supported language (#513)
+(exit 1)
+
+Accepted value
+--------------
+$ fcc -L en_US -p 127.0.0.1:1 info
+fcc: connect 127.0.0.1:1: Connection refused (os error 111)
+(exit 1)
+
+Configured value
+----------------
+$ mkdir cfg-de; echo P4LANGUAGE=de > cfg-de/.p4config
+$ fcc -d cfg-de -p 127.0.0.1:1 info
+fcc: P4LANGUAGE 'de' is not supported: this client ships English messages only and has no translation catalog. Use en or unset P4LANGUAGE (#513).
+(exit 1)
+
+The configured refusal arrives before any connection attempt. P4LANGUAGE and
+FCCLANGUAGE are resolved through the same settings precedence as the other
+identity variables.

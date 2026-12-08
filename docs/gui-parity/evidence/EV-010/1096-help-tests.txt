@@ -1,0 +1,38 @@
+Help-topic tests (issue #512)
+
+Date: 2026-12-08
+Client SHA-256: 5ed61b5b063af3f956591ee8b2d48287c1daa585360b913f40f58da29e2c5025
+
+Command: cargo test -p forcecraft-client
+
+Result
+  127 library tests passed
+  48 binary tests passed
+  8 golden-output tests passed
+  0 failed, 0 ignored
+
+New binary tests
+- help_topic_covers_every_command_in_the_map: iterates all 119 command-map keys
+  (canonical and aliases), requires a usage line, a wire command and a
+  documentation record.
+- help_commands_lists_the_supported_groups_and_names: checks the client,
+  administration and DVCS headings, every grouped topic and the unavailable
+  DVCS section; asserts no unavailable name is listed as available.
+- help_administration_names_supported_and_missing_server_areas: checks the
+  implemented admin subcommands, the explicit unavailable list and the
+  replication boundary; asserts `help admin` does not advertise resetpassword
+  or updatespecdepot.
+- help_filetypes_covers_bases_modifiers_and_aliases: checks all base names,
+  accepted modifiers, aliases and the +X/+E and +S retention refusals.
+- help_per_command_names_the_implemented_options: checks the option sets for
+  add, print, fstat, files, submit, sync, opened, changes, unshelve, resolve,
+  admin, graph, repo and the replica commands.
+- help_topics_are_local_and_do_not_connect: runs every family with port
+  127.0.0.1:1 and requires exit 0 (or the unknown-topic error) without a
+  connection.
+- help_documents_client_option_and_language_boundaries: checks the #513
+  option names and P4HOST/P4LANGUAGE spellings and the topic pointers.
+
+Updated tests
+- help_records_the_supported_repository_subset_and_limits now also checks the
+  concrete `init` usage line rather than a literal `{topic}`.

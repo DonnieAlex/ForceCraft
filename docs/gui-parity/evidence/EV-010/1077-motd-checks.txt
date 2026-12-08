@@ -1,0 +1,27 @@
+Message of the Day checks (issue #474)
+Date: 2026-12-08
+
+Focused tests:
+- `cargo test -p forcecraft --bin forcecraft motd` -> 3 passed
+- `cargo test -p forcecraft-client motd` -> 1 passed (fcc unit target)
+- `cargo test -p forcecraft-gui motd` -> 4 passed
+
+Full targeted checks:
+- `cargo test -p forcecraft-gui` -> 410 passed, 0 failed
+- `cargo test -p forcecraft --bin forcecraft` -> 395 passed, 0 failed
+- `cargo test -p forcecraft-client` -> 127 lib tests, 48 fcc unit tests,
+  0 fccload tests and 8 output-golden tests, all passed
+- `cargo check -p forcecraft` -> clean
+
+Repository checks:
+- `./scripts/check-original-prose.sh` -> `original-prose: ok`
+- `git diff --check` -> exit 0
+- `./scripts/check-evidence-index.sh` -> contiguous 1-1078, every numbered file
+  named by the index
+
+The full test runs were made with the shared target directory requested by the
+task; the live transcript used a private target directory so another concurrent
+build could not replace the binary between the build and the run.
+
+The only pre-existing compiler warning observed is an unused `mut` in the
+spool path; it is unrelated to this change.

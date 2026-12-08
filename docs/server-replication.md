@@ -125,6 +125,35 @@ Forwarding requires both sides to share the replication secret and the commit
 server to list the user. Without that configuration the subset returns a
 precise failure and never runs locally.
 
+### Forwarding connection bound
+
+One forwarded command owns one commit-server connection from the request until
+the reply's `release` frame, so unchecked concurrency would let clients on a
+replica consume the commit server's connection slots. The replica therefore
+uses a strict in-flight cap instead of a connection pool:
+
+- `FORCECRAFT_FORWARD_MAX_INFLIGHT` bounds simultaneous forwarded commands for
+  the whole replica process (default 8).
+- `FORCECRAFT_FORWARD_MAX_INFLIGHT_PER_USER` bounds simultaneous forwarded
+  commands for one asserted user inside that process (default 2).
+- Setting either value to `0` refuses every forwarded request. An unreadable
+  value falls back to the default rather than removing the cap.
+
+The permit is taken before the replica allocates a counter or opens a socket,
+and it is returned when the reply is relayed or when the attempt fails, times
+out or hits a size/frame cap. A request over either limit is refused locally
+with an explicit `forwarding capacity exceeded` error and a release; no
+connection, counter value or commit-side change is made, so the signing, replay
+counter, allowlist and fail-closed behaviour are unchanged.
+
+Connections are not reused because the current forwarding conversation is a
+single request terminated by a release, while the commit server keeps
+connection-scoped identity, authentication and client state. A pool would have
+to add a per-frame session reset and discard a connection whenever a reply ends
+mid-stream, times out or exceeds a cap. That lease protocol does not exist, so
+sharing a socket between users or commands could mix session state; the
+concurrency cap is the safe bound until it does.
+
 ### Forwarded-frame replay protection
 
 Every forwarded frame carries `replica` and `seq` fields next to `data`, `ts`

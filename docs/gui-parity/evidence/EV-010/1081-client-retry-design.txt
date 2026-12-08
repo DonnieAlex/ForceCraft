@@ -1,0 +1,38 @@
+Bounded connection retry design (#513)
+
+Option
+------
+-r N / --retries N accepts an integer from 0 to 10. Zero is the default and
+keeps the previous single-attempt behavior. The upper bound prevents an
+unattended client from sitting on a broken route indefinitely.
+
+What is retried
+---------------
+Only opening a fresh connection and the protocol greeting are retried. At
+that point no command frame has been written, so a retry cannot duplicate a
+server operation. Each attempt has the normal transport timeout.
+
+What is not retried
+-------------------
+A command is sent exactly once. If a timeout arrives after that frame was
+written, the command may already have been applied. The client reports the
+transport error and adds:
+
+  The command was already sent and may have been applied, so it was not
+  retried. Check the server state before running it again.
+
+A refused address, a certificate failure, a malformed handshake, an
+authentication failure and a protocol rejection are also non-retryable.
+
+Retry notice
+------------
+A retried attempt writes a warning on stderr with the attempt number and the
+configured limit. Successful command output never mixes with that notice.
+
+Source map
+----------
+parse_retry_count
+is_retryable_network_timeout
+retry_action
+command_timeout_error
+run_one: the open loop around Session::open_with_proxy

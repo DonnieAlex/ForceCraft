@@ -164,7 +164,7 @@ fn run_persistent_session(
             return (latencies, vec![format!("connect: {error}")]);
         }
     };
-    if let Err(error) = net::greet(&mut link.conn, addr, user, client, cwd) {
+    if let Err(error) = net::greet(&mut link.conn, addr, user, client, cwd, host) {
         connected.wait();
         finished.wait();
         return (latencies, vec![format!("greet: {error}")]);

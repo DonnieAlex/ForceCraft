@@ -1,0 +1,51 @@
+Message of the Day CLI (issue #474)
+Date: 2026-12-08
+
+Client mapping: `motd` -> `user-motd`, and `motd` is in the spec-input set so
+`-i` reads standard input. The command list and `fcc help motd` document the
+read and super-user write/clear split.
+
+`fcc help motd` on the built binary:
+
+    usage: fcc [global options] motd [ -o | -i | -d ]
+
+    Read, set or clear the server's Message of the Day. Reading needs an
+    authenticated session; setting (-i, text on standard input) and clearing
+    (-d) need a super user. The message is plain text, not a specification
+    form, and the server limits it to 8192 bytes and 200 lines.
+
+The read path adds one terminal newline when the human output has no trailing
+newline; machine and `-s` output keep the normal payload record. The empty read
+prints `No Message of the Day is set.` locally so the server can keep returning
+an empty payload.
+
+Live transcript (full text in 1078):
+
+    == read with no notice ==
+    No Message of the Day is set.
+    exit=0
+
+    == set as super user alice ==
+    Message of the Day saved.
+    exit=0
+
+    == read ==
+    Welcome to the forge.
+    Second line.
+    exit=0
+
+    == clear ==
+    Message of the Day cleared.
+    exit=0
+
+    == read after clear ==
+    No Message of the Day is set.
+    exit=0
+
+Focused client test:
+
+    test tests::motd_help_documents_the_extension_and_the_empty_read_note ... ok
+    test result: ok. 1 passed; 0 failed
+
+It covers the mapping, spec-input flag, help text, empty note and the terminal
+newline/machine record split.
