@@ -1,0 +1,23 @@
+Local utilities validate global output controls (issue #549, client lane)
+
+Date: 2026-12-08
+Branch: fix/549-review-client
+Scope: Client/src/main.rs, docs/client-output.md
+
+Defect
+  aliases, ignores, set, tickets, help and version returned before
+  validate_output_options. As a result -s with -Mj, -b without -x, and -x
+  were accepted and ignored.
+
+Fix
+  validate_local_output_options() runs before any local store or server read:
+    - aliases/ignores/set/tickets accept -Mj, -z, -G and -s but refuse -x.
+    - help and version always write plain text and refuse -Mj, -z, -G and -s.
+    - -b without -x is refused for local utilities and trust.
+  docs/client-output.md records the exception instead of leaving it implicit.
+
+Tests
+  local_utilities_validate_global_output_options exercises -s+-Mj, -b without
+  -x, -x, -Mj help and -s help.
+  conflicting_or_incomplete_output_options_are_rejected keeps the server
+  command cases.

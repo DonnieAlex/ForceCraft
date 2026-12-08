@@ -65,6 +65,9 @@ impl Record {
         self.fields.push((name.into(), value.into()));
     }
 
+    /// Test-only accessor: production callers render records through [`render`]
+    /// or [`write_record`] instead of inspecting the field list.
+    #[cfg(test)]
     pub fn fields(&self) -> &[(String, String)] {
         &self.fields
     }
@@ -136,6 +139,28 @@ fn render_tagged(record: &Record) -> String {
     out
 }
 
+/// Make one line-oriented value safe for a terminal. Newline and tab keep their
+/// layout role; every other Unicode control character is written as a visible
+/// escape so an ESC/OSC sequence in server text cannot reach the terminal.
+pub fn sanitize_terminal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+        } else if ch.is_control() {
+            let value = ch as u32;
+            if value <= 0xff {
+                let _ = write!(out, "\\x{value:02x}");
+            } else {
+                let _ = write!(out, "\\u{{{value:04x}}}");
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn escape_tag(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -145,6 +170,14 @@ fn escape_tag(value: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
+            other if other.is_control() => {
+                let value = other as u32;
+                if value <= 0xff {
+                    let _ = write!(out, "\\x{value:02x}");
+                } else {
+                    let _ = write!(out, "\\u{{{value:04x}}}");
+                }
+            }
             other => out.push(other),
         }
     }
@@ -229,6 +262,23 @@ mod tests {
             String::from_utf8(render(Format::Tagged, &record)).unwrap(),
             "depotFile //depot/a.txt\ndescription two\\nlines\n\n"
         );
+    }
+
+    #[test]
+    fn terminal_text_does_not_relay_escape_sequences() {
+        let text = "safe\x1b]0;owned\x07\ttab\nnext\r";
+        assert_eq!(
+            sanitize_terminal(text),
+            "safe\\x1b]0;owned\\x07\ttab\nnext\\x0d"
+        );
+        let record = Record::new().field("log", "line\x1b[2J");
+        assert_eq!(
+            String::from_utf8(render(Format::Tagged, &record)).unwrap(),
+            "log line\\x1b[2J\n\n"
+        );
+        // JSON already escapes control characters and keeps one record per line.
+        let rendered = String::from_utf8(render(Format::Json, &record)).unwrap();
+        assert!(rendered.contains("\\u001b"), "{rendered}");
     }
 
     #[test]

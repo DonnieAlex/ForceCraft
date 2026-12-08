@@ -1167,11 +1167,11 @@ impl<'a> Session<'a> {
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
         let path = msg.get_str("path").unwrap_or("").to_string();
         let file_type = msg.get_str("fileType").unwrap_or("").to_string();
-        let perms = if file_type.is_empty() {
-            msg.get_str("perms").unwrap_or("ro").to_string()
-        } else {
-            perms_for_type(&file_type).to_string()
-        };
+        let perms = msg
+            .get_str("perms")
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| perms_for_type(&file_type).to_string());
         let mtime = if type_preserves_modtime(&file_type) {
             msg.get_str("mtime").and_then(|value| value.parse::<i64>().ok())
         } else {
@@ -2047,10 +2047,45 @@ fn set_perms(path: &Path, perms: &str) {
     }
 }
 
-/// Modifier string of a canonical type; aliases are already expanded by the
-/// server before a download advertises its type.
-fn type_modifiers(kind: &str) -> &str {
-    kind.split_once('+').map(|(_, modifiers)| modifiers).unwrap_or("")
+/// Split a type into its base and modifier string. Legacy aliases keep working
+/// on the wire, so the client expands the same aliases the server stores in
+/// canonical form before it looks at permissions or modification time.
+fn type_parts(kind: &str) -> (String, String) {
+    let (raw_base, raw_modifiers) = match kind.split_once('+') {
+        Some((base, modifiers)) => (base, modifiers),
+        None => (kind, ""),
+    };
+    let lower = raw_base.to_ascii_lowercase();
+    let (base, implied) = match lower.as_str() {
+        "xtext" => ("text", "x"),
+        "ktext" => ("text", "k"),
+        "kxtext" => ("text", "kx"),
+        "ctext" => ("text", "C"),
+        "cxtext" => ("text", "Cx"),
+        "ltext" => ("text", "F"),
+        "xltext" => ("text", "Fx"),
+        "xbinary" => ("binary", "x"),
+        "ubinary" => ("binary", "F"),
+        "uxbinary" => ("binary", "Fx"),
+        "tempobj" => ("binary", "FSw"),
+        "ctempobj" => ("binary", "Sw"),
+        "xtempobj" => ("binary", "FSwx"),
+        "uresource" => ("resource", "F"),
+        "xunicode" => ("unicode", "x"),
+        "xutf16" => ("utf16", "x"),
+        "xutf16be" => ("utf16be", "x"),
+        "xutf16le" => ("utf16le", "x"),
+        "xutf32" => ("utf32", "x"),
+        "xutf32be" => ("utf32be", "x"),
+        "xutf32le" => ("utf32le", "x"),
+        _ => (raw_base, ""),
+    };
+    (base.to_string(), format!("{implied}{raw_modifiers}"))
+}
+
+/// Modifier string of a type after alias expansion.
+fn type_modifiers(kind: &str) -> String {
+    type_parts(kind).1
 }
 
 /// Workspace permissions implied by `+w` and `+x`.
@@ -4227,7 +4262,6 @@ mod tests {
     fn open_file_message(path: &Path, size: u64, digest: &str, resume: bool) -> Message {
         let mut m = Message::new();
         m.put("path", path.to_string_lossy().into_owned())
-            .put("perms", "ro")
             .put("type", "000")
             .put("serverSize", size.to_string())
             .put("fileSize", size.to_string())
@@ -5250,6 +5284,10 @@ mod tests {
         assert_eq!(perms_for_type("text+w"), "rw");
         assert_eq!(perms_for_type("text+x"), "rox");
         assert_eq!(perms_for_type("text+wx"), "rwx");
+        assert_eq!(perms_for_type("xtext"), "rox");
+        assert_eq!(perms_for_type("XBINARY"), "rox");
+        assert_eq!(perms_for_type("xtempobj"), "rwx");
+        assert_eq!(perms_for_type("tempobj"), "rw");
         assert!(type_preserves_modtime("text+mk"));
         assert!(!type_preserves_modtime("text+k"));
 
@@ -5350,6 +5388,52 @@ mod tests {
             .unwrap()
             .as_secs() as i64;
         assert_eq!(actual, stamp);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_supplied_perms_take_precedence_over_the_type() {
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("sync-server-perms").canonicalize().unwrap();
+        let target = dir.join("tool.sh");
+        let data = b"#!/bin/sh\necho hi\n".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+        let target_server = target.clone();
+        let digest_server = digest.clone();
+        let data_server = data.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, false);
+            let mut open = open_file_message(&target_server, size, &digest_server, false);
+            open.put("fileType", "text").put("perms", "rwx");
+            send_message(&mut stream, &open);
+            send_message(&mut stream, &write_file_message(&data_server));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        let mut ui = SilentUi;
+        let session = Session::open(&cfg, &mut ui).unwrap();
+        let outcome = session
+            .run("user-sync", &[String::from("//depot/tool.sh")])
+            .unwrap();
+        assert!(!outcome.error);
+        server.join().unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), data);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

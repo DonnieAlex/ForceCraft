@@ -1,0 +1,23 @@
+Aliases cannot hijack local settings (issue #549, security review)
+
+Date: 2026-12-08
+Branch: fix/549-review-client
+Scope: Client/src/utils.rs, Client/src/main.rs, docs/client-output.md
+
+Defect
+  Alias discovery probed the working directory, so a repository could ship
+  `.p4aliases` with `pwn = set P4PORT=evil...`. Running `fcc pwn` would execute
+  the local settings utility and persist a server, ticket or trust redirect.
+
+Fix
+  Alias discovery now reads an explicit P4ALIASES/FCCALIASES file or a home
+  alias file only. The working directory is not searched. Expansion also
+  refuses a result of set, tickets, trust, aliases or ignores, with a message
+  that names the alias and tells the user to run the utility directly. Help
+  and docs/client-output.md describe both rules.
+
+Tests
+  utils::tests::aliases_are_not_loaded_from_the_working_directory plants a
+  `.p4aliases` file and checks that its entry is absent.
+  aliases_cannot_expand_into_local_settings_utilities loads an explicit alias
+  file whose target is `set` and checks the refusal before any local write.
