@@ -16,6 +16,11 @@ use std::process::ExitCode;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Printed when a read returns no Message of the Day. The server returns an
+/// empty payload so a GUI can distinguish "unset" from a real empty line; the
+/// CLI supplies the human-readable sentence locally.
+const MOTD_EMPTY_NOTE: &str = "No Message of the Day is set.";
+
 /// Terminal implementation of the session output sink. The writers are
 /// injected so command-level tests can assert which stream received each kind
 /// of output instead of inspecting the process by eye.
@@ -485,6 +490,18 @@ fn batch_arguments(arguments: &[String], size: usize) -> Vec<Vec<String>> {
     arguments.chunks(size).map(|chunk| chunk.to_vec()).collect()
 }
 
+/// Print a Message of the Day read. The server payload has no trailing
+/// newline; the terminal form adds one so the next shell prompt starts on its
+/// own line. Machine and `-s` forms keep the normal payload record.
+fn write_motd(out: &mut impl Write, output: OutputOptions, data: &str) {
+    if output.is_machine() || output.message_tags {
+        write_outcome(out, output, "user-motd", data);
+    } else {
+        let _ = writeln!(out, "{}", data.trim_end_matches('\n'));
+        let _ = out.flush();
+    }
+}
+
 /// Write a specification or raw payload after the session ends. Machine
 /// formats wrap the payload in one record; the default path is unchanged.
 fn write_outcome(
@@ -602,8 +619,18 @@ fn run_one(
             .with_output(opts.output)
             .run(func, &server_args)?
     };
-    if let Some(data) = outcome.spec {
-        write_outcome(out, opts.output, func, &data);
+    // A read of an unset MOTD returns an empty payload; only the read path
+    // supplies the sentence, so `-i` and `-d` keep their server message only.
+    let motd_read = command == "motd"
+        && !cmd_args.iter().any(|arg| arg == "-i" || arg == "-d");
+    if motd_read {
+        match outcome.spec.as_deref() {
+            Some(data) if !data.is_empty() => write_motd(out, opts.output, data),
+            _ if !outcome.error => write_motd(out, opts.output, MOTD_EMPTY_NOTE),
+            _ => {}
+        }
+    } else if let Some(data) = outcome.spec.as_deref() {
+        write_outcome(out, opts.output, func, data);
     }
     let mut exit = if outcome.error { 1 } else { 0 };
     if let Some(mv) = &move_command {
@@ -1619,6 +1646,7 @@ fn is_spec_command(cmd: &str) -> bool {
             | "typemap"
             | "configure"
             | "attribute"
+            | "motd"
     )
 }
 
@@ -2030,6 +2058,7 @@ fn command_func(cmd: &str) -> Option<&'static str> {
         "key" => "user-key",
         "keys" => "user-keys",
         "property" => "user-property",
+        "motd" => "user-motd",
         "counter" => "user-counter",
         "counters" => "user-counters",
         "dbstat" => "user-dbstat",
@@ -2135,6 +2164,27 @@ fn help_text(topic: Option<&str>) -> String {
             let _ = writeln!(
                 text,
                 "Global shelf promotion is a ForceCraft extension; it is not part of the reference command surface."
+            );
+            return text;
+        }
+        if topic == "motd" {
+            let _ = writeln!(text, "usage: fcc [global options] motd [ -o | -i | -d ]");
+            let _ = writeln!(text);
+            let _ = writeln!(
+                text,
+                "Read, set or clear the server's Message of the Day. Reading needs an"
+            );
+            let _ = writeln!(
+                text,
+                "authenticated session; setting (-i, text on standard input) and clearing"
+            );
+            let _ = writeln!(
+                text,
+                "(-d) need a super user. The message is plain text, not a specification"
+            );
+            let _ = writeln!(
+                text,
+                "form, and the server limits it to 8192 bytes and 200 lines."
             );
             return text;
         }
@@ -2408,6 +2458,10 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(text, "  clients|users|depots  server inventory");
     let _ = writeln!(text, "  protects              protection table");
+    let _ = writeln!(
+        text,
+        "  motd [-o|-i|-d]       read, set (super) or clear (super) the server notice"
+    );
     let _ = writeln!(text);
     let _ = writeln!(text, "spec commands (use -o to print, -i to read stdin):");
     let _ = writeln!(
@@ -2727,6 +2781,36 @@ mod tests {
         assert!(text.contains("ForceCraft extension"), "{text}");
         assert!(text.contains("other"), "{text}");
         assert_eq!(command_func("shelve"), Some("user-shelve"));
+    }
+
+    #[test]
+    fn motd_help_documents_the_extension_and_the_empty_read_note() {
+        assert_eq!(command_func("motd"), Some("user-motd"));
+        assert!(is_spec_command("motd"));
+        let text = help_text(Some("motd"));
+        assert!(text.contains("usage: fcc [global options] motd"), "{text}");
+        assert!(text.contains("super user"), "{text}");
+        assert!(text.contains("8192 bytes and 200 lines"), "{text}");
+        assert!(MOTD_EMPTY_NOTE.contains("No Message of the Day is set"));
+        let all = help_text(None);
+        assert!(all.contains("motd [-o|-i|-d]"), "{all}");
+
+        let mut out = Vec::new();
+        write_motd(&mut out, OutputOptions::default(), "hello");
+        assert_eq!(out, b"hello\n");
+
+        let mut out = Vec::new();
+        write_motd(
+            &mut out,
+            OutputOptions {
+                format: Format::Json,
+                ..OutputOptions::default()
+            },
+            "hello",
+        );
+        let json = String::from_utf8_lossy(&out);
+        assert!(json.contains("\"data\""), "{json}");
+        assert!(json.contains("hello"), "{json}");
     }
 
     #[test]

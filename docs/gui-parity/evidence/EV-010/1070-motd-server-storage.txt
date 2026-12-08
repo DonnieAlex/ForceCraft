@@ -1,0 +1,61 @@
+Message of the Day storage (issue #474)
+Date: 2026-12-08
+
+State record (Server/src/main.rs, next to PropRecord):
+
+    #[derive(Clone, Serialize, Deserialize, Default)]
+    struct MotdRecord {
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        updated_by: String,
+        #[serde(default)]
+        updated_at: i64,
+    }
+
+Shared state and default:
+
+    struct State {
+        ...
+        #[serde(default)]
+        properties: Vec<PropRecord>,
+        #[serde(default)]
+        motd: MotdRecord,
+        ...
+    }
+
+    fn default_state() -> State {
+        ...
+        properties: Vec::new(),
+        motd: MotdRecord::default(),
+        ...
+    }
+
+The record stays in the JSON meta row. `metadata::save` deliberately removes
+only the large entity maps before serializing; `motd` is small and travels with
+the other scalars/list fields. A legacy snapshot without the field deserializes
+to an empty notice through `#[serde(default)]`. The save path reports the field
+back on load; the server test below proves it.
+
+Command flow:
+- `user-motd` (no flag or `-o`): read the stored text and return it as raw
+  `client-OutputData`. An unset notice is an empty payload.
+- `user-motd -i`: request `client-InputData` with `confirm=dm-UpdateMotdSpec`.
+  The follow-up frame carries the plain text in `data`.
+- `dm-UpdateMotdSpec`: validate, store the text with the writing user and the
+  current Unix time, then send `Message of the Day saved.`
+- `user-motd -d`: clear the record and send `Message of the Day cleared.` or
+  `No Message of the Day is set.` when it was already empty.
+
+Server test excerpt (`cargo test -p forcecraft --bin forcecraft motd`):
+
+    test stream_creation_tests::motd_read_write_denied_and_bounds ... ok
+    test stream_creation_tests::motd_write_requests_client_input_and_refuses_unknown_options ... ok
+    test stream_creation_tests::bounded_motd_message_truncates_legacy_state ... ok
+    test result: ok. 3 passed; 0 failed
+
+The first test sets the text, reads it back, loads it through metadata::load,
+checks the stored writer, then performs the denial and clear cases.
+
+Restart evidence: the live transcript in 1078 saves `Persisted notice.`, stops
+the server, starts a new process on the same root and reads the same text.
