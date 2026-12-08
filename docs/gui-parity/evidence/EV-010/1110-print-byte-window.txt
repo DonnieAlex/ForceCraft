@@ -1,0 +1,38 @@
+# print --offset/--size design (#514)
+
+## Why the window is client-side
+
+The print reply streams file content in text or binary chunks. It has no offset
+or length field for a partial body. The client therefore reads each body and
+emits only the selected byte range.
+
+## Window rules
+
+- `--offset N` starts at byte N of each printed body.
+- `--size N` emits at most N bytes of each printed body.
+- Omitting `--size` emits from the offset to the end of the body.
+- A body shorter than the offset emits nothing.
+- The status line that names the revision is not part of the window.
+- The window resets at each body boundary: a status line, the empty text chunk
+  that separates two bodies, or the commit frame of a binary body.
+- `--offset` and `--size` are removed from the request before it is sent.
+- The pair is refused together with `-T`, because `-T` prints an attribute
+  value rather than file content.
+
+## File-backed print
+
+`print -o FILE` writes each selected body to the destination. The same window
+applies there and the download is not resumed from a partial part: a part would
+hold only part of the advertised whole-file digest, so verification could not
+succeed. The client still answers the resume offer with offset zero so the
+server never waits for a reply.
+
+The size and digest checks at close are skipped for a windowed print because the
+advertised values describe the whole file, not the selected range.
+
+## Boundary behaviour
+
+A print of several files or of `-a` revisions produces several bodies. The empty
+text chunk after each body resets the skip counter and the remaining size, so
+the second file starts again at the requested offset instead of continuing where
+the first file stopped.

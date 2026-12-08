@@ -1,0 +1,28 @@
+# Refusals happen before a session opens (#514)
+
+`validate_command_options` runs after command resolution and before any batch
+or socket work. The trust command validates its local arguments before it reads
+the server address or loads the pin store.
+
+`refused_options_fail_before_a_connection_is_opened` calls the real command
+entry point with no server listening:
+
+    fcc print -A //depot/a.txt
+
+produces exit status 1, empty standard output and this standard error:
+
+    fcc: print -A is not supported: the print reply has no field for an
+    alternate revision set; use -a for every revision or name a revision with
+    #rev (#514)
+
+It then repeats the check with:
+
+    fcc sync --sync-time //depot/...
+
+and gets the sync refusal instead of a connection error. Because no listener is
+present, a command that reached the network would report a connect failure; the
+refusal text proves the option was rejected first.
+
+The matrix test also calls `validate_command_options` for every refused option
+and asserts three properties: the option name appears, the words "not supported"
+appear, and the record carries the `#514` tag.

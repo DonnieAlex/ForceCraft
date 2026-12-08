@@ -1,6 +1,6 @@
 # Server load benchmarks
 
-Status: repeatable harness + current baseline · 2026-12-07
+Status: repeatable harness + current baseline · 2026-12-08
 
 The harness is [`scripts/load-server.py`](../scripts/load-server.py). It starts
 a fresh server, creates real client workspaces, seeds content, and runs
@@ -45,10 +45,78 @@ scripts/load-server.py --profile full --out /tmp/load-p4
 scripts/load-server.py --profile full --client fcc --out /tmp/load-fcc
 ```
 
-## Current baseline (2026-12-04)
+## Current baseline (2026-12-08, commit `c42937a`)
 
-These rows replace the pre-M1-M7 full-profile numbers. Historical tables are
-kept below and labelled with their date and flags. Unless a row says otherwise,
+These rows were re-measured after batches 1-3 with the harnesses, profiles and
+flags below. The 64-client and mixed rows are medians of three fresh-root runs;
+the 1M/10M acceptance rows are single runs. Unless a row says otherwise, the
+CLI rows use the 64-client / 8-user / 1 MiB seed; `store+lazy` means both
+metadata flags are `1`, and `default` means both are off. The host was shared
+during the session (10-15 one-minute load), so absolute throughput is a
+conservative figure; server CPU time is the stronger comparison. Binary hashes,
+exact commands and every individual run are in EV-010
+[`1119`](gui-parity/evidence/EV-010/1119-perf-baseline-method.txt)-[`1128`](gui-parity/evidence/EV-010/1128-perf-baseline-summary.txt).
+
+| Baseline | Client | Path | Headline result | Peak RSS / HWM | Evidence |
+|---|---|---|---:|---|
+| 64-client full profile | `p4` | default | 4,906 reads/s · 513 submits/s · 1,847 syncs/s | 174.35 MiB | [`1122`](gui-parity/evidence/EV-010/1122-64-client-default.txt) |
+| 64-client full profile | `fcc` | default | 5,162 reads/s · 533 submits/s · 1,850 syncs/s | 175.27 MiB | [`1122`](gui-parity/evidence/EV-010/1122-64-client-default.txt) |
+| 64-client full profile | `p4` | store+lazy | 3,538 reads/s · 507 submits/s · 1,830 syncs/s | 174.36 MiB | [`1123`](gui-parity/evidence/EV-010/1123-64-client-store-lazy.txt) |
+| 64-client full profile | `fcc` | store+lazy | 3,641 reads/s · 519 submits/s · 1,957 syncs/s | 175.12 MiB | [`1123`](gui-parity/evidence/EV-010/1123-64-client-store-lazy.txt) |
+| Mixed 300-session storm | `fccload` | default | p50 2.77 ms · p99 47.86 ms | 26 MiB | [`1124`](gui-parity/evidence/EV-010/1124-mixed-300-default.txt) |
+| Mixed 300-session storm | `fccload` | store+lazy | p50 43.39 ms · p99 70.78 ms | 57 MiB | [`1125`](gui-parity/evidence/EV-010/1125-mixed-300-store-lazy.txt) |
+| 1,000,000 metadata rows | `fcc` | store+lazy | 429 ms startup · 8.0 MiB RSS · 4.0 s full listing | 9.8 MiB listing HWM | [`1120`](gui-parity/evidence/EV-010/1120-1m-acceptance.txt) |
+| 10,000,000 metadata rows | `fcc` | store+lazy | 4,188 ms startup · 8.1 MiB RSS · 40.7 s full listing | 9.6 MiB listing HWM | [`1121`](gui-parity/evidence/EV-010/1121-10m-acceptance.txt) |
+| 1,000,000 rows, first write | `fcc` | store+lazy | add 14 ms · submit 13 ms | 9.6 MiB HWM | [`1120`](gui-parity/evidence/EV-010/1120-1m-acceptance.txt) |
+| Persistent read, 64 sessions | `fccload` | default | p50 0.038 ms · p99 0.219 ms · 233,151 cmds/s | 10-12 MiB | [`1126`](gui-parity/evidence/EV-010/1126-persistent-read.txt) |
+| Persistent all-write, 64 sessions | `fccload` | default | p50 3.938 ms · p99 10.054 ms · 11,613 cmds/s | 25 MiB | [`1127`](gui-parity/evidence/EV-010/1127-persistent-write.txt) |
+
+All rows had zero errors. The 1M and 10M runs pass backup/restore, and the 1M
+first-write run survives a restart with a byte-exact print. Startup memory
+stays flat between 1M and 10M rows.
+
+### What changed after batches 1-3
+
+Batches 1-3 changed three measured paths:
+
+- **Streaming reads** (#452, #453) moved wildcard, bare-basename and unbounded
+  `print`/`grep`/`sizes` work to an ordered store scan that decodes one head
+  record at a time.
+- **First-write priming** (#454) stopped materializing the deferred file map
+  for open/submit/shelve; a write primes only the touched depots, the client's
+  opens, unresolved records and path arguments.
+- **Filetype semantics** (#507) change type keywords, mode bits, aliases and
+  auto-detection in the client and preview surfaces.
+
+The measured effects on this baseline:
+
+- First-write priming holds: the first 1M-row add is 14 ms and the submit
+  13 ms at a 9.6 MiB HWM, matching the 2026-12-07 record.
+- The store+lazy fork-per-command read path is the regression. The same
+  64-client profile that used 2.35-2.51 s of server CPU on 2026-12-04 now uses
+  12.1-13.4 s, and read p50 rises from about 14 ms to 32-33 ms. The default
+  path still uses about 2 s, and the persistent in-process read shape is
+  unchanged at 0.038/0.122 ms p50, so the cost is in the store-backed command
+  handlers rather than the shared lock or the client.
+- The 64-client peak RSS rises from 52-60 MiB to 174-188 MiB. Bounding the
+  lazy-body and metadata caches to one entry drops it to 66.4 MiB (default)
+  and 70.4 MiB (store+lazy) with throughput unchanged; the delta is retained
+  1 MiB seed bodies, not a metadata map.
+- Filetype work has no signal in these profiles because the harnesses do not
+  invoke preview, type detection or the GUI.
+
+The 1M and 10M rows are close to the earlier M7/M8 runs: startup is 40-70 ms
+slower and the 10M listing 2.6 s slower under host load, while memory stays
+within 0.6 MiB. Persistent read and write shapes are within a few percent of
+the #477 three-run medians.
+
+<a id="current-baseline-2026-12-04"></a>
+## Historical baseline (2026-12-04, commit `a3c90bd`)
+
+These rows were the current baseline before batches 1-3 and are kept for
+comparison. They replace the pre-M1-M7 full-profile numbers. Historical tables
+are kept below and labelled with their date and flags. Unless a row says
+otherwise,
 the CLI rows use the 64-client / 8-user / 1 MiB seed described under Method;
 `store+lazy` means both metadata flags are `1`, and `default` means both are
 off.
@@ -265,6 +333,16 @@ section. The measured decision is to keep the current `Arc<RwLock<State>>`; a
 striped design would need a cross-map ownership and persistence-snapshot
 redesign, which is not a bounded change. Records 939-948 in EV-010 hold the
 method, runs and decision.
+
+Rerun on 2026-12-08 at commit `c42937a` after batches 1-3. Three-run medians
+(p50/p99 ms) are read-only 0.038/0.219 at 64 sessions and 0.122/0.557 at 256;
+25% writes 0.153/3.431 at 64 and 1.224/26.939 at 256; all writes 3.938/10.054
+at 64, 13.411/30.920 at 128 and 47.684/126.556 at 256. Read blocked stayed at
+0% for the read-only shapes, the write-blocked share stayed near 58-60% for
+the write shapes, and the queue depths match the table above. The shared lock
+decision is unchanged; records [`1126`](gui-parity/evidence/EV-010/1126-persistent-read.txt)
+and [`1127`](gui-parity/evidence/EV-010/1127-persistent-write.txt) hold the
+runs.
 
 Reproduce:
 
@@ -654,8 +732,16 @@ against the opened base revision and advances the have record to the new head
 - The current baseline includes the default and opt-in store+lazy paths at 64
   clients and at 300 mixed sessions. Store+lazy remains off by default and the
   small-root mixed run is not a claim about 1M-row latency.
-- Every operation forks a client process; server CPU is ~2 s, so the client
-  scheduler and process startup bound the published throughput.
+- Every operation forks a client process; server CPU is ~2 s on the default
+  path, so the client scheduler and process startup bound the published
+  throughput. The 2026-12-08 store+lazy rows use 12-13 s of server CPU for the
+  same work; that is recorded as a measured regression, not a harness limit.
+- The 2026-12-08 rows were taken on a shared host at 10-15 one-minute load, so
+  their wall-clock throughput is conservative relative to an idle run.
+- Peak RSS on the 2026-12-08 64-client rows is governed by the bounded
+  lazy-body and metadata caches; bounding both to one entry lowers the same
+  profile to 66-70 MiB. The cache budgets are documented in
+  [`observability.md`](observability.md#5-content-cache-and-transfer-limits).
 - Metrics are single-host loopback; network RTT, TLS and real disk are not
   included.
 - Transfer resume is checked for correctness; interrupted large-transfer

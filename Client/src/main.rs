@@ -7,7 +7,7 @@
 use forcecraft_client::config;
 use forcecraft_client::net::{self, ProxyConfig, ServerAddr, TrustStore};
 use forcecraft_client::output::{self, Format, OutputOptions, Record};
-use forcecraft_client::session::{Config, Session};
+use forcecraft_client::session::{Config, PrintRange, Session};
 use forcecraft_client::ui::Ui;
 use forcecraft_client::utils;
 use std::io::{Read, Write};
@@ -381,6 +381,7 @@ fn real_main(
         ));
     };
     validate_output_options(&opts, &command)?;
+    validate_command_options(&command, &cmd_args)?;
 
     // `-x` supplies arguments from a file. The default batch is one argument
     // per command; `-b` groups successive arguments into larger batches.
@@ -428,6 +429,7 @@ fn real_main(
         ticket_store,
         trust,
         print_output: None,
+        print_range: None,
         ignore_rules,
     };
 
@@ -465,6 +467,536 @@ fn validate_output_options(opts: &Options, command: &str) -> Result<(), String> 
     }
     if opts.batch_size.is_some() && opts.xargs.is_none() {
         return Err("option -b needs an argument file: -x FILE -b N".to_string());
+    }
+    Ok(())
+}
+
+/// One documented per-command option and whether this client honors or refuses
+/// it. `value` marks an option that consumes the following argument, so a value
+/// that starts with `-` is never mistaken for another option.
+struct CommandOptionSpec {
+    flag: &'static str,
+    value: bool,
+    refused: bool,
+}
+
+use self::CommandOptionSpec as Opt;
+
+const fn pass(flag: &'static str, value: bool) -> Opt {
+    Opt {
+        flag,
+        value,
+        refused: false,
+    }
+}
+
+const fn refuse(flag: &'static str, value: bool) -> Opt {
+    Opt {
+        flag,
+        value,
+        refused: true,
+    }
+}
+
+const PRINT_OPTIONS: &[Opt] = &[
+    pass("-q", false),
+    pass("-a", false),
+    pass("-o", true),
+    pass("-T", true),
+    pass("--offset", true),
+    pass("--size", true),
+    refuse("-A", false),
+    refuse("-K", false),
+    refuse("-U", false),
+    refuse("-m", false),
+];
+
+const FSTAT_OPTIONS: &[Opt] = &[
+    pass("-T", true),
+    pass("-O", true),
+    refuse("-F", false),
+    refuse("-L", false),
+    refuse("-c", false),
+    refuse("-e", false),
+    refuse("-m", false),
+    refuse("-r", false),
+];
+
+const SYNC_OPTIONS: &[Opt] = &[
+    pass("-f", false),
+    pass("-k", false),
+    pass("-n", false),
+    pass("-q", false),
+    refuse("-p", false),
+    refuse("-m", false),
+    refuse("-L", false),
+    refuse("-N", false),
+    refuse("-E", false),
+    refuse("--sync-time", true),
+];
+
+const SUBMIT_OPTIONS: &[Opt] = &[
+    pass("-c", true),
+    pass("-r", false),
+    pass("-d", true),
+    refuse("-f", false),
+    refuse("-e", false),
+    refuse("-K", false),
+    refuse("-So", false),
+    refuse("-Sx", false),
+    refuse("--noretransfer", false),
+];
+
+const CHANGES_OPTIONS: &[Opt] = &[
+    pass("-c", true),
+    pass("-l", false),
+    pass("-m", true),
+    pass("-s", true),
+    pass("-u", true),
+    refuse("-L", false),
+    refuse("-e", false),
+    refuse("-f", false),
+    refuse("-i", false),
+    refuse("-r", false),
+    refuse("-t", false),
+];
+
+const DESCRIBE_OPTIONS: &[Opt] = &[
+    pass("-d", false),
+    pass("-ds", false),
+    pass("-s", false),
+    refuse("-O", true),
+    refuse("-S", false),
+    refuse("-a", false),
+    refuse("-m", false),
+];
+
+const TRUST_OPTIONS: &[Opt] = &[
+    pass("-y", false),
+    pass("--yes", false),
+    pass("-l", false),
+    pass("--list", false),
+    pass("-d", false),
+    pass("--delete", false),
+    refuse("-i", false),
+    refuse("-n", false),
+    refuse("-r", false),
+    refuse("-f", false),
+];
+
+const PASSWD_OPTIONS: &[Opt] = &[refuse("-O", true), refuse("-P", true)];
+
+const RECONCILE_OPTIONS: &[Opt] = &[
+    pass("-n", false),
+    refuse("-w", false),
+    refuse("-e", false),
+    refuse("-d", false),
+    refuse("-l", false),
+    refuse("-m", false),
+    refuse("-k", false),
+    refuse("-c", true),
+    refuse("-t", false),
+    refuse("-I", false),
+    refuse("-K", false),
+    refuse("-M", false),
+    refuse("-a", false),
+    refuse("-f", false),
+];
+
+const SHELVE_OPTIONS: &[Opt] = &[
+    pass("-c", true),
+    pass("-d", false),
+    pass("-g", false),
+    pass("--global", false),
+    refuse("-p", false),
+    refuse("-r", false),
+    refuse("-s", false),
+    refuse("-Af", false),
+    refuse("-As", false),
+];
+
+const UNSHELVE_OPTIONS: &[Opt] = &[
+    pass("-c", true),
+    pass("-s", true),
+    refuse("-p", false),
+    refuse("-r", false),
+    refuse("-Af", false),
+    refuse("-As", false),
+    refuse("-f", false),
+];
+
+const RESHELVE_OPTIONS: &[Opt] = &[
+    pass("-c", true),
+    pass("-s", true),
+    refuse("-p", false),
+];
+
+const STREAM_OPTIONS: &[Opt] = &[
+    pass("-o", false),
+    pass("-i", false),
+    pass("-d", false),
+    pass("-t", true),
+    pass("-P", true),
+    refuse("--obliterate", false),
+    refuse("--source-comments", false),
+    refuse("-a", false),
+    refuse("-c", true),
+    refuse("-f", false),
+    refuse("-n", false),
+    refuse("-q", false),
+    refuse("-v", false),
+    refuse("-y", false),
+];
+
+const DIRS_OPTIONS: &[Opt] = &[refuse("--streamviews", false)];
+const FILES_OPTIONS: &[Opt] = &[refuse("--streamviews", false)];
+const HAVE_OPTIONS: &[Opt] = &[refuse("--graph-only", false)];
+
+fn command_option_specs(command: &str) -> Option<&'static [Opt]> {
+    match command {
+        "print" => Some(PRINT_OPTIONS),
+        "fstat" => Some(FSTAT_OPTIONS),
+        "sync" | "update" => Some(SYNC_OPTIONS),
+        "submit" => Some(SUBMIT_OPTIONS),
+        "changes" | "changelists" => Some(CHANGES_OPTIONS),
+        "describe" => Some(DESCRIBE_OPTIONS),
+        "trust" => Some(TRUST_OPTIONS),
+        "passwd" => Some(PASSWD_OPTIONS),
+        "reconcile" | "rec" => Some(RECONCILE_OPTIONS),
+        "shelve" => Some(SHELVE_OPTIONS),
+        "unshelve" => Some(UNSHELVE_OPTIONS),
+        "reshelve" => Some(RESHELVE_OPTIONS),
+        "stream" => Some(STREAM_OPTIONS),
+        "dirs" => Some(DIRS_OPTIONS),
+        "files" => Some(FILES_OPTIONS),
+        "have" => Some(HAVE_OPTIONS),
+        _ => None,
+    }
+}
+
+/// Match one argument against an option spec. A short option accepts an inline
+/// value (`-c5`), a long option accepts `=` (`--size=5`), and both accept a
+/// separate value. Boolean options match exactly so a cluster stays a cluster.
+fn match_option<'a>(specs: &'a [Opt], arg: &str) -> Option<(&'a Opt, bool)> {
+    for spec in specs {
+        if arg == spec.flag {
+            return Some((spec, false));
+        }
+        if !spec.value {
+            continue;
+        }
+        if spec.flag.starts_with("--") {
+            if let Some(rest) = arg.strip_prefix(spec.flag).and_then(|r| r.strip_prefix('=')) {
+                if !rest.is_empty() {
+                    return Some((spec, true));
+                }
+            }
+        } else if arg.len() > spec.flag.len() && arg.starts_with(spec.flag) {
+            return Some((spec, true));
+        }
+    }
+    None
+}
+
+/// A refused boolean short option may appear inside a cluster such as `-qA`.
+/// Only refused flags take part, so implemented clusters keep working.
+fn clustered_refusal(specs: &[Opt], arg: &str) -> Option<&'static str> {
+    if !arg.starts_with('-') || arg.starts_with("--") || arg.len() < 2 {
+        return None;
+    }
+    for spec in specs.iter().filter(|spec| spec.refused && !spec.value) {
+        if !spec.flag.starts_with('-') || spec.flag.starts_with("--") {
+            continue;
+        }
+        let letter = spec.flag.trim_start_matches('-');
+        if letter.len() == 1 && arg[1..].contains(letter) {
+            return Some(spec.flag);
+        }
+    }
+    None
+}
+
+/// Refuse every documented option this client does not honor before a session
+/// is opened. Each sentence names the missing behavior and a supported route.
+fn refusal_reason(command: &str, flag: &str) -> String {
+    let reason = match (command, flag) {
+        ("print", "-A") => {
+            "the print reply has no field for an alternate revision set; use -a for every \
+             revision or name a revision with #rev"
+        }
+        ("print", "-K") => {
+            "print bodies are streamed and the protocol has no keep-a-local-copy action; \
+             use -o FILE to write the body"
+        }
+        ("print", "-U") => {
+            "this client writes the stored bytes unchanged and has no line-ending conversion \
+             step; remove -U"
+        }
+        ("print", "-m") => {
+            "the print reply cannot switch its multi-file framing; selected files are already \
+             concatenated in path order"
+        }
+        ("fstat", "-F") => {
+            "the fstat reply has no filetype filter; request headType with -T and filter the \
+             result"
+        }
+        ("fstat", "-L") => {
+            "the fstat reply does not accept a local-path selection field; pass a workspace \
+             path as the operand instead"
+        }
+        ("fstat", "-c") => {
+            "the fstat reply has no changelist restriction field; use changes -c and describe \
+             the changelist"
+        }
+        ("fstat", "-e") => {
+            "the fstat reply describes the head only; use filelog to read other revisions"
+        }
+        ("fstat", "-m") => {
+            "the server does not accept a result-count limit for fstat; the client cannot \
+             enforce one before the reply is complete"
+        }
+        ("fstat", "-r") => {
+            "the fstat reply is ordered by depot path; the protocol has no reverse-order field"
+        }
+        ("sync", "-p") => {
+            "the sync protocol is one ordered request stream; this client has no bounded \
+             parallel worker pool and will not start unsynchronized sessions"
+        }
+        ("sync", "-m") => {
+            "the sync reply has no file-count limit field; stop the command after reviewing \
+             the preview instead"
+        }
+        ("sync", "-L") => {
+            "the sync request has no local-only selector; name workspace paths or use the \
+             workspace view as the operand"
+        }
+        ("sync", "-N") => {
+            "the sync request has no field for suppressing the have-record update; use -n to \
+             preview without writing"
+        }
+        ("sync", "-E") => {
+            "the sync request has no field for the alternate comparison this option names; \
+             use -f to refresh the named files"
+        }
+        ("sync", "--sync-time") => {
+            "the server records its own sync time; the request has no client-supplied time field"
+        }
+        ("submit", "-f") => {
+            "the submit request has no submit-unchanged selector; the server decides from the \
+             open file actions"
+        }
+        ("submit", "-e") => {
+            "this client does not open an editor for the submit description; pass -d TEXT"
+        }
+        ("submit", "-K") => {
+            "the submit protocol releases the submitted files and has no retain-lock field"
+        }
+        ("submit", "-So") | ("submit", "-Sx") => {
+            "the submit request has no per-command submit-option override; the workspace \
+             submit options are already fixed for the session"
+        }
+        ("submit", "--noretransfer") => {
+            "the submit protocol has no retransfer-suppression field; the client sends the \
+             selected file bodies"
+        }
+        ("changes", "-L") => {
+            "the changes reply has no second long format; use -l for full descriptions"
+        }
+        ("changes", "-e") => {
+            "the changes reply has no expiry field; remove -e"
+        }
+        ("changes", "-f") => {
+            "the changes reply has no force mode; remove -f"
+        }
+        ("changes", "-i") => {
+            "the server matches change fields case-sensitively and has no case-folding field"
+        }
+        ("changes", "-r") => {
+            "the changes reply is always newest first; the protocol has no reverse-order field"
+        }
+        ("changes", "-t") => {
+            "the changes reply has no time-window filter field; use the date in the output to \
+             select records"
+        }
+        ("describe", "-O") => {
+            "this client has no output-file redirection for describe; redirect standard output"
+        }
+        ("describe", "-S") => {
+            "the describe reply is ordered by depot path and has no sort selector"
+        }
+        ("describe", "-a") => {
+            "the describe reply has no alternate-content selector; use -d for differences"
+        }
+        ("describe", "-m") => {
+            "the describe reply has no affected-file count limit field"
+        }
+        ("trust", "-i") => {
+            "this client learns a fingerprint only from a live TLS handshake; there is no \
+             import source. Review the fingerprint and use -y to pin it"
+        }
+        ("trust", "-n") => {
+            "there is no explicit do-not-trust action; leaving out -y never adds a pin"
+        }
+        ("trust", "-r") => {
+            "this client has one removal mode; use -d to remove the pin"
+        }
+        ("trust", "-f") => {
+            "this client does not read a fingerprint from a file; pin the live certificate \
+             with -y"
+        }
+        ("passwd", "-O") => {
+            "the server prompts for the new password and the request has no old-password \
+             field; passing secrets on the command line is refused"
+        }
+        ("passwd", "-P") => {
+            "the server prompts for the new password; passing it as an argument would expose \
+             it in process listings"
+        }
+        ("reconcile", "-w") => {
+            "the reconcile reply has no preview-only-adds mode; use -n to preview every action"
+        }
+        ("reconcile", "-e") => {
+            "the reconcile reply reports every tracked edit; the request has no edit-only filter"
+        }
+        ("reconcile", "-d") => {
+            "the reconcile reply reports missing files as deletes; the request has no \
+             delete-only filter"
+        }
+        ("reconcile", "-l") => {
+            "the reconcile reply has no local-file listing mode"
+        }
+        ("reconcile", "-m") => {
+            "the reconcile request has no modification-time tolerance field"
+        }
+        ("reconcile", "-k") => {
+            "the reconcile request has no keep-open selector"
+        }
+        ("reconcile", "-c") => {
+            "the reconcile request has no target-changelist field; reopen the files after \
+             reconcile"
+        }
+        ("reconcile", "-t") => {
+            "the reconcile request has no test mode; use -n to preview"
+        }
+        ("reconcile", "-I") => {
+            "the reconcile request has no ignore-case selector"
+        }
+        ("reconcile", "-K") => {
+            "the reconcile request has no keep-local selector"
+        }
+        ("reconcile", "-M") => {
+            "the reconcile request has no mod-time comparison selector"
+        }
+        ("reconcile", "-a") => {
+            "the reconcile reply reports both adds and edits; the request has no add-only filter"
+        }
+        ("reconcile", "-f") => {
+            "the reconcile request has no force mode; use -n to review the proposed actions"
+        }
+        ("shelve", "-p") => {
+            "the shelve request has no separate promote mode; -c selects the changelist and \
+             -g promotes an existing shelf globally"
+        }
+        ("shelve", "-r") => {
+            "the shelve request has no replace mode; shelving the same changelist replaces its \
+             shelf contents"
+        }
+        ("shelve", "-s") => {
+            "the shelve request has no single-file replacement mode; name the files as operands"
+        }
+        ("shelve", "-Af") => {
+            "the shelve request has no archive-force mode"
+        }
+        ("shelve", "-As") => {
+            "the shelve request has no archive-submit mode"
+        }
+        ("unshelve", "-p") => {
+            "the unshelve request has no preview mode; the shelf content is copied into the \
+             workspace"
+        }
+        ("unshelve", "-r") => {
+            "the unshelve request has no replace-shelf mode"
+        }
+        ("unshelve", "-Af") => {
+            "the unshelve request has no archive-force mode"
+        }
+        ("unshelve", "-As") => {
+            "the unshelve request has no archive-submit mode"
+        }
+        ("unshelve", "-f") => {
+            "unshelve already replaces the workspace copy; the request has no separate force \
+             field"
+        }
+        ("reshelve", "-p") => {
+            "the reshelve request has no preview mode; -s names the source and -c the target"
+        }
+        ("stream", "--obliterate") => {
+            "this client has no purge protocol and will not remove stream history; -d deletes a \
+             stream through the normal permission and child checks"
+        }
+        ("stream", "--source-comments") => {
+            "the stream specification has no source-comment import field"
+        }
+        ("stream", "-a") => {
+            "the stream reply has no all-streams mode; use streams to list stream names"
+        }
+        ("stream", "-c") => {
+            "the stream specification has no change field"
+        }
+        ("stream", "-f") => {
+            "the stream request has no force mode"
+        }
+        ("stream", "-n") => {
+            "the stream reply has no preview mode; omit -d to read the specification"
+        }
+        ("stream", "-q") => {
+            "the stream reply has no quiet mode"
+        }
+        ("stream", "-v") => {
+            "the stream reply has no per-command verbose mode; use the global -v"
+        }
+        ("stream", "-y") => {
+            "the stream request has no automatic-confirmation mode; deletion follows the \
+             existing permission rules"
+        }
+        ("dirs", "--streamviews") => {
+            "the dirs reply returns depot directories only and has no stream-view row type"
+        }
+        ("files", "--streamviews") => {
+            "the files reply returns depot files only and has no stream-view row type"
+        }
+        ("have", "--graph-only") => {
+            "the have reply has no graph-only content field; use graph for graph history"
+        }
+        _ => "the request has no field for this option",
+    };
+    format!("{command} {flag} is not supported: {reason} (#514)")
+}
+
+fn validate_command_options(command: &str, args: &[String]) -> Result<(), String> {
+    let Some(specs) = command_option_specs(command) else {
+        return Ok(());
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            break;
+        }
+        if let Some((spec, inline)) = match_option(specs, arg) {
+            if spec.refused {
+                return Err(refusal_reason(command, spec.flag));
+            }
+            if spec.value && !inline {
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(flag) = clustered_refusal(specs, arg) {
+            return Err(refusal_reason(command, flag));
+        }
+        index += 1;
     }
     Ok(())
 }
@@ -587,14 +1119,18 @@ fn run_one(
         None => cmd_args.to_vec(),
     };
 
-    // `print -o <file>` is a client-side redirection. Keep the operand list the
-    // server understands and remember the destination for file-backed output.
-    let print_output = if command == "print" {
-        let (args, output) = parse_print_output(&server_args)?;
+    // `print -o <file>` and the byte window are client-side controls. Keep the
+    // operand list the server understands, and remember the destination and
+    // range for the transfer.
+    let (print_output, print_range) = if command == "print" {
+        let (args, output, range) = parse_print_output(&server_args)?;
         server_args = args;
-        output.map(|path| session_local_path(&base.cwd, &path))
+        (
+            output.map(|path| session_local_path(&base.cwd, &path)),
+            range,
+        )
     } else {
-        None
+        (None, None)
     };
 
     // An explicit add still has to respect the workspace ignore files. Skip the
@@ -617,6 +1153,7 @@ fn run_one(
     let mut cfg = base.clone();
     cfg.input_spec = input_spec;
     cfg.print_output = print_output;
+    cfg.print_range = print_range;
 
     let outcome = {
         let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
@@ -1214,11 +1751,16 @@ fn parse_move_command(args: &[String]) -> Result<MoveCommand, String> {
     Ok(command)
 }
 
-/// Split `print -o <file>` from the operands sent to the server. The output
-/// path is optional and unrelated options stay untouched.
-fn parse_print_output(args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
+/// Split client-side `print` controls from the operands sent to the server.
+/// `-o` selects a destination and `--offset`/`--size` select a byte window.
+/// The range is applied to each printed file body, not to the status line.
+fn parse_print_output(
+    args: &[String],
+) -> Result<(Vec<String>, Option<String>, Option<PrintRange>), String> {
     let mut server = Vec::new();
     let mut output = None;
+    let mut offset: Option<u64> = None;
+    let mut size: Option<u64> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -1228,12 +1770,63 @@ fn parse_print_output(args: &[String]) -> Result<(Vec<String>, Option<String>), 
                 .get(index)
                 .ok_or_else(|| "option -o needs a file path".to_string())?;
             output = Some(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--offset=") {
+            if offset.is_some() {
+                return Err("option --offset was given more than once".to_string());
+            }
+            offset = Some(parse_print_count("--offset", value)?);
+        } else if arg == "--offset" {
+            if offset.is_some() {
+                return Err("option --offset was given more than once".to_string());
+            }
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| "option --offset needs a byte count".to_string())?;
+            offset = Some(parse_print_count("--offset", value)?);
+        } else if let Some(value) = arg.strip_prefix("--size=") {
+            if size.is_some() {
+                return Err("option --size was given more than once".to_string());
+            }
+            size = Some(parse_print_count("--size", value)?);
+        } else if arg == "--size" {
+            if size.is_some() {
+                return Err("option --size was given more than once".to_string());
+            }
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| "option --size needs a byte count".to_string())?;
+            size = Some(parse_print_count("--size", value)?);
         } else {
             server.push(arg.clone());
         }
         index += 1;
     }
-    Ok((server, output))
+    if (offset.is_some() || size.is_some())
+        && server.iter().any(|arg| arg == "-T" || arg.starts_with("-T"))
+    {
+        return Err(
+            "print --offset/--size cannot be combined with -T: -T prints a trait value, \
+             not file content"
+                .to_string(),
+        );
+    }
+    let range = if offset.is_some() || size.is_some() {
+        Some(PrintRange {
+            offset: offset.unwrap_or(0),
+            size,
+        })
+    } else {
+        None
+    };
+    Ok((server, output, range))
+}
+
+fn parse_print_count(flag: &str, value: &str) -> Result<u64, String> {
+    value.parse::<u64>().map_err(|_| {
+        format!("option {flag} needs a non-negative byte count, not '{value}'")
+    })
 }
 
 /// Resolve a command-line path against the session working directory.
@@ -1778,6 +2371,7 @@ fn cmd_trust(
     proxy: Option<&ProxyConfig>,
     out: &mut impl Write,
 ) -> Result<u8, String> {
+    validate_command_options("trust", args)?;
     let addr = ServerAddr::parse(port)?;
     let store = TrustStore::load_from(trust);
 
@@ -2297,6 +2891,147 @@ fn dvcs_command_note(topic: &str) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+/// Per-command option notes. Each documented option is either described as
+/// active or refused with the reason the request cannot carry it. The text is
+/// original ForceCraft prose.
+fn command_option_help(topic: &str) -> Option<&'static str> {
+    let text = match topic {
+        "print" => {
+            "options:\n\
+             \x20 -q              omit the revision status line\n\
+             \x20 -a              print every revision of the named files\n\
+             \x20 -o FILE         write the body to FILE instead of standard output\n\
+             \x20 -T TRAIT        print the value of one attribute instead of content\n\
+             \x20 --offset N      start each printed body at byte N (client-side)\n\
+             \x20 --size N        print at most N bytes of each body (client-side)\n\
+             \x20 -A, -K, -U, -m  refused: the print reply has no field for an alternate\n\
+             \x20  revision set, a keep-local copy, line-ending conversion\n\
+             \x20  or different multi-file framing\n"
+        }
+        "fstat" => {
+            "options:\n\
+             \x20 -T FIELDS       keep only the named reply fields; * and suffix* work\n\
+             \x20 -O...           include attribute fields selected by the letters\n\
+             \x20 -F, -L, -c, -e, -m, -r  refused: the fstat reply has no filetype, local-\n\
+             \x20  path, changelist, other-revision, count-limit or reverse-\n\
+             \x20  order field\n"
+        }
+        "sync" => {
+            "options:\n\
+             \x20 -f              refresh files that already match the target revision\n\
+             \x20 -k              keep existing workspace files when the server offers them\n\
+             \x20 -n              preview the transfer without writing\n\
+             \x20 -q              omit the per-file progress lines\n\
+             \x20 -p, -m, -L, -N, -E, --sync-time  refused: the sync request is one ordered\n\
+             \x20  stream with no parallel-pool, count-limit, local-only,\n\
+             \x20  have-suppression, alternate-comparison or client-time field\n"
+        }
+        "submit" => {
+            "options:\n\
+             \x20 -c CHANGE       submit the opens assigned to CHANGE\n\
+             \x20 -r              reopen the submitted files after the commit\n\
+             \x20 -d TEXT         use TEXT as the changelist description\n\
+             \x20 -f, -e, -K, -So, -Sx, --noretransfer  refused: the submit request has no\n\
+             \x20  submit-unchanged, editor, retain-lock, submit-option or\n\
+             \x20  retransfer-suppression field\n"
+        }
+        "changes" | "changelists" => {
+            "options:\n\
+             \x20 -c CLIENT       list changes recorded for CLIENT\n\
+             \x20 -l              show the full description for each change\n\
+             \x20 -m MAX          stop after MAX changes\n\
+             \x20 -s STATUS       select pending, shelved or submitted records\n\
+             \x20 -u USER         list changes recorded for USER\n\
+             \x20 -L, -e, -f, -i, -r, -t  refused: the changes reply has no second long form,\n\
+             \x20  expiry, force, case-folding, reverse-order or time-window\n\
+             \x20  field\n"
+        }
+        "describe" => {
+            "options:\n\
+             \x20 -s              show only the header and affected files\n\
+             \x20 -d              show the differences for each affected file\n\
+             \x20 -ds             show a per-file difference summary\n\
+             \x20 -O, -S, -a, -m  refused: describe has no output-file, sort, alternate-content\n\
+             \x20  or affected-file count limit field\n"
+        }
+        "trust" => {
+            "options:\n\
+             \x20 -y, --yes       pin the fingerprint shown for the live certificate\n\
+             \x20 -l, --list      list stored pins\n\
+             \x20 -d, --delete    remove the pin for the configured server\n\
+             \x20 -i, -n, -r, -f  refused: trust learns fingerprints only from a live TLS\n\
+             \x20  handshake and has one removal mode; it reads no import\n\
+             \x20  file and has no separate no-trust or force action\n"
+        }
+        "passwd" => {
+            "options:\n\
+             \x20 -O, -P          refused: the server prompts for the new password, the request\n\
+             \x20  has no old-password field, and a command-line secret would\n\
+             \x20  be visible to other users\n"
+        }
+        "reconcile" | "rec" => {
+            "options:\n\
+             \x20 -n              preview the proposed adds, edits and deletes; write nothing\n\
+             \x20 -w, -e, -d, -l, -m, -k, -c, -t, -I, -K, -M, -a, -f  refused: the reconcile\n\
+             \x20  request has no mode, filter, tolerance, target-change or\n\
+             \x20  case field beyond the preview flag\n"
+        }
+        "shelve" => {
+            "options:\n\
+             \x20 -c CHANGE       shelve the opens assigned to CHANGE\n\
+             \x20 -d              delete the shelved files for CHANGE\n\
+             \x20 -g, --global    promote the shelf so readers of every shelved file may use it\n\
+             \x20 -p, -r, -s, -Af, -As  refused: the shelve request has no separate promote,\n\
+             \x20  replace, single-file or archive mode beyond -g and -d\n"
+        }
+        "unshelve" => {
+            "options:\n\
+             \x20 -s CHANGE       read the shelf stored on CHANGE\n\
+             \x20 -c CHANGE       put the restored opens into CHANGE\n\
+             \x20 -p, -r, -f, -Af, -As  refused: unshelve always replaces the workspace copy\n\
+             \x20  and the request has no preview, replace-shelf or archive\n\
+             \x20  field\n"
+        }
+        "reshelve" => {
+            "options:\n\
+             \x20 -s CHANGE       copy the shelf stored on CHANGE\n\
+             \x20 -c CHANGE       write the copied shelf to CHANGE\n\
+             \x20 -p              refused: the reshelve request has no preview mode\n"
+        }
+        "stream" => {
+            "options:\n\
+             \x20 -o              print the stream specification\n\
+             \x20 -i              read a stream specification from standard input\n\
+             \x20 -d              delete the named stream\n\
+             \x20 -t TYPE         create a mainline or development stream\n\
+             \x20 -P PARENT       name the parent of a development stream\n\
+             \x20 --obliterate     refused: there is no purge protocol; -d follows the normal\n\
+             \x20  permission and child-stream checks\n\
+             \x20 --source-comments  refused: the stream specification has no comment import\n\
+             \x20 -a, -c, -f, -n, -q, -v, -y  refused: the stream request has no all-streams,\n\
+             \x20  change, force, preview, quiet, per-command verbose or\n\
+             \x20  automatic-confirmation field\n"
+        }
+        "dirs" => {
+            "options:\n\
+             \x20 --streamviews   refused: the dirs reply returns depot directories only and\n\
+             \x20  has no stream-view row type\n"
+        }
+        "files" => {
+            "options:\n\
+             \x20 --streamviews   refused: the files reply returns depot files only and has no\n\
+             \x20  stream-view row type\n"
+        }
+        "have" => {
+            "options:\n\
+             \x20 --graph-only    refused: the have reply has no graph-only content field;\n\
+             \x20  use graph for graph history\n"
+        }
+        _ => return None,
+    };
+    Some(text)
 }
 
 /// One command's help record. The summary is reused by `fcc help commands`;
@@ -3344,6 +4079,14 @@ fn help_text(topic: Option<&str>) -> String {
                 text,
                 "  -d              delete the shelved files; owner or super user only"
             );
+            let _ = writeln!(
+                text,
+                "  -p, -r, -s, -Af, -As  refused: there is no separate promote, replace,"
+            );
+            let _ = writeln!(
+                text,
+                "                  single-file or archive mode beyond -c, -g and -d"
+            );
             let _ = writeln!(text);
             let _ = writeln!(
                 text,
@@ -3471,6 +4214,10 @@ fn help_text(topic: Option<&str>) -> String {
                 let _ = writeln!(text);
                 let _ = writeln!(text, "{note}");
             }
+            if let Some(note) = command_option_help(topic) {
+                let _ = writeln!(text);
+                let _ = write!(text, "{note}");
+            }
             let _ = writeln!(text);
             let _ = writeln!(
                 text,
@@ -3507,6 +4254,19 @@ fn help_text(topic: Option<&str>) -> String {
             let _ = writeln!(text, "  -y, --yes      accept and pin the server certificate");
             let _ = writeln!(text, "  -l, --list     list pinned certificates");
             let _ = writeln!(text, "  -d, --delete   remove the pin for this server");
+            let _ = writeln!(text);
+            let _ = writeln!(
+                text,
+                "  -i, -n, -r, -f  refused: a pin is learned only from the live TLS"
+            );
+            let _ = writeln!(
+                text,
+                "                  handshake, and removal has one mode (-d); no import file,"
+            );
+            let _ = writeln!(
+                text,
+                "                  explicit no-trust action or force mode exists"
+            );
             return text;
         }
         if topic == "mfa" {
@@ -3675,19 +4435,32 @@ fn help_text(topic: Option<&str>) -> String {
         text,
         "  trust [-y|-l|-d]      pin, list, or remove TLS certificate pins"
     );
-    let _ = writeln!(text, "  files [path...]       list depot files");
-    let _ = writeln!(text, "  fstat [path...]       stat depot files");
-    let _ = writeln!(text, "  print [-q] [-a] [-o file]   print depot file content");
-    let _ = writeln!(text, "  sync [-f] [-n] [p]    synchronize the workspace");
+    let _ = writeln!(text, "  files [path...]       list depot files; --streamviews is refused");
+    let _ = writeln!(text, "  fstat [-T fields] [path...]  stat depot files");
+    let _ = writeln!(
+        text,
+        "  print [-q] [-a] [-T trait] [-o file] [--offset N] [--size N] [path...]"
+    );
+    let _ = writeln!(text, "  sync [-f] [-k] [-n] [-q] [p]  synchronize the workspace");
     let _ = writeln!(
         text,
         "  add|edit|delete [p]   open files for add/edit/delete"
     );
     let _ = writeln!(text, "  opened [path...]      list open files");
-    let _ = writeln!(text, "  submit [-d text]      submit open files");
+    let _ = writeln!(text, "  submit [-c change] [-r] [-d text]  submit open files");
     let _ = writeln!(text, "  revert [-a] [path...] revert open files");
-    let _ = writeln!(text, "  changes|describe      changelists");
-    let _ = writeln!(text, "  where|have|dirs       workspace mapping information");
+    let _ = writeln!(
+        text,
+        "  changes [-c client] [-l] [-m max] [path...]  list changelists"
+    );
+    let _ = writeln!(
+        text,
+        "  describe [-s|-d|-ds] change  read one changelist"
+    );
+    let _ = writeln!(
+        text,
+        "  where|have|dirs       workspace mapping; --graph-only and --streamviews are refused"
+    );
     let _ = writeln!(
         text,
         "  unload|reload         archive/restore a workspace, label or stream"
@@ -3859,16 +4632,45 @@ mod tests {
 
     #[test]
     fn print_output_option_is_split_from_server_operands() {
-        let (args, output) =
+        let (args, output, range) =
             parse_print_output(&strings(&["-q", "-o", "out.bin", "//depot/a.bin"])).unwrap();
         assert_eq!(args, strings(&["-q", "//depot/a.bin"]));
         assert_eq!(output.as_deref(), Some("out.bin"));
+        assert_eq!(range, None);
 
-        let (args, output) = parse_print_output(&strings(&["//depot/a.bin"])).unwrap();
+        let (args, output, range) =
+            parse_print_output(&strings(&["//depot/a.bin"])).unwrap();
         assert_eq!(args, strings(&["//depot/a.bin"]));
         assert_eq!(output, None);
+        assert_eq!(range, None);
 
         assert!(parse_print_output(&strings(&["-o"])).is_err());
+    }
+
+    #[test]
+    fn print_byte_window_is_removed_from_server_arguments() {
+        let (args, output, range) = parse_print_output(&strings(&[
+            "--offset",
+            "4",
+            "--size=3",
+            "//depot/a.bin",
+        ]))
+        .unwrap();
+        assert_eq!(args, strings(&["//depot/a.bin"]));
+        assert_eq!(output, None);
+        assert_eq!(range, Some(PrintRange { offset: 4, size: Some(3) }));
+
+        let (_, _, range) =
+            parse_print_output(&strings(&["--size", "10", "//depot/a.bin"])).unwrap();
+        assert_eq!(range, Some(PrintRange { offset: 0, size: Some(10) }));
+
+        let error = parse_print_output(&strings(&["--offset", "-1", "//depot/a"])).unwrap_err();
+        assert!(error.contains("non-negative byte count"), "{error}");
+
+        let error =
+            parse_print_output(&strings(&["--offset", "1", "-T", "mode", "//depot/a"]))
+                .unwrap_err();
+        assert!(error.contains("cannot be combined with -T"), "{error}");
     }
 
     #[test]
@@ -5177,6 +5979,159 @@ mod tests {
         assert_eq!(opts.output.format, Format::Json);
         assert!(opts.output.message_tags);
         assert!(opts.output.progress);
+    }
+
+    #[test]
+    fn documented_command_options_are_implemented_or_refused() {
+        for (command, accepted) in [
+            ("print", vec!["-q", "-a", "-T", "mode", "--offset", "2", "--size", "4"]),
+            ("fstat", vec!["-T", "headType,fileSize", "-Oa"]),
+            ("sync", vec!["-f", "-k", "-n", "-q"]),
+            ("submit", vec!["-c", "12", "-r", "-d", "note"]),
+            ("changes", vec!["-c", "ws", "-l", "-m", "5", "-s", "pending"]),
+            ("describe", vec!["-s", "-d", "-ds", "12"]),
+            ("reconcile", vec!["-n"]),
+            ("shelve", vec!["-c", "12", "-g", "-d"]),
+            ("unshelve", vec!["-s", "12", "-c", "13"]),
+            ("reshelve", vec!["-s", "12", "-c", "13"]),
+            ("stream", vec!["-o", "-i", "-d", "-t", "mainline", "-P", "//p/main"]),
+        ] {
+            let args = strings(&accepted);
+            assert!(
+                validate_command_options(command, &args).is_ok(),
+                "{command}: {args:?}"
+            );
+        }
+
+        for (command, flag) in [
+            ("print", "-A"),
+            ("print", "-K"),
+            ("print", "-U"),
+            ("print", "-m"),
+            ("fstat", "-F"),
+            ("fstat", "-L"),
+            ("fstat", "-c"),
+            ("fstat", "-e"),
+            ("fstat", "-m"),
+            ("fstat", "-r"),
+            ("sync", "-p"),
+            ("sync", "-m"),
+            ("sync", "-L"),
+            ("sync", "-N"),
+            ("sync", "-E"),
+            ("sync", "--sync-time"),
+            ("submit", "-f"),
+            ("submit", "-e"),
+            ("submit", "-K"),
+            ("submit", "-So"),
+            ("submit", "-Sx"),
+            ("submit", "--noretransfer"),
+            ("changes", "-L"),
+            ("changes", "-e"),
+            ("changes", "-f"),
+            ("changes", "-i"),
+            ("changes", "-r"),
+            ("changes", "-t"),
+            ("describe", "-O"),
+            ("describe", "-S"),
+            ("describe", "-a"),
+            ("describe", "-m"),
+            ("trust", "-i"),
+            ("trust", "-n"),
+            ("trust", "-r"),
+            ("trust", "-f"),
+            ("passwd", "-O"),
+            ("passwd", "-P"),
+            ("reconcile", "-w"),
+            ("reconcile", "-e"),
+            ("reconcile", "-d"),
+            ("reconcile", "-l"),
+            ("reconcile", "-m"),
+            ("reconcile", "-k"),
+            ("reconcile", "-c"),
+            ("reconcile", "-t"),
+            ("reconcile", "-I"),
+            ("reconcile", "-K"),
+            ("reconcile", "-M"),
+            ("reconcile", "-a"),
+            ("reconcile", "-f"),
+            ("shelve", "-p"),
+            ("shelve", "-r"),
+            ("shelve", "-s"),
+            ("shelve", "-Af"),
+            ("shelve", "-As"),
+            ("unshelve", "-p"),
+            ("unshelve", "-r"),
+            ("unshelve", "-Af"),
+            ("unshelve", "-As"),
+            ("reshelve", "-p"),
+            ("stream", "--obliterate"),
+            ("stream", "--source-comments"),
+            ("dirs", "--streamviews"),
+            ("files", "--streamviews"),
+            ("have", "--graph-only"),
+        ] {
+            let error = validate_command_options(command, &strings(&[flag]))
+                .expect_err(&format!("{command} {flag} must be refused"));
+            assert!(error.contains(flag), "{command} {flag}: {error}");
+            assert!(error.contains("not supported"), "{command} {flag}: {error}");
+            assert!(error.contains("(#514)"), "{command} {flag}: {error}");
+        }
+    }
+
+    #[test]
+    fn refused_options_fail_before_a_connection_is_opened() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["print", "-A", "//depot/a.txt"]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("print -A is not supported"), "{text}");
+
+        out.clear();
+        err.clear();
+        let code = run_and_report(
+            &strings(&["sync", "--sync-time", "//depot/..."]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("sync --sync-time is not supported"), "{text}");
+    }
+
+    #[test]
+    fn help_names_each_implemented_and_refused_command_option() {
+        for (topic, needles) in [
+            ("print", vec!["--offset N", "--size N", "-A, -K, -U, -m"]),
+            ("fstat", vec!["-T FIELDS", "-F, -L, -c, -e, -m, -r"]),
+            ("sync", vec!["-f", "--sync-time"]),
+            ("submit", vec!["-c CHANGE", "--noretransfer"]),
+            ("changes", vec!["-c CLIENT", "-L, -e, -f, -i, -r, -t"]),
+            ("describe", vec!["-d", "-O, -S, -a, -m"]),
+            ("passwd", vec!["-O, -P"]),
+            ("reconcile", vec!["-n", "-w, -e, -d"]),
+            ("shelve", vec!["-g, --global", "-Af, -As"]),
+            ("unshelve", vec!["-s CHANGE", "-Af, -As"]),
+            ("reshelve", vec!["-s CHANGE", "-p"]),
+            ("stream", vec!["--obliterate", "--source-comments"]),
+            ("dirs", vec!["--streamviews"]),
+            ("files", vec!["--streamviews"]),
+            ("have", vec!["--graph-only"]),
+        ] {
+            let help = help_text(Some(topic));
+            for needle in needles {
+                assert!(help.contains(needle), "{topic} help misses {needle}: {help}");
+            }
+        }
+        let trust = help_text(Some("trust"));
+        assert!(trust.contains("-i, -n, -r, -f"), "{trust}");
     }
 
     #[test]

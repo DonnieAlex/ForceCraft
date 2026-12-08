@@ -1,0 +1,47 @@
+Mixed 300-session storm, store+lazy path (2026-12-08)
+Issue #479. Commit c42937a, server SHA-256 833c0615..., storm client SHA-256
+c5b92fff....
+
+Claim
+  The same 300-session mixed read/add storm on the store+lazy path completes
+  with zero errors. The median of three runs is p50 43.39 ms, p95 69.49 ms,
+  p99 70.78 ms at 57 MiB peak RSS and 304 peak threads. The p95/p99 tails, RSS
+  and thread count match the 2026-12-04 row; p50 is about 10 ms higher.
+
+Method
+  scripts/session-storm.sh --sessions 300 --mixed with
+  FORCECRAFT_METADATA_STORE=1 and FORCECRAFT_METADATA_LAZY_REVISIONS=1. The
+  seed, mixed command split and per-address cap override are the same as
+  record 1124.
+
+Results (median of three runs)
+  Sessions  Count  Errors  p50 ms  p95 ms  p99 ms  Max ms  Req/s  Peak threads  Peak RSS
+  300       300    0       43.39   69.49   70.78   71.15   261    304           57 MiB
+
+Individual runs
+  Run  p50 ms  p95 ms  p99 ms  Max ms  Req/s   Elapsed  Peak RSS  Threads
+  1    43.393  85.191  85.567  85.656  252.6   1.188 s  57 MiB    304
+  2    43.406  69.487  70.783  71.147  902.8   0.332 s  54 MiB    304
+  3    38.544  63.213  63.476  63.513  261.5   1.147 s  59 MiB    304
+
+Comparison with 2026-12-04 (EV-010 133)
+  Metric  Then     Now
+  p50     33.30 ms 43.39 ms
+  p95     69.03 ms 69.49 ms
+  p99     70.20 ms 70.78 ms
+  Req/s   2,041    261
+  RSS     57 MiB   57 MiB
+  Threads 304      304
+
+  The tail and resource figures are stable and essentially unchanged. p50 is
+  30% higher, which is consistent with the store-backed read cost seen in
+  record 1123. The Req/s column inherits the same barrier and scheduler noise
+  as record 1124; p50/p99 are the stable comparison.
+
+Command
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    PARITY_TMPDIR=/tmp/opencode scripts/session-storm.sh --sessions 300 --mixed
+
+Limits
+  Loopback only, one source address, one host. The small-root store is not a
+  claim about 1M-row latency.

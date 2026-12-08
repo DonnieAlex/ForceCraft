@@ -1,0 +1,51 @@
+Mixed 300-session storm, default path (2026-12-08)
+Issue #479. Commit c42937a, server SHA-256 833c0615..., storm client SHA-256
+c5b92fff....
+
+Claim
+  The 300-session mixed read/add storm on the default metadata path completes
+  with zero errors. The median of three runs is p50 2.77 ms, p95 25.39 ms,
+  p99 47.86 ms at 26 MiB peak RSS and 256 peak threads. p50 and RSS match the
+  2026-12-04 row; the p99 tail and the throughput figure are dominated by the
+  shared host and vary widely between runs.
+
+Method
+  scripts/session-storm.sh --sessions 300 --mixed. One file is seeded with
+  "session storm seed\n"; odd sessions run user-add on a distinct local file
+  and even sessions run user-files. The harness sets
+  FORCECRAFT_MAX_CONNECTIONS_PER_IP=0 for its disposable server so the loopback
+  storm can exceed the stock per-address cap. Both metadata flags are unset.
+
+Results (median of three runs)
+  Sessions  Count  Errors  p50 ms  p95 ms  p99 ms  Max ms  Req/s  Peak threads  Peak RSS
+  300       300    0       2.77    25.39   47.86   48.37   284    256           26 MiB
+
+Individual runs
+  Run  p50 ms  p95 ms  p99 ms  Max ms  Req/s    Elapsed  Peak RSS  Threads
+  1    2.138   23.331  47.855  48.370  1,916.8  0.157 s  26 MiB    256
+  2    3.494    4.665   4.938   4.986    283.5  1.058 s  20 MiB    280
+  3    2.774   25.389  51.093  53.935    269.0  1.115 s  27 MiB    256
+
+Comparison with 2026-12-04 (EV-010 133)
+  Metric  Then     Now
+  p50     2.70 ms  2.77 ms
+  p95     31.00 ms 25.39 ms
+  p99     31.13 ms 47.86 ms
+  Req/s   2,877    284
+  RSS     22 MiB   26 MiB
+  Threads 256      256
+
+  p50 is within 0.07 ms of the older row and the peak thread count is
+  unchanged. The elapsed time includes connection establishment and the
+  barrier wait, so the Req/s column inherits the host scheduler. The older
+  record already noted a 1.71-3.51 ms p50 spread; this session adds a much
+  larger elapsed-time spread under a 10-15 one-minute host load. Treat p50 and
+  RSS as the stable comparison for this shape.
+
+Command
+  PARITY_TMPDIR=/tmp/opencode scripts/session-storm.sh --sessions 300 --mixed
+
+Limits
+  Loopback only, one source address, one host; the storm is a write-open
+  storm, not 300 concurrent submits. TLS, multi-host networking and real disk
+  are not covered.

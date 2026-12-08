@@ -1,0 +1,33 @@
+# Client tests for the option contract (#514)
+
+Command:
+
+    CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+      cargo test -p forcecraft-client
+
+Result:
+
+    Running unittests src/lib.rs
+    test result: ok. 130 passed; 0 failed; 0 ignored
+
+    Running unittests src/main.rs
+    test result: ok. 58 passed; 0 failed; 0 ignored
+
+    Running unittests src/bin/fccload.rs
+    test result: ok. 0 passed; 0 failed; 0 ignored
+
+    Running tests/output_golden.rs
+    test result: ok. 9 passed; 0 failed; 0 ignored
+
+The new tests are:
+
+- `documented_command_options_are_implemented_or_refused` in the command tests:
+  every implemented combination succeeds and every refused option returns an
+  error naming the option, the missing behavior and `#514`.
+- `refused_options_fail_before_a_connection_is_opened`: no listener exists, so
+  the refusal text proves the client stopped before the network step.
+- `help_names_each_implemented_and_refused_command_option`: each topic contains
+  the implemented and refused spellings.
+- `print_byte_window_is_removed_from_server_arguments` and the two window
+  arithmetic tests in the session library.
+- `print_offset_and_size_window_each_body` in the loopback golden suite.
