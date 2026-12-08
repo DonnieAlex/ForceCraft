@@ -1,0 +1,32 @@
+Preview syntax tests (#471)
+
+Focused run
+-----------
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft-gui syntax_tests
+
+12 passed, 0 failed:
+- each_supported_format_tokenizes_and_preserves_the_line
+- rust_tokens_are_classified
+- python_tokens_are_classified
+- shell_tokens_are_classified
+- json_tokens_are_classified
+- yaml_tokens_are_classified
+- toml_tokens_are_classified
+- c_and_cpp_tokens_are_classified
+- markdown_tokens_are_classified
+- unknown_extension_uses_the_plain_fallback
+- over_cap_previews_disable_highlighting_without_error
+- raw_fallback_keeps_exact_text_including_unicode
+
+Coverage
+--------
+- One tokenization test per required format (Rust, Python, shell, JSON, YAML,
+  TOML, C/C++, Markdown).
+- Exact text equality and contiguous, non-overlapping, UTF-8-boundary spans for
+  every supported format.
+- Unknown extension returns None; the plain painter path stays available.
+- Truncated line/character caps disable highlighting; an over-long line returns
+  one Plain span; an over-byte-cap payload is still refused by the existing
+  reader tests in preview_limit_tests.
+- Unicode, tabs and accented identifiers keep exact text.

@@ -1,0 +1,29 @@
+Preview syntax repository checks (#471)
+
+Original prose
+--------------
+./scripts/check-original-prose.sh
+Result: clean (exit 0).
+
+Diff hygiene
+------------
+git diff --check
+Result: no whitespace or conflict-marker problems.
+
+Evidence index
+--------------
+scripts/check-evidence-index.sh
+Result: ok: 998 numbered files, contiguous 1..998, all indexed.
+
+The branch includes the preceding batch-3 records 939-988 (merged from
+origin/master: #477, #469, #506, #470 and #507) before adding 989-998, so the
+numbered set is contiguous in this tree and every new record is named in the
+EV-010 README and docs/gui-parity/EVIDENCE.md.
+
+Commit scope
+------------
+Gui/src/main.rs
+docs/gui-parity/P1.md
+docs/gui-parity/README.md
+docs/gui-parity/evidence/EV-010/989-998 and the EV-010 README
+docs/gui-parity/EVIDENCE.md

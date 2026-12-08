@@ -1,0 +1,36 @@
+Preview syntax summary (#471)
+
+Implemented
+-----------
+A local, bounded syntax highlighter for the Preview tab, covering Rust, Python,
+shell, JSON, YAML, TOML, C/C++ and Markdown. It is line-local, theme-aware and
+paint-only. The decoded lines, byte cap, line/character caps, selection, copy
+and raw view are unchanged. Unknown languages, truncated previews and
+over-long lines keep the original plain rendering without an error.
+
+Live capture
+------------
+989-gui-preview-syntax-rust.png
+  Disposable loopback server and seeded workspace. The Preview tab shows
+  //depot/src/main.rs with the "Rust" badge; fn is blue, the string is green and
+  the body is painted from the token spans.
+
+990-gui-preview-syntax-raw.png
+  The same driver on //depot/src/hello.txt. The extension is unknown, there is
+  no language badge, and the plain painter shows the untouched text.
+
+Source map
+----------
+SyntaxLanguage::from_extension
+preview_syntax_language
+SyntaxClass, SyntaxSpan, push_syntax_span
+tokenize_code, tokenize_c_preprocessor, tokenize_yaml, tokenize_toml,
+  tokenize_markdown, finish_syntax_spans, syntax_spans
+syntax_color, syntax_layout_job
+draw_text_preview, draw_markdown_preview
+
+Residual
+--------
+Line-local tokenization only; a block comment or triple-quoted string that
+continues on the next line restarts plain on that next line. Full parsing,
+folding, diagnostics and language servers are out of scope.
