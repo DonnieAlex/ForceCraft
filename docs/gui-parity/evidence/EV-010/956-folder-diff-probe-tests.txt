@@ -1,0 +1,32 @@
+Folder diff probe test run (P2-3, issue #469)
+Date: 2026-12-08
+Branch: issue/469-cross-root-equality
+Base: origin/master f9d2e30
+
+Command
+-------
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft-gui folder_diff_tests
+
+Result
+------
+running 16 tests
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 366 filtered out
+
+Covered
+-------
+- deterministic classification
+- moved-pair identity
+- 2,000-entry boundary and label filtering
+- both folder #revision refusals
+- stale-result clearing
+- equal payload
+- different payload reclassification
+- unavailable payload
+- 1 MiB payload cap and 32-pair queue cap
+- same-revision text equal and different
+- fully probed equal notice
+- no cross-root pair notice
+
+The tests are in-process model tests; they do not open a live connection or
+fabricate server rows.

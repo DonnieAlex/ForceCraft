@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 948 numbered records, contiguous 1–948, and every
+Index status (2026-12-08): 958 numbered records, contiguous 1–958, and every
 record stays named below. The earlier 1–597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
@@ -2684,3 +2684,30 @@ Residual: the run is loopback, plain TCP and tmpfs; the harness omits the final
 `release2` acknowledgement to reuse a connection, so it exercises handlers and
 locks but not the product client's close path. The all-write shape is
 `user-add` only; submit, shelve and sync bursts are not covered.
+## Cross-root folder diff content probe (2026-12-08)
+
+Issue #469 follows folder classification with a bounded `user-print -q`
+payload probe for same-revision pairs on different roots. It compares at most
+32 pairs at 1 MiB per side, labels a completed match "content verified", moves a
+completed difference to Changed, and leaves every unprobed or unreadable row as
+revision identity only. `user-print` exposes no digest and no raw-text mode, so
+text revisions are compared in the server's printed UTF-8 form; binary
+revisions use the raw payload.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`949-folder-diff-byte-probe-design.txt`](949-folder-diff-byte-probe-design.txt) | #469 | Problem, supported command, protocol limit, bounds and state model. |
+| [`950-folder-diff-byte-probe-implementation.txt`](950-folder-diff-byte-probe-implementation.txt) | #469 | Queue, probe schedule, row labels, notice and preserved behaviour. |
+| [`951-folder-diff-byte-probe-equal.txt`](951-folder-diff-byte-probe-equal.txt) | #469 | Equal payloads stay Identical and become content verified. |
+| [`952-folder-diff-byte-probe-different.txt`](952-folder-diff-byte-probe-different.txt) | #469 | Different payloads move the row to Changed and update counts. |
+| [`953-folder-diff-byte-probe-unavailable.txt`](953-folder-diff-byte-probe-unavailable.txt) | #469 | Unreadable sides stay revision identity only and never claim equality. |
+| [`954-folder-diff-probe-size-cap.txt`](954-folder-diff-probe-size-cap.txt) | #469 | 32-pair queue and 1 MiB per-file cap with explicit notice text. |
+| [`955-folder-diff-probe-same-revision-text.txt`](955-folder-diff-probe-same-revision-text.txt) | #469 | Same-revision text pairs are probed; text uses the printed UTF-8 form. |
+| [`956-folder-diff-probe-tests.txt`](956-folder-diff-probe-tests.txt) | #469 | Focused folder diff run: 16 passed. |
+| [`957-folder-diff-probe-check.txt`](957-folder-diff-probe-check.txt) | #469 | Full GUI suite, check, prose, evidence-index and diff results. |
+| [`958-folder-diff-probe-summary.txt`](958-folder-diff-probe-summary.txt) | #469 | Delivered behaviour, protocol limit, files and residuals. |
+
+Residual: the probe's live progress frame was not captured. Only the first 32
+same-revision pairs and the first 1 MiB of each side are proven. Records
+939-948 belong to #477, so the contiguous evidence-index check waits for that
+merge.

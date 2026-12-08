@@ -1,0 +1,42 @@
+Bounded probe implementation (P2-3, issue #469)
+Date: 2026-12-08
+
+Model
+-----
+- `FolderDiffEquality` records the per-row proof state: same revision,
+  unprobed, content verified, content differs, unavailable, or above the cap.
+- `FolderDiffRow` gained the proof state and a `classification_label()` that
+  renders "Identical (revision only)" unless a probe actually compared the
+  payloads.
+- `FolderDiffProbeState` holds the queue, cursor, current side, bounded capture
+  buffer and the left payload until the right side arrives.
+
+Schedule
+--------
+1. `build_folder_diff_rows` classifies the listings as before.
+2. `reset_folder_diff_probe` marks same-path/same-revision rows as immutable
+   content identity and queues up to 32 cross-root same-revision Identical
+   rows.
+3. Each queued pair fetches the left revision with `user-print -q`, then the
+   right revision. A payload over 1 MiB is dropped and marked above the cap.
+4. `apply_folder_probe` stores the result. A same-revision pair whose payloads
+   differ becomes Changed; an equal pair stays Identical with a verified label.
+5. Counts are recomputed from the rows, so the existing All/Identical/Changed/
+   Unique/Moved filters and selection continue to operate on the real class.
+
+UI
+--
+- Table classification shows the proof state per row.
+- The result notice reports how many same-revision pairs were probed, matched,
+  differed, were unreadable, were above the cap, or were not probed.
+- Open Pair explains the proof state instead of claiming byte equality when no
+  probe ran.
+- A probe in progress shows a spinner and the completed pair count; Run remains
+  disabled while the single worker is busy.
+
+Preserved behaviour
+-------------------
+- 2,000-result listing cap and capture limit.
+- Label filtering to the requested folder.
+- Folder `#revision` refusal.
+- Rejected-run clearing and deterministic classification order.
