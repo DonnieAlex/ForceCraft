@@ -1,0 +1,26 @@
+Stable record types for local utilities (issue #549, client lane)
+
+Date: 2026-12-08
+Branch: fix/549-review-client
+Scope: Client/src/main.rs, docs/client-output.md
+
+Defect
+  aliases, ignores, set and tickets emitted machine records without a
+  recordType, while docs/client-output.md says every object has one.
+
+Fix
+  The local rows now carry:
+    alias     alias, expansion
+    ignore    pattern, source, line, negated
+    variable  variable, value, source, secret
+    ticket    server, user, expires, expiresEpoch, store
+    setting   variable, action, source (the existing set-edit record)
+  docs/client-output.md lists each type and its fields.
+
+Tests
+  aliases_command_lists_the_configured_file
+  alias_warnings_are_machine_records
+  ignores_command_lists_patterns_with_their_source
+  set_listing_hides_a_configured_password
+  set_edit_emits_a_setting_record
+  tickets_command_lists_metadata_without_the_value

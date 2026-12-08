@@ -5,9 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1178 numbered records, contiguous 1-1178, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
-1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
+Index status (2026-12-08): 1188 numbered records, contiguous 1-1188, and every
+record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
 1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
 1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
 1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478)
@@ -3330,3 +3329,36 @@ malformed loadstate handling and the stop/restart audit line. Records
 Residual: the stop/restart audit line is verified by source inspection because
 the handler exits the test process. Reconcile collision coverage uses the
 worker/commit server paths in-process rather than a two-process transport run.
+## Final-review client output and security fixes (issue #549, 2026-12-08)
+
+The client lane closes the verified final-review findings in the machine-output
+and local-utility surfaces, then the security-review findings that touch local
+alias/ignore input, filetype semantics and terminal control characters. Local
+warnings now use the same output layer as errors; every local record has a
+stable type; help and version reject output controls they cannot honor; short
+option values must be separate arguments; alias refusal text uses the canonical
+command; `help commands` lists motd and broker; and `changelist -i` reads its
+specification. On the security side, the working directory no longer supplies
+aliases, an alias cannot invoke a local settings utility, ignore files are
+bounded, filetype help matches storage behavior, typemap rows need a base, and
+human/tagged output sanitizes control characters. Records 1169-1178 are the
+server lane and merge first; this range is 1179-1188 and was not renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1179-output-layer-warnings.txt`](1179-output-layer-warnings.txt) | #549 | Utility and add-filter diagnostics become warning records, `-s` lines, or the unchanged human line. |
+| [`1180-local-record-types.txt`](1180-local-record-types.txt) | #549 | alias, ignore, variable, ticket and setting records with their fields. |
+| [`1181-local-output-validation.txt`](1181-local-output-validation.txt) | #549 | Local utilities and help/version validate the global controls before any read. |
+| [`1182-inline-options-alias-refusals.txt`](1182-inline-options-alias-refusals.txt) | #549 | Attached short values are refused; update/changelists/rec get their precise refusal text. |
+| [`1183-help-dead-code-and-spec-alias.txt`](1183-help-dead-code-and-spec-alias.txt) | #549 | motd/broker coverage, derived command test, dead-code cleanup, logappend wording and `changelist -i`. |
+| [`1184-alias-trust-boundary.txt`](1184-alias-trust-boundary.txt) | #549 | Working-directory aliases are not loaded and an alias cannot run a local settings utility. |
+| [`1185-ignore-load-bounds.txt`](1185-ignore-load-bounds.txt) | #549 | Ignore file, line, pattern, rule and match-text limits with warnings. |
+| [`1186-filetype-semantics-and-perms.txt`](1186-filetype-semantics-and-perms.txt) | #549 | Storage help, lowercase bases, typemap base requirement and server/type permissions. |
+| [`1187-terminal-control-safety.txt`](1187-terminal-control-safety.txt) | #549 | Human, tagged, MOTD, log and utility text escape control characters. |
+| [`1188-client-fix-checks.txt`](1188-client-fix-checks.txt) | #549 | Client and server test/check results, prose, evidence order and whitespace for this range. |
+
+Residual: the GUI lane owns its typemap validation and MOTD open behavior.
+The client cannot sanitize a caller that writes server bytes directly, so the
+raw `print` payload path stays byte-exact by design. The server change is
+limited to lowercase canonical types and the typemap base requirement; the
+server lane still merges 1169-1178 first.

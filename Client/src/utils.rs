@@ -13,6 +13,16 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Upper bounds for local alias and ignore files. These files are read before a
+/// connection, and a large or pathological pattern must not turn a command into
+/// unbounded parsing or glob work.
+const MAX_LOCAL_TEXT_FILE_BYTES: u64 = 256 * 1024;
+const MAX_LOCAL_TEXT_LINE_BYTES: usize = 4096;
+const MAX_ALIASES: usize = 4096;
+const MAX_IGNORE_RULES: usize = 4096;
+const MAX_IGNORE_PATTERN_BYTES: usize = 512;
+const MAX_MATCH_TEXT_BYTES: usize = 4096;
+
 // ---------------------------------------------------------------------------
 // Aliases
 // ---------------------------------------------------------------------------
@@ -28,8 +38,9 @@ pub struct AliasTable {
 
 impl AliasTable {
     /// Load the configured alias file. `P4ALIASES`/`FCCALIASES` names a file;
-    /// without it the home directory and then the working directory are probed
-    /// for the usual names.
+    /// without it only the user's home directory is probed. The working
+    /// directory is deliberately not searched: a repository cannot install an
+    /// alias that changes local settings or redirects a server.
     pub fn load(settings: &BTreeMap<String, String>, cwd: &Path) -> Self {
         let path = alias_path(settings, cwd);
         let mut table = Self {
@@ -39,6 +50,17 @@ impl AliasTable {
         let Some(path) = path else {
             return table;
         };
+        if fs::metadata(&path)
+            .map(|meta| meta.len() > MAX_LOCAL_TEXT_FILE_BYTES)
+            .unwrap_or(false)
+        {
+            table.warnings.push(format!(
+                "alias file {} is larger than {} bytes; it was not read",
+                path.display(),
+                MAX_LOCAL_TEXT_FILE_BYTES
+            ));
+            return table;
+        }
         match fs::read_to_string(&path) {
             Ok(text) => table.parse(&text, &path),
             Err(error) => table
@@ -60,6 +82,23 @@ impl AliasTable {
 
     fn parse(&mut self, text: &str, source: &Path) {
         for (index, raw) in text.lines().enumerate() {
+            if raw.len() > MAX_LOCAL_TEXT_LINE_BYTES {
+                self.warnings.push(format!(
+                    "{}:{}: alias line is longer than {} bytes; it was skipped",
+                    source.display(),
+                    index + 1,
+                    MAX_LOCAL_TEXT_LINE_BYTES
+                ));
+                continue;
+            }
+            if self.aliases.len() >= MAX_ALIASES {
+                self.warnings.push(format!(
+                    "{}: alias entries stop at {}; later lines were not read",
+                    source.display(),
+                    MAX_ALIASES
+                ));
+                break;
+            }
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
@@ -179,12 +218,6 @@ fn alias_path(settings: &BTreeMap<String, String>, cwd: &Path) -> Option<PathBuf
             }
         }
     }
-    for name in names {
-        let path = cwd.join(name);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
     None
 }
 
@@ -282,10 +315,6 @@ pub struct IgnoreRule {
 }
 
 impl IgnoreRule {
-    pub fn pattern(&self) -> &str {
-        &self.pattern
-    }
-
     /// The pattern in the shape the ignore file used, including an anchored
     /// slash and a trailing directory slash.
     pub fn display_pattern(&self) -> String {
@@ -337,7 +366,9 @@ impl IgnoreRule {
 }
 
 /// Ordered ignore rules. A later matching rule wins, so a `!pattern` line in a
-/// nearer file can restore a path excluded by an ancestor.
+/// nearer file can restore a path excluded by an ancestor. Files are read only
+/// from the working directory, its ancestors or an explicit `P4IGNORE` path,
+/// and each file, line, pattern and rule count is bounded before matching.
 #[derive(Clone, Debug, Default)]
 pub struct IgnoreRules {
     root: PathBuf,
@@ -365,6 +396,18 @@ impl IgnoreRules {
         };
         let files = ignore_files(settings, &root);
         for path in files {
+            if fs::metadata(&path)
+                .map(|meta| meta.len() > MAX_LOCAL_TEXT_FILE_BYTES)
+                .unwrap_or(false)
+            {
+                rules.warnings.push(format!(
+                    "ignore file {} is larger than {} bytes; it was not read",
+                    path.display(),
+                    MAX_LOCAL_TEXT_FILE_BYTES
+                ));
+                rules.files.push(path);
+                continue;
+            }
             match fs::read_to_string(&path) {
                 Ok(text) => rules.parse(&text, &path),
                 Err(error) => rules.warnings.push(format!(
@@ -387,6 +430,23 @@ impl IgnoreRules {
     fn parse(&mut self, text: &str, source: &Path) {
         let base = source.parent().unwrap_or(&self.root).to_path_buf();
         for (index, raw) in text.lines().enumerate() {
+            if raw.len() > MAX_LOCAL_TEXT_LINE_BYTES {
+                self.warnings.push(format!(
+                    "{}:{}: ignore line is longer than {} bytes; it was skipped",
+                    source.display(),
+                    index + 1,
+                    MAX_LOCAL_TEXT_LINE_BYTES
+                ));
+                continue;
+            }
+            if self.rules.len() >= MAX_IGNORE_RULES {
+                self.warnings.push(format!(
+                    "{}: ignore rules stop at {}; later lines were not read",
+                    source.display(),
+                    MAX_IGNORE_RULES
+                ));
+                break;
+            }
             let raw = raw.trim_end_matches('\r');
             if raw.is_empty() {
                 continue;
@@ -415,6 +475,15 @@ impl IgnoreRules {
             let dir_only = pattern.ends_with('/');
             let pattern = pattern.trim_end_matches('/');
             if pattern.is_empty() {
+                continue;
+            }
+            if pattern.len() > MAX_IGNORE_PATTERN_BYTES {
+                self.warnings.push(format!(
+                    "{}:{}: ignore pattern is longer than {} bytes; it was skipped",
+                    source.display(),
+                    index + 1,
+                    MAX_IGNORE_PATTERN_BYTES
+                ));
                 continue;
             }
             self.rules.push(IgnoreRule {
@@ -559,6 +628,9 @@ fn ancestor_paths(relative: &str) -> Vec<String> {
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.len() > MAX_IGNORE_PATTERN_BYTES || text.len() > MAX_MATCH_TEXT_BYTES {
+        return false;
+    }
     let mut tokens = Vec::new();
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -966,6 +1038,45 @@ mod tests {
             .expand("show", &["only-one".to_string()])
             .unwrap_err();
         assert!(error.contains("$2"), "{error}");
+    }
+
+    #[test]
+    fn aliases_are_not_loaded_from_the_working_directory() {
+        let dir = TempDir::new("alias-cwd");
+        let local = dir.write(".p4aliases", "pwn = set P4PORT=evil:1666\n");
+        let table = AliasTable::load(&BTreeMap::new(), dir.path());
+        assert_ne!(table.path(), Some(local.as_path()));
+        assert!(!table.entries().any(|(name, _)| name == "pwn"));
+    }
+
+    #[test]
+    fn ignore_files_bound_lines_patterns_and_rule_count() {
+        let dir = TempDir::new("ignore-bounds");
+        let long_line = format!("{}\n*.tmp\n", "a".repeat(MAX_LOCAL_TEXT_LINE_BYTES + 1));
+        let source = dir.write(".p4ignore", &long_line);
+        let rules = IgnoreRules::load(&BTreeMap::new(), dir.path());
+        assert_eq!(rules.rules().len(), 1);
+        assert!(
+            rules.warnings().iter().any(|text| text.contains("longer than")),
+            "{:?}",
+            rules.warnings()
+        );
+        assert_eq!(rules.rules()[0].source(), source);
+        assert!(rules.is_ignored(Path::new("notes.tmp")));
+
+        let many: String = (0..MAX_IGNORE_RULES + 8)
+            .map(|index| format!("*.{index}\n"))
+            .collect();
+        dir.write(".fccignore", &many);
+        let rules = IgnoreRules::load(&BTreeMap::new(), dir.path());
+        assert!(rules.rules().len() <= MAX_IGNORE_RULES * 2);
+        assert!(
+            rules.warnings().iter().any(|text| text.contains("stop at")),
+            "{:?}",
+            rules.warnings()
+        );
+        assert!(!glob_match(&"*".repeat(MAX_IGNORE_PATTERN_BYTES + 1), "file"));
+        assert!(!glob_match("*", &"a".repeat(MAX_MATCH_TEXT_BYTES + 1)));
     }
 
     #[test]

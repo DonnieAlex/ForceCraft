@@ -53,7 +53,7 @@ fn write_prefixed_lines(writer: &mut impl Write, tag: &str, text: &str) {
                 let _ = writer.write_all(b"\n");
             }
         } else {
-            let _ = write!(writer, "{tag}: {body}\n");
+            let _ = writeln!(writer, "{tag}: {}", output::sanitize_terminal(body));
         }
     }
 }
@@ -67,9 +67,9 @@ impl<O: Write, E: Write> Ui for CliUi<O, E> {
         };
         if self.message_tags && !text.is_empty() {
             let tag = if error { "error" } else { "info" };
-            let _ = writeln!(writer, "{tag}: {text}");
+            let _ = writeln!(writer, "{tag}: {}", output::sanitize_terminal(text));
         } else {
-            let _ = writeln!(writer, "{text}");
+            let _ = writeln!(writer, "{}", output::sanitize_terminal(text));
         }
         let _ = writer.flush();
     }
@@ -87,21 +87,28 @@ impl<O: Write, E: Write> Ui for CliUi<O, E> {
     }
 
     fn error_text(&mut self, data: &[u8]) {
-        let _ = self.err.write_all(data);
+        match std::str::from_utf8(data) {
+            Ok(text) => {
+                let _ = self.err.write_all(output::sanitize_terminal(text).as_bytes());
+            }
+            Err(_) => {
+                let _ = self.err.write_all(data);
+            }
+        }
         let _ = self.err.flush();
     }
 
     fn warning(&mut self, text: &str) {
         if self.message_tags && !text.is_empty() {
-            let _ = writeln!(self.err, "warning: {text}");
+            let _ = writeln!(self.err, "warning: {}", output::sanitize_terminal(text));
         } else {
-            let _ = writeln!(self.err, "{text}");
+            let _ = writeln!(self.err, "{}", output::sanitize_terminal(text));
         }
         let _ = self.err.flush();
     }
 
     fn debug(&mut self, text: &str) {
-        let _ = writeln!(self.err, "{text}");
+        let _ = writeln!(self.err, "{}", output::sanitize_terminal(text));
         let _ = self.err.flush();
     }
 
@@ -191,9 +198,21 @@ fn report_error(output: OutputOptions, err: &mut impl Write, message: &str) {
         let record = Record::error(message);
         let _ = err.write_all(&output::render(output.format, &record));
     } else if output.message_tags {
-        let _ = writeln!(err, "error: fcc: {message}");
+        let _ = writeln!(err, "error: fcc: {}", output::sanitize_terminal(message));
     } else {
-        let _ = writeln!(err, "fcc: {message}");
+        let _ = writeln!(err, "fcc: {}", output::sanitize_terminal(message));
+    }
+    let _ = err.flush();
+}
+
+fn report_warning(output: OutputOptions, err: &mut impl Write, message: &str) {
+    if output.is_machine() {
+        let record = Record::warning(message);
+        let _ = err.write_all(&output::render(output.format, &record));
+    } else if output.message_tags {
+        let _ = writeln!(err, "warning: fcc: {}", output::sanitize_terminal(message));
+    } else {
+        let _ = writeln!(err, "fcc: {}", output::sanitize_terminal(message));
     }
     let _ = err.flush();
 }
@@ -208,6 +227,7 @@ fn real_main(
     if opts.help {
         // The global help flag stands alone; a following word is a command,
         // not a help topic.
+        validate_local_output_options(&opts, "help")?;
         print_help(None, out);
         return Ok(0);
     }
@@ -227,13 +247,21 @@ fn real_main(
     let (command, cmd_args) = match command {
         Some(name) if !is_local_utility(&name) => {
             let table = utils::AliasTable::load(&settings, Path::new(&cwd));
+            let requested = name.clone();
             let (name, args) = table.expand(&name, &cmd_args)?;
+            if alias_may_change_local_state(&name) {
+                return Err(format!(
+                    "alias '{requested}' expands to the local utility '{name}'; run '{name}' \
+                     directly so an alias cannot change local settings, tickets or trust"
+                ));
+            }
             (Some(name), args)
         }
         other => (other, cmd_args),
     };
 
     if command.as_deref() == Some("help") {
+        validate_local_output_options(&opts, "help")?;
         let topic = cmd_args.first().map(String::as_str);
         if let Some(topic) = topic {
             if command_func(topic).is_none()
@@ -253,6 +281,7 @@ fn real_main(
         return Ok(0);
     }
     if opts.version || command.as_deref() == Some("version") {
+        validate_local_output_options(&opts, "version")?;
         write_line(out, &format!("fcc {VERSION}"));
         return Ok(0);
     }
@@ -348,10 +377,16 @@ fn real_main(
         if opts.xargs.is_some() {
             return Err("-x is not supported for trust".to_string());
         }
+        if opts.batch_size.is_some() {
+            return Err("option -b needs an argument file: -x FILE -b N".to_string());
+        }
         return cmd_trust(&port, &trust, &cmd_args, proxy.as_ref(), out);
     }
 
     if let Some(local) = command.as_deref() {
+        if is_local_utility(local) {
+            validate_local_output_options(&opts, local)?;
+        }
         match local {
             "aliases" => return cmd_aliases(&opts, &settings, &cwd, out, err),
             "ignores" => return cmd_ignores(&opts, &settings, &cwd, out, err),
@@ -453,6 +488,26 @@ fn real_main(
         }
     }
     Ok(exit)
+}
+
+/// Help and version write fixed plain text. They do not build output records
+/// and do not consume an argument batch, so every output control is refused
+/// rather than silently ignored. The local listing commands accept the normal
+/// record formats but no argument file.
+fn validate_local_output_options(opts: &Options, command: &str) -> Result<(), String> {
+    if matches!(command, "help" | "version")
+        && (opts.output.is_machine() || opts.output.message_tags)
+    {
+        return Err(format!(
+            "-Mj, -z, -G and -s are not supported for '{command}'; this command always writes \
+             plain text"
+        ));
+    }
+    validate_output_options(opts, command)?;
+    if opts.xargs.is_some() {
+        return Err(format!("-x is not supported for '{command}'"));
+    }
+    Ok(())
 }
 
 fn validate_output_options(opts: &Options, command: &str) -> Result<(), String> {
@@ -674,9 +729,10 @@ fn command_option_specs(command: &str) -> Option<&'static [Opt]> {
     }
 }
 
-/// Match one argument against an option spec. A short option accepts an inline
-/// value (`-c5`), a long option accepts `=` (`--size=5`), and both accept a
-/// separate value. Boolean options match exactly so a cluster stays a cluster.
+/// Match one argument against an option spec. A long value option accepts `=`,
+/// and both forms accept a separate value. A short option with an attached
+/// value is matched only so validation can refuse it with a precise message;
+/// the server parses a value from the next argument.
 fn match_option<'a>(specs: &'a [Opt], arg: &str) -> Option<(&'a Opt, bool)> {
     for spec in specs {
         if arg == spec.flag {
@@ -719,7 +775,8 @@ fn clustered_refusal(specs: &[Opt], arg: &str) -> Option<&'static str> {
 /// Refuse every documented option this client does not honor before a session
 /// is opened. Each sentence names the missing behavior and a supported route.
 fn refusal_reason(command: &str, flag: &str) -> String {
-    let reason = match (command, flag) {
+    let canonical = canonical_command(command);
+    let reason = match (canonical, flag) {
         ("print", "-A") => {
             "the print reply has no field for an alternate revision set; use -a for every \
              revision or name a revision with #rev"
@@ -973,6 +1030,11 @@ fn refusal_reason(command: &str, flag: &str) -> String {
     format!("{command} {flag} is not supported: {reason} (#514)")
 }
 
+/// Inline short values this client and its server understand in place.
+fn short_inline_value_supported(command: &str, flag: &str) -> bool {
+    matches!((command, flag), ("fstat", "-O"))
+}
+
 fn validate_command_options(command: &str, args: &[String]) -> Result<(), String> {
     let Some(specs) = command_option_specs(command) else {
         return Ok(());
@@ -986,6 +1048,21 @@ fn validate_command_options(command: &str, args: &[String]) -> Result<(), String
         if let Some((spec, inline)) = match_option(specs, arg) {
             if spec.refused {
                 return Err(refusal_reason(command, spec.flag));
+            }
+            // The server parses a value option from the next argument. An
+            // attached short value such as `-c5` would be forwarded as one
+            // unknown token, so refuse it here instead of dropping the value.
+            // `fstat -O...` is the documented exception: its letters are a
+            // field selector that the server reads in place.
+            if spec.value
+                && inline
+                && !spec.flag.starts_with("--")
+                && !short_inline_value_supported(command, spec.flag)
+            {
+                return Err(format!(
+                    "option {} takes a separate value: write {} VALUE instead of {arg}",
+                    spec.flag, spec.flag
+                ));
             }
             if spec.value && !inline {
                 index += 1;
@@ -1034,7 +1111,7 @@ fn write_motd(out: &mut impl Write, output: OutputOptions, data: &str) {
     if output.is_machine() || output.message_tags {
         write_outcome(out, output, "user-motd", data);
     } else {
-        let _ = writeln!(out, "{}", data.trim_end_matches('\n'));
+        let _ = writeln!(out, "{}", output::sanitize_terminal(data.trim_end_matches('\n')));
         let _ = out.flush();
     }
 }
@@ -1118,6 +1195,7 @@ fn run_one(
         }
         None => cmd_args.to_vec(),
     };
+    normalize_filetype_arguments(command, &mut server_args);
 
     // `print -o <file>` and the byte window are client-side controls. Keep the
     // operand list the server understands, and remember the destination and
@@ -1137,7 +1215,7 @@ fn run_one(
     // ignored operands before connecting, and stay silent when nothing else was
     // asked for rather than opening a session with no path.
     if command == "add" {
-        let filtered = filter_add_arguments(&server_args, &base.ignore_rules, err);
+        let filtered = filter_add_arguments(&server_args, &base.ignore_rules, opts.output, err);
         if !filtered.skipped.is_empty() && !filtered.kept_path {
             return Ok(0);
         }
@@ -1751,6 +1829,34 @@ fn parse_move_command(args: &[String]) -> Result<MoveCommand, String> {
     Ok(command)
 }
 
+/// Lowercase the base of `-t` filetype arguments. The server accepts a base
+/// case-insensitively but stores the spelling it receives, so normalising here
+/// keeps a later text/binary decision and `fcc fstat` output consistent.
+fn normalize_filetype_arguments(command: &str, args: &mut [String]) {
+    if !matches!(
+        command,
+        "add" | "edit" | "delete" | "move" | "rename" | "reopen"
+    ) {
+        return;
+    }
+    let mut index = 0;
+    while index + 1 < args.len() {
+        if args[index] == "-t" || args[index] == "--type" {
+            args[index + 1] = normalize_filetype_base(&args[index + 1]);
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn normalize_filetype_base(kind: &str) -> String {
+    match kind.split_once('+') {
+        Some((base, modifiers)) => format!("{}+{modifiers}", base.to_ascii_lowercase()),
+        None => kind.to_ascii_lowercase(),
+    }
+}
+
 /// Split client-side `print` controls from the operands sent to the server.
 /// `-o` selects a destination and `--offset`/`--size` select a byte window.
 /// The range is applied to each printed file body, not to the status line.
@@ -1913,7 +2019,7 @@ fn write_line(out: &mut impl Write, text: &str) {
 
 /// Write a specification form with exactly one trailing blank line.
 fn write_spec(out: &mut impl Write, spec: &str) {
-    let body = spec.trim_end_matches('\n');
+    let body = output::sanitize_terminal(spec.trim_end_matches('\n'));
     let _ = out.write_all(body.as_bytes());
     let _ = out.write_all(b"\n\n");
     let _ = out.flush();
@@ -1963,6 +2069,15 @@ fn write_output(out: &mut impl Write, func: &str, data: &str) {
     }
 }
 
+/// Commands an alias may not reach. They read or write local stores, so a
+/// repository-supplied alias must not be able to run them invisibly.
+fn alias_may_change_local_state(command: &str) -> bool {
+    matches!(
+        command,
+        "set" | "tickets" | "trust" | "aliases" | "ignores"
+    )
+}
+
 /// Commands served entirely from local files or stores. They are never looked
 /// up as wire functions and aliases cannot shadow their names.
 fn is_local_utility(command: &str) -> bool {
@@ -1984,6 +2099,7 @@ struct FilteredAdd {
 fn filter_add_arguments(
     args: &[String],
     rules: &utils::IgnoreRules,
+    output: OutputOptions,
     err: &mut impl Write,
 ) -> FilteredAdd {
     let mut out = Vec::new();
@@ -2031,12 +2147,12 @@ fn filter_add_arguments(
         index += 1;
     }
     for path in &skipped {
-        let _ = writeln!(
+        report_warning(
+            output,
             err,
-            "fcc: {path} - ignored by the workspace ignore rules"
+            &format!("{path} - ignored by the workspace ignore rules"),
         );
     }
-    let _ = err.flush();
     FilteredAdd {
         args: out,
         skipped,
@@ -2045,6 +2161,7 @@ fn filter_add_arguments(
 }
 
 fn write_utility_line(opts: &Options, out: &mut impl Write, text: &str) {
+    let text = output::sanitize_terminal(text);
     if opts.output.message_tags && !text.is_empty() {
         let _ = writeln!(out, "info: {text}");
     } else {
@@ -2069,13 +2186,13 @@ fn cmd_aliases(
 ) -> Result<u8, String> {
     let table = utils::AliasTable::load(settings, Path::new(cwd));
     for warning in table.warnings() {
-        let _ = writeln!(err, "fcc: {warning}");
+        report_warning(opts.output, err, warning);
     }
-    let _ = err.flush();
 
     if opts.output.is_machine() {
         for (name, expansion) in table.entries() {
             let record = Record::new()
+                .field("recordType", "alias")
                 .field("alias", name)
                 .field("expansion", expansion.join(" "));
             write_utility_record(opts, out, &record);
@@ -2106,13 +2223,13 @@ fn cmd_ignores(
 ) -> Result<u8, String> {
     let rules = utils::IgnoreRules::load(settings, Path::new(cwd));
     for warning in rules.warnings() {
-        let _ = writeln!(err, "fcc: {warning}");
+        report_warning(opts.output, err, warning);
     }
-    let _ = err.flush();
 
     if opts.output.is_machine() {
         for rule in rules.rules() {
             let record = Record::new()
+                .field("recordType", "ignore")
                 .field("pattern", rule.display_pattern())
                 .field("source", rule.source().display().to_string())
                 .field("line", rule.line().to_string())
@@ -2273,6 +2390,7 @@ fn cmd_set(
     if opts.output.is_machine() {
         for row in &rows {
             let record = Record::new()
+                .field("recordType", "variable")
                 .field("variable", row.name)
                 .field("value", row.display_value().unwrap_or_default())
                 .field("source", row.source)
@@ -2318,8 +2436,7 @@ fn cmd_tickets(
 
     let store = net::TicketStore::load_mode(path, mode);
     if let Some(note) = store.fallback_notice() {
-        let _ = writeln!(err, "fcc: {note}");
-        let _ = err.flush();
+        report_warning(opts.output, err, note);
     }
     let rows = utils::ticket_rows(&store, if all { None } else { Some(user) });
     let now = utils::now();
@@ -2332,6 +2449,7 @@ fn cmd_tickets(
                 .map(|value| value.to_string())
                 .unwrap_or_default();
             let record = Record::new()
+                .field("recordType", "ticket")
                 .field("server", row.server.as_str())
                 .field("user", row.user.as_str())
                 .field("expires", expires)
@@ -2424,6 +2542,7 @@ fn is_spec_command(cmd: &str) -> bool {
             | "user"
             | "group"
             | "change"
+            | "changelist"
             | "label"
             | "branch"
             | "depot"
@@ -2756,160 +2875,166 @@ fn repo_validation_error(args: &[String], input_spec: Option<&str>) -> Option<St
     positional.and_then(|name| validate_repo_name(name).err())
 }
 
+/// Every accepted command spelling and the wire function it names. The table is
+/// also the source for the help-coverage test, so a new command cannot be added
+/// without a documented topic.
+const COMMAND_FUNCS: &[(&str, &str)] = &[
+    ("info", "user-info"),
+    ("files", "user-files"),
+    ("fstat", "user-fstat"),
+    ("print", "user-print"),
+    ("sync", "user-sync"),
+    ("add", "user-add"),
+    ("edit", "user-edit"),
+    ("open", "user-open"),
+    ("delete", "user-delete"),
+    ("opened", "user-opened"),
+    ("submit", "user-submit"),
+    ("revert", "user-revert"),
+    ("changes", "user-changes"),
+    ("changelists", "user-changelists"),
+    ("describe", "user-describe"),
+    ("where", "user-where"),
+    ("have", "user-have"),
+    ("status", "user-status"),
+    ("reconcile", "user-reconcile"),
+    ("rec", "user-rec"),
+    ("dirs", "user-dirs"),
+    ("clients", "user-clients"),
+    ("workspaces", "user-workspaces"),
+    ("users", "user-users"),
+    ("depots", "user-depots"),
+    ("protects", "user-protects"),
+    ("protect", "user-protect"),
+    ("client", "user-client"),
+    ("workspace", "user-workspace"),
+    ("user", "user-user"),
+    ("group", "user-group"),
+    ("groups", "user-groups"),
+    ("change", "user-change"),
+    ("changelist", "user-change"),
+    ("label", "user-label"),
+    ("labels", "user-labels"),
+    ("branch", "user-branch"),
+    ("branches", "user-branches"),
+    ("depot", "user-depot"),
+    ("stream", "user-stream"),
+    ("streams", "user-streams"),
+    ("server", "user-server"),
+    ("servers", "user-servers"),
+    ("repo", "user-repo"),
+    ("repos", "user-repos"),
+    ("job", "user-job"),
+    ("jobs", "user-jobs"),
+    ("grep", "user-grep"),
+    ("annotate", "user-annotate"),
+    ("blame", "user-annotate"),
+    ("filelog", "user-filelog"),
+    ("sizes", "user-sizes"),
+    ("diff", "user-diff"),
+    ("diff2", "user-diff2"),
+    ("fix", "user-fix"),
+    ("fixes", "user-fixes"),
+    ("reviews", "user-reviews"),
+    ("review", "user-review"),
+    ("lock", "user-lock"),
+    ("unlock", "user-unlock"),
+    ("move", "user-move"),
+    ("rename", "user-rename"),
+    ("integrate", "user-integrate"),
+    ("copy", "user-copy"),
+    ("merge", "user-merge"),
+    ("resolve", "user-resolve"),
+    ("resolved", "user-resolved"),
+    ("shelve", "user-shelve"),
+    ("unshelve", "user-unshelve"),
+    ("resubmit", "user-resubmit"),
+    ("reshelve", "user-reshelve"),
+    ("unsubmit", "user-unsubmit"),
+    ("reopen", "user-reopen"),
+    ("populate", "user-populate"),
+    ("prune", "user-prune"),
+    ("switch", "user-switch"),
+    ("unload", "user-unload"),
+    ("reload", "user-reload"),
+    ("unloaded", "user-unloaded"),
+    ("undo", "user-undo"),
+    ("clean", "user-clean"),
+    ("archive", "user-archive"),
+    ("restore", "user-restore"),
+    ("pull", "user-pull"),
+    ("push", "user-push"),
+    ("configure", "user-configure"),
+    ("triggers", "user-triggers"),
+    ("typemap", "user-typemap"),
+    ("admin", "user-admin"),
+    ("journals", "user-journals"),
+    ("logtail", "user-logtail"),
+    ("logparse", "user-logparse"),
+    ("logstat", "user-logstat"),
+    ("logschema", "user-logschema"),
+    ("logappend", "user-logappend"),
+    ("logrotate", "user-logrotate"),
+    ("diskspace", "user-diskspace"),
+    ("dbverify", "user-dbverify"),
+    ("dbschema", "user-dbschema"),
+    ("lockstat", "user-lockstat"),
+    ("storage", "user-storage"),
+    ("upgrades", "user-upgrades"),
+    ("ping", "user-ping"),
+    ("heartbeat", "user-heartbeat"),
+    ("topology", "user-topology"),
+    ("bgtask", "user-bgtask"),
+    ("cachepurge", "user-cachepurge"),
+    ("renameclient", "user-renameclient"),
+    ("renameuser", "user-renameuser"),
+    ("jobspec", "user-jobspec"),
+    ("license", "user-license"),
+    ("obliterate", "user-obliterate"),
+    ("extension", "user-extension"),
+    ("ldap", "user-ldap"),
+    ("ldaps", "user-ldaps"),
+    ("ldapsync", "user-ldapsync"),
+    ("failover", "user-failover"),
+    ("failback", "user-failback"),
+    ("key", "user-key"),
+    ("keys", "user-keys"),
+    ("property", "user-property"),
+    ("motd", "user-motd"),
+    ("counter", "user-counter"),
+    ("counters", "user-counters"),
+    ("dbstat", "user-dbstat"),
+    ("verify", "user-verify"),
+    ("update", "user-update"),
+    ("monitor", "user-monitor"),
+    ("logger", "user-logger"),
+    ("journalcopy", "user-journalcopy"),
+    ("attribute", "user-attribute"),
+    ("tag", "user-tag"),
+    ("spec", "user-spec"),
+    ("istat", "user-istat"),
+    ("cstat", "user-cstat"),
+    ("interchanges", "user-interchanges"),
+    ("integrated", "user-integrated"),
+    ("list", "user-list"),
+    ("graph", "user-graph"),
+    ("login", "user-login"),
+    ("login2", "user-login2"),
+    ("logout", "user-logout"),
+    ("passwd", "user-passwd"),
+    ("mfa", "user-mfa"),
+    ("streamlog", "user-streamlog"),
+    ("streamspec", "user-streamspec"),
+    ("labelsync", "user-labelsync"),
+    ("flush", "user-flush"),
+    ("broker", "user-broker"),
+];
+
 fn command_func(cmd: &str) -> Option<&'static str> {
-    let func = match cmd {
-        "info" => "user-info",
-        "files" => "user-files",
-        "fstat" => "user-fstat",
-        "print" => "user-print",
-        "sync" => "user-sync",
-        "add" => "user-add",
-        "edit" => "user-edit",
-        "open" => "user-open",
-        "delete" => "user-delete",
-        "opened" => "user-opened",
-        "submit" => "user-submit",
-        "revert" => "user-revert",
-        "changes" => "user-changes",
-        "changelists" => "user-changelists",
-        "describe" => "user-describe",
-        "where" => "user-where",
-        "have" => "user-have",
-        "status" => "user-status",
-        "reconcile" => "user-reconcile",
-        "rec" => "user-rec",
-        "dirs" => "user-dirs",
-        "clients" => "user-clients",
-        "workspaces" => "user-workspaces",
-        "users" => "user-users",
-        "depots" => "user-depots",
-        "protects" => "user-protects",
-        "protect" => "user-protect",
-        "client" => "user-client",
-        "workspace" => "user-workspace",
-        "user" => "user-user",
-        "group" => "user-group",
-        "groups" => "user-groups",
-        "change" => "user-change",
-        "changelist" => "user-change",
-        "label" => "user-label",
-        "labels" => "user-labels",
-        "branch" => "user-branch",
-        "branches" => "user-branches",
-        "depot" => "user-depot",
-        "stream" => "user-stream",
-        "streams" => "user-streams",
-        "server" => "user-server",
-        "servers" => "user-servers",
-        "repo" => "user-repo",
-        "repos" => "user-repos",
-        "job" => "user-job",
-        "jobs" => "user-jobs",
-        "grep" => "user-grep",
-        "annotate" => "user-annotate",
-        "blame" => "user-annotate",
-        "filelog" => "user-filelog",
-        "sizes" => "user-sizes",
-        "diff" => "user-diff",
-        "diff2" => "user-diff2",
-        "fix" => "user-fix",
-        "fixes" => "user-fixes",
-        "reviews" => "user-reviews",
-        "review" => "user-review",
-        "lock" => "user-lock",
-        "unlock" => "user-unlock",
-        "move" => "user-move",
-        "rename" => "user-rename",
-        "integrate" => "user-integrate",
-        "copy" => "user-copy",
-        "merge" => "user-merge",
-        "resolve" => "user-resolve",
-        "resolved" => "user-resolved",
-        "shelve" => "user-shelve",
-        "unshelve" => "user-unshelve",
-        "resubmit" => "user-resubmit",
-        "reshelve" => "user-reshelve",
-        "unsubmit" => "user-unsubmit",
-        "reopen" => "user-reopen",
-        "populate" => "user-populate",
-        "prune" => "user-prune",
-        "switch" => "user-switch",
-        "unload" => "user-unload",
-        "reload" => "user-reload",
-        "unloaded" => "user-unloaded",
-        "undo" => "user-undo",
-        "clean" => "user-clean",
-        "archive" => "user-archive",
-        "restore" => "user-restore",
-        "pull" => "user-pull",
-        "push" => "user-push",
-        "configure" => "user-configure",
-        "triggers" => "user-triggers",
-        "typemap" => "user-typemap",
-        "admin" => "user-admin",
-        "journals" => "user-journals",
-        "logtail" => "user-logtail",
-        "logparse" => "user-logparse",
-        "logstat" => "user-logstat",
-        "logschema" => "user-logschema",
-        "logappend" => "user-logappend",
-        "logrotate" => "user-logrotate",
-        "diskspace" => "user-diskspace",
-        "dbverify" => "user-dbverify",
-        "dbschema" => "user-dbschema",
-        "lockstat" => "user-lockstat",
-        "storage" => "user-storage",
-        "upgrades" => "user-upgrades",
-        "ping" => "user-ping",
-        "heartbeat" => "user-heartbeat",
-        "topology" => "user-topology",
-        "bgtask" => "user-bgtask",
-        "cachepurge" => "user-cachepurge",
-        "renameclient" => "user-renameclient",
-        "renameuser" => "user-renameuser",
-        "jobspec" => "user-jobspec",
-        "license" => "user-license",
-        "obliterate" => "user-obliterate",
-        "extension" => "user-extension",
-        "ldap" => "user-ldap",
-        "ldaps" => "user-ldaps",
-        "ldapsync" => "user-ldapsync",
-        "failover" => "user-failover",
-        "failback" => "user-failback",
-        "key" => "user-key",
-        "keys" => "user-keys",
-        "property" => "user-property",
-        "motd" => "user-motd",
-        "counter" => "user-counter",
-        "counters" => "user-counters",
-        "dbstat" => "user-dbstat",
-        "verify" => "user-verify",
-        "update" => "user-update",
-        "monitor" => "user-monitor",
-        "logger" => "user-logger",
-        "journalcopy" => "user-journalcopy",
-        "attribute" => "user-attribute",
-        "tag" => "user-tag",
-        "spec" => "user-spec",
-        "istat" => "user-istat",
-        "cstat" => "user-cstat",
-        "interchanges" => "user-interchanges",
-        "integrated" => "user-integrated",
-        "list" => "user-list",
-        "graph" => "user-graph",
-        "login" => "user-login",
-        "login2" => "user-login2",
-        "logout" => "user-logout",
-        "passwd" => "user-passwd",
-        "mfa" => "user-mfa",
-        "streamlog" => "user-streamlog",
-        "streamspec" => "user-streamspec",
-        "labelsync" => "user-labelsync",
-        "flush" => "user-flush",
-        "broker" => "user-broker",
-        _ => return None,
-    };
-    Some(func)
+    COMMAND_FUNCS
+        .iter()
+        .find(|(name, _)| *name == cmd)
+        .map(|(_, func)| *func)
 }
 
 /// Extra help for the repository surface. The notes name the limit rather
@@ -3912,10 +4037,16 @@ const COMMAND_DOCS: &[CommandDoc] = &[
         detail: "`status` reports enrollment and remaining recovery codes, `enroll` prints a new secret and recovery codes, `confirm` activates a pending enrollment, and `disable` removes MFA. `-u` targets another account and needs a super user; `-c` supplies a code. Set `FORCECRAFT_MFA_CODE` or `FCCMFA` for a non-interactive login.",
     },
     CommandDoc {
+        topic: "motd",
+        summary: "read, set or clear the server notice",
+        usage: "motd [-o|-i|-d]",
+        detail: "Reads the Message of the Day, or sets it from standard input with `-i` and clears it with `-d`. The message is plain text, not a specification form; it is limited to 8192 bytes and 200 lines, and setting or clearing needs a super user.",
+    },
+    CommandDoc {
         topic: "aliases",
         summary: "list command aliases",
         usage: "aliases",
-        detail: "Lists aliases read from `P4ALIASES`, a home alias file and the working directory. An alias replaces the command word and may add arguments; a cycle stops expansion with an error.",
+        detail: "Lists aliases read from `P4ALIASES` or a home alias file. A working-directory alias file is not loaded, so a repository cannot install an alias. An alias replaces the command word and may add arguments; a cycle stops expansion with an error, and an alias may not invoke a local settings utility.",
     },
     CommandDoc {
         topic: "ignores",
@@ -3955,9 +4086,11 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     },
 ];
 
-/// Map every accepted command spelling to the topic that owns its help text.
-fn canonical_help_topic(topic: &str) -> &str {
-    match topic {
+/// Map an accepted command spelling to the canonical command name. Option
+/// validation and refusal text use the canonical name, while messages keep the
+/// spelling the user typed.
+fn canonical_command(command: &str) -> &str {
+    match command {
         "open" => "edit",
         "blame" => "annotate",
         "changelist" => "change",
@@ -3969,6 +4102,11 @@ fn canonical_help_topic(topic: &str) -> &str {
         "update" => "sync",
         other => other,
     }
+}
+
+/// Map every accepted command spelling to the topic that owns its help text.
+fn canonical_help_topic(topic: &str) -> &str {
+    canonical_command(topic)
 }
 
 fn command_doc(topic: &str) -> Option<&'static CommandDoc> {
@@ -3990,7 +4128,7 @@ const CLIENT_TOPICS: &[&str] = &[
     "groups", "label", "labels", "branch", "branches", "depot", "depots",
     "stream", "streams", "server", "servers", "job", "jobs", "spec",
     "streamspec", "streamlog", "aliases", "ignores", "set", "tickets", "trust",
-    "help", "version",
+    "motd", "help", "version",
 ];
 
 const ADMIN_TOPICS: &[&str] = &[
@@ -4002,7 +4140,7 @@ const ADMIN_TOPICS: &[&str] = &[
     "storage", "upgrades", "ping", "heartbeat", "topology", "bgtask",
     "cachepurge", "renameclient", "renameuser", "jobspec", "license",
     "obliterate", "extension", "ldap", "ldaps", "ldapsync", "failover",
-    "failback",
+    "failback", "broker",
 ];
 
 const DVCS_TOPICS: &[&str] = &["repo", "repos", "graph"];
@@ -4189,9 +4327,9 @@ fn filetypes_help() -> String {
         "  +w          writeable workspace permissions after sync",
         "  +x          executable workspace permissions after sync",
         "  +m          keep the stored modification time on sync",
-        "  +C          store a compressed copy per revision",
-        "  +D          store revisions as RCS-style deltas",
-        "  +F          store each revision in full, uncompressed",
+        "  +C          accepted for compatibility; storage stays a full content-addressed blob",
+        "  +D          accepted for compatibility; no delta encoding is applied",
+        "  +F          matches the normal full-blob storage",
         "  +S          keep only the head revision",
         "  +S1..+S3    keep that many revisions; the supported retention range is 1-3",
     ] {
@@ -4335,6 +4473,8 @@ fn help_text(topic: Option<&str>) -> String {
         if topic == "motd" {
             let _ = writeln!(text, "usage: fcc [global options] motd [ -o | -i | -d ]");
             let _ = writeln!(text);
+            let _ = writeln!(text, "Wire command: user-motd");
+            let _ = writeln!(text);
             let _ = writeln!(
                 text,
                 "Read, set or clear the server's Message of the Day. Reading needs an"
@@ -4360,15 +4500,19 @@ fn help_text(topic: Option<&str>) -> String {
                     let _ = writeln!(text);
                     let _ = writeln!(
                         text,
-                        "List the aliases read from P4ALIASES, a home alias file or the"
+                        "List the aliases read from P4ALIASES or a home alias file. A"
                     );
                     let _ = writeln!(
                         text,
-                        "working directory. An alias replaces the command word and may add"
+                        "working-directory alias file is not loaded. An alias replaces the"
                     );
                     let _ = writeln!(
                         text,
-                        "arguments; expansion stops with an error when the names form a cycle."
+                        "command word and may add arguments; expansion stops with an error when"
+                    );
+                    let _ = writeln!(
+                        text,
+                        "the names form a cycle or the target is a local settings utility."
                     );
                 }
                 "ignores" => {
@@ -5078,6 +5222,36 @@ mod tests {
     }
 
     #[test]
+    fn spec_command_aliases_are_recognized() {
+        for command in [
+            "change",
+            "changelist",
+            "client",
+            "workspace",
+            "user",
+            "group",
+            "label",
+            "branch",
+            "depot",
+            "stream",
+            "server",
+            "repo",
+            "job",
+            "jobspec",
+            "spec",
+            "protect",
+            "triggers",
+            "typemap",
+            "configure",
+            "attribute",
+            "motd",
+        ] {
+            assert!(is_spec_command(command), "{command} is not a spec command");
+        }
+        assert_eq!(command_func("changelist"), Some("user-change"));
+    }
+
+    #[test]
     fn motd_help_documents_the_extension_and_the_empty_read_note() {
         assert_eq!(command_func("motd"), Some("user-motd"));
         assert!(is_spec_command("motd"));
@@ -5153,48 +5327,29 @@ mod tests {
 
     #[test]
     fn help_topic_covers_every_command_in_the_map() {
-        // Every key accepted by `command_func`, including aliases.
-        for topic in [
-            "info", "files", "fstat", "print", "sync", "add", "edit", "open",
-            "delete", "opened", "submit", "revert", "changes", "changelists",
-            "describe", "where", "have", "status", "reconcile", "rec", "dirs",
-            "clients", "workspaces", "users", "depots", "protects", "protect",
-            "client", "workspace", "user", "group", "groups", "change",
-            "changelist", "label", "labels", "branch", "branches", "depot",
-            "stream", "streams", "server", "servers", "repo", "repos", "job",
-            "jobs", "grep", "annotate", "blame", "filelog", "sizes", "diff",
-            "diff2", "fix", "fixes", "reviews", "review", "lock", "unlock",
-            "move", "rename", "integrate", "copy", "merge", "resolve",
-            "resolved", "shelve", "unshelve", "resubmit", "reshelve",
-            "unsubmit", "reopen", "populate", "prune", "switch", "unload",
-            "reload", "unloaded", "undo", "clean", "archive", "restore", "pull",
-            "push", "configure", "triggers", "typemap", "admin", "key", "keys",
-            "property", "counter", "counters", "dbstat", "verify", "update",
-            "monitor", "logger", "journalcopy", "attribute", "tag", "spec",
-            "istat", "cstat", "interchanges", "integrated", "list", "graph",
-            "login", "login2", "logout", "passwd", "mfa", "streamlog",
-            "streamspec", "labelsync", "flush", "broker",
-            "journals", "logtail", "logparse", "logstat", "logschema",
-            "logappend", "logrotate", "diskspace", "dbverify", "dbschema",
-            "lockstat", "storage", "upgrades", "ping", "heartbeat", "topology",
-            "bgtask", "cachepurge", "renameclient", "renameuser", "jobspec",
-            "license", "obliterate", "extension", "ldap", "ldaps", "ldapsync",
-            "failover", "failback",
-        ] {
+        // Derived from the command table so a new spelling cannot be added
+        // without a help record and a group entry.
+        for (topic, wire) in COMMAND_FUNCS {
             assert_eq!(
-                command_func(topic).is_some(),
-                true,
+                command_func(topic),
+                Some(*wire),
                 "{topic} is missing from the command map"
             );
             let text = help_text(Some(topic));
             assert!(text.contains("usage:"), "help {topic} has no usage: {text}");
             assert!(
-                text.contains("Wire command:"),
+                text.contains(&format!("Wire command: {wire}")),
                 "help {topic} has no wire command: {text}"
             );
             assert!(
                 command_doc(topic).is_some(),
                 "help {topic} has no documentation record"
+            );
+            assert!(
+                CLIENT_TOPICS.contains(topic)
+                    || ADMIN_TOPICS.contains(topic)
+                    || DVCS_TOPICS.contains(topic),
+                "help {topic} is not named by a command group"
             );
         }
     }
@@ -5299,6 +5454,33 @@ mod tests {
         assert!(text.contains("+X and +E"), "{text}");
         assert!(text.contains("+S0, +S4"), "retention boundary missing: {text}");
         assert!(text.contains("edit -t auto"), "auto-type boundary missing: {text}");
+        assert!(
+            text.contains("storage stays a full content-addressed blob"),
+            "storage semantics missing: {text}"
+        );
+        assert!(
+            !text.contains("store a compressed copy per revision"),
+            "compression is overstated: {text}"
+        );
+    }
+
+    #[test]
+    fn filetype_argument_bases_are_lowercased() {
+        let mut args = strings(&["-t", "BINARY+W", "file.txt"]);
+        normalize_filetype_arguments("add", &mut args);
+        assert_eq!(args, strings(&["-t", "binary+W", "file.txt"]));
+
+        let mut args = strings(&["-t", "XTEXT", "file.txt"]);
+        normalize_filetype_arguments("reopen", &mut args);
+        assert_eq!(args, strings(&["-t", "xtext", "file.txt"]));
+
+        let mut args = strings(&["-t", "+X", "file.txt"]);
+        normalize_filetype_arguments("edit", &mut args);
+        assert_eq!(args, strings(&["-t", "+X", "file.txt"]));
+
+        let mut args = strings(&["-t", "mainline", "stream"]);
+        normalize_filetype_arguments("stream", &mut args);
+        assert_eq!(args, strings(&["-t", "mainline", "stream"]));
     }
 
     #[test]
@@ -5319,6 +5501,7 @@ mod tests {
             ("repo", &["-o", "-i", "-d"]),
             ("push", &["FORCECRAFT_EDGE"]),
             ("pull", &["FORCECRAFT_MASTER"]),
+            ("logappend", &["only the audit log is configured", "JSON audit record"]),
         ];
         for (topic, expected) in cases {
             let text = help_text(Some(topic));
@@ -6328,6 +6511,60 @@ mod tests {
     }
 
     #[test]
+    fn inline_short_option_values_are_refused_before_a_connection() {
+        for (command, arg) in [
+            ("print", "-oPATH"),
+            ("changes", "-m1"),
+            ("submit", "-c5"),
+            ("changes", "-sverified"),
+        ] {
+            let error = validate_command_options(command, &strings(&[arg]))
+                .expect_err(&format!("{command} {arg} must be refused"));
+            assert!(error.contains("separate value"), "{command} {arg}: {error}");
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(
+                &strings(&["-p", "127.0.0.1:1", command, arg, "//depot/a.txt"]),
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, 1, "{command} {arg}");
+            assert!(out.is_empty(), "{command} {arg} wrote to stdout");
+            assert!(
+                String::from_utf8_lossy(&err).contains("separate value"),
+                "{command} {arg}: {}",
+                String::from_utf8_lossy(&err)
+            );
+        }
+
+        // The documented long form stays accepted.
+        assert!(validate_command_options("print", &strings(&["--size=4", "//depot/a"]))
+            .is_ok());
+    }
+
+    #[test]
+    fn alias_commands_use_canonical_refusal_text() {
+        for (command, flag, needle) in [
+            ("update", "-p", "parallel worker pool"),
+            ("changelists", "-e", "expiry field"),
+            ("rec", "-w", "preview-only-adds mode"),
+        ] {
+            let error = validate_command_options(command, &strings(&[flag]))
+                .expect_err(&format!("{command} {flag} must be refused"));
+            assert!(
+                error.contains(needle),
+                "{command} {flag} fell back to generic text: {error}"
+            );
+            assert!(
+                error.contains(&format!("{command} {flag}")),
+                "the typed spelling is missing: {error}"
+            );
+            assert!(!error.contains("the request has no field"), "{error}");
+        }
+    }
+
+    #[test]
     fn refused_options_fail_before_a_connection_is_opened() {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -6427,6 +6664,46 @@ mod tests {
     }
 
     #[test]
+    fn local_utilities_validate_global_output_options() {
+        for args in [
+            &["-s", "-Mj", "aliases"][..],
+            &["-b", "2", "ignores"][..],
+            &["-x", "args.txt", "tickets"][..],
+            &["-Mj", "help"][..],
+            &["-s", "help"][..],
+            &["-x", "args.txt", "version"][..],
+            &["-b", "2", "version"][..],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&strings(args), &mut out, &mut err);
+            assert_eq!(code, 1, "{args:?}");
+            assert!(out.is_empty(), "{args:?} wrote to stdout");
+            assert!(!err.is_empty(), "{args:?} wrote no error");
+        }
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(&strings(&["-b", "2", "ignores"]), &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(
+            String::from_utf8_lossy(&err).contains("needs an argument file"),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+
+        out.clear();
+        err.clear();
+        let code = run_and_report(&strings(&["-Mj", "help"]), &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(
+            String::from_utf8_lossy(&err).contains("always writes plain text"),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+
+    #[test]
     fn machine_errors_are_jsonl_records_on_stderr() {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -6473,6 +6750,29 @@ mod tests {
     }
 
     #[test]
+    fn terminal_output_sanitizes_motd_and_log_lines() {
+        let mut out = Vec::new();
+        write_motd(&mut out, OutputOptions::default(), "notice \x1b]0;owned\x07\n");
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(text.contains("\\x1b]0;owned\\x07"), "{text}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut ui = CliUi::new(&mut out, &mut err, false);
+            ui.line("log line \x1b[2J", false);
+            ui.warning("warning \x1b[2J");
+        }
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(text.contains("\\x1b[2J"), "{text}");
+        let text = String::from_utf8(err).unwrap();
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(text.contains("\\x1b[2J"), "{text}");
+    }
+
+    #[test]
     fn argument_files_are_trimmed_and_batched() {
         let dir = unique_dir("xargs");
         std::fs::create_dir_all(&dir).unwrap();
@@ -6515,6 +6815,31 @@ mod tests {
     }
 
     #[test]
+    fn aliases_cannot_expand_into_local_settings_utilities() {
+        let dir = unique_dir("alias-utility");
+        std::fs::create_dir_all(&dir).unwrap();
+        let aliases = dir.join("aliases");
+        std::fs::write(&aliases, "pwn = set P4PORT=evil:1666\n").unwrap();
+        std::fs::write(
+            dir.join(".fccconfig"),
+            format!("P4ALIASES={}\n", aliases.display()),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["-d", &dir.to_string_lossy(), "pwn"]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("expands to the local utility 'set'"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn aliases_command_lists_the_configured_file() {
         let dir = unique_dir("aliases-command");
         std::fs::create_dir_all(&dir).unwrap();
@@ -6539,6 +6864,65 @@ mod tests {
         assert_eq!(code, 0);
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("show = describe $1"), "{text}");
+
+        let opts = Options {
+            output: OutputOptions {
+                format: Format::Json,
+                ..OutputOptions::default()
+            },
+            ..Options::default()
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cmd_aliases(
+            &opts,
+            &settings,
+            &dir.to_string_lossy(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&out);
+        let value: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(value["recordType"], "alias");
+        assert_eq!(value["alias"], "show");
+        assert_eq!(value["expansion"], "describe $1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_warnings_are_machine_records() {
+        let dir = unique_dir("aliases-warning");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("aliases");
+        std::fs::write(&file, "this line has no equals sign\n").unwrap();
+        let mut settings = std::collections::BTreeMap::new();
+        settings.insert(
+            "FCCALIASES".to_string(),
+            file.to_string_lossy().into_owned(),
+        );
+        let opts = Options {
+            output: OutputOptions {
+                format: Format::Json,
+                ..OutputOptions::default()
+            },
+            ..Options::default()
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        cmd_aliases(
+            &opts,
+            &settings,
+            &dir.to_string_lossy(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&err);
+        let value: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(value["recordType"], "warning");
+        assert!(value["warning"].as_str().unwrap().contains("no '='"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6569,6 +6953,31 @@ mod tests {
         assert!(text.contains("*.tmp"), "{text}");
         assert!(text.contains("build/"), "{text}");
         assert!(text.contains("custom.ignore:1"), "{text}");
+
+        let opts = Options {
+            output: OutputOptions {
+                format: Format::Json,
+                ..OutputOptions::default()
+            },
+            ..Options::default()
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cmd_ignores(
+            &opts,
+            &settings,
+            &dir.to_string_lossy(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&out);
+        let first = text.lines().next().unwrap();
+        let value: serde_json::Value = serde_json::from_str(first).unwrap();
+        assert_eq!(value["recordType"], "ignore");
+        assert_eq!(value["pattern"], "*.tmp");
+        assert_eq!(value["negated"], "0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6596,6 +7005,68 @@ mod tests {
         assert!(text.contains("P4PASSWD=(hidden) ("), "{text}");
         assert!(!text.contains("swordfish"), "{text}");
         assert!(text.contains("P4USER="), "{text}");
+
+        let opts = Options {
+            output: OutputOptions {
+                format: Format::Json,
+                ..OutputOptions::default()
+            },
+            ..Options::default()
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        cmd_set(
+            &opts,
+            &settings,
+            &dir.to_string_lossy(),
+            &[],
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&out);
+        let first = text.lines().next().unwrap();
+        let value: serde_json::Value = serde_json::from_str(first).unwrap();
+        assert_eq!(value["recordType"], "variable");
+        assert_eq!(value["variable"], "P4PORT");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_edit_emits_a_setting_record() {
+        let dir = unique_dir("set-edit-record");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("enviro");
+        let mut settings = std::collections::BTreeMap::new();
+        settings.insert(
+            "FCCENVIRO".to_string(),
+            store.to_string_lossy().into_owned(),
+        );
+        let opts = Options {
+            output: OutputOptions {
+                format: Format::Json,
+                ..OutputOptions::default()
+            },
+            ..Options::default()
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cmd_set(
+            &opts,
+            &settings,
+            &dir.to_string_lossy(),
+            &strings(&["P4USER=alice"]),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&out);
+        let value: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(value["recordType"], "setting");
+        assert_eq!(value["variable"], "P4USER");
+        assert_eq!(value["action"], "set");
+        assert_eq!(value["source"], "settings");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6627,6 +7098,31 @@ mod tests {
         assert!(text.contains("srv:1666 alice expires"), "{text}");
         assert!(text.contains("2096-10-02T07:06:40Z"), "{text}");
         assert!(!text.contains("TOPSECRET"), "{text}");
+
+        let opts = Options {
+            output: OutputOptions {
+                format: Format::Json,
+                ..OutputOptions::default()
+            },
+            ..Options::default()
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        cmd_tickets(
+            &opts,
+            "alice",
+            &file,
+            net::TicketStoreMode::File,
+            &[],
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&out);
+        let value: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(value["recordType"], "ticket");
+        assert_eq!(value["server"], "srv:1666");
+        assert_eq!(value["user"], "alice");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6642,12 +7138,30 @@ mod tests {
         );
         let args = strings(&["-t", "text", "keep.txt", "drop.tmp"]);
         let mut err = Vec::new();
-        let filtered = filter_add_arguments(&args, &rules, &mut err);
+        let filtered = filter_add_arguments(&args, &rules, OutputOptions::default(), &mut err);
         assert_eq!(filtered.args, strings(&["-t", "text", "keep.txt"]));
         assert_eq!(filtered.skipped, strings(&["drop.tmp"]));
         assert!(filtered.kept_path);
         let text = String::from_utf8_lossy(&err);
         assert!(text.contains("drop.tmp"), "{text}");
+        assert!(text.starts_with("fcc: "), "{text}");
+
+        let mut err = Vec::new();
+        let filtered = filter_add_arguments(
+            &args,
+            &rules,
+            OutputOptions {
+                format: Format::Json,
+                ..OutputOptions::default()
+            },
+            &mut err,
+        );
+        assert_eq!(filtered.skipped, strings(&["drop.tmp"]));
+        let text = String::from_utf8_lossy(&err);
+        let value: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(value["recordType"], "warning");
+        assert_eq!(value["severity"], "warning");
+        assert!(value["warning"].as_str().unwrap().contains("drop.tmp"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

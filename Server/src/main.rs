@@ -29309,6 +29309,7 @@ fn validate_filetype(kind: &str) -> Result<String, String> {
         return Err("empty filetype".to_string());
     }
     let (base, modifiers) = filetype_parts(kind);
+    let base = base.to_ascii_lowercase();
     if !base.is_empty()
         && !FILETYPE_BASES
             .iter()
@@ -30440,8 +30441,14 @@ fn validate_typemap_table(table: &str) -> Result<(), String> {
             return Err(format!("line {number}: expected '<filetype> <path pattern>'"));
         }
         let (kind, pattern) = (parts[0], parts[1]);
-        if let Err(reason) = validate_filetype(kind) {
-            return Err(format!("line {number}: {reason}"));
+        let canonical = match validate_filetype(kind) {
+            Ok(canonical) => canonical,
+            Err(reason) => return Err(format!("line {number}: {reason}")),
+        };
+        if canonical.is_empty() || canonical.starts_with('+') {
+            return Err(format!(
+                "line {number}: a typemap entry needs a base filetype before any modifier"
+            ));
         }
         if pattern.is_empty()
             || pattern.chars().any(char::is_whitespace)
@@ -35114,6 +35121,12 @@ mod filetype_semantics_tests {
             Ok("text+kxw"),
             "an alias keeps its implied modifiers and adds the explicit ones"
         );
+        assert_eq!(
+            validate_filetype("BINARY+x").as_deref(),
+            Ok("binary+x"),
+            "bases are stored lowercase"
+        );
+        assert_eq!(validate_filetype("XTEXT").as_deref(), Ok("text+x"));
     }
 
     #[test]
@@ -35206,7 +35219,7 @@ mod typemap_tests {
 
     #[test]
     fn valid_typemap_rows_pass() {
-        let table = "binary //depot/....png\nbinary+l //depot/....dll\ntext+C //depot/.../....txt";
+        let table = "binary //depot/....png\nbinary+l //depot/....dll\ntext+C //depot/.../....txt\nBINARY //depot/....bin";
         assert!(validate_typemap_table(table).is_ok());
     }
 
@@ -35244,6 +35257,12 @@ mod typemap_tests {
         assert!(validate_typemap_table("binary //depot/....png\ntext //depot/....png")
             .unwrap_err()
             .contains("duplicates"));
+        assert!(validate_typemap_table("+x //depot/....png")
+            .unwrap_err()
+            .contains("needs a base filetype"));
+        assert!(validate_typemap_table("+ //depot/....png")
+            .unwrap_err()
+            .contains("needs a base filetype"));
     }
 
     #[test]
