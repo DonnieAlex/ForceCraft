@@ -23,12 +23,10 @@ Repository checks
 - git diff --check
   Result: no whitespace or conflict-marker problems.
 - scripts/check-evidence-index.sh
-  Result on this branch: expected gap 999-1018. Those records belong to #508
-  and #517, which merge before this branch in the stated merge order; they are
-  not present in this worktree's base. This change adds 1019-1028 and names
-  every new file in the EV-010 README, so the set is contiguous at 1-1028 once
-  the predecessor records are in the integrated branch. The range was not
-  renumbered and no placeholder record was created.
+  Result: ok: 1028 numbered files, contiguous 1..1028, all indexed. The branch
+  is merged with the predecessor records #471 (989-998), #508 (999-1008) and
+  #517 (1009-1018) before adding 1019-1028; the range was not renumbered and no
+  placeholder record was created.
 
 Scope
 -----

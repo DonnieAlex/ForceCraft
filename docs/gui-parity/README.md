@@ -65,8 +65,9 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 767–777, #451 added 778, #459 added 779–798, #452 added 799–808, #453 added
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
-#466 added 889–898). Later records extend the same set to 1028: #472 added the
-bounded media-preview records 1019–1028. The last full workspace run recorded
+#466 added 889–898). Later records extend the same set to 1028: #471 added
+989–998, #508 added 999–1008, #517 added 1009–1018 and #472 added the bounded
+media-preview records 1019–1028. The last full workspace run recorded
 1076 tests (server 577, client 129, GUI 370); the GUI suite is 405 tests at
 this head across nine unit targets, one replication integration target and two
 doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:

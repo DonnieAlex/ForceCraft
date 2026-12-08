@@ -80,9 +80,11 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > (Rust and raw live frames, design, formats, caps and fallback, tests, check,
 > repository checks, summary and residual). See
 > [`evidence/EV-010/README.md`](evidence/EV-010/README.md#bounded-preview-syntax-highlighting-2026-12-08).
-> Issue #472 adds the bounded media-preview records 1019–1028 (design, PCM WAV
-> sample and waveform, unsupported codec, time cap, over-cap refusal, missing
-> local copy, focused tests, check and summary). See
+> Issue #508 added the machine-readable/global-output records 999–1008 and
+> issue #517 added the fail-closed randomness records 1009–1018. Issue #472 adds
+> the bounded media-preview records 1019–1028 (design, PCM WAV sample and
+> waveform, unsupported codec, time cap, over-cap refusal, missing local copy,
+> focused tests, check and summary). See
 > [`evidence/EV-010/README.md`](evidence/EV-010/README.md#bounded-media-preview-2026-12-08).
 > At this head the GUI suite is 405 tests; the earlier full workspace total was
 > 1076 (server 577 including the three replication integration tests, client
