@@ -1495,31 +1495,36 @@ const BOOKMARK_ADD_DEFAULT_POS: (f32, f32) = (300.0, 180.0);
 const GOTO_DEFAULT_SIZE: (f32, f32) = (520.0, 270.0);
 const GOTO_DEFAULT_POS: (f32, f32) = (300.0, 170.0);
 
-// Find File (P1-14). The core's `files` command takes wildcard depot patterns,
-// `-e` (exclude deleted) and `-m <cap>`. The core also exposes `grep`, but this
-// dialog has no content-result view; the disabled text tab names the supported
-// CLI path instead of pretending the depot is indexed by a service.
+// Find File and Find Text (P1-14, P2-8). The core's `files` command takes
+// wildcard depot patterns, `-e` (exclude deleted) and `-m <cap>`. `grep` takes
+// `-e PATTERN`, optional `-i`/`-v`/`-n` and a filespec; it streams matching
+// lines with no result cap of its own, so the desktop bounds collection at its
+// own cap and says when more lines arrived.
 const FIND_DEFAULT_SIZE: (f32, f32) = (900.0, 560.0);
 const FIND_DEFAULT_POS: (f32, f32) = (220.0, 110.0);
 const FIND_DEFAULT_MAX: usize = 500;
 const FIND_MAX_RESULTS: usize = 5000;
-const FIND_TEXT_UNAVAILABLE: &str =
-    "Find Text is not shown here: the desktop has no content-result view, so this dialog can only \
-     run the core's files name search. The core does support content search through `grep`; use \
-     `fcc grep -n -e <text> <filespec>` from the CLI.";
+const FIND_TEXT_DEFAULT_MAX: usize = 500;
 const FIND_SERVICE_UNAVAILABLE: &str =
     "Search Service is unavailable: ForceCraft bundles no hosted search index, and the desktop \
-     never contacts one. Local Find File and the CLI grep are the supported search paths.";
+     never contacts one. Local Find File and Find Text are the supported search paths.";
 const REVIEW_SERVICE_UNAVAILABLE: &str =
     "Code Review Service is unavailable: no review endpoint, credential or upload path is \
      configured or bundled, so the desktop never sends a review command or content. `fcc review` \
      only asks the server for the submitted-change list.";
-const FIND_TEXT_FALLBACK: &str =
-    "Find Text has no desktop result view; this dialog opened Find File. Run \
-     `fcc grep -n -e <text> <filespec>` for content search.";
 const FIND_CASE_NOTE: &str =
     "Pattern matching is case-sensitive in the core (no match-case option); the result filter below \
      is case-insensitive.";
+const FIND_TEXT_CASE_NOTE: &str =
+    "Content matching is case-sensitive unless Ignore case is checked; the core has no word or \
+     regular-expression mode.";
+const FIND_TEXT_SKIP_NOTE: &str =
+    "Bodies the server cannot materialize as text (large binary revisions and content above its \
+     text limit) yield no rows; other non-UTF-8 bytes are replaced before matching. A deleted or \
+     unreadable file is skipped the same way. Skips are not errors.";
+const FIND_TEXT_CAP_NOTE: &str =
+    "The cap counts matching lines, not files. When the core sends more lines than the cap, the \
+     view keeps the first rows and shows a more-results state instead of dropping them silently.";
 const FIND_DATE_SIZE_NOTE: &str =
     "Date and size are not part of the core's files reply; fstat is a per-file command, so these \
      columns show — instead of guessing values.";
@@ -2158,6 +2163,9 @@ enum Job {
     /// Find File runs `user-files` with its own result set so a search cannot
     /// clear or reselect the Files/Pending tables.
     FindFiles,
+    /// Find Text runs `user-grep` with its own result set. It is separate from
+    /// FindFiles so a content search cannot confuse the name-search state.
+    FindText,
     Opened,
     Have,
     Changes,
@@ -5075,6 +5083,96 @@ fn find_scope_is_file_like(path: &str) -> bool {
         .next()
         .map(|name| name.contains('.'))
         .unwrap_or(false)
+}
+
+/// One matching line from the core's content search. `rev` is the head
+/// revision the line was read from; navigation keeps it so a later head move
+/// does not silently shift the reported line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GrepMatch {
+    depot: String,
+    rev: u32,
+    line: usize,
+    text: String,
+}
+
+/// Pending jump from a content match to the Files view. It is applied when
+/// the containing folder listing arrives so the row can be selected from the
+/// real table instead of a guessed index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GrepNavigation {
+    depot: String,
+    rev: u32,
+    line: usize,
+}
+
+/// Find Text owns a separate query and result set so it cannot clear or
+/// reselect the Find File rows. `received` counts every matching line the core
+/// sent, including lines beyond the collection cap.
+#[derive(Clone)]
+struct FindTextState {
+    pattern: String,
+    scope: String,
+    scope_mode: FindScopeMode,
+    scope_is_file: bool,
+    ignore_case: bool,
+    max_results: String,
+    filter: String,
+    results: Vec<GrepMatch>,
+    received: usize,
+    cap: usize,
+    selected: Option<usize>,
+    error: Option<String>,
+    notice: Option<String>,
+    executed: bool,
+    /// True when more lines arrived than the collection cap. The view keeps the
+    /// first `cap` rows and states that the result is incomplete.
+    more_results: bool,
+}
+
+impl Default for FindTextState {
+    fn default() -> Self {
+        Self {
+            pattern: String::new(),
+            scope: String::new(),
+            scope_mode: FindScopeMode::Depot,
+            scope_is_file: false,
+            ignore_case: false,
+            max_results: FIND_TEXT_DEFAULT_MAX.to_string(),
+            filter: String::new(),
+            results: Vec::new(),
+            received: 0,
+            cap: FIND_TEXT_DEFAULT_MAX,
+            selected: None,
+            error: None,
+            notice: None,
+            executed: false,
+            more_results: false,
+        }
+    }
+}
+
+/// Parse one `grep -n` line: `//depot/path#rev:line:content`. The content may
+/// itself contain colons, so only the first two separators are structural.
+fn parse_grep_match(line: &str) -> Option<GrepMatch> {
+    let raw = line.trim_start();
+    if !raw.starts_with("//") {
+        return None;
+    }
+    let (head, rest) = raw.split_once(':')?;
+    let (depot, rev) = head.rsplit_once('#')?;
+    let rev = rev.parse::<u32>().ok()?;
+    let (number, text) = rest.split_once(':')?;
+    let line = number.parse::<usize>().ok()?;
+    if line == 0 {
+        return None;
+    }
+    Some(GrepMatch {
+        depot: depot.to_string(),
+        rev,
+        line,
+        text: text.to_string(),
+    })
 }
 
 fn find_compare(left: &FileEntry, right: &FileEntry, column: FindColumn) -> std::cmp::Ordering {
@@ -9095,6 +9193,8 @@ struct PreviewState {
     bytes: Option<Arc<[u8]>>,
     truncated: bool,
     lines: Vec<String>,
+    /// One-shot line to reveal in the text preview after a content match jump.
+    focus_line: Option<usize>,
     dimensions: Option<(u32, u32)>,
     audio: Option<AudioPreview>,
     request: u64,
@@ -12215,6 +12315,7 @@ fn draw_text_preview(
     lines: &[String],
     truncated: bool,
     language: Option<SyntaxLanguage>,
+    focus_line: Option<usize>,
 ) {
     if truncated {
         ui.label(
@@ -12249,6 +12350,25 @@ fn draw_text_preview(
             let last = ((viewport.max.y / row_height).ceil() as usize + 1).min(total);
             let ctx = ui.ctx().clone();
             let painter = ui.painter();
+            let focus = focus_line.filter(|line| *line >= 1 && *line <= total);
+            if let Some(line) = focus {
+                // The content-result jump asks once for the target line; the
+                // highlight and the scroll both derive from the same number.
+                let target = Rect::from_min_size(
+                    Pos2::new(left, top + (line - 1) as f32 * row_height),
+                    Vec2::new(content_width, row_height),
+                );
+                painter.rect_filled(target, 0.0, theme_bg_pressed());
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(left + gutter - 4.0, target.top()),
+                        Vec2::new(3.0, row_height),
+                    ),
+                    0.0,
+                    theme_accent(),
+                );
+                ui.scroll_to_rect(target, Some(Align::Center));
+            }
             for index in first..last {
                 let y = top + index as f32 * row_height;
                 painter.text(
@@ -12288,6 +12408,7 @@ fn draw_markdown_preview(
     lines: &[String],
     truncated: bool,
     language: Option<SyntaxLanguage>,
+    focus_line: Option<usize>,
 ) {
     if lines.len() > PREVIEW_MARKDOWN_MAX_LINES {
         ui.label(
@@ -12298,7 +12419,7 @@ fn draw_markdown_preview(
             .size(11.0)
             .color(theme_text_muted()),
         );
-        draw_text_preview(ui, key, lines, truncated, language);
+        draw_text_preview(ui, key, lines, truncated, language, focus_line);
         return;
     }
     if truncated {
@@ -20915,6 +21036,12 @@ struct App {
     reconnect_attempts: u32,
     preferences_open: bool,
     find: FindState,
+    find_text: FindTextState,
+    /// Jump requested by the Find Text view; consumed by the Files listing.
+    pending_grep_nav: Option<GrepNavigation>,
+    /// Revision pinned by a content match. While set, the preview reads that
+    /// depot revision instead of a newer local or head body.
+    preview_pin: Option<(String, u32)>,
     reconcile_open: bool,
     reconcile_preview: bool,
     about_open: bool,
@@ -23061,6 +23188,9 @@ impl App {
             reconnect_attempts: 0,
             preferences_open: false,
             find: FindState::default(),
+            find_text: FindTextState::default(),
+            pending_grep_nav: None,
+            preview_pin: None,
             reconcile_open: false,
             reconcile_preview: false,
             about_open: false,
@@ -23231,6 +23361,7 @@ impl App {
             ticket_store: net::TicketStoreMode::File,
             trust: net::trust_path(),
             print_output: None,
+            print_range: None,
             ignore_rules: forcecraft_client::utils::IgnoreRules::load(
                 &settings,
                 std::path::Path::new(&self.cwd),
@@ -27055,6 +27186,7 @@ impl App {
             Job::Files => "Listing files…",
             Job::ThumbAttrs => "Reading stored thumbnails…",
             Job::FindFiles => "Searching files…",
+            Job::FindText => "Searching file contents…",
             Job::Opened => "Listing pending changelists…",
             Job::Have => "Reading have list…",
             Job::Changes => "Listing changelists…",
@@ -27169,6 +27301,14 @@ impl App {
                 self.find.selected = None;
                 self.find.error = None;
                 self.find.executed = false;
+            }
+            Job::FindText => {
+                self.find_text.results.clear();
+                self.find_text.received = 0;
+                self.find_text.selected = None;
+                self.find_text.error = None;
+                self.find_text.executed = false;
+                self.find_text.more_results = false;
             }
             Job::Opened => {
                 if self.pending_reselect.is_none() {
@@ -27599,6 +27739,7 @@ impl App {
         match job {
             Job::Files => Some(self.files.len()),
             Job::FindFiles => Some(self.find.results.len()),
+            Job::FindText => Some(self.find_text.results.len()),
             Job::Opened => Some(self.pending.len()),
             Job::Have => Some(self.have.len()),
             Job::Changes => Some(self.changes.len()),
@@ -28567,6 +28708,9 @@ impl App {
                     if error && self.busy == Some(Job::FindFiles) {
                         self.find.error = Some(text.clone());
                     }
+                    if error && self.busy == Some(Job::FindText) {
+                        self.find_text.error = Some(text.clone());
+                    }
                     if error
                         && (matches!(
                             self.busy,
@@ -28600,6 +28744,11 @@ impl App {
                                 if self.find.results.len() < self.find.cap.max(1) {
                                     self.find.results.push(entry);
                                 }
+                            }
+                        }
+                        Some(Job::FindText) => {
+                            if let Some(entry) = parse_grep_match(&text) {
+                                self.record_find_text_match(entry);
                             }
                         }
                         Some(Job::Opened) => {
@@ -29643,8 +29792,14 @@ impl App {
                     .map(|index| self.find.results[*index].depot.clone());
                 self.mark_ui_dirty();
             }
+            if job == Job::FindText {
+                self.finish_find_text(error);
+            }
             if job == Job::Files {
                 self.process_pending_location(error);
+                if !error {
+                    self.apply_pending_grep_navigation();
+                }
                 if let Some(tab) = self.startup_tab.take() {
                     self.active_tab = tab;
                     self.refresh_active();
@@ -31520,16 +31675,26 @@ impl App {
         }
         static FIND_TEXT_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
-        // Acceptance hook: open the Find dialog through the content-search
-        // request so a frame records the supported File tab and the exact
-        // disabled Text/Service reasons. Inert unless the variable is set.
-        if std::env::var_os("FORCECRAFT_GUI_FIND_TEXT").is_some() {
+        // Acceptance hook: open Find Text and optionally run a pattern supplied
+        // in the variable (values other than `1`/empty are the pattern, and
+        // FORCECRAFT_GUI_FIND_TEXT_SCOPE overrides the scope). Inert otherwise.
+        if let Ok(value) = std::env::var("FORCECRAFT_GUI_FIND_TEXT") {
             if !FIND_TEXT_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
                 && self.connected
                 && self.busy.is_none()
             {
                 FIND_TEXT_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.open_find(FindMode::Text);
+                let pattern = value.trim();
+                if !pattern.is_empty() && pattern != "1" {
+                    self.find_text.pattern = pattern.to_string();
+                    if let Ok(scope) = std::env::var("FORCECRAFT_GUI_FIND_TEXT_SCOPE") {
+                        self.find_text.scope = scope;
+                        self.find_text.scope_mode = FindScopeMode::Depot;
+                        self.find_text.scope_is_file = false;
+                    }
+                    self.run_find_text();
+                }
             }
         }
         static REVGRAPH_FILTERS_APPLIED: std::sync::atomic::AtomicBool =
@@ -49333,6 +49498,14 @@ impl App {
                 }
             }
             MainTab::Files => {
+                // A content-result jump pins the matched revision; any other
+                // file selection returns the preview to the normal local/head
+                // choice.
+                if let Some((pinned, _)) = &self.preview_pin {
+                    if row.path.as_deref() != Some(pinned.as_str()) {
+                        self.preview_pin = None;
+                    }
+                }
                 // The address bar is the Files view's query scope, not a
                 // display of the selected row. Writing the clicked path here
                 // made the next timed/manual refresh re-query that one file,
@@ -50166,7 +50339,12 @@ impl App {
             tracked,
             ..
         } = self.file_target_for_raw(&raw);
-        let local = if history_rev.is_some() {
+        let pinned_rev = self
+            .preview_pin
+            .as_ref()
+            .filter(|(path, _)| *path == depot)
+            .map(|(_, revision)| *revision);
+        let local = if history_rev.is_some() || pinned_rev.is_some() {
             // Preview the selected depot revision, never the workspace copy.
             String::new()
         } else if !local.is_empty() {
@@ -50185,7 +50363,7 @@ impl App {
             .find(|entry| entry.depot == depot)
             .map(|entry| entry.rev);
         let have = self.have.get(&depot).copied();
-        let rev = history_rev.or(have).or(head);
+        let rev = pinned_rev.or(history_rev).or(have).or(head);
         let name = if !depot.is_empty() {
             basename(&depot).to_string()
         } else {
@@ -50679,21 +50857,27 @@ impl App {
                         RichText::new("No text preview is available for this file type.")
                             .color(theme_text_dim()),
                     );
-                } else if target.kind == PreviewKind::Markdown && markdown {
+                } else if target.kind == PreviewKind::Markdown
+                    && markdown
+                    && self.preview.focus_line.is_none()
+                {
                     draw_markdown_preview(
                         ui,
                         &target.key,
                         &self.preview.lines,
                         self.preview.truncated,
                         language,
+                        None,
                     );
                 } else {
+                    let focus_line = self.preview.focus_line.take();
                     draw_text_preview(
                         ui,
                         &target.key,
                         &self.preview.lines,
                         self.preview.truncated,
                         language,
+                        focus_line,
                     );
                 }
             },
@@ -64762,18 +64946,21 @@ impl App {
 
     fn open_find(&mut self, requested: FindMode) {
         self.find.open = true;
-        // Find Text cannot run against this core, so the dialog always opens
-        // in the only executable mode and says why instead of hiding the
-        // request.
-        self.find.mode = FindMode::File;
-        if requested == FindMode::Text {
-            self.find.notice = Some(FIND_TEXT_FALLBACK.to_string());
-        } else if self.find.notice.as_deref() == Some(FIND_TEXT_FALLBACK) {
-            self.find.notice = None;
-        }
+        // Both tabs are executable locally: Find File runs `user-files` and
+        // Find Text runs `user-grep`. Hosted services remain disabled and are
+        // never contacted.
+        self.find.mode = requested;
         if self.find.scope.trim().is_empty() {
             self.find_seed_scope();
             self.mark_ui_dirty();
+        }
+        if requested == FindMode::Text {
+            if self.find_text.scope.trim().is_empty() {
+                self.find_text.scope = self.find.scope.clone();
+                self.find_text.scope_mode = self.find.scope_mode;
+                self.find_text.scope_is_file = self.find.scope_is_file;
+            }
+            self.find.notice = None;
         }
     }
 
@@ -65080,6 +65267,581 @@ impl App {
         self.status = format!("Getting latest {}…", result.depot);
     }
 
+    /// Build the filespec passed to `user-grep`. Content search accepts the
+    /// same depot syntax as `files`; a workspace path is mapped before the
+    /// query so the core never receives an unmapped local path.
+    fn find_text_build_spec(&self) -> Result<String, String> {
+        let mut raw = self.find_text.scope.trim().to_string();
+        if raw.is_empty() {
+            raw = "//...".to_string();
+        }
+        if raw.starts_with('@') {
+            return Err(
+                "Content search takes a depot path or wildcard, not a @label; labels hold \
+                 revision lists, not content."
+                    .to_string(),
+            );
+        }
+        if !raw.starts_with("//") {
+            if self.find_text.scope_mode == FindScopeMode::Depot {
+                return Err(format!(
+                    "The depot scope must start with // (use //... for the whole depot): {raw}."
+                ));
+            }
+            let trimmed = raw.trim_end_matches('/');
+            let root = self.cwd.trim_end_matches('/');
+            raw = if trimmed == root {
+                "//depot".to_string()
+            } else {
+                self.depot_path_for_local(trimmed).ok_or_else(|| {
+                    format!(
+                        "The core cannot map this workspace path to the depot: {raw}. Use a depot \
+                         path starting with // or a path under the workspace root."
+                    )
+                })?
+            };
+        }
+        let trimmed = raw.trim_end_matches('/').to_string();
+        let file_like = self.find_text.scope_is_file || find_scope_is_file_like(&trimmed);
+        if trimmed.contains('*') || trimmed.ends_with("...") || file_like {
+            Ok(trimmed)
+        } else {
+            Ok(format!("{trimmed}/..."))
+        }
+    }
+
+    fn run_find_text(&mut self) {
+        let pattern = self.find_text.pattern.trim().to_string();
+        if pattern.is_empty() {
+            self.find_text.error =
+                Some("Enter text to search for; the core's content command needs a pattern."
+                    .to_string());
+            self.find_text.notice = None;
+            self.find_text.executed = false;
+            return;
+        }
+        let cap = self
+            .find_text
+            .max_results
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(FIND_TEXT_DEFAULT_MAX)
+            .clamp(1, FIND_MAX_RESULTS);
+        self.find_text.max_results = cap.to_string();
+        let spec = match self.find_text_build_spec() {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.find_text.error = Some(error);
+                self.find_text.notice = None;
+                self.find_text.executed = false;
+                return;
+            }
+        };
+        self.find_text.results.clear();
+        self.find_text.received = 0;
+        self.find_text.cap = cap;
+        self.find_text.error = None;
+        self.find_text.notice = None;
+        self.find_text.executed = false;
+        self.find_text.more_results = false;
+        self.find_text.selected = None;
+        let mut args = vec!["-n".to_string()];
+        if self.find_text.ignore_case {
+            args.push("-i".to_string());
+        }
+        args.push("-e".to_string());
+        args.push(pattern);
+        args.push(spec);
+        self.start(Job::FindText, "user-grep", args);
+        if self.busy != Some(Job::FindText) {
+            self.status = "Find Text queued behind the running command…".to_string();
+        }
+        self.mark_ui_dirty();
+    }
+
+    /// Collect one matching line within the cap while still counting every
+    /// line the core sent, so truncation is visible instead of silent.
+    fn record_find_text_match(&mut self, entry: GrepMatch) {
+        self.find_text.received = self.find_text.received.saturating_add(1);
+        if self.find_text.results.len() < self.find_text.cap.max(1) {
+            self.find_text.results.push(entry);
+        }
+    }
+
+    /// Finish a content search: mark it executed, derive the truncated state,
+    /// keep a real error, and reveal the first visible row.
+    fn finish_find_text(&mut self, error: bool) {
+        self.find_text.executed = true;
+        self.find_text.more_results =
+            self.find_text.received > self.find_text.results.len();
+        if error && self.find_text.error.is_none() {
+            self.find_text.error =
+                Some("The core could not complete the content search.".to_string());
+        }
+        if self.find_text.selected.is_none() {
+            self.find_text.selected = self.find_text_view_indices().first().copied();
+        }
+        self.mark_ui_dirty();
+    }
+
+    fn find_text_view_indices(&self) -> Vec<usize> {
+        let needle = self.find_text.filter.trim().to_lowercase();
+        self.find_text
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                needle.is_empty()
+                    || entry.depot.to_lowercase().contains(needle.as_str())
+                    || entry.text.to_lowercase().contains(needle.as_str())
+                    || entry.line.to_string().contains(needle.as_str())
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn find_text_selected(&self) -> Option<GrepMatch> {
+        let index = self.find_text.selected?;
+        self.find_text.results.get(index).cloned()
+    }
+
+    /// Jump from a content match to the Files view. The listing for the
+    /// containing folder is requested first; the pending navigation selects
+    /// the real row when it arrives, and the matched revision is pinned so the
+    /// preview cannot silently show a newer local body.
+    fn find_text_open_selected(&mut self) {
+        let Some(entry) = self.find_text_selected() else {
+            self.status = "Select a Find Text result first.".to_string();
+            return;
+        };
+        self.find_text.notice = None;
+        self.preview_pin = Some((entry.depot.clone(), entry.rev));
+        self.pending_grep_nav = Some(GrepNavigation {
+            depot: entry.depot.clone(),
+            rev: entry.rev,
+            line: entry.line,
+        });
+        let folder = Self::location_parent(&entry.depot);
+        self.active_tab = MainTab::Files;
+        if !self.open_tabs.contains(&MainTab::Files) {
+            self.open_tabs.push(MainTab::Files);
+        }
+        self.show_details = true;
+        if let Some(index) = self.preview_detail_tab() {
+            self.detail_tab = index;
+        }
+        self.address = if folder.is_empty() {
+            "//...".to_string()
+        } else {
+            folder
+        };
+        let address = self.address.clone();
+        self.start(
+            Job::Files,
+            "user-files",
+            vec![files_query_pattern(&address)],
+        );
+        self.status = format!(
+            "Opening {} line {} (revision #{})…",
+            entry.depot, entry.line, entry.rev
+        );
+        self.mark_ui_dirty();
+    }
+
+    /// Apply the jump queued by Find Text once the containing folder listing
+    /// has arrived. A missing row means the file was deleted, moved or became
+    /// inaccessible; a different head revision is reported before the pinned
+    /// old revision is previewed.
+    fn apply_pending_grep_navigation(&mut self) {
+        let Some(pending) = self.pending_grep_nav.as_ref() else {
+            return;
+        };
+        // A listing for another folder can finish between the request and the
+        // target. Keep the jump queued until the containing folder is current.
+        let expected = Self::location_parent(&pending.depot);
+        if !expected.is_empty()
+            && self.address.trim_end_matches('/') != expected.trim_end_matches('/')
+        {
+            return;
+        }
+        let Some(navigation) = self.pending_grep_nav.take() else {
+            return;
+        };
+        let rows = self.visible_rows(MainTab::Files);
+        let Some(index) = rows
+            .iter()
+            .position(|row| row.path.as_deref() == Some(navigation.depot.as_str()))
+        else {
+            self.preview_pin = None;
+            self.find_text.error = Some(format!(
+                "{} is not in this folder listing; it may have been deleted, moved or become \
+                 inaccessible since the search.",
+                navigation.depot
+            ));
+            self.status = "The content result is no longer in the folder listing.".to_string();
+            return;
+        };
+        let row = rows[index].clone();
+        self.select_single(MainTab::Files, index);
+        self.on_row_selected(MainTab::Files, index, &row);
+        let current = self
+            .files
+            .iter()
+            .find(|file| file.depot == navigation.depot)
+            .map(|file| file.rev);
+        if let Some(current) = current {
+            if current != navigation.rev {
+                self.find_text.notice = Some(format!(
+                    "{} moved from #{} to #{} since the search; the preview keeps the matched \
+                     revision #{}. Re-run Find Text to search the new content.",
+                    navigation.depot, navigation.rev, current, navigation.rev
+                ));
+            }
+        }
+        self.show_preview_for_current_selection();
+        if self.preview.key
+            == format!("{}#{}", navigation.depot, navigation.rev)
+        {
+            self.preview.focus_line = Some(navigation.line);
+        }
+        self.status = format!(
+            "Opened {} line {} (revision #{})",
+            navigation.depot, navigation.line, navigation.rev
+        );
+    }
+
+    /// Find Text body. Returns `(run, open, close)` so the caller owns the
+    /// dialog state transition, matching the Find File body.
+    fn find_text_panel(&mut self, ui: &mut egui::Ui) -> (bool, bool, bool) {
+        let running = self.busy == Some(Job::FindText);
+        let queued = self
+            .queued
+            .iter()
+            .any(|command| command.job == Job::FindText);
+        let active = running || queued;
+        let mut run = false;
+        let mut open = false;
+        let mut close = false;
+        let mut dirty = false;
+
+        ui.label(
+            RichText::new(
+                "Find Text searches the text revisions the server stores. Results are local rows \
+                 with a depot path, revision and line; Search Service and Code Review Service \
+                 stay disabled and never receive a request.",
+            )
+            .color(theme_text_dim()),
+        );
+        ui.add_space(4.0);
+        egui::Grid::new("find-text-query-grid")
+            .num_columns(2)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Text:");
+                let pattern = ui.add(
+                    egui::TextEdit::singleline(&mut self.find_text.pattern)
+                        .id(Id::new("find-text-pattern"))
+                        .desired_width(430.0)
+                        .hint_text("text to find in file contents"),
+                );
+                if !active
+                    && pattern.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    run = true;
+                }
+                if pattern.changed() {
+                    dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("Scope/root:");
+                ui.horizontal(|ui| {
+                    let scope = ui.add(
+                        egui::TextEdit::singleline(&mut self.find_text.scope)
+                            .id(Id::new("find-text-scope"))
+                            .desired_width(300.0)
+                            .hint_text("//... (whole depot), //depot/folder, or a workspace path"),
+                    );
+                    if scope.changed() {
+                        self.find_text.scope_is_file = false;
+                        dirty = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.find_text.scope_mode == FindScopeMode::Depot,
+                            "Depot",
+                        )
+                        .clicked()
+                    {
+                        self.find_text.scope_mode = FindScopeMode::Depot;
+                        dirty = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.find_text.scope_mode == FindScopeMode::Workspace,
+                            "Workspace",
+                        )
+                        .on_hover_text(
+                            "The core maps the workspace path to its depot file or folder before \
+                             it runs the content search.",
+                        )
+                        .clicked()
+                    {
+                        self.find_text.scope_mode = FindScopeMode::Workspace;
+                        dirty = true;
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Options:");
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut self.find_text.ignore_case, "Ignore case (-i)")
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    ui.label("Max lines:");
+                    let max = ui.add(
+                        egui::TextEdit::singleline(&mut self.find_text.max_results)
+                            .id(Id::new("find-text-max"))
+                            .desired_width(64.0),
+                    );
+                    if max.changed() {
+                        dirty = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("clamped to 1..{FIND_MAX_RESULTS}"))
+                            .color(theme_text_dim()),
+                    );
+                });
+                ui.end_row();
+            });
+        ui.label(RichText::new(FIND_TEXT_CASE_NOTE).color(theme_text_dim()));
+        ui.label(RichText::new(FIND_TEXT_SKIP_NOTE).color(theme_text_dim()));
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!active, egui::Button::new("Find"))
+                .on_disabled_hover_text(
+                    "A content search is already running or queued; the single worker has no \
+                     cancel command.",
+                )
+                .clicked()
+            {
+                run = true;
+            }
+            if ui
+                .add_enabled(
+                    !active && self.find_text_selected().is_some(),
+                    egui::Button::new("Open"),
+                )
+                .on_disabled_hover_text("Select a matching line first.")
+                .clicked()
+            {
+                open = true;
+            }
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+            if running {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Searching content… (one command at a time; no cancel)")
+                        .color(theme_text_dim()),
+                );
+            } else if queued {
+                ui.label(
+                    RichText::new("Queued behind the current command.").color(theme_text_dim()),
+                );
+            }
+        });
+
+        if let Some(error) = &self.find_text.error {
+            ui.label(RichText::new(error).color(theme_error()));
+        }
+        if let Some(notice) = &self.find_text.notice {
+            ui.label(RichText::new(notice).color(theme_warning()));
+        }
+
+        let rows = self.find_text_view_indices();
+        if self.find_text.executed && !active {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "Showing {} of at most {} matching line(s).",
+                    rows.len(),
+                    self.find_text.cap
+                ));
+                if self.find_text.more_results {
+                    ui.label(
+                        RichText::new(format!(
+                            "More results: the core sent {} lines and the view kept the first {}.",
+                            self.find_text.received, self.find_text.cap
+                        ))
+                        .color(theme_warning()),
+                    );
+                } else if self.find_text.received >= self.find_text.cap
+                    && self.find_text.cap > 0
+                {
+                    ui.label(
+                        RichText::new(
+                            "The cap was reached; refine the text or raise Max lines to see \
+                             whether more matches exist.",
+                        )
+                        .color(theme_text_dim()),
+                    );
+                }
+            });
+            if self.find_text.more_results {
+                ui.label(
+                    RichText::new(FIND_TEXT_CAP_NOTE).color(theme_text_dim()),
+                );
+            }
+        } else if !active {
+            ui.label(RichText::new("No content search has run yet.").color(theme_text_dim()));
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Filter results:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.find_text.filter)
+                    .id(Id::new("find-text-filter"))
+                    .desired_width(280.0)
+                    .hint_text("substring in path, line number or matched text"),
+            );
+            if !self.find_text.filter.is_empty() && ui.small_button("Clear").clicked() {
+                self.find_text.filter.clear();
+                dirty = true;
+            }
+        });
+
+        if rows.is_empty() {
+            if self.find_text.executed && !active {
+                if self.find_text.results.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No matching lines were returned for this text and scope. Large binary \
+                             bodies and over-limit content are skipped without an error row.",
+                        )
+                        .color(theme_text_dim()),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("The loaded matches do not pass the current filter.")
+                            .color(theme_text_dim()),
+                    );
+                }
+            }
+        } else {
+            let mut clicked_row: Option<usize> = None;
+            let mut opened_row: Option<usize> = None;
+            egui::ScrollArea::both()
+                .id_salt("find-text-results")
+                .max_height(280.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Grid::new("find-text-results-grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .spacing([12.0, 2.0])
+                        .show(ui, |ui| {
+                            for title in ["File", "Rev", "Line", "Text"] {
+                                ui.label(RichText::new(title).strong());
+                            }
+                            ui.end_row();
+                            for index in &rows {
+                                let entry = &self.find_text.results[*index];
+                                let selected = self.find_text.selected == Some(*index);
+                                let file = ui
+                                    .add_sized(
+                                        [320.0, 18.0],
+                                        egui::SelectableLabel::new(
+                                            selected,
+                                            entry.depot.as_str(),
+                                        ),
+                                    )
+                                    .on_hover_text(entry.depot.as_str());
+                                if file.clicked() {
+                                    clicked_row = Some(*index);
+                                }
+                                if file.double_clicked() {
+                                    opened_row = Some(*index);
+                                }
+                                let rev = ui.add_sized(
+                                    [52.0, 18.0],
+                                    egui::SelectableLabel::new(
+                                        selected,
+                                        format!("#{}", entry.rev),
+                                    ),
+                                );
+                                if rev.clicked() {
+                                    clicked_row = Some(*index);
+                                }
+                                if rev.double_clicked() {
+                                    opened_row = Some(*index);
+                                }
+                                let line = ui.add_sized(
+                                    [52.0, 18.0],
+                                    egui::SelectableLabel::new(selected, entry.line.to_string()),
+                                );
+                                if line.clicked() {
+                                    clicked_row = Some(*index);
+                                }
+                                if line.double_clicked() {
+                                    opened_row = Some(*index);
+                                }
+                                let shown = if entry.text.chars().count() > 400 {
+                                    format!("{}…", entry.text.chars().take(400).collect::<String>())
+                                } else {
+                                    entry.text.clone()
+                                };
+                                let text = ui
+                                    .add_sized(
+                                        [520.0, 18.0],
+                                        egui::SelectableLabel::new(selected, shown),
+                                    )
+                                    .on_hover_text(entry.text.as_str());
+                                if text.clicked() {
+                                    clicked_row = Some(*index);
+                                }
+                                if text.double_clicked() {
+                                    opened_row = Some(*index);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+            if let Some(index) = clicked_row.or(opened_row) {
+                self.find_text.selected = Some(index);
+                dirty = true;
+            }
+            if opened_row.is_some() {
+                open = true;
+            }
+        }
+
+        let pattern_id = Id::new("find-text-pattern");
+        let filter_id = Id::new("find-text-filter");
+        let text_focus =
+            ui.memory(|memory| memory.has_focus(pattern_id) || memory.has_focus(filter_id));
+        if !text_focus
+            && !active
+            && !run
+            && !close
+            && self.find_text.selected.is_some()
+            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+        {
+            open = true;
+        }
+
+        if dirty {
+            self.mark_ui_dirty();
+        }
+        (run, open, close)
+    }
+
     fn search_dialog(&mut self, ctx: &egui::Context) {
         if !self.find.open {
             return;
@@ -65092,6 +65854,8 @@ impl App {
         let find_active = running || queued_find;
         let mut open = self.find.open;
         let mut run = false;
+        let mut run_text = false;
+        let mut open_text = false;
         let mut close = false;
         let mut open_tree = false;
         let mut open_files = false;
@@ -65122,16 +65886,33 @@ impl App {
                     {
                         self.find.mode = FindMode::File;
                     }
-                    ui.add_enabled(false, egui::SelectableLabel::new(false, "Find Text"))
-                        .on_disabled_hover_text(FIND_TEXT_UNAVAILABLE);
+                    if ui
+                        .selectable_label(self.find.mode == FindMode::Text, "Find Text")
+                        .on_hover_text(
+                            "Search text revisions with the core's content command and jump to a \
+                             matching file line.",
+                        )
+                        .clicked()
+                    {
+                        self.find.mode = FindMode::Text;
+                    }
                     ui.add_enabled(false, egui::SelectableLabel::new(false, "Search Service"))
                         .on_disabled_hover_text(FIND_SERVICE_UNAVAILABLE);
                 });
+                if self.find.mode == FindMode::Text {
+                    let (text_run, text_open, text_close) = self.find_text_panel(ui);
+                    run_text |= text_run;
+                    open_text |= text_open;
+                    if text_close {
+                        close = true;
+                    }
+                    return;
+                }
                 ui.label(
                     RichText::new(
-                        "Only Find File runs here. Find Text stays a CLI grep because this \
-                         dialog has no content-result view; Search Service and Code Review \
-                         Service have no hosted endpoint and are never contacted.",
+                        "Find File searches depot names and paths locally. Find Text searches \
+                         content. Search Service and Code Review Service have no hosted endpoint \
+                         and are never contacted.",
                     )
                     .color(theme_text_dim()),
                 );
@@ -65555,6 +66336,12 @@ impl App {
         }
         if run {
             self.run_find();
+        }
+        if run_text {
+            self.run_find_text();
+        }
+        if open_text {
+            self.find_text_open_selected();
         }
         if let Some(path) = copy_path {
             self.ctx.copy_text(path.clone());
@@ -75338,9 +76125,8 @@ impl eframe::App for App {
         {
             self.handle_action(Action::HelpContents);
         }
-        // Ctrl+F (Find) and Ctrl+Shift+F (Find File) both reach the P1-14
-        // flow. Find Text has no core backend, so the dialog explains the
-        // fallback instead of silently becoming a text box.
+        // Ctrl+F opens the Find dialog on its content-search tab; Ctrl+Shift+F
+        // opens Find File. Both run local core commands.
         if !self.modal_open()
             && ctx.input(|input| {
                 (input.modifiers.command || input.modifiers.ctrl)
@@ -89010,36 +89796,27 @@ mod search_boundary_tests {
     use super::*;
 
     #[test]
-    fn find_text_names_the_supported_cli_grep_path() {
-        // The old copy claimed the core had no grep; it does. The desktop gap
-        // is the missing content-result view, so the reason must say that and
-        // point at the command that actually works.
-        assert!(FIND_TEXT_UNAVAILABLE.contains("has no content-result view"));
-        assert!(FIND_TEXT_UNAVAILABLE.contains("fcc grep -n -e"));
-        assert!(!FIND_TEXT_UNAVAILABLE.contains("exposes no grep"));
-        assert!(!FIND_TEXT_UNAVAILABLE.contains("not implemented"));
-    }
-
-    #[test]
-    fn hosted_search_and_review_services_are_disabled_without_an_endpoint() {
-        assert!(FIND_SERVICE_UNAVAILABLE.contains("no hosted search index"));
-        assert!(FIND_SERVICE_UNAVAILABLE.contains("never contacts"));
-        assert!(REVIEW_SERVICE_UNAVAILABLE.contains("no review endpoint"));
-        assert!(REVIEW_SERVICE_UNAVAILABLE.contains("never sends a review command"));
-        assert!(REVIEW_SERVICE_UNAVAILABLE.contains("fcc review"));
-    }
-
-    #[test]
-    fn requesting_find_text_keeps_the_executable_dialog_mode() {
+    fn opening_find_text_keeps_text_mode_and_seeds_a_scope() {
         let mut app = App::new(egui::Context::default(), None);
+        app.find.scope.clear();
         app.open_find(FindMode::Text);
         assert!(app.find.open);
-        assert_eq!(app.find.mode, FindMode::File);
-        assert_eq!(app.find.notice.as_deref(), Some(FIND_TEXT_FALLBACK));
+        assert_eq!(app.find.mode, FindMode::Text);
+        assert!(app.find.notice.is_none());
+        assert_eq!(app.find_text.scope_mode, app.find.scope_mode);
 
         app.open_find(FindMode::File);
         assert_eq!(app.find.mode, FindMode::File);
-        assert!(app.find.notice.is_none());
+    }
+
+    #[test]
+    fn hosted_search_and_review_services_stay_disabled_with_the_decision_reason() {
+        assert!(FIND_SERVICE_UNAVAILABLE.contains("no hosted search index"));
+        assert!(FIND_SERVICE_UNAVAILABLE.contains("never contacts"));
+        assert!(FIND_SERVICE_UNAVAILABLE.contains("Find Text"));
+        assert!(REVIEW_SERVICE_UNAVAILABLE.contains("no review endpoint"));
+        assert!(REVIEW_SERVICE_UNAVAILABLE.contains("never sends a review command"));
+        assert!(REVIEW_SERVICE_UNAVAILABLE.contains("fcc review"));
     }
 
     #[test]
@@ -89072,6 +89849,211 @@ mod search_boundary_tests {
             assert!(node.1.is_none(), "{label} must never dispatch a command");
             assert_eq!(node.2.as_deref(), Some(expected), "{label} reason");
         }
+    }
+}
+
+#[cfg(test)]
+mod find_text_tests {
+    use super::*;
+
+    fn sample(depot: &str, rev: u32, line: usize, text: &str) -> GrepMatch {
+        GrepMatch {
+            depot: depot.to_string(),
+            rev,
+            line,
+            text: text.to_string(),
+        }
+    }
+
+    fn app_with_text(scope: &str) -> App {
+        let mut app = App::new(egui::Context::default(), None);
+        app.find_text.scope = scope.to_string();
+        app.find_text.scope_mode = FindScopeMode::Depot;
+        app
+    }
+
+    #[test]
+    fn parses_a_numbered_content_line_and_keeps_colons_in_the_body() {
+        let entry = parse_grep_match("//depot/src/a.rs#7:12:let value: u32 = 1;")
+            .expect("numbered content line");
+        assert_eq!(entry.depot, "//depot/src/a.rs");
+        assert_eq!(entry.rev, 7);
+        assert_eq!(entry.line, 12);
+        assert_eq!(entry.text, "let value: u32 = 1;");
+    }
+
+    #[test]
+    fn refuses_usage_headers_and_plain_text_as_matches() {
+        assert!(parse_grep_match(
+            "Usage: grep [ -a -i -n ] [ -v | -l | -L ] -e pattern files ..."
+        )
+        .is_none());
+        assert!(parse_grep_match("fcc: server closed the connection").is_none());
+        assert!(parse_grep_match("//depot/a.rs#1:0:zero").is_none());
+        assert!(parse_grep_match("//depot/a.rs#x:1:text").is_none());
+    }
+
+    #[test]
+    fn the_cap_keeps_the_first_rows_and_reports_more_results() {
+        let mut app = app_with_text("//...");
+        app.find_text.cap = 2;
+        for index in 0..5 {
+            app.record_find_text_match(sample(
+                "//depot/a.txt",
+                1,
+                index + 1,
+                &format!("line {index}"),
+            ));
+        }
+        assert_eq!(app.find_text.received, 5);
+        assert_eq!(app.find_text.results.len(), 2);
+        app.finish_find_text(false);
+        assert!(app.find_text.executed);
+        assert!(app.find_text.more_results);
+        assert_eq!(app.find_text.selected, Some(0));
+    }
+
+    #[test]
+    fn exactly_the_cap_is_not_reported_as_more_results() {
+        let mut app = app_with_text("//...");
+        app.find_text.cap = 2;
+        app.record_find_text_match(sample("//depot/a.txt", 1, 1, "one"));
+        app.record_find_text_match(sample("//depot/a.txt", 1, 2, "two"));
+        app.finish_find_text(false);
+        assert_eq!(app.find_text.received, 2);
+        assert_eq!(app.find_text.results.len(), 2);
+        assert!(!app.find_text.more_results);
+        assert!(app.find_text.received >= app.find_text.cap);
+    }
+
+    #[test]
+    fn an_empty_reply_is_a_completed_no_match_state() {
+        let mut app = app_with_text("//...");
+        app.finish_find_text(false);
+        assert!(app.find_text.executed);
+        assert!(app.find_text.results.is_empty());
+        assert!(app.find_text.error.is_none());
+        assert!(!app.find_text.more_results);
+    }
+
+    #[test]
+    fn a_failed_reply_keeps_the_core_error_or_states_the_failure() {
+        let mut app = app_with_text("//...");
+        app.find_text.error = Some("The core refused the content search.".to_string());
+        app.finish_find_text(true);
+        assert_eq!(
+            app.find_text.error.as_deref(),
+            Some("The core refused the content search.")
+        );
+
+        let mut app = app_with_text("//...");
+        app.finish_find_text(true);
+        assert!(app
+            .find_text
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("could not complete the content search")));
+    }
+
+    #[test]
+    fn the_scope_becomes_a_depot_filespec_and_labels_are_refused() {
+        let app = app_with_text("//depot/src");
+        assert_eq!(app.find_text_build_spec().unwrap(), "//depot/src/...");
+
+        let app = app_with_text("//depot/src/a.rs");
+        assert_eq!(app.find_text_build_spec().unwrap(), "//depot/src/a.rs");
+
+        let app = app_with_text("@release");
+        assert!(app.find_text_build_spec().is_err());
+
+        let mut app = app_with_text("depot");
+        app.find_text.scope_mode = FindScopeMode::Depot;
+        assert!(app.find_text_build_spec().is_err());
+    }
+
+    #[test]
+    fn a_match_jumps_to_the_folder_row_and_pins_the_matched_revision() {
+        let mut app = app_with_text("//...");
+        app.find_text.results = vec![sample("//depot/src/a.rs", 2, 7, "needle")];
+        app.find_text.selected = Some(0);
+        app.find_text_open_selected();
+
+        assert_eq!(app.active_tab, MainTab::Files);
+        assert_eq!(app.address, "//depot/src/");
+        assert_eq!(
+            app.pending_grep_nav,
+            Some(GrepNavigation {
+                depot: "//depot/src/a.rs".to_string(),
+                rev: 2,
+                line: 7,
+            })
+        );
+        assert_eq!(
+            app.preview_pin,
+            Some(("//depot/src/a.rs".to_string(), 2))
+        );
+
+        app.files = vec![FileEntry {
+            depot: "//depot/src/a.rs".to_string(),
+            rev: 3,
+            change: 9,
+            action: "edit".to_string(),
+            kind: "text".to_string(),
+            ..FileEntry::default()
+        }];
+        app.apply_pending_grep_navigation();
+
+        assert!(app.pending_grep_nav.is_none());
+        assert_eq!(app.selected_row[MainTab::Files.index()], Some(0));
+        assert_eq!(app.preview.focus_line, Some(7));
+        assert_eq!(
+            app.preview_pin,
+            Some(("//depot/src/a.rs".to_string(), 2)),
+            "the matched revision stays pinned after a head move"
+        );
+        let notice = app.find_text.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("moved from #2 to #3"), "{notice}");
+        assert!(notice.contains("matched revision #2"), "{notice}");
+    }
+
+    #[test]
+    fn a_missing_row_reports_a_changed_or_deleted_file_instead_of_guessing() {
+        let mut app = app_with_text("//...");
+        app.pending_grep_nav = Some(GrepNavigation {
+            depot: "//depot/src/gone.rs".to_string(),
+            rev: 3,
+            line: 2,
+        });
+        app.preview_pin = Some(("//depot/src/gone.rs".to_string(), 3));
+        app.address = "//depot/src/".to_string();
+        app.apply_pending_grep_navigation();
+
+        assert!(app.pending_grep_nav.is_none());
+        assert!(app.preview_pin.is_none());
+        assert!(
+            app.find_text
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("is not in this folder listing"))
+        );
+    }
+
+    #[test]
+    fn the_result_filter_matches_path_body_and_line_number() {
+        let mut app = app_with_text("//...");
+        app.find_text.results = vec![
+            sample("//depot/src/a.rs", 1, 10, "alpha"),
+            sample("//depot/src/b.rs", 1, 22, "beta"),
+        ];
+
+        app.find_text.filter = "alpha".to_string();
+        assert_eq!(app.find_text_view_indices(), vec![0]);
+        app.find_text.filter = "b.rs".to_string();
+        assert_eq!(app.find_text_view_indices(), vec![1]);
+        app.find_text.filter = "22".to_string();
+        assert_eq!(app.find_text_view_indices(), vec![1]);
+        app.find_text.filter.clear();
+        assert_eq!(app.find_text_view_indices(), vec![0, 1]);
     }
 }
 

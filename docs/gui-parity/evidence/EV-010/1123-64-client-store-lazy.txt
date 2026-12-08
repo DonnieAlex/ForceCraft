@@ -1,0 +1,71 @@
+64-client full profile, store+lazy path (2026-12-08)
+Issue #479. Commit c42937a, server SHA-256 833c0615..., clean-room client
+SHA-256 c7b61abd....
+
+Claim
+  On the store+lazy path (FORCECRAFT_METADATA_STORE=1 and
+  FORCECRAFT_METADATA_LAZY_REVISIONS=1), the same 64-client profile completes
+  with zero errors at 3,538 reads/s, 507 submits/s and 1,830 syncs/s with p4
+  and 3,641 reads/s, 519 submits/s and 1,957 syncs/s with fcc. Read p50 is
+  32.3-33.0 ms, about 2.3x the 2026-12-04 store row and about 10 ms above the
+  current default path. Server CPU is 12.1-13.4 s, about five times the
+  2.35-2.51 s recorded for the same profile on 2026-12-04. Peak RSS is
+  174-175 MiB; bounding both read caches to one entry drops it to 70.4 MiB
+  while the CPU cost remains.
+
+Environment
+  Same host, kernel, binary hashes and flags as record 1119. The workload is
+  identical to record 1122; only the two metadata flags differ.
+
+Results (median of three runs per row)
+  Client  Reads/s  Submits/s  Syncs/s  Read p50/p99 ms  Submit p50/p99 ms  Sync p50/p99 ms  Peak RSS  CPU
+  p4      3,538    507        1,830    33.04/102.57     99.80/119.65       25.27/40.63      174.36 MiB  12.38 s
+  fcc     3,641    519        1,957    32.31/93.72      88.88/110.06       23.17/41.46      175.12 MiB  12.45 s
+
+  Counts are 2,000 read, 64 submit and 128 sync in every run, with zero
+  errors and no panic/fatal line in the server log.
+
+Individual runs
+  Client Run Reads/s Submits/s Syncs/s Peak RSS  CPU
+  p4     1   3,482.39 507.05   1,581.05 188.53 MiB 12.10 s
+  p4     2   3,569.17 485.24   1,841.42 174.36 MiB 12.74 s
+  p4     3   3,538.15 529.03   1,830.00 157.87 MiB 12.38 s
+  fcc    1   3,641.41 529.64   1,957.30 175.12 MiB 12.45 s
+  fcc    2   3,560.63 518.86   1,899.37 177.25 MiB 12.11 s
+  fcc    3   3,691.83 475.68   2,039.86 162.09 MiB 13.36 s
+
+Comparison with 2026-12-04 (EV-010 135)
+  Client  Then reads/s  Now reads/s  Then p50  Now p50   Then CPU  Now CPU  Then RSS   Now RSS
+  p4      5,114         3,538        14.49 ms   33.04 ms   2.35 s   12.38 s   57.05 MiB  174.36 MiB
+  fcc     5,353         3,641        13.77 ms   32.31 ms   2.51 s   12.45 s   57.20 MiB  175.12 MiB
+
+  Read throughput is 29-32% lower, read p50 is about 2.3x higher, and CPU is
+  about five times higher. The default path in record 1122 uses about 2 s of
+  CPU for the same read rotation and sits near the older CPU figure, so the
+  added cost is specific to the store-backed read commands. The in-process
+  persistent read path in record 1126 is unchanged, which places the cost in
+  the fork-per-command store read handlers rather than the shared state lock.
+
+Read-cache diagnostic
+  Store+lazy, p4 client, with FORCECRAFT_CONTENT_CACHE_BYTES=1,
+  FORCECRAFT_CONTENT_CACHE_ENTRIES=1, FORCECRAFT_METADATA_CACHE_BYTES=1 and
+  FORCECRAFT_METADATA_CACHE_ENTRIES=1:
+    read      2,000  0 errors  p50 34.36 ms  p99 97.87 ms  3,351/s
+    submit       64  0 errors  p50 90.66 ms  p99 121.52 ms   486/s
+    sync        128  0 errors  p50 29.75 ms  p99 44.55 ms   1,530/s
+    peak RSS 70.41 MiB, server CPU 11.76 s
+
+  Cache retention explains the RSS gap: bounding both caches removes about
+  104 MiB and leaves read latency and CPU essentially unchanged. It does not
+  explain the store read CPU.
+
+Commands
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    scripts/load-server.py --profile full
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    scripts/load-server.py --profile full --client fcc
+
+Limits
+  Forked CLI operations on one loopback host. The host was shared, so the
+  wall-clock throughput is conservative; CPU time is the stronger signal.
+  Store+lazy remains an opt-in path.

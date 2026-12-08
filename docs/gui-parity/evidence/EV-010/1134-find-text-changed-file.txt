@@ -1,0 +1,19 @@
+Find Text changed-file handling
+===============================
+
+A content match carries the head revision it was read from. The listing that
+follows a jump can report a different head:
+
+* If the current head differs, the Find Text notice says the file moved from
+  `#old` to `#new`, states that the preview keeps the matched revision `#old`,
+  and asks the user to re-run Find Text to search the new content.
+* The pin makes the preview fetch the old revision, so the reported line stays
+  valid instead of pointing into shifted content.
+* If the path is no longer in the folder listing, the view clears the pin and
+  reports that the file may have been deleted, moved or become inaccessible
+  since the search. It does not select a nearby row.
+* If the pinned revision cannot be read, the normal preview error path names
+  the failure; no fallback silently changes the line.
+
+Tests cover a head move from `#2` to `#3` (notice, selected row, focus line,
+pin retained) and a missing row (error, pin cleared, no selection).

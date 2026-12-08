@@ -1,0 +1,46 @@
+10M store+lazy acceptance (2026-12-08)
+Issue #479. Commit c42937a, server SHA-256 833c0615..., client SHA-256
+c7b61abd....
+
+Claim
+  At 10,000,001 synthetic rows on the store+lazy path, the current tree starts
+  in 4,188 ms at 8.1 MiB RSS, lists all 10,000,001 rows in 40.7 s at a 9.6 MiB
+  high-water mark, restarts in 4,143 ms at 8.2 MiB, and passes backup/restore.
+  Startup RSS stays effectively flat between 1M and 10M rows.
+
+Run
+  One root, seeded by scripts/acceptance-1m.sh --files 10000000 after a real
+  fcc submit of //depot/seed.txt. Every synthetic row shares that body.
+  failures=0; the summary reported all steps passed.
+
+  Measurement               Value
+  synthetic rows            10,000,001
+  metadata seed             113,650 ms
+  startup                   4,188 ms
+  startup RSS / HWM         8.1 / 8.2 MiB
+  full listing              40,696 ms
+  listing lines             10,000,001
+  full-listing HWM          9.6 MiB
+  files -m 1000             22 ms
+  targeted fstat            20/20, 18.1 ms avg
+  restart                   4,143 ms, 8.2 / 8.2 MiB
+  backup copy               1,713 ms
+  restore files -m 1        passed (18 ms)
+
+Comparison
+  The 2026-12-04 record (EV-010 134) reported 3,919 ms startup at 7.7 MiB,
+  38.1 s for the full listing at 9.1 MiB HWM and a 3,890 ms restart. The
+  current run is 6-7% slower on startup and listing while the host carried a
+  10-15 one-minute load; memory is within 0.4-0.6 MiB of the earlier run. The
+  tenfold row count still does not add to startup RSS.
+
+Command
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    TMPDIR=/tmp/opencode SERVER_BIN=target/release/forcecraft \
+    FCC=target/release/fcc \
+    scripts/acceptance-1m.sh --files 10000000 --timeout 3600 --keep
+
+Limits
+  Synthetic single-host store; every row shares one seed body. The listing
+  time and output size grow with the emitted rows, so this is not a production
+  dataset.

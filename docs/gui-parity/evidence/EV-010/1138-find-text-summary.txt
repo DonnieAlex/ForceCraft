@@ -1,0 +1,33 @@
+Find Text summary (issue #475)
+==============================
+
+Delivered
+---------
+* A local Find Text view over `user-grep`, with text, depot/workspace scope,
+  case-fold option, Max lines, local result filter, and a bounded table of
+  File, Rev, Line and Text.
+* Explicit cap and more-results state instead of silently dropping matches.
+* Navigation to the containing folder, real table row, matched revision and
+  line highlight.
+* Changed-file notice that keeps the matched revision, and a missing-row error
+  that clears the pin.
+* Explicit no-match, core-error, skipped-body and invalid-query handling.
+* Search Service and Code Review Service remain disabled with decision 0003's
+  reasons; no network call was added.
+
+Files
+-----
+Gui/src/main.rs
+docs/gui-parity/README.md
+docs/gui-parity/evidence/EV-010/README.md
+docs/gui-parity/evidence/EV-010/1129-*.txt … 1138-*.txt
+
+Residual
+--------
+* The hosted search index and every review action remain out of scope.
+* The content query is not persisted across restarts; it keeps the session's
+  last query only.
+* Skips cannot be counted because the core omits them without a record; the
+  view states the boundary rather than inventing a count.
+* The line highlight is one-shot per jump; a user who scrolls away can reopen
+  the row to reveal the line again.

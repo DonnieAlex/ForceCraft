@@ -1,0 +1,67 @@
+64-client full profile, default path (2026-12-08)
+Issue #479. Commit c42937a, server SHA-256 833c0615..., clean-room client
+SHA-256 c7b61abd....
+
+Claim
+  On the default path (both metadata flags unset), the 64-client / 8-user /
+  128 x 1 MiB profile completes read, submit and sync with zero errors. The
+  median of three fresh-root runs is 4,906 reads/s, 513 submits/s and 1,847
+  syncs/s with the p4 client, and 5,162 reads/s, 533 submits/s and 1,850
+  syncs/s with the fcc client. Read p50 is 21.7-22.1 ms. Peak server RSS is
+  174-175 MiB; a diagnostic run with the lazy-body cache bounded to one entry
+  peaks at 66.4 MiB with the same throughput.
+
+Environment
+  Same host, kernel, binary hashes and flags as record 1119. Workload:
+  2,000 reads at 128 concurrency, 64 submits at 64 concurrency, 128 syncs at
+  64 concurrency, seeded by a real p4 submit through scripts/load-server.py.
+  FORCECRAFT_GROUP_COMMIT_MS stays at its 2 ms default.
+
+Results (median of three runs per row)
+  Client  Reads/s  Submits/s  Syncs/s  Read p50/p99 ms  Submit p50/p99 ms  Sync p50/p99 ms  Peak RSS  CPU
+  p4      4,906    513        1,847    22.07/74.44      82.32/113.25       24.59/38.88      174.35 MiB  1.98 s
+  fcc     5,162    533        1,850    21.69/74.69      85.52/107.40       24.21/39.70      175.27 MiB  2.00 s
+
+  Counts are 2,000 read, 64 submit and 128 sync in every run, with zero
+  errors and no panic/fatal line in the server log.
+
+Individual runs
+  Client Run Reads/s Submits/s Syncs/s Peak RSS  CPU
+  p4     1   5,120.88 513.21   1,808.16 175.51 MiB 1.98 s
+  p4     2   4,905.87 510.05   1,846.95 173.23 MiB 2.32 s
+  p4     3   4,842.44 521.63   1,863.49 174.35 MiB 1.91 s
+  fcc    1   5,176.54 534.40   1,825.15 175.27 MiB 2.00 s
+  fcc    2   4,879.73 533.36   1,850.22 173.33 MiB 2.00 s
+  fcc    3   5,161.89 516.58   2,037.86 176.40 MiB 1.96 s
+
+Comparison with 2026-12-04 (EV-010 135)
+  Client  Then reads/s  Now reads/s  Then p50  Now p50   Then RSS   Now RSS
+  p4      5,629         4,906        12.83 ms   22.07 ms    52.05 MiB  174.35 MiB
+  fcc     6,359         5,162        10.78 ms   21.69 ms    59.64 MiB  175.27 MiB
+
+  Submit and sync throughput are within about 10-20% of the older rows and
+  the host was not idle (10-15 one-minute load). The read p50 roughly doubled
+  and peak RSS roughly tripled.
+
+Peak-RSS diagnostic
+  scripts/load-server.py --profile full, p4 client, with
+  FORCECRAFT_CONTENT_CACHE_BYTES=1 and FORCECRAFT_CONTENT_CACHE_ENTRIES=1:
+    read      2,000  0 errors  p50 22.50 ms  p99 74.70 ms  4,899/s
+    submit       64  0 errors  p50 79.46 ms  p99 113.34 ms   517/s
+    sync        128  0 errors  p50 25.84 ms  p99 38.72 ms   1,731/s
+    peak RSS 66.41 MiB, server CPU 2.13 s
+
+  The same seed and read rotation at 64 clients therefore remain near 66 MiB
+  without cache retention. The extra ~108 MiB in the published rows is
+  retained 1 MiB seed bodies in the default 64 MiB lazy-body cache plus
+  allocator retention, not a metadata map or client memory.
+
+Commands
+  scripts/load-server.py --profile full
+  scripts/load-server.py --profile full --client fcc
+  FORCECRAFT_CONTENT_CACHE_BYTES=1 FORCECRAFT_CONTENT_CACHE_ENTRIES=1 \
+    scripts/load-server.py --profile full
+
+Limits
+  Forked CLI operations on one loopback host; TLS, real disk and multi-host
+  networking are not covered. Absolute throughput includes host contention.

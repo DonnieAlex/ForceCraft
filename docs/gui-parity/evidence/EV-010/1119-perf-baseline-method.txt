@@ -1,0 +1,98 @@
+Performance baseline refresh — method and environment (2026-12-08)
+Issue #479. Records 1119-1128.
+
+Claim
+  The 2026-12-04 baseline tables were re-measured on the current tree with the
+  same harnesses, profiles and environment flags, and the result is recorded
+  with the commit, binary hashes, host state and raw run values. No number in
+  the refreshed table is copied from an earlier record.
+
+Tree
+  commit        c42937a4ee54a9d503662901dc63d840c5399610 at measurement
+                time; origin/master (cdcd133, carrying evidence 1069-1118) was
+                merged into the branch before the push
+  branch        issue/479-perf-baseline
+  server        target/release/forcecraft, SHA-256
+                833c0615ab33c26014cdc55768e7d229a5245462076c069d6d236e36e5a36891
+  clean-room cl target/release/fcc, SHA-256
+                c7b61abd355402862d5fe1bac682fac2af545f1b6f41f5ac47e0233b74ef4019
+  storm client  target/release/fccload, SHA-256
+                c5b92fffec37b09285567ff28afef2baa3704e0f9619fff92c43a0294aa00fc4
+  build         cargo build --release -p forcecraft -p forcecraft-client --bins
+  reference cli /usr/bin/p4, Rev. P4/LINUX26X86_64/2025.2/2882317 (2026/01/27)
+
+Environment
+  host          Linux 6.12.0-264.22.1.el10_3.x86_64 x86_64
+  CPUs          32 logical
+  memory        192,230 MiB total, 144,455 MiB available at the start
+  storage       server roots under /tmp/opencode (tmpfs, 93 GiB free)
+  sandbox       one fresh root and random loopback port per measured run; the
+                load and storm harnesses remove the sandbox unless --keep
+
+Host state
+  The machine was shared during the session. /proc/loadavg sampled at the start
+  reported 9.76 one-minute and 57.90 five-minute load; it stayed in the
+  10-15 one-minute and 34-58 five-minute range through the runs. Wall-clock
+  throughput and latency therefore include scheduler contention and are
+  conservative. Server CPU time is measured from /proc/<pid>/stat and is not
+  affected by the host scheduler, so CPU deltas are the stronger signal. Each
+  load and storm row is the median of three fresh-root runs, matching the
+  method of the previous baseline.
+
+Profiles and exact flags
+  64-client full, default path (both metadata flags unset):
+    scripts/load-server.py --profile full
+    scripts/load-server.py --profile full --client fcc
+
+  64-client full, store+lazy path:
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+      scripts/load-server.py --profile full
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+      scripts/load-server.py --profile full --client fcc
+
+  Mixed 300-session storm, default and store+lazy:
+    PARITY_TMPDIR=/tmp/opencode scripts/session-storm.sh --sessions 300 --mixed
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+      PARITY_TMPDIR=/tmp/opencode scripts/session-storm.sh --sessions 300 --mixed
+
+  1M and 10M acceptance, store+lazy:
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+      TMPDIR=/tmp/opencode SERVER_BIN=target/release/forcecraft \
+      FCC=target/release/fcc \
+      scripts/acceptance-1m.sh --files 1000000 --timeout 1800 --keep
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+      TMPDIR=/tmp/opencode SERVER_BIN=target/release/forcecraft \
+      FCC=target/release/fcc \
+      scripts/acceptance-1m.sh --files 10000000 --timeout 3600 --keep
+
+  1M first write, store+lazy:
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+      TMPDIR=/tmp/opencode SERVER_BIN=target/release/forcecraft \
+      FCC=target/release/fcc \
+      scripts/acceptance-1m.sh --files 1000000 --timeout 1800 \
+        --first-write --keep
+
+  Persistent-session read and write shapes:
+    PARITY_TMPDIR=/tmp/opencode scripts/lock-contention.sh \
+      --sessions N --iterations 100 --persistent [--write-every K]
+
+  The lock harness sets FORCECRAFT_MAX_CONNECTIONS_PER_IP=0 and
+  FORCECRAFT_LOCK_STATS_SECS=1 for its disposable server. No other
+  FORCECRAFT_* variable was set except where a row names it.
+
+What each record holds
+  1120  1M store+lazy acceptance and the 1M first-write check
+  1121  10M store+lazy acceptance
+  1122  64-client full profile, default path, both clients
+  1123  64-client full profile, store+lazy path, both clients
+  1124  mixed 300-session storm, default path
+  1125  mixed 300-session storm, store+lazy path
+  1126  persistent-session read-only shapes at 64 and 256 sessions
+  1127  persistent-session 25%-write and all-write shapes
+  1128  measured effect of the batch 1-3 read/write changes, checks and
+        residual limits
+
+Limits
+  Single host, loopback, no TLS, no proxy and no real disk. Every CLI operation
+  forks a client process. The shared host makes absolute throughput a lower
+  bound; medians and CPU time are used for the comparison.
