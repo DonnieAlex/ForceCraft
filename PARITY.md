@@ -40,23 +40,18 @@ cases. Other harnesses cover commands, authorization, daemons, and topology (see
 
 ## Known compatibility gaps — 2026-12-08
 
-An REA-assisted audit of the shipped 0.2.0 tree against the reference
-`P4D`/`P4` 2025.2/2882317 found three severe differences and seven missing
-feature areas. The full method and evidence index are in
-[`docs/parity-audit-2026-12-08.md`](docs/parity-audit-2026-12-08.md).
+A compatibility review of the shipped surface found severe differences and
+missing features. They are tracked as #506–#515; open hardening items are
+#516–#518. This section is the index only; each issue carries the reproduction
+and acceptance criteria.
 
-P0 (severe): server CLI options are silently ignored and checkpoint modes start
-a normal server (#506); filetype semantics are incomplete for `+k`, `+x` and
-auto-detection (#507); client machine-readable/global options (`-Mj`, `-G`,
-`-z`, `-s`, `-I`, `-x`) are rejected (#508).
+P0: server startup options and checkpoint modes (#506); filetype semantics
+(#507); client machine-readable/global options (#508).
 
-P1 (missing features): client utility commands (#509); 31 administrative and
-observability commands (#510); case-insensitive server mode (#511); server-served
-help topics (#512); identity/locale/retry/scripting options (#513); per-command
-option surface (#514); DVCS packaging/remote commands (#515).
-
-Open review hardening: forwarded-frame replay protection (#516), fail-closed
-randomness (#517) and forwarding connection pooling (#518).
+P1: client utility commands (#509); administrative and observability commands
+(#510); case-insensitive server mode (#511); help topics (#512); identity,
+locale, retry and scripting options (#513); per-command option surface (#514);
+DVCS packaging and remote commands (#515).
 
 ### Historical results
 
