@@ -1,0 +1,21 @@
+Find Text navigation
+====================
+
+Open on a matching row performs a deterministic jump:
+
+1. The view switches to the Files tab and opens it if it was closed.
+2. The address becomes the parent folder of the matched depot path.
+3. A Files listing runs for that folder.
+4. `apply_pending_grep_navigation` finds the real table row whose path equals
+   the matched depot path, selects it and runs the normal row-selected path.
+5. The matched revision is pinned in `preview_pin`, so `preview_target` reads
+   `depot#rev` instead of a newer local body or current head.
+6. The preview opens on its detail tab and `PreviewState.focus_line` carries
+   the line number. The text preview paints the row and scrolls it into view
+   once; the line number comes from the match, not from a guessed offset.
+
+The jump stores `GrepNavigation { depot, rev, line }` until the listing
+arrives. The selection is made against `visible_rows(Files)`, so a stale or
+filtered index cannot select a different file.
+
+The status line reports the opened path, line and revision.

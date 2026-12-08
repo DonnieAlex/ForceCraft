@@ -1,0 +1,41 @@
+Find Text local result view — design (issue #475)
+=================================================
+
+Problem
+-------
+The desktop search surface could run a file-name query only. Content search
+existed in the core as the `user-grep` wire command, exposed by the client as
+`grep`, but the GUI had no result model, no navigation and no cap state. The
+hosted Search Service and Code Review Service remain out of scope because no
+index, review endpoint, credential or upload path exists (decision 0003).
+
+Decision
+--------
+Add a second Find tab backed by the existing `user-grep` command:
+
+* A separate `FindTextState` owns the query, scope, cap, matches, selection,
+  error, notice and more-results flag. It cannot clear or reselect the Find
+  File rows.
+* The core emits one numbered record per matching line. The view parses
+  `//depot/path#rev:line:content`, keeps the revision from the match, and treats
+  only the first two colons as structural.
+* Collection is bounded locally because the core has no result cap on this
+  command. The view counts every matching line and stores at most the selected
+  cap; the difference is an explicit more-results state.
+* Navigation lists the containing folder with `user-files`, selects the real
+  row, pins the matched depot revision for the preview, and reveals the line.
+* No new network path was added. Find Text sends only `user-grep` to the
+  configured server. Search Service and Code Review Service remain disabled
+  with their existing reasons.
+
+Changed files
+-------------
+Gui/src/main.rs
+docs/gui-parity/README.md
+docs/gui-parity/evidence/EV-010/README.md
+docs/gui-parity/evidence/EV-010/1129-*.txt … 1138-*.txt
+
+Compatibility
+-------------
+The wire command, flags (`-i`, `-n`, `-e`), filespec syntax and line format are
+unchanged. The work is a client-side view over existing records.
