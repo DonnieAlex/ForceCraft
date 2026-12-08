@@ -1,0 +1,25 @@
+Recovery is denied to non-admins and refused for a live lock
+Task: #463
+
+Non-admin denial
+----------------
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::non_admin_cannot_recover_an_orphaned_lock
+running 1 test
+test lock_enforcement_tests::non_admin_cannot_recover_an_orphaned_lock ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+
+User bob (write access, not super) sends the same `-f -r` recovery request for
+an orphaned lock. The server answers "You don't have permission for this
+operation." The orphan-ws open row remains locked.
+
+Live lock refusal
+-----------------
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::admin_cannot_recover_a_live_lock
+running 1 test
+test lock_enforcement_tests::admin_cannot_recover_a_live_lock ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+
+Client ws1 is present in the active client map and owns the locked open.
+Admin sends `-f -r "force a live lock"`. The server refuses with a message
+naming "alice@ws1" and states that only an orphaned lock can be recovered. The
+ws1 open remains locked, so a live owner is never silently stolen.

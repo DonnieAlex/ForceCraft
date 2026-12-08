@@ -1,0 +1,48 @@
+Lock enforcement checks
+Task: #463
+Branch: issue/463-lock-enforcement
+
+Commands and results
+--------------------
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft lock
+test result: ok. 5 passed; 0 failed; 0 ignored; 205 filtered out
+test result: ok. 24 passed; 0 failed; 0 ignored; 321 filtered out
+(the 24 include the 13 new lock_enforcement_tests and the existing lock,
+exclusive, poisoned-lock and resolve tests selected by the filter)
+exit 0
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft
+test result: ok. 345 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+exit 0
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo check -p forcecraft
+Finished `dev` profile [unoptimized + debuginfo] target(s)
+exit 0
+
+$ ./scripts/check-original-prose.sh
+original-prose: ok
+exit 0
+
+$ git diff --check
+(no output)
+exit 0
+
+Evidence index
+--------------
+$ ./scripts/check-evidence-index.sh
+evidence-index: missing number 849 (no 849-* file)
+...
+evidence-index: missing number 858 (no 858-* file)
+exit 1
+
+This is the expected cross-issue gap. Issue #465 owns records 849–858 and
+merges first; this branch deliberately adds only 859–868 and does not
+renumber or fill that range. All ten #463 files are named in
+docs/gui-parity/evidence/EV-010/README.md, so the only reported problem is the
+known gap. Re-running after #465 merges should make the set contiguous.
+
+Warnings
+--------
+The server test build reports the pre-existing `unused import: Write` warning
+in Server/src/auditship.rs:726 and the pre-existing unused `mut` warning in the
+upload-spool test fixture. Neither is in the changed lock code.

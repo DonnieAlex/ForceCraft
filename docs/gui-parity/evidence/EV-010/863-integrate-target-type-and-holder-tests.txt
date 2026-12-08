@@ -1,0 +1,38 @@
+Integrate uses the target type and permits the lock holder
+Task: #463
+
+Target type
+-----------
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::integrate_uses_the_target_type
+running 1 test
+test lock_enforcement_tests::integrate_uses_the_target_type_for_its_exclusive_open ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+
+Source //depot/src.txt is plain text. Destination //depot/dst.bin is
+`binary+l` and exists in the depot. Client ws2 integrates source to
+destination. The resulting ws2 open has locked=true and file_type "binary+l".
+Before this change the handler used the source head type, which would have
+opened a `+l` destination without a lock and let a third client in.
+
+Lock holder
+-----------
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::integrate_allows_the_lock_holder
+running 1 test
+test lock_enforcement_tests::integrate_allows_the_lock_holder_to_copy_from_its_file ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+
+Client ws1 owns the `+l` source //depot/a.bin and integrates it to a new
+//depot/copy.bin. No exclusive refusal is emitted and the new open belongs to
+ws1, so the current holder can copy its own file.
+
+Merge uses the same target type
+-------------------------------
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::merge_uses_the_target_type
+running 1 test
+test lock_enforcement_tests::merge_uses_the_target_type_for_its_exclusive_open ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+
+The merge handler now follows the same rule: a plain-text source merged into
+the existing `binary+l` destination opens that destination with locked=true
+and file_type "binary+l". This keeps merge consistent with integrate instead
+of using the source type for the target open.
