@@ -5,11 +5,12 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1068 numbered records, contiguous 1-1068, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
-1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
-1049-1058 (#473) and 1059-1068 (#515) were added in order. The earlier 1-597
-records are unchanged. The batch 2account binding and redaction, `+l` type preservation, targeted unshelve
+Index status (2026-12-08): 1098 numbered records, contiguous 1-1098 after the
+ordered additions, and every record stays named below. The ranges 989-998
+(#471), 999-1008 (#508), 1009-1018 (#517), 1019-1028 (#472), 1029-1038
+(#509), 1039-1048 (#516), 1049-1058 (#473), 1059-1068 (#515), 1069-1078
+(#474), 1079-1088 (#513) and 1089-1098 (#512) were added in order. The
+earlier 1-597 records are unchanged. The batch 2account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
 GUI/client review records 909–918 cover MFA success classification, enrollment
 capture clearing, shelf promotion acknowledgements, the unused-helper removal
@@ -3028,3 +3029,36 @@ stable record format; no record can be saved until a store and a reopened
 decision exist. The two earlier evidence ranges 1039-1048 (#516) and 1049-1058
 (#473) must merge before this range, so the local evidence-index check reports
 those numbers as missing until then.
+
+## Help-topic surface (2026-12-08)
+
+Issue #512 fills the local help surface. `fcc help commands` groups every
+supported command under client, administration and repository (DVCS) headings
+and keeps the seven unavailable DVCS names in a separate section.
+`fcc help administration` names the implemented admin subcommands and the
+server areas that do not exist, `fcc help filetypes` documents the base types,
+modifiers, retention range, archive-trigger refusals and historical aliases,
+and every command-map key has a `fcc help <command>` topic with the options
+the client or server honors. Help runs entirely from local text and opens no
+connection. Records 1069-1078 (#474) and 1079-1088 (#513) merge before this
+range; records 1089-1098 follow.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1089-help-topics-design.txt`](1089-help-topics-design.txt) | #512 | Local topic model, canonical command records, alias resolution and prose rule. |
+| [`1090-help-commands.txt`](1090-help-commands.txt) | #512 | Live grouped command list, all 119 map keys plus utilities and the unavailable DVCS section. |
+| [`1091-help-administration.txt`](1091-help-administration.txt) | #512 | Implemented admin subcommands and the explicit unavailable server areas. |
+| [`1092-help-filetypes.txt`](1092-help-filetypes.txt) | #512 | Base types, modifiers, 1-3 retention, +X/+E refusal, aliases and auto-detection. |
+| [`1093-help-per-command-options.txt`](1093-help-per-command-options.txt) | #512 | Per-command usage and option coverage, including #508/#509/#513/#515 boundaries. |
+| [`1094-help-unknown-topic.txt`](1094-help-unknown-topic.txt) | #512 | Unknown-topic exit 1, help-only topics, refusals and the corrected init usage line. |
+| [`1095-help-local-only.txt`](1095-help-local-only.txt) | #512 | Network trace with port 127.0.0.1:1 shows no socket call and no stderr. |
+| [`1096-help-tests.txt`](1096-help-tests.txt) | #512 | Test names, coverage and the 127 library + 48 binary + 8 golden result. |
+| [`1097-help-checks.txt`](1097-help-checks.txt) | #512 | Test, check, prose, whitespace and evidence-order notes. |
+| [`1098-help-summary.txt`](1098-help-summary.txt) | #512 | Delivered surface, file scope and residuals. |
+
+Residual: the text is static and does not vary by server version. The #513
+option names are documented so the merged branch stays consistent, but this
+worktree alone does not implement their parsing. `integrated`, `logger`,
+`journalcopy` and `broker` are documented at their real empty or refused
+boundary rather than as full features. The local evidence-index check reports
+1069-1088 as missing until #474 and #513 merge.

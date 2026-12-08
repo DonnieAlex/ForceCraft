@@ -1,0 +1,40 @@
+Help-topic summary (issue #512)
+
+Date: 2026-12-08
+Branch: issue/512-help-topics
+Client SHA-256: 5ed61b5b063af3f956591ee8b2d48287c1daa585360b913f40f58da29e2c5025
+
+Delivered
+- `fcc help commands` lists every supported command in client,
+  administration and repository (DVCS) groups, with one-line summaries and a
+  separate unavailable-DVCS section.
+- `fcc help administration` names the implemented administrative commands and
+  admin subcommands and explicitly lists the areas that are not implemented,
+  including the unavailable admin subcommands, LDAP, license, obliterate,
+  failover, log tools, resource monitoring and the replica boundary.
+- `fcc help filetypes` documents the base types, accepted modifiers, the 1-3
+  retention range, the +X/+E archive-trigger refusal, every historical alias
+  and the auto-detection boundary.
+- `fcc help <command>` exists for all 119 command-map keys, aliases included,
+  and documents the options the client or server honors. Selected topics cover
+  #508 output options, #513 host/language/retry/script boundaries, #509 local
+  utilities and #515 refusals.
+- `fcc help` remains a local summary and points at the new topics. Help never
+  opens a connection, reads a ticket or writes settings.
+- The unsupported-DVCS usage line now names the requested command instead of a
+  literal `{topic}`.
+
+Files
+- Client/src/main.rs: help records, group renderers, four help-only topics,
+  topic validation, global help options and tests.
+- docs/gui-parity/evidence/EV-010/1089-1098 and README.md index.
+
+Residual
+- Help text is static local prose; it does not ask a connected server for a
+  topic and does not vary by server version.
+- #513 option text is present so the merged branch is consistent; this
+  worktree alone does not implement its parsing.
+- `integrated`, `logger`, `journalcopy` and `broker` are documented at the
+  boundary the server actually provides (empty/refused), not as full features.
+- Evidence-index continuity for 1069-1088 depends on the earlier #474 and #513
+  merges; this range stays 1089-1098.

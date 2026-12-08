@@ -1,0 +1,49 @@
+Per-command help topics (issue #512)
+
+Date: 2026-12-08
+Client SHA-256: 5ed61b5b063af3f956591ee8b2d48287c1daa585360b913f40f58da29e2c5025
+
+Coverage
+- All 119 keys accepted by the command map have a `fcc help` topic.
+- Aliases such as open, blame, changelist(s), workspace(s), rec, rename and
+  update print the canonical usage and the alias wire name.
+- Local utilities aliases/ignores/set/tickets, plus help, version and trust,
+  keep their local-only topics.
+- Unsupported DVCS names keep their refusal topics: init, clone, fetch,
+  remote, remotes, zip and unzip.
+
+Options documented (selected)
+  add       -n, -t TYPE
+  edit      -n, -t TYPE
+  files     -e, -m MAX
+  fstat     -T FIELDS, -Oa
+  print     -q, -a, -T TRAIT, -o FILE
+  sync      -f, -k, -n, -q and #REV/#head/#have selectors
+  submit    -d TEXT, -c CHANGE, -r
+  opened    -a, -C CLIENT, -c CHANGE
+  changes   -s STATUS, -l, -c CLIENT, -u USER, -m MAX
+  shelve    -c, -d, -g/--global (ForceCraft extension)
+  unshelve  -s CHANGE, -c CHANGE
+  reshelve  -s CHANGE, -c CHANGE
+  resolve   -n, -ay, -at, -am, -as, -af
+  admin     supported subcommands and quota flags only
+  graph     log, rev-list, cat-file, -n REPO, -m, -t, -o FILE
+  repo      -o, -i, -d
+  push/pull FORCECRAFT_EDGE / FORCECRAFT_MASTER and the replication boundary
+
+Surface options
+- Global help names the #508 output options (-Mj, -G, -z, -s, -I, -x, -b)
+  and the #513 boundaries (-H/--host, -L/--language, -r/--retries,
+  --script), plus the P4HOST/P4LANGUAGE environment spellings.
+- Local utility topics retain the #509 behavior: alias expansion and cycles,
+  ignore sources, set precedence and hidden secrets, and ticket metadata.
+- The #515 refusals state that no connection is opened and no local state is
+  written, and the unsupported usage line now names the requested command
+  instead of a literal `{topic}`.
+
+Example: `fcc help print`
+usage: fcc [global options] print [-q] [-a] [-T TRAIT] [-o FILE] [FILE[#REV|#head|#have]] ...
+
+Wire command: user-print
+
+Writes file content exactly as stored. `-q` omits the header; `-a` prints every revision; `-T` selects an attribute trait. `-o FILE` is handled by the client and writes the bytes to a local file; an interrupted transfer can resume.
