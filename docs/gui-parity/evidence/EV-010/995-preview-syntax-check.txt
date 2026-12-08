@@ -1,0 +1,19 @@
+Preview syntax build check (#471)
+
+Command
+-------
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo check -p forcecraft-gui
+
+Result
+------
+Finished `dev` profile [unoptimized + debuginfo] target(s)
+No warnings, no errors. The highlighter is a single-crate change in
+Gui/src/main.rs; no dependency, feature or build script was added.
+
+Full GUI suite
+--------------
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft-gui
+
+400 passed, 0 failed, 0 ignored.

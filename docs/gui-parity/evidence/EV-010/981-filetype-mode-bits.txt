@@ -1,0 +1,28 @@
+Issue #507: executable, writable and modtime modifiers
+
+Download message
+- client-OpenFile now carries fileType and, when the head preserves time, mtime.
+- perms is derived from the type: ro, rw, rox or rwx.
+
+Client workspace mapping (Unix)
+- ro  -> 0444
+- rw  -> 0644
+- rox -> 0555
+- rwx -> 0755
+
+Close path
+- The downloaded body is verified, renamed into place, then perms is applied.
+- For +m the client applies the server-supplied mtime after the rename.
+- A failure to restore the timestamp is best effort and does not fail a verified
+  transfer.
+
+Edit path
+- Opening for edit still forces a writable mode. An executable edit type uses
+  rwx; other edit types use rw.
+- The existing +l enforcement is unchanged; this work does not relax exclusive
+  opens.
+
+Upload path
+- The client reports the local modification time in the final submit frame.
+- The server stores that value only for a +m head; other types use commit time.
+- Sync of a +m head returns the stored value and the client restores it.

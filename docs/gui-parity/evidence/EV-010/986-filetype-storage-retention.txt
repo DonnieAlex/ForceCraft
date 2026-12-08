@@ -1,0 +1,24 @@
+Issue #507: storage modifier and retention handling
+
+Accepted storage modifiers
+- +C, +D and +F are accepted and preserved in the type string. The store keeps
+  one content-addressed body per distinct revision body; +F is the exact shape,
+  while +C and +D retain their documented type token without changing bytes.
+- +X and +E need an archive trigger. The server does not run one, so both are
+  rejected at add, edit, reopen, move and typemap validation with an explicit
+  "archive trigger" reason instead of being stored silently.
+
+Retention
+- +S keeps one revision.
+- +S1, +S2 and +S3 keep that many newest revisions.
+- +S0 and counts above 3 are rejected before an open is written.
+- Retention is applied after a successful commit: older entries are removed
+  from the revision list while head_rev stays monotonic.
+
+Tests
+  filetype_semantics_tests::historical_aliases_expand_to_base_and_modifiers
+  filetype_semantics_tests::unsupported_storage_modifiers_are_rejected_explicitly
+  filetype_semantics_tests::storage_and_mode_helpers_report_the_documented_bits
+  stream_creation_tests::retention_modifier_purges_older_revisions_on_submit
+- The retention fixture submits revision 1 and revision 2 with text+S1 and then
+  observes head_rev 2 with one revision row.

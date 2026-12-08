@@ -1,0 +1,31 @@
+Issue #507: summary and residuals
+
+Delivered
+- +k and +ko keyword expansion for the documented keyword set, including the
+  UTC and TZ forms, written at submit time and stable across syncs.
+- Binary-storage types are never keyword-rewritten.
+- Client +x, +w and +m handling on download close; writable/executable mode
+  bits and preserved modification time are applied to the workspace copy.
+- Upload reports the local modification time, and the server keeps it only for
+  a +m head.
+- Automatic text/binary/executable detection for add and reconcile when no -t
+  is supplied, with typemap precedence preserved.
+- Alias expansion for the historical type names.
+- +S/<n> retention and explicit rejection of archive-trigger storage.
+
+Files
+- Server/src/main.rs
+- Client/src/session.rs
+- docs/gui-parity/evidence/EV-010/979-988 and the EV-010 index
+
+Residuals
+- The physical blob store is content addressed and full. +C and +D keep their
+  type token but do not switch the on-disk representation; only +F is exact.
+  +X and +E are refused rather than approximated.
+- Keyword expansion is skipped above 64 MiB per body, so a very large text
+  body keeps its literal keywords.
+- The DateTime family reports UTC because the server advertises tzoffset 0.
+- The live checks drive the in-process protocol handler and the client library,
+  not a separate remote host. The Unix mode assertions are cfg(unix).
+- A reference client that does not send fileType keeps the previous text
+  fallback for untyped adds and reconcile entries.
