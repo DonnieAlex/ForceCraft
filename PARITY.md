@@ -31,29 +31,35 @@ store+lazy mode (`FORCECRAFT_METADATA_STORE=1`,
 | Server | `p4d` `2025.2/2882317` | `forcecraft` `0.2.0` | 81 | **81** | **0** | 2026-12-07 |
 | Client | `p4` `2025.2/2882317` | `fcc` `0.2.0` | 69 | **69** | **0** | 2026-12-07 |
 
-Both suites exit `0`. The workspace suite is **1076 tests** (server 577, client 129,
-GUI 370). These numbers are a measured status, not a claim of complete
+Both suites exit `0`. The workspace suite is **1257 tests** (server 638, client 197,
+GUI 422). These numbers are a measured status, not a claim of complete
 parity. The server suite covers an 81-case read/write-command matrix after an
 identical two-revision write flow; the client suite covers 69 client-focused
 cases. Other harnesses cover commands, authorization, daemons, and topology (see
 [Coverage](#coverage)).
 
-## Known compatibility gaps — 2026-12-08
+## Compatibility review — 2026-12-08
 
-A compatibility review of the shipped surface found severe differences and
-missing features. They are tracked as #506–#515; open hardening items are
-#516–#518. This section is the index only; each issue carries the reproduction
-and acceptance criteria.
+The review's findings are delivered or explicitly refused:
 
-P0: server startup options and checkpoint modes (#506); filetype semantics
-(#507); client machine-readable/global options (#508).
+- Server startup options and checkpoint/journal modes (#506).
+- Filetype keywords, mode bits, auto-detection and aliases (#507).
+- Client `-Mj`/`-z`/`-G`/`-s`/`-I`/`-x` output and global options (#508).
+- Client `aliases`, `ignores`, `set` and `tickets` (#509).
+- Administrative and observability commands, with explicit refusals where the
+  storage or HA model cannot support an operation (#510).
+- Case-insensitive server mode with collision refusal (#511).
+- Help topics (#512), identity/retry/language/scripting boundaries (#513), and
+  the per-command option contract (#514).
+- DVCS transfer, remote records and offline packages remain out of scope for
+  0.2.x ([decision 0008](docs/decisions/0008-dvcs-transfer-boundary.md)); the
+  four commands refuse precisely (#515).
+- Forwarded-frame replay protection (#516) and a bounded forwarding cap (#518);
+  security tokens fail closed when randomness is unavailable (#517).
 
-P1: client utility commands (#509); administrative and observability commands
-(#510); case-insensitive server mode (#511); help topics (#512); identity,
-locale, retry and scripting options (#513); per-command option surface (#514);
-DVCS packaging and remote commands (#515; [decision 0008](docs/decisions/0008-dvcs-transfer-boundary.md)
-keeps transfer out of scope for 0.2.x and leaves #515 the explicit refusal and
-help surface).
+The only open platform item is the Windows service smoke (#235); macOS is
+unsupported (decision 0007). DVCS transfer is a documented non-goal, not an
+unfinished implementation.
 
 ### Historical results
 
@@ -118,7 +124,7 @@ wording or unsupported tunables; all of them are now fixed.
 | [`scripts/parity-authz.sh`](scripts/parity-authz.sh) | 70 | Protections, security levels, ownership, and restricted commands. |
 | [`scripts/daemons.sh`](scripts/daemons.sh) | — | Proxy and broker pass-through smoke tests. |
 | [`scripts/topology.sh`](scripts/topology.sh) | — | Broker → proxy → server integrated smoke test. |
-| `cargo test --workspace` | 1076 | Server 577 (574 unit + 3 replication integration), client 129, GUI 370. |
+| `cargo test --workspace` | 1257 | Server 638 (625 unit + 13 integration), client 197, GUI 422. |
 
 All of the above pass at the recorded heads; the server suite is 81/81 and the
 client suite is 69/69.

@@ -7,7 +7,7 @@ Scope: ForceCraft server, client-facing behaviour, administration UI
 Non-goal: reproducing or linking vendor code or its on-disk database format.
 Compatibility target: `p4` wire protocol and command semantics only.
 
-## Status as of 2026-12-07
+## Status as of 2026-12-08
 
 Delivered:
 
@@ -28,6 +28,16 @@ Delivered:
   the requested revision, hydrate a lazy history on demand and fail explicitly
   when the revision is absent (#457). Change, date, label and range selectors
   are still unsupported.
+- Operational compatibility: the server accepts the documented startup options
+  and checkpoint/journal modes, rejecting unknown arguments before binding
+  (#506); filetype keywords, mode bits, auto-detection, aliases and retention
+  are implemented (#507); case-insensitive mode, with collision refusal and
+  restart persistence, is available (#511); and the administrative/observability
+  surface covers journals/logs, database checks, lockstats, storage reads,
+  identity renames, jobspec, log control and LDAP listing, with explicit
+  refusals where the storage or HA model cannot support an operation (#510).
+- Forwarding hardening: signed per-replica counters persisted on both sides
+  (#516) and a bounded in-flight cap (#518) protect the metadata/lock relay.
 - Durability: `FORCECRAFT_STRICT_WAL=1` commits each mutating command before
   its release and surfaces commit failure (EV-010 608–609); submit and shelve
   persist before the success message.
@@ -49,13 +59,13 @@ Delivered:
   [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
 
 Remaining: journal-backed forwarding of depot-content writes (the bounded
-in-server metadata/lock relay is implemented); optional striped/row locking
-(only if a persistent-session harness shows saturation); promoting store+lazy
-from opt-in to the default path; `fstat` match-set materialization for wildcard
-and bare-basename inputs; hosted search/review, DVCS clone/fetch/push and OS
-association packaging in the GUI; Windows live service smoke (#235) and macOS
-support. The scoped deliveries above are not a claim of complete product
-parity.
+in-server metadata/lock relay is implemented); the store+lazy read-path CPU and
+peak-RSS regression recorded in the 2026-12-08 baseline; `fstat` match-set
+materialization for wildcard and bare-basename inputs; hosted search/review and
+OS association packaging in the GUI; Windows live service smoke (#235). The
+persistent-session evaluation kept the current `RwLock` (no striped rewrite);
+case-insensitive mode folds ASCII only. macOS is unsupported (decision 0007).
+The scoped deliveries above are not a claim of complete product parity.
 
 The storage-v2 design and milestone checklists in §3–§7 are retained as the
 plan of record; §2 records the current implementation and marks the pre-store
