@@ -1,0 +1,42 @@
+Issue #508 — -z tagged records
+
+Live disposable server. Each record is `field value` lines followed by a blank
+line. Values with newlines escape them so the record boundary stays visible.
+
+$ fcc -z files //depot/...
+recordType message
+serverCode 352327915
+depotFile //depot/a.txt
+depotRev #1
+action add
+change change 1
+type text
+message //depot/a.txt#1 - add change 1 (text)
+
+recordType message
+serverCode 352327915
+depotFile //depot/b.txt
+depotRev #1
+action add
+change change 1
+type text
+message //depot/b.txt#1 - add change 1 (text)
+
+Error and warning records use the same shape and go to stderr:
+
+$ fcc -z files //depot/missing 2>&1 >/dev/null
+recordType error
+severity error
+error Access denied.
+serverCode 805306368
+
+$ fcc -z opened 2>&1 >/dev/null
+recordType warning
+serverCode 554768759
+severity warning
+warning File(s) not opened on this client.
+
+Golden tests:
+- tagged_output_matches_golden (files.ztag.txt)
+- error_records_match_golden_and_stay_on_stderr (error.ztag.txt)
+- output::tagged_records_use_field_value_lines_and_a_blank_separator
