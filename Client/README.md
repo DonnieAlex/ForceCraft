@@ -356,10 +356,12 @@ Server-supplied paths are checked before writing: relative paths and paths with
   are reported as untracked.
 - Replica replication (`pull`, `push`) assumes the server side has been
   configured with `FORCECRAFT_REPL_SECRET` and peer addresses. It moves
-  ForceCraft server state, not Git commits. `fetch`, `clone` and `init` are not
-  available: the server exposes no transfer service, and the client refuses
-  them before connecting. Repository administration (`repo`, `repos`) and
-  read-only graph queries are the supported DVCS subset; see
+  ForceCraft server state, not Git commits. `fetch`, `clone`, `init`, `remote`,
+  `remotes`, `zip` and `unzip` are not available: the server exposes no
+  transfer service and the client has no remote store or verified package
+  format, so each command refuses before connecting or writing local state.
+  Repository administration (`repo`, `repos`) and read-only graph queries are
+  the supported DVCS subset; see
   [`../docs/dvcs-surface.md`](../docs/dvcs-surface.md).
 
 ## License

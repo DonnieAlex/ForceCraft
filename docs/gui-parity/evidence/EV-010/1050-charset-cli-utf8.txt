@@ -1,0 +1,16 @@
+UTF-8 aliases are accepted by both command-line charset options.
+
+$ fcc -C utf8 version
+fcc 0.2.0
+exit=0
+
+$ fcc -CUTF-8 version
+fcc 0.2.0
+exit=0
+
+$ P4CHARSET=utf8 fcc version
+fcc 0.2.0
+exit=0
+
+The accepted spellings are utf8 and utf-8, case-insensitively. They match the
+fixed charset=1 negotiation; they do not enable conversion.

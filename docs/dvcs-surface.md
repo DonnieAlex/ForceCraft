@@ -10,9 +10,10 @@ it fails with a reason. ForceCraft does not create a local mirror that only
 looks synchronized, and it does not substitute a file copy for a clone.
 
 Transfer, remote records and offline packages are explicit non-goals for the
-0.2.x line. The wider command surface is tracked by
-[#515](https://github.com/DonnieAlex/ForceCraft/issues/515), which must add
-precise refusals until a real transport is approved.
+0.2.x line. Issue
+[#515](https://github.com/DonnieAlex/ForceCraft/issues/515) added precise local
+refusals for the remaining transfer names; a real transport still requires a
+reopened decision and an approved design.
 
 ## 1. Supported subset
 
@@ -44,8 +45,8 @@ move any ref.
 | `fetch` | Unsupported | The server has no Git fetch service. `user-fetch` always answers that the service is not configured, and there is no remote, ref negotiation or object transfer. | Fails before connecting, naming the supplied remote or stating that there is no default remote. |
 | `push` (graph) | Unsupported | The `push` name maps to ForceCraft replica replication. It transfers server state to an edge configured with `FORCECRAFT_EDGE`; it does not send Git commits and requires a super user. | `fcc push` runs the replication command. Without an edge it reports that the service is not configured. |
 | `pull` (graph) | Unsupported | The `pull` name maps to replica recovery from a master configured with `FORCECRAFT_MASTER`; it does not receive Git commits and requires a super user. | `fcc pull` runs the replication command. Without a master it reports that pull is only allowed on a replica. |
-| `remote`, `remotes` | Unsupported | There is no remote record, endpoint resolver or transport. A named remote would describe a destination that cannot be contacted. | Not mapped to a command; rejected as unknown today. #515 must replace that with a precise refusal. |
-| `zip`, `unzip` | Unsupported | There is no package layout, manifest, checksum or import validation. A raw archive of the bare directory would not be a verified repository package. | Not mapped to a command; rejected as unknown today. #515 must replace that with a precise refusal. |
+| `remote`, `remotes` | Unsupported | There is no remote record store, endpoint resolver or transport. A named remote would describe a destination that cannot be contacted. | Fails before connecting with a precise message. A supplied `remote -i` form is checked for shape (name, address, repository path, optional full ref) and discarded; no record is read, written or changed. |
+| `zip`, `unzip` | Unsupported | There is no package layout, manifest, checksum, pack writer or reader, or import validation. A raw archive of the bare directory would not be a verified repository package. | Fails before connecting and before any local write, naming the missing package contract and import rules; no archive, target directory or record is created. |
 | Ref listing | Unsupported | `user-graph` exposes `log`, `rev-list` and `cat-file` only. There is no command that lists branches, tags or other refs. | The GUI Git References view states the limit and sends no query. |
 
 The server-side service error for `fetch` is deliberately not reached from the
@@ -87,10 +88,15 @@ wire error path and exit status 1.
 exit status 1. No TCP or TLS connection is attempted, so the message cannot be
 confused with an unreachable server or a wrong port.
 
-`remote`, `remotes`, `zip` and `unzip` have no command mapping yet, so they are
-rejected as unknown commands. #515 owns the change that gives each one a
-precise refusal and a help note; this decision does not add a partial package
-or remote path in their place.
+`remote`, `remotes`, `zip` and `unzip` are also refused locally with exit
+status 1 and write only to stderr. `remote -i` checks a supplied record for the
+required `Remote:`, `Address:` and `Repo:` fields, an optional full `Branch:`,
+a safe remote name, a valid server address, a safe `//` repository path and the
+absence of credential fields or address userinfo. A valid record is reported as
+well formed and then discarded because no store exists. `zip` and `unzip` name
+the missing package format, manifest, pack, checksum, object closure, conflict
+rules and compatibility test, and they create no file, directory or record.
+None of the four reads a default remote or opens a connection.
 
 ## 4. Operator path
 
@@ -122,8 +128,8 @@ offer them:
 - local repository discovery and branch checkout;
 - a graph ref listing command.
 
-The broader command surface is tracked by
-[#515](https://github.com/DonnieAlex/ForceCraft/issues/515). Until that issue
-lands tested refusals, the four unmapped names are unknown commands rather than
-promises. The P2-5 parity row remains blocked and is not marked done by this
-boundary.
+The broader command surface now has tested local refusals from
+[#515](https://github.com/DonnieAlex/ForceCraft/issues/515). The four names
+remain unavailable: no remote record, package archive, import target or local
+checkout can be produced, and no progress or cancellation surface exists. The
+P2-5 parity row remains blocked and is not marked done by this boundary.

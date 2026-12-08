@@ -1,0 +1,20 @@
+Offline package import: live refusal output
+
+Date: 2026-12-08
+Branch: issue/515-dvcs-commands
+Client: target/debug/fcc SHA-256
+  28ed8b945a90784e3a0a0a9aea4bb2217762b4b7976f57193b4a5ea4ee695dfc
+
+The import command names the missing manifest reader, checksum verification and
+conflict rules before it touches the archive or target. No archive was read and
+no target directory was created. Exit status is 1; stdout is empty.
+
+$ fcc unzip /tmp/opencode/fc-515-ev/package.zip /tmp/opencode/fc-515-ev/checkout
+fcc: unzip is not supported: no repository package format, manifest reader or offline transport exists, so an archive cannot be verified or installed; a future implementation needs a versioned manifest (format version, repository name, refs with object ids, default branch, object count, byte count and a SHA-256 digest over a pack), a pack writer and reader, object-closure verification, conflict rules that accept only an empty target or a fast-forward, an archive layout confirmed by a round-trip compatibility test, and a contract that excludes credentials, absolute server paths, configuration and hooks; no local target was created or changed at '/tmp/opencode/fc-515-ev/checkout'; supported commands: repo, repos, graph
+[exit 1]
+
+A future import must verify the digest and object closure before writing, then
+apply the conflict rules from decision 0008 section 5.5. Credentials, absolute
+server paths, server configuration and hooks are excluded from the package
+contract. None of that exists here, so the command refuses instead of unpacking
+an unverified archive.

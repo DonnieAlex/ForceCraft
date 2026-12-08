@@ -1,0 +1,58 @@
+Forwarded-frame signature coverage
+Issue #516
+
+Outer frame fields
+------------------
+func     = fc-forward
+data     = hex-encoded inner client command
+replica  = replica identity, ASCII letters, digits, '.', '-' or '_'
+seq      = positive decimal counter, unique per replica identity
+ts       = decimal Unix timestamp in seconds
+mac      = lowercase hex HMAC-SHA256, 64 characters
+
+Signed input
+------------
+replica || ":" || seq || ":" || timestamp || ":" || payload
+
+The identifier cannot contain ':' because it is validated before signing and
+before verification. The counter and timestamp are decimal digits. There is no
+ambiguous split of the signed bytes, and the verifier rebuilds the same bytes
+from the separate wire fields rather than parsing the concatenation.
+
+Why the counter is in the MAC
+-----------------------------
+If only the payload were signed, an attacker could pair a captured payload
+with a fresh counter and the commit server would accept it as new. If the
+counter were not signed but compared to the store, the same downgrade would
+work. Binding identity and counter to the MAC makes both immutable in transit.
+
+Implementation
+--------------
+Server/src/repl.rs:
+  forward_signed_input()
+  compute_forward_mac()
+  sign_forward_frame()
+  verify_forward_frame()
+  valid_replica_id()
+  random_replica_id()
+
+The existing snapshot signing path (timestamp plus payload) is unchanged, so
+snapshot interoperability and its tests are unaffected. Forwarding uses the new
+construction exclusively.
+
+Verification order in Server/src/main.rs decode_forward_request():
+  1. transport policy (TLS, or explicit plaintext opt-in)
+  2. secret presence
+  3. payload size cap
+  4. replica identity syntax
+  5. counter parse and positive check
+  6. MAC over identity, counter, timestamp and payload
+  7. timestamp window
+  8. atomic counter advance in the metadata store
+  9. hex decode, inner frame decode, trailing-byte check
+ 10. forwarded command subset and user allowlist
+ 11. normal commit handler permission checks
+
+Counter advance happens after the MAC and window checks, so an unauthenticated
+or malformed frame cannot consume a counter value, and before the inner command
+is dispatched, so a valid frame cannot be applied twice.

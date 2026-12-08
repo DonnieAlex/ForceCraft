@@ -1,0 +1,29 @@
+DVCS command surface: refusal design
+
+Task: #515. Decision: docs/decisions/0008-dvcs-transfer-boundary.md.
+
+Decision 0008 keeps repository transfer out of the 0.2.x line. The supported
+surface is repository specification administration (`repo`, `repos`) plus
+read-only graph queries (`graph log`, `graph rev-list`, `graph cat-file`).
+`init`, `clone` and `fetch` already refused locally before connecting. The four
+remaining names had no command mapping and were reported as unknown commands.
+
+This change maps `remote`, `remotes`, `zip` and `unzip` to explicit refusals
+with the same properties:
+
+- the refusal is decided before `ServerAddr::parse`, so no TCP or TLS
+  connection is attempted and the message cannot be mistaken for an
+  unreachable server or a wrong port;
+- the command writes no workspace file, package archive, import target,
+  remote record or settings value;
+- the message names the missing capability, states what a future
+  implementation needs, and lists the supported repository commands;
+- help topics exist for all four and repeat that no connection or local write
+  happens.
+
+No transfer is simulated. There is no `graph cat-file` walk presented as a
+clone, no archive of the bare repository directory, and no remote record that
+could not be resolved. `push` and `pull` keep their replica meaning.
+
+The refusal text is original ForceCraft prose. Command names, wire names and
+short functional tokens are unchanged.

@@ -1,0 +1,39 @@
+DVCS refusals: focused tests
+
+Command:
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client
+
+Results:
+
+  lib unit tests        127 passed, 0 failed
+  fcc bin unit tests     39 passed, 0 failed
+  output golden tests     8 passed, 0 failed
+  fccload unit tests      0
+  doc-tests               0
+
+New command-level coverage in Client/src/main.rs:
+
+  remote_and_package_commands_refuse_precisely
+  remote_record_shape_is_validated_without_storage
+  refused_remote_and_package_commands_write_no_local_state
+
+The first test runs each missing form and checks exit status 1, empty stdout,
+the precise reason, the requirement text and the supported-command list. It
+covers `remote` with no operand, `remote -o origin`, `remote -d 'bad name'`,
+`remotes`, `zip ARCHIVE` and `unzip ARCHIVE TARGET`.
+
+The second test accepts a complete record and rejects a missing Remote, Address
+or Repo field, a non-// repository path, URL userinfo, a credential field, a
+partial branch name and an unsafe remote name. It also checks that a valid
+record is reported as well formed but not stored.
+
+The third test creates a directory with a marker file, runs all four commands
+with that directory as the working directory, and asserts the exit status,
+stderr-only output, unchanged marker, absent archive, absent target and an
+unchanged directory listing.
+
+The existing help test now also checks that all four topics are listed, each
+topic reports the refusal, and no-state wording is present. The existing
+`init`/`clone`/`fetch` test is unchanged and still passes.

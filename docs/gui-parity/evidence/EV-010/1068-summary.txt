@@ -1,0 +1,35 @@
+DVCS refusals: summary and residual
+
+Task: #515 closes the four remaining DVCS command names without adding a
+transport.
+
+remote, remotes
+  The client has no remote store, endpoint resolver or transport. `remote -i`
+  validates a record shape (Remote, Address, Repo and optional full Branch),
+  rejects missing, duplicate, unknown and credential-like fields, URL userinfo,
+  unsafe names, unsafe repository paths and partial branch names, and discards
+  a valid record. `remote -o`, `remote -d` and `remotes` refuse without reading
+  or writing a record.
+
+zip, unzip
+  The client has no versioned manifest, pack writer or reader, digest check,
+  object-closure check, import conflict rule or compatible archive layout. The
+  refusal names every missing part and the future requirements, including the
+  exclusion of credentials, absolute server paths, configuration and hooks. No
+  archive or target is created.
+
+All four commands refuse before address parsing, so no TCP or TLS connection is
+attempted. Each writes only to stderr and exits with status 1. Help topics and
+the main command list state the same boundary. The existing `init`, `clone` and
+`fetch` refusals are unchanged; their help topics now add the no-connection,
+no-local-state line.
+
+Files changed: Client/src/main.rs, Client/README.md, docs/dvcs-surface.md and
+this evidence range. No server file, wire message, GUI file, dependency or
+package layout changed.
+
+Residual: there is still no repository-scoped read or write authorization, no
+ref-listing command, no client object store, no pack or manifest format and no
+transport. P2-5 remains blocked. The remote parser is a validation aid, not a
+record format: it is intentionally undocumented as a stable storage format and
+no record can be saved until a store and a reopened decision exist.

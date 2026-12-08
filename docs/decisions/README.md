@@ -34,6 +34,10 @@ unimplemented.
   and fetch stay refusals, remote/remotes/zip/unzip are non-goals for the
   0.2.x line, and any future transport must reuse the session with
   repository-scoped permissions, atomic refs and package validation.
+- [0009 — Text stays UTF-8; no per-connection charset conversion](0009-charset-boundary.md)
+  — the core negotiates one encoding marker; `-C`, `-Q` and configured charset
+  names accept UTF-8 spellings only, every other value is refused before
+  connecting, and non-UTF-8 text is reported as an error rather than replaced.
 - [0010 — Client identity, retry and language boundaries](0010-client-option-boundaries.md)
   — `-H` and `P4HOST` set the reported host, `-r` retries only pre-command
   connection timeouts (0-10) with no replay, messages stay English-only with

@@ -1,0 +1,37 @@
+Remote commands: live refusal output
+
+Date: 2026-12-08
+Branch: issue/515-dvcs-commands
+Client: target/debug/fcc SHA-256
+  28ed8b945a90784e3a0a0a9aea4bb2217762b4b7976f57193b4a5ea4ee695dfc
+
+No server was running for these commands. Each was decided before address
+parsing, so no connection was attempted. Every case wrote only to stderr and
+exited with status 1.
+
+$ fcc remote
+fcc: remote is not supported: the client has no remote store, endpoint resolver or transport, so a named record would describe a destination that cannot be contacted; no remote name or specification was supplied and no record was read or written; supported commands: repo, repos, graph
+[exit 1]
+
+$ fcc remote -o origin
+fcc: remote is not supported: the client has no remote store, endpoint resolver or transport, so a named record would describe a destination that cannot be contacted; remote 'origin' was not read or written and no record was changed; supported commands: repo, repos, graph
+[exit 1]
+
+$ printf 'Remote:\torigin\nAddress:\tssl:example.invalid:1666\nRepo:\t//depot/repo/alpha\nBranch:\trefs/heads/main\n' | fcc remote -i
+fcc: remote is not supported: the client has no remote store, endpoint resolver or transport, so a named record would describe a destination that cannot be contacted; the supplied record is well formed for remote 'origin' at 'ssl:example.invalid:1666' and repository '//depot/repo/alpha' with default branch 'refs/heads/main' but nothing was stored; supported commands: repo, repos, graph
+[exit 1]
+
+$ printf 'Remote:\torigin\nAddress:\texample.invalid:1666\nRepo:\t//depot/repo/alpha\nPassword:\thunter2\n' | fcc remote -i
+fcc: remote is not supported: the client has no remote store, endpoint resolver or transport, so a named record would describe a destination that cannot be contacted; the supplied record is invalid: field 'Password' would store a credential; a remote record carries no password, token or key; nothing was stored; supported commands: repo, repos, graph
+[exit 1]
+
+$ fcc remote -d 'bad name'
+fcc: remote is not supported: the client has no remote store, endpoint resolver or transport, so a named record would describe a destination that cannot be contacted; remote name 'bad name' is invalid: use letters, digits, dot, underscore or hyphen, starting with a letter or digit; no record was read or written; supported commands: repo, repos, graph
+[exit 1]
+
+$ fcc remotes
+fcc: remotes is not supported: the client has no remote store, so there are no remote records to list; no records were read, written or created; supported commands: repo, repos, graph
+[exit 1]
+
+The valid form proves that shape checking is real; it is not a success path.
+No remote store, configuration file or directory was created.

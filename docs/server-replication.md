@@ -125,6 +125,67 @@ Forwarding requires both sides to share the replication secret and the commit
 server to list the user. Without that configuration the subset returns a
 precise failure and never runs locally.
 
+### Forwarded-frame replay protection
+
+Every forwarded frame carries `replica` and `seq` fields next to `data`, `ts`
+and `mac`. The MAC covers all four values:
+
+```text
+signed_input = replica || ":" || seq || ":" || timestamp || ":" || payload
+mac          = HMAC-SHA256(key = FORCECRAFT_REPL_SECRET, signed_input)
+```
+
+`seq` is a strictly increasing counter for one replica. Rewriting either the
+identity or the counter invalidates the MAC.
+
+Replica side:
+
+- The first forwarded command generates a random replica identifier and writes
+  it, with the last allocated counter, to `<root>/forward.state` (mode 0600).
+  Set `FORCECRAFT_REPLICA_ID` to pin a readable identifier instead; it accepts
+  ASCII letters, digits, `.`, `-` and `_`.
+- The next counter is persisted with an fsync before the request is sent. A
+  crash can therefore skip a value, but it cannot reuse one. A restarted
+  replica resumes its sequence instead of starting over.
+- If the identity cannot be generated or the state file cannot be written,
+  forwarding is refused; no frame is sent.
+
+Commit-server side:
+
+- The last accepted counter for each replica is stored in the authoritative
+  metadata database as `meta(key = 'forward-seq:<replica>')`. It is not part of
+  the replicated `State` and is never sent to a peer.
+- Acceptance is one `IMMEDIATE` SQLite transaction: read the stored value,
+  compare, and write the new value before the inner command is decoded or
+  dispatched. A duplicate or older counter is refused with a replay error and
+  changes no lock, property or change state. Two connections cannot race past
+  the check.
+- The stored value survives a commit-server restart, so a frame captured before
+  the restart is still refused afterwards.
+- The timestamp must also sit within `FORCECRAFT_REPL_WINDOW_SECONDS`
+  (default 300) of the commit server's clock. An out-of-window frame is refused
+  even when its signature and counter format are valid.
+
+Rebuild and rotation:
+
+- A replica rebuilt from an empty root generates a new identifier and starts at
+  counter 1. The old `forward-seq:<old-id>` row is left in place, becomes
+  unreachable, and needs no cleanup. This is the normal rebuild path.
+- Do not reuse a pinned `FORCECRAFT_REPLICA_ID` across a rebuild. If an
+  identifier must be reused, clear its stored row on the commit server before
+  the rebuilt replica forwards again; otherwise its new counter starts below
+  the old floor and every frame is refused until the sequence passes it.
+- Restoring the commit server from an older backup can roll its stored counters
+  back below a replica's current sequence. The replica's higher counter is
+  accepted, but a replica whose counter was already past the restored value
+  waits for the gap; rotate that replica identifier if that is not acceptable.
+
+Plaintext forwarding is refused unless `FORCECRAFT_ALLOW_PLAIN_REPLICATION=1`
+is set explicitly on the commit server; TLS is the default. The opt-in changes
+only transport confidentiality. The HMAC, replica counter and timestamp window
+are still enforced, and a missing secret or an unwritable counter store fails
+closed instead of falling back to unsigned forwarding.
+
 ## Populating a replica
 
 Because there is no replication transport, populate the replica root from a

@@ -1,0 +1,39 @@
+No-state check for the four refusals
+
+Date: 2026-12-08
+Branch: issue/515-dvcs-commands
+Client: target/debug/fcc SHA-256
+  28ed8b945a90784e3a0a0a9aea4bb2217762b4b7976f57193b4a5ea4ee695dfc
+
+Method: create an otherwise empty directory, write a marker file, then run each
+command with that directory as the global working directory. The package paths
+are inside the same directory.
+
+  mkdir /tmp/opencode/fc-515-state
+  printf 'unchanged' > /tmp/opencode/fc-515-state/marker.txt
+  ls -A /tmp/opencode/fc-515-state
+    marker.txt
+
+  fcc -d /tmp/opencode/fc-515-state remote -o origin
+  fcc -d /tmp/opencode/fc-515-state remotes
+  fcc -d /tmp/opencode/fc-515-state zip /tmp/opencode/fc-515-state/repo.zip
+  fcc -d /tmp/opencode/fc-515-state unzip /tmp/opencode/fc-515-state/repo.zip /tmp/opencode/fc-515-state/checkout
+
+Every command exited with status 1 and wrote only to stderr. Afterwards:
+
+  ls -A /tmp/opencode/fc-515-state
+    marker.txt
+
+  cat /tmp/opencode/fc-515-state/marker.txt
+    unchanged
+
+  test -e /tmp/opencode/fc-515-state/repo.zip; echo $?
+    1
+  test -e /tmp/opencode/fc-515-state/checkout; echo $?
+    1
+
+The directory has the same single entry and the marker bytes are unchanged.
+There is no remote record, archive, target directory, settings file or cache.
+The same check is automated in
+`refused_remote_and_package_commands_write_no_local_state`, which also asserts
+that stdout stays empty for each command.

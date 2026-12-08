@@ -1,0 +1,25 @@
+Focused charset tests added by #473.
+
+Client:
+- tests::charset_options_accept_utf8_and_refuse_conversion
+- tests::configured_charset_is_checked_before_connecting
+- missing_option_values_name_the_option now covers -C, -Q, --charset and
+  --command-charset.
+
+Server:
+- mfa_protocol_tests::non_utf8_command_arguments_are_refused_without_replacement
+
+GUI:
+- preview_limit_tests::non_utf8_previews_are_refused_without_replacement
+- localisation_tests::charset_control_reason_names_the_fixed_utf8_core updated
+- mfa_tests::charset_and_mfa_management_controls_state_the_exact_limits updated
+
+Coverage:
+- UTF-8 aliases accepted through short, clustered, long and configured paths.
+- Non-UTF-8 values refused with the option/value/fixed-encoding/no-conversion
+  and #513 in the message.
+- Empty value refused as a missing name.
+- Configured value refused before a connection attempt.
+- Server argument bytes refused without a replacement character and without
+  reaching the handler.
+- Preview refuses non-UTF-8 without U+FFFD and keeps a truncated valid prefix.
