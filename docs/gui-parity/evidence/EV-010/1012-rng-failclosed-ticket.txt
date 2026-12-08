@@ -1,0 +1,17 @@
+Login ticket and proof-of-possession challenge
+
+`issue_ticket_challenge` now requests both random values before it touches
+state. It returns a two-variant error: a random-source failure or an I/O
+failure. A random failure therefore cannot leave a ticket, expiry or challenge
+behind.
+
+Both successful password paths use the same refusal:
+
+- ordinary password login after the password is accepted;
+- MFA login after the second factor is accepted.
+
+The ordinary path sends the login refusal message and releases the request.
+The MFA path also clears the pending account, group and directory state first,
+so the next frame cannot continue a half-finished login. In both paths the
+audit trail records the refusal. I/O errors still propagate as connection
+errors.

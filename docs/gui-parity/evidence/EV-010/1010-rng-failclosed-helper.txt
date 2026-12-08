@@ -1,0 +1,25 @@
+Random helper and error type
+
+`random_bytes` now returns `Result<Vec<u8>, RandomError>`. It allocates the
+buffer, calls the OS source once and returns the error unchanged. No alternate
+material is generated.
+
+`RandomError` is a small public-in-crate type with a fixed display string,
+"the operating system random source is unavailable". It converts into
+`std::io::Error` for call sites that already return I/O results, such as the
+upload spool path.
+
+`random_hex` returns `Result<String, RandomError>` and is a thin hexadecimal
+wrapper. It is used only by security call sites after this change:
+
+- per-connection authentication challenge;
+- login ticket and proof-of-possession challenge;
+- upload-spool temporary name, where the caller already returns I/O results
+  and a refused name simply aborts that upload.
+
+`random_source_ready` asks for one byte and discards it. The MFA command uses
+it to check availability before an enrollment or confirmation starts.
+
+Removed code: the static counter, the time conversion, the process-id seed and
+the SHA-256 expansion loop. The helper no longer imports or depends on those
+values for token material.

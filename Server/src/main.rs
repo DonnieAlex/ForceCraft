@@ -1440,6 +1440,27 @@ fn audit_record(
     }));
 }
 
+/// Record a security operation refused because the OS random source could not
+/// supply bytes. The regular request line still reports whether state changed;
+/// this line adds the reason and makes the failure visible in the audit trail.
+fn audit_random_refusal(
+    user: &str,
+    client: &str,
+    func: &str,
+    peer: Option<std::net::SocketAddr>,
+) {
+    audit_value(serde_json::json!({
+        "time": unix_now(),
+        "user": user.chars().take(256).collect::<String>(),
+        "client": client.chars().take(256).collect::<String>(),
+        "func": func,
+        "ip": peer.map(|addr| addr.ip().to_string()).unwrap_or_default(),
+        "args": "",
+        "result": AUDIT_NO_STATE_CHANGE,
+        "reason": "secure random source unavailable",
+    }));
+}
+
 /// Write one already-built audit record through the local file and, when
 /// configured, the shipping queue.
 fn audit_value(value: serde_json::Value) {
@@ -3206,7 +3227,7 @@ impl Spool {
         let dir = std::path::Path::new(root).join("tmp");
         std::fs::create_dir_all(&dir)?;
         for _ in 0..8 {
-            let path = dir.join(format!("spool-{}", random_hex(16)));
+            let path = dir.join(format!("spool-{}", random_hex(16)?));
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -3908,42 +3929,84 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Fresh cryptographic randomness from the OS, with a time/pid fallback.
-fn random_bytes(len: usize) -> Vec<u8> {
+/// The operating-system random source could not supply bytes.
+///
+/// Security tokens (tickets, challenges, MFA material and password salts) must
+/// never be derived from time, process identifiers or counters, so this is a
+/// hard refusal rather than a degraded mode.
+#[derive(Debug)]
+pub(crate) struct RandomError;
+
+impl std::fmt::Display for RandomError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the operating system random source is unavailable")
+    }
+}
+
+impl std::error::Error for RandomError {}
+
+impl From<RandomError> for std::io::Error {
+    fn from(error: RandomError) -> Self {
+        std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch that makes the next random request fail without
+    /// touching the real OS source.
+    static RANDOM_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_random_failure(enabled: bool) {
+    RANDOM_FAILURE.with(|flag| flag.set(enabled));
+}
+
+/// Test-only guard that makes the random source fail for the current thread
+/// and restores it on drop.
+#[cfg(test)]
+pub(crate) struct RandomFailureGuard;
+
+#[cfg(test)]
+impl RandomFailureGuard {
+    pub(crate) fn enable() -> Self {
+        set_random_failure(true);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RandomFailureGuard {
+    fn drop(&mut self) {
+        set_random_failure(false);
+    }
+}
+
+/// Fresh cryptographic randomness from the operating system.
+///
+/// A failure is returned to the caller; nothing predictable is substituted.
+fn random_bytes(len: usize) -> Result<Vec<u8>, RandomError> {
+    #[cfg(test)]
+    if RANDOM_FAILURE.with(|flag| flag.get()) {
+        return Err(RandomError);
+    }
     let mut buf = vec![0u8; len];
-    if getrandom::getrandom(&mut buf).is_ok() {
-        return buf;
-    }
-    // Defensive fallback only; getrandom uses the OS RNG on Linux and Windows.
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    let mut seed = Vec::new();
-    seed.extend_from_slice(&nanos.to_le_bytes());
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-    seed.extend_from_slice(&counter.to_le_bytes());
-    let mut out = Vec::new();
-    let mut block = 0u64;
-    while out.len() < len {
-        let mut h = Sha256::new();
-        h.update(&seed);
-        h.update(block.to_le_bytes());
-        out.extend_from_slice(&h.finalize());
-        block += 1;
-    }
-    out.truncate(len);
-    out
+    getrandom::getrandom(&mut buf).map_err(|_| RandomError)?;
+    Ok(buf)
+}
+
+/// Confirm that the random source can answer before an operation starts.
+fn random_source_ready() -> Result<(), RandomError> {
+    random_bytes(1).map(|_| ())
 }
 
 fn hex_bytes(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn random_hex(len: usize) -> String {
-    hex_bytes(&random_bytes(len))
+fn random_hex(len: usize) -> Result<String, RandomError> {
+    Ok(hex_bytes(&random_bytes(len)?))
 }
 
 const PASSWORD_ITERATIONS: u32 = 120_000;
@@ -3969,15 +4032,15 @@ fn stretch_password(secret: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
 /// The server never needs the plaintext; the exact bytes the client sends are
 /// salted and stretched with SHA-256 so a copied metadata snapshot does not disclose
 /// reusable password material.
-fn hash_password(secret: &str) -> String {
-    let salt = random_bytes(16);
+fn hash_password(secret: &str) -> Result<String, RandomError> {
+    let salt = random_bytes(16)?;
     let digest = stretch_password(secret.as_bytes(), &salt, PASSWORD_ITERATIONS);
-    format!(
+    Ok(format!(
         "fc1${}${}${}",
         PASSWORD_ITERATIONS,
         hex_bytes(&salt),
         hex_bytes(&digest)
-    )
+    ))
 }
 
 fn verify_password(stored: &str, secret: &str) -> bool {
@@ -4014,6 +4077,19 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, ()> {
 }
 
 const TICKET_LIFETIME_SECS: i64 = 12 * 60 * 60;
+
+/// Refusals used when the operating-system random source cannot answer.
+const RANDOM_UNAVAILABLE_CODE: &str = "819997185";
+const RANDOM_LOGIN_REFUSED: &str =
+    "Secure random data is unavailable, so the login was not completed and no ticket was issued.";
+const RANDOM_MFA_ENROLL_REFUSED: &str =
+    "Secure random data is unavailable, so MFA enrollment was not started.";
+const RANDOM_MFA_CONFIRM_REFUSED: &str =
+    "Secure random data is unavailable, so MFA confirmation was not completed.";
+const RANDOM_PASSWORD_REFUSED: &str =
+    "Secure random data is unavailable, so the password was not changed.";
+const RANDOM_CHALLENGE_REFUSED: &str =
+    "Secure random data is unavailable, so no authentication challenge was issued.";
 
 /// Official `p4` challenge response.
 ///
@@ -4102,9 +4178,31 @@ fn validate_ticket_response(
     constant_time_eq(legacy.as_bytes(), response.as_bytes())
 }
 
+/// A ticket could not be issued because either the random source or the
+/// connection failed.
+enum TicketIssueError {
+    Random(RandomError),
+    Io(std::io::Error),
+}
+
+impl From<RandomError> for TicketIssueError {
+    fn from(error: RandomError) -> Self {
+        Self::Random(error)
+    }
+}
+
+impl From<std::io::Error> for TicketIssueError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 /// Issue a ticket and a fresh proof-of-possession challenge after the password
 /// and any MFA factor have been accepted. The caller owns persistence and audit
 /// bookkeeping; this only updates the ticket maps and writes the two frames.
+///
+/// Both values come from the OS random source before any state changes, so a
+/// failure leaves no ticket behind.
 fn issue_ticket_challenge(
     stream: &mut impl Write,
     fseq: &mut u32,
@@ -4113,10 +4211,10 @@ fn issue_ticket_challenge(
     client: &str,
     server_addr: &str,
     ldap_enabled: bool,
-) -> std::io::Result<String> {
-    let ticket = random_hex(16);
+) -> Result<String, TicketIssueError> {
+    let ticket = random_hex(16)?;
     let expires = unix_now() + TICKET_LIFETIME_SECS;
-    let challenge = random_hex(16);
+    let challenge = random_hex(16)?;
     {
         let mut st = state.write_ok();
         if ldap_enabled {
@@ -9552,12 +9650,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
                 continue;
             }
-            deferred.push(msg);
-            challenge_sent = true;
             let server_addr = advertised_addr(&local);
             // Fresh per-connection challenge: a response captured from an
             // earlier connection cannot be replayed here.
-            let token = random_hex(16);
+            let token = match random_hex(16) {
+                Ok(token) => token,
+                Err(_) => {
+                    audit_random_refusal(&user, &client, &fname, peer);
+                    send_message_line(
+                        &mut stream,
+                        RANDOM_UNAVAILABLE_CODE,
+                        RANDOM_CHALLENGE_REFUSED,
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+            };
+            deferred.push(msg);
+            challenge_sent = true;
             conn_challenge = Some(token.clone());
             let mut ck = Message::new();
             ck.put("serverAddress", server_addr.as_str())
@@ -10398,6 +10509,21 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue;
                 }
 
+                // Enrollment creates a secret and recovery material; confirm
+                // completes that security state. Both refuse when the OS source
+                // cannot supply bytes rather than continuing partially.
+                if matches!(sub, "enroll" | "confirm") && random_source_ready().is_err() {
+                    let message = if sub == "enroll" {
+                        RANDOM_MFA_ENROLL_REFUSED
+                    } else {
+                        RANDOM_MFA_CONFIRM_REFUSED
+                    };
+                    audit_random_refusal(&user, &client, "user-mfa", peer);
+                    send_message_line(&mut stream, RANDOM_UNAVAILABLE_CODE, message, &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+
                 match sub {
                     "status" => {
                         let (enabled, pending, remaining) = {
@@ -10437,9 +10563,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send_release(&mut stream)?;
                             continue;
                         }
-                        let enrollment = {
+                        let enrollment = match {
                             let mut st = state.write_ok();
                             mfa::start_enrollment(&mut st, &target, unix_now())
+                        } {
+                            Ok(enrollment) => enrollment,
+                            Err(_) => {
+                                audit_random_refusal(&user, &client, "user-mfa", peer);
+                                send_message_line(
+                                    &mut stream,
+                                    RANDOM_UNAVAILABLE_CODE,
+                                    RANDOM_MFA_ENROLL_REFUSED,
+                                    &[],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
                         };
                         mutated = true;
                         mark_persist_dirty();
@@ -18408,9 +18547,24 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 } else {
                     let first = passwd_first.take().unwrap();
                     if data == first {
+                        let hashed = match hash_password(&data) {
+                            Ok(hashed) => hashed,
+                            Err(_) => {
+                                passwd_target = None;
+                                audit_random_refusal(&user, &client, "passwd", peer);
+                                send_message_line(
+                                    &mut stream,
+                                    RANDOM_UNAVAILABLE_CODE,
+                                    RANDOM_PASSWORD_REFUSED,
+                                    &[],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                        };
                         {
                             let mut st = state.write_ok();
-                            st.passwords.insert(target.clone(), hash_password(&data));
+                            st.passwords.insert(target.clone(), hashed);
                             st.tickets.remove(&target);
                             st.ticket_checks.remove(&target);
                             st.ticket_expiry.remove(&target);
@@ -18564,10 +18718,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .map(|stored| !stored.starts_with("fc1$"))
                             .unwrap_or(false);
                     if needs_upgrade {
-                        state
-                            .write_ok()
-                            .passwords
-                            .insert(user.clone(), hash_password(&data));
+                        match hash_password(&data) {
+                            Ok(hashed) => {
+                                state
+                                    .write_ok()
+                                    .passwords
+                                    .insert(user.clone(), hashed);
+                            }
+                            Err(_) => {
+                                audit_random_refusal(&user, &client, "login", peer);
+                                send_message_line(
+                                    &mut stream,
+                                    RANDOM_UNAVAILABLE_CODE,
+                                    RANDOM_PASSWORD_REFUSED,
+                                    &[],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                        }
                     }
                     mfa_pending = true;
                     mfa_pending_user = Some(user.clone());
@@ -18585,7 +18754,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     )?;
                     continue;
                 }
-                login_reset_after_success(&user, peer, admission);
                 // Upgrade legacy plaintext/hash records on a successful local
                 // login. Directory logins never touch the local password map.
                 let needs_upgrade = !ldap_enabled
@@ -18596,15 +18764,31 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .map(|stored| !stored.starts_with("fc1$"))
                         .unwrap_or(false);
                 if needs_upgrade {
-                    state
-                        .write_ok()
-                        .passwords
-                        .insert(user.clone(), hash_password(&data));
+                    match hash_password(&data) {
+                        Ok(hashed) => {
+                            state
+                                .write_ok()
+                                .passwords
+                                .insert(user.clone(), hashed);
+                        }
+                        Err(_) => {
+                            audit_random_refusal(&user, &client, "login", peer);
+                            send_message_line(
+                                &mut stream,
+                                RANDOM_UNAVAILABLE_CODE,
+                                RANDOM_PASSWORD_REFUSED,
+                                &[],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                    }
                 }
+                login_reset_after_success(&user, peer, admission);
                 if !ldap_groups.is_empty() {
                     apply_ldap_group_memberships(state, &user, &ldap_groups);
                 }
-                let challenge = issue_ticket_challenge(
+                let challenge = match issue_ticket_challenge(
                     &mut stream,
                     &mut fseq,
                     state,
@@ -18612,7 +18796,21 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     &client,
                     &server_addr,
                     ldap_enabled,
-                )?;
+                ) {
+                    Ok(challenge) => challenge,
+                    Err(TicketIssueError::Random(_)) => {
+                        audit_random_refusal(&user, &client, "login", peer);
+                        send_message_line(
+                            &mut stream,
+                            RANDOM_UNAVAILABLE_CODE,
+                            RANDOM_LOGIN_REFUSED,
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    Err(TicketIssueError::Io(error)) => return Err(error),
+                };
                 // An unauthenticated login frame is exempt from the
                 // generic request guard, so record it directly. A
                 // re-login on an authenticated connection is already
@@ -18690,13 +18888,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     mfa::MfaOutcome::Accepted => {
                         login_reset_after_success(&pending_user, peer, admission);
                         let groups = std::mem::take(&mut mfa_pending_groups);
-                        if !groups.is_empty() {
-                            apply_ldap_group_memberships(state, &pending_user, &groups);
-                        }
                         let server_addr = local
                             .map(|l| l.to_string())
                             .unwrap_or_else(|| "127.0.0.1:1666".to_string());
-                        let challenge = issue_ticket_challenge(
+                        let challenge = match issue_ticket_challenge(
                             &mut stream,
                             &mut fseq,
                             state,
@@ -18704,7 +18899,32 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             &client,
                             &server_addr,
                             mfa_pending_ldap,
-                        )?;
+                        ) {
+                            Ok(challenge) => challenge,
+                            Err(TicketIssueError::Random(_)) => {
+                                mfa_pending = false;
+                                mfa_pending_user = None;
+                                mfa_pending_ldap = false;
+                                audit_random_refusal(
+                                    &pending_user,
+                                    &client,
+                                    "login",
+                                    peer,
+                                );
+                                send_message_line(
+                                    &mut stream,
+                                    RANDOM_UNAVAILABLE_CODE,
+                                    RANDOM_LOGIN_REFUSED,
+                                    &[],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                            Err(TicketIssueError::Io(error)) => return Err(error),
+                        };
+                        if !groups.is_empty() {
+                            apply_ldap_group_memberships(state, &pending_user, &groups);
+                        }
                         mfa_pending = false;
                         mfa_pending_user = None;
                         mfa_pending_ldap = false;
@@ -27973,7 +28193,7 @@ mod lock_enforcement_tests {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-locks-{tag}-{}-{}",
             std::process::id(),
-            random_hex(6)
+            random_hex(6).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -28537,7 +28757,7 @@ mod lock_enforcement_tests {
             let log = std::env::temp_dir().join(format!(
                 "forcecraft-lock-audit-{tag}-{}-{}.json",
                 std::process::id(),
-                random_hex(6)
+                random_hex(6).unwrap()
             ));
             let _ = std::fs::remove_file(&log);
             let previous = std::env::var("FORCECRAFT_AUDIT_LOG").ok();
@@ -28738,7 +28958,7 @@ mod stream_creation_tests {
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-stream-{tag}-{}",
-            random_hex(8)
+            random_hex(8).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -31047,7 +31267,7 @@ mod stability_tests {
 
     #[test]
     fn dirty_save_migrates_undo_content_to_blobs() {
-        let root = std::env::temp_dir().join(format!("fc-dirty-undo-{}", random_hex(8)));
+        let root = std::env::temp_dir().join(format!("fc-dirty-undo-{}", random_hex(8).unwrap()));
         std::fs::create_dir_all(&root).unwrap();
         let root_s = root.to_string_lossy().into_owned();
         let mut st = default_state();
@@ -31486,7 +31706,7 @@ mod quota_tests {
 
     #[test]
     fn submitted_sizes_handles_add_edit_delete_and_missing_spools() {
-        let root = std::env::temp_dir().join(format!("fc-quota-spool-{}", random_hex(8)));
+        let root = std::env::temp_dir().join(format!("fc-quota-spool-{}", random_hex(8).unwrap()));
         let root_s = root.to_string_lossy().into_owned();
         let mut st = default_state();
         st.files.insert("//depot/edit.txt".to_string(), head(5, 1));
@@ -31555,7 +31775,7 @@ mod quota_tests {
             // quota_violation tests cover the arithmetic without them.
             return;
         }
-        let root = std::env::temp_dir().join(format!("fc-quota-depots-{}", random_hex(8)));
+        let root = std::env::temp_dir().join(format!("fc-quota-depots-{}", random_hex(8).unwrap()));
         let root_s = root.to_string_lossy().into_owned();
         metadata::set_quota(&root_s, "depot", "//depot-a", 0, 1000).unwrap();
         metadata::set_quota(&root_s, "depot", "//depot-b", 0, 100).unwrap();
@@ -31578,7 +31798,7 @@ mod quota_tests {
     }
 
     fn quota_root(tag: &str) -> (std::path::PathBuf, String) {
-        let root = std::env::temp_dir().join(format!("fc-quota-{tag}-{}", random_hex(8)));
+        let root = std::env::temp_dir().join(format!("fc-quota-{tag}-{}", random_hex(8).unwrap()));
         let root_s = root.to_string_lossy().into_owned();
         (root, root_s)
     }
@@ -31745,7 +31965,7 @@ mod resolve_tests {
     }
 
     fn temp_workspace(tag: &str, content: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("fc-resolve-{tag}-{}", random_hex(8)));
+        let dir = std::env::temp_dir().join(format!("fc-resolve-{tag}-{}", random_hex(8).unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("file.txt");
         std::fs::write(&path, content).unwrap();
@@ -33131,7 +33351,7 @@ mod cert_map_tests {
         std::env::temp_dir().join(format!(
             "fc-certmap-{tag}-{}-{}.txt",
             std::process::id(),
-            random_hex(4)
+            random_hex(4).unwrap()
         ))
     }
 
@@ -33381,7 +33601,7 @@ mod cert_map_tests {
         let dir = std::env::temp_dir().join(format!(
             "fc-certmap-conn-{tag}-{}-{}",
             std::process::id(),
-            random_hex(6)
+            random_hex(6).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -33602,7 +33822,7 @@ mod security_tests {
 
     #[test]
     fn workspace_paths_cannot_escape_the_client_root() {
-        let root = std::env::temp_dir().join(format!("fc-path-{}", random_hex(6)));
+        let root = std::env::temp_dir().join(format!("fc-path-{}", random_hex(6).unwrap()));
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/file.txt"), b"x").unwrap();
         #[cfg(unix)]
@@ -33623,7 +33843,7 @@ mod security_tests {
     #[test]
     fn login_backoff_starts_after_five_failures_and_clears() {
         let peer: Option<std::net::SocketAddr> = Some("127.0.0.1:12345".parse().unwrap());
-        let user = format!("backoff-{}", random_hex(4));
+        let user = format!("backoff-{}", random_hex(4).unwrap());
         for _ in 0..4 {
             record_login_failure(&user, peer);
             assert!(login_backoff(&user, peer).is_none());
@@ -33696,12 +33916,12 @@ mod security_tests {
 
     #[test]
     fn password_hash_roundtrips_and_rejects_wrong_secret() {
-        let stored = hash_password("secret-value");
+        let stored = hash_password("secret-value").unwrap();
         assert!(stored.starts_with("fc1$"));
         assert!(verify_password(&stored, "secret-value"));
         assert!(!verify_password(&stored, "secret-valuX"));
         // Different salts mean the same password hashes differently.
-        assert_ne!(stored, hash_password("secret-value"));
+        assert_ne!(stored, hash_password("secret-value").unwrap());
     }
 
     #[test]
@@ -33720,8 +33940,16 @@ mod security_tests {
 
     #[test]
     fn random_bytes_are_not_trivially_repeated() {
-        assert_ne!(random_bytes(32), random_bytes(32));
-        assert_eq!(random_hex(16).len(), 32);
+        assert_ne!(random_bytes(32).unwrap(), random_bytes(32).unwrap());
+        assert_eq!(random_hex(16).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn random_failure_refuses_password_material() {
+        let _failure = RandomFailureGuard::enable();
+        assert!(random_bytes(16).is_err());
+        assert!(random_hex(16).is_err());
+        assert!(hash_password("secret-value").is_err());
     }
 
     fn protected(table: &str) -> State {
@@ -34189,7 +34417,7 @@ mod audit_tests {
     fn temp_root(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-audit-{tag}-{}",
-            random_hex(8)
+            random_hex(8).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -35027,7 +35255,7 @@ mod replication_tests {
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-replica-{tag}-{}",
-            random_hex(8)
+            random_hex(8).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -35938,7 +36166,7 @@ mod large_blob_replication_tests {
                 });
             let path = base
                 .join("fc-large-blob-tests")
-                .join(format!("{tag}-{}", random_hex(8)));
+                .join(format!("{tag}-{}", random_hex(8).unwrap()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).expect("create large-blob test root");
             Self { path }
@@ -37834,7 +38062,7 @@ mod lazy_write_tests {
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-lazy-write-{name}-{}",
-            random_hex(8)
+            random_hex(8).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -39795,7 +40023,7 @@ mod persistence_commit_tests {
     fn temp_root(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-commit-{tag}-{}",
-            random_hex(8)
+            random_hex(8).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -40340,7 +40568,7 @@ mod tls_material_tests {
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-tls-{tag}-{}",
-            random_hex(8)
+            random_hex(8).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -40515,7 +40743,7 @@ mod admission_stats_tests {
     #[test]
     fn login_backoff_counters_report_window_and_reset() {
         let peer: Option<std::net::SocketAddr> = Some("127.0.0.1:23456".parse().unwrap());
-        let user = format!("backoff-stats-{}", random_hex(4));
+        let user = format!("backoff-stats-{}", random_hex(4).unwrap());
         let admission = AdmissionStats::default();
 
         // Twelve failures put the window at the 64-second cap, far beyond the
@@ -40578,7 +40806,7 @@ mod sigterm_drain_tests {
     fn temp_root(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-sigterm-{tag}-{}",
-            random_hex(8)
+            random_hex(8).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -40795,7 +41023,7 @@ mod download_resume_tests {
     fn temp_root(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-download-{tag}-{}",
-            random_hex(8)
+            random_hex(8).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -41545,7 +41773,7 @@ mod mfa_protocol_tests {
     fn temp_root(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-mfa-{tag}-{}",
-            random_hex(8)
+            random_hex(8).unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -41559,7 +41787,7 @@ mod mfa_protocol_tests {
             st.config
                 .insert("security".to_string(), security.to_string());
             st.passwords
-                .insert("alice".to_string(), hash_password("correct-horse"));
+                .insert("alice".to_string(), hash_password("correct-horse").unwrap());
             st.users
                 .insert("alice".to_string(), "alice@example.test".to_string());
         }
@@ -41673,13 +41901,120 @@ mod mfa_protocol_tests {
     fn enable_mfa(state: &Arc<RwLock<State>>, user: &str, now: i64) -> String {
         let (secret, code) = {
             let mut st = state.write_ok();
-            let enrollment = mfa::start_enrollment(&mut st, user, now);
+            let enrollment = mfa::start_enrollment(&mut st, user, now).unwrap();
             let code = mfa::totp_code_for_time(&enrollment.secret, now).unwrap();
             assert!(mfa::confirm_enrollment(&mut st, user, &code, now));
             (enrollment.secret, code)
         };
         let _ = code;
         secret
+    }
+
+    #[test]
+    fn authentication_challenge_is_refused_when_randomness_is_unavailable() {
+        let root = temp_root("rng-challenge");
+        let state = state_with_password(1);
+        let _failure = RandomFailureGuard::enable();
+        let frames = run(
+            &root,
+            &state,
+            &[
+                protocol_message("alice", false),
+                request("user-files", "alice", "ws"),
+            ],
+        );
+        assert!(
+            has_message(&frames, "Secure random data is unavailable"),
+            "{frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-Crypto")),
+            "no challenge may be sent without fresh randomness: {frames:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ticket_issue_is_refused_when_randomness_is_unavailable() {
+        let root = temp_root("rng-ticket");
+        let state = state_with_password(0);
+        let _failure = RandomFailureGuard::enable();
+        let frames = run(
+            &root,
+            &state,
+            &[
+                protocol_message("alice", false),
+                request("user-login", "alice", "ws"),
+                login_message("alice", "correct-horse"),
+            ],
+        );
+        assert!(
+            has_message(&frames, "Secure random data is unavailable"),
+            "{frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-SetPassword")),
+            "no ticket may be issued without fresh randomness: {frames:?}"
+        );
+        assert!(
+            !state.read_ok().tickets.contains_key("alice"),
+            "a refused login must leave no ticket"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mfa_enrollment_is_refused_when_randomness_is_unavailable() {
+        let root = temp_root("rng-mfa-enroll");
+        let state = state_with_password(0);
+        let _failure = RandomFailureGuard::enable();
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-mfa", "alice", &["enroll"])],
+        );
+        assert!(
+            has_message(&frames, "MFA enrollment was not started"),
+            "{frames:?}"
+        );
+        assert!(
+            !mfa::is_pending(&state.read_ok(), "alice"),
+            "a refused enrollment must leave no partial record"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mfa_confirmation_is_refused_when_randomness_is_unavailable() {
+        let root = temp_root("rng-mfa-confirm");
+        let state = state_with_password(0);
+        let now = unix_now();
+        let secret = {
+            let mut st = state.write_ok();
+            mfa::start_enrollment(&mut st, "alice", now)
+                .unwrap()
+                .secret
+        };
+        let code = mfa::totp_code_for_time(&secret, now).unwrap();
+        let _failure = RandomFailureGuard::enable();
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-mfa", "alice", &["confirm", &code])],
+        );
+        assert!(
+            has_message(&frames, "MFA confirmation was not completed"),
+            "{frames:?}"
+        );
+        assert!(
+            !mfa::is_enabled(&state.read_ok(), "alice"),
+            "a refused confirmation must not enable MFA"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -41853,7 +42188,7 @@ mod mfa_protocol_tests {
                 ("carol", "carol-password-1"),
             ] {
                 st.passwords
-                    .insert(name.to_string(), hash_password(password));
+                    .insert(name.to_string(), hash_password(password).unwrap());
                 st.users
                     .insert(name.to_string(), format!("{name}@example.test"));
             }

@@ -215,8 +215,8 @@ fn base32_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Generate a 160-bit base32 secret (the size recommended for TOTP).
-fn generate_secret() -> String {
-    base32_encode(&crate::random_bytes(20))
+fn generate_secret() -> Result<String, crate::RandomError> {
+    Ok(base32_encode(&crate::random_bytes(20)?))
 }
 
 /// A TOTP value for one counter. The caller supplies the counter so tests can
@@ -277,8 +277,8 @@ fn matching_counter(secret: &str, code: &str, now: i64) -> Option<u64> {
     None
 }
 
-fn generate_recovery_codes() -> Vec<String> {
-    let random = crate::random_bytes(10 * RECOVERY_CODE_LEN);
+fn generate_recovery_codes() -> Result<Vec<String>, crate::RandomError> {
+    let random = crate::random_bytes(10 * RECOVERY_CODE_LEN)?;
     let mut codes = Vec::with_capacity(10);
     for chunk in random.chunks(RECOVERY_CODE_LEN) {
         let mut code = String::with_capacity(RECOVERY_CODE_LEN + 1);
@@ -290,7 +290,7 @@ fn generate_recovery_codes() -> Vec<String> {
         }
         codes.push(code);
     }
-    codes
+    Ok(codes)
 }
 
 fn normalize_recovery(raw: &str) -> Option<String> {
@@ -310,12 +310,16 @@ fn normalize_recovery(raw: &str) -> Option<String> {
 
 /// A recovery code is high-entropy, so one salted SHA-256 digest is enough and
 /// keeps a wrong code from running the much slower password stretch function.
-fn hash_recovery_code(normalized: &str) -> String {
-    let salt = crate::random_bytes(16);
+fn hash_recovery_code(normalized: &str) -> Result<String, crate::RandomError> {
+    let salt = crate::random_bytes(16)?;
     let mut hash = Sha256::new();
     hash.update(&salt);
     hash.update(normalized.as_bytes());
-    format!("rc1${}${}", hex(&salt), hex(hash.finalize().as_slice()))
+    Ok(format!(
+        "rc1${}${}",
+        hex(&salt),
+        hex(hash.finalize().as_slice())
+    ))
 }
 
 fn verify_recovery_hash(stored: &str, normalized: &str) -> bool {
@@ -362,14 +366,18 @@ pub(crate) fn remaining_recovery_codes(state: &State, user: &str) -> usize {
 
 /// Start (or restart) enrollment. An existing active record is not replaced
 /// here; callers refuse that so enabling cannot silently rotate the secret.
-pub(crate) fn start_enrollment(state: &mut State, user: &str, now: i64) -> Enrollment {
-    let secret = generate_secret();
-    let recovery_codes = generate_recovery_codes();
+pub(crate) fn start_enrollment(
+    state: &mut State,
+    user: &str,
+    now: i64,
+) -> Result<Enrollment, crate::RandomError> {
+    let secret = generate_secret()?;
+    let recovery_codes = generate_recovery_codes()?;
     let recovery = recovery_codes
         .iter()
         .filter_map(|code| normalize_recovery(code))
         .map(|code| hash_recovery_code(&code))
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     state.mfa.insert(
         user.to_string(),
         MfaRecord {
@@ -380,10 +388,10 @@ pub(crate) fn start_enrollment(state: &mut State, user: &str, now: i64) -> Enrol
             created: now,
         },
     );
-    Enrollment {
+    Ok(Enrollment {
         secret,
         recovery_codes,
-    }
+    })
 }
 
 /// Confirm a pending enrollment with a current code. The code's counter becomes
@@ -469,7 +477,7 @@ mod tests {
 
     fn enabled_state(user: &str, now: i64) -> (State, Vec<String>, String) {
         let mut state = default_state();
-        let enrollment = start_enrollment(&mut state, user, now);
+        let enrollment = start_enrollment(&mut state, user, now).unwrap();
         let code = totp_code_for_time(&enrollment.secret, now).unwrap();
         assert!(confirm_enrollment(&mut state, user, &code, now));
         (state, enrollment.recovery_codes.clone(), enrollment.secret)
@@ -477,7 +485,7 @@ mod tests {
 
     #[test]
     fn base32_roundtrips_a_random_secret() {
-        let bytes = crate::random_bytes(20);
+        let bytes = crate::random_bytes(20).unwrap();
         let encoded = base32_encode(&bytes);
         assert_eq!(encoded.len(), 32);
         assert_eq!(base32_decode(&encoded).unwrap(), bytes);
@@ -503,7 +511,7 @@ mod tests {
     fn enrollment_confirms_once_and_sets_the_replay_floor() {
         let now = 1_700_000_000i64;
         let mut state = default_state();
-        let enrollment = start_enrollment(&mut state, "alice", now);
+        let enrollment = start_enrollment(&mut state, "alice", now).unwrap();
         assert!(is_pending(&state, "alice"));
         assert!(!is_enabled(&state, "alice"));
         assert_eq!(enrollment.recovery_codes.len(), 10);

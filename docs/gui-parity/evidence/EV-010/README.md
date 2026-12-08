@@ -5,8 +5,9 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 988 numbered records, contiguous 1–988, and every
-record stays named below. The earlier 1–597 records are unchanged. The batch 2
+Index status (2026-12-08): 1018 numbered records, contiguous 1–1018, and every
+record stays named below. The ranges 989–998 (#471) and 999–1008 (#508) land
+before the 1009–1018 records added here. The earlier 1–597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
@@ -24,7 +25,10 @@ Issue #469 adds the cross-root folder diff byte probe records 949–958. Issue
 #506 adds the server command line and checkpoint records 959–968. Issue #470
 adds the expanded thumbnail formats and scene preview records 969–978. Issue
 #507 adds the filetype keyword, mode-bit, auto-detection, alias, retention and
-check records 979–988.
+check records 979–988. Issue #471 uses 989–998 and issue #508 uses 999–1008;
+both land before this change. Issue #517 adds the fail-closed random-source
+design, helper, challenge, ticket, MFA, password, audit, test, check and
+summary records 1009–1018.
 Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
@@ -2795,3 +2799,30 @@ uses one full body per digest, so only `+F` describes the physical shape
 exactly; `+X` and `+E` are rejected. Keyword rewriting is skipped above 64 MiB
 per body. The DateTime family reports UTC. The checks drive the in-process
 handler and the client library rather than a separate remote host.
+
+## Fail closed when OS randomness is unavailable (2026-12-08)
+
+Issue #517 removes the time/process/counter/SHA-256 fallback from the security
+random helper. A failed operating-system source now refuses the operation
+instead of producing predictable material. Login challenges and tickets, MFA
+enrollment and confirmation, recovery-code salts and password salts all return
+an explicit error, leave no partial state and write a refusal record to the
+audit trail. The dm-* correlation identifier is unchanged because it is not a
+credential.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1009-rng-failclosed-design.txt`](1009-rng-failclosed-design.txt) | #517 | Problem, decision, security scope and the non-security correlation exception. |
+| [`1010-rng-failclosed-helper.txt`](1010-rng-failclosed-helper.txt) | #517 | Result-returning helper, error type, readiness probe and removed fallback. |
+| [`1011-rng-failclosed-challenge.txt`](1011-rng-failclosed-challenge.txt) | #517 | Per-connection challenge generation and refusal before deferral. |
+| [`1012-rng-failclosed-ticket.txt`](1012-rng-failclosed-ticket.txt) | #517 | Ticket and proof challenge generated before state; login and MFA refusal. |
+| [`1013-rng-failclosed-mfa.txt`](1013-rng-failclosed-mfa.txt) | #517 | Secret, recovery codes and salts return errors; enroll and confirm gate. |
+| [`1014-rng-failclosed-password.txt`](1014-rng-failclosed-password.txt) | #517 | Salt failure at change time and both legacy-upgrade paths. |
+| [`1015-rng-failclosed-audit.txt`](1015-rng-failclosed-audit.txt) | #517 | Refusal audit record and its relation to the ordinary request line. |
+| [`1016-rng-failclosed-tests.txt`](1016-rng-failclosed-tests.txt) | #517 | Test-only failure switch and the five refusal tests. |
+| [`1017-rng-failclosed-checks.txt`](1017-rng-failclosed-checks.txt) | #517 | 389-test run, check, prose and whitespace results. |
+| [`1018-rng-failclosed-summary.txt`](1018-rng-failclosed-summary.txt) | #517 | Delivered behaviour, files and residuals. |
+
+Residual: the dm-* correlation value remains time-based but is never used as a
+credential. The forced-failure tests use the in-process handler rather than a
+two-process run with a broken OS source.
