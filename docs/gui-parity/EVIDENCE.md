@@ -70,8 +70,8 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > replica forwarding records 879–888; issue #466 added the GUI MFA management
 > records 889–898. See
 > [`evidence/EV-010/README.md`](evidence/EV-010/README.md#replica-writelock-forwarding-issue-464-2026-12-08).
-> At this head the workspace suite is 1053 tests (server 561 including the
-> replication integration test, client 129, GUI 363); `cargo check
+> At this head the workspace suite is 1068 tests (server 569 including the
+> three replication integration tests, client 129, GUI 370); `cargo check
 > -p forcecraft-gui` is clean, and the 42/42 command, 70/70 authorization,
 > daemon and topology harnesses plus 69/69 client and 81/81 server parity were
 > green in the batch-2 gate.
