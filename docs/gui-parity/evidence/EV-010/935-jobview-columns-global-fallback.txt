@@ -1,0 +1,35 @@
+Saved job view columns — global chooser interaction (issue #468)
+2026-12-08
+
+Two layouts, one table
+----------------------
+
+The header chooser edits the live Jobs table. Which record receives the edit
+depends on the applied view:
+
+- Default (all jobs): the edit updates `job_columns_fallback` and is persisted
+  as `ui.view.jobs.columns`;
+- a saved view: the edit updates that view's `columns` and is persisted as
+  `ui.jobviews.v1.<conn>.cols.<name>`.
+
+Applying a view does not overwrite the global fallback. Returning to Default
+therefore restores the global layout, and applying the view again restores the
+view layout. A view saved before this change has no layout, so it uses the
+global fallback until the chooser is used while it is applied.
+
+Focused test
+------------
+
+`saved_job_view_columns_leave_the_global_chooser_layout_alone` saves a view
+from one global layout, creates a distinct view layout through the same routing
+the chooser uses, checks both apply directions, then persists and checks that
+`ui.view.jobs.columns` and the view's `cols` key hold their separate values.
+The run is in 936.
+
+Source anchors
+--------------
+
+- `App::store_job_view_columns` (view vs fallback routing).
+- `App::apply_job_view_columns` (fallback on Default).
+- `App::persist_ui_state` (global key from the fallback; view keys from
+  `write_job_views`).

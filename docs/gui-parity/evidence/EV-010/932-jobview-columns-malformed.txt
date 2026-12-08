@@ -1,0 +1,31 @@
+Saved job view columns — malformed entries (issue #468)
+2026-12-08
+
+Rule
+----
+
+A `cols` value is accepted only when at least one complete
+`id:width:visible` record survives parsing. Empty values, values made only of
+separators, records missing a field, records with a non-numeric width and
+records with an unreadable visibility flag all leave the view with no layout.
+The condition rows still load and the view stays selectable and applicable.
+
+The fallback is the global Jobs layout, so a damaged entry cannot force a
+column set or hide the table. A partial record such as `job:120` is ignored;
+the parser does not guess a visibility flag.
+
+Focused test
+------------
+
+`saved_job_view_malformed_columns_fall_back_to_the_chooser` seeds
+`cols.Good=garbage;::;status:oops:1;job:120`. It asserts that Good still
+loads, its layout is None, the live layout equals the schema defaults when no
+global layout was saved, and applying Good leaves that fallback unchanged. The
+run is in 936.
+
+Source anchors
+--------------
+
+- `parse_column_state` skips incomplete records and clamps finite widths.
+- `App::restore_job_views` filters an empty parse result to None.
+- `App::apply_job_view_columns` uses the fallback for None.
