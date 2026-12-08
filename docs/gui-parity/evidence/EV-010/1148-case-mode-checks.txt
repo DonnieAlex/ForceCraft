@@ -1,0 +1,25 @@
+Case-insensitive server mode: checks and residual (issue #511)
+
+Checks
+
+  CARGO_TARGET_DIR=<shared target> cargo test -p forcecraft --bin forcecraft
+    404 passed, 0 failed
+  CARGO_TARGET_DIR=<shared target> cargo check -p forcecraft
+    finished without warnings from this change
+  ./scripts/check-original-prose.sh
+    passed
+  git diff --check
+    passed
+
+Residual
+
+- Only ASCII case folding is applied, matching the mode's name-matching
+  purpose. Non-ASCII spellings remain byte-distinct.
+- The GUI "test a path" mirror still uses the exact-case rule because it does
+  not read the server mode. A case-insensitive fixture should be checked
+  through the server until the GUI learns the stored setting.
+- User and group identities keep their existing exact-name treatment; the
+  mode covers depot paths, typemap rows and the branch, label, depot and
+  stream specifications.
+- Exact-mode performance is unchanged: the case-insensitive snapshot fallback
+  is selected only when the persisted flag is true.

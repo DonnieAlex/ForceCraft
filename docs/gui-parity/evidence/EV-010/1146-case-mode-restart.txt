@@ -1,0 +1,21 @@
+Case-insensitive server mode: restart persistence (issue #511)
+
+The selected mode is part of the persisted server state, not only a process
+argument. The scalar remains in the metadata row and is loaded with the rest
+of the snapshot.
+
+Test flow
+
+1. Create a fresh root and a state with the case_insensitive flag true.
+2. Save through the metadata store.
+3. Load the state again with the normal startup loader.
+4. Run user-info against the loaded state.
+
+Observed
+
+  loaded.case_insensitive == true
+  Case Handling: insensitive
+
+A restart without -C1 therefore keeps the mode that was saved. A later
+explicit -C1 or an explicit sensitive value overrides the stored flag and is
+saved in turn, so the operator can switch back without editing the database.

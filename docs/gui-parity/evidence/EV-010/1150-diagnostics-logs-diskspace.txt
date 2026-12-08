@@ -1,0 +1,28 @@
+Read-only diagnostics: journals, logtail, logstat, logschema, diskspace
+$ fcc -p 127.0.0.1:17910 -u alice journals
+No journal or checkpoint artifacts exist in /tmp/opencode/fc-admin-510.
+
+$ fcc -p 127.0.0.1:17910 -u alice logtail -n 5
+Log /tmp/opencode/fc-admin-510/server.log: showing 3 line(s).
+forcecraft: metadata flags lazy_revisions=false store=false shadow=false shadow_sample=1000 shadow_store=false shadow_store_sample=1000 stats_secs=0 cache_entries=10000 cache_bytes=67108864
+forcecraft: listening on 127.0.0.1:17910 (root /tmp/opencode/fc-admin-510)
+2026/12/08 22:51:49 operator=alice operator note for the evidence run
+
+$ fcc -p 127.0.0.1:17910 -u alice logstat
+Server log /tmp/opencode/fc-admin-510/server.log: 335 bytes, modified 2026/12/08 22:51:49, lines 3.
+Audit log /tmp/opencode/fc-admin-510/audit.log: 974 bytes, modified 2026/12/08 22:51:59, lines 7.
+
+$ fcc -p 127.0.0.1:17910 -u alice logschema
+Server log (P4LOG): free-form text emitted by the process; no structured record schema.
+Audit log (FORCECRAFT_AUDIT_LOG): one JSON object per line.
+Audit fields: time, user, client, func, ip, args, result.
+result is state-changed or no-state-change and describes tracked state, not authorization.
+Optional audit fields: seq, prev and hash when chaining is enabled; reason, depot, previousUser and previousClient on dedicated records.
+The chain anchor is the sidecar <log>.head; verification covers edits, reorders, gaps and a shortened tail.
+
+$ fcc -p 127.0.0.1:17910 -u alice diskspace
+Server root: /tmp/opencode/fc-admin-510.
+Filesystem: total 100784238592 bytes, free 72045318144 bytes, available to this process 72045318144 bytes.
+Metadata database: 98304 bytes.
+Blob store: 0 file(s), 0 bytes.
+Audit log /tmp/opencode/fc-admin-510/audit.log: 974 bytes.

@@ -1,0 +1,39 @@
+Read-only diagnostics: dbverify, dbschema, lockstat, storage, upgrades
+$ fcc -p 127.0.0.1:17910 -u alice dbverify
+Database verify: ok (quick_check ok); metadata.db is 98304 bytes.
+
+$ fcc -p 127.0.0.1:17910 -u alice dbschema
+Database index changes_client exists.
+Database index changes_status exists.
+Database index have_client exists.
+Database index have_depot exists.
+Database index opened_client exists.
+Database index opened_depot exists.
+Database index revisions_change exists.
+Database index revisions_depot_change exists.
+Database table changes: number INTEGER primary-key, body TEXT not-null, user TEXT not-null, client TEXT not-null, status TEXT not-null.
+Database table files: depot TEXT primary-key, body TEXT not-null, head_rev INTEGER not-null, head_type TEXT not-null, content_id TEXT not-null, content_size INTEGER not-null, content_digest TEXT not-null.
+Database table have: client TEXT primary-key, depot TEXT primary-key, local TEXT not-null, rev INTEGER not-null.
+Database table meta: key TEXT primary-key, body TEXT not-null.
+Database table opened: local TEXT primary-key, body TEXT not-null, depot TEXT not-null, client TEXT not-null, action TEXT not-null, change INTEGER not-null, locked INTEGER not-null, file_type TEXT not-null.
+Database table quotas: scope TEXT primary-key, id TEXT primary-key, max_file_size INTEGER not-null, max_bytes INTEGER not-null.
+Database table revisions: depot TEXT primary-key, rev INTEGER primary-key, body TEXT not-null, change INTEGER not-null, action TEXT not-null, content_id TEXT not-null, content_size INTEGER not-null, content_digest TEXT not-null.
+Database table specs: kind TEXT primary-key, id TEXT primary-key, body TEXT not-null.
+
+$ fcc -p 127.0.0.1:17910 -u alice lockstat
+Lock instrumentation: disabled (set FORCECRAFT_LOCK_STATS_SECS to enable).
+Lock counters: {"read":0,"read_blocked":0,"read_wait_ms":0.000,"read_wait_max_ms":0.000,"read_queue":0,"read_queue_max":0,"read_held_ms":0.000,"read_held_max_ms":0.000,"write":0,"write_blocked":0,"write_wait_ms":0.000,"write_wait_max_ms":0.000,"write_queue":0,"write_queue_max":0,"write_held_ms":0.000,"write_held_max_ms":0.000}
+
+$ fcc -p 127.0.0.1:17910 -u alice storage
+Storage root: /tmp/opencode/fc-admin-510.
+Metadata database: 98304 bytes (SQLite: present).
+CAS blob store: 0 file(s), 0 bytes.
+Journal and checkpoint artifacts: 0.
+Legacy JSON snapshot: absent.
+
+$ fcc -p 127.0.0.1:17910 -u alice upgrades
+Server version: ForceCraft/LINUX26X86_64/0.2.0 (2026/11/22).
+SQLite metadata store: present.
+Legacy JSON snapshot: absent.
+Supported upgrade path: import a legacy state.json into metadata.db, then run `admin verifymeta`.
+No online schema-version migration or in-place binary downgrade is exposed; use a verified checkpoint or backup to move between versions.

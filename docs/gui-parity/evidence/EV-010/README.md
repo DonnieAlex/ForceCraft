@@ -5,16 +5,13 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1138 numbered records, contiguous 1-1138, and every
+Index status (2026-12-08): 1168 numbered records, contiguous 1-1168, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
 1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
-1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479)
-and 1129-1138 (#475) were added in order. Issue #478 adds the live AT-SPI
-accessibility follow-up records 1159-1168; the reserved ranges 1139-1148
-(#511) and 1149-1158 (#510) merge before this range, so the merged set is
-contiguous 1-1168. The earlier 1-597 records are unchanged. The batch 2
-records cover capture clearing, shelf promotion acknowledgements, the
+1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
+1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510) and 1159-1168 (#478)
+were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -3251,3 +3248,60 @@ Residual: the hosted search index and review actions remain out of scope. The
 content query is not persisted, skip counts cannot be read from the core, and
 the line reveal is one-shot per jump. The local evidence-index check reports
 1109-1128 as missing until #514 and #479 merge; no record was renumbered.
+## Case-insensitive server mode (2026-12-08)
+
+Issue #511 adds an opt-in server mode selected by `-C1` or
+`FORCECRAFT_CASE_HANDLING=insensitive`. Depot paths, typemap patterns and
+branch/label/depot/stream names then match without regard to ASCII case while
+the stored spelling is preserved. `p4 info` reports `Case Handling:
+insensitive`; the default stays `sensitive`. A new path or specification that
+differs only by case from an existing one is refused on add, move, branch,
+label, depot and stream save. The selected mode is persisted with the server
+state.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1139-case-mode-design.txt`](1139-case-mode-design.txt) | #511 | Mode scope, persisted flag, per-connection matcher and the snapshot read fallback. |
+| [`1140-case-mode-config.txt`](1140-case-mode-config.txt) | #511 | `-C1`, environment values, precedence and the `p4 info` report. |
+| [`1141-case-mode-path-matching.txt`](1141-case-mode-path-matching.txt) | #511 | Mixed-case `files` and `fstat` return the stored spelling. |
+| [`1142-case-mode-add-sync-typemap.txt`](1142-case-mode-add-sync-typemap.txt) | #511 | Cross-case typemap match on add, effective type and sync have row. |
+| [`1143-case-mode-collisions.txt`](1143-case-mode-collisions.txt) | #511 | Add and move refuse a case-only target with no partial open. |
+| [`1144-case-mode-spec-collisions.txt`](1144-case-mode-spec-collisions.txt) | #511 | Branch and label saves refuse a case-only duplicate; fetch keeps stored spelling. |
+| [`1145-case-mode-default.txt`](1145-case-mode-default.txt) | #511 | Default mode remains exact, reports `sensitive` and keeps the indexed read path. |
+| [`1146-case-mode-restart.txt`](1146-case-mode-restart.txt) | #511 | The saved mode reloads and is reported after restart. |
+| [`1147-case-mode-tests.txt`](1147-case-mode-tests.txt) | #511 | Focused cases and the 404-test binary run. |
+| [`1148-case-mode-checks.txt`](1148-case-mode-checks.txt) | #511 | Test, check, prose and whitespace results; ASCII-only and GUI-mirror residual. |
+
+The ranges 1119-1128 (#479) and 1129-1138 (#475) merge before this range. No
+record was renumbered.
+
+## Administrative command surface (2026-12-08, issue #510)
+
+Issue #510 adds the operational command surface that the help text had
+previously listed as missing. Read-only diagnostics answer from the running
+state, the configured logs or a read-only SQLite connection; mutations are
+super-user checks that leave an audit record. Commands that the storage or
+topology cannot support return a precise refusal and change nothing. Records
+1149-1158 follow the reserved 1129-1138 (#475) and 1139-1148 (#511) ranges.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1149-admin-surface-design.txt`](1149-admin-surface-design.txt) | #510 | Command groups, permission model and the audit rule for refusals. |
+| [`1150-diagnostics-logs-diskspace.txt`](1150-diagnostics-logs-diskspace.txt) | #510 | `journals`, `logtail`, `logstat`, `logschema` and `diskspace` output. |
+| [`1151-db-storage-lock-upgrades.txt`](1151-db-storage-lock-upgrades.txt) | #510 | `dbverify`, `dbschema`, `lockstat`, `storage` and `upgrades` output. |
+| [`1152-ping-heartbeat-topology-bgtask-license.txt`](1152-ping-heartbeat-topology-bgtask-license.txt) | #510 | Liveness, heartbeat, single-node topology, background services and license display. |
+| [`1153-renameclient.txt`](1153-renameclient.txt) | #510 | Workspace rename, target collision and foreign-owner denial. |
+| [`1154-renameuser.txt`](1154-renameuser.txt) | #510 | Account rename, target collision and reference refusal. |
+| [`1155-jobspec-obliterate.txt`](1155-jobspec-obliterate.txt) | #510 | Job template read/write and the bounded purge refusal plus audit lines. |
+| [`1156-log-control.txt`](1156-log-control.txt) | #510 | `logappend`, `logtail`, `logparse`, `logstat` and audit-log rotation. |
+| [`1157-cache-extension-ldap.txt`](1157-cache-extension-ldap.txt) | #510 | Cache purge, extension refusal and LDAP reads with and without configuration. |
+| [`1158-refusals-and-checks.txt`](1158-refusals-and-checks.txt) | #510 | Failover/failback and client-side package refusals, permission denials and checks. |
+
+Residual: `obliterate`, `extension`, `failover` and `failback` are explicit
+refusals, not implemented operations. `ldapsync` reports the login-time
+additive group behavior because no directory-sync job exists. `logrotate`
+rotates a configured audit log only; rotating the process output log while the
+server holds it open is refused. `renameuser` refuses while any client,
+change, job, group, property, spec owner or protection rule still names the
+old account, so the operator reassigns those objects first. `zip` and `unzip`
+remain client-side refusals before a session opens.

@@ -1,0 +1,21 @@
+EV-010 1149 - administrative command surface design
+Date: 2026-12-08
+Issue: #510 (branch issue/510-admin-surface)
+
+The new top-level commands are grouped by behavior:
+  read-only diagnostics: journals logtail logparse logstat logschema diskspace
+                         dbverify dbschema lockstat storage upgrades ping
+                         heartbeat topology bgtask license ldap ldaps ldapsync
+  identity/data:         renameclient renameuser jobspec
+  log/cache control:     logappend logrotate cachepurge
+  explicit refusals:     obliterate extension failover failback zip unzip
+
+Permission model:
+  read-only diagnostics    administrator (admin or super)
+  mutations                super user
+  renameclient             super user or owner of the source workspace
+  obliterate attempt       super user, then a precise refusal
+
+Every mutating request passes through the existing AuditGuard. A refused
+obliterate attempt writes its own record with result=no-state-change and
+changes no tracked state.
