@@ -3029,3 +3029,29 @@ stable record format; no record can be saved until a store and a reopened
 decision exist. The two earlier evidence ranges 1039-1048 (#516) and 1049-1058
 (#473) must merge before this range, so the local evidence-index check reports
 those numbers as missing until then.
+
+## Bounded replica forwarding (2026-12-08)
+
+Issue #518 caps simultaneous forwarded commands on a read-only replica so a
+busy client population cannot multiply commit-server connections without
+bound. The cap is per replica process and per asserted user; an over-cap
+request is refused locally with no connection, counter value or state change.
+The current request/release conversation is not safely poolable, so the design
+keeps one bounded connection per forwarded command and documents the reason.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1099-forward-pool-design.txt`](1099-forward-pool-design.txt) | #518 | Problem, decision, configuration and fail-closed invariants. |
+| [`1100-forward-pool-limiter.txt`](1100-forward-pool-limiter.txt) | #518 | Limiter structures, permit lifetime and acquisition point. |
+| [`1101-forward-pool-refusal.txt`](1101-forward-pool-refusal.txt) | #518 | Exact client-visible refusal and its no-connection consequences. |
+| [`1102-forward-pool-no-reuse.txt`](1102-forward-pool-no-reuse.txt) | #518 | Why connection reuse is unsafe with the current protocol. |
+| [`1103-forward-pool-unit-tests.txt`](1103-forward-pool-unit-tests.txt) | #518 | Total and per-user accounting, refusal and release test. |
+| [`1104-forward-pool-concurrency-test.txt`](1104-forward-pool-concurrency-test.txt) | #518 | Held first connection, refused second client and post-release forward. |
+| [`1105-forward-pool-normal-command.txt`](1105-forward-pool-normal-command.txt) | #518 | Existing real-server forwarding acceptance plus the new normal command. |
+| [`1106-forward-pool-checks.txt`](1106-forward-pool-checks.txt) | #518 | Test, check, prose, whitespace and index notes. |
+| [`1107-forward-pool-docs.txt`](1107-forward-pool-docs.txt) | #518 | Operational limits and no-pool rationale in the replication guide. |
+| [`1108-forward-pool-summary.txt`](1108-forward-pool-summary.txt) | #518 | Delivered behavior, files and residual limits. |
+
+The earlier ranges 1069-1078 (#474), 1079-1088 (#513) and 1089-1098 (#512)
+must merge before this range, so the local evidence-index check reports those
+numbers as missing until then. No record was renumbered.
