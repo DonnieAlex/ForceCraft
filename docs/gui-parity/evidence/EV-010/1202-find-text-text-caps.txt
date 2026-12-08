@@ -1,0 +1,23 @@
+Verified security-review GUI fix — Find Text match-text caps (issue #549)
+
+Problem
+  Find Text capped the number of matching lines but retained the full text of
+  every collected line. A single very long line, or many long lines, could grow
+  one result set without a text bound.
+
+Change in Gui/src/main.rs
+  - FIND_TEXT_LINE_MAX_CHARS = 4096. cap_find_text_line() keeps that many
+    characters and appends an ellipsis when it drops anything.
+  - FIND_TEXT_TOTAL_MAX_BYTES = 1 MiB of retained match text. record_find_text_match()
+    stops retaining rows once the next line would exceed the budget; received
+    line counting continues.
+  - FindTextState carries text_bytes and an explicit text_truncated flag,
+    reset when a search starts and when the job starts.
+  - The Find Text panel shows FIND_TEXT_TEXT_CAP_NOTE in warning colour when a
+    line was clipped or the text budget stopped rows. The more-results message
+    now names the number of rows actually kept.
+
+The line cap is character-based and the total cap is byte-based. The two states
+are separate: more_results still means the line cap or text budget left matches
+out of the view, while text_truncated means the retained text itself was
+clipped.

@@ -5,10 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): the set extends to 1198 numbered records. The
+Index status (2026-12-08): the set extends to 1206 numbered records. The
 records 1-1168 are present below and every record stays named. The server
 review range 1169-1178 and the client review range 1179-1188 merge before this
-range; this change adds 1189-1198. The ranges 989-998 (#471), 999-1008 (#508),
+range; this set adds 1189-1206 across the final-review GUI and security-review
+follow-ups. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
 1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
 1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
@@ -3335,3 +3336,30 @@ authoritative and validates every saved table. Historic base-type aliases stay
 server-only and are not offered by the local preview. The MOTD fixes are unit
 tested, not live-run on a disposable server, and the evidence-index check still
 reports the reserved 1169-1188 gap until those two ranges merge.
+
+## Security-review GUI follow-up (2026-12-08, issue #549)
+
+The security review added two verified GUI findings to the same issue. Server-
+supplied `have` local paths now pass the canonical workspace-root confinement
+before any preview, thumbnail, metadata or launch use, and the image converter
+runs with an option terminator and an O_EXCL random temp output. Find Text now
+bounds the retained match text per line and in total and shows an explicit
+truncation state. Records 1199-1206 extend this range; 1189-1198 keep their
+numbers.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1199-security-review-workspace-paths.txt`](1199-security-review-workspace-paths.txt) | #549 | Canonical-root confinement, symlink handling and the `have` ingestion point. |
+| [`1200-workspace-path-tests.txt`](1200-workspace-path-tests.txt) | #549 | Outside-root, parent escape, symlink, dangling link and live-root tests. |
+| [`1201-converter-invocation-temp.txt`](1201-converter-invocation-temp.txt) | #549 | `--` before the input path and the O_EXCL random temp output. |
+| [`1202-find-text-text-caps.txt`](1202-find-text-text-caps.txt) | #549 | 4096-character line cap, 1 MiB total text cap and the truncation state. |
+| [`1203-find-text-cap-tests.txt`](1203-find-text-cap-tests.txt) | #549 | Per-line and total cap test with received-count accounting. |
+| [`1204-gui-tests-security.txt`](1204-gui-tests-security.txt) | #549 | Full GUI suite: 431 passed, 0 failed. |
+| [`1205-gui-check-prose.txt`](1205-gui-check-prose.txt) | #549 | Check, original-prose and whitespace results plus the reserved index gap. |
+| [`1206-security-summary.txt`](1206-security-summary.txt) | #549 | Delivered security fixes, checks and residual limits. |
+
+Residual: the GUI mirrors the core confinement rule instead of importing it.
+The converter command is tested without requiring ImageMagick on the host. The
+Find Text caps bound retained view text, not the bytes the core sends over the
+wire, and the reserved 1169-1188 evidence gap remains until the earlier review
+ranges merge.

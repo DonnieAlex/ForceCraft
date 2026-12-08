@@ -1537,6 +1537,12 @@ const FIND_DEFAULT_POS: (f32, f32) = (220.0, 110.0);
 const FIND_DEFAULT_MAX: usize = 500;
 const FIND_MAX_RESULTS: usize = 5000;
 const FIND_TEXT_DEFAULT_MAX: usize = 500;
+/// Longest match text retained for one line. The core can return an
+/// arbitrarily long line; the view keeps a prefix and marks the loss.
+const FIND_TEXT_LINE_MAX_CHARS: usize = 4_096;
+/// Total match text retained across one result set, independent of the line
+/// count cap.
+const FIND_TEXT_TOTAL_MAX_BYTES: usize = 1024 * 1024;
 const FIND_SERVICE_UNAVAILABLE: &str =
     "Search Service is unavailable: ForceCraft bundles no hosted search index, and the desktop \
      never contacts one. Local Find File and Find Text are the supported search paths.";
@@ -1557,6 +1563,9 @@ const FIND_TEXT_SKIP_NOTE: &str =
 const FIND_TEXT_CAP_NOTE: &str =
     "The cap counts matching lines, not files. When the core sends more lines than the cap, the \
      view keeps the first rows and shows a more-results state instead of dropping them silently.";
+const FIND_TEXT_TEXT_CAP_NOTE: &str =
+    "Match text is clipped to 4096 characters per line and 1 MiB of text in total. A clipped line \
+     keeps its visible prefix; the hidden tail is not loaded into the view.";
 const FIND_DATE_SIZE_NOTE: &str =
     "Date and size are not part of the core's files reply; fstat is a per-file command, so these \
      columns show — instead of guessing values.";
@@ -5160,6 +5169,11 @@ struct FindTextState {
     /// True when more lines arrived than the collection cap. The view keeps the
     /// first `cap` rows and states that the result is incomplete.
     more_results: bool,
+    /// Match text in the retained rows after per-line clipping, in bytes.
+    text_bytes: usize,
+    /// True when a match line was clipped or the total text budget stopped
+    /// further rows. Distinct from `more_results`, which counts lines.
+    text_truncated: bool,
 }
 
 impl Default for FindTextState {
@@ -5180,6 +5194,8 @@ impl Default for FindTextState {
             notice: None,
             executed: false,
             more_results: false,
+            text_bytes: 0,
+            text_truncated: false,
         }
     }
 }
@@ -5205,6 +5221,17 @@ fn parse_grep_match(line: &str) -> Option<GrepMatch> {
         line,
         text: text.to_string(),
     })
+}
+
+/// Keep a bounded prefix of one matching line. Returns the text and whether
+/// anything was dropped, so the view can state the loss explicitly.
+fn cap_find_text_line(text: &str) -> (String, bool) {
+    if text.chars().count() <= FIND_TEXT_LINE_MAX_CHARS {
+        return (text.to_string(), false);
+    }
+    let mut clipped: String = text.chars().take(FIND_TEXT_LINE_MAX_CHARS).collect();
+    clipped.push('…');
+    (clipped, true)
 }
 
 fn find_compare(left: &FileEntry, right: &FileEntry, column: FindColumn) -> std::cmp::Ordering {
@@ -9759,24 +9786,52 @@ fn thumb_converter_program() -> Option<String> {
         .clone()
 }
 
-/// Convert one image to a PNG no larger than the largest thumbnail grid cell.
-/// The converter runs without a shell, with its own memory/time/thread limits,
-/// a wall-clock timeout and a bounded output read.
-fn convert_thumbnail_file_with(
-    program: &str,
-    path: &str,
-    max_bytes: u64,
-) -> Result<(Vec<u8>, (u32, u32)), String> {
+/// Create a unique temp file for converter output with O_EXCL. A predictable
+/// name in the shared temp directory would let another process pre-create a
+/// symlink that the converter then writes through.
+fn secure_thumb_output() -> Result<std::path::PathBuf, String> {
     use std::io::Read;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let output = std::env::temp_dir().join(format!(
-        "forcecraft-thumb-{}-{}.png",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let max_output = (max_bytes as usize).min(THUMB_CONVERT_MAX_OUTPUT);
+    let dir = std::env::temp_dir();
+    let mut random = [0u8; 16];
+    let random = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut random))
+        .ok()
+        .map(|_| u128::from_le_bytes(random))
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        });
+    for attempt in 0u32..32 {
+        let path = dir.join(format!(
+            "forcecraft-thumb-{}-{random:032x}-{attempt}.png",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("cannot create a thumbnail temp file: {error}"));
+            }
+        }
+    }
+    Err("cannot create a unique thumbnail temp file".to_string())
+}
+
+/// Build the converter command line. `--` ends option parsing before the
+/// server-supplied input path, so a path that begins with `-` cannot become a
+/// converter option.
+fn thumb_converter_command(
+    program: &str,
+    path: &std::path::Path,
+    output: &std::path::Path,
+) -> std::process::Command {
     let mut command = std::process::Command::new(program);
     command
         .arg("-limit")
@@ -9794,13 +9849,14 @@ fn convert_thumbnail_file_with(
         .arg("-limit")
         .arg("thread")
         .arg("1")
+        .arg("--")
         .arg(path)
         .arg("-resize")
         .arg(format!(
             "{THUMB_CONVERT_SIDE}x{THUMB_CONVERT_SIDE}>"
         ))
         .arg("-strip")
-        .arg(&output)
+        .arg(output)
         .env("MAGICK_THREAD_LIMIT", "1")
         .env("MAGICK_MEMORY_LIMIT", "64MiB")
         .env("MAGICK_MAP_LIMIT", "128MiB")
@@ -9812,9 +9868,30 @@ fn convert_thumbnail_file_with(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("cannot start the image converter: {error}"))?;
+    command
+}
+
+/// Convert one image to a PNG no larger than the largest thumbnail grid cell.
+/// The converter runs without a shell, with its own memory/time/thread limits,
+/// a wall-clock timeout and a bounded output read.
+fn convert_thumbnail_file_with(
+    program: &str,
+    path: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, (u32, u32)), String> {
+    use std::io::Read;
+
+    let output = secure_thumb_output()?;
+    let max_output = (max_bytes as usize).min(THUMB_CONVERT_MAX_OUTPUT);
+    let mut command = thumb_converter_command(
+        program,
+        std::path::Path::new(path),
+        std::path::Path::new(&output),
+    );
+    let mut child = command.spawn().map_err(|error| {
+        let _ = std::fs::remove_file(&output);
+        format!("cannot start the image converter: {error}")
+    })?;
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -9854,6 +9931,7 @@ fn convert_thumbnail_file_with(
         });
     }
     let metadata = std::fs::metadata(&output).map_err(|_| {
+        let _ = std::fs::remove_file(&output);
         "the image converter produced no thumbnail".to_string()
     })?;
     if metadata.len() > max_output as u64 {
@@ -16762,6 +16840,44 @@ fn local_file_metadata(local: Option<&str>) -> Option<std::fs::Metadata> {
     std::fs::metadata(path)
         .ok()
         .filter(|metadata| metadata.is_file())
+}
+
+/// Confine a server-supplied local path to the canonical workspace root. A
+/// compromised server must not be able to point a preview, thumbnail or launch
+/// at an arbitrary local file. The same rule the core client applies is used
+/// here: the path must be absolute, must not contain `..`, and the nearest
+/// existing component (including a symlink target) must stay inside the root.
+fn safe_workspace_path(root: &std::path::Path, path: &str) -> Option<std::path::PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    if path.exists() {
+        let full = path.canonicalize().ok()?;
+        return full.starts_with(&root).then_some(full);
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let mut ancestor = path.parent()?;
+    while !ancestor.exists() {
+        ancestor = ancestor.parent()?;
+    }
+    let ancestor = ancestor.canonicalize().ok()?;
+    if !ancestor.starts_with(&root) {
+        return None;
+    }
+    let relative = path.strip_prefix(&ancestor).ok()?;
+    Some(ancestor.join(relative))
 }
 
 /// Turn a current-folder address into a `user-files` pattern. The server treats
@@ -27366,6 +27482,8 @@ impl App {
                 self.find_text.error = None;
                 self.find_text.executed = false;
                 self.find_text.more_results = false;
+                self.find_text.text_bytes = 0;
+                self.find_text.text_truncated = false;
             }
             Job::Opened => {
                 if self.pending_reselect.is_none() {
@@ -34540,6 +34658,19 @@ impl App {
         }
     }
 
+    /// A server-supplied local path is accepted only when it stays inside the
+    /// canonical workspace root. This runs at the point of use, immediately
+    /// before a preview, thumbnail, property row or launch reads the path, so a
+    /// large `have` batch does not pay for a canonical check per line.
+    fn confined_server_local_path(&self, path: &str) -> Option<String> {
+        let (root, _) = self.workspace_root();
+        if root.trim().is_empty() {
+            return None;
+        }
+        safe_workspace_path(std::path::Path::new(root.trim()), path)
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+
     /// Mapping-aware local path for a depot path. The have list carries the
     /// real mapping (including stream views); the //depot fallback covers a
     /// file that has not been synced yet.
@@ -34551,7 +34682,7 @@ impl App {
             return Some(depot.to_string());
         }
         if let Some(local) = self.have_local.get(depot) {
-            return Some(local.clone());
+            return self.confined_server_local_path(local);
         }
         depot
             .strip_prefix("//depot/")
@@ -37990,7 +38121,7 @@ impl App {
             return depot.to_string();
         }
         if let Some(local) = self.have_local.get(depot) {
-            return local.clone();
+            return self.confined_server_local_path(local).unwrap_or_default();
         }
         let name = basename(depot);
         std::path::Path::new(&self.cwd)
@@ -43469,7 +43600,7 @@ impl App {
         let path = path.trim();
         if path.starts_with("//") {
             if let Some(local) = self.have_local.get(path) {
-                return Some(local.clone());
+                return self.confined_server_local_path(local);
             }
         }
         self.local_path_for(path)
@@ -49369,11 +49500,11 @@ impl App {
                         // client view resolves the rest. A missing file
                         // leaves the local cells empty instead of showing a
                         // guessed path or a zero size.
-                        let local = self
-                            .have_local
-                            .get(&entry.depot)
-                            .cloned()
-                            .or_else(|| self.local_path_for(&entry.depot));
+                        let local = if self.have_local.contains_key(&entry.depot) {
+                            self.local_path_for_depot(&entry.depot)
+                        } else {
+                            self.local_path_for(&entry.depot)
+                        };
                         let metadata = local_file_metadata(local.as_deref());
                         let local_path = metadata
                             .as_ref()
@@ -65631,6 +65762,8 @@ impl App {
         self.find_text.notice = None;
         self.find_text.executed = false;
         self.find_text.more_results = false;
+        self.find_text.text_bytes = 0;
+        self.find_text.text_truncated = false;
         self.find_text.selected = None;
         let mut args = vec!["-n".to_string()];
         if self.find_text.ignore_case {
@@ -65646,13 +65779,30 @@ impl App {
         self.mark_ui_dirty();
     }
 
-    /// Collect one matching line within the cap while still counting every
+    /// Collect one matching line within both caps while still counting every
     /// line the core sent, so truncation is visible instead of silent.
-    fn record_find_text_match(&mut self, entry: GrepMatch) {
+    fn record_find_text_match(&mut self, mut entry: GrepMatch) {
         self.find_text.received = self.find_text.received.saturating_add(1);
-        if self.find_text.results.len() < self.find_text.cap.max(1) {
-            self.find_text.results.push(entry);
+        if self.find_text.results.len() >= self.find_text.cap.max(1) {
+            return;
         }
+        let (text, clipped) = cap_find_text_line(&entry.text);
+        let bytes = text.len();
+        if self
+            .find_text
+            .text_bytes
+            .saturating_add(bytes)
+            > FIND_TEXT_TOTAL_MAX_BYTES
+        {
+            self.find_text.text_truncated = true;
+            return;
+        }
+        entry.text = text;
+        self.find_text.text_bytes = self.find_text.text_bytes.saturating_add(bytes);
+        if clipped {
+            self.find_text.text_truncated = true;
+        }
+        self.find_text.results.push(entry);
     }
 
     /// Finish a content search: mark it executed, derive the truncated state,
@@ -65986,7 +66136,8 @@ impl App {
                     ui.label(
                         RichText::new(format!(
                             "More results: the core sent {} lines and the view kept the first {}.",
-                            self.find_text.received, self.find_text.cap
+                            self.find_text.received,
+                            self.find_text.results.len()
                         ))
                         .color(theme_warning()),
                     );
@@ -66006,6 +66157,9 @@ impl App {
                 ui.label(
                     RichText::new(FIND_TEXT_CAP_NOTE).color(theme_text_dim()),
                 );
+            }
+            if self.find_text.text_truncated {
+                ui.label(RichText::new(FIND_TEXT_TEXT_CAP_NOTE).color(theme_warning()));
             }
         } else if !active {
             ui.label(RichText::new("No content search has run yet.").color(theme_text_dim()));
@@ -89021,6 +89175,113 @@ mod file_ops_tests {
 }
 
 #[cfg(test)]
+mod workspace_path_security_tests {
+    use super::*;
+
+    struct TestRoot(std::path::PathBuf);
+
+    impl TestRoot {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            let path = std::env::temp_dir().join(format!(
+                "fc-path-security-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn server_paths_outside_the_workspace_are_rejected() {
+        let root = TestRoot::new("outside");
+        let inside = root.0.join("file.txt");
+        std::fs::write(&inside, b"body").unwrap();
+        assert!(safe_workspace_path(&root.0, inside.to_str().unwrap()).is_some());
+        assert!(safe_workspace_path(&root.0, "/etc/passwd").is_none());
+        assert!(safe_workspace_path(
+            &root.0,
+            root.0.join("../escape.txt").to_str().unwrap()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn symlinks_cannot_escape_the_workspace_root() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let root = TestRoot::new("symlink");
+            let outside = root.0.join("../outside.txt");
+            std::fs::write(&outside, b"secret").unwrap();
+            let link = root.0.join("link.txt");
+            symlink(&outside, &link).unwrap();
+            assert!(safe_workspace_path(&root.0, link.to_str().unwrap()).is_none());
+            let dangling = root.0.join("dangling.txt");
+            symlink("/definitely/not/here", &dangling).unwrap();
+            assert!(safe_workspace_path(&root.0, dangling.to_str().unwrap()).is_none());
+            let _ = std::fs::remove_file(&outside);
+        }
+    }
+
+    #[test]
+    fn have_paths_are_confined_before_use() {
+        let root = TestRoot::new("have");
+        let inside = root.0.join("file.txt");
+        std::fs::write(&inside, b"body").unwrap();
+        let mut app = App::new(egui::Context::default(), None);
+        app.client_root = Some(root.0.display().to_string());
+        assert!(app.confined_server_local_path(inside.to_str().unwrap()).is_some());
+        assert!(app.confined_server_local_path("/etc/passwd").is_none());
+        assert!(app
+            .confined_server_local_path(root.0.join("../escape.txt").to_str().unwrap())
+            .is_none());
+    }
+
+    #[test]
+    fn converter_options_end_before_the_input_path() {
+        let command = thumb_converter_command(
+            "magick",
+            std::path::Path::new("-looks-like-an-option.png"),
+            std::path::Path::new("/tmp/thumb-output.png"),
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let marker = args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("converter command needs an option terminator");
+        assert_eq!(
+            args.get(marker + 1).map(String::as_str),
+            Some("-looks-like-an-option.png")
+        );
+    }
+
+    #[test]
+    fn converter_output_is_created_exclusively() {
+        let first = secure_thumb_output().expect("first temp output");
+        let second = secure_thumb_output().expect("second temp output");
+        assert_ne!(first, second);
+        assert!(first.is_file());
+        assert!(second.is_file());
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+    }
+}
+
+#[cfg(test)]
 mod typemap_validation_tests {
     use super::*;
 
@@ -90279,6 +90540,38 @@ mod find_text_tests {
         assert!(parse_grep_match("fcc: server closed the connection").is_none());
         assert!(parse_grep_match("//depot/a.rs#1:0:zero").is_none());
         assert!(parse_grep_match("//depot/a.rs#x:1:text").is_none());
+    }
+
+    #[test]
+    fn match_text_is_bounded_per_line_and_in_total() {
+        let mut app = app_with_text("//...");
+        app.find_text.cap = FIND_MAX_RESULTS;
+        app.record_find_text_match(sample(
+            "//depot/a.txt",
+            1,
+            1,
+            &"a".repeat(FIND_TEXT_LINE_MAX_CHARS + 5),
+        ));
+        let first = &app.find_text.results[0];
+        assert_eq!(first.text.chars().count(), FIND_TEXT_LINE_MAX_CHARS + 1);
+        assert!(first.text.ends_with('…'));
+        assert!(app.find_text.text_truncated);
+        assert!(app.find_text.text_bytes <= FIND_TEXT_TOTAL_MAX_BYTES);
+
+        for index in 0..300 {
+            app.record_find_text_match(sample(
+                "//depot/a.txt",
+                1,
+                index + 2,
+                &"b".repeat(FIND_TEXT_LINE_MAX_CHARS),
+            ));
+        }
+        assert!(app.find_text.text_bytes <= FIND_TEXT_TOTAL_MAX_BYTES);
+        assert!(app.find_text.results.len() < 301);
+        assert!(app.find_text.received > app.find_text.results.len());
+        app.finish_find_text(false);
+        assert!(app.find_text.text_truncated);
+        assert!(app.find_text.more_results);
     }
 
     #[test]
@@ -92841,13 +93134,16 @@ mod os_integration_tests {
     fn depot_open_uses_the_have_listing_before_a_client_spec_loads() {
         let (mut app, _settings) = test_app("os-open-have");
         app.client_view.clear();
-        app.have_local.insert(
-            "//depot/src/note.txt".to_string(),
-            "/tmp/forcecraft-os-open/note.txt".to_string(),
-        );
+        app.client_root = Some(std::env::temp_dir().display().to_string());
+        let local = std::env::temp_dir()
+            .join("forcecraft-os-open/note.txt")
+            .display()
+            .to_string();
+        app.have_local
+            .insert("//depot/src/note.txt".to_string(), local.clone());
         assert_eq!(
             app.open_local_target("//depot/src/note.txt").as_deref(),
-            Some("/tmp/forcecraft-os-open/note.txt")
+            Some(local.as_str())
         );
         // An unmapped depot path stays unresolved instead of guessing a local
         // path; the caller reports it instead of launching the wrong file.
@@ -92869,6 +93165,7 @@ mod os_integration_tests {
         let file = dir.join("note.txt");
         std::fs::write(&file, b"open with\n").expect("temp file");
         app.client_view.clear();
+        app.client_root = Some(dir.display().to_string());
         app.have_local.insert(
             "//depot/src/note.txt".to_string(),
             file.display().to_string(),
