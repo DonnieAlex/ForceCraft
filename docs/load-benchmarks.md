@@ -48,8 +48,9 @@ scripts/load-server.py --profile full --client fcc --out /tmp/load-fcc
 ## Current baseline (2026-12-08, commit `c42937a`)
 
 These rows were re-measured after batches 1-3 with the harnesses, profiles and
-flags below. Unless a row says otherwise, the CLI rows are medians of three
-fresh-root runs on the 64-client / 8-user / 1 MiB seed; `store+lazy` means both
+flags below. The 64-client and mixed rows are medians of three fresh-root runs;
+the 1M/10M acceptance rows are single runs. Unless a row says otherwise, the
+CLI rows use the 64-client / 8-user / 1 MiB seed; `store+lazy` means both
 metadata flags are `1`, and `default` means both are off. The host was shared
 during the session (10-15 one-minute load), so absolute throughput is a
 conservative figure; server CPU time is the stronger comparison. Binary hashes,
