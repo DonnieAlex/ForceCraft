@@ -29,3 +29,8 @@ unimplemented.
   supported platform and Windows is build groundwork only; no macOS artifact or
   claim, and future support requires a build host, signing and notarization,
   packaging, service integration, CI and documented GUI backend assumptions.
+- [0008 — DVCS transfer stays out of scope](0008-dvcs-transfer-boundary.md) —
+  repository specs and read-only graph queries are the boundary; init, clone
+  and fetch stay refusals, remote/remotes/zip/unzip are non-goals for the
+  0.2.x line, and any future transport must reuse the session with
+  repository-scoped permissions, atomic refs and package validation.

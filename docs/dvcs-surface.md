@@ -1,12 +1,18 @@
 # Repository and DVCS command surface
 
-Status: decided 2026-12-06 (issue #303). This document records what the client
-and server can do with graph repositories today. It is a boundary statement,
-not a promise of a Git-compatible workflow.
+Status: decided 2026-12-06 (issue #303); transfer boundary confirmed
+2026-12-08 (issue #476, [decision 0008](decisions/0008-dvcs-transfer-boundary.md)).
+This document records what the client and server can do with graph repositories
+today. It is a boundary statement, not a promise of a Git-compatible workflow.
 
 The guiding rule is simple: a command is either backed by a real server path or
 it fails with a reason. ForceCraft does not create a local mirror that only
 looks synchronized, and it does not substitute a file copy for a clone.
+
+Transfer, remote records and offline packages are explicit non-goals for the
+0.2.x line. The wider command surface is tracked by
+[#515](https://github.com/DonnieAlex/ForceCraft/issues/515), which must add
+precise refusals until a real transport is approved.
 
 ## 1. Supported subset
 
@@ -38,6 +44,8 @@ move any ref.
 | `fetch` | Unsupported | The server has no Git fetch service. `user-fetch` always answers that the service is not configured, and there is no remote, ref negotiation or object transfer. | Fails before connecting, naming the supplied remote or stating that there is no default remote. |
 | `push` (graph) | Unsupported | The `push` name maps to ForceCraft replica replication. It transfers server state to an edge configured with `FORCECRAFT_EDGE`; it does not send Git commits and requires a super user. | `fcc push` runs the replication command. Without an edge it reports that the service is not configured. |
 | `pull` (graph) | Unsupported | The `pull` name maps to replica recovery from a master configured with `FORCECRAFT_MASTER`; it does not receive Git commits and requires a super user. | `fcc pull` runs the replication command. Without a master it reports that pull is only allowed on a replica. |
+| `remote`, `remotes` | Unsupported | There is no remote record, endpoint resolver or transport. A named remote would describe a destination that cannot be contacted. | Not mapped to a command; rejected as unknown today. #515 must replace that with a precise refusal. |
+| `zip`, `unzip` | Unsupported | There is no package layout, manifest, checksum or import validation. A raw archive of the bare directory would not be a verified repository package. | Not mapped to a command; rejected as unknown today. #515 must replace that with a precise refusal. |
 | Ref listing | Unsupported | `user-graph` exposes `log`, `rev-list` and `cat-file` only. There is no command that lists branches, tags or other refs. | The GUI Git References view states the limit and sends no query. |
 
 The server-side service error for `fetch` is deliberately not reached from the
@@ -79,6 +87,11 @@ wire error path and exit status 1.
 exit status 1. No TCP or TLS connection is attempted, so the message cannot be
 confused with an unreachable server or a wrong port.
 
+`remote`, `remotes`, `zip` and `unzip` have no command mapping yet, so they are
+rejected as unknown commands. #515 owns the change that gives each one a
+precise refusal and a help note; this decision does not add a partial package
+or remote path in their place.
+
 ## 4. Operator path
 
 Without a DVCS transport, an operator can still:
@@ -89,16 +102,28 @@ Without a DVCS transport, an operator can still:
    `fcc graph cat-file`.
 
 Building a local checkout or moving commits between servers needs filesystem
-access to the server's bare repository or a future transport command. Neither
-is exposed by this surface, and neither is simulated by the CLI or GUI.
+access to the server's bare repository or a real transport. Neither is exposed
+by this surface, and neither is simulated by the CLI or GUI. The replica
+`push`/`pull` path moves whole-server state between ForceCraft servers; it does
+not produce a checkout and must not be used as one.
 
-## 5. Out of scope for this decision
+## 5. Non-goals for the 0.2.x line
 
-- remote URL authentication and credential prompts;
+[Decision 0008](decisions/0008-dvcs-transfer-boundary.md) keeps these out of
+scope. They are not implied by the supported subset above, and the GUI must not
+offer them:
+
+- `init`, `clone` and `fetch`, which remain explicit refusals until a real
+  transport exists;
+- `remote` and `remotes`, including remote URL authentication and credentials;
+- `zip` and `unzip`, including the package layout, manifest and checksum;
 - fetch/push progress, cancellation and ref summaries;
 - destructive-push confirmation;
 - local repository discovery and branch checkout;
 - a graph ref listing command.
 
-These remain open under the DVCS parity row (P2-5) and are not implied by the
-supported subset above.
+The broader command surface is tracked by
+[#515](https://github.com/DonnieAlex/ForceCraft/issues/515). Until that issue
+lands tested refusals, the four unmapped names are unknown commands rather than
+promises. The P2-5 parity row remains blocked and is not marked done by this
+boundary.
