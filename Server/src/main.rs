@@ -2232,6 +2232,20 @@ struct PropRecord {
     group: String,
 }
 
+/// One server-wide Message of the Day. This is a ForceCraft extension rather
+/// than a reference protocol record (decision 0010). The message is bounded at
+/// write time and the metadata stays with the text so a reader can show when
+/// and by whom it was last changed.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct MotdRecord {
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    updated_by: String,
+    #[serde(default)]
+    updated_at: i64,
+}
+
 /// An active server operation, shown by `p4 monitor`.
 /// Removes a monitor row even when the connection exits via an error or panic.
 struct MonitorCleanup {
@@ -2924,6 +2938,8 @@ struct State {
     archived_streams: DirtyMap<String, ArchivedStream>,
     #[serde(default)]
     properties: Vec<PropRecord>,
+    #[serde(default)]
+    motd: MotdRecord,
     #[serde(default)]
     attributes: DirtyMap<String, HashMap<String, String>>, // depot -> name -> value
     #[serde(default)]
@@ -6117,6 +6133,7 @@ fn default_state() -> State {
         archived_labels: DirtyMap::new(),
         archived_streams: DirtyMap::new(),
         properties: Vec::new(),
+        motd: MotdRecord::default(),
         attributes: DirtyMap::new(),
         archives: Vec::new(),
         next_change: 1,
@@ -7724,6 +7741,13 @@ const STREAM_TYPES: &[&str] = &[
     "sparserel",
 ];
 const MAX_STREAM_DEPTH: usize = 10;
+
+// A server-wide notice is small on purpose: it is shown in a desktop notice
+// and read on every new session, so a giant body would be a startup cost and a
+// trivial way to exhaust a reader. These bounds are enforced on write and
+// applied defensively on read for older or hand-edited state.
+const MOTD_MAX_BYTES: usize = 8 * 1024;
+const MOTD_MAX_LINES: usize = 200;
 
 /// A depot name is a single path component. It cannot carry the separators,
 /// wildcards or revision punctuation that depot paths reserve, and it must fit
@@ -16563,6 +16587,144 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
+            // ForceCraft-specific Message of the Day (decision 0010). Read is
+            // available to every authenticated user; setting or clearing the
+            // server-wide text is a super-user operation. The body is returned
+            // as raw output data so a CLI can pipe it and a GUI can render it
+            // without a specification-form parser.
+            "user-motd" => {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let unknown = args.iter().find(|arg| {
+                    arg.starts_with('-') && !matches!(arg.as_str(), "-i" | "-d" | "-o")
+                });
+                let positional = args.iter().any(|arg| !arg.starts_with('-'));
+                if let Some(flag) = unknown {
+                    send_message_line(
+                        &mut stream,
+                        "805379708",
+                        "Usage: %'motd [ -o | -i | -d ]'%; unknown option %option%.",
+                        &[("option", flag)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if positional {
+                    send_message_line(
+                        &mut stream,
+                        "805379708",
+                        "Usage: %'motd [ -o | -i | -d ]'; the command takes no file or name.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if args.iter().any(|arg| arg == "-d") {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
+                    let changed = {
+                        let mut st = state.write_ok();
+                        let changed = !st.motd.message.is_empty();
+                        if changed {
+                            st.motd = MotdRecord::default();
+                            note_state_mutation();
+                        }
+                        changed
+                    };
+                    if changed {
+                        send_message_line(
+                            &mut stream,
+                            "301997701",
+                            "Message of the Day cleared.",
+                            &[],
+                        )?;
+                    } else {
+                        send_message_line(
+                            &mut stream,
+                            "301997702",
+                            "No Message of the Day is set.",
+                            &[],
+                        )?;
+                    }
+                    send_release(&mut stream)?;
+                } else if args.iter().any(|arg| arg == "-i") {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateMotdSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else {
+                    let message = {
+                        let st = state.read_ok();
+                        bounded_motd_message(&st.motd.message)
+                    };
+                    send_output_data(&mut stream, &message)?;
+                }
+            }
+
+            "dm-UpdateMotdSpec" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
+                let Some(data) = msg.get(b"data") else {
+                    send_message_line(
+                        &mut stream,
+                        "805379708",
+                        "Message of the Day needs a text body on standard input.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let raw = String::from_utf8_lossy(data).into_owned();
+                match validate_motd_message(&raw) {
+                    Ok(message) => {
+                        let mut st = state.write_ok();
+                        if st.motd.message != message {
+                            st.motd = MotdRecord {
+                                message,
+                                updated_by: user.clone(),
+                                updated_at: unix_now(),
+                            };
+                            note_state_mutation();
+                        }
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "301997700",
+                            "Message of the Day saved.",
+                            &[],
+                        )?;
+                    }
+                    Err(error) => {
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "%error%",
+                            &[("error", &error)],
+                        )?;
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
             "user-interchanges" => {
                 let args = msg.args();
                 let branch = flag_value(&args, "-b").unwrap_or_default();
@@ -20516,6 +20678,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
             positional < 2 && !has("-d")
         }
         "user-property" => has("-l") && !has("-a") && !has("-d"),
+        "user-motd" => !has("-i") && !has("-d"),
         _ => false,
     }
 }
@@ -24581,6 +24744,64 @@ fn run_triggers(
         }
     }
     Ok(())
+}
+
+/// Normalize and bound one Message of the Day write.
+///
+/// The message is plain text, not a specification form. A null byte is refused
+/// because it cannot be rendered by a line-oriented reader; the outer
+/// whitespace is trimmed so a shell heredoc does not add invisible padding.
+fn validate_motd_message(raw: &str) -> Result<String, String> {
+    let message = raw.trim_matches(['\r', '\n']).trim().to_string();
+    if message.is_empty() {
+        return Err("Message of the Day cannot be empty; use -d to clear it.".to_string());
+    }
+    if message.contains('\0') {
+        return Err("Message of the Day cannot contain a null byte.".to_string());
+    }
+    if message.len() > MOTD_MAX_BYTES {
+        return Err(format!(
+            "Message of the Day is limited to {MOTD_MAX_BYTES} bytes."
+        ));
+    }
+    if message.lines().count() > MOTD_MAX_LINES {
+        return Err(format!(
+            "Message of the Day is limited to {MOTD_MAX_LINES} lines."
+        ));
+    }
+    Ok(message)
+}
+
+/// Bound a stored message before it leaves the server. A normal write already
+/// obeys the limits; this covers a legacy snapshot or a hand-edited meta row.
+fn bounded_motd_message(raw: &str) -> String {
+    let raw = raw.trim_matches(['\r', '\n']);
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut end = raw.len().min(MOTD_MAX_BYTES);
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let line_count = raw.lines().count();
+    let mut bounded = raw[..end]
+        .lines()
+        .take(MOTD_MAX_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if end < raw.len() || line_count > MOTD_MAX_LINES {
+        bounded.push_str("\n[Message of the Day truncated by the server.]");
+    }
+    bounded
+}
+
+/// Send one raw `client-OutputData` payload, then the terminator. Unlike
+/// `send_spec`, this does not prepend or rewrite a specification header.
+fn send_output_data(stream: &mut impl Write, data: &str) -> std::io::Result<()> {
+    let mut m = Message::new();
+    m.put("data", data).put("func", "client-OutputData");
+    send(stream, &m)?;
+    send_release(stream)
 }
 
 /// Send a spec form as `client-OutputData`, then the terminator.
@@ -35181,6 +35402,106 @@ mod audit_tests {
 
         stop_audit();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn motd_read_write_denied_and_bounds() {
+        let root = scratch("motd");
+        let state = admin_state();
+
+        // A super user can set the message through the same follow-up frame a
+        // client produces after `client-InputData`.
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec("dm-UpdateMotdSpec", "Welcome to the forge.\n")],
+        );
+        assert!(has_fmt(&frames, "Message of the Day saved."), "{frames:#?}");
+        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
+        assert_eq!(state.read_ok().motd.updated_by, "alice");
+
+        // Any authenticated user can read it as raw output data.
+        let frames = run(&root, &state, &[with_args("user-motd", &["-o"])]);
+        assert_eq!(spec_output(&frames), "Welcome to the forge.");
+
+        // The write landed in metadata, not just in memory.
+        let root_s = root.to_string_lossy().into_owned();
+        let loaded = metadata::load(&root_s).expect("MOTD persisted");
+        assert_eq!(loaded.motd.message, "Welcome to the forge.");
+        assert_eq!(loaded.motd.updated_by, "alice");
+
+        // A non-super user is refused and the stored text is unchanged.
+        let mut bob = request("dm-UpdateMotdSpec", "bob", "wsb");
+        bob.put("data", "not mine");
+        let frames = run(&root, &state, &[bob]);
+        assert!(
+            has_fmt(&frames, "You don't have permission"),
+            "{frames:#?}"
+        );
+        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
+
+        // A body above the byte cap is refused, not truncated silently.
+        let oversized = "x".repeat(MOTD_MAX_BYTES + 1);
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec("dm-UpdateMotdSpec", &oversized)],
+        );
+        assert!(has_fmt(&frames, "limited to"), "{frames:#?}");
+        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
+
+        // A body above the line cap is refused too.
+        let many_lines = "line\n".repeat(MOTD_MAX_LINES + 1);
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec("dm-UpdateMotdSpec", &many_lines)],
+        );
+        assert!(has_fmt(&frames, "limited to"), "{frames:#?}");
+        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
+
+        // Clearing is also super-only and leaves an explicit empty state.
+        let frames = run(&root, &state, &[with_args("user-motd", &["-d"])]);
+        assert!(has_fmt(&frames, "Message of the Day cleared."), "{frames:#?}");
+        assert!(state.read_ok().motd.message.is_empty());
+        let frames = run(&root, &state, &[with_args("user-motd", &["-o"])]);
+        assert_eq!(spec_output(&frames), "");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn motd_write_requests_client_input_and_refuses_unknown_options() {
+        let root = scratch("motd-input");
+        let state = admin_state();
+
+        let frames = run(&root, &state, &[with_args("user-motd", &["-i"])]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.func() == Some("client-InputData")
+                    && frame.get_str("confirm") == Some("dm-UpdateMotdSpec")
+            }),
+            "{frames:#?}"
+        );
+
+        let frames = run(&root, &state, &[with_args("user-motd", &["-x"])]);
+        assert!(has_fmt(&frames, "unknown option"), "{frames:#?}");
+        assert!(state.read_ok().motd.message.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_motd_message_truncates_legacy_state() {
+        let oversized = format!("{}\n{}", "a".repeat(MOTD_MAX_BYTES), "b".repeat(100));
+        let bounded = bounded_motd_message(&oversized);
+        assert!(bounded.len() <= MOTD_MAX_BYTES + 64, "{}", bounded.len());
+        assert!(bounded.contains("truncated by the server"), "{bounded}");
+
+        let many_lines = "x\n".repeat(MOTD_MAX_LINES + 10);
+        let bounded = bounded_motd_message(&many_lines);
+        assert_eq!(bounded.lines().count(), MOTD_MAX_LINES + 1, "{bounded}");
+        assert!(bounded.ends_with("truncated by the server.]"), "{bounded}");
     }
 }
 

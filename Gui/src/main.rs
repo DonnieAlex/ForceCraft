@@ -1383,8 +1383,9 @@ const NOTIFICATION_UPDATE_BODY: &str =
      contacted and no version information is authoritative. Use the action to open the \
      dashboard notice.";
 const NOTIFICATION_MOTD_REASON: &str =
-    "Unavailable: the client core exposes no Message of the Day command, so there is no \
-     server message to show.";
+    "Reads the Message of the Day stored on this server. The desktop reads it once per \
+     connection session and shows it as a dismissible notice; the Help action reopens the \
+     text without fetching it again.";
 const NOTIFICATION_WHATS_NEW_REASON: &str =
     "Opens locally maintained, non-authoritative release notes shipped with this build. \
      No server release-notes or update feed exists, and no network request is made.";
@@ -1427,10 +1428,14 @@ const HELP_WHATS_NEW_ENTRIES: &[&str] = &[
      before anything is shown or copied.",
     "Help -> What's New shows these local notes. There is no update or release-notes feed; \
      the dashboard update notice remains a local placeholder.",
-    "Notification Center keeps per-connection read/dismiss state. Message of the Day and \
-     online help stay explicitly unavailable rather than fabricated.",
+    "Notification Center keeps per-connection read/dismiss state. Message of the Day is read \
+     once per connection session from the ForceCraft server and shown as a dismissible \
+     notice; online help stays explicitly unavailable rather than fabricated.",
     "Live views include the dashboard, Find File, file/folder History, workspace tree, \
      Stream Graph, job views, image/folder diff, custom tools and sandboxed HTML tabs.",
+    "A super user sets the Message of the Day with `fcc motd -i` and clears it with \
+     `fcc motd -d`; any authenticated user reads it. The message is bounded to 8192 bytes \
+     and 200 lines and never blocks startup.",
     "Known gaps: online help/support and remote release notes are unavailable, and the \
      client core does not expose its own version string.",
 ];
@@ -1447,7 +1452,17 @@ const DASH_COLUMNS_MIN: usize = 2;
 const DASH_COLUMNS_MAX: usize = 5;
 const DASH_TILE_HEIGHT: f32 = 52.0;
 const DASH_TILE_GAP: f32 = 6.0;
-const DASH_MOTD_NOTE: &str = "Unavailable: this core exposes no Message of the Day command.";
+const DASH_MOTD_NOTE: &str =
+    "Reads the Message of the Day stored on this server once per connection session. It is \
+     a dismissible notice and never blocks startup.";
+const MOTD_NOTIFICATION_ID: &str = "server-motd";
+const MOTD_MAX_BYTES: usize = 8 * 1024;
+const MOTD_MAX_LINES: usize = 200;
+const MOTD_EMPTY_NOTE: &str =
+    "No Message of the Day is set on this server. Any authenticated user can read one; a \
+     super user sets it with `fcc motd -i` and clears it with `fcc motd -d`.";
+const MOTD_TRUNCATED_NOTE: &str =
+    "The server message was longer than this client renders and has been truncated.";
 const DASH_WHATS_NEW_NOTE: &str =
     "Local only: opens the non-authoritative notes shipped with this build. No release-notes or \
      update feed is contacted.";
@@ -2131,6 +2146,10 @@ impl Default for UnloadedSurface {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Job {
     Info,
+    /// One `user-motd -o` read per connection session. The reply is raw text,
+    /// not a specification form, and the finish handler turns it into a
+    /// non-modal notification.
+    Motd,
     Files,
     /// One read-only `fstat -Oae -A thumb` pass over the current folder. It
     /// fills the stored-preview table used by scene tiles; it never changes
@@ -3180,6 +3199,7 @@ enum Action {
     HelpSystemInfo,
     HelpDebugInfo,
     HelpWhatsNew,
+    HelpMotd,
     HelpContents,
     Refresh,
     RefreshAll,
@@ -4063,6 +4083,7 @@ enum NotificationDismiss {
 enum NotificationAction {
     None,
     UpdatePlaceholder,
+    Motd,
     Connection,
     ErrorWindow,
     HtmlTab,
@@ -4073,6 +4094,7 @@ impl NotificationAction {
         match self {
             NotificationAction::None => "",
             NotificationAction::UpdatePlaceholder => "Open update notice",
+            NotificationAction::Motd => "Open Message of the Day",
             NotificationAction::Connection => "Connection...",
             NotificationAction::ErrorWindow => "Show Errors",
             NotificationAction::HtmlTab => "Open HTML tab",
@@ -4084,6 +4106,9 @@ impl NotificationAction {
             NotificationAction::None => "No automatic action is attached to this notice.",
             NotificationAction::UpdatePlaceholder => {
                 "Opens the dashboard's local update placeholder; no update server exists."
+            }
+            NotificationAction::Motd => {
+                "Opens the server-stored Message of the Day without fetching it again."
             }
             NotificationAction::Connection => "Opens the connection dialog.",
             NotificationAction::ErrorWindow => "Opens the error window with the details.",
@@ -4133,6 +4158,50 @@ struct NotificationState {
     profile: String,
     dismissed: BTreeSet<String>,
     read: BTreeSet<String>,
+}
+
+/// One connection session's view of the server-stored Message of the Day
+/// (decision 0010). `checked` prevents a second automatic read in the same
+/// session, `notified` prevents a dismissed notice from being recreated, and
+/// the text is bounded again on the client side in case a peer ignores the
+/// server-side limit.
+#[derive(Default)]
+struct MotdState {
+    open: bool,
+    open_when_ready: bool,
+    capture: String,
+    text: Option<String>,
+    checked: bool,
+    loading: bool,
+    notified: bool,
+    truncated: bool,
+    error: Option<String>,
+    read_at: Option<Instant>,
+}
+
+/// Bound a MOTD body to the same byte and line limits the server enforces.
+/// The cut happens on a character boundary so a multibyte character is never
+/// split, and an over-limit legacy body gets an explicit truncation note.
+fn bounded_motd_text(raw: &str) -> (String, bool) {
+    let raw = raw.trim_matches(['\r', '\n']);
+    if raw.is_empty() {
+        return (String::new(), false);
+    }
+    let line_count = raw.lines().count();
+    let mut end = raw.len().min(MOTD_MAX_BYTES);
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = raw[..end]
+        .lines()
+        .take(MOTD_MAX_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let truncated = end < raw.len() || line_count > MOTD_MAX_LINES;
+    if truncated {
+        bounded.push_str("\n[Message truncated by the client.]");
+    }
+    (bounded, truncated)
 }
 
 fn notification_hash(value: &str) -> u64 {
@@ -20960,6 +21029,7 @@ struct App {
     notifications: Vec<Notification>,
     notification_state: NotificationState,
     notification_open: bool,
+    motd: MotdState,
     notification_filter: Option<NotificationSeverity>,
     notification_banner_hidden: BTreeSet<String>,
     refresh_interval_secs: u64,
@@ -23097,6 +23167,7 @@ impl App {
             notifications: Vec::new(),
             notification_state: NotificationState::default(),
             notification_open: false,
+            motd: MotdState::default(),
             notification_filter: None,
             notification_banner_hidden: BTreeSet::new(),
             refresh_interval_secs,
@@ -25998,6 +26069,7 @@ impl App {
         self.pending_connection_record = true;
         self.connection_open = false;
         self.dashboard = Dashboard::default();
+        self.reset_motd_session();
         self.begin_initial_load();
         true
     }
@@ -26584,6 +26656,7 @@ impl App {
         self.next_reconnect = None;
         self.reconnect_pending = false;
         self.pending_connection_record = false;
+        self.reset_motd_session();
         if self.pref_logoff_close {
             self.log_off();
         } else {
@@ -26971,6 +27044,7 @@ impl App {
         }
         self.status = match job {
             Job::Info => "Reading server info…",
+            Job::Motd => "Reading the Message of the Day…",
             Job::Files => "Listing files…",
             Job::ThumbAttrs => "Reading stored thumbnails…",
             Job::FindFiles => "Searching files…",
@@ -27861,6 +27935,10 @@ impl App {
                     self.refresh_dashboard();
                 }
             }
+            NotificationAction::Motd => {
+                self.notification_open = false;
+                self.open_motd();
+            }
             NotificationAction::Connection => {
                 self.notification_open = false;
                 self.connection_open = true;
@@ -27932,6 +28010,122 @@ impl App {
             false,
             true,
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Message of the Day (decision 0010)
+    // -----------------------------------------------------------------------
+
+    fn reset_motd_session(&mut self) {
+        self.motd = MotdState::default();
+    }
+
+    /// Start the one automatic read for this connection session. A missing or
+    /// unsupported command leaves `checked` set, so the client does not retry
+    /// on every refresh and never turns the optional notice into an error
+    /// dialog or a startup wait.
+    fn request_motd(&mut self) {
+        if self.motd.loading || self.motd.checked {
+            return;
+        }
+        if !self.configured {
+            self.motd.error = Some("Configure and connect to a server first.".to_string());
+            return;
+        }
+        self.motd.loading = true;
+        self.motd.error = None;
+        self.motd.capture.clear();
+        self.start(Job::Motd, "user-motd", vec!["-o".to_string()]);
+    }
+
+    fn maybe_request_motd(&mut self) {
+        if self.configured && self.connected && !self.motd.checked && !self.motd.loading {
+            self.request_motd();
+        }
+    }
+
+    fn refresh_motd(&mut self) {
+        if self.motd.loading {
+            return;
+        }
+        self.motd.checked = false;
+        self.motd.error = None;
+        self.request_motd();
+    }
+
+    fn open_motd(&mut self) {
+        self.motd.open = true;
+        if self.motd.checked || self.motd.loading {
+            return;
+        }
+        if !self.configured {
+            self.motd.error = Some("Configure and connect to a server first.".to_string());
+            return;
+        }
+        self.motd.open_when_ready = true;
+        self.request_motd();
+    }
+
+    fn handle_motd_text(&mut self, raw: &str) {
+        self.motd.loading = false;
+        self.motd.checked = true;
+        self.motd.error = None;
+        self.motd.read_at = Some(Instant::now());
+        let (text, truncated) = bounded_motd_text(raw);
+        if text.trim().is_empty() {
+            self.motd.text = None;
+            self.motd.truncated = false;
+            return;
+        }
+        self.motd.text = Some(text);
+        self.motd.truncated = truncated;
+        self.note_motd_notification();
+    }
+
+    /// Turn the first successful read of a session into one dismissible
+    /// information notice. `notified` is deliberately not reset by a manual
+    /// refresh: the user dismissed the notice, not the ability to open the
+    /// text from Help.
+    fn note_motd_notification(&mut self) {
+        if self.motd.notified {
+            return;
+        }
+        let Some(text) = self.motd.text.clone() else {
+            return;
+        };
+        self.add_notification(
+            Notification::new(
+                MOTD_NOTIFICATION_ID,
+                NotificationSeverity::Info,
+                "Message of the Day",
+                text,
+                NotificationAction::Motd,
+                NotificationDismiss::Session,
+            ),
+            false,
+            false,
+        );
+        self.motd.notified = true;
+    }
+
+    fn finish_motd(&mut self, error: bool) {
+        self.motd.loading = false;
+        self.motd.checked = true;
+        if error {
+            if self.motd.error.is_none() {
+                self.motd.error =
+                    Some("This server did not return a Message of the Day.".to_string());
+            }
+            self.motd.text = None;
+            self.motd.open_when_ready = false;
+            return;
+        }
+        let capture = std::mem::take(&mut self.motd.capture);
+        self.handle_motd_text(&capture);
+        if self.motd.open_when_ready {
+            self.motd.open_when_ready = false;
+            self.motd.open = true;
+        }
     }
 
     fn sync_notification_profile(&mut self) {
@@ -28299,6 +28493,12 @@ impl App {
                         }
                         self.help_info_at = Some(Instant::now());
                     }
+                    // The Message of the Day is optional server metadata. Keep
+                    // the last error inside its own dialog instead of turning
+                    // an unsupported or missing extension into a global alarm.
+                    if self.busy == Some(Job::Motd) && error {
+                        self.motd.error = Some(text.clone());
+                    }
                     // Administration reads are per-section; the panel owns the
                     // error text so a normal account's permission refusal is a
                     // visible row instead of a global notification.
@@ -28317,7 +28517,12 @@ impl App {
                     // even though the core marks the message as an error.
                     let benign_dashboard_resolve =
                         self.busy == Some(Job::DashResolve) && is_empty_resolve_message(&text);
-                    if severity != LogSeverity::Info && !benign_dashboard_resolve && !admin_read {
+                    let motd_read = self.busy == Some(Job::Motd);
+                    if severity != LogSeverity::Info
+                        && !benign_dashboard_resolve
+                        && !admin_read
+                        && !motd_read
+                    {
                         let command = match self.busy {
                             Some(job) => self.active_activity_command(job),
                             None => "fcc".to_string(),
@@ -28808,6 +29013,11 @@ impl App {
                         // never the command log or the settings store.
                         let text = String::from_utf8_lossy(&data).into_owned();
                         self.mfa_manage.push_capture(&text);
+                    } else if self.busy == Some(Job::Motd) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if self.motd.capture.len() + text.len() <= MOTD_MAX_BYTES * 2 {
+                            self.motd.capture.push_str(&text);
+                        }
                     } else if self.busy == Some(Job::Admin) {
                         let text = String::from_utf8_lossy(&data).into_owned();
                         if let Some(section) = self.admin.pending {
@@ -29068,6 +29278,12 @@ impl App {
             }
             self.finish_activity(job, error, cancelled);
             self.busy = None;
+            if job == Job::Motd {
+                self.finish_motd(error);
+                if error {
+                    self.status = "Message of the Day is unavailable on this server".to_string();
+                }
+            }
             if job == Job::Admin {
                 self.admin.finish(error);
             }
@@ -29160,6 +29376,7 @@ impl App {
                     self.reconnect_failed = false;
                     self.next_reconnect = None;
                     self.reconnect_attempts = 0;
+                    self.reset_motd_session();
                     self.status = "Logged off".to_string();
                     self.add_notification(
                         Notification::new(
@@ -29222,6 +29439,15 @@ impl App {
             }
             if job == Job::Info {
                 self.finish_reconnect_attempt(error);
+            }
+            // A successful connection-bearing command is the moment one
+            // session-scoped MOTD read may start. It is queued behind the
+            // current work and never gates the initial view.
+            if !error
+                && !cancelled
+                && matches!(job, Job::Info | Job::Login | Job::Clients)
+            {
+                self.maybe_request_motd();
             }
             if job == Job::Info && self.refresh_after_info {
                 self.refresh_after_info = false;
@@ -38974,6 +39200,7 @@ impl App {
             Action::HelpSystemInfo => self.open_help(HelpTab::SystemInfo),
             Action::HelpDebugInfo => self.open_help(HelpTab::DebuggingInfo),
             Action::HelpWhatsNew => self.open_help(HelpTab::WhatsNew),
+            Action::HelpMotd => self.open_motd(),
             Action::HelpContents => self.open_help_contents(),
             Action::Refresh => self.manual_refresh(),
             Action::RefreshAll => self.manual_refresh(),
@@ -40778,11 +41005,7 @@ impl App {
             ),
             item_disabled_reason("Online Help", "", HELP_ONLINE_REASON),
             item_disabled_reason("Support", "", HELP_SUPPORT_REASON),
-            item_disabled_reason(
-                "Show Message of the Day",
-                "",
-                NOTIFICATION_MOTD_REASON,
-            ),
+            item("Show Message of the Day", Action::HelpMotd),
             separator(),
             item(
                 "Check for Updates (local placeholder)",
@@ -57666,6 +57889,7 @@ impl App {
         let mut update_now = false;
         let mut local_update_check = false;
         let mut open_whats_new = false;
+        let mut open_motd = false;
         let mut open_tab: Option<MainTab> = None;
         let inner = body.shrink2(Vec2::new(10.0, 6.0));
         let width = inner.width().max(200.0);
@@ -57770,11 +57994,13 @@ impl App {
                             }
                             ui.menu_button("Notices", |ui| {
                                 ui.label(RichText::new("Server notifications").strong());
-                                ui.add_enabled(
-                                    false,
-                                    egui::Button::new("Message of the Day"),
-                                )
-                                .on_hover_text(DASH_MOTD_NOTE);
+                                if ui
+                                    .button("Message of the Day")
+                                    .on_hover_text(DASH_MOTD_NOTE)
+                                    .clicked()
+                                {
+                                    open_motd = true;
+                                }
                                 ui.label(
                                     RichText::new(DASH_MOTD_NOTE)
                                         .color(theme_text_muted())
@@ -57816,8 +58042,8 @@ impl App {
                         }
                         ui.label(
                             RichText::new(
-                                "Notices: Message of the Day unavailable (the core has no MOTD \
-                                 command) · What's New is local (Help > What's New) · Update \
+                                "Notices: Message of the Day is read once per session from the \
+                                 server · What's New is local (Help > What's New) · Update \
                                  check is a local placeholder, not an authoritative server notice.",
                             )
                             .color(theme_text_muted())
@@ -58117,6 +58343,9 @@ impl App {
         }
         if open_whats_new {
             self.open_help(HelpTab::WhatsNew);
+        }
+        if open_motd {
+            self.open_motd();
         }
         if let Some(tab) = open_tab {
             self.select_tab(tab);
@@ -58619,6 +58848,134 @@ impl App {
     // Notification Center (P1-17)
     // -----------------------------------------------------------------------
 
+    fn motd_dialog(&mut self, ctx: &egui::Context) {
+        if !self.motd.open {
+            return;
+        }
+        let mut open = true;
+        let mut close_requested = false;
+        let mut refresh = false;
+        let mut dismiss = false;
+        let loading = self.motd.loading;
+        let configured = self.configured;
+        egui::Window::new("Message of the Day")
+            .id(Id::new("motd-window"))
+            .open(&mut open)
+            .default_pos(Pos2::new(260.0, 150.0))
+            .default_size([700.0, 460.0])
+            .min_size([480.0, 260.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_min_width(460.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !loading && configured,
+                            egui::Button::new("Refresh"),
+                        )
+                        .on_hover_text(if configured {
+                            "Read the server message again; no notice is recreated."
+                        } else {
+                            "Configure and connect to a server first."
+                        })
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                    if ui
+                        .button("Dismiss for this session")
+                        .on_hover_text(
+                            "Remove the notification for this connection session. Help > Show \
+                             Message of the Day still opens the text.",
+                        )
+                        .clicked()
+                    {
+                        dismiss = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_requested = true;
+                        }
+                    });
+                });
+                ui.separator();
+                if loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Reading the server message…")
+                                .color(theme_text_dim()),
+                        );
+                    });
+                } else if let Some(error) = &self.motd.error {
+                    ui.label(
+                        RichText::new(error.as_str())
+                            .color(theme_error())
+                            .size(11.0),
+                    );
+                    if !configured {
+                        ui.label(
+                            RichText::new(
+                                "The Message of the Day is server metadata; it is read only \
+                                 after a connection is configured.",
+                            )
+                            .color(theme_text_muted())
+                            .size(10.5),
+                        );
+                    }
+                } else if let Some(text) = &self.motd.text {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text)
+                                        .monospace()
+                                        .color(theme_text())
+                                        .size(11.5),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    if self.motd.truncated {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(MOTD_TRUNCATED_NOTE)
+                                .color(theme_warning())
+                                .size(10.0),
+                        );
+                    }
+                    if let Some(at) = self.motd.read_at {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Read {}", format_age(at)))
+                                .color(theme_text_muted())
+                                .size(9.5),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(MOTD_EMPTY_NOTE)
+                            .color(theme_text_dim())
+                            .size(11.0),
+                    );
+                }
+            });
+        if refresh {
+            self.refresh_motd();
+        }
+        if dismiss {
+            self.dismiss_notification(MOTD_NOTIFICATION_ID);
+            close_requested = true;
+        }
+        if close_requested {
+            open = false;
+        }
+        self.motd.open = open;
+    }
+
     fn draw_notification_center(&mut self, ctx: &egui::Context) {
         if !self.notification_open {
             return;
@@ -58638,6 +58995,7 @@ impl App {
         let mut select: Option<String> = None;
         let mut open_dashboard = false;
         let mut open_whats_new = false;
+        let mut open_motd = false;
         egui::Window::new("Notification Center")
             .id(Id::new("notification-center"))
             .open(&mut open)
@@ -58867,7 +59225,7 @@ impl App {
                 ui.label(
                     RichText::new(
                         "Nothing here is fabricated as a server message. What's New is local; \
-                         Message of the Day has no core command.",
+                         Message of the Day is stored on the server and read once per session.",
                     )
                     .color(theme_text_muted())
                     .size(9.5),
@@ -58880,8 +59238,13 @@ impl App {
                     open_whats_new = true;
                 }
                 ui.label(RichText::new(NOTIFICATION_WHATS_NEW_REASON).color(theme_text_muted()).size(9.5));
-                ui.add_enabled(false, egui::Button::new("Message of the Day"))
-                    .on_hover_text(NOTIFICATION_MOTD_REASON);
+                if ui
+                    .button("Message of the Day")
+                    .on_hover_text(NOTIFICATION_MOTD_REASON)
+                    .clicked()
+                {
+                    open_motd = true;
+                }
                 ui.label(RichText::new(NOTIFICATION_MOTD_REASON).color(theme_text_muted()).size(9.5));
                 if ui.link("Open the dashboard").clicked() {
                     open_dashboard = true;
@@ -58905,6 +59268,10 @@ impl App {
         if open_whats_new {
             self.notification_open = false;
             self.open_help(HelpTab::WhatsNew);
+        }
+        if open_motd {
+            self.notification_open = false;
+            self.open_motd();
         }
         self.notification_open = self.notification_open && open;
     }
@@ -75073,6 +75440,7 @@ impl eframe::App for App {
         self.stream_spec_dialog(ctx);
         self.about_dialog(ctx);
         self.help_dialog(ctx);
+        self.motd_dialog(ctx);
         self.admin_dialog(ctx);
         self.unloaded_dialog(ctx);
         self.unload_confirm_dialog(ctx);
@@ -78904,6 +79272,99 @@ mod update_policy_tests {
         assert!(update_reason.contains("no version check"));
         assert!(update_reason.contains("no server is contacted"));
         assert!(usage_reason.contains("no usage data is collected or sent"));
+    }
+}
+
+#[cfg(test)]
+mod motd_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    #[test]
+    fn motd_notice_is_one_per_session_and_dismissal_holds() {
+        let (mut app, _settings) = test_app("motd-once");
+        app.handle_motd_text("Welcome to the forge.");
+        assert!(app.motd.checked);
+        assert_eq!(app.motd.text.as_deref(), Some("Welcome to the forge."));
+        assert!(app
+            .notifications
+            .iter()
+            .any(|notification| notification.id == MOTD_NOTIFICATION_ID));
+
+        app.dismiss_notification(MOTD_NOTIFICATION_ID);
+        assert!(!app
+            .notifications
+            .iter()
+            .any(|notification| notification.id == MOTD_NOTIFICATION_ID));
+
+        // A manual refresh in the same session updates the text but must not
+        // recreate the notice the user dismissed.
+        app.handle_motd_text("Welcome again.");
+        assert_eq!(app.motd.text.as_deref(), Some("Welcome again."));
+        assert!(!app
+            .notifications
+            .iter()
+            .any(|notification| notification.id == MOTD_NOTIFICATION_ID));
+
+        // A fresh connection session starts the cycle again.
+        app.reset_motd_session();
+        app.handle_motd_text("Welcome again.");
+        assert!(app
+            .notifications
+            .iter()
+            .any(|notification| notification.id == MOTD_NOTIFICATION_ID));
+    }
+
+    #[test]
+    fn motd_text_and_empty_state_are_bounded() {
+        let (mut app, _settings) = test_app("motd-bound");
+        let long = "x".repeat(MOTD_MAX_BYTES * 2);
+        app.handle_motd_text(&long);
+        let text = app.motd.text.as_ref().expect("bounded MOTD text");
+        assert!(text.len() <= MOTD_MAX_BYTES + 64, "{}", text.len());
+        assert!(app.motd.truncated);
+        assert!(text.contains("truncated by the client"), "{text}");
+
+        app.reset_motd_session();
+        app.handle_motd_text("  \n\t ");
+        assert!(app.motd.text.is_none());
+        assert!(app.motd.checked);
+        assert!(!app
+            .notifications
+            .iter()
+            .any(|notification| notification.id == MOTD_NOTIFICATION_ID));
+    }
+
+    #[test]
+    fn motd_window_is_not_modal() {
+        let (mut app, _settings) = test_app("motd-nonmodal");
+        assert!(!app.modal_open());
+        app.motd.open = true;
+        assert!(
+            !app.modal_open(),
+            "the Message of the Day window must not block the rest of the UI"
+        );
+    }
+
+    #[test]
+    fn motd_without_a_connection_is_explicit_and_starts_nothing() {
+        let (mut app, _settings) = test_app("motd-offline");
+        app.configured = false;
+        app.connected = false;
+        app.open_motd();
+        assert!(app.motd.open);
+        assert!(app
+            .motd
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Configure and connect"));
+        assert!(app.busy.is_none());
     }
 }
 
