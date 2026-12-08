@@ -238,6 +238,7 @@ fn real_main(
         if let Some(topic) = topic {
             if command_func(topic).is_none()
                 && unsupported_dvcs_reason(topic).is_none()
+                && !is_help_only_topic(topic)
                 && !matches!(
                     topic,
                     "help" | "version" | "trust" | "aliases" | "ignores" | "set" | "tickets"
@@ -2290,28 +2291,1004 @@ fn command_func(cmd: &str) -> Option<&'static str> {
 /// than describing a full DVCS workflow that does not exist.
 fn dvcs_command_note(topic: &str) -> Option<&'static str> {
     match topic {
-        "repo" => Some(
-            "Read, save or delete a repository specification. `-o` prints one, `-i` reads \
-             a form from stdin and `-d` deletes; saving or deleting requires a super user. \
-             A saved repository is a bare Git repository on the server.",
-        ),
-        "repos" => Some("List repositories; `-e PATTERN` filters by name prefix."),
         "graph" => Some(
             "Read a graph repository without changing it: `graph log -n REPO`, \
              `graph rev-list -n REPO` or `graph cat-file -n REPO SHA`.",
         ),
-        "push" => Some(
-            "Replicate ForceCraft server state to an edge server configured with \
-             FORCECRAFT_EDGE; requires a super user. This is not a Git repository push and \
-             does not send graph commits.",
-        ),
-        "pull" => Some(
-            "Pull ForceCraft server state into a replica configured with FORCECRAFT_MASTER; \
-             requires a super user. This is not a Git repository pull and does not receive \
-             graph commits.",
-        ),
         _ => None,
     }
+}
+
+/// One command's help record. The summary is reused by `fcc help commands`;
+/// the usage and detail are printed by `fcc help <command>`.
+struct CommandDoc {
+    topic: &'static str,
+    summary: &'static str,
+    usage: &'static str,
+    detail: &'static str,
+}
+
+/// Canonical topics and their one-line summaries. Aliases resolve through
+/// `canonical_help_topic` so each command has one authoritative text.
+const COMMAND_DOCS: &[CommandDoc] = &[
+    CommandDoc {
+        topic: "info",
+        summary: "show server and client identity",
+        usage: "info",
+        detail: "Prints the server version and address together with the user and client names.",
+    },
+    CommandDoc {
+        topic: "files",
+        summary: "list depot files",
+        usage: "files [-e] [-m MAX] [FILE ...]",
+        detail: "Lists depot paths and head revisions. `-e` hides deleted heads; `-m MAX` caps the row count; `@LABEL` selects the revisions recorded in a label.",
+    },
+    CommandDoc {
+        topic: "fstat",
+        summary: "dump file metadata",
+        usage: "fstat [-T FIELDS] [-Oa] FILE ...",
+        detail: "Prints one record per matching path. `-T` takes a comma-separated field filter; `fileSize` and `digest` are ForceCraft additions available through that filter. `-Oa` adds revision attributes.",
+    },
+    CommandDoc {
+        topic: "print",
+        summary: "write depot content to stdout",
+        usage: "print [-q] [-a] [-T TRAIT] [-o FILE] [FILE[#REV|#head|#have]] ...",
+        detail: "Writes file content exactly as stored. `-q` omits the header; `-a` prints every revision; `-T` selects an attribute trait. `-o FILE` is handled by the client and writes the bytes to a local file; an interrupted transfer can resume.",
+    },
+    CommandDoc {
+        topic: "sync",
+        summary: "copy depot revisions into the workspace",
+        usage: "sync [-f] [-k] [-n] [-q] [FILE[#REV|#head|#have]] ...",
+        detail: "Downloads the selected revisions into the mapped workspace. `-f` forces a write, `-k` keeps a locally modified file in place, `-n` previews the plan, and `-q` suppresses up-to-date notices.",
+    },
+    CommandDoc {
+        topic: "add",
+        summary: "open new files for add",
+        usage: "add [-n] [-t TYPE] [--] FILE ...",
+        detail: "Stages workspace files as pending adds. `-n` previews the opens without recording them. `-t` sets the base type and modifiers after validation. Paths matched by an ignore rule are skipped with a notice.",
+    },
+    CommandDoc {
+        topic: "edit",
+        summary: "open existing files for edit",
+        usage: "edit [-n] [-t TYPE] FILE ...",
+        detail: "Stages existing files for edit. `-n` previews the opens. `-t` requests a new filetype; the server refuses a type that conflicts with an exclusive open.",
+    },
+    CommandDoc {
+        topic: "delete",
+        summary: "open files for delete",
+        usage: "delete [-n] [-t TYPE] FILE ...",
+        detail: "Stages the named files for deletion. `-n` previews the opens. `-t` is accepted for a type-aware open and is validated the same way as `add`.",
+    },
+    CommandDoc {
+        topic: "move",
+        summary: "move a file to a new depot path",
+        usage: "move [-c CHANGE] [-f] [-n] [-k] [-t TYPE] FROM TO",
+        detail: "Records a move pair. `-c` targets one of your pending changelists, `-f` permits a move that would otherwise be refused, `-n` previews it, `-k` keeps the rename server-side only, and `-t` sets the destination filetype. The client renames the workspace file after the server accepts the move.",
+    },
+    CommandDoc {
+        topic: "opened",
+        summary: "list open files",
+        usage: "opened [-a] [-C CLIENT] [-c CHANGE] [FILE ...]",
+        detail: "Lists files open on this client. `-a` shows every client and needs a super user; `-C` filters by client; `-c` filters by changelist number.",
+    },
+    CommandDoc {
+        topic: "submit",
+        summary: "submit open files",
+        usage: "submit [-d TEXT] [-c CHANGE] [-r] [FILE ...]",
+        detail: "Commits the selected opens. `-d` supplies the description, `-c` targets a numbered pending changelist, and `-r` keeps the submitted files open for a follow-up revision.",
+    },
+    CommandDoc {
+        topic: "revert",
+        summary: "discard pending opens",
+        usage: "revert [-a] [-k] [-n] [FILE ...]",
+        detail: "Removes the files from their pending changelists and restores the workspace where applicable. `-a` only clears unchanged open files, `-k` keeps the local content, and `-n` previews the result.",
+    },
+    CommandDoc {
+        topic: "diff",
+        summary: "compare opened files with their depot base",
+        usage: "diff [-u|-du] [FILE ...]",
+        detail: "Prints a text diff from the depot revision to the workspace copy. `-u`/`-du` selects unified output. With no path it considers the opened files.",
+    },
+    CommandDoc {
+        topic: "diff2",
+        summary: "compare two depot revisions",
+        usage: "diff2 FROM[#REV] TO[#REV]",
+        detail: "Compares two depot paths or revisions and prints one text diff. Binary content is reported as not diffable.",
+    },
+    CommandDoc {
+        topic: "annotate",
+        summary: "show a revision per file line",
+        usage: "annotate FILE",
+        detail: "Attributes each line of the head revision to the revision that introduced it. Binary content is reported instead of annotated.",
+    },
+    CommandDoc {
+        topic: "filelog",
+        summary: "list a file's revision history",
+        usage: "filelog [-m MAX] FILE",
+        detail: "Prints the revision history for a path. `-m MAX` keeps only the newest MAX revisions.",
+    },
+    CommandDoc {
+        topic: "grep",
+        summary: "search text revisions",
+        usage: "grep [-e PATTERN] [-i] [-n] [-v] [-l|-L] FILE ...",
+        detail: "Searches text content for a pattern. `-e` names the pattern, `-i` ignores case, `-n` prints line numbers, `-v` inverts the match, `-l` prints file names only, and `-L` suppresses the name prefix. Context and format flags from the reference surface are not implemented.",
+    },
+    CommandDoc {
+        topic: "sizes",
+        summary: "report stored file sizes",
+        usage: "sizes [-s] [FILE ...]",
+        detail: "Prints stored size and digest information per path. `-s` prints one summary line instead of per-file rows.",
+    },
+    CommandDoc {
+        topic: "attribute",
+        summary: "set or clear revision attributes",
+        usage: "attribute -n NAME [-v VALUE] [-e] [-f] FILE ...",
+        detail: "Stores an attribute on the selected depot revisions. `-n` names it, `-v` supplies a value, `-e` reads the value as hexadecimal, and `-f` forces the write and needs an administrator. With no `-v` the attribute is cleared. The `-T0`/`-T1` type flags are accepted but do not change the stored text.",
+    },
+    CommandDoc {
+        topic: "status",
+        summary: "preview reconcile changes",
+        usage: "status [FILE ...]",
+        detail: "Scans the workspace and reports files that reconcile would add, edit or delete. It changes no server or local state.",
+    },
+    CommandDoc {
+        topic: "reconcile",
+        summary: "open files to match the workspace",
+        usage: "reconcile [-n] [FILE ...]",
+        detail: "Compares the workspace with the depot and opens the necessary adds, edits and deletes. `-n` previews the opens. Hidden entries and symbolic links are skipped.",
+    },
+    CommandDoc {
+        topic: "clean",
+        summary: "remove or refresh untracked files",
+        usage: "clean [-n] [FILE ...]",
+        detail: "Deletes workspace files that the client does not track. `-n` previews the deletion. Hidden entries and symbolic links are skipped.",
+    },
+    CommandDoc {
+        topic: "flush",
+        summary: "record a have without transferring content",
+        usage: "flush FILE ...",
+        detail: "Marks the named paths as synchronized at their head revision without downloading bytes. Use it only when the workspace already holds the right content.",
+    },
+    CommandDoc {
+        topic: "where",
+        summary: "show depot, client and local mappings",
+        usage: "where [FILE ...]",
+        detail: "Prints how each path maps between the depot, the client view and the local workspace.",
+    },
+    CommandDoc {
+        topic: "have",
+        summary: "list revisions last synchronized",
+        usage: "have",
+        detail: "Lists the revisions recorded as present in this client workspace.",
+    },
+    CommandDoc {
+        topic: "dirs",
+        summary: "list depot subdirectories",
+        usage: "dirs DIR[*]",
+        detail: "Lists child directories of a depot directory. The `...` wildcard is refused; use `*` instead.",
+    },
+    CommandDoc {
+        topic: "cstat",
+        summary: "dump change and sync status",
+        usage: "cstat [FILE ...]",
+        detail: "Prints a compact status report for the current client and workspace.",
+    },
+    CommandDoc {
+        topic: "changes",
+        summary: "list changelists",
+        usage: "changes [-s STATUS] [-l] [-c CLIENT] [-u USER] [-m MAX] [FILE ...]",
+        detail: "Lists changelists, submitted by default. `-s` selects `pending`, `shelved`, `submitted` or another stored status; `-l` prints full descriptions; `-c` and `-u` filter by client and user; `-m` caps the rows.",
+    },
+    CommandDoc {
+        topic: "describe",
+        summary: "show a changelist and its files",
+        usage: "describe [-s] [-d[FLAGS]] CHANGE",
+        detail: "Prints a changelist header, its files and, with `-d`, a diff. `-s` shortens the form and `-ds` requests only diff statistics.",
+    },
+    CommandDoc {
+        topic: "change",
+        summary: "create, edit or delete a changelist",
+        usage: "change [-o] [-i] [-d] [CHANGE]",
+        detail: "Prints the changelist form with `-o`, reads one from standard input with `-i`, or deletes a pending or shelved changelist with `-d`. Deleting another user's change needs a super user.",
+    },
+    CommandDoc {
+        topic: "integrate",
+        summary: "schedule an integration from one path to another",
+        usage: "integrate [-b BRANCH] FROM TO",
+        detail: "Records an integration open on the target. `-b` selects a branch specification instead of explicit paths.",
+    },
+    CommandDoc {
+        topic: "integrated",
+        summary: "report recorded integrations",
+        usage: "integrated FILE",
+        detail: "Reports integration records for a path. This server keeps no merge-history list, so the result is empty.",
+    },
+    CommandDoc {
+        topic: "interchanges",
+        summary: "list changes not yet integrated",
+        usage: "interchanges [-b BRANCH] FROM TO",
+        detail: "Compares two paths or a branch pair and reports changes that have no integration record on the target.",
+    },
+    CommandDoc {
+        topic: "istat",
+        summary: "show stream integration needs",
+        usage: "istat STREAM",
+        detail: "Prints the stream's parent, type and integration state. It does not materialize or copy files.",
+    },
+    CommandDoc {
+        topic: "copy",
+        summary: "copy a revision to a new path",
+        usage: "copy [-b BRANCH] FROM TO",
+        detail: "Schedules a copy from a source path or branch to the target. `-b` names a branch specification.",
+    },
+    CommandDoc {
+        topic: "merge",
+        summary: "merge two files into an open target",
+        usage: "merge FROM TO",
+        detail: "Records a merge open on the target. A conflict is stored for `resolve` when the target contains local work.",
+    },
+    CommandDoc {
+        topic: "resolve",
+        summary: "inspect or accept merge conflicts",
+        usage: "resolve [-n] [-ay|-at|-am|-as|-af] [FILE ...]",
+        detail: "`-n` previews unresolved records. Accept the target with `-at`, the source with `-ay`, a completed local merge with `-am`, a safe automatic merge with `-as`, or force the source with `-af`.",
+    },
+    CommandDoc {
+        topic: "resolved",
+        summary: "list files resolved but not submitted",
+        usage: "resolved [FILE ...]",
+        detail: "Lists records whose conflict has been accepted but whose changelist has not been submitted.",
+    },
+    CommandDoc {
+        topic: "lock",
+        summary: "lock open files",
+        usage: "lock [-f] FILE ...",
+        detail: "Locks open files against another workspace. `-f` is accepted as a force flag for compatibility.",
+    },
+    CommandDoc {
+        topic: "unlock",
+        summary: "release a lock and keep the file open",
+        usage: "unlock [-f] [-r REASON] FILE ...",
+        detail: "Releases locks while leaving the opens in place. `-f -r REASON` is an administrative takeover; it needs a super user and a reason of one to 512 characters.",
+    },
+    CommandDoc {
+        topic: "reopen",
+        summary: "change an open file's changelist or type",
+        usage: "reopen [-c CHANGE] [-t TYPE] FILE ...",
+        detail: "Moves an open file to another changelist and/or changes its type. `-c default` selects the default changelist. A partial `+modifier` type is merged with the current base.",
+    },
+    CommandDoc {
+        topic: "shelve",
+        summary: "store open files on a shelf",
+        usage: "shelve -c CHANGE [-d] [-g] [FILE ...]",
+        detail: "Copies the selected open files into a numbered shelf. `-d` deletes the shelf (owner or super user), and `-g` promotes an existing shelf so users who can read every shelved file may unshelve it. Global promotion is a ForceCraft extension.",
+    },
+    CommandDoc {
+        topic: "unshelve",
+        summary: "restore a shelf as open files",
+        usage: "unshelve [-s CHANGE] [-c CHANGE] [FILE ...]",
+        detail: "Opens the shelved files in the workspace. `-s` names the shelf and `-c` selects the receiving changelist; the default is the default changelist.",
+    },
+    CommandDoc {
+        topic: "reshelve",
+        summary: "copy a shelf to another changelist",
+        usage: "reshelve -s CHANGE [-c CHANGE] [FILE ...]",
+        detail: "Copies shelved files from `-s` to a new or existing shelf selected by `-c`. Without `-c` a new shelf is created.",
+    },
+    CommandDoc {
+        topic: "resubmit",
+        summary: "reopen an earlier submitted change",
+        usage: "resubmit [-l] [CHANGE ...]",
+        detail: "Creates follow-up opens from previously submitted changes. `-l` lists the changes that can be resubmitted.",
+    },
+    CommandDoc {
+        topic: "unsubmit",
+        summary: "return a submitted change to pending",
+        usage: "unsubmit [-n] CHANGE ...",
+        detail: "Moves the named submitted changes back to pending. `-n` previews the result.",
+    },
+    CommandDoc {
+        topic: "populate",
+        summary: "fill a stream from its parent or a path",
+        usage: "populate [-S STREAM] [-P PARENT] [-b BRANCH] [-d TEXT] [-m MAX] [-r] [-n] [-f] [FROM TO]",
+        detail: "Copies files into a stream, by default from its parent. `-S` names the target stream, `-P` overrides the parent, `-r` reverses the direction, `-m` caps the files, `-d` sets the description, `-n` previews, and `-f` keeps deleted sources. A depot-path pair may be supplied instead.",
+    },
+    CommandDoc {
+        topic: "prune",
+        summary: "remove unmodified branched files from a stream",
+        usage: "prune -S STREAM [-y]",
+        detail: "Deletes stream files that still match the parent. `-S` names the stream and `-y` confirms the removal.",
+    },
+    CommandDoc {
+        topic: "switch",
+        summary: "point a stream workspace at another stream",
+        usage: "switch [-l|-L] [STREAM]",
+        detail: "Changes the `Stream:` field of a stream client. `-l`/`-L` list the available streams instead of switching.",
+    },
+    CommandDoc {
+        topic: "undo",
+        summary: "undo a range of revisions",
+        usage: "undo FILE[#REV,#REV] ...",
+        detail: "Creates a new revision that reverses the selected history range. No preview or changelist option is implemented.",
+    },
+    CommandDoc {
+        topic: "fix",
+        summary: "mark jobs fixed by a changelist",
+        usage: "fix [-d] [-c CHANGE] JOB ...",
+        detail: "Associates jobs with a changelist. `-c` selects the change and `-d` removes the fix.",
+    },
+    CommandDoc {
+        topic: "fixes",
+        summary: "list job fixes",
+        usage: "fixes [-c CHANGE] [-j JOB] [FILE ...]",
+        detail: "Lists fixes by changelist, job or affected file.",
+    },
+    CommandDoc {
+        topic: "review",
+        summary: "track changes for review",
+        usage: "review [-c CHANGE] [-t COUNTER]",
+        detail: "Lists submitted changes from a starting number. `-c` sets the start and `-t` stores the next counter value.",
+    },
+    CommandDoc {
+        topic: "reviews",
+        summary: "list review subscriptions",
+        usage: "reviews [FILE ...]",
+        detail: "Lists users subscribed to review the selected files.",
+    },
+    CommandDoc {
+        topic: "list",
+        summary: "build an in-memory file list",
+        usage: "list [-l LABEL] [-C] [-M] FILE ...",
+        detail: "Resolves a file set against a label and prints the result. `-C` and `-M` are accepted list-shape flags.",
+    },
+    CommandDoc {
+        topic: "tag",
+        summary: "tag files with a label",
+        usage: "tag -l LABEL [-d] FILE ...",
+        detail: "Adds the selected revisions to a label. `-d` removes them instead.",
+    },
+    CommandDoc {
+        topic: "labelsync",
+        summary: "synchronize a label with the workspace",
+        usage: "labelsync -l LABEL [-d] FILE ...",
+        detail: "Replaces the label contents with the selected workspace files. `-d` deletes the named entries from the label.",
+    },
+    CommandDoc {
+        topic: "logger",
+        summary: "report jobs and changelists by sequence",
+        usage: "logger",
+        detail: "Reports the server's logged job and changelist sequence. No options are implemented.",
+    },
+    CommandDoc {
+        topic: "login",
+        summary: "obtain a session ticket",
+        usage: "login [-s]",
+        detail: "Prompts for a password and stores a ticket. `-s` prints the current ticket status without logging in.",
+    },
+    CommandDoc {
+        topic: "login2",
+        summary: "complete a multi-factor challenge",
+        usage: "login2",
+        detail: "Answers a server MFA challenge with the configured one-time code. Use `mfa` to manage enrollment.",
+    },
+    CommandDoc {
+        topic: "logout",
+        summary: "discard the stored ticket",
+        usage: "logout",
+        detail: "Removes the ticket for the current server and user.",
+    },
+    CommandDoc {
+        topic: "passwd",
+        summary: "set a server password",
+        usage: "passwd [USER]",
+        detail: "Sets your password, or another user's password when you are a super user.",
+    },
+    CommandDoc {
+        topic: "client",
+        summary: "create or edit a workspace specification",
+        usage: "client [-o] [-i] [-d [-f]] [NAME]",
+        detail: "Prints a workspace form with `-o` and saves one read from standard input with `-i`. `-d` deletes the named workspace; `-f` also deletes one that still has open files. A `Stream:` field is completed from the stream specification before saving.",
+    },
+    CommandDoc {
+        topic: "clients",
+        summary: "list workspaces",
+        usage: "clients [-u USER] [-h] [-m MAX] [-U]",
+        detail: "Lists workspaces. `-u` filters by owner, `-h` adds the recorded host, and `-m` caps the rows. `-U` lists archived workspaces.",
+    },
+    CommandDoc {
+        topic: "user",
+        summary: "create or edit a user specification",
+        usage: "user [-o] [-i] [-d] [NAME]",
+        detail: "Prints a user form with `-o`, saves one with `-i`, or deletes it with `-d`. Saving or deleting another user needs a super user.",
+    },
+    CommandDoc {
+        topic: "users",
+        summary: "list users",
+        usage: "users [-m MAX] [-u USER]",
+        detail: "Lists user records. `-m` caps the rows and `-u` filters by name.",
+    },
+    CommandDoc {
+        topic: "group",
+        summary: "create or edit a group specification",
+        usage: "group [-o] [-i] [-d] [NAME]",
+        detail: "Prints a group form with `-o`, saves one with `-i`, or deletes it with `-d`.",
+    },
+    CommandDoc {
+        topic: "groups",
+        summary: "list groups",
+        usage: "groups",
+        detail: "Lists the stored group names and descriptions.",
+    },
+    CommandDoc {
+        topic: "label",
+        summary: "create or edit a label specification",
+        usage: "label [-o] [-i] [-d] [NAME]",
+        detail: "Prints a label form with `-o`, saves one with `-i`, or deletes it with `-d`.",
+    },
+    CommandDoc {
+        topic: "labels",
+        summary: "list labels",
+        usage: "labels [-U]",
+        detail: "Lists label names, dates and descriptions. `-U` lists archived labels.",
+    },
+    CommandDoc {
+        topic: "branch",
+        summary: "create or edit a branch specification",
+        usage: "branch [-o] [-i] [-d] [NAME]",
+        detail: "Prints a branch form with `-o`, saves one with `-i`, or deletes it with `-d`.",
+    },
+    CommandDoc {
+        topic: "branches",
+        summary: "list branches",
+        usage: "branches",
+        detail: "Lists branch names, dates and descriptions.",
+    },
+    CommandDoc {
+        topic: "depot",
+        summary: "create or edit a depot specification",
+        usage: "depot [-o] [-i] [-d] [-t TYPE] [NAME]",
+        detail: "Prints a depot form with `-o`, saves one with `-i`, or deletes it with `-d`. `-t`/`--type` selects a depot type for a new form.",
+    },
+    CommandDoc {
+        topic: "depots",
+        summary: "list depots",
+        usage: "depots",
+        detail: "Lists depot names, types, maps and descriptions.",
+    },
+    CommandDoc {
+        topic: "stream",
+        summary: "create or edit a stream specification",
+        usage: "stream [-o] [-i] [-d] [-t TYPE] [-P PARENT] [NAME]",
+        detail: "Prints a stream form with `-o`, saves one with `-i`, or deletes it with `-d`. `-t` and `-P` prefill the type and parent for a new stream.",
+    },
+    CommandDoc {
+        topic: "streams",
+        summary: "list streams",
+        usage: "streams [STREAM ...] [-U]",
+        detail: "Lists streams and their parent/type relationship. A path filters the list; `-U` lists archived streams.",
+    },
+    CommandDoc {
+        topic: "streamlog",
+        summary: "list stream revision history",
+        usage: "streamlog STREAM ...",
+        detail: "Reports the history recorded for the named streams.",
+    },
+    CommandDoc {
+        topic: "server",
+        summary: "create or edit a server specification",
+        usage: "server [-o] [-i] [-d] [NAME]",
+        detail: "Prints a server form with `-o`, saves one with `-i`, or deletes it with `-d`. Saving or deleting needs a super user.",
+    },
+    CommandDoc {
+        topic: "servers",
+        summary: "list server specifications",
+        usage: "servers",
+        detail: "Lists server identifiers, types, services and descriptions.",
+    },
+    CommandDoc {
+        topic: "job",
+        summary: "create or edit a job specification",
+        usage: "job [-o] [-i] [-d] [NAME]",
+        detail: "Prints a job form with `-o`, saves one with `-i`, or deletes it with `-d`.",
+    },
+    CommandDoc {
+        topic: "jobs",
+        summary: "list jobs",
+        usage: "jobs [-e FILTER] [-l] [-m MAX]",
+        detail: "Lists jobs. `-e status=`, `-e user=` or `-e description=` filters the rows, `-l` prints full descriptions, and `-m` caps the result.",
+    },
+    CommandDoc {
+        topic: "protect",
+        summary: "edit the protection table",
+        usage: "protect [-i] [PATH]",
+        detail: "Prints the protection form, or saves one read from standard input with `-i`. Editing needs a super user.",
+    },
+    CommandDoc {
+        topic: "protects",
+        summary: "show protection entries",
+        usage: "protects [PATH]",
+        detail: "Prints the protection table and the entries that apply to the optional path.",
+    },
+    CommandDoc {
+        topic: "typemap",
+        summary: "edit the name-to-type mapping",
+        usage: "typemap [-o] [-i]",
+        detail: "Prints the typemap with `-o`, or validates and saves one read from standard input with `-i`. Every base type, modifier and path pattern is checked before the stored table changes.",
+    },
+    CommandDoc {
+        topic: "triggers",
+        summary: "edit server triggers",
+        usage: "triggers [-o] [-i]",
+        detail: "Prints the trigger form with `-o`, or saves one read from standard input with `-i`. Triggers are stored but not executed by this server.",
+    },
+    CommandDoc {
+        topic: "configure",
+        summary: "show or change server configuration",
+        usage: "configure show [VARIABLE] | set VARIABLE=VALUE | unset VARIABLE | history | help",
+        detail: "`show` prints the effective values, `set` and `unset` change a stored value and need a super user, and `history` and `help` are accepted. Server-qualified variable syntax is not implemented.",
+    },
+    CommandDoc {
+        topic: "spec",
+        summary: "print the specification field template",
+        usage: "spec",
+        detail: "Prints the field definitions used to build specification forms.",
+    },
+    CommandDoc {
+        topic: "streamspec",
+        summary: "print the stream template",
+        usage: "streamspec [-o]",
+        detail: "Prints the stream specification template fields.",
+    },
+    CommandDoc {
+        topic: "admin",
+        summary: "run server administration operations",
+        usage: "admin { checkpoint | journal | gcblobs | verifyblobs [MANIFEST] | verifymeta | typemaphistory [-n N] | sysinfo | stop | restart | quota ... }",
+        detail: "Runs a supported server operation and needs a super user. `checkpoint` writes a numbered SQLite checkpoint, `journal` writes a journal snapshot, `gcblobs` removes unreferenced blobs, `verifyblobs` checks a manifest, `verifymeta` compares the store with the loaded state, and `typemaphistory` lists or shows a saved typemap change. `sysinfo`, `stop` and `restart` report or control the process. `quota` uses `--list`, `--user NAME`, `--depot PATH`, `--max-file-size BYTES`, `--max-bytes BYTES` and `--delete`. Parallel, multifile and compressed checkpoint options are not implemented; the unsupported subcommands are named by `fcc help administration`.",
+    },
+    CommandDoc {
+        topic: "key",
+        summary: "read, set or delete a key",
+        usage: "key [-d] NAME [VALUE]",
+        detail: "Prints a key value, stores one when VALUE is supplied, or deletes the key with `-d`.",
+    },
+    CommandDoc {
+        topic: "keys",
+        summary: "list keys",
+        usage: "keys",
+        detail: "Lists stored key names and values.",
+    },
+    CommandDoc {
+        topic: "property",
+        summary: "read or change properties",
+        usage: "property -l [-n NAME] [-u USER|-g GROUP] [-m MAX] | -a -n NAME -v VALUE [-s SEQ] | -d -n NAME",
+        detail: "`-l` lists properties, `-a` adds one, and `-d` deletes one. `-n` names the property, `-v` supplies the value, `-s` sets a sequence, `-u`/`-g` scope it to a user or group, and `-m` caps the listing.",
+    },
+    CommandDoc {
+        topic: "counter",
+        summary: "read, set or delete a counter",
+        usage: "counter [-f] NAME [VALUE]",
+        detail: "Prints a counter, sets it when VALUE is supplied, or deletes it with no value. `-f` forces a delete of a counter that is in use.",
+    },
+    CommandDoc {
+        topic: "counters",
+        summary: "list counters",
+        usage: "counters",
+        detail: "Lists the stored counter names and values.",
+    },
+    CommandDoc {
+        topic: "dbstat",
+        summary: "report metadata table statistics",
+        usage: "dbstat [-a] [TABLE ...]",
+        detail: "Prints row counts and size information for the metadata tables. `-a` includes every table. Parallel work-level and file-count options are not implemented.",
+    },
+    CommandDoc {
+        topic: "monitor",
+        summary: "inspect or clear running commands",
+        usage: "monitor show [-a|-l|-e|-L] | monitor clear",
+        detail: "`show` lists active commands; `-a`, `-l`, `-e` or `-L` add arguments and lock detail and need a super user. `clear` removes your own monitor entries. The monitor must be enabled in the server configuration.",
+    },
+    CommandDoc {
+        topic: "verify",
+        summary: "verify a stored revision digest",
+        usage: "verify FILE",
+        detail: "Checks the stored digest for a depot path and prints the revision, action and digest. Verification needs an administrator or super user.",
+    },
+    CommandDoc {
+        topic: "archive",
+        summary: "copy obsolete revisions to an archive depot",
+        usage: "archive -D DEPOT [FILE ...]",
+        detail: "Moves matching stored revisions into the named archive depot. The destination depot is required.",
+    },
+    CommandDoc {
+        topic: "restore",
+        summary: "restore archived revisions",
+        usage: "restore -D DEPOT [FILE ...]",
+        detail: "Returns matching revisions from the named archive depot to their original depot.",
+    },
+    CommandDoc {
+        topic: "unload",
+        summary: "archive an unused client, label or stream",
+        usage: "unload {-c CLIENT|-l LABEL|-s STREAM} NAME",
+        detail: "Moves an unused object out of the active metadata set. The kind flag is required. Deleting or unloading an object with active state is refused.",
+    },
+    CommandDoc {
+        topic: "reload",
+        summary: "restore an archived client, label or stream",
+        usage: "reload {-c CLIENT|-l LABEL|-s STREAM} NAME",
+        detail: "Returns an archived object to the active metadata set. The kind flag is required.",
+    },
+    CommandDoc {
+        topic: "unloaded",
+        summary: "list archived objects",
+        usage: "unloaded [-c|-l|-s]",
+        detail: "Lists archived clients, labels or streams. Without a kind flag all three are shown.",
+    },
+    CommandDoc {
+        topic: "journalcopy",
+        summary: "report standby journal replication",
+        usage: "journalcopy",
+        detail: "The command is accepted only on a standby replica; elsewhere it reports that a standby is required.",
+    },
+    CommandDoc {
+        topic: "broker",
+        summary: "report broker availability",
+        usage: "broker",
+        detail: "The name is forwarded to the server, which reports an unknown command because no broker process is part of this build.",
+    },
+    CommandDoc {
+        topic: "pull",
+        summary: "recover replica state from a master",
+        usage: "pull [-l]",
+        detail: "Pulls ForceCraft server state from the master configured with `FORCECRAFT_MASTER`. This is not a Git repository pull. `-l` lists the available journal state. It needs a super user and a replica configuration.",
+    },
+    CommandDoc {
+        topic: "push",
+        summary: "replicate server state to an edge",
+        usage: "push",
+        detail: "Pushes ForceCraft server state to the edge configured with `FORCECRAFT_EDGE`. This is not a Git repository push, and it transfers no graph commits. It needs a super user and an edge configuration.",
+    },
+    CommandDoc {
+        topic: "repo",
+        summary: "read, save or delete a repository specification",
+        usage: "repo [-o] [-i] [-d] [NAME]",
+        detail: "Reads a repository form with `-o`, saves one from standard input with `-i`, or deletes one with `-d`. Saving or deleting needs a super user. A saved repository is a bare repository on the server.",
+    },
+    CommandDoc {
+        topic: "repos",
+        summary: "list repository specifications",
+        usage: "repos [-e PREFIX]",
+        detail: "Lists repository names, owners, dates and descriptions. `-e PREFIX` narrows the list by name prefix.",
+    },
+    CommandDoc {
+        topic: "graph",
+        summary: "read graph history or objects",
+        usage: "graph {log|rev-list|cat-file} -n REPO ...",
+        detail: "`log` prints a bounded commit log, `rev-list` prints commit ids, and `cat-file` prints an object or, with `-t`, its type. `-n` names the repository. Log and rev-list accept `-m`, date and path filters; cat-file accepts `-o FILE` for blob output.",
+    },
+    CommandDoc {
+        topic: "mfa",
+        summary: "manage server multi-factor authentication",
+        usage: "mfa [status|enroll|confirm|disable] [-u USER] [-c CODE]",
+        detail: "`status` reports enrollment and remaining recovery codes, `enroll` prints a new secret and recovery codes, `confirm` activates a pending enrollment, and `disable` removes MFA. `-u` targets another account and needs a super user; `-c` supplies a code. Set `FORCECRAFT_MFA_CODE` or `FCCMFA` for a non-interactive login.",
+    },
+    CommandDoc {
+        topic: "aliases",
+        summary: "list command aliases",
+        usage: "aliases",
+        detail: "Lists aliases read from `P4ALIASES`, a home alias file and the working directory. An alias replaces the command word and may add arguments; a cycle stops expansion with an error.",
+    },
+    CommandDoc {
+        topic: "ignores",
+        summary: "list effective ignore patterns",
+        usage: "ignores",
+        detail: "Lists the ignore patterns that apply here with the file and line that supplied each one. Matching paths are omitted from add, reconcile and status scans.",
+    },
+    CommandDoc {
+        topic: "set",
+        summary: "list or edit client variables",
+        usage: "set [NAME[=VALUE] | -u NAME]",
+        detail: "With no argument, lists the client variables and their source. `NAME=VALUE` writes a value to the settings store and `-u` removes it. Secret values are always shown as hidden.",
+    },
+    CommandDoc {
+        topic: "tickets",
+        summary: "list ticket metadata",
+        usage: "tickets [-a]",
+        detail: "Lists stored tickets with server, user, expiry and backend. Ticket values are never printed. `-a` includes other users' tickets.",
+    },
+    CommandDoc {
+        topic: "trust",
+        summary: "pin, list or remove TLS certificates",
+        usage: "trust [-y] [-l] [-d]",
+        detail: "Without a flag, prints the server certificate fingerprint for review. `-y` accepts and pins it, `-l` lists pins and `-d` removes the pin for this server.",
+    },
+    CommandDoc {
+        topic: "help",
+        summary: "show global help or one topic",
+        usage: "help [TOPIC]",
+        detail: "With no topic, prints the concise global summary. With a command or topic name, prints that topic. `commands`, `administration` and `filetypes` describe the wider surface.",
+    },
+    CommandDoc {
+        topic: "version",
+        summary: "print the client version",
+        usage: "version",
+        detail: "Prints the ForceCraft client version.",
+    },
+];
+
+/// Map every accepted command spelling to the topic that owns its help text.
+fn canonical_help_topic(topic: &str) -> &str {
+    match topic {
+        "open" => "edit",
+        "blame" => "annotate",
+        "changelist" => "change",
+        "changelists" => "changes",
+        "workspace" => "client",
+        "workspaces" => "clients",
+        "rec" => "reconcile",
+        "rename" => "move",
+        "update" => "sync",
+        other => other,
+    }
+}
+
+fn command_doc(topic: &str) -> Option<&'static CommandDoc> {
+    let canonical = canonical_help_topic(topic);
+    COMMAND_DOCS.iter().find(|doc| doc.topic == canonical)
+}
+
+const CLIENT_TOPICS: &[&str] = &[
+    "info", "files", "fstat", "print", "sync", "update", "add", "edit", "open",
+    "delete", "move", "rename", "opened", "submit", "revert", "diff", "diff2",
+    "annotate", "blame", "filelog", "grep", "sizes", "attribute", "status", "reconcile",
+    "rec", "clean", "flush", "where", "have", "dirs", "cstat", "changes",
+    "changelists", "describe", "change", "changelist", "integrate", "integrated",
+    "interchanges", "istat", "copy", "merge", "resolve", "resolved", "lock",
+    "unlock", "reopen", "shelve", "unshelve", "reshelve", "resubmit", "unsubmit",
+    "populate", "prune", "switch", "undo", "fix", "fixes", "review", "reviews",
+    "list", "tag", "labelsync", "logger", "login", "login2", "logout", "passwd",
+    "client", "workspace", "clients", "workspaces", "user", "users", "group",
+    "groups", "label", "labels", "branch", "branches", "depot", "depots",
+    "stream", "streams", "server", "servers", "job", "jobs", "spec",
+    "streamspec", "streamlog", "aliases", "ignores", "set", "tickets", "trust",
+    "help", "version",
+];
+
+const ADMIN_TOPICS: &[&str] = &[
+    "admin", "archive", "restore", "configure", "counter", "counters", "dbstat",
+    "key", "keys", "monitor", "property", "protect", "protects", "triggers",
+    "typemap", "unload", "reload", "unloaded", "verify", "journalcopy", "pull",
+    "push", "mfa",
+];
+
+const DVCS_TOPICS: &[&str] = &["repo", "repos", "graph"];
+
+/// Topics that are meaningful only as help, not as commands.
+const HELP_ONLY_TOPICS: &[&str] = &["commands", "administration", "filetypes", "dvcs"];
+
+fn is_help_only_topic(topic: &str) -> bool {
+    HELP_ONLY_TOPICS.contains(&topic)
+}
+
+fn write_command_line(text: &mut String, topic: &str) {
+    use std::fmt::Write as _;
+    if let Some(doc) = command_doc(topic) {
+        let _ = writeln!(text, "  {:<22} {}", topic, doc.summary);
+    }
+}
+
+fn render_command_group(text: &mut String, heading: &str, topics: &[&str]) {
+    use std::fmt::Write as _;
+    let _ = writeln!(text, "{heading}:");
+    for topic in topics {
+        write_command_line(text, topic);
+    }
+}
+
+fn commands_help() -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    let _ = writeln!(text, "usage: fcc help [command]");
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "Show global usage or the usage of one command. The groups below follow the reference command layout."
+    );
+    let _ = writeln!(text);
+    render_command_group(&mut text, "Client commands", CLIENT_TOPICS);
+    let _ = writeln!(text);
+    render_command_group(&mut text, "Administration commands", ADMIN_TOPICS);
+    let _ = writeln!(text);
+    render_command_group(&mut text, "Repository (DVCS) commands", DVCS_TOPICS);
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "Unavailable DVCS names (help explains each refusal; no command runs):"
+    );
+    let _ = writeln!(text, "  init, clone, fetch        no local checkout or fetch service");
+    let _ = writeln!(text, "  remote, remotes           no remote record store");
+    let _ = writeln!(text, "  zip, unzip                no repository package format");
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "Run `fcc help <command>` for usage and options, `fcc help administration` for server operation boundaries, and `fcc help filetypes` for the accepted type grammar."
+    );
+    text
+}
+
+fn administration_help() -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    let _ = writeln!(text, "usage: fcc help administration");
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "Administration commands that exist in this build. Most require a super user."
+    );
+    let _ = writeln!(text);
+    render_command_group(&mut text, "Server operations", &["admin", "dbstat", "verify", "monitor", "journalcopy", "pull", "push"]);
+    let _ = writeln!(text);
+    render_command_group(
+        &mut text,
+        "Policy, metadata and configuration",
+        &["configure", "counter", "counters", "key", "keys", "property", "protect", "protects", "triggers", "typemap"],
+    );
+    let _ = writeln!(text);
+    render_command_group(
+        &mut text,
+        "Storage and object lifecycle",
+        &["archive", "restore", "unload", "reload", "unloaded"],
+    );
+    let _ = writeln!(text);
+    render_command_group(
+        &mut text,
+        "Accounts, workspaces and depots",
+        &["user", "users", "group", "groups", "depot", "depots", "client", "clients", "server", "servers"],
+    );
+    let _ = writeln!(text);
+    render_command_group(&mut text, "Accounts and identity", &["mfa"]);
+    let _ = writeln!(text);
+    let _ = writeln!(text, "`fcc admin` subcommands that are implemented:");
+    for line in [
+        "  checkpoint                 write a numbered SQLite checkpoint",
+        "  journal                    write a journal snapshot",
+        "  gcblobs                    remove unreferenced blobs",
+        "  verifyblobs [MANIFEST]     verify a blob manifest",
+        "  verifymeta                 compare the store with loaded state",
+        "  typemaphistory [-n N]      list or show a saved typemap change",
+        "  sysinfo                    report process and metadata counts",
+        "  stop | restart             stop the process or request a restart",
+        "  quota ...                  list or set user/depot quotas",
+    ] {
+        let _ = writeln!(text, "{line}");
+    }
+    let _ = writeln!(text);
+    let _ = writeln!(text, "Not available in this build:");
+    let _ = writeln!(
+        text,
+        "  admin resetpassword, updatespecdepot, setldapusers, end-journal, resource-monitor and replica-filter-reconcile return the admin usage text instead of acting."
+    );
+    let _ = writeln!(
+        text,
+        "  Parallel, multifile and compressed checkpoint options, checkpoint prefixes, LDAP administration, license handling, obliterate, renameclient/renameuser, failover/failback, topology/upgrades, storage conversion, extension/bgtask/cachepurge, ping/heartbeat, diskspace/dbschema/dbverify, log rotation/parsing/append tools and server-side resource monitoring are not implemented."
+    );
+    let _ = writeln!(
+        text,
+        "  `pull` and `push` are replica state transfer, not graph or Git transport. Without a configured peer they report that the service is unavailable; `journalcopy` requires a standby replica."
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "Run `fcc help commands` for the supported command list and `fcc help <command>` for one command's exact options."
+    );
+    text
+}
+
+fn filetypes_help() -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    let _ = writeln!(text, "usage: fcc help filetypes");
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "A type is `base`, `base+modifiers` or just `+modifiers`. A leading `+` form merges with the current base where the command allows it."
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(text, "Base types:");
+    for line in [
+        "  text        newline translation; text storage",
+        "  binary      raw bytes; no newline translation",
+        "  symlink     symbolic link",
+        "  apple       Mac resource and data fork",
+        "  resource    Mac resource fork",
+        "  unicode     text stored as UTF-8",
+        "  utf8        text stored as UTF-8",
+        "  utf16       UTF-16 client form, UTF-8 storage; accepts utf16be and utf16le",
+        "  utf32       UTF-32 client form, UTF-8 storage; accepts utf32be and utf32le",
+    ] {
+        let _ = writeln!(text, "{line}");
+    }
+    let _ = writeln!(text);
+    let _ = writeln!(text, "Modifiers:");
+    for line in [
+        "  +k          expand the documented RCS keywords (Id, Header, Author, Date, Change, File, Revision and the UTC forms)",
+        "  +ko         expand only Id and Header; other keyword forms stay literal",
+        "  +l          exclusive open; a second workspace cannot open the file",
+        "  +w          writeable workspace permissions after sync",
+        "  +x          executable workspace permissions after sync",
+        "  +m          keep the stored modification time on sync",
+        "  +C          store a compressed copy per revision",
+        "  +D          store revisions as RCS-style deltas",
+        "  +F          store each revision in full, uncompressed",
+        "  +S          keep only the head revision",
+        "  +S1..+S3    keep that many revisions; the supported retention range is 1-3",
+    ] {
+        let _ = writeln!(text, "{line}");
+    }
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "Keyword expansion applies only to the text-like bases; a `+k` on a binary base does not rewrite raw bytes."
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(text, "Refused modifiers:");
+    let _ = writeln!(
+        text,
+        "  +X and +E   need an archive trigger, which this server does not run"
+    );
+    let _ = writeln!(
+        text,
+        "  +S0, +S4 or any retention above 3 is outside the supported range"
+    );
+    let _ = writeln!(
+        text,
+        "  any other letter is rejected as an unsupported modifier; nothing is stored silently"
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(text, "Aliases (stored in their canonical form):");
+    for line in [
+        "  xtext       text+x         ktext       text+k",
+        "  kxtext      text+kx        ctext       text+C",
+        "  cxtext      text+Cx        ltext       text+F",
+        "  xltext      text+Fx        xbinary     binary+x",
+        "  ubinary     binary+F       uxbinary    binary+Fx",
+        "  tempobj     binary+FSw     ctempobj    binary+Sw",
+        "  xtempobj    binary+FSwx    uresource   resource+F",
+        "  xunicode    unicode+x      xutf16      utf16+x",
+        "  xutf16be    utf16be+x      xutf16le    utf16le+x",
+        "  xutf32      utf32+x        xutf32be    utf32be+x",
+        "  xutf32le    utf32le+x",
+    ] {
+        let _ = writeln!(text, "{line}");
+    }
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "Without `-t`, add and reconcile inspect content and permission bits and choose text, binary or text+x. `-t` accepts only the bases and modifiers above; `edit -t auto` and other unknown bases are refused."
+    );
+    text
+}
+
+fn dvcs_help() -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    let _ = writeln!(text, "usage: fcc help dvcs");
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "The supported repository surface is limited to specifications and read-only graph queries."
+    );
+    let _ = writeln!(text);
+    render_command_group(&mut text, "Supported repository commands", DVCS_TOPICS);
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "`push` and `pull` are server replica operations listed under administration; they do not move graph commits."
+    );
+    let _ = writeln!(
+        text,
+        "`init`, `clone`, `fetch`, `remote`, `remotes`, `zip` and `unzip` are refused before connecting so a workspace is never left looking synchronized. Each has its own help topic with the precise reason."
+    );
+    text
 }
 
 fn help_text(topic: Option<&str>) -> String {
@@ -2319,6 +3296,18 @@ fn help_text(topic: Option<&str>) -> String {
     let mut text = String::new();
 
     if let Some(topic) = topic {
+        if topic == "commands" {
+            return commands_help();
+        }
+        if topic == "administration" {
+            return administration_help();
+        }
+        if topic == "filetypes" {
+            return filetypes_help();
+        }
+        if topic == "dvcs" {
+            return dvcs_help();
+        }
         if topic == "help" {
             let _ = writeln!(text, "usage: fcc help [command]");
             let _ = writeln!(text);
@@ -2461,23 +3450,41 @@ fn help_text(topic: Option<&str>) -> String {
             return text;
         }
         if let Some(func) = command_func(topic).filter(|_| topic != "mfa") {
-            let _ = writeln!(text, "usage: fcc [global options] {topic} [options] [arguments]");
-            let _ = writeln!(text);
-            let _ = writeln!(text, "Wire command: {func}");
+            match command_doc(topic) {
+                Some(doc) => {
+                    let _ = writeln!(text, "usage: fcc [global options] {}", doc.usage);
+                    let _ = writeln!(text);
+                    let _ = writeln!(text, "Wire command: {func}");
+                    let _ = writeln!(text);
+                    let _ = writeln!(text, "{}", doc.detail);
+                }
+                None => {
+                    let _ = writeln!(
+                        text,
+                        "usage: fcc [global options] {topic} [options] [arguments]"
+                    );
+                    let _ = writeln!(text);
+                    let _ = writeln!(text, "Wire command: {func}");
+                }
+            }
             if let Some(note) = dvcs_command_note(topic) {
                 let _ = writeln!(text);
                 let _ = writeln!(text, "{note}");
             }
-            let _ = writeln!(text, "Run `fcc help` for global options and the command list.");
+            let _ = writeln!(text);
+            let _ = writeln!(
+                text,
+                "Run `fcc help` for global options, `fcc help commands` for the full list, or `fcc help filetypes` for the type grammar."
+            );
             return text;
         }
         if let Some(reason) = unsupported_dvcs_reason(topic) {
             let usage = match topic {
-                "remote" => "fcc [global options] remote [-o|-i|-d] [NAME]",
-                "remotes" => "fcc [global options] remotes",
-                "zip" => "fcc [global options] zip [ARCHIVE]",
-                "unzip" => "fcc [global options] unzip [ARCHIVE] [TARGET]",
-                _ => "fcc [global options] {topic} [arguments]",
+                "remote" => "fcc [global options] remote [-o|-i|-d] [NAME]".to_string(),
+                "remotes" => "fcc [global options] remotes".to_string(),
+                "zip" => "fcc [global options] zip [ARCHIVE]".to_string(),
+                "unzip" => "fcc [global options] unzip [ARCHIVE] [TARGET]".to_string(),
+                _ => format!("fcc [global options] {topic} [arguments]"),
             };
             let _ = writeln!(text, "usage: {usage}");
             let _ = writeln!(text);
@@ -2507,6 +3514,8 @@ fn help_text(topic: Option<&str>) -> String {
                 text,
                 "usage: fcc [global options] mfa [status|enroll|confirm|disable] [-u USER] [-c CODE]"
             );
+            let _ = writeln!(text);
+            let _ = writeln!(text, "Wire command: user-mfa");
             let _ = writeln!(text);
             let _ = writeln!(
                 text,
@@ -2550,6 +3559,22 @@ fn help_text(topic: Option<&str>) -> String {
     let _ = writeln!(
         text,
         "  -c, --client NAME     client/workspace name (env P4CLIENT/FCCCLIENT)"
+    );
+    let _ = writeln!(
+        text,
+        "  -H, --host NAME       client host reported to the server (env P4HOST)"
+    );
+    let _ = writeln!(
+        text,
+        "  -L, --language NAME   English (en) only; other values are refused (#513)"
+    );
+    let _ = writeln!(
+        text,
+        "  -r, --retries N       retry a timed-out connection up to N times (0-10)"
+    );
+    let _ = writeln!(
+        text,
+        "      --script          refused: this client has no embedded scripting engine"
     );
     let _ = writeln!(
         text,
@@ -2723,9 +3748,19 @@ fn help_text(topic: Option<&str>) -> String {
     let _ = writeln!(text, "  set [NAME[=VALUE]|-u NAME]  list or edit client variables");
     let _ = writeln!(text, "  tickets [-a]          list stored ticket metadata");
     let _ = writeln!(text);
+    let _ = writeln!(text, "topics:");
+    let _ = writeln!(text, "  fcc help commands      every supported command, grouped");
+    let _ = writeln!(text, "  fcc help administration  server operation boundaries");
+    let _ = writeln!(text, "  fcc help filetypes     base types, modifiers and aliases");
+    let _ = writeln!(text, "  fcc help <command>     usage and options for one command");
+    let _ = writeln!(text);
     let _ = writeln!(
         text,
         "environment: P4PORT|FCCPORT, P4USER|FCCUSER, P4CLIENT|FCCCLIENT,"
+    );
+    let _ = writeln!(
+        text,
+        "             P4HOST|FCCHOST, P4LANGUAGE|FCCLANGUAGE (English only),"
     );
     let _ = writeln!(
         text,
@@ -3074,6 +4109,220 @@ mod tests {
             text.contains("no help for 'not-a-command'"),
             "unclear error: {text}"
         );
+    }
+
+    #[test]
+    fn help_topic_covers_every_command_in_the_map() {
+        // Every key accepted by `command_func`, including aliases.
+        for topic in [
+            "info", "files", "fstat", "print", "sync", "add", "edit", "open",
+            "delete", "opened", "submit", "revert", "changes", "changelists",
+            "describe", "where", "have", "status", "reconcile", "rec", "dirs",
+            "clients", "workspaces", "users", "depots", "protects", "protect",
+            "client", "workspace", "user", "group", "groups", "change",
+            "changelist", "label", "labels", "branch", "branches", "depot",
+            "stream", "streams", "server", "servers", "repo", "repos", "job",
+            "jobs", "grep", "annotate", "blame", "filelog", "sizes", "diff",
+            "diff2", "fix", "fixes", "reviews", "review", "lock", "unlock",
+            "move", "rename", "integrate", "copy", "merge", "resolve",
+            "resolved", "shelve", "unshelve", "resubmit", "reshelve",
+            "unsubmit", "reopen", "populate", "prune", "switch", "unload",
+            "reload", "unloaded", "undo", "clean", "archive", "restore", "pull",
+            "push", "configure", "triggers", "typemap", "admin", "key", "keys",
+            "property", "counter", "counters", "dbstat", "verify", "update",
+            "monitor", "logger", "journalcopy", "attribute", "tag", "spec",
+            "istat", "cstat", "interchanges", "integrated", "list", "graph",
+            "login", "login2", "logout", "passwd", "mfa", "streamlog",
+            "streamspec", "labelsync", "flush", "broker",
+        ] {
+            assert_eq!(
+                command_func(topic).is_some(),
+                true,
+                "{topic} is missing from the command map"
+            );
+            let text = help_text(Some(topic));
+            assert!(text.contains("usage:"), "help {topic} has no usage: {text}");
+            assert!(
+                text.contains("Wire command:"),
+                "help {topic} has no wire command: {text}"
+            );
+            assert!(
+                command_doc(topic).is_some(),
+                "help {topic} has no documentation record"
+            );
+        }
+    }
+
+    #[test]
+    fn help_commands_lists_the_supported_groups_and_names() {
+        let text = help_text(Some("commands"));
+        for heading in [
+            "Client commands:",
+            "Administration commands:",
+            "Repository (DVCS) commands:",
+            "Unavailable DVCS names",
+        ] {
+            assert!(text.contains(heading), "missing {heading}: {text}");
+        }
+        for topic in CLIENT_TOPICS
+            .iter()
+            .chain(ADMIN_TOPICS.iter())
+            .chain(DVCS_TOPICS.iter())
+        {
+            assert!(
+                text.lines()
+                    .any(|line| line.trim_start().starts_with(&format!("{topic} "))),
+                "grouped list does not name {topic}: {text}"
+            );
+            assert!(
+                command_doc(topic).is_some(),
+                "grouped topic {topic} has no documentation record"
+            );
+        }
+        for unavailable in ["init, clone, fetch", "remote, remotes", "zip, unzip"] {
+            assert!(
+                text.contains(unavailable),
+                "unavailable group missing {unavailable}: {text}"
+            );
+        }
+        // An unavailable name must not be presented as a running client command.
+        for unavailable in ["init", "clone", "fetch", "remote", "remotes", "zip", "unzip"] {
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(&format!("{unavailable} "))),
+                "{unavailable} is listed as an available command: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_administration_names_supported_and_missing_server_areas() {
+        let text = help_text(Some("administration"));
+        for supported in [
+            "admin", "checkpoint", "journal", "gcblobs", "verifyblobs",
+            "verifymeta", "typemaphistory", "sysinfo", "quota", "dbstat",
+            "monitor", "property", "typemap", "unload", "reload", "verify",
+            "pull", "push",
+        ] {
+            assert!(text.contains(supported), "administration omits {supported}: {text}");
+        }
+        assert!(text.contains("Not available in this build"), "{text}");
+        for missing in [
+            "resetpassword", "updatespecdepot", "setldapusers", "end-journal",
+            "resource-monitor", "replica-filter-reconcile", "LDAP",
+            "obliterate", "failover", "topology", "storage conversion",
+        ] {
+            assert!(text.contains(missing), "administration omits missing area {missing}: {text}");
+        }
+        assert!(
+            text.contains("not graph or Git transport"),
+            "replication boundary missing: {text}"
+        );
+
+        let admin = help_text(Some("admin"));
+        assert!(!admin.contains("resetpassword"), "{admin}");
+        assert!(!admin.contains("updatespecdepot"), "{admin}");
+        assert!(admin.contains("quota"), "{admin}");
+    }
+
+    #[test]
+    fn help_filetypes_covers_bases_modifiers_and_aliases() {
+        let text = help_text(Some("filetypes"));
+        for base in [
+            "text", "binary", "symlink", "apple", "resource", "unicode",
+            "utf8", "utf16", "utf16be", "utf16le", "utf32", "utf32be",
+            "utf32le",
+        ] {
+            assert!(text.contains(base), "filetypes omits base {base}: {text}");
+        }
+        for modifier in ["+k", "+ko", "+l", "+w", "+x", "+m", "+C", "+D", "+F", "+S"] {
+            assert!(
+                text.contains(modifier),
+                "filetypes omits modifier {modifier}: {text}"
+            );
+        }
+        for alias in ["xtext", "ktext", "kxtext", "tempobj", "uresource", "xutf32le"] {
+            assert!(text.contains(alias), "filetypes omits alias {alias}: {text}");
+        }
+        assert!(text.contains("Refused modifiers"), "{text}");
+        assert!(text.contains("+X and +E"), "{text}");
+        assert!(text.contains("+S0, +S4"), "retention boundary missing: {text}");
+        assert!(text.contains("edit -t auto"), "auto-type boundary missing: {text}");
+    }
+
+    #[test]
+    fn help_per_command_names_the_implemented_options() {
+        let cases: &[(&str, &[&str])] = &[
+            ("add", &["-n", "-t TYPE"]),
+            ("print", &["-q", "-a", "-o FILE"]),
+            ("fstat", &["-T FIELDS", "-Oa"]),
+            ("files", &["-e", "-m MAX"]),
+            ("submit", &["-d TEXT", "-c CHANGE", "-r"]),
+            ("sync", &["-f", "-k", "-n", "-q"]),
+            ("opened", &["-a", "-C CLIENT", "-c CHANGE"]),
+            ("changes", &["-s STATUS", "-l", "-m MAX"]),
+            ("unshelve", &["-s CHANGE", "-c CHANGE"]),
+            ("resolve", &["-ay", "-at", "-am", "-as", "-af"]),
+            ("graph", &["log|rev-list|cat-file", "-n REPO"]),
+            ("admin", &["checkpoint", "quota", "typemaphistory"]),
+            ("repo", &["-o", "-i", "-d"]),
+            ("push", &["FORCECRAFT_EDGE"]),
+            ("pull", &["FORCECRAFT_MASTER"]),
+        ];
+        for (topic, expected) in cases {
+            let text = help_text(Some(topic));
+            for needle in *expected {
+                assert!(text.contains(needle), "help {topic} misses {needle}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn help_topics_are_local_and_do_not_connect() {
+        // Port 1 is not a server. Every help path must return before opening a
+        // socket, so an unreachable address cannot make these fail.
+        for topic in [
+            "commands", "administration", "filetypes", "dvcs", "add", "files",
+            "admin", "repo", "init", "remote", "not-a-command",
+        ] {
+            let args = strings(&["-p", "127.0.0.1:1", "help", topic]);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&args, &mut out, &mut err);
+            if topic == "not-a-command" {
+                assert_eq!(code, 1);
+                assert!(out.is_empty());
+                assert!(String::from_utf8_lossy(&err).contains("no help for"));
+            } else {
+                assert_eq!(code, 0, "help {topic}");
+                assert!(
+                    err.is_empty(),
+                    "help {topic}: {}",
+                    String::from_utf8_lossy(&err)
+                );
+                assert!(!out.is_empty(), "help {topic} wrote nothing");
+            }
+        }
+    }
+
+    #[test]
+    fn help_documents_client_option_and_language_boundaries() {
+        let text = help_text(None);
+        for expected in [
+            "-H, --host NAME",
+            "-L, --language NAME",
+            "-r, --retries N",
+            "--script",
+            "P4HOST|FCCHOST",
+            "P4LANGUAGE|FCCLANGUAGE (English only)",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in {text}");
+        }
+        let page = help_text(Some("commands"));
+        for topic in ["commands", "administration", "filetypes"] {
+            assert!(page.contains(topic), "{page}");
+        }
     }
 
     #[test]
@@ -3859,6 +5108,12 @@ mod tests {
         let repo = help_text(Some("repo"));
         assert!(repo.contains("user-repo"), "{repo}");
         assert!(repo.contains("super user"), "{repo}");
+
+        let init = help_text(Some("init"));
+        assert!(
+            init.contains("usage: fcc [global options] init [arguments]"),
+            "{init}"
+        );
 
         let clone = help_text(Some("clone"));
         assert!(clone.contains("clone is not supported"), "{clone}");

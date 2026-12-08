@@ -1,0 +1,26 @@
+Help stays local (issue #512)
+
+Date: 2026-12-08
+Client SHA-256: 5ed61b5b063af3f956591ee8b2d48287c1daa585360b913f40f58da29e2c5025
+
+The help path runs before address parsing and before any server session. A
+deliberately unreachable port therefore changes nothing:
+
+$ strace -f -e trace=network -o help.strace \
+    fcc -p 127.0.0.1:1 help filetypes >/dev/null 2>help.err
+$ echo $?
+0
+$ cat help.strace
+589044 +++ exited with 0 +++
+$ wc -c help.err
+0
+
+The trace has no socket, connect, sendto or recvfrom call. The same result
+holds for `help`, `help commands`, `help administration`, `help dvcs` and the
+per-command topics. The client test
+`help_topics_are_local_and_do_not_connect` repeats the check in-process with
+port 127.0.0.1:1 for commands, administration, filetypes, dvcs, add, files,
+admin, repo, init, remote and an unknown topic.
+
+No ticket, trust store, settings write, workspace scan or server connection is
+touched by a help request.

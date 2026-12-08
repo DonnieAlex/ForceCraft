@@ -1,0 +1,30 @@
+Help-topic checks (issue #512)
+
+Date: 2026-12-08
+Client SHA-256: 5ed61b5b063af3f956591ee8b2d48287c1daa585360b913f40f58da29e2c5025
+
+Run
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client
+  -> 127 library + 48 binary + 8 golden tests passed, 0 failed
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft-client
+  -> finished clean
+
+  ./scripts/check-original-prose.sh
+  -> original-prose: ok
+
+  git diff --check
+  -> clean
+
+Evidence index
+  ./scripts/check-evidence-index.sh currently reports 1069-1088 as missing
+  because #474 (1069-1078) and #513 (1079-1088) are earlier merge-order
+  ranges that are not yet in this worktree. This change owns 1089-1098 and
+  does not renumber. After those two ranges merge, `origin/master` is merged
+  into this branch and the index is rechecked before the PR is marked ready.
+
+No server was started for the help output. The build was a normal
+`forcecraft-client` build; no generated assets or caches are added to the
+commit.
