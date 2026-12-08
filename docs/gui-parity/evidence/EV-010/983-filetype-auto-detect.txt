@@ -1,0 +1,28 @@
+Issue #507: automatic type detection on add and reconcile
+
+When no -t is supplied
+1. A typemap row still decides the type first, with the #467 canonicalisation
+   preserved (for example bare text becomes text+C).
+2. Without a matching row the client detector proposes a type.
+3. If no detector report arrives, the server keeps text, which preserves
+   interoperability with a client that does not send one.
+
+Client detector
+- A symbolic link is symlink.
+- Otherwise the first 1024 bytes are read.
+- A NUL byte or invalid UTF-8 marks binary storage.
+- The Unix execute bit adds +x.
+- Results are text, binary, text+x or binary+x.
+
+Add path
+- The server marks an open whose type was left open and asks the client to check
+  the local file.
+- The client CheckFile reply now includes fileType.
+- dm-OpenFile applies that type only to an add open that is still awaiting
+  detection. An explicit -t or typemap row is never overwritten.
+
+Reconcile path
+- The client server-ReconcileAdds reply now includes type<i> for each file<i>.
+- The server uses the reported type for a new add open and falls back to text
+  when the field is absent.
+- Preview mode is unchanged.

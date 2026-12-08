@@ -1894,7 +1894,13 @@ fn detect_local_filetype(path: &Path) -> String {
         Err(_) => return "text".to_string(),
     };
     let mut prefix = [0u8; 1024];
-    let read = std::io::Read::read(&mut file, &mut prefix).unwrap_or(0);
+    let mut read = 0usize;
+    while read < prefix.len() {
+        match std::io::Read::read(&mut file, &mut prefix[read..]) {
+            Ok(0) | Err(_) => break,
+            Ok(filled) => read += filled,
+        }
+    }
     let sample = &prefix[..read];
     let binary = sample.contains(&0) || std::str::from_utf8(sample).is_err();
     let mut kind = if binary { "binary" } else { "text" }.to_string();
@@ -4934,6 +4940,62 @@ mod tests {
         let stamp = 1_600_000_000i64;
         set_mtime(&file, stamp);
         let actual = fs::metadata(&file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(actual, stamp);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_applies_type_mode_bits_and_preserved_modtime() {
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("sync-type-mods").canonicalize().unwrap();
+        let target = dir.join("script.sh");
+        let data = b"#!/bin/sh\necho hi\n".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+        let stamp = 1_600_000_000i64;
+        let target_server = target.clone();
+        let digest_server = digest.clone();
+        let data_server = data.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, false);
+            let mut open = open_file_message(&target_server, size, &digest_server, false);
+            open.put("fileType", "text+wxm")
+                .put("mtime", stamp.to_string());
+            send_message(&mut stream, &open);
+            send_message(&mut stream, &write_file_message(&data_server));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        let mut ui = SilentUi;
+        let session = Session::open(&cfg, &mut ui).unwrap();
+        let outcome = session
+            .run("user-sync", &[String::from("//depot/script.sh")])
+            .unwrap();
+        assert!(!outcome.error);
+        server.join().unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), data);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let actual = fs::metadata(&target)
             .unwrap()
             .modified()
             .unwrap()

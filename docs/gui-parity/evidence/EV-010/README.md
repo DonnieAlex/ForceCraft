@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 978 numbered records, contiguous 1–978, and every
+Index status (2026-12-08): 988 numbered records, contiguous 1–988, and every
 record stays named below. The earlier 1–597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
@@ -20,6 +20,11 @@ adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
 mixed and write scaling runs, wait detail, decision and checks records 939–948.
+Issue #469 adds the cross-root folder diff byte probe records 949–958. Issue
+#506 adds the server command line and checkpoint records 959–968. Issue #470
+adds the expanded thumbnail formats and scene preview records 969–978. Issue
+#507 adds the filetype keyword, mode-bit, auto-detection, alias, retention and
+check records 979–988.
 Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
@@ -2708,9 +2713,7 @@ revisions use the raw payload.
 | [`958-folder-diff-probe-summary.txt`](958-folder-diff-probe-summary.txt) | #469 | Delivered behaviour, protocol limit, files and residuals. |
 
 Residual: the probe's live progress frame was not captured. Only the first 32
-same-revision pairs and the first 1 MiB of each side are proven. Records
-939-948 belong to #477, so the contiguous evidence-index check waits for that
-merge.
+same-revision pairs and the first 1 MiB of each side are proven.
 ## Server command line and checkpoint modes (2026-12-08)
 
 Issue #506 replaces the permissive startup that ignored unknown arguments. The
@@ -2762,3 +2765,33 @@ keeps an explicit reason. The source byte/side/pixel caps and the 256-entry,
 Residual: local non-PNG decoding needs a local converter; without one the tile
 is an explicit reason. The stored-preview pass is limited to listings that
 contain a scene file. Only X11 was exercised.
+
+## Documented filetype semantics (2026-12-08)
+
+Issue #507 implements the observable part of the documented type modifiers.
+Submit-time keyword expansion covers `+k` and the `+ko` subset and runs only for
+text-storage bases; binary bytes are never rewritten. Downloads carry the type
+and derive `ro`/`rw`/`rox`/`rwx` workspace modes, and `+m` restores the stored
+modification time. Untyped adds and reconcile entries ask the client for a
+text/binary/executable detection while a matching typemap row still wins.
+Historical aliases expand to base plus modifiers, `+S<n>` retains up to three
+revisions, and archive-trigger storage is refused rather than approximated.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`979-filetype-keyword-expansion.txt`](979-filetype-keyword-expansion.txt) | #507 | Keyword forms, values, UTC/TZ handling, determinism and binary safety. |
+| [`980-filetype-keyword-fixture.txt`](980-filetype-keyword-fixture.txt) | #507 | Full-keyword and `+ko` fixture bytes plus the forced-sync frame. |
+| [`981-filetype-mode-bits.txt`](981-filetype-mode-bits.txt) | #507 | `+x`, `+w` and `+m` on download close, edit and upload. |
+| [`982-filetype-mode-tests.txt`](982-filetype-mode-tests.txt) | #507 | Mode-bit integration and client unit results. |
+| [`983-filetype-auto-detect.txt`](983-filetype-auto-detect.txt) | #507 | Detection heuristic, typemap precedence, add and reconcile flow. |
+| [`984-filetype-auto-detect-tests.txt`](984-filetype-auto-detect-tests.txt) | #507 | Client detector, add and reconcile fixtures. |
+| [`985-filetype-alias-expansion.txt`](985-filetype-alias-expansion.txt) | #507 | Historical alias matrix and canonical storage. |
+| [`986-filetype-storage-retention.txt`](986-filetype-storage-retention.txt) | #507 | Storage modifiers, explicit refusals and `+S<n>` retention. |
+| [`987-filetype-checks.txt`](987-filetype-checks.txt) | #507 | Server/client suites, check, prose and diff results. |
+| [`988-filetype-summary.txt`](988-filetype-summary.txt) | #507 | Delivered behaviour, files and residuals. |
+
+Residual: `+C` and `+D` keep their type token but the content-addressed store
+uses one full body per digest, so only `+F` describes the physical shape
+exactly; `+X` and `+E` are rejected. Keyword rewriting is skipped above 64 MiB
+per body. The DateTime family reports UTC. The checks drive the in-process
+handler and the client library rather than a separate remote host.

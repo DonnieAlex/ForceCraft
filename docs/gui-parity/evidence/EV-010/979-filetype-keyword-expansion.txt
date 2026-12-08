@@ -1,0 +1,34 @@
+Issue #507: keyword expansion semantics
+
+Modifier handling
+- +k expands Id, Header, Author, Date, DateUTC, DateTime, DateTimeUTC,
+  DateTimeTZ, Change, File and Revision.
+- +ko expands only Id and Header; the other keyword forms stay untouched.
+- "$Name$", "$Name:$" and "$Name: old value $" are all recognised. Expansion
+  writes the canonical "$Name: value $" form.
+- Keyword matching is case-sensitive.
+
+Values used by the expansion
+- Id/Header : //depot/path#rev
+- File      : //depot/path
+- Revision  : #rev
+- Change    : changelist number
+- Author    : submitting user
+- Date, DateUTC : YYYY/MM/DD
+- DateTime, DateTimeUTC : YYYY/MM/DD HH:MM:SS
+- DateTimeTZ : YYYY/MM/DD HH:MM:SS +0000
+
+The server reports UTC, so Date and DateUTC carry the same date and DateTime
+and DateTimeUTC carry the same timestamp. DateTimeTZ appends the reported
+offset.
+
+Determinism and storage
+- Expansion is a pure function of the committed revision metadata (depot path,
+  revision, change, user and commit time).
+- Expanded bytes are written at submit time, so every later sync and print reads
+  the same body.
+- Re-running expansion over an already expanded body is byte-identical; the
+  fixture test asserts this.
+- Only text-storage bases are eligible. A keyword modifier on binary or
+  resource storage is ignored, so raw bytes are never rewritten.
+- The rewrite is bounded at 64 MiB per body.
