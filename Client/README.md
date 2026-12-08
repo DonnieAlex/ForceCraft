@@ -65,8 +65,8 @@ Global options go **before** the command, so command flags such as
 | `-V, --version` | version |
 
 Environment: `P4PORT`, `P4USER`, `P4CLIENT`, `P4PASSWD`, `P4TICKETS`,
-`FORCECRAFT_TICKET_STORE`, `FORCECRAFT_TRUST`, `FORCECRAFT_CA_FILE`,
-`FORCECRAFT_PROXY`.
+`P4ALIASES`, `P4IGNORE`, `FORCECRAFT_TICKET_STORE`, `FORCECRAFT_TRUST`,
+`FORCECRAFT_CA_FILE`, `FORCECRAFT_PROXY`.
 
 ## Commands
 
@@ -91,6 +91,31 @@ protect, protects, triggers, typemap, configure
 admin, key, keys, property, counters, dbstat, monitor
 archive, restore, pull, push, fetch
 ```
+
+Local client utilities read only local files and stores:
+
+```sh
+fcc aliases             # list command aliases and their expansions
+fcc ignores             # list the effective ignore patterns and their sources
+fcc set                 # list variables with command-line/env/config/default source
+fcc set P4PORT=host:1666
+fcc set -u P4PORT
+fcc tickets             # list the current user's ticket metadata, never values
+```
+
+Alias lines use `name = command [arguments]`. An alias may add default
+arguments, take `$1`…`$9` or `$*`, and may not form a cycle. Aliases are
+expanded before a command is dispatched, but the four utility names keep their
+meaning. Ignore files use `#` comments, `!` negation, `*`/`?`/`**` wildcards,
+leading `/` for an anchored pattern and a trailing `/` for a directory. The
+`P4IGNORE` list, or `.p4ignore`/`.fccignore` from the working directory and its
+parents, applies to add, reconcile and status scans. A pattern later in the
+list wins.
+
+`set` writes to the `P4ENVIRO` file (or the home settings file) when given a
+value or `-u`. Secret values such as `P4PASSWD` are shown as `(hidden)` and are
+never echoed. `tickets` reports the server, user, expiry and backend without
+printing the ticket value.
 
 Spec commands accept `-o` to print a spec and `-i` to read one from standard
 input:
