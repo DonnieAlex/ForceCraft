@@ -6,6 +6,7 @@
 //! simultaneous-session behaviour.
 
 use forcecraft_client::net::{self, ServerAddr};
+use forcecraft_client::protocol::{decode, encode, Message};
 use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
 use std::path::PathBuf;
@@ -46,6 +47,164 @@ fn percentile(values: &[f64], fraction: f64) -> f64 {
     ordered[index.min(ordered.len() - 1)]
 }
 
+fn persistent_command(
+    func: &str,
+    args: &[String],
+    user: &str,
+    client: &str,
+    cwd: &str,
+    host: &str,
+) -> Message {
+    let mut cmd = Message::new();
+    for arg in args {
+        cmd.put("", arg.as_str());
+    }
+    cmd.put("version", "2026.1/FCC/LINUX26X86_64/1")
+        .put("prog", "fccload")
+        .put("client", client)
+        .put("cwd", cwd)
+        .put("host", host)
+        .put("os", "UNIX")
+        .put("locale", "C")
+        .put("user", user)
+        .put("charset", "1")
+        .put("utf8bom", "1")
+        .put("clientCase", "0")
+        .put("func", func);
+    cmd
+}
+
+fn persistent_send(conn: &mut net::Conn, msg: &Message) -> Result<(), String> {
+    use std::io::Write as _;
+    conn.write_all(&encode(msg))
+        .map_err(|error| format!("send to server: {error}"))?;
+    conn.flush()
+        .map_err(|error| format!("flush to server: {error}"))
+}
+
+/// Drive one command to its release on an already-open connection. Output
+/// frames are discarded: this harness measures round-trip time and server lock
+/// behaviour, not command text. The final `release2` acknowledgement is not
+/// sent so the next command can reuse the same connection; the server only
+/// uses `release2` to close it.
+fn persistent_drive(conn: &mut net::Conn, cwd: &str) -> Result<(), String> {
+    loop {
+        let msg = decode(conn)
+            .map_err(|error| format!("read from server: {error}"))?
+            .ok_or_else(|| "server closed the connection".to_string())?;
+        if std::env::var("FCCLOAD_DEBUG").is_ok() {
+            eprintln!("fccload: <- {}", msg.func().unwrap_or("(none)"));
+        }
+        match msg.func().unwrap_or("") {
+            "release" | "release2" => return Ok(()),
+            "flush1" => {
+                let mut reply = Message::new();
+                reply
+                    .put("himark", msg.get_str("himark").unwrap_or("0"))
+                    .put("fseq", msg.get_str("fseq").unwrap_or("0"))
+                    .put("func", "flush2");
+                persistent_send(conn, &reply)?;
+            }
+            "client-CheckFile" => {
+                let confirm = msg.get_str("confirm").unwrap_or("dm-OpenFile");
+                let path = msg.get_str("path").unwrap_or("");
+                let meta = std::fs::metadata(std::path::Path::new(cwd).join(path)).ok();
+                let status = if meta.is_some() { "exists" } else { "missing" };
+                let size = meta.map(|m| m.len()).unwrap_or(0);
+                let mut reply = Message::new();
+                reply
+                    .put("path", path)
+                    .put("type", msg.get_str("type").unwrap_or("text"))
+                    .put("fileSize", size.to_string())
+                    .put("status", status)
+                    .put("func2", msg.get_str("func2").unwrap_or(""))
+                    .put("workRec", msg.get_str("workRec").unwrap_or(""))
+                    .put("sendFileSize", "")
+                    .put("ignore", "")
+                    .put("diffFlags", msg.get_str("diffFlags").unwrap_or(""))
+                    .put("confirm", confirm)
+                    .put("func", confirm);
+                persistent_send(conn, &reply)?;
+            }
+            "client-Prompt" | "client-InputData" => {
+                return Err(format!(
+                    "unexpected interactive frame {}",
+                    msg.func().unwrap_or("(none)")
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_persistent_session(
+    addr: &ServerAddr,
+    user: &str,
+    client: &str,
+    cwd: &str,
+    host: &str,
+    iterations: usize,
+    command: &str,
+    command_args: &[String],
+    mixed: bool,
+    write_every: usize,
+    index: usize,
+    connected: &Barrier,
+    finished: &Barrier,
+) -> (Vec<f64>, Vec<String>) {
+    let mut latencies = Vec::with_capacity(iterations);
+    let mut errors = Vec::new();
+    let policy = net::trust_policy(None, None, true);
+    let mut link = match net::connect(addr, policy) {
+        Ok(link) => link,
+        Err(error) => {
+            connected.wait();
+            finished.wait();
+            return (latencies, vec![format!("connect: {error}")]);
+        }
+    };
+    if let Err(error) = net::greet(&mut link.conn, addr, user, client, cwd) {
+        connected.wait();
+        finished.wait();
+        return (latencies, vec![format!("greet: {error}")]);
+    }
+    connected.wait();
+    for iteration in 0..iterations {
+        let write_session = if write_every > 0 {
+            iteration % write_every == 0
+        } else {
+            mixed && index % 2 == 1
+        };
+        let (func, args) = if write_session {
+            let name = format!("storm-{index}-{iteration}.txt");
+            let path = std::path::Path::new(cwd).join(&name);
+            let _ = std::fs::write(&path, b"persistent storm file\n");
+            ("user-add".to_string(), vec![name])
+        } else {
+            (command.to_string(), command_args.to_vec())
+        };
+        let message = persistent_command(&func, &args, user, client, cwd, host);
+        if std::env::var("FCCLOAD_DEBUG").is_ok() {
+            eprintln!("fccload: -> {func} iteration={iteration}");
+        }
+        let started = Instant::now();
+        if let Err(error) = persistent_send(&mut link.conn, &message) {
+            errors.push(format!("{func}: {error}"));
+            break;
+        }
+        match persistent_drive(&mut link.conn, cwd) {
+            Ok(()) => latencies.push(started.elapsed().as_secs_f64()),
+            Err(error) => {
+                errors.push(format!("{func}: {error}"));
+                break;
+            }
+        }
+    }
+    finished.wait();
+    (latencies, errors)
+}
+
 struct Args {
     server: String,
     user: String,
@@ -57,6 +216,8 @@ struct Args {
     command: String,
     command_args: Vec<String>,
     mixed: bool,
+    write_every: usize,
+    persistent: bool,
     out: Option<PathBuf>,
 }
 
@@ -72,6 +233,8 @@ fn parse_args() -> Result<Args, String> {
         command: "user-files".to_string(),
         command_args: vec!["//depot/...".to_string()],
         mixed: false,
+        write_every: 0,
+        persistent: false,
         out: None,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -95,12 +258,19 @@ fn parse_args() -> Result<Args, String> {
             "--command" => args.command = value()?,
             "--arg" => args.command_args.push(value()?),
             "--mixed" => args.mixed = true,
+            "--write-every" => {
+                args.write_every = value()?
+                    .parse()
+                    .map_err(|_| "bad --write-every".to_string())?
+            }
+            "--persistent" => args.persistent = true,
             "--out" => args.out = Some(PathBuf::from(value()?)),
             "-h" | "--help" => {
                 println!(
                     "usage: fccload [--server HOST:PORT] [--user U] [--sessions N]\n\
                      \t[--iterations N] [--client-prefix P] [--cwd DIR]\n\
-                     \t[--command FUNC] [--arg VALUE]... [--out FILE]"
+                     \t[--command FUNC] [--arg VALUE]... [--mixed]\n\
+                     \t[--write-every N] [--persistent] [--out FILE]"
                 );
                 std::process::exit(0);
             }
@@ -138,6 +308,7 @@ fn main() {
     let errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let barrier = Arc::new(Barrier::new(args.sessions));
     let connected = Arc::new(Barrier::new(args.sessions));
+    let finished = Arc::new(Barrier::new(args.sessions));
     let started = Instant::now();
     let sessions = args.sessions;
     let iterations = args.iterations;
@@ -148,6 +319,8 @@ fn main() {
     let prefix = args.client_prefix.clone();
     let fixed_client = args.client.clone();
     let mixed = args.mixed;
+    let write_every = args.write_every;
+    let persistent = args.persistent;
     let cwd_for_writes = args.cwd.clone();
     let addr = addr.clone();
     let tickets = tickets.clone();
@@ -159,6 +332,7 @@ fn main() {
             let errors = Arc::clone(&errors);
             let barrier = Arc::clone(&barrier);
             let connected = Arc::clone(&connected);
+            let finished = Arc::clone(&finished);
             let command = command.clone();
             let command_args = command_args.clone();
             let cwd_for_writes = cwd_for_writes.clone();
@@ -184,17 +358,45 @@ fn main() {
                 .name(format!("fccload-{index}"))
                 .stack_size(1024 * 1024)
                 .spawn_scoped(scope, move || {
+                    if persistent {
+                        let (round_trips, failures) = run_persistent_session(
+                            &cfg.addr,
+                            &cfg.user,
+                            &cfg.client,
+                            &cfg.cwd,
+                            &cfg.host,
+                            iterations,
+                            &command,
+                            &command_args,
+                            mixed,
+                            write_every,
+                            index,
+                            &connected,
+                            &finished,
+                        );
+                        latencies.lock().unwrap().extend(round_trips);
+                        errors.lock().unwrap().extend(failures);
+                        return;
+                    }
                     let mut ui = SilentUi::default();
                     barrier.wait();
                     for iteration in 0..iterations {
-                        let write_session = mixed && iteration == 0 && index % 2 == 1;
+                        let write_session = if write_every > 0 {
+                            iteration % write_every == 0
+                        } else {
+                            mixed && iteration == 0 && index % 2 == 1
+                        };
                         let command = if write_session {
                             "user-add".to_string()
                         } else {
                             command.clone()
                         };
                         let command_args = if write_session {
-                            let name = format!("storm-{index}.txt");
+                            let name = if write_every > 0 {
+                                format!("storm-{index}-{iteration}.txt")
+                            } else {
+                                format!("storm-{index}.txt")
+                            };
                             let path = std::path::Path::new(&cwd_for_writes).join(&name);
                             let _ = std::fs::write(&path, b"mixed storm file\n");
                             vec![name]
