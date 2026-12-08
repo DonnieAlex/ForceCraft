@@ -1,0 +1,37 @@
+Help-topic surface design (issue #512)
+
+Date: 2026-12-08
+Branch: issue/512-help-topics
+Client: target/debug/fcc SHA-256
+  5ed61b5b063af3f956591ee8b2d48287c1daa585360b913f40f58da29e2c5025
+
+Scope
+- `fcc help` stays a short local summary; no server is contacted.
+- `fcc help commands` lists every supported command in client,
+  administration and repository (DVCS) groups.
+- `fcc help administration` lists the administrative commands that exist and
+  names the server areas that are not implemented.
+- `fcc help filetypes` documents the base types, modifiers, aliases and the
+  storage modifiers that are accepted or refused.
+- `fcc help <command>` exists for every key accepted by the command map,
+  including aliases, and names the options the client or server honors.
+- `fcc help dvcs` restates the supported repository subset.
+
+Implementation
+- A single `COMMAND_DOCS` table holds the canonical topic, one-line summary,
+  usage line and option text. Aliases resolve to the canonical record through
+  `canonical_help_topic`, so an alias cannot drift from its command.
+- `commands_help`, `administration_help`, `filetypes_help` and `dvcs_help`
+  render the non-command topics. They are local strings and are reachable
+  before argument parsing can open a connection.
+- The unknown-topic guard now accepts the four help-only topics; every other
+  unknown name still exits 1 with `no help for '<topic>'`.
+- The main help adds `-H/--host`, `-L/--language`, `-r/--retries` and
+  `--script` boundaries required by #513, plus P4HOST/P4LANGUAGE spellings.
+
+Prose
+- Every sentence is ForceCraft prose. Command names, field names, option
+  letters and environment names are the compatibility surface; no help
+  paragraph, manual page or form description was copied.
+- Unsupported areas are described as unavailable rather than omitted or
+  presented as working.

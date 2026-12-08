@@ -1,0 +1,26 @@
+Message of the Day does not block startup (issue #474)
+Date: 2026-12-08
+
+Mechanics:
+- The read is a normal queued `Job::Motd`; it is requested after a successful
+  connection-bearing command and never before the first frame.
+- The result becomes an informational notification. The existing notification
+  banner is non-modal and the full text uses a normal egui window, not a modal
+  confirmation.
+- The MOTD window is not added to `modal_open`; opening it does not suppress
+  the rest of the UI or block a pending confirmation.
+- A missing or unsupported command is kept out of the global error path for
+  `Job::Motd`; the dialog states that the server did not return a notice.
+
+Focused GUI test:
+
+    test motd_tests::motd_window_is_not_modal ... ok
+    test motd_tests::motd_without_a_connection_is_explicit_and_starts_nothing ... ok
+    test result: ok. 4 passed; 0 failed
+
+The first compares `modal_open` before and after setting `motd.open`; the state
+does not change. The second proves an offline Help click opens the window with
+an explicit reason and starts no worker.
+
+The queued-job design is the same single-worker path used by the other views,
+so a slow server notice delays itself, not the initial Files/Pending view.

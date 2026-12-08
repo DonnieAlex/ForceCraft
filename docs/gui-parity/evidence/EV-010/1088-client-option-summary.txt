@@ -1,0 +1,59 @@
+Client identity and retry options summary (#513)
+
+Delivered
+---------
+- `-H HOST` / `--host` and `P4HOST`/`FCCHOST` set the client host reported in
+  the protocol greeting and every command frame. Command line wins over the
+  configured value, which wins over the machine host name. Invalid names are
+  refused before connecting.
+- `-r N` / `--retries` accepts 0-10 extra attempts. Only pre-command connection
+  and greeting timeouts are retried. A command frame is never replayed; a
+  timeout after it was sent is reported with the reason and a state-check
+  instruction. Refused addresses, TLS failures and protocol rejections are
+  non-retryable.
+- `-L NAME` / `--language` and `P4LANGUAGE`/`FCCLANGUAGE` accept the spellings
+  that name English (`en`, `en_*`, `en-*`, `C`, `POSIX`) and refuse every other
+  non-empty value before connecting, with the no-catalog reason.
+- `--script` is refused at parse time because this build has no interpreter,
+  command object model or sandbox.
+- `-C`, `-Q`, `P4CHARSET` and `P4COMMANDCHARSET` keep decision 0009 unchanged:
+  UTF-8 only, with the existing precise refusal for conversion values.
+- `fcc help` documents the accepted host, retry and language values, names the
+  scripting refusal and groups the environment variables.
+
+Source map
+----------
+Client/src/main.rs:
+  Options::host, Options::retries
+  parse_args: -H, --host, -r, --retries, -L, --language, --script
+  validate_host_value, resolve_host
+  parse_retry_count, is_retryable_network_timeout, retry_action
+  command_timeout_error
+  validate_language_value, language_is_english, unsupported_language
+  unsupported_script
+  run_one: bounded open loop, non-retryable command error
+  help_text: options and environment rows
+Client/src/net.rs:
+  greet(..., host): greeting host field
+Client/src/session.rs:
+  open: passes cfg.host to the greeting
+  run: command host field already used cfg.host
+Client/src/bin/fccload.rs:
+  persistent session passes its host to the greeting
+docs/decisions/0010-client-option-boundaries.md
+
+Tests and checks
+----------------
+Focused identity, retry, language, script and wire tests pass; see 1086.
+Full client test and check results, the prose check and the whitespace check
+are recorded in 1087.
+
+Residual
+--------
+- No translated message catalog. The English-only acceptance is a bounded
+  surface, not a silent no-op: other values fail before a connection.
+- No scripting engine, interpreter or sandbox.
+- Retries do not cover a command that was already sent. That is a deliberate
+  no-replay rule, not a hidden retry.
+- The host override changes the reported identity only; it does not change the
+  connection address or TLS name.

@@ -1,0 +1,39 @@
+Unknown, help-only and refused topics (issue #512)
+
+Date: 2026-12-08
+Client SHA-256: 5ed61b5b063af3f956591ee8b2d48287c1daa585360b913f40f58da29e2c5025
+
+Unknown topic
+$ fcc help not-a-command >out 2>err; echo $?
+1
+$ wc -c out
+0 bytes
+$ cat err
+fcc: no help for 'not-a-command'; run `fcc help` for the command list
+
+Help-only topics accepted with exit 0
+  commands, administration, filetypes, dvcs.
+
+Global flag vs topic
+$ fcc -h changelist
+prints the global summary because the help flag stands alone; it does not
+treat the following word as a topic.
+
+Refused DVCS topics
+$ fcc help init | head -3
+usage: fcc [global options] init [arguments]
+
+init is not supported: the server can create a bare repository with `fcc repo -i`, but it has no command that builds a local worktree and workspace for it.
+
+$ fcc help remote | head -3
+usage: fcc [global options] remote [-o|-i|-d] [NAME]
+
+remote is not supported: the client has no remote store, endpoint resolver or transport, so a named record would describe a destination that cannot be contacted.
+
+Each refusal also states `Supported repository commands: repo, repos, graph.`
+and `No connection is opened and no local state is written.`
+
+Local utility topics
+`fcc help aliases`, `ignores`, `set`, `tickets`, `trust`, `help` and `version`
+return their own text without a wire command. The `commands` list names them
+under client utilities.

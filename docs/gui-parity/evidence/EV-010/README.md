@@ -10,10 +10,7 @@ record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
 1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
 1089-1098 (#512) and 1099-1108 (#518) were added in order. The earlier 1-597
-records are unchanged. The batch 2account binding and redaction, `+l` type preservation, targeted unshelve
-priming, replica sync, registration ordering and their checks. The batch 2
-GUI/client review records 909–918 cover MFA success classification, enrollment
-capture clearing, shelf promotion acknowledgements, the unused-helper removal
+records are unchanged. The batch 2capture clearing, shelf promotion acknowledgements, the unused-helper removal
 and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -2978,7 +2975,7 @@ identity. Forwarding remains a bounded metadata-only subset.
 ## Charset boundary (2026-12-08)
 
 Issue #473 resolves the charset boundary. [Decision
-0009](../../decisions/0009-charset-boundary.md) keeps per-connection conversion
+0009](../../../decisions/0009-charset-boundary.md) keeps per-connection conversion
 out of scope for the 0.2.x line. `-C`/`-Q` and the configured charset names
 accept UTF-8 spellings only and refuse every other value before connecting
 (#513); the server refuses non-UTF-8 command arguments instead of replacing
@@ -3030,6 +3027,98 @@ decision exist. The two earlier evidence ranges 1039-1048 (#516) and 1049-1058
 (#473) must merge before this range, so the local evidence-index check reports
 those numbers as missing until then.
 
+## Message of the Day (2026-12-08)
+
+Issue #474 adds a ForceCraft-specific, server-stored Message of the Day under
+[decision 0011](../../../decisions/0011-motd-command.md). The server keeps one
+bounded plain-text notice; any authenticated session reads it and a super user
+sets or clears it. The desktop reads it once per connection session, shows one
+dismissible information notice and a non-modal full-text window, and states an
+unset notice explicitly. The server protocol and CLI paths were exercised on a
+disposable loopback server; the GUI behavior is focused-tested without a live
+window capture.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1069-motd-decision.txt`](1069-motd-decision.txt) | #474 | Decision 0011 scope, chosen option and the reason the action is no longer a permanent disabled placeholder. |
+| [`1070-motd-server-storage.txt`](1070-motd-server-storage.txt) | #474 | `MotdRecord`, the `State` field, the read/write/clear flow and restart persistence. |
+| [`1071-motd-authorization.txt`](1071-motd-authorization.txt) | #474 | Any authenticated read; super-user set and clear; live ordinary-user refusal and unchanged text. |
+| [`1072-motd-bounded-input.txt`](1072-motd-bounded-input.txt) | #474 | 8192-byte and 200-line caps, write refusal, legacy read bounding and the live oversized case. |
+| [`1073-motd-session-once.txt`](1073-motd-session-once.txt) | #474 | `Job::Motd` trigger, per-session `checked` flag, reset points and the focused GUI test. |
+| [`1074-motd-dismissal.txt`](1074-motd-dismissal.txt) | #474 | Session dismissal, no automatic re-creation and the new-session cycle. |
+| [`1075-motd-no-startup-block.txt`](1075-motd-no-startup-block.txt) | #474 | Queued read, non-modal window and the modal-state test. |
+| [`1076-motd-cli.txt`](1076-motd-cli.txt) | #474 | `fcc motd` mapping, help text, terminal newline and live read/set/clear output. |
+| [`1077-motd-checks.txt`](1077-motd-checks.txt) | #474 | Focused and full test counts, check, prose, whitespace and evidence-index results. |
+| [`1078-live-motd-summary.txt`](1078-live-motd-summary.txt) | #474 | Full disposable-server transcript and the residual limits. |
+
+Residual: the notice is plain text and server-wide; per-user notices, expiry,
+history and replica write forwarding are out of scope. No live GUI window frame
+was captured and no interoperability run against a different server implementation was made. The read is
+a ForceCraft extension, so a server that does not implement it is treated as
+having no notice.
+## Client identity and retry options (2026-12-08)
+
+Issue #513 closes the remaining identity, locale, retry and scripting options.
+`-H HOST` and `P4HOST`/`FCCHOST` set the client host sent in the greeting and
+every command frame. `-r N` retries only a timed-out connection before the
+command is sent, with a bound of 0-10 and no command replay. `-L` and
+`P4LANGUAGE` keep an English-only surface and refuse other languages before
+connecting. `--script` is refused because no engine exists. `-C`, `-Q` and the
+configured charset names keep the UTF-8-only rule from decision 0009. The
+reasons and rejected alternatives are recorded in [decision
+0010](../../decisions/0010-client-option-boundaries.md). Records 1069-1078
+(#474) merge before this change, so the merged set is contiguous 1-1088.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1079-client-host-design.txt`](1079-client-host-design.txt) | #513 | Host override, precedence, greeting and command fields, validation and tests. |
+| [`1080-client-host-refusal.txt`](1080-client-host-refusal.txt) | #513 | Live refusals for bad option and configured hosts; accepted values reach the connect step. |
+| [`1081-client-retry-design.txt`](1081-client-retry-design.txt) | #513 | Bounded retry loop, pre-command scope and the no-replay rule. |
+| [`1082-client-retry-classification.txt`](1082-client-retry-classification.txt) | #513 | Count refusals, non-retryable refused connection and the tested decision table. |
+| [`1083-client-language-policy.txt`](1083-client-language-policy.txt) | #513 | English-only accepted spellings and live option/configured refusals. |
+| [`1084-client-script-refusal.txt`](1084-client-script-refusal.txt) | #513 | `--script` refusal, message and the missing engine boundary. |
+| [`1085-client-charset-boundary.txt`](1085-client-charset-boundary.txt) | #513 | Decision 0009 retained: UTF-8 aliases accepted, conversion values refused. |
+| [`1086-client-option-tests.txt`](1086-client-option-tests.txt) | #513 | Focused host, retry, language, script and wire tests. |
+| [`1087-client-option-checks.txt`](1087-client-option-checks.txt) | #513 | Client tests, check, prose check and whitespace check. |
+| [`1088-client-option-summary.txt`](1088-client-option-summary.txt) | #513 | Delivered behavior, source map and residuals. |
+
+Residual: a translated message catalog and an embedded scripting language are
+not implemented. Their refusals are deliberate and documented; adding either
+needs a separate issue and a tested surface. Retries cover connection and
+greeting timeouts only, because replaying a command frame after a timeout could
+duplicate a server-side operation.
+## Help-topic surface (2026-12-08)
+
+Issue #512 fills the local help surface. `fcc help commands` groups every
+supported command under client, administration and repository (DVCS) headings
+and keeps the seven unavailable DVCS names in a separate section.
+`fcc help administration` names the implemented admin subcommands and the
+server areas that do not exist, `fcc help filetypes` documents the base types,
+modifiers, retention range, archive-trigger refusals and historical aliases,
+and every command-map key has a `fcc help <command>` topic with the options
+the client or server honors. Help runs entirely from local text and opens no
+connection. Records 1069-1078 (#474) and 1079-1088 (#513) merge before this
+range; records 1089-1098 follow.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1089-help-topics-design.txt`](1089-help-topics-design.txt) | #512 | Local topic model, canonical command records, alias resolution and prose rule. |
+| [`1090-help-commands.txt`](1090-help-commands.txt) | #512 | Live grouped command list, all 119 map keys plus utilities and the unavailable DVCS section. |
+| [`1091-help-administration.txt`](1091-help-administration.txt) | #512 | Implemented admin subcommands and the explicit unavailable server areas. |
+| [`1092-help-filetypes.txt`](1092-help-filetypes.txt) | #512 | Base types, modifiers, 1-3 retention, +X/+E refusal, aliases and auto-detection. |
+| [`1093-help-per-command-options.txt`](1093-help-per-command-options.txt) | #512 | Per-command usage and option coverage, including #508/#509/#513/#515 boundaries. |
+| [`1094-help-unknown-topic.txt`](1094-help-unknown-topic.txt) | #512 | Unknown-topic exit 1, help-only topics, refusals and the corrected init usage line. |
+| [`1095-help-local-only.txt`](1095-help-local-only.txt) | #512 | Network trace with port 127.0.0.1:1 shows no socket call and no stderr. |
+| [`1096-help-tests.txt`](1096-help-tests.txt) | #512 | Test names, coverage and the 127 library + 48 binary + 8 golden result. |
+| [`1097-help-checks.txt`](1097-help-checks.txt) | #512 | Test, check, prose, whitespace and evidence-order notes. |
+| [`1098-help-summary.txt`](1098-help-summary.txt) | #512 | Delivered surface, file scope and residuals. |
+
+Residual: the text is static and does not vary by server version. The #513
+option names are documented so the merged branch stays consistent, but this
+worktree alone does not implement their parsing. `integrated`, `logger`,
+`journalcopy` and `broker` are documented at their real empty or refused
+boundary rather than as full features. The local evidence-index check reports
+1069-1088 as missing until #474 and #513 merge.
 ## Bounded replica forwarding (2026-12-08)
 
 Issue #518 caps simultaneous forwarded commands on a read-only replica so a

@@ -1,0 +1,34 @@
+Message of the Day session read (issue #474)
+Date: 2026-12-08
+
+Desktop flow:
+- `Job::Motd` runs `user-motd -o` with the normal single worker.
+- A successful `Job::Info`, `Job::Login` or `Job::Clients` calls
+  `maybe_request_motd`. It starts only when configured, connected, not already
+  checked and not already loading.
+- `motd.checked` is set when the read finishes. A manual dashboard refresh,
+  view refresh or timer cannot trigger a second automatic read in the same
+  session.
+- `connect_current`, `close_connection` and a successful logout reset the MOTD
+  state for the next session.
+- A reconnect in the same application session keeps `checked` set, so the
+  notice does not reappear on every reconnect. A new connection starts a new
+  session cycle.
+
+The read is queued behind the connection-bearing command, not run before the
+first frame. `request_motd` calls the normal `start` path; if another command is
+busy, the existing queue holds it.
+
+Focused GUI test:
+
+    test motd_tests::motd_notice_is_one_per_session_and_dismissal_holds ... ok
+    test motd_tests::motd_without_a_connection_is_explicit_and_starts_nothing ... ok
+    test result: ok. 4 passed; 0 failed
+
+The first test also proves that a second `handle_motd_text` in the same session
+updates the stored text but does not recreate a dismissed notice, and that
+`reset_motd_session` allows the next session to show it again.
+
+The live transcript in 1078 does not launch the GUI; the server/CLI behavior and
+the GUI model tests are the recorded evidence. A live MOTD window frame remains
+[PENDING].

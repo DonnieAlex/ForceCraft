@@ -1,0 +1,38 @@
+Client option tests (#513)
+
+Focused tests
+-------------
+$ cargo test -p forcecraft-client --bin fcc host_option_and_environment_set_the_reported_host
+test tests::host_option_and_environment_set_the_reported_host ... ok
+1 passed; 0 failed
+
+$ cargo test -p forcecraft-client --bin fcc retry_count_is_bounded_and_only_timeouts_are_retried
+test tests::retry_count_is_bounded_and_only_timeouts_are_retried ... ok
+1 passed; 0 failed
+
+$ cargo test -p forcecraft-client --bin fcc language_and_script_refusals_are_explicit
+test tests::language_and_script_refusals_are_explicit ... ok
+1 passed; 0 failed
+
+$ cargo test -p forcecraft-client --bin fcc configured_language_is_refused_before_connecting
+test tests::configured_language_is_refused_before_connecting ... ok
+1 passed; 0 failed
+
+$ cargo test -p forcecraft-client --lib configured_host_is_reported_in_greeting_and_command
+test session::tests::configured_host_is_reported_in_greeting_and_command ... ok
+1 passed; 0 failed
+
+Coverage
+--------
+- Short, long, attached and clustered host forms, precedence over a configured
+  value, the machine fallback and every rejected host shape.
+- Retry parsing bounds, retryable and fatal classification, the loop bound,
+  the zero limit and the post-command no-replay sentence.
+- English acceptance and non-English refusal through both the short and long
+  forms; configured P4LANGUAGE refused before connecting.
+- --script refusal and the no-value error.
+- Help contains the final host, retry, language, script and charset lines and
+  both environment groups.
+- The session greeting and command frame carry the configured host.
+
+The full client suite and the library suite pass in 1087.

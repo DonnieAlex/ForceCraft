@@ -1388,7 +1388,14 @@ fn connect_tls(
 }
 
 /// Perform the protocol greeting and return the server's capabilities.
-pub fn greet(conn: &mut Conn, addr: &ServerAddr, user: &str, client: &str, cwd: &str) -> Result<Message, String> {
+pub fn greet(
+    conn: &mut Conn,
+    addr: &ServerAddr,
+    user: &str,
+    client: &str,
+    cwd: &str,
+    host: &str,
+) -> Result<Message, String> {
     let mut hello = Message::new();
     hello
         .put("cmpfile", "")
@@ -1406,7 +1413,7 @@ pub fn greet(conn: &mut Conn, addr: &ServerAddr, user: &str, client: &str, cwd: 
         // login prompt. A client that omits it is refused by an MFA account
         // rather than being logged in without the second factor.
         .put("mfa", "1")
-        .put("host", hostname())
+        .put("host", host)
         .put("port", addr.key())
         .put("sndbuf", "0")
         .put("rcvbuf", "0")
