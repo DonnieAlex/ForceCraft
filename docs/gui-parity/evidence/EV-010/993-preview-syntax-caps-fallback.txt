@@ -1,0 +1,38 @@
+Preview syntax caps, fallbacks and text equality (#471)
+
+Caps preserved
+--------------
+- Byte cap: read_local_preview_with_limit still calls
+  check_preview_payload_limit before and after the read with the shared
+  FORCECRAFT_GUI_PREVIEW_MAX_MB value. The highlighter is never reached when the
+  reader returns an error.
+- Line and character caps: cap_preview_lines still stops at 5,000 lines and
+  200,000 characters and reports the preview as truncated.
+- Render cap: draw_text_preview still shows at most 2,000 characters of a line.
+- Highlighter cap: PREVIEW_SYNTAX_MAX_LINE_CHARS (2,000) and
+  PREVIEW_SYNTAX_MAX_SPANS (1,200) bound tokenizer work; exceeding either
+  returns one Plain span covering the line.
+
+Fallback matrix
+---------------
+Unknown extension          -> preview_syntax_language returns None
+Truncated preview          -> preview_syntax_language returns None
+Payload over the byte cap  -> reader error, no preview, no highlight
+Line over the tokenizer cap-> one Plain span, all bytes retained
+Empty line                 -> no spans, empty string painted
+
+Text equality
+-------------
+The tokenizer borrows byte ranges from the original line. finish_syntax_spans
+inserts Plain gaps so every byte appears exactly once, sorts spans, removes
+overlaps and clamps to UTF-8 character boundaries. syntax_plain_text reassembles
+a line from its spans; the tests assert equality for ASCII, accented text,
+Cyrillic/Greek identifiers, tabs and emoji. The raw view and Markdown-unchecked
+view therefore show exactly the decoded content.
+
+Rendering path
+--------------
+- Highlighted: LayoutJob sections -> ctx.fonts.layout_job -> painter.galley.
+- Fallback: the previous painter.text call with the same content_font(12.0),
+  same position and theme_text_soft colour.
+- Line numbers, truncation banner, scroll salt and gutter width are unchanged.

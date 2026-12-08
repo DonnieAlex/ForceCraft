@@ -1,0 +1,55 @@
+Preview syntax highlighting design (#471)
+
+Scope
+-----
+The Preview tab keeps its existing async text load, byte cap, line/character cap,
+line-number gutter and scroll model. Highlighting is an additional paint pass
+over the decoded lines; it does not add a fetch path, network call, subprocess,
+theme file, font or downloaded asset.
+
+Data model
+----------
+SyntaxLanguage
+  Rust, Python, Shell, JSON, YAML, TOML, C/C++, Markdown.
+
+SyntaxClass
+  Plain, Keyword, String, Comment, Number, Type, Function, Property, Heading,
+  Link, Punctuation.
+
+SyntaxSpan
+  start/end byte offsets into the original line plus a class. Spans never own or
+  rewrite text; the painter slices the same line the raw view shows.
+
+Flow
+----
+1. preview_syntax_language(ext, truncated) returns a language only when the
+   extension is known and the preview was not truncated.
+2. tokenize_syntax_line dispatches to a line-local tokenizer.
+3. finish_syntax_spans fills gaps with Plain spans, clamps to UTF-8 boundaries,
+   removes overlaps and merges adjacent equal classes. Every byte of the line is
+   represented exactly once.
+4. syntax_layout_job builds one egui LayoutJob from those slices with the theme
+   content font. draw_text_preview paints the galley for highlighted text and
+   keeps the previous painter.text call for the plain fallback.
+5. syntax_color maps classes to the existing runtime palette (accent, diff_add,
+   text, warning, text_muted, text_dim). No literal colour table is added.
+
+Bounds
+------
+- The shared preview byte cap is unchanged (FORCECRAFT_GUI_PREVIEW_MAX_MB,
+  default 8 MiB, valid 1-256).
+- The decoded preview stays at 5,000 lines and 200,000 characters.
+- One painted line is capped at 2,000 characters by the existing renderer.
+- The tokenizer refuses a line over 2,000 characters and returns one Plain span.
+- A line is allowed at most 1,200 spans; an impossible expansion falls back to
+  one Plain span.
+- Work is per visible line inside the existing virtualised scroll viewport, so
+  cost follows the viewport rather than the whole file.
+
+Raw and fallback rules
+----------------------
+- Unknown extension -> no language -> original plain painter.
+- Truncated preview (line, character or payload cap) -> no highlight, original
+  plain painter, no error.
+- Empty line -> empty span list -> painter receives the same empty string.
+- Text, selection and copy continue to use the decoded lines, not the spans.

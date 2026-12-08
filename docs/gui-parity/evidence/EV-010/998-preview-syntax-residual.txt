@@ -1,0 +1,32 @@
+Preview syntax residual risks and limits (#471)
+
+Known limits
+------------
+- Line-local highlighting. Multi-line block comments, Python triple-quoted
+  strings and here-documents are not carried across lines; continuation lines
+  restart in the plain state.
+- Shallow lexical rules, not a parser. Template languages, macros, string
+  interpolation and context-sensitive keywords are classified by local text
+  shape only.
+- Recognised extension list is fixed. Unknown extensions are deliberately plain
+  so a new language never produces half-correct colour.
+- A line over 2,000 characters or an impossible span count falls back to one
+  plain span. This is intentional and keeps frame work bounded.
+- Highlighting is recomputed for visible lines each frame. The virtualised
+  viewport limits this to the drawn rows, but there is no persistent token
+  cache; a very large visible viewport would do proportionally more work.
+- No live capture of an over-cap file in this run. The byte cap is covered by
+  the existing reader tests and the line/character cap by the new fallback test;
+  the earlier P1-3 evidence 348-357 already records live cap refusals.
+
+Not in scope
+------------
+- Language detection by content rather than extension.
+- Semantic colouring, diagnostics, completion or any language-server protocol.
+- Theme assets, font bundles, remote grammars or downloaded syntax definitions.
+- Changing the raw view, selection model or copy behaviour.
+
+Safety
+------
+No network access, external process, vendor theme, grammar file or asset was
+added. The change is confined to Gui/src/main.rs and the parity documents.

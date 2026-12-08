@@ -5,8 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 978 numbered records, contiguous 1–978, and every
-record stays named below. The earlier 1–597 records are unchanged. The batch 2
+Index status (2026-12-08): the batch 3 set reaches 998 numbered records in the
+documented merge order. Records 939–978 landed with #477, #469, #506 and #470;
+#507 owns 979–988 and merges before #471, which adds 989–998. Every record
+stays named below. The earlier 1–597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
@@ -2762,3 +2764,30 @@ keeps an explicit reason. The source byte/side/pixel caps and the 256-entry,
 Residual: local non-PNG decoding needs a local converter; without one the tile
 is an explicit reason. The stored-preview pass is limited to listings that
 contain a scene file. Only X11 was exercised.
+
+## Bounded Preview syntax highlighting (2026-12-08)
+
+Issue #471 adds a local, line-local highlighter to the Preview tab for Rust,
+Python, shell, JSON, YAML, TOML, C/C++ and Markdown. It paints token spans over
+the existing decoded lines and leaves the byte cap, line/character cap,
+selection, copy and raw view untouched. Unknown extensions, truncated previews
+and over-long lines take the original plain painter. No network call, external
+process, grammar download, theme asset or bundled font was added.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`989-gui-preview-syntax-rust.png`](989-gui-preview-syntax-rust.png) | #471 | Live preview of `//depot/src/main.rs` with the Rust badge; `fn`, `main`, the string and the body are painted from token spans. |
+| [`990-gui-preview-syntax-raw.png`](990-gui-preview-syntax-raw.png) | #471 | Live preview of `//depot/src/hello.txt`: unknown extension, no badge, exact plain text. |
+| [`991-preview-syntax-design.txt`](991-preview-syntax-design.txt) | #471 | Data model, paint flow, bounds, theme mapping and fallback rules. |
+| [`992-preview-syntax-formats.txt`](992-preview-syntax-formats.txt) | #471 | Extension map and per-format token rules. |
+| [`993-preview-syntax-caps-fallback.txt`](993-preview-syntax-caps-fallback.txt) | #471 | Byte/line/render caps, fallback matrix and text-equality argument. |
+| [`994-preview-syntax-tests.txt`](994-preview-syntax-tests.txt) | #471 | Focused 12-test run and coverage map. |
+| [`995-preview-syntax-check.txt`](995-preview-syntax-check.txt) | #471 | `cargo check` and the full 387-test GUI suite. |
+| [`996-preview-syntax-checks.txt`](996-preview-syntax-checks.txt) | #471 | Prose, diff and evidence-index results, including the reserved predecessor range. |
+| [`997-preview-syntax-summary.txt`](997-preview-syntax-summary.txt) | #471 | Live observation, source map and summary. |
+| [`998-preview-syntax-residual.txt`](998-preview-syntax-residual.txt) | #471 | Residual limits and explicit non-goals. |
+
+Residual: highlighting is line-local, so a block comment or triple-quoted string
+that continues on the next line restarts plain. It is a lexical preview aid, not
+a parser. An over-cap file was not recaptured live; the byte cap stays covered
+by 348–357 and the new line/character fallback test.

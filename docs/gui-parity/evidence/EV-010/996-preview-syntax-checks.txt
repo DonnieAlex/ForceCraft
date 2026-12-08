@@ -1,0 +1,30 @@
+Preview syntax repository checks (#471)
+
+Original prose
+--------------
+./scripts/check-original-prose.sh
+Result: clean (exit 0).
+
+Diff hygiene
+------------
+git diff --check
+Result: no whitespace or conflict-marker problems.
+
+Evidence index
+--------------
+scripts/check-evidence-index.sh
+This branch adds the reserved records 989-998. The documented merge order puts
+issue #507 (records 979-988) immediately before this one. In this standalone
+worktree #507 has not merged yet, so the script reports the expected contiguous
+gap 979-988; once the preceding batch-3 branches land in order, the set runs
+1-998 with no gap or orphan. Records 989-998 are named in the EV-010 README and
+in docs/gui-parity/EVIDENCE.md, so the only missing part is the predecessor
+range owned by another issue.
+
+Commit scope
+------------
+Gui/src/main.rs
+docs/gui-parity/P1.md
+docs/gui-parity/README.md
+docs/gui-parity/evidence/EV-010/989-998 and the EV-010 README
+docs/gui-parity/EVIDENCE.md
