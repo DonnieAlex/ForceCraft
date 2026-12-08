@@ -1,0 +1,16 @@
+Per-connection authentication challenge
+
+When a security-enabled server needs to challenge an unauthenticated request,
+it generates a fresh token for that connection. The token is now requested
+before the request is queued for later dispatch and before any frame is sent.
+
+On failure the handler:
+
+- does not push the request onto the deferred queue;
+- does not set the challenge-sent state;
+- sends the fixed refusal message;
+- sends a release;
+- writes an audit refusal record.
+
+The client sees no `client-Crypto` challenge and cannot answer a predictable
+value. A later request on the same connection starts the normal flow again.

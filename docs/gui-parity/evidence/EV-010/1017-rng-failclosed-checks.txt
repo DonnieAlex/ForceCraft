@@ -1,0 +1,23 @@
+Checks (2026-12-08)
+
+Targeted test suite:
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft
+  test result: ok. 389 passed; 0 failed; 0 ignored
+
+Compilation:
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft
+  Finished `dev` profile
+
+Prose check:
+
+  ./scripts/check-original-prose.sh
+  original-prose: ok
+
+Whitespace check:
+
+  git diff --check
+  (no output)

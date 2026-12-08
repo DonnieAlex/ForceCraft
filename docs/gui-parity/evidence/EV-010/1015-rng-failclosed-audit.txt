@@ -1,0 +1,15 @@
+Audit trail for a refused security operation
+
+`audit_random_refusal` writes one JSON line with the acting user, client,
+function, peer address, `result: no-state-change` and
+`reason: secure random source unavailable`.
+
+The ordinary request guard still writes its own line for commands that are
+classified as mutating, so a refused MFA or password command can produce both
+the request line and the specific reason line. The duplicate is intentional:
+one line preserves the existing per-request accounting, the other states why
+the command was refused. Login frames are exempt from the generic guard, so
+the refusal line is the only audit entry for those attempts.
+
+No ticket, challenge, secret, recovery code or password value is written to
+the audit record.

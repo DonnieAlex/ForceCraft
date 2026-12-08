@@ -1,0 +1,27 @@
+Summary
+
+Delivered behaviour:
+
+- the time/process/counter/SHA-256 fallback is gone;
+- authentication challenges, login tickets, MFA material and password salts
+  fail closed when the OS source fails;
+- the client receives a clear refusal and the audit trail records the reason;
+- no partial ticket, challenge, MFA record or password change is left behind;
+- a test-only hook proves the refusal paths.
+
+Files:
+
+- Server/src/main.rs
+- Server/src/mfa.rs
+- docs/gui-parity/evidence/EV-010/1009 through 1018
+- docs/gui-parity/evidence/EV-010/README.md
+
+Residual:
+
+- The time-based dm-* correlation identifier remains. It is not a credential,
+  is not verified by the auth path and is used only to match request and reply
+  frames and to name temporary files.
+- The forced-failure tests drive the in-process handler. A live two-process
+  run with a deliberately broken OS source was not attempted.
+- The evidence numbers follow the reserved order: #471 uses 989-998 and #508
+  uses 999-1008 before this change.
