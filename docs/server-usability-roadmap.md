@@ -158,7 +158,10 @@ snapshot as historical.
 ### File types / locking and typemap
 - Base type + modifiers are stored per revision/open and reported by `files`,
   `fstat`, `opened` and `filelog`; the server-side typemap is applied on add
-  through `typemap_lookup`.
+  through `typemap_lookup`. A matched row is stored verbatim but applied with
+  the reference's storage canonicalisation: text-storage bases gain `+C`
+  unless the row selects another storage form, and `+C` on a binary-storage
+  base is dropped. See §6.5 and EV-010 869–878.
 - `+l` is enforced on **add**, **edit/open/delete**, **reopen -t**, **move**
   and **integrate**: opening sets an exclusive lock, a second client is
   refused with the reference-style message, and removing `+l` releases the
@@ -169,10 +172,10 @@ snapshot as historical.
   including comments, first-match order, line-number validation and a bounded
   audit history (`admin typemaphistory`). The GUI ships a full editor,
   validation, effective-type preview and import/export.
-- Remaining gaps: lock takeover/recovery, replica lock semantics, full
-  type/modifier validation and the `text` vs `text+C` canonicalisation
-  question in §9. Per-file Change Filetype exists in the GUI and feeds
-  `reopen -t`.
+- Remaining gaps: lock takeover/recovery, replica lock semantics and full
+  type/modifier validation. The typemap `text` vs `text+C` canonicalisation and
+  the case-matching rule are resolved in §6.5. Per-file Change Filetype exists
+  in the GUI and feeds `reopen -t`.
 
 ### Historical pre-store snapshot (superseded; retained for context)
 
@@ -352,6 +355,31 @@ Targets:
   consequences for `+l`.
 - Both surfaces should display the same effective type and lock state.
 
+### 6.5 Observed canonicalisation and case handling
+
+Verified against the reference server on 2026-12-08 (EV-010 869–878):
+
+- `typemap -o` returns the stored rows verbatim. A bare `text` row stays
+  `text`; the `+C` appears only in the type applied by `add` and reported by
+  `opened`, `files` and `fstat`.
+- Text-storage bases (`text`, `unicode`, `utf8`, `utf16`, `symlink`) are
+  applied with `+C` when the row selects no other storage modifier. A `+D`
+  delta row is reported without `+D` and does not gain `+C`; `+F` and `+X`
+  are reported and suppress `+C`. A `+C` on a binary-storage base (`binary`,
+  `apple`, `resource`) is dropped, while the remaining modifiers are kept.
+  An explicit `add -t` keeps the requested type unchanged.
+- On a case-sensitive server (`Case Handling: sensitive`) typemap patterns
+  and depot paths match case-exactly: `....aaa` matches `file.aaa` but not
+  `file.AAA`. On a reference server started with `-C1`
+  (`Case Handling: insensitive`) the same fixture matches both spellings and
+  `opened` reports the mapped type in canonical form (`text+CSw`,
+  `unicode+C`, `binary+l`, …).
+- ForceCraft always reports `Case Handling: sensitive` and matches depot
+  paths and typemap patterns exactly, so it matches the reference on a
+  case-sensitive server. Case-insensitive server mode is a deliberate
+  divergence for now; the GUI "test a path" mirror uses the same exact-case
+  rule.
+
 ---
 
 ## 7. Milestones
@@ -507,9 +535,9 @@ remains opt-in; the default path keeps the whole-map snapshot.
 
 ## 9. Open questions
 
-- Exact reference typemap canonicalisation (`text` becoming `text+C` in one
-  observation) and when storage modifiers are added.
-- Case-insensitive typemap matching rules on case-insensitive servers.
+- Case-insensitive server mode (`-C1`) is unsupported: ForceCraft always
+  reports `Case Handling: sensitive` and typemap matching is exact-case,
+  which matches the reference on a case-sensitive server (§6.5).
 - Lock semantics for `move`/`integrate` when source and target have different
   types.
 - Whether multi-server deployments need lock leases or commit-server forwarding

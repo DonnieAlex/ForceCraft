@@ -1,0 +1,45 @@
+Typemap canonicalisation: reference server, bare text row (issue #467)
+
+Reference server: P4D/LINUX26X86_64/2025.2/2882317, fresh root under
+/tmp/opencode/ev467/refbare, loopback port, disposable admin user and
+workspace with the view //depot/... //ws/....
+
+The client environment was isolated with env -i and its own HOME, TMPDIR,
+P4TICKETS and P4ENVIRO values. The server was started with:
+
+  p4d -r <root> -p 127.0.0.1:<port> -L <root>/p4d.log -J <root>/journal -q
+
+Commands and output:
+
+$ p4 typemap -i <<EOF
+TypeMap:
+	text //depot/....txt
+EOF
+Typemap saved.
+$ p4 typemap -o | sed -n "/^TypeMap:/,\$p"
+TypeMap:
+	text //depot/....txt
+
+$ p4 add a.txt b.log
+//depot/a.txt#1 - opened for add
+//depot/b.log#1 - opened for add
+$ p4 opened a.txt b.log
+//depot/a.txt#1 - add default change (text+C)
+//depot/b.log#1 - add default change (text)
+$ p4 submit -d "bare text typemap"
+Submitting change 1.
+Locking 2 files ...
+add //depot/a.txt#1
+add //depot/b.log#1
+Change 1 submitted.
+$ p4 files //depot/a.txt //depot/b.log
+//depot/a.txt#1 - add change 1 (text+C)
+//depot/b.log#1 - add change 1 (text)
+$ p4 fstat //depot/a.txt | grep -E "headType|headAction"
+... headAction add
+... headType text+C
+
+Observation: `typemap -o` echoes the stored row unchanged (`text`), so the
+table is not rewritten. The effective type applied by `add` and reported by
+`opened`, `files` and `fstat` is `text+C`. The unmatched b.log keeps the
+default `text`.

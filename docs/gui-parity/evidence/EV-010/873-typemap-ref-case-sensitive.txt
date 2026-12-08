@@ -1,0 +1,31 @@
+Typemap case matching: reference case-sensitive server (issue #467)
+
+Same disposable reference server as 869, started without -C1. The mapped
+types are chosen so a match is visible (the default for an unmatched file is
+`text`, so a text row would be ambiguous).
+
+$ p4 info | grep "Case Handling"
+Case Handling: sensitive
+$ p4 typemap -i <<EOF
+TypeMap:
+	text+Sw //depot/....aaa
+	binary+l //depot/....BBB
+	unicode //depot/....ccc
+	utf8 //depot/....DDD
+EOF
+Typemap saved.
+$ p4 add a.AAA a.aaa b.BBB b.bbb c.CCC c.ccc d.DDD d.ddd
+$ p4 opened a.AAA a.aaa b.BBB b.bbb c.CCC c.ccc d.DDD d.ddd
+//depot/a.AAA#1 - add default change (text)
+//depot/a.aaa#1 - add default change (text+CSw)
+//depot/b.BBB#1 - add default change (binary+l) *exclusive*
+//depot/b.bbb#1 - add default change (text)
+//depot/c.CCC#1 - add default change (text)
+//depot/c.ccc#1 - add default change (unicode+C)
+//depot/d.DDD#1 - add default change (utf8+C)
+//depot/d.ddd#1 - add default change (text)
+
+Observation: matching is case-sensitive. A lower-case pattern does not match
+an upper-case extension and vice versa; unmatched files take the default
+`text`. Matched files report the mapped type with the canonicalised `+C`
+form.

@@ -1,0 +1,30 @@
+Typemap canonicalisation: reference base-type matrix (issue #467)
+
+Same disposable reference server and workspace as 869. One row per base type,
+all matched against ordinary files; `.m5` is a symbolic link. Commands:
+
+$ p4 typemap -i <<EOF
+TypeMap:
+	text //depot/....m1
+	unicode //depot/....m2
+	utf8 //depot/....m3
+	utf16 //depot/....m4
+	symlink //depot/....m5
+	binary //depot/....m6
+	apple //depot/....m7
+	resource //depot/....m8
+EOF
+Typemap saved.
+$ p4 add base.m1 base.m2 base.m3 base.m4 base.m5 base.m6 base.m7 base.m8
+$ p4 opened base.m1 ... base.m8
+//depot/base.m1#1 - add default change (text+C)
+//depot/base.m2#1 - add default change (unicode+C)
+//depot/base.m3#1 - add default change (utf8+C)
+//depot/base.m4#1 - add default change (utf16+C)
+//depot/base.m5#1 - add default change (symlink+C)
+//depot/base.m6#1 - add default change (binary)
+//depot/base.m7#1 - add default change (apple)
+//depot/base.m8#1 - add default change (resource)
+
+Observation: the text-storage bases (text, unicode, utf8, utf16 and symlink)
+gain `+C`. The binary-storage bases (binary, apple and resource) do not.

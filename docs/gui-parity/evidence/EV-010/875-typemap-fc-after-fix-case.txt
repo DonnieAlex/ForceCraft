@@ -1,0 +1,35 @@
+Typemap after the fix: ForceCraft bare text and case-sensitive matching (issue #467)
+
+Fresh ForceCraft server built from the issue branch, fresh root and
+disposable admin/workspace, same fixture as 869 and 873. `p4 info` reports
+`Case Handling: sensitive`.
+
+$ p4 info | grep "Case Handling"
+Case Handling: sensitive
+$ p4 typemap -i <<EOF
+TypeMap:
+	text //depot/....txt
+	text+Sw //depot/....aaa
+	binary+l //depot/....BBB
+	unicode //depot/....ccc
+	utf8 //depot/....DDD
+EOF
+Typemap saved.
+$ p4 add fc1.txt fc2.log fc3.AAA fc4.aaa fc5.BBB fc6.bbb fc7.CCC fc8.ccc fc9.DDD fc10.ddd
+$ p4 opened fc1.txt fc2.log fc3.AAA fc4.aaa fc5.BBB fc6.bbb fc7.CCC fc8.ccc fc9.DDD fc10.ddd
+//depot/fc1.txt#1 - add default change (text+C)
+//depot/fc10.ddd#1 - add default change (text)
+//depot/fc2.log#1 - add default change (text)
+//depot/fc3.AAA#1 - add default change (text)
+//depot/fc4.aaa#1 - add default change (text+CSw)
+//depot/fc5.BBB#1 - add default change (binary+l) *exclusive*
+//depot/fc6.bbb#1 - add default change (text)
+//depot/fc7.CCC#1 - add default change (text)
+//depot/fc8.ccc#1 - add default change (unicode+C)
+//depot/fc9.DDD#1 - add default change (utf8+C)
+
+Observation: the bare `text` row now produces `text+C` and the stored row is
+unchanged. Matching is exact-case like the case-sensitive reference:
+`fc4.aaa` matches `....aaa` while `fc3.AAA` does not, and the same split
+holds for `.BBB`/`.bbb`, `.ccc`/`.CCC` and `.DDD`/`.ddd`. The result matches
+869/873 for every corresponding file.
