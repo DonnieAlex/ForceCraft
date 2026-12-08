@@ -45,7 +45,9 @@ later.
 - [ ] The matching Corresponding Source is published at the release version as
       `forcecraft-<version>-source.tar.gz` and the release notes link to it and
       to the released commit. The project is AGPL-3.0-only; see
-      `docs/licensing.md` for the distribution and network-service obligations.
+      `docs/licensing.md` and
+      [`decisions/0004-source-distribution.md`](decisions/0004-source-distribution.md)
+      for the distribution, visibility and network-service obligations.
 - [ ] Third-party dependency licences are compatible with the project licence.
       Run the repeatable audit against the locked graph:
 
@@ -260,21 +262,21 @@ Record the release version, commit, reviewer, date and any accepted exception:
 
 | Field | Value |
 |---|---|
-| Version | |
-| Commit | |
-| Reviewer | |
-| Date | |
-| Accepted exceptions | |
-| Prose check | |
-| Asset review | |
-| Binary scan | |
-| Tarball inspection | |
-| Third-party licence texts | |
-| Source archive | |
-| SBOM | |
-| Checksum (binary and source) | |
-| Signature (optional) | none / `.asc` from fingerprint |
-| Signing key fingerprint | |
+| Version | `0.2.0` |
+| Commit | `2e421b3dace9d8f913f8653da66b3e7ed1eea710` |
+| Reviewer | DonnieAlex (maintainer) |
+| Date | 2026-12-07 |
+| Accepted exceptions | Checksum-only release: no `FORCECRAFT_SIGNING_KEY` is configured, so no `.asc` asset exists. Single reviewer; no independent second reviewer was available. Store+lazy metadata remains opt-in. |
+| Prose check | Pass (`scripts/check-original-prose.sh`) |
+| Asset review | v0.2.0 notes list every asset with size and SHA-256; six assets present |
+| Binary scan | Pass (release workflow binary scan) |
+| Tarball inspection | Pass; 14 entries (`scripts/check-release-tarball.sh`) |
+| Third-party licence texts | 477 registry packages, 246 unique texts, 823,200 bytes; tarball gate passes |
+| Source archive | 1090 entries; `scripts/check-source-archive.sh` passes; SHA-256 `b7937ceaafd8f7d2d1b06326f296b4e160599db964f041eb63bf630accbca2e3` |
+| SBOM | CycloneDX 1.5, 369,839 bytes |
+| Checksum (binary and source) | Binary `6bb465735f5158368c9a30f20c0de8799d5210dac1752220522cbc1824e3bdd5`; source `b7937ceaafd8f7d2d1b06326f296b4e160599db964f041eb63bf630accbca2e3` |
+| Signature (optional) | None: checksum-only release |
+| Signing key fingerprint | Not applicable: no release key is configured |
 
 ## 9. Where the policy lives
 

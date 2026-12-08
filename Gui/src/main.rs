@@ -2148,6 +2148,9 @@ enum Job {
     Clients,
     /// One `user-client -o <name>` per workspace, to read its stored Host.
     ClientHost,
+    /// One `user-fixes -c <change>` per visible change so the optional Jobs
+    /// column shows the real fix records instead of a guess.
+    ChangeJobs,
     /// `user-client -d <name>` from the Workspaces context menu.
     DeleteClient,
     Streams,
@@ -2217,6 +2220,12 @@ enum Job {
 /// Number of entries in `MainTab::ALL_TABS`. Every fixed-size per-view array
 /// uses this constant so adding a view cannot leave a stale `10` behind.
 const MAIN_TAB_COUNT: usize = 15;
+
+/// Upper bound on the per-change metadata reads triggered by the optional
+/// Submitted jobs/stream columns. The submitted listing can be large; older
+/// rows keep the explicit "—" instead of delaying the view with hundreds of
+/// `user-fixes`/`user-client` round trips.
+const CHANGE_META_SCAN_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MainTab {
@@ -2446,12 +2455,15 @@ impl MainTab {
                 Column::new("change", "Change", 100.0),
                 Column::new("user", "User", 100.0),
                 Column::flex("description", "Description", 1559.0),
-                // TODO(P0-14): pending rows come from the `opened` file list,
-                // which has no changelist description/user/date/client/
-                // stream/shelved/job metadata. Files is available from the
-                // grouped rows; the missing columns wait for a change-spec
-                // fetch instead of being filled with placeholders.
+                // The `opened` file list carries no changelist metadata, so the
+                // value cells stay blank rather than guessed. The optional
+                // columns are off by default because extra columns should not
+                // reflow an existing layout.
                 Column::new("files", "Files", 60.0),
+                Column::optional("client", "Client", 100.0),
+                Column::optional("stream", "Stream", 120.0),
+                Column::optional("jobs", "Jobs", 140.0),
+                Column::optional("shelved", "Shelved", 90.0),
             ],
             MainTab::History => vec![
                 Column::new("change", "Change", 90.0),
@@ -2467,9 +2479,11 @@ impl MainTab {
                 Column::new("owner", "Owner", 221.0),
                 Column::flex("host", "Host", 1009.0),
                 Column::new("root", "Root", 180.0),
-                // TODO(P0-14): `user-clients` returns only name/date/root/title;
-                // Stream and Options need a client-spec fetch and are not
-                // guessed from the current workspace.
+                // `user-clients` reports name/date/root/title only. Stream and
+                // Options come from the existing `user-client -o` spec reply,
+                // so the columns are optional and fill only after that reply.
+                Column::optional("stream", "Stream", 160.0),
+                Column::optional("options", "Options", 240.0),
             ],
             MainTab::Submitted => vec![
                 Column::new("change", "Change", 100.0),
@@ -2477,10 +2491,17 @@ impl MainTab {
                 Column::new("submitted_by", "Submitted By", 100.0),
                 Column::flex("description", "Description", 1445.0),
                 Column::new("client", "Client", 100.0),
-                // TODO(P0-14): the `changes` reply carries no stream/spec or
-                // per-change file/job data, so those columns are not added
-                // until the server reply is extended. Values are never
-                // synthesized.
+                // `user-changes` has no stream or job field; both are read
+                // from existing per-record replies. Submitted changes cannot
+                // be shelves, so that column is explicitly unavailable.
+                Column::optional("stream", "Stream", 120.0),
+                Column::optional("jobs", "Jobs", 140.0),
+                Column::unavailable(
+                    "shelved",
+                    "Shelved",
+                    90.0,
+                    "Submitted changes are not shelves; the changes reply carries no shelf state for them.",
+                ),
             ],
             MainTab::Streams => vec![
                 Column::new("stream", "Stream", 203.0),
@@ -2601,6 +2622,10 @@ struct Column {
     width: f32,
     flexible: bool,
     default_visible: bool,
+    /// Set when the view's replies cannot carry this field at all. The column
+    /// stays in the schema so a saved layout remains valid, but it cannot be
+    /// enabled and the chooser shows the reason.
+    unavailable: Option<&'static str>,
 }
 
 /// One persisted column preference. The order of these entries is the user's
@@ -2680,6 +2705,7 @@ impl Column {
             width,
             flexible: false,
             default_visible: true,
+            unavailable: None,
         }
     }
 
@@ -2690,7 +2716,38 @@ impl Column {
             width,
             flexible: true,
             default_visible: true,
+            unavailable: None,
         }
+    }
+
+    /// An extra column that is off by default, so an existing layout does not
+    /// change when a new reply-backed field becomes available.
+    const fn optional(id: &'static str, title: &'static str, width: f32) -> Self {
+        Self {
+            id,
+            title,
+            width,
+            flexible: false,
+            default_visible: false,
+            unavailable: None,
+        }
+    }
+
+    /// An optional column that is recorded in the schema but can never show a
+    /// value because the reply for this view does not carry the field.
+    const fn unavailable(id: &'static str, title: &'static str, width: f32, reason: &'static str) -> Self {
+        Self {
+            id,
+            title,
+            width,
+            flexible: false,
+            default_visible: false,
+            unavailable: Some(reason),
+        }
+    }
+
+    fn is_available(self) -> bool {
+        self.unavailable.is_none()
     }
 }
 
@@ -5595,6 +5652,21 @@ struct WorkspaceEntry {
     owner: String,
     host: String,
     root: String,
+    /// Stored `Stream` field from the client spec. Empty for a classic
+    /// workspace; only meaningful once `client_specs` has the reply.
+    stream: String,
+    /// Stored `Options` field from the client spec.
+    options: String,
+}
+
+/// Fields copied from one `user-client -o` reply. The map that holds these is
+/// the "loaded" marker: an absent entry means the spec has not been read yet,
+/// which is shown as an explicit placeholder instead of an empty value.
+#[derive(Clone, Default)]
+struct ClientSpecInfo {
+    host: String,
+    stream: String,
+    options: String,
 }
 
 /// One line of a client view. The depot side is stored without the leading
@@ -10712,7 +10784,7 @@ fn default_column_state(columns: &[Column]) -> Vec<ColumnState> {
         .map(|column| ColumnState {
             id: column.id.to_string(),
             width: column.width,
-            visible: column.default_visible,
+            visible: column.default_visible && column.is_available(),
         })
         .collect()
 }
@@ -10776,7 +10848,7 @@ fn reconcile_column_state(
             state.push(ColumnState {
                 id: column.id.to_string(),
                 width,
-                visible: entry.visible,
+                visible: entry.visible && column.is_available(),
             });
         }
     }
@@ -10787,7 +10859,7 @@ fn reconcile_column_state(
         state.push(ColumnState {
             id: column.id.to_string(),
             width: column.width,
-            visible: column.default_visible,
+            visible: column.default_visible && column.is_available(),
         });
     }
     if !state.is_empty() && !state.iter().any(|entry| entry.visible) {
@@ -17931,6 +18003,19 @@ struct App {
     changes: Vec<ChangeEntry>,
     workspaces: Vec<WorkspaceEntry>,
     streams: Vec<StreamEntry>,
+    /// `user-client -o` replies keyed by workspace name, used by the optional
+    /// Stream/Options columns. Presence marks a completed read.
+    client_specs: BTreeMap<String, ClientSpecInfo>,
+    /// Workspace names already requested, so a refresh does not repeat reads.
+    client_specs_requested: BTreeSet<String>,
+    /// Jobs fixed by change, read from `user-fixes -c`. Presence with an empty
+    /// vector means "read and no jobs"; absence means "not read".
+    change_jobs: BTreeMap<u32, Vec<String>>,
+    /// Change numbers already requested, including ones whose reply was empty.
+    change_jobs_requested: BTreeSet<u32>,
+    /// True after the shelf listing completed, so a pending row can say "no"
+    /// only when the shelf reply was actually read.
+    shelves_loaded: bool,
 
     selected_row: [Option<usize>; MAIN_TAB_COUNT],
     selected_rows: [BTreeSet<usize>; MAIN_TAB_COUNT],
@@ -20120,6 +20205,11 @@ impl App {
             changes: Vec::new(),
             workspaces: Vec::new(),
             streams: Vec::new(),
+            client_specs: BTreeMap::new(),
+            client_specs_requested: BTreeSet::new(),
+            change_jobs: BTreeMap::new(),
+            change_jobs_requested: BTreeSet::new(),
+            shelves_loaded: false,
             selected_row: [None; MAIN_TAB_COUNT],
             selected_rows: std::array::from_fn(|_| BTreeSet::new()),
             selection_anchor: [None; MAIN_TAB_COUNT],
@@ -24321,6 +24411,7 @@ impl App {
             Job::RevertAll => "Reverting opened files…",
             Job::Clients => "Listing workspaces…",
             Job::ClientHost => "Reading workspace hosts…",
+            Job::ChangeJobs => "Reading changelist jobs…",
             Job::DeleteClient => "Deleting workspace…",
             Job::Streams => "Listing streams…",
             Job::Unloaded => "Listing unloaded objects…",
@@ -24443,6 +24534,9 @@ impl App {
             }
             Job::Clients => {
                 self.workspaces.clear();
+                self.client_specs.clear();
+                self.client_specs_requested.clear();
+                self.workspace_hosts_pending = false;
             }
             Job::Streams => {
                 self.streams.clear();
@@ -24523,7 +24617,10 @@ impl App {
                     editor.messages.clear();
                 }
             }
-            Job::Shelves => self.shelf_scan.clear(),
+            Job::Shelves => {
+                self.shelf_scan.clear();
+                self.shelves_loaded = false;
+            }
             Job::Filelog => {
                 self.revision_graph.loading = true;
                 self.revision_graph.error = None;
@@ -24622,6 +24719,29 @@ impl App {
     /// and `fix` accept a single target, so moving several files needs a
     /// sequence; running it in one worker keeps the busy flag meaningful and
     /// lets the caller refresh once at the end.
+    /// Queue a per-record metadata batch even when called from a finish handler
+    /// (`start_batch` deliberately drops refresh work while `in_finish` to
+    /// avoid duplicate view refreshes). Two optional columns can each need a
+    /// batch, so the second one has to survive the first one's busy state.
+    fn start_or_queue_batch(&mut self, job: Job, func: &str, arg_sets: Vec<Vec<String>>) {
+        if arg_sets.is_empty() {
+            return;
+        }
+        if self.busy.is_some() {
+            self.enqueue_command(QueuedCommand {
+                job,
+                func: func.to_string(),
+                args: Vec::new(),
+                input_spec: None,
+                client: None,
+                cwd: None,
+                batch: Some(arg_sets),
+            });
+            return;
+        }
+        self.start_batch(job, func, arg_sets);
+    }
+
     fn start_batch(&mut self, job: Job, func: &str, arg_sets: Vec<Vec<String>>) {
         if arg_sets.is_empty() {
             self.status = "No files selected".to_string();
@@ -25789,11 +25909,23 @@ impl App {
                             }
                         }
                         Some(Job::Fixes) => {
-                            if let Some(job) = parse_fixed_job(&text) {
+                            if let Some((job, change)) = parse_fixed_change(&text) {
+                                let jobs = self.change_jobs.entry(change).or_default();
+                                if !jobs.contains(&job) {
+                                    jobs.push(job.clone());
+                                }
                                 if let Some(editor) = self.pending_editor.as_mut() {
                                     if !editor.jobs.contains(&job) {
                                         editor.jobs.push(job);
                                     }
+                                }
+                            }
+                        }
+                        Some(Job::ChangeJobs) => {
+                            if let Some((job, change)) = parse_fixed_change(&text) {
+                                let jobs = self.change_jobs.entry(change).or_default();
+                                if !jobs.contains(&job) {
+                                    jobs.push(job);
                                 }
                             }
                         }
@@ -25871,9 +26003,14 @@ impl App {
                                 if entry.owner.is_empty() {
                                     entry.owner = self.user.clone();
                                 }
-                                // `user-clients` does not carry Host; leave it
-                                // empty and read the spec (ClientHost) instead
-                                // of showing the viewing machine's name.
+                                // `user-clients` does not carry Host, Stream or
+                                // Options; read the spec instead and keep any
+                                // values already cached by an earlier read.
+                                if let Some(info) = self.client_specs.get(&entry.name) {
+                                    entry.host = info.host.clone();
+                                    entry.stream = info.stream.clone();
+                                    entry.options = info.options.clone();
+                                }
                                 self.workspaces.push(entry);
                             }
                         }
@@ -26029,13 +26166,21 @@ impl App {
                         let text = String::from_utf8_lossy(&data).into_owned();
                         let spec = parse_client_spec(&text);
                         if !spec.client.is_empty() {
+                            let info = ClientSpecInfo {
+                                host: spec.host.clone(),
+                                stream: spec.stream.clone(),
+                                options: spec.options.clone(),
+                            };
                             if let Some(entry) = self
                                 .workspaces
                                 .iter_mut()
                                 .find(|workspace| workspace.name == spec.client)
                             {
-                                entry.host = spec.host;
+                                entry.host = info.host.clone();
+                                entry.stream = info.stream.clone();
+                                entry.options = info.options.clone();
                             }
+                            self.client_specs.insert(spec.client, info);
                         }
                     } else if self.busy == Some(Job::GetClientSpec) {
                         let text = String::from_utf8_lossy(&data).into_owned();
@@ -26641,6 +26786,7 @@ impl App {
             }
             if job == Job::Changes && !error {
                 self.restore_submitted_reselection();
+                self.start_optional_column_metadata(MainTab::Submitted);
             }
             if job == Job::PendingChanges && !error {
                 // Leave an unresolved reselect for the shelf fetch: a
@@ -26655,11 +26801,13 @@ impl App {
                 if self.busy.is_none() {
                     self.start(Job::Shelves, "user-changes", self.shelf_change_args());
                 }
+                self.start_optional_column_metadata(MainTab::Pending);
             }
             if job == Job::Shelves {
                 if !error {
                     let seen = std::mem::take(&mut self.shelf_scan);
                     self.shelves.retain(|number, _| seen.contains(number));
+                    self.shelves_loaded = true;
                     self.restore_pending_reselection(true);
                 }
                 if self.refresh_workspace_after_shelf && self.busy.is_none() {
@@ -26671,6 +26819,7 @@ impl App {
                     };
                     self.start(Job::Files, "user-files", vec![files_query_pattern(&address)]);
                 }
+                self.start_optional_column_metadata(MainTab::Pending);
             }
             if matches!(
                 job,
@@ -32527,18 +32676,28 @@ impl App {
         rows
     }
 
-    /// Read each workspace spec once to fill the Host column. `user-clients`
-    /// has no host field, and the host belongs to the machine that created the
-    /// workspace, not to the machine viewing the list.
+    /// Read each workspace spec once to fill Host, Stream and Options.
+    /// `user-clients` has no host field, and those values belong to the stored
+    /// workspace spec rather than to the machine viewing the list. An entry in
+    /// `client_specs` marks a completed reply, so an empty Stream (a classic
+    /// workspace) is not fetched on every refresh.
     fn start_workspace_hosts(&mut self) {
-        let arg_sets: Vec<Vec<String>> = self
+        let names: Vec<String> = self
             .workspaces
             .iter()
-            .filter(|workspace| workspace.host.trim().is_empty())
-            .map(|workspace| vec!["-o".to_string(), workspace.name.clone()])
+            .map(|workspace| workspace.name.clone())
+            .filter(|name| !self.client_specs.contains_key(name))
+            .filter(|name| !self.client_specs_requested.contains(name))
+            .collect();
+        for name in &names {
+            self.client_specs_requested.insert(name.clone());
+        }
+        let arg_sets: Vec<Vec<String>> = names
+            .into_iter()
+            .map(|name| vec!["-o".to_string(), name])
             .collect();
         if !arg_sets.is_empty() {
-            self.start_batch(Job::ClientHost, "user-client", arg_sets);
+            self.start_or_queue_batch(Job::ClientHost, "user-client", arg_sets);
         }
     }
 
@@ -44986,6 +45145,7 @@ impl App {
                     .position(|column| entry.id == column.id)
                     .map(|position| (position, columns[position]))
             })
+            .filter(|(_, column)| column.is_available())
             .collect()
     }
 
@@ -44995,6 +45155,120 @@ impl App {
             columns,
             tab == MainTab::History && self.history_is_file(),
         )
+    }
+
+    fn optional_column_visible(&self, tab: MainTab, id: &str) -> bool {
+        let history_file = tab == MainTab::History && self.history_is_file();
+        self.column_state_for(tab, history_file)
+            .iter()
+            .any(|entry| entry.id == id && entry.visible)
+    }
+
+    /// Fill the optional columns from the replies that actually carry them.
+    /// The list commands deliberately omit these fields, so the values are
+    /// read per record with the existing spec/fixes commands. A change or
+    /// workspace already requested is skipped; a missing reply stays an
+    /// explicit "—" in the row rather than a fabricated value.
+    fn start_optional_column_metadata(&mut self, tab: MainTab) {
+        if !self.connected {
+            return;
+        }
+        match tab {
+            MainTab::Pending => {
+                if self.optional_column_visible(tab, "jobs") {
+                    let numbers: Vec<u32> = self
+                        .pending_change_numbers()
+                        .into_iter()
+                        .filter(|number| *number > 0)
+                        .collect();
+                    self.start_change_job_scan(&numbers);
+                }
+                if self.optional_column_visible(tab, "stream") {
+                    let clients: Vec<String> = self
+                        .pending_change_meta_clients()
+                        .into_iter()
+                        .collect();
+                    self.start_change_spec_scan(&clients);
+                }
+            }
+            MainTab::Submitted => {
+                let numbers: Vec<u32> = self
+                    .changes
+                    .iter()
+                    .take(CHANGE_META_SCAN_LIMIT)
+                    .map(|change| change.number)
+                    .filter(|number| *number > 0)
+                    .collect();
+                if self.optional_column_visible(tab, "jobs") {
+                    self.start_change_job_scan(&numbers);
+                }
+                if self.optional_column_visible(tab, "stream") {
+                    let clients: Vec<String> = self
+                        .changes
+                        .iter()
+                        .take(CHANGE_META_SCAN_LIMIT)
+                        .map(|change| change.client.clone())
+                        .collect();
+                    self.start_change_spec_scan(&clients);
+                }
+            }
+            MainTab::Workspaces => {
+                if self.optional_column_visible(tab, "stream")
+                    || self.optional_column_visible(tab, "options")
+                {
+                    self.start_workspace_hosts();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pending_change_meta_clients(&self) -> BTreeSet<String> {
+        let mut clients = BTreeSet::new();
+        if !self.client.trim().is_empty() {
+            clients.insert(self.client.trim().to_string());
+        }
+        for change in &self.pending_changes {
+            if !change.client.trim().is_empty() {
+                clients.insert(change.client.trim().to_string());
+            }
+        }
+        for shelf in self.shelves.values() {
+            if !shelf.client.trim().is_empty() {
+                clients.insert(shelf.client.trim().to_string());
+            }
+        }
+        clients
+    }
+
+    fn start_change_job_scan(&mut self, numbers: &[u32]) {
+        let mut arg_sets = Vec::new();
+        for number in numbers {
+            if *number == 0 || !self.change_jobs_requested.insert(*number) {
+                continue;
+            }
+            arg_sets.push(vec!["-c".to_string(), number.to_string()]);
+        }
+        if !arg_sets.is_empty() {
+            self.start_or_queue_batch(Job::ChangeJobs, "user-fixes", arg_sets);
+        }
+    }
+
+    fn start_change_spec_scan(&mut self, clients: &[String]) {
+        let mut arg_sets = Vec::new();
+        for client in clients {
+            let client = client.trim();
+            if client.is_empty()
+                || self.client_specs.contains_key(client)
+                || !self.client_specs_requested.insert(client.to_string())
+            {
+                continue;
+            }
+            arg_sets.push(vec!["-o".to_string(), client.to_string()]);
+        }
+        if !arg_sets.is_empty() {
+            self.start_or_queue_batch(Job::ClientHost, "user-client", arg_sets);
+        }
     }
 
     fn column_widths(
@@ -45373,6 +45647,8 @@ impl App {
                 self.changes
                     .iter()
                     .map(|change| {
+                        let stream = self.client_stream(&change.client);
+                        let jobs = self.change_jobs(change.number).map(|jobs| jobs.join(", "));
                         TableRow::new(
                             cells_for(
                                 &columns,
@@ -45385,6 +45661,11 @@ impl App {
                                     ("submitted_by", cell(&change.user)),
                                     ("client", cell(&change.client)),
                                     ("description", cell(&change.description)),
+                                    (
+                                        "stream",
+                                        stream.map(cell).unwrap_or_else(|| cell("—")),
+                                    ),
+                                    ("jobs", jobs.map(cell).unwrap_or_else(|| cell("—"))),
                                 ],
                             ),
                             Some("changeset"),
@@ -45398,6 +45679,7 @@ impl App {
                 self.workspaces
                     .iter()
                     .map(|workspace| {
+                        let spec = self.client_specs.get(&workspace.name);
                         TableRow::new(
                             cells_for(
                                 &columns,
@@ -45424,6 +45706,16 @@ impl App {
                                         },
                                     ),
                                     ("root", cell(&workspace.root)),
+                                    (
+                                        "stream",
+                                        spec.map(|spec| cell(&spec.stream))
+                                            .unwrap_or_else(|| cell("—")),
+                                    ),
+                                    (
+                                        "options",
+                                        spec.map(|spec| cell(&spec.options))
+                                            .unwrap_or_else(|| cell("—")),
+                                    ),
                                 ],
                             ),
                             Some("workspaces"),
@@ -45752,7 +46044,10 @@ impl App {
             } else {
                 change.to_string()
             };
-            let (user, description, _, _) = self.pending_change_meta(change);
+            let (user, description, _, client) = self.pending_change_meta(change);
+            let stream = self.client_stream(&client);
+            let jobs = self.change_jobs(change).map(|jobs| jobs.join(", "));
+            let shelved = self.pending_shelved(change);
             let top = TableRow::new(
                 cells_for(
                     &columns,
@@ -45764,6 +46059,16 @@ impl App {
                         ("user", cell(user)),
                         ("description", cell(description)),
                         ("files", cell(files.len().to_string())),
+                        ("client", cell(&client)),
+                        (
+                            "stream",
+                            stream.map(cell).unwrap_or_else(|| cell("—")),
+                        ),
+                        ("jobs", jobs.map(cell).unwrap_or_else(|| cell("—"))),
+                        (
+                            "shelved",
+                            shelved.map(cell).unwrap_or_else(|| cell("—")),
+                        ),
                     ],
                 ),
                 Some("change"),
@@ -46154,6 +46459,50 @@ impl App {
             String::new(),
             self.client.clone(),
         )
+    }
+
+    /// Stream for a change/workspace, as read from the existing
+    /// `user-client -o` reply. `None` means that spec has not been read yet.
+    fn client_stream(&self, client: &str) -> Option<String> {
+        let client = client.trim();
+        if client.is_empty() {
+            return None;
+        }
+        self.client_specs
+            .get(client)
+            .map(|info| info.stream.clone())
+    }
+
+    /// Jobs for a change, as read from the existing `user-fixes -c` reply.
+    /// `None` means not read; `Some(empty)` means read with no job fixes.
+    fn change_jobs(&self, change: u32) -> Option<&[String]> {
+        if change == 0 {
+            return Some(&[]);
+        }
+        self.change_jobs
+            .get(&change)
+            .map(|jobs| jobs.as_slice())
+            .or_else(|| {
+                self.change_jobs_requested
+                    .contains(&change)
+                    .then_some(&[][..])
+            })
+    }
+
+    /// Shelf state for a pending change. Only a completed `changes -s shelved`
+    /// reply may answer "no"; before that the cell is explicitly unknown.
+    fn pending_shelved(&self, change: u32) -> Option<String> {
+        if !self.shelves_loaded {
+            return None;
+        }
+        if change == 0 {
+            return Some("no".to_string());
+        }
+        Some(match self.shelves.get(&change) {
+            Some(shelf) if shelf.files.is_empty() => "yes".to_string(),
+            Some(shelf) => format!("{} file(s)", shelf.files.len()),
+            None => "no".to_string(),
+        })
     }
 
     fn demo_files(&self) -> Vec<TableRow> {
@@ -55513,22 +55862,25 @@ impl App {
                         let state_len = state.len();
                         for position in 0..state_len {
                             let entry = &mut state[position];
-                            let column_title = columns
-                                .iter()
-                                .find(|column| entry.id == column.id)
+                            let column = columns.iter().find(|column| entry.id == column.id);
+                            let column_title = column
                                 .map(|column| column.title)
                                 .unwrap_or(entry.id.as_str());
+                            let unavailable = column.and_then(|column| column.unavailable);
                             ui.horizontal(|ui| {
-                                let can_toggle =
-                                    !(entry.visible && visible_count <= 1);
+                                let can_toggle = unavailable.is_none()
+                                    && !(entry.visible && visible_count <= 1);
                                 let mut visible = entry.visible;
-                                if ui
-                                    .add_enabled(
-                                        can_toggle,
-                                        egui::Checkbox::new(&mut visible, column_title),
-                                    )
-                                    .changed()
-                                {
+                                let checkbox = ui.add_enabled(
+                                    can_toggle,
+                                    egui::Checkbox::new(&mut visible, column_title),
+                                );
+                                let checkbox = if let Some(reason) = unavailable {
+                                    checkbox.on_disabled_hover_text(reason)
+                                } else {
+                                    checkbox
+                                };
+                                if checkbox.changed() {
                                     entry.visible = visible;
                                     changed = true;
                                 }
@@ -55552,6 +55904,14 @@ impl App {
                                 {
                                     moved = Some((entry.id.clone(), 1));
                                 }
+                                if let Some(reason) = unavailable {
+                                    ui.label(
+                                        RichText::new("unavailable")
+                                            .small()
+                                            .color(theme_text_dim()),
+                                    )
+                                    .on_hover_text(reason);
+                                }
                             });
                         }
                     });
@@ -55562,6 +55922,14 @@ impl App {
                     }
                     ui.label("Order and visibility are saved automatically.");
                 });
+                ui.label(
+                    RichText::new(
+                        "Optional columns fill from existing per-record replies; — means \
+                         that reply has not provided the field.",
+                    )
+                    .small()
+                    .color(theme_text_dim()),
+                );
             });
         if reset {
             state = default_column_state(&columns);
@@ -55581,6 +55949,9 @@ impl App {
         if changed {
             *self.column_state_for_mut(chooser.tab, chooser.history_file) = state;
             self.mark_ui_dirty();
+            // Enabling an optional column may need its per-record reply. The
+            // worker queue serializes the reads behind any running command.
+            self.start_optional_column_metadata(chooser.tab);
         }
         if !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.column_chooser = None;
@@ -76894,6 +77265,244 @@ mod column_state_tests {
 }
 
 #[cfg(test)]
+mod optional_column_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    fn set_column(app: &mut App, tab: MainTab, id: &str, visible: bool, width: f32) {
+        let entry = app.column_state[tab.index()]
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .unwrap_or_else(|| panic!("{tab:?} column {id}"));
+        entry.visible = visible;
+        entry.width = width;
+    }
+
+    fn column_visible(app: &App, tab: MainTab, id: &str) -> bool {
+        app.visible_columns(tab, &tab.columns())
+            .iter()
+            .any(|(_, column)| column.id == id)
+    }
+
+    fn row_value(app: &App, tab: MainTab, row: usize, id: &str) -> String {
+        let rows = app.table_rows(tab);
+        let column = tab
+            .columns()
+            .iter()
+            .position(|column| column.id == id)
+            .unwrap_or_else(|| panic!("{tab:?} column {id}"));
+        rows[row].cells[column].text.clone()
+    }
+
+    fn row_for_change(app: &App, change: u32) -> usize {
+        app.table_rows(MainTab::Pending)
+            .iter()
+            .position(|row| row.change == Some(change))
+            .unwrap_or_else(|| panic!("pending row for change {change}"))
+    }
+
+    fn change_entry(number: u32, client: &str) -> ChangeEntry {
+        ChangeEntry {
+            number,
+            date: String::new(),
+            user: "alice".to_string(),
+            client: client.to_string(),
+            description: "work".to_string(),
+        }
+    }
+
+    #[test]
+    fn optional_columns_default_off_and_can_be_enabled_and_disabled() {
+        let (mut app, _settings) = test_app("optional-toggle");
+        let tab = MainTab::Pending;
+        let columns = tab.columns();
+        let defaults = default_column_state(&columns);
+        for id in ["client", "stream", "jobs", "shelved"] {
+            let entry = defaults.iter().find(|entry| entry.id == id).expect(id);
+            assert!(!entry.visible, "{id} is optional and starts hidden");
+            assert!(!column_visible(&app, tab, id));
+        }
+
+        set_column(&mut app, tab, "client", true, 140.0);
+        set_column(&mut app, tab, "stream", true, 180.0);
+        assert!(column_visible(&app, tab, "client"));
+        assert!(column_visible(&app, tab, "stream"));
+        assert!(!column_visible(&app, tab, "jobs"));
+
+        set_column(&mut app, tab, "client", false, 140.0);
+        assert!(!column_visible(&app, tab, "client"));
+        assert!(column_visible(&app, tab, "stream"), "other columns stay on");
+    }
+
+    #[test]
+    fn optional_visibility_order_and_width_survive_a_relaunch_and_reset_hides_them() {
+        let (mut app, _settings) = test_app("optional-persist");
+        let tab = MainTab::Pending;
+        let columns = tab.columns();
+        let stream_index = app.column_state[tab.index()]
+            .iter()
+            .position(|entry| entry.id == "stream")
+            .expect("stream");
+        let mut stream = app.column_state[tab.index()].remove(stream_index);
+        stream.visible = true;
+        stream.width = 222.5;
+        app.column_state[tab.index()].insert(0, stream);
+        set_column(&mut app, tab, "client", true, 141.0);
+        app.persist_ui_state();
+
+        let reloaded = App::new(egui::Context::default(), None);
+        let state = &reloaded.column_state[tab.index()];
+        assert_eq!(state[0].id, "stream", "the moved order is restored");
+        assert!(state[0].visible);
+        assert!((state[0].width - 222.5).abs() < 0.01);
+        let client = state.iter().find(|entry| entry.id == "client").unwrap();
+        assert!(client.visible);
+        assert!((client.width - 141.0).abs() < 0.01);
+
+        let reset = default_column_state(&columns);
+        assert!(!reset.iter().find(|entry| entry.id == "stream").unwrap().visible);
+        assert!(!reset.iter().find(|entry| entry.id == "client").unwrap().visible);
+        assert_eq!(reset.len(), columns.len(), "reset keeps every schema column");
+    }
+
+    #[test]
+    fn saved_layout_before_the_change_and_unknown_entries_keep_the_view() {
+        let tab = MainTab::Pending;
+        let columns = tab.columns();
+        let previous = parse_column_state("change:100:1;user:100:1;description:1559:1;files:60:1")
+            .expect("old layout");
+        let state = reconcile_column_state(&columns, Some(previous));
+        assert_eq!(state.len(), columns.len(), "the view is not dropped");
+        assert_eq!(state[0].id, "change");
+        for id in ["client", "stream", "jobs", "shelved"] {
+            let entry = state.iter().find(|entry| entry.id == id).expect(id);
+            assert!(!entry.visible, "{id} is appended hidden");
+        }
+
+        let mixed = parse_column_state(
+            "client:180:1;removed_column:90:1;stream:not-a-width;jobs:120:2;:120:1",
+        )
+        .expect("mixed layout");
+        let state = reconcile_column_state(&columns, Some(mixed));
+        assert_eq!(state.len(), columns.len());
+        assert!(!state.iter().any(|entry| entry.id == "removed_column"));
+        let client = state.iter().find(|entry| entry.id == "client").unwrap();
+        assert!(client.visible);
+        assert!((client.width - 180.0).abs() < 0.01);
+        let jobs = state.iter().find(|entry| entry.id == "jobs").unwrap();
+        assert!(!jobs.visible, "a saved zero keeps the optional column hidden");
+    }
+
+    #[test]
+    fn unavailable_column_is_reported_and_cannot_be_reenabled() {
+        let (mut app, _settings) = test_app("optional-unavailable");
+        let tab = MainTab::Submitted;
+        let columns = tab.columns();
+        let shelved = columns
+            .iter()
+            .find(|column| column.id == "shelved")
+            .expect("shelved schema entry");
+        assert!(shelved.unavailable.is_some());
+        assert!(!column_visible(&app, tab, "shelved"));
+
+        // A stale saved layout that had the column visible is reconciled to
+        // hidden instead of drawing a fabricated value.
+        let state = reconcile_column_state(
+            &columns,
+            Some(parse_column_state("shelved:90:1").expect("saved")),
+        );
+        assert!(!state.iter().find(|entry| entry.id == "shelved").unwrap().visible);
+        set_column(&mut app, tab, "shelved", true, 90.0);
+        assert!(
+            !column_visible(&app, tab, "shelved"),
+            "the render path also refuses an unavailable column"
+        );
+    }
+
+    #[test]
+    fn missing_metadata_shows_a_placeholder_and_a_real_reply_fills_the_cell() {
+        let (mut app, _settings) = test_app("optional-values");
+        app.connected = true;
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.changes = vec![change_entry(7, "bob-ws")];
+
+        assert_eq!(row_value(&app, MainTab::Submitted, 0, "stream"), "—");
+        assert_eq!(row_value(&app, MainTab::Submitted, 0, "jobs"), "—");
+
+        app.client_specs.insert(
+            "bob-ws".to_string(),
+            ClientSpecInfo {
+                host: "host".to_string(),
+                stream: "//streams/dev".to_string(),
+                options: "unlocked".to_string(),
+            },
+        );
+        app.change_jobs.insert(7, vec!["JOB-1".to_string(), "JOB-2".to_string()]);
+        assert_eq!(row_value(&app, MainTab::Submitted, 0, "stream"), "//streams/dev");
+        assert_eq!(row_value(&app, MainTab::Submitted, 0, "jobs"), "JOB-1, JOB-2");
+
+        // A read with no jobs is a real empty value, not an unknown one.
+        app.change_jobs.remove(&7);
+        app.change_jobs_requested.insert(7);
+        assert_eq!(row_value(&app, MainTab::Submitted, 0, "jobs"), "");
+    }
+
+    #[test]
+    fn workspace_and_pending_placeholders_follow_the_loaded_replies() {
+        let (mut app, _settings) = test_app("optional-workspace");
+        app.connected = true;
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.workspaces = vec![WorkspaceEntry {
+            name: "ws".to_string(),
+            owner: "alice".to_string(),
+            host: "host".to_string(),
+            root: "/ws".to_string(),
+            ..Default::default()
+        }];
+        assert_eq!(row_value(&app, MainTab::Workspaces, 0, "stream"), "—");
+        assert_eq!(row_value(&app, MainTab::Workspaces, 0, "options"), "—");
+        app.client_specs.insert(
+            "ws".to_string(),
+            ClientSpecInfo {
+                host: "host".to_string(),
+                stream: "//streams/dev".to_string(),
+                options: "unlocked noallwrite".to_string(),
+            },
+        );
+        assert_eq!(row_value(&app, MainTab::Workspaces, 0, "stream"), "//streams/dev");
+        assert_eq!(
+            row_value(&app, MainTab::Workspaces, 0, "options"),
+            "unlocked noallwrite"
+        );
+
+        app.pending_changes = vec![change_entry(4, "ws")];
+        let change = row_for_change(&app, 4);
+        assert_eq!(row_value(&app, MainTab::Pending, change, "shelved"), "—");
+        app.shelves_loaded = true;
+        assert_eq!(row_value(&app, MainTab::Pending, change, "shelved"), "no");
+        app.shelves.insert(
+            4,
+            ShelfInfo {
+                change: 4,
+                files: vec!["//depot/a.txt".to_string()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            row_value(&app, MainTab::Pending, change, "shelved"),
+            "1 file(s)"
+        );
+    }
+}
+
+#[cfg(test)]
 mod export_table_tests {
     use super::*;
 
@@ -82322,6 +82931,7 @@ mod selection_keyboard_tests {
             owner: "alice".to_string(),
             host: "host".to_string(),
             root: format!("/ws/{name}"),
+            ..Default::default()
         }
     }
 

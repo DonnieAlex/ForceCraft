@@ -1,0 +1,45 @@
+Optional per-view columns — summary and residuals (issue #465)
+2026-12-08
+
+Verified at code commit 87c8454 merged with origin/master a7bea52 (merge
+edca666), GUI debug binary SHA-256 45c3d10c45b6201cdadce141557ee175778b6874e8941a77c358bf718ffff46a.
+
+What changed
+------------
+
+- Pending adds Client, Stream, Jobs and Shelved optional columns.
+- Submitted adds Stream and Jobs; its Shelved entry is deliberately
+  unavailable with a stated reason because submitted changes are not shelves
+  and the reply carries no shelf state for them.
+- Workspaces adds Stream and Options.
+- Optional columns start hidden, are included in reset/default state, persist
+  order/width/visibility through the existing `ui.view.<view>.columns` value,
+  and are reconciled against old or damaged layouts without dropping the view.
+- Values come from replies that already exist: the changes line for Client,
+  `user-client -o` for Stream/Options, `user-fixes -c` for Jobs and
+  `changes -s shelved` for Pending Shelved. Missing metadata is `—`; a read
+  empty field is blank.
+
+Tests
+-----
+
+Six new optional_column_tests exercise default/reset, enable/disable,
+relaunch persistence, unknown and pre-change layouts, an unavailable column,
+and the placeholder-to-real-value transition. Full GUI suite: 357 passed.
+Focused optional-column run: 6 passed. `cargo check -p forcecraft-gui` clean.
+Transcripts are 850-852.
+
+Residual
+--------
+
+- Submitted rows beyond the 200 newest are not scanned for Jobs/Stream; they
+  keep the `—` placeholder. The newest rows are the useful set in this run.
+- `user-client -o` is one read per distinct client/workspace; the cache is
+  invalidated by a Workspaces refresh. No server-side batching command exists
+  for those fields.
+- Pending Jobs cannot be fetched for the default changelist (change 0); it is
+  shown as a real empty value.
+- Shelf file counts appear only when this process learned the shelf's files.
+  An older shelf that `changes -s shelved` identifies but does not enumerate
+  shows `yes`, not a guessed count.
+- Only Linux X11 was exercised. The server and wire replies were not modified.

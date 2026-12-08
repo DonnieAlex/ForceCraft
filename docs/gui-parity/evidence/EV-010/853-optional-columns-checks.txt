@@ -1,0 +1,10 @@
+Optional per-view columns — checks (issue #465)
+Run 2026-12-08 in worktree /home/alessio/OpenCodeProjects/p4d/fc-wt-465
+
+$ ./scripts/check-original-prose.sh
+original-prose: ok
+
+$ scripts/check-evidence-index.sh
+evidence-index: ok: 858 numbered files, contiguous 1..858, all indexed
+
+$ git diff --check
