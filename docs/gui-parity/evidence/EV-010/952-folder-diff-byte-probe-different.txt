@@ -1,0 +1,27 @@
+Different payload probe (P2-3, issue #469)
+Date: 2026-12-08
+
+Case
+----
+The two roots report the same revision number and action for a relative path,
+but the revisions hold different content.
+
+Result
+------
+`folder_probe_relation(Some(b"left"), Some(b"right"), false)` returns
+`FolderDiffEquality::BytesDiffer`. `apply_folder_probe` moves the row from
+Identical to Changed, and the label becomes "Changed (bytes differ)". Counts are
+recomputed from the rows, so the Identical count falls and the Changed count
+rises before the filter buttons are drawn.
+
+No false identical row
+----------------------
+A same-revision pair is never left as Identical after a completed probe reports
+different payloads. If the probe cannot complete, the row stays Identical but is
+labelled revision only; a difference is only claimed from a completed
+comparison.
+
+Test
+----
+`folder_diff_tests::same_revision_text_pair_is_reclassified_when_the_probe_differs`
+asserts the class change and the count move.

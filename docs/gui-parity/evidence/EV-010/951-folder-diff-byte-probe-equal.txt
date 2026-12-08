@@ -1,0 +1,26 @@
+Equal payload probe (P2-3, issue #469)
+Date: 2026-12-08
+
+Case
+----
+Two different roots contain a same-named text file at the same revision number
+and action. The folder listing cannot distinguish equal content from equal
+numbers, so the probe reads both revisions.
+
+Result
+------
+`folder_probe_relation(Some(b"same text"), Some(b"same text"), false)` returns
+`FolderDiffEquality::BytesEqual`. The row stays Identical and its label becomes
+"Identical (content verified)". The notice reports that all queued
+same-revision pairs matched their printed payloads.
+
+Empty payloads
+--------------
+`folder_probe_relation(Some(b""), Some(b""), false)` also returns content
+verified. Two empty revisions are equal; an unavailable read is handled
+separately and does not share this path.
+
+Test
+----
+`folder_diff_tests::byte_probe_distinguishes_equal_and_different_payloads`
+and `folder_diff_tests::equal_probe_keeps_a_same_revision_text_row_identical`.

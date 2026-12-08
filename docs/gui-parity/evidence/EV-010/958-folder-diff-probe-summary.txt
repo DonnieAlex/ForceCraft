@@ -1,0 +1,39 @@
+Folder diff probe summary (P2-3, issue #469)
+Date: 2026-12-08
+Branch: issue/469-cross-root-equality
+
+Delivered
+---------
+- Cross-root same-revision pairs are followed by a bounded `user-print -q`
+  payload probe: up to 32 pairs, 1 MiB per side.
+- A completed equal comparison labels the row "Identical (content verified)".
+- A completed different comparison moves the row to Changed.
+- Unavailable, oversized and unqueued rows keep Identical but say "revision
+  only"; the notice never claims content equality for them.
+- Same-path, same-revision rows are immutable content identity.
+- Existing filters, selection, the 2,000-entry listing cap, label filtering and
+  the folder `#revision` refusal are unchanged.
+
+Tests
+-----
+Sixteen `folder_diff_tests`; full GUI suite 382 passed; check clean; prose
+check clean; diff check clean.
+
+Files
+-----
+`Gui/src/main.rs`, `docs/gui-parity/P2.md`, `docs/gui-parity/README.md` and
+records 949-958 in this directory.
+
+Protocol limit
+--------------
+`user-print` has no content digest and no raw-text mode. Text revisions are
+compared in the server's printed UTF-8 form; binary revisions use the raw
+payload. The cap leaves later pairs as revision identity only.
+
+Residual
+--------
+- No live screenshot of the probe progress in this run.
+- Only the first 32 same-revision cross-root pairs and the first 1 MiB of each
+  side are proven.
+- Records 939-948 belong to #477; the contiguous evidence-index check waits for
+  that merge.
