@@ -1,0 +1,22 @@
+Issue #507: checks at the delivered head
+
+Commands
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft
+  ./scripts/check-original-prose.sh
+  git diff --check
+
+Results
+- Server binary suite: 384 passed, 0 failed.
+- Client unit target: 108 passed, 0 failed.
+- fcc binary target: 25 passed, 0 failed.
+- Server check: clean.
+- Original-prose check: ok.
+- Diff whitespace check: no output.
+
+The server count includes six new filetype unit tests and five new integration
+fixtures (keywords, mode bits, auto add, reconcile add and retention).

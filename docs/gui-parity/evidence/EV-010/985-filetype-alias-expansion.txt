@@ -1,0 +1,33 @@
+Issue #507: historical type aliases
+
+Aliases are accepted anywhere a type is supplied and are stored expanded:
+  xtext     -> text+x
+  ktext     -> text+k
+  kxtext    -> text+kx
+  ctext     -> text+C
+  cxtext    -> text+Cx
+  ltext     -> text+F
+  xltext    -> text+Fx
+  xbinary   -> binary+x
+  ubinary   -> binary+F
+  uxbinary  -> binary+Fx
+  tempobj   -> binary+FSw
+  ctempobj  -> binary+Sw
+  xtempobj  -> binary+FSwx
+  uresource -> resource+F
+  xunicode  -> unicode+x
+  xutf16    -> utf16+x
+  xutf16be  -> utf16be+x
+  xutf16le  -> utf16le+x
+  xutf32    -> utf32+x
+  xutf32be  -> utf32be+x
+  xutf32le  -> utf32le+x
+
+Rules
+- An alias may carry explicit modifiers: kxtext+w becomes text+kxw.
+- The type string stored in the open record, head record and files output is the
+  expanded form, not the alias.
+- Typemap rows are validated after alias expansion, so an alias row is accepted
+  and the effective type keeps the #467 storage canonicalisation.
+- A leading "+modifier" type remains partial for reopen and move and merges
+  with the current base.

@@ -329,6 +329,8 @@ pub type MfaPromptHook = std::sync::Arc<dyn Fn(&str) -> Result<String, String> +
 struct Download {
     path: String,
     perms: String,
+    /// Preserved modification time for `+m` downloads.
+    mtime: Option<i64>,
     data: Vec<u8>,
     diff_flags: Option<String>,
     file: Option<fs::File>,
@@ -981,7 +983,17 @@ impl<'a> Session<'a> {
         }
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
         let path = msg.get_str("path").unwrap_or("").to_string();
-        let perms = msg.get_str("perms").unwrap_or("ro").to_string();
+        let file_type = msg.get_str("fileType").unwrap_or("").to_string();
+        let perms = if file_type.is_empty() {
+            msg.get_str("perms").unwrap_or("ro").to_string()
+        } else {
+            perms_for_type(&file_type).to_string()
+        };
+        let mtime = if type_preserves_modtime(&file_type) {
+            msg.get_str("mtime").and_then(|value| value.parse::<i64>().ok())
+        } else {
+            None
+        };
         let print_open = msg.get_str("print") == Some("1");
         // A print body may target a file the user named on the command line,
         // which is not necessarily inside the workspace. Only accept the exact
@@ -1071,6 +1083,7 @@ impl<'a> Session<'a> {
             Download {
                 path,
                 perms,
+                mtime,
                 data: Vec::new(),
                 diff_flags: None,
                 file,
@@ -1263,6 +1276,9 @@ impl<'a> Session<'a> {
                 match written {
                     Ok(()) => {
                         set_perms(&target, &dl.perms);
+                        if let Some(mtime) = dl.mtime {
+                            set_mtime(&target, mtime);
+                        }
                         let bytes = dl.bytes.max(dl.data.len() as u64);
                         self.received += bytes;
                         self.transferred.push(dl.path.clone());
@@ -1357,12 +1373,18 @@ impl<'a> Session<'a> {
                 .put("confirm", confirm.as_str())
                 .put("func", confirm.as_str());
         } else {
-            let meta = self.safe_workspace_path(&path).and_then(|safe| fs::metadata(safe).ok());
+            let safe = self.safe_workspace_path(&path);
+            let detected = safe
+                .as_deref()
+                .map(detect_local_filetype)
+                .unwrap_or_else(|| "text".to_string());
+            let meta = safe.and_then(|safe| fs::metadata(safe).ok());
             let status = if meta.is_some() { "exists" } else { "missing" };
             let size = meta.map(|m| m.len()).unwrap_or(0);
             reply
                 .put("path", path.as_str())
                 .put("type", msg.get_str("type").unwrap_or("text"))
+                .put("fileType", detected)
                 .put("fileSize", size.to_string())
                 .put("status", status)
                 .put("func2", msg.get_str("func2").unwrap_or(""))
@@ -1493,6 +1515,16 @@ impl<'a> Session<'a> {
             .put("confirm", confirm.as_str())
             .put("decline", msg.get_str("decline").unwrap_or("lbr-ForsakeFile"))
             .put("func", confirm.as_str());
+        if let Some(secs) = fs::metadata(&safe_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as i64)
+        {
+            // The server keeps this only for a `+m` head, where it restores the
+            // submitted timestamp on the next sync.
+            done.put("modTime", secs.to_string());
+        }
         self.send(&done)?;
         self.uploaded.push(path);
         self.uploaded_bytes += size;
@@ -1598,6 +1630,7 @@ impl<'a> Session<'a> {
             Download {
                 path,
                 perms: "ro".to_string(),
+                mtime: None,
                 data: Vec::new(),
                 diff_flags: Some(msg.get_str("diffFlags").unwrap_or("").to_string()),
                 file: None,
@@ -1703,6 +1736,10 @@ impl<'a> Session<'a> {
         let mut reply = Message::new();
         for (i, file) in files.iter().enumerate() {
             reply.put(format!("file{i}"), file.as_str());
+            reply.put(
+                format!("type{i}"),
+                detect_local_filetype(Path::new(file)).as_str(),
+            );
         }
         reply
             .put("dir", dir.as_str())
@@ -1774,13 +1811,107 @@ fn set_perms(path: &Path, perms: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if perms == "rw" { 0o644 } else { 0o444 };
+        let mode = match perms {
+            "rw" => 0o644,
+            "rwx" => 0o755,
+            "rox" => 0o555,
+            _ => 0o444,
+        };
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
     }
     #[cfg(not(unix))]
     {
         let _ = (path, perms);
     }
+}
+
+/// Modifier string of a canonical type; aliases are already expanded by the
+/// server before a download advertises its type.
+fn type_modifiers(kind: &str) -> &str {
+    kind.split_once('+').map(|(_, modifiers)| modifiers).unwrap_or("")
+}
+
+/// Workspace permissions implied by `+w` and `+x`.
+fn perms_for_type(kind: &str) -> &'static str {
+    let modifiers = type_modifiers(kind);
+    match (modifiers.contains('w'), modifiers.contains('x')) {
+        (true, true) => "rwx",
+        (false, true) => "rox",
+        (true, false) => "rw",
+        (false, false) => "ro",
+    }
+}
+
+fn type_preserves_modtime(kind: &str) -> bool {
+    type_modifiers(kind).contains('m')
+}
+
+/// Set a file's modification time. Best-effort: a failure to restore `+m`
+/// must not fail the transfer that already wrote and verified the bytes.
+fn set_mtime(path: &Path, secs: i64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(raw) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        let times = [
+            libc::timespec {
+                tv_sec: secs as libc::time_t,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: secs as libc::time_t,
+                tv_nsec: 0,
+            },
+        ];
+        // SAFETY: `raw` is a valid NUL-terminated path and `times` points to
+        // two initialized timespecs for the duration of the call.
+        unsafe {
+            libc::utimensat(libc::AT_FDCWD, raw.as_ptr(), times.as_ptr(), 0);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, secs);
+    }
+}
+
+/// Determine the file type to propose for an untyped add or reconcile entry.
+/// The first 1 KiB is inspected: a NUL or invalid UTF-8 marks binary storage,
+/// and the Unix execute bit adds `+x`. The result is deterministic for the
+/// same file bytes and mode.
+fn detect_local_filetype(path: &Path) -> String {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return "text".to_string(),
+    };
+    if meta.file_type().is_symlink() {
+        return "symlink".to_string();
+    }
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return "text".to_string(),
+    };
+    let mut prefix = [0u8; 1024];
+    let mut read = 0usize;
+    while read < prefix.len() {
+        match std::io::Read::read(&mut file, &mut prefix[read..]) {
+            Ok(0) | Err(_) => break,
+            Ok(filled) => read += filled,
+        }
+    }
+    let sample = &prefix[..read];
+    let binary = sample.contains(&0) || std::str::from_utf8(sample).is_err();
+    let mut kind = if binary { "binary" } else { "text" }.to_string();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            kind.push_str("+x");
+        }
+    }
+    kind
 }
 
 /// Find an opening `%'` that begins a quoted literal block. A `%'` that is
@@ -4737,5 +4868,141 @@ mod tests {
             ui.lines
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn detected_type_marks_binary_bytes_and_the_execute_bit() {
+        let dir = temp_dir("filetype-detect");
+        let text = dir.join("notes.txt");
+        fs::write(&text, b"plain text\n").unwrap();
+        assert_eq!(detect_local_filetype(&text), "text");
+
+        let binary = dir.join("pixel.bin");
+        fs::write(&binary, b"\x00\x01\x02").unwrap();
+        assert_eq!(detect_local_filetype(&binary), "binary");
+
+        let invalid = dir.join("latin1.txt");
+        fs::write(&invalid, b"caf\xe9\n").unwrap();
+        assert_eq!(detect_local_filetype(&invalid), "binary");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("run.sh");
+            fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(detect_local_filetype(&script), "text+x");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_permissions_carry_write_and_execute_modifiers() {
+        assert_eq!(perms_for_type("text"), "ro");
+        assert_eq!(perms_for_type("text+w"), "rw");
+        assert_eq!(perms_for_type("text+x"), "rox");
+        assert_eq!(perms_for_type("text+wx"), "rwx");
+        assert!(type_preserves_modtime("text+mk"));
+        assert!(!type_preserves_modtime("text+k"));
+
+        let dir = temp_dir("filetype-perms");
+        let file = dir.join("mode.txt");
+        fs::write(&file, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            set_perms(&file, "rox");
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o555
+            );
+            set_perms(&file, "rwx");
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            set_perms(&file, "rw");
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserved_modtime_round_trips_through_the_download_path() {
+        let dir = temp_dir("filetype-mtime");
+        let file = dir.join("stamp.txt");
+        fs::write(&file, b"x").unwrap();
+        let stamp = 1_600_000_000i64;
+        set_mtime(&file, stamp);
+        let actual = fs::metadata(&file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(actual, stamp);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_applies_type_mode_bits_and_preserved_modtime() {
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("sync-type-mods").canonicalize().unwrap();
+        let target = dir.join("script.sh");
+        let data = b"#!/bin/sh\necho hi\n".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+        let stamp = 1_600_000_000i64;
+        let target_server = target.clone();
+        let digest_server = digest.clone();
+        let data_server = data.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, false);
+            let mut open = open_file_message(&target_server, size, &digest_server, false);
+            open.put("fileType", "text+wxm")
+                .put("mtime", stamp.to_string());
+            send_message(&mut stream, &open);
+            send_message(&mut stream, &write_file_message(&data_server));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        let mut ui = SilentUi;
+        let session = Session::open(&cfg, &mut ui).unwrap();
+        let outcome = session
+            .run("user-sync", &[String::from("//depot/script.sh")])
+            .unwrap();
+        assert!(!outcome.error);
+        server.join().unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), data);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let actual = fs::metadata(&target)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(actual, stamp);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
