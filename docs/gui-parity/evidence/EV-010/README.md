@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-07): 848 numbered records, contiguous 1–848, and every
+Index status (2026-12-08): 858 numbered records, contiguous 1–858, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
@@ -13,7 +13,9 @@ the cancel build record 767 and the live/test records 768–777; issue #451 adds
 the lazy small-body record 778; issue #459 adds the launch-path records
 779–798; issue #452 adds the wildcard listing records 799–808; issue #453 adds
 the streaming read-memory records 809–818; issue #455 adds the global-shelf
-records 819–828; issue #454 adds the first-write records 829–838. Issue #164
+records 819–828; issue #454 adds the first-write records 829–838; issue #457
+adds the Get Revision records 839–848; issue #465 adds the optional-column
+records 849–858. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2378,3 +2380,35 @@ directory expansion applies to every matched file. The standalone dialog
 requires an explicit suffix. No live GUI frame was captured; its action,
 parser and finish status are unit-tested and the protocol path is live-verified
 from the CLI.
+
+## Optional per-view columns (issue #465, 2026-12-08)
+
+Pending and Submitted can now show the reply-backed Client, Stream, Jobs and
+Shelved fields, and Workspaces can show Stream and Options. The list replies
+still omit most of these fields, so the values are read with the existing
+`user-client -o`, `user-fixes -c` and `changes -s shelved` commands. Optional
+columns start hidden, persist order/width/visibility with the existing column
+state, and are reconciled into old or damaged layouts. A field whose reply has
+not arrived shows `—`; a read empty field stays blank. Submitted Shelved is
+disabled with a stated reason because submitted changes are not shelves.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`849-optional-columns-design.txt`](849-optional-columns-design.txt) | #465 | Column/data-source matrix, absence rules, source map, persistence compatibility, test list and concurrency note. |
+| [`850-optional-columns-focused-tests.txt`](850-optional-columns-focused-tests.txt) | #465 | Focused `optional_column` transcript: 6 passed. |
+| [`851-optional-columns-gui-suite.txt`](851-optional-columns-gui-suite.txt) | #465 | Full `cargo test -p forcecraft-gui`: 357 passed. |
+| [`852-optional-columns-check-and-build.txt`](852-optional-columns-check-and-build.txt) | #465 | `cargo check`, debug build and GUI/server/fcc SHA-256 values. |
+| [`853-optional-columns-checks.txt`](853-optional-columns-checks.txt) | #465 | Original-prose check, evidence-index check and `git diff --check` transcript. |
+| [`854-optional-columns-live-seed.txt`](854-optional-columns-live-seed.txt) | #465 | Disposable server, two workspaces, pending/shelved/submitted seed and server read-back. |
+| [`855-optional-columns-live-pending.txt`](855-optional-columns-live-pending.txt) | #465 | Pending frame values: Client, real empty Stream, JOB-001 and Shelved yes; placeholder transition. |
+| [`856-optional-columns-live-submitted-workspaces.txt`](856-optional-columns-live-submitted-workspaces.txt) | #465 | Submitted Client/Stream/Jobs values and Workspaces Stream/Options values. |
+| [`857-optional-columns-pending.png`](857-optional-columns-pending.png) | #465 | Live Pending Changelists frame with Change/User/Description/Files/Client/Stream/Jobs/Shelved. |
+| [`858-optional-columns-summary.txt`](858-optional-columns-summary.txt) | #465 | Change summary, test counts, verified behavior and residuals. |
+
+Support frames: [`optional-columns-submitted.png`](optional-columns-submitted.png)
+and [`optional-columns-workspaces.png`](optional-columns-workspaces.png).
+
+Residual: Submitted Jobs/Stream reads cover the 200 newest rows; older rows
+keep `—`. Shelf file counts appear only when the process learned the files;
+an older shelf shows `yes` instead of a guessed count. Only Linux X11 was
+exercised, and the server/wire replies were not changed.

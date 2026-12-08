@@ -1,0 +1,14 @@
+Optional per-view columns — check, build and binary identity (issue #465)
+Run 2026-12-08 in worktree /home/alessio/OpenCodeProjects/p4d/fc-wt-465
+Base before code commit: d552dcb; code commit: 87c8454; merge: edca666 (origin/master a7bea52)
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo check -p forcecraft-gui
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.08s
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo build -p forcecraft-gui
+Finished dev profile ...
+
+Binary SHA-256:
+45c3d10c45b6201cdadce141557ee175778b6874e8941a77c358bf718ffff46a  /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/forcecraft-gui
+a44a6c559a1f80598e1fe8ee6ade35c908a4fe3e6b10bf2e9247f221761b2c15  /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/forcecraft
+50acfffdf1f1815f0fc1a98e6a09b17bcb8a32afa1c2445911dc0c79561970e8  /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/fcc

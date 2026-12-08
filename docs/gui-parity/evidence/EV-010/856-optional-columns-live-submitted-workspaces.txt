@@ -1,0 +1,43 @@
+Optional per-view columns — live Submitted and Workspaces observations (#465)
+2026-12-08, support frames optional-columns-submitted.png and
+optional-columns-workspaces.png
+
+Submitted
+---------
+
+The Submitted Changelists view was opened with Client, Stream and Jobs visible;
+the Shelved schema entry was saved hidden because this view cannot support it.
+
+| Change | Client | Stream | Jobs |
+|---|---|---|---|
+| 7 | accept-ws | empty | JOB-001 |
+| 5 | accept-ws | empty | empty |
+| 4 | accept-ws | empty | empty |
+| 3 | accept-ws | empty | empty |
+| 2 | accept-ws | empty | empty |
+| 1 | accept-ws | empty | empty |
+
+- Client comes from the `user-changes` line. Stream is the real empty field of
+  the classic accept-ws spec; no Stream value was synthesized for the other
+  changes.
+- Jobs for change 7 is JOB-001 from `user-fixes -c 7`; the remaining rows were
+  read as empty replies and are blank, not `—`.
+- The `shelved` schema entry is present in the chooser as disabled with the
+  reason recorded in 849. It was not drawn.
+
+Workspaces
+----------
+
+The Workspaces view was opened with Workspace, Stream, Options, Date accessed,
+Owner, Host and Root, in that persisted order.
+
+| Workspace | Stream | Options |
+|---|---|---|
+| accept-ws | empty | noallwrite noclobber nocompress unlocked nomodtime normdir noaltsync |
+| stream-ws | //streams/dev | noallwrite noclobber nocompress unlocked nomodtime normdir noaltsync |
+
+- `user-clients` carries no Stream or Options field. Both cells appear only
+  after the existing `user-client -o <name>` reply for each workspace.
+- stream-ws shows its stored Stream `//streams/dev`; accept-ws shows the real
+  empty Stream field of a classic workspace.
+- Options is the stored spec text, not the GUI process defaults.

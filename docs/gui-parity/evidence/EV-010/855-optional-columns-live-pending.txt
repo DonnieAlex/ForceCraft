@@ -1,0 +1,32 @@
+Optional per-view columns — live Pending observation (issue #465)
+2026-12-08, frame 857-optional-columns-pending.png
+
+The Pending Changelists view was opened with the persisted layout from 854:
+Change, User, Description, Files, Client, Stream, Jobs, Shelved.
+
+Observed frame
+--------------
+
+| Row | Client | Stream | Jobs | Shelved |
+|---|---|---|---|---|
+| default | accept-ws | empty | empty | no |
+| 6 | accept-ws | empty | JOB-001 | yes |
+
+- The `default` row is populated from the connected client, not the tree's
+  synthetic demo user. Its Client cell is `accept-ws`.
+- Change 6 is the shelf-only changelist from 854. `changes -s pending` returns
+  no row for it, so Change 6 comes from the `changes -s shelved` reply. The
+  Jobs cell is JOB-001 from `user-fixes -c 6`; the Shelved cell is `yes`
+  because the shelf listing completed and change 6 is present.
+- Stream is a real empty value: accept-ws is a classic workspace and its
+  `user-client -o` reply has no Stream field. It is not the `—` placeholder.
+- The filter still reports `2 matches` and both rows are drawn.
+
+Placeholder transition
+----------------------
+
+An earlier capture in the same run finished before the queued
+`user-client -o accept-ws` reply. Stream, Jobs and Shelved showed `—` while
+only the list/shelf data was present. After the queued metadata batch finished,
+the same cells showed the values above: the placeholder is an explicit
+"not read yet" state and is replaced by real data, never by a guess.
