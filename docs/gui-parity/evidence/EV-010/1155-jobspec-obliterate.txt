@@ -30,4 +30,4 @@ Audit lines for the template save and the refused purge:
 {"args":"ws1 elsewhere","client":"alessio.donazza_almalinux-pc_O3DEMayaTools_5883","func":"user-renameclient","ip":"127.0.0.1","result":"no-state-change","time":1796770353,"user":"bob"}
 {"args":"-i","client":"ws1","func":"user-jobspec","ip":"127.0.0.1","result":"no-state-change","time":1796770357,"user":"alice"}
 {"args":"","client":"ws1","func":"dm-UpdateJobTemplate","ip":"127.0.0.1","result":"state-changed","time":1796770357,"user":"alice"}
-{"args":"-y //depot/x","client":"ws1","func":"obliterate","ip":"127.0.0.1","result":"no-state-change","time":1796770357,"user":"alice"}
+{"args":"-y //depot/x","client":"ws1","func":"user-obliterate","ip":"127.0.0.1","result":"no-state-change","time":1796770357,"user":"alice"}

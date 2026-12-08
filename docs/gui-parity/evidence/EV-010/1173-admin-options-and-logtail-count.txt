@@ -1,0 +1,15 @@
+administrative commands reject undocumented options and bad -n values
+
+Problem: renameclient, renameuser, cachepurge, ping, diskspace, logappend and
+logtail ignored unknown leading options. `logtail -n` parsed failures as the
+default and clamped the rest, despite documenting 1-200 lines.
+
+Fix: each command parses its documented options. Unknown options, stray
+arguments and a missing or out-of-range `-n` value return a precise usage line
+with no state change. `logappend` treats only leading options as options so its
+free-text message may still contain dashes.
+
+Tests: `administrative_commands_reject_undocumented_options_and_arguments`
+covers every command and several stray arguments;
+`logtail_rejects_non_numeric_and_out_of_range_line_counts` covers `abc`, `0`
+and `-5` plus a valid one-line tail.

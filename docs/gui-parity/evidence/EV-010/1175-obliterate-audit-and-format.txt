@@ -1,0 +1,12 @@
+obliterate audit name and duplicated format arguments
+
+Problem: the manual refusal record used `obliterate` instead of the wire
+command name `user-obliterate`. The diskspace and storage reports carried an
+empty trailing format argument and duplicated the bounded blob walk.
+
+Fix: the refusal is audited as `user-obliterate`. A `blob_usage_line` helper
+replaces the duplicated block and the stray empty arguments are gone.
+
+Test: `obliterate_refusal_audits_the_wire_command_name` configures an audit log
+and asserts the single manual record uses `user-obliterate`. Existing diagnostic
+tests continue to cover the report shapes.
