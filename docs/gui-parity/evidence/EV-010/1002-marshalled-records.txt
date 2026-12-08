@@ -1,0 +1,32 @@
+Issue #508 — -G marshalled records
+
+The encoder writes Python marshal version 2 dictionaries with string keys and
+string values. Python 3 reads the records with marshal.load in a loop. The
+implementation supports record-producing commands and refuses raw-content
+commands before connecting.
+
+$ fcc -G files //depot/... > files.gm
+$ python3 - <<'PY'
+import marshal
+with open('files.gm','rb') as f:
+    while True:
+        try:
+            print(marshal.load(f))
+        except EOFError:
+            break
+PY
+{'recordType': 'message', 'serverCode': '352327915', 'depotFile': '//depot/a.txt', 'depotRev': '#1', 'action': 'add', 'change': 'change 1', 'type': 'text', 'message': '//depot/a.txt#1 - add change 1 (text)'}
+{'recordType': 'message', 'serverCode': '352327915', 'depotFile': '//depot/b.txt', 'depotRev': '#1', 'action': 'add', 'change': 'change 1', 'type': 'text', 'message': '//depot/b.txt#1 - add change 1 (text)'}
+
+A raw-content command is refused with a marshalled error record instead of a
+dictionary that drops or mangles the payload:
+
+$ fcc -G print //depot/a.txt >out 2>err; echo $?
+1
+$ python3 -c "import marshal; print(marshal.load(open('err','rb')))"
+{'recordType': 'error', 'severity': 'error', 'error': "-G is not supported for 'print'; supported commands are the record-producing commands such as files, fstat, changes, opened, clients and specs"}
+
+Unit and golden coverage:
+- output::marshalled_records_match_pythons_version_two_layout
+- marshalled_files_match_the_python_compatibility_golden (files.gm.bin)
+- conflicting_or_incomplete_output_options_are_rejected (-G print)

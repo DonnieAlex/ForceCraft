@@ -2,6 +2,7 @@
 //! exchange. A session is opened per command, matching the server's model.
 
 use crate::net::{self, CancelToken, Conn, ProxyConfig, ServerAddr, TicketStore, TrustStore};
+use crate::output::{self, OutputOptions, Record};
 use crate::protocol::{decode, encode, Message};
 use crate::ui::Ui;
 use std::collections::{HashMap, VecDeque};
@@ -399,6 +400,9 @@ pub struct Session<'a> {
     print_sink: Option<fs::File>,
     /// Optional front-end prompt for the MFA challenge.
     mfa_prompt: Option<MfaPromptHook>,
+    /// Machine-readable and global output controls. The default is the
+    /// original human renderer, so existing front ends keep their bytes.
+    output: OutputOptions,
 }
 
 
@@ -493,7 +497,16 @@ impl<'a> Session<'a> {
             download_resume,
             print_sink: None,
             mfa_prompt: None,
+            output: OutputOptions::default(),
         })
+    }
+
+    /// Select a machine-readable or tagged representation for this session.
+    /// A builder keeps the default human path unchanged for the GUI and for
+    /// every caller that does not opt in.
+    pub fn with_output(mut self, output: OutputOptions) -> Self {
+        self.output = output;
+        self
     }
 
     /// Install a front-end prompt for the `dm-Mfa` challenge. This is a
@@ -518,6 +531,28 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Send one already-built record to the selected machine format. Data
+    /// records go to stdout; error and warning records go to stderr so each
+    /// stream remains independently parsable.
+    fn write_record(&mut self, record: Record, error: bool) {
+        let bytes = output::render(self.output.format, &record);
+        if error {
+            self.ui.error_text(&bytes);
+        } else {
+            self.ui.text(&bytes);
+        }
+    }
+
+    /// A local diagnostic line. In machine formats it becomes an error record
+    /// instead of mixing plain text into the record stream.
+    fn report(&mut self, text: &str, error: bool) {
+        if error && self.output.is_machine() {
+            self.write_record(Record::error(text), true);
+        } else {
+            self.ui.line(text, error);
+        }
+    }
+
     /// Route raw output to the `print -o` file when one is open, otherwise to
     /// the front-end sink. Print bodies are streamed, so this stays bounded.
     fn emit_output(&mut self, data: &[u8]) {
@@ -526,10 +561,19 @@ impl<'a> Session<'a> {
             Some(Err(error)) => {
                 self.print_sink = None;
                 self.error = true;
-                self.ui
-                    .line(&format!("fcc: write print output: {error}"), true);
+                let message = format!("fcc: write print output: {error}");
+                self.report(&message, true);
+            }
+            None if self.output.is_machine() => {
+                self.write_record(Record::data(data), false);
             }
             None => self.ui.text(data),
+        }
+    }
+
+    fn progress(&mut self, text: &str) {
+        if self.output.progress {
+            self.ui.debug(&format!("progress: {text}"));
         }
     }
 
@@ -603,13 +647,11 @@ impl<'a> Session<'a> {
                     }
                     Err(error) => {
                         self.error = true;
-                        self.ui.line(
-                            &format!(
-                                "fcc: cannot write print output {}: {error}",
-                                path.display()
-                            ),
-                            true,
+                        let message = format!(
+                            "fcc: cannot write print output {}: {error}",
+                            path.display()
                         );
+                        self.report(&message, true);
                     }
                 }
             }
@@ -781,10 +823,53 @@ impl<'a> Session<'a> {
         };
         let prefix = "... ".repeat(indent);
         let line = format!("{prefix}{}", render(fmt, msg));
-        self.ui.line(&line, warning_or_error);
+        if self.output.is_machine() {
+            let mut record = Record::new();
+            if code.starts_with('8') {
+                record.push("recordType", "error");
+                record.push("severity", "error");
+                record.push("error", line.clone());
+            } else if code.starts_with('5') {
+                record.push("recordType", "warning");
+                record.push("severity", "warning");
+                record.push("warning", line.clone());
+            } else {
+                record.push("recordType", "message");
+            }
+            record.push("serverCode", code);
+            for (key, value) in &msg.fields {
+                if key.is_empty() || matches!(key.as_slice(), b"func" | b"code0" | b"fmt0") {
+                    continue;
+                }
+                let key = String::from_utf8_lossy(key).into_owned();
+                let value = String::from_utf8_lossy(value).into_owned();
+                record.push(key, value);
+            }
+            if !warning_or_error {
+                record.push("message", line);
+            }
+            self.write_record(record, warning_or_error);
+        } else if code.starts_with('5') {
+            self.ui.warning(&line);
+        } else {
+            self.ui.line(&line, warning_or_error);
+        }
     }
 
     fn show_fstat(&mut self, msg: &Message) {
+        if self.output.is_machine() {
+            let mut record = Record::new().field("recordType", "fstat");
+            for (key, value) in &msg.fields {
+                if key.is_empty() || key == b"func" {
+                    continue;
+                }
+                let key = String::from_utf8_lossy(key).into_owned();
+                let value = String::from_utf8_lossy(value).into_owned();
+                record.push(key, value);
+            }
+            self.write_record(record, false);
+            return;
+        }
         for (key, value) in &msg.fields {
             if key.is_empty() || key == b"func" {
                 continue;
@@ -887,13 +972,11 @@ impl<'a> Session<'a> {
             Some(ticket) => ticket_response(ticket, &challenge),
             None => {
                 self.error = true;
-                self.ui.line(
-                    &format!(
-                        "fcc: no ticket for {}; run `fcc login` (security level requires one)",
-                        self.cfg.user
-                    ),
-                    true,
+                let message = format!(
+                    "fcc: no ticket for {}; run `fcc login` (security level requires one)",
+                    self.cfg.user
                 );
+                self.report(&message, true);
                 String::new()
             }
         };
@@ -924,7 +1007,8 @@ impl<'a> Session<'a> {
                 Ok(spec) => spec,
                 Err(error) => {
                     self.error = true;
-                    self.ui.line(&format!("fcc: {error}"), true);
+                    let message = format!("fcc: {error}");
+                    self.report(&message, true);
                     let mut reply = Message::new();
                     reply.put("func", "dm-AbortCommand");
                     return self.send(&reply);
@@ -1049,10 +1133,8 @@ impl<'a> Session<'a> {
                         Err(error) => {
                             let _ = fs::remove_file(&part);
                             rejected = true;
-                            self.ui.line(
-                                &format!("fcc: cannot prepare download for {path}: {error}"),
-                                true,
-                            );
+                            let message = format!("fcc: cannot prepare download for {path}: {error}");
+                            self.report(&message, true);
                         }
                     }
                 } else {
@@ -1073,11 +1155,13 @@ impl<'a> Session<'a> {
         }
         if rejected {
             self.error = true;
-            self.ui.line(
-                &format!("fcc: refusing unsafe download path '{path}'"),
-                true,
-            );
+            let message = format!("fcc: refusing unsafe download path '{path}'");
+            self.report(&message, true);
         }
+        let progress_path = path.clone();
+        let progress_total = expected_size
+            .map(|value| format!("{value} bytes"))
+            .unwrap_or_else(|| "unknown size".to_string());
         self.downloads.insert(
             handle.clone(),
             Download {
@@ -1099,6 +1183,7 @@ impl<'a> Session<'a> {
                 keep_part: resumable,
             },
         );
+        self.progress(&format!("{progress_path}: downloading ({progress_total})"));
         if negotiate_resume {
             // Always answer a negotiated open, even when the local path was
             // rejected, so the server never waits for a reply that will not
@@ -1138,13 +1223,11 @@ impl<'a> Session<'a> {
             dl.rejected = true;
             dl.keep_part = false;
             self.error = true;
-            self.ui.line(
-                &format!(
-                    "fcc: download resume rejected for {} (server offset {offset}, local {})",
-                    dl.path, dl.bytes
-                ),
-                true,
+            let message = format!(
+                "fcc: download resume rejected for {} (server offset {offset}, local {})",
+                dl.path, dl.bytes
             );
+            self.report(&message, true);
             return Ok(());
         }
         if offset == dl.bytes {
@@ -1176,10 +1259,8 @@ impl<'a> Session<'a> {
                 {
                     dl.rejected = true;
                     self.error = true;
-                    self.ui.line(
-                        &format!("fcc: {} exceeds the advertised size", dl.path),
-                        true,
-                    );
+                    let message = format!("fcc: {} exceeds the advertised size", dl.path);
+                    self.report(&message, true);
                     return;
                 }
                 match file.write_all(data) {
@@ -1192,10 +1273,8 @@ impl<'a> Session<'a> {
                     Err(error) => {
                         dl.rejected = true;
                         self.error = true;
-                        self.ui.line(
-                            &format!("fcc: write {}: {error}", dl.path),
-                            true,
-                        );
+                        let message = format!("fcc: write {}: {error}", dl.path);
+                        self.report(&message, true);
                     }
                 }
             } else {
@@ -1204,9 +1283,19 @@ impl<'a> Session<'a> {
                 if let Err(message) = append_diff_body(&mut dl.data, data, max_diff_buffer()) {
                     dl.rejected = true;
                     self.error = true;
-                    self.ui.line(&message, true);
+                    self.report(&message, true);
                 }
             }
+        }
+        let update = self
+            .downloads
+            .get(handle)
+            .map(|dl| (dl.path.clone(), dl.bytes, dl.expected_size));
+        if let Some((path, bytes, total)) = update {
+            let total = total
+                .map(|value| format!("{value} bytes"))
+                .unwrap_or_else(|| "unknown size".to_string());
+            self.progress(&format!("{path}: {bytes}/{total}"));
         }
     }
 
@@ -1247,15 +1336,13 @@ impl<'a> Session<'a> {
                         let _ = fs::remove_file(temp);
                     }
                     self.error = true;
-                    self.ui.line(
-                        &format!(
-                            "fcc: download verification failed for {} (size {} / {})",
-                            target.display(),
-                            dl.bytes,
-                            dl.expected_size.map(|v| v.to_string()).unwrap_or_else(|| "?".to_string())
-                        ),
-                        true,
+                    let message = format!(
+                        "fcc: download verification failed for {} (size {} / {})",
+                        target.display(),
+                        dl.bytes,
+                        dl.expected_size.map(|v| v.to_string()).unwrap_or_else(|| "?".to_string())
                     );
+                    self.report(&message, true);
                     if ack_resolve {
                         self.ack_resolve(false)?;
                     }
@@ -1283,13 +1370,16 @@ impl<'a> Session<'a> {
                         self.received += bytes;
                         self.transferred.push(dl.path.clone());
                         self.transferred_bytes += bytes;
+                        let message = format!("{}: complete ({bytes} bytes)", dl.path);
+                        self.progress(&message);
                         if ack_resolve {
                             self.ack_resolve(true)?;
                         }
                     }
                     Err(error) => {
                         self.error = true;
-                        self.ui.line(&format!("fcc: {error}"), true);
+                        let message = format!("fcc: {error}");
+                        self.report(&message, true);
                         if ack_resolve {
                             self.ack_resolve(false)?;
                         }
@@ -1297,10 +1387,8 @@ impl<'a> Session<'a> {
                 }
             } else {
                 self.error = true;
-                self.ui.line(
-                    &format!("fcc: refusing unsafe server path '{}'", dl.path),
-                    true,
-                );
+                let message = format!("fcc: refusing unsafe server path '{}'", dl.path);
+                self.report(&message, true);
                 if ack_resolve {
                     self.ack_resolve(false)?;
                 }
@@ -1409,10 +1497,8 @@ impl<'a> Session<'a> {
         let resume_supported = msg.get_str("resumeSupported") == Some("1");
         let Some(safe_path) = self.safe_workspace_path(&path) else {
             self.error = true;
-            self.ui.line(
-                &format!("fcc: refusing path outside the workspace: {path}"),
-                true,
-            );
+            let message = format!("fcc: refusing path outside the workspace: {path}");
+            self.report(&message, true);
             let mut abort = Message::new();
             abort.put("func", "dm-AbortCommand");
             return self.send(&abort);
@@ -1421,6 +1507,7 @@ impl<'a> Session<'a> {
             Ok(value) => value,
             Err(error) => return self.abort_unreadable(&path, &error.to_string()),
         };
+        self.progress(&format!("{path}: uploading ({size} bytes)"));
 
         let mut opened = Message::new();
         opened
@@ -1526,6 +1613,7 @@ impl<'a> Session<'a> {
             done.put("modTime", secs.to_string());
         }
         self.send(&done)?;
+        self.progress(&format!("{path}: uploaded ({size} bytes)"));
         self.uploaded.push(path);
         self.uploaded_bytes += size;
         Ok(())
@@ -1533,8 +1621,8 @@ impl<'a> Session<'a> {
 
     fn abort_unreadable(&mut self, path: &str, error: &str) -> Result<(), String> {
         self.error = true;
-        self.ui
-            .line(&format!("fcc: cannot read {path}: {error}"), true);
+        let message = format!("fcc: cannot read {path}: {error}");
+        self.report(&message, true);
         let mut abort = Message::new();
         abort.put("func", "dm-AbortCommand");
         self.send(&abort)
@@ -1657,7 +1745,7 @@ impl<'a> Session<'a> {
             if let Err(message) = append_diff_body(&mut dl.data, data, max_diff_buffer()) {
                 dl.rejected = true;
                 self.error = true;
-                self.ui.line(&message, true);
+                self.report(&message, true);
             }
         }
     }
@@ -1679,7 +1767,11 @@ impl<'a> Session<'a> {
             // Keep the raw bytes so binary detection is not hidden by a lossy
             // text conversion.
             let rendered = diff_bytes(&dl.data, &local, unified);
-            self.ui.text(rendered.as_bytes());
+            if self.output.is_machine() {
+                self.write_record(Record::data(rendered.as_bytes()), false);
+            } else {
+                self.ui.text(rendered.as_bytes());
+            }
         }
     }
 
@@ -3861,6 +3953,68 @@ mod tests {
             ]
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn progress_goes_to_the_debug_sink_and_not_the_data_sink() {
+        let dir = temp_dir("progress-output").canonicalize().unwrap();
+        let target = dir.join("file.txt");
+        let data = b"progress body\n".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+        let server_target = target.clone();
+        let body = data.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting_for(&mut stream, false, "user-sync");
+            send_message(
+                &mut stream,
+                &open_file_message(&server_target, size, &digest, false),
+            );
+            send_message(&mut stream, &write_file_message(&body));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        let mut ui = RecordingUi {
+            lines: Vec::new(),
+            texts: Vec::new(),
+            debug: Vec::new(),
+        };
+        let outcome = {
+            let session = Session::open(&cfg, &mut ui)
+                .unwrap()
+                .with_output(OutputOptions {
+                    format: crate::output::Format::Human,
+                    message_tags: false,
+                    progress: true,
+                });
+            session
+                .run("user-sync", &[String::from("//depot/file.txt")])
+                .unwrap()
+        };
+        server.join().unwrap();
+        assert!(!outcome.error);
+        assert_eq!(fs::read(&target).unwrap(), data);
+        assert!(ui.texts.is_empty(), "progress must not enter the data sink");
+        assert!(
+            ui.debug
+                .iter()
+                .any(|line| line.starts_with("progress:") && line.contains("downloading")),
+            "{:?}",
+            ui.debug
+        );
+        assert!(
+            ui.debug.iter().any(|line| line.contains("complete")),
+            "{:?}",
+            ui.debug
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn sync_config(port: u16, dir: &Path) -> Config {

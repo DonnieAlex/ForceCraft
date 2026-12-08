@@ -6,6 +6,7 @@
 
 use forcecraft_client::config;
 use forcecraft_client::net::{self, ProxyConfig, ServerAddr, TrustStore};
+use forcecraft_client::output::{self, Format, OutputOptions, Record};
 use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
 use std::io::{Read, Write};
@@ -20,11 +21,34 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct CliUi<O: Write, E: Write> {
     out: O,
     err: E,
+    /// `-s`: prefix line-oriented output with `info`/`error`, and raw text
+    /// lines with `data`.
+    message_tags: bool,
 }
 
 impl<O: Write, E: Write> CliUi<O, E> {
-    fn new(out: O, err: E) -> Self {
-        Self { out, err }
+    fn new(out: O, err: E, message_tags: bool) -> Self {
+        Self {
+            out,
+            err,
+            message_tags,
+        }
+    }
+}
+
+fn write_prefixed_lines(writer: &mut impl Write, tag: &str, text: &str) {
+    for line in text.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(body) => (body, true),
+            None => (line, false),
+        };
+        if body.is_empty() {
+            if newline {
+                let _ = writer.write_all(b"\n");
+            }
+        } else {
+            let _ = write!(writer, "{tag}: {body}\n");
+        }
     }
 }
 
@@ -35,13 +59,39 @@ impl<O: Write, E: Write> Ui for CliUi<O, E> {
         } else {
             &mut self.out
         };
-        let _ = writeln!(writer, "{text}");
+        if self.message_tags && !text.is_empty() {
+            let tag = if error { "error" } else { "info" };
+            let _ = writeln!(writer, "{tag}: {text}");
+        } else {
+            let _ = writeln!(writer, "{text}");
+        }
         let _ = writer.flush();
     }
 
     fn text(&mut self, data: &[u8]) {
+        if self.message_tags {
+            if let Ok(text) = std::str::from_utf8(data) {
+                write_prefixed_lines(&mut self.out, "data", text);
+                let _ = self.out.flush();
+                return;
+            }
+        }
         let _ = self.out.write_all(data);
         let _ = self.out.flush();
+    }
+
+    fn error_text(&mut self, data: &[u8]) {
+        let _ = self.err.write_all(data);
+        let _ = self.err.flush();
+    }
+
+    fn warning(&mut self, text: &str) {
+        if self.message_tags && !text.is_empty() {
+            let _ = writeln!(self.err, "warning: {text}");
+        } else {
+            let _ = writeln!(self.err, "{text}");
+        }
+        let _ = self.err.flush();
     }
 
     fn debug(&mut self, text: &str) {
@@ -87,23 +137,68 @@ fn main() -> ExitCode {
 /// Run one command line, reporting any failure on stderr. Keeping the failure
 /// path here makes stream routing testable without a real terminal.
 fn run_and_report(argv: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    match real_main(argv, out, err) {
+    let parsed = parse_args(argv);
+    let (opts, command, cmd_args) = match parsed {
+        Ok(parts) => parts,
+        Err(error) => {
+            // Parsing may fail before the options are available. Recover the
+            // requested representation from the leading global flags so even
+            // this error is a well-formed machine record.
+            report_error(detect_output_options(argv), err, &error);
+            return 1;
+        }
+    };
+    let output = opts.output;
+    match real_main(opts, command, cmd_args, out, err) {
         Ok(code) => code,
         Err(error) => {
-            let _ = writeln!(err, "fcc: {error}");
-            let _ = err.flush();
+            report_error(output, err, &error);
             1
         }
     }
 }
 
+/// Best-effort output selection used only when argument parsing itself fails.
+fn detect_output_options(argv: &[String]) -> OutputOptions {
+    let mut output = OutputOptions::default();
+    for arg in argv {
+        if arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+        match arg.as_str() {
+            "-Mj" | "--json" => output.format = Format::Json,
+            "-G" | "--marshalled" => output.format = Format::Marshalled,
+            "-z" | "--tagged" | "--tag" => output.format = Format::Tagged,
+            "-s" | "--message-tags" => output.message_tags = true,
+            "-I" | "--progress" => output.progress = true,
+            other if other.starts_with("-M") && other.ends_with('j') => {
+                output.format = Format::Json;
+            }
+            _ => {}
+        }
+    }
+    output
+}
+
+fn report_error(output: OutputOptions, err: &mut impl Write, message: &str) {
+    if output.is_machine() {
+        let record = Record::error(message);
+        let _ = err.write_all(&output::render(output.format, &record));
+    } else if output.message_tags {
+        let _ = writeln!(err, "error: fcc: {message}");
+    } else {
+        let _ = writeln!(err, "fcc: {message}");
+    }
+    let _ = err.flush();
+}
+
 fn real_main(
-    argv: &[String],
+    opts: Options,
+    command: Option<String>,
+    cmd_args: Vec<String>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<u8, String> {
-    let (opts, command, cmd_args) = parse_args(argv)?;
-
     if opts.help {
         // The global help flag stands alone; a following word is a command,
         // not a help topic.
@@ -198,6 +293,12 @@ fn real_main(
         .flatten();
 
     if command.as_deref() == Some("trust") {
+        if opts.output.is_machine() {
+            return Err("machine output is not supported for trust".to_string());
+        }
+        if opts.xargs.is_some() {
+            return Err("-x is not supported for trust".to_string());
+        }
         return cmd_trust(&port, &trust, &cmd_args, proxy.as_ref(), out);
     }
 
@@ -210,12 +311,164 @@ fn real_main(
             "unknown command '{command}'; run `fcc help` for the command list"
         ));
     };
+    validate_output_options(&opts, &command)?;
 
+    // `-x` supplies arguments from a file. The default batch is one argument
+    // per command; `-b` groups successive arguments into larger batches.
+    let batches: Vec<Vec<String>> = if let Some(file) = &opts.xargs {
+        let arguments = read_argument_file(file)?;
+        if arguments.is_empty() {
+            return Err(format!("argument file '{file}' has no arguments"));
+        }
+        if cmd_args.iter().any(|arg| arg == "-i")
+            || arguments.iter().any(|arg| arg == "-i")
+        {
+            return Err("-x cannot be combined with a spec read from stdin (-i)".to_string());
+        }
+        let size = opts.batch_size.unwrap_or(1);
+        batch_arguments(&arguments, size)
+    } else {
+        vec![Vec::new()]
+    };
+
+    let needs_spec = is_spec_command(&command) && cmd_args.iter().any(|a| a == "-i");
+    let input_spec = if needs_spec {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| format!("read spec from stdin: {e}"))?;
+        Some(text)
+    } else {
+        None
+    };
+
+    let addr = ServerAddr::parse(&port)?;
+    let base = Config {
+        addr,
+        user,
+        client,
+        cwd,
+        host: net::hostname(),
+        insecure: opts.insecure,
+        ca_file,
+        password,
+        input_spec: None,
+        verbose: opts.verbose,
+        tickets,
+        ticket_store,
+        trust,
+        print_output: None,
+    };
+
+    let mut exit = 0;
+    for batch in batches {
+        let mut args = cmd_args.clone();
+        args.extend(batch);
+        let code = run_one(
+            &opts,
+            &command,
+            func,
+            &args,
+            &base,
+            proxy.as_ref(),
+            input_spec.clone(),
+            out,
+            err,
+        )?;
+        if code != 0 {
+            exit = code;
+        }
+    }
+    Ok(exit)
+}
+
+fn validate_output_options(opts: &Options, command: &str) -> Result<(), String> {
+    if opts.output.message_tags && opts.output.is_machine() {
+        return Err("-s cannot be combined with -Mj, -G or -z".to_string());
+    }
+    if opts.output.format == Format::Marshalled && !marshalled_supported(command) {
+        return Err(format!(
+            "-G is not supported for '{command}'; supported commands are the record-producing \
+             commands such as files, fstat, changes, opened, clients and specs"
+        ));
+    }
+    if opts.batch_size.is_some() && opts.xargs.is_none() {
+        return Err("option -b needs an argument file: -x FILE -b N".to_string());
+    }
+    Ok(())
+}
+
+/// Raw-content commands cannot be represented as marshalled records without
+/// changing the payload. Refuse them rather than emit a dictionary that drops
+/// or mangles the content.
+fn marshalled_supported(command: &str) -> bool {
+    !matches!(
+        command,
+        "print" | "diff" | "diff2" | "annotate" | "blame" | "grep" | "graph"
+    )
+}
+
+fn read_argument_file(path: &str) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("read argument file '{path}': {error}"))?;
+    let arguments: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(arguments)
+}
+
+fn batch_arguments(arguments: &[String], size: usize) -> Vec<Vec<String>> {
+    arguments.chunks(size).map(|chunk| chunk.to_vec()).collect()
+}
+
+/// Write a specification or raw payload after the session ends. Machine
+/// formats wrap the payload in one record; the default path is unchanged.
+fn write_outcome(
+    out: &mut impl Write,
+    output: OutputOptions,
+    func: &str,
+    data: &str,
+) {
+    if output.is_machine() {
+        let record = if emits_spec(func) {
+            Record::spec(data)
+        } else {
+            Record::data(data.as_bytes())
+        };
+        let _ = out.write_all(&output::render(output.format, &record));
+        let _ = out.flush();
+    } else if output.message_tags {
+        let tag = if emits_spec(func) { "spec" } else { "data" };
+        write_prefixed_lines(out, tag, data);
+        let _ = out.flush();
+    } else {
+        // A specification form ends with one blank line. Raw
+        // `client-OutputData` (graph cat-file content) is file content and
+        // keeps its exact bytes.
+        write_output(out, func, data);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one(
+    opts: &Options,
+    command: &str,
+    func: &str,
+    cmd_args: &[String],
+    base: &Config,
+    proxy: Option<&ProxyConfig>,
+    input_spec: Option<String>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
     // `move`/`rename` are the only commands where the CLI also has to change
     // the workspace after the server accepts the command. Parse first so bad
     // arguments fail before a connection is opened.
-    let move_command = if matches!(command.as_str(), "move" | "rename") {
-        Some(parse_move_command(&cmd_args)?)
+    let move_command = if matches!(command, "move" | "rename") {
+        Some(parse_move_command(cmd_args)?)
     } else {
         None
     };
@@ -248,7 +501,7 @@ fn real_main(
             args.push(mv.to.clone());
             args
         }
-        None => cmd_args.clone(),
+        None => cmd_args.to_vec(),
     };
 
     // `print -o <file>` is a client-side redirection. Keep the operand list the
@@ -256,54 +509,29 @@ fn real_main(
     let print_output = if command == "print" {
         let (args, output) = parse_print_output(&server_args)?;
         server_args = args;
-        output.map(|path| session_local_path(&cwd, &path))
+        output.map(|path| session_local_path(&base.cwd, &path))
     } else {
         None
     };
 
-    let addr = ServerAddr::parse(&port)?;
-
-    let needs_spec = is_spec_command(&command) && cmd_args.iter().any(|a| a == "-i");
-    let input_spec = if needs_spec {
-        let mut text = String::new();
-        std::io::stdin()
-            .read_to_string(&mut text)
-            .map_err(|e| format!("read spec from stdin: {e}"))?;
-        Some(text)
-    } else {
-        None
-    };
     if command == "repo" {
         if let Some(error) = repo_validation_error(&server_args, input_spec.as_deref()) {
             return Err(error);
         }
     }
 
-    let cfg = Config {
-        addr,
-        user,
-        client,
-        cwd,
-        host: net::hostname(),
-        insecure: opts.insecure,
-        ca_file,
-        password,
-        input_spec,
-        verbose: opts.verbose,
-        tickets,
-        ticket_store,
-        trust,
-        print_output,
-    };
+    let mut cfg = base.clone();
+    cfg.input_spec = input_spec;
+    cfg.print_output = print_output;
 
     let outcome = {
-        let mut ui = CliUi::new(&mut *out, &mut *err);
-        Session::open_with_proxy(&cfg, &mut ui, proxy.as_ref())?.run(func, &server_args)?
+        let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
+        Session::open_with_proxy(&cfg, &mut ui, proxy)?
+            .with_output(opts.output)
+            .run(func, &server_args)?
     };
     if let Some(data) = outcome.spec {
-        // A specification form ends with one blank line. Raw `client-OutputData`
-        // (graph cat-file content) is file content and keeps its exact bytes.
-        write_output(out, func, &data);
+        write_outcome(out, opts.output, func, &data);
     }
     let mut exit = if outcome.error { 1 } else { 0 };
     if let Some(mv) = &move_command {
@@ -317,15 +545,17 @@ fn real_main(
             && !mv.to.starts_with("//")
         {
             if let Err(error) = move_workspace_file(&cfg.cwd, mv) {
-                write_line(
+                report_error(
+                    opts.output,
                     err,
                     &format!(
-                        "fcc: the depot move succeeded, but the workspace file was not moved: {error}"
+                        "the depot move succeeded, but the workspace file was not moved: {error}"
                     ),
                 );
-                write_line(
+                report_error(
+                    opts.output,
                     err,
-                    "fcc: the move remains pending on the server and was not rolled back; move the \
+                    "the move remains pending on the server and was not rolled back; move the \
                      file manually or revert the move before submitting.",
                 );
                 exit = 1;
@@ -350,6 +580,11 @@ struct Options {
     verbose: bool,
     help: bool,
     version: bool,
+    output: OutputOptions,
+    /// `-x FILE`: command arguments come from this file instead of the line.
+    xargs: Option<String>,
+    /// `-b N`: arguments per command invocation when `-x` is used.
+    batch_size: Option<usize>,
 }
 
 fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>), String> {
@@ -398,6 +633,33 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                     require_no_value("--verbose", &inline)?;
                     opts.verbose = true;
                 }
+                "json" => {
+                    require_no_value("--json", &inline)?;
+                    set_output_format(&mut opts, Format::Json, "--json")?;
+                }
+                "marshalled" => {
+                    require_no_value("--marshalled", &inline)?;
+                    set_output_format(&mut opts, Format::Marshalled, "--marshalled")?;
+                }
+                "tagged" | "tag" => {
+                    require_no_value("--tagged", &inline)?;
+                    set_output_format(&mut opts, Format::Tagged, "--tagged")?;
+                }
+                "message-tags" => {
+                    require_no_value("--message-tags", &inline)?;
+                    opts.output.message_tags = true;
+                }
+                "progress" => {
+                    require_no_value("--progress", &inline)?;
+                    opts.output.progress = true;
+                }
+                "xargs" | "args-file" => {
+                    opts.xargs = Some(option_value(argv, &mut i, "--xargs", inline)?);
+                }
+                "batch-size" => {
+                    let value = option_value(argv, &mut i, "--batch-size", inline)?;
+                    opts.batch_size = Some(parse_batch_size(&value, "--batch-size")?);
+                }
                 "help" => {
                     require_no_value("--help", &inline)?;
                     opts.help = true;
@@ -421,7 +683,7 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
             let mut j = 0;
             while j < chars.len() {
                 match chars[j] {
-                    'p' | 'u' | 'c' | 'd' | 'P' => {
+                    'p' | 'u' | 'c' | 'd' | 'P' | 'x' | 'b' => {
                         let rest: String = chars[j + 1..].iter().collect();
                         let inline = if rest.is_empty() { None } else { Some(rest) };
                         let flag = format!("-{}", chars[j]);
@@ -435,10 +697,28 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                             'c' => opts.client = Some(value),
                             'd' => opts.cwd = Some(value),
                             'P' => opts.password = Some(value),
+                            'x' => opts.xargs = Some(value),
+                            'b' => opts.batch_size = Some(parse_batch_size(&value, "-b")?),
                             _ => unreachable!(),
                         }
                         break;
                     }
+                    'M' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if rest != "j" {
+                            return Err(if rest.is_empty() {
+                                "option -M needs a format (for example -Mj)".to_string()
+                            } else {
+                                format!("unknown -M format '-M{rest}' (the supported form is -Mj)")
+                            });
+                        }
+                        set_output_format(&mut opts, Format::Json, "-Mj")?;
+                        break;
+                    }
+                    'G' => set_output_format(&mut opts, Format::Marshalled, "-G")?,
+                    'z' => set_output_format(&mut opts, Format::Tagged, "-z")?,
+                    's' => opts.output.message_tags = true,
+                    'I' => opts.output.progress = true,
                     'k' => opts.insecure = true,
                     'v' => opts.verbose = true,
                     'h' => opts.help = true,
@@ -491,6 +771,23 @@ fn require_no_value(flag: &str, inline: &Option<String>) -> Result<(), String> {
         return Err(format!("option {flag} does not take a value"));
     }
     Ok(())
+}
+
+fn set_output_format(opts: &mut Options, format: Format, flag: &str) -> Result<(), String> {
+    if opts.output.format != Format::Human && opts.output.format != format {
+        return Err(format!(
+            "choose one output format: -Mj, -G or -z (conflict at {flag})"
+        ));
+    }
+    opts.output.format = format;
+    Ok(())
+}
+
+fn parse_batch_size(value: &str, flag: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(size) if size > 0 => Ok(size),
+        _ => Err(format!("option {flag} needs a positive batch size")),
+    }
 }
 
 fn unknown_global_option(arg: &str) -> String {
@@ -1224,6 +1521,34 @@ fn help_text(topic: Option<&str>) -> String {
         "      --ticket-store M  ticket storage: file (default) or keyring"
     );
     let _ = writeln!(text, "  -v, --verbose         show wire message names on stderr");
+    let _ = writeln!(
+        text,
+        "  -Mj, --json            one JSON object per output record"
+    );
+    let _ = writeln!(
+        text,
+        "  -G, --marshalled       Python-compatible records for record commands"
+    );
+    let _ = writeln!(
+        text,
+        "  -z, --tagged           field value lines with a blank record separator"
+    );
+    let _ = writeln!(
+        text,
+        "  -s, --message-tags     prefix human lines with info, warning, error or data"
+    );
+    let _ = writeln!(
+        text,
+        "  -I, --progress         write transfer progress to stderr"
+    );
+    let _ = writeln!(
+        text,
+        "  -x, --xargs FILE       read command arguments from FILE, one per line"
+    );
+    let _ = writeln!(
+        text,
+        "  -b, --batch-size N     arguments per command when -x is used (default 1)"
+    );
     let _ = writeln!(text, "  -h, --help            this help");
     let _ = writeln!(text, "  -V, --version         client version");
     let _ = writeln!(text);
@@ -1478,7 +1803,7 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         {
-            let mut ui = CliUi::new(&mut out, &mut err);
+            let mut ui = CliUi::new(&mut out, &mut err, false);
             ui.line("normal line", false);
             ui.line("error line", true);
             ui.text(b"raw content\n");
@@ -1960,6 +2285,169 @@ mod tests {
         let mfa = help_text(Some("mfa"));
         assert!(mfa.contains("user-mfa") || mfa.contains("mfa [status|enroll"), "{mfa}");
         assert!(mfa.contains("FORCECRAFT_MFA_CODE"), "{mfa}");
+    }
+
+    #[test]
+    fn machine_and_global_output_options_are_parsed() {
+        let (opts, command, args) =
+            parse_args(&strings(&["-Mj", "files", "//depot/..."])).unwrap();
+        assert_eq!(opts.output.format, Format::Json);
+        assert_eq!(command.as_deref(), Some("files"));
+        assert_eq!(args, strings(&["//depot/..."]));
+
+        let (opts, _, _) = parse_args(&strings(&["-G", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Marshalled);
+
+        let (opts, _, _) = parse_args(&strings(&["-z", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Tagged);
+
+        let (opts, _, _) = parse_args(&strings(&["-sI", "files"])).unwrap();
+        assert!(opts.output.message_tags);
+        assert!(opts.output.progress);
+
+        let (opts, command, _) =
+            parse_args(&strings(&["-x", "list.txt", "-b", "4", "files"])).unwrap();
+        assert_eq!(opts.xargs.as_deref(), Some("list.txt"));
+        assert_eq!(opts.batch_size, Some(4));
+        assert_eq!(command.as_deref(), Some("files"));
+
+        let (opts, _, _) =
+            parse_args(&strings(&["--json", "--message-tags", "--progress", "info"])).unwrap();
+        assert_eq!(opts.output.format, Format::Json);
+        assert!(opts.output.message_tags);
+        assert!(opts.output.progress);
+    }
+
+    #[test]
+    fn conflicting_or_incomplete_output_options_are_rejected() {
+        let error = parse_args(&strings(&["-Mj", "-z", "files"])).unwrap_err();
+        assert!(error.contains("choose one output format"), "{error}");
+
+        let error = parse_args(&strings(&["-Mx", "files"])).unwrap_err();
+        assert!(error.contains("unknown -M format"), "{error}");
+
+        let error = parse_args(&strings(&["-b", "0", "-x", "args", "files"])).unwrap_err();
+        assert!(error.contains("positive batch size"), "{error}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(&strings(&["-b", "2", "info"]), &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8_lossy(&err).contains("needs an argument file"),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+
+        out.clear();
+        err.clear();
+        let code = run_and_report(&strings(&["-s", "-Mj", "info"]), &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(
+            String::from_utf8_lossy(&err).contains("cannot be combined"),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+
+        out.clear();
+        err.clear();
+        let code = run_and_report(&strings(&["-G", "print", "//depot/a"]), &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8_lossy(&err).contains("-G is not supported for 'print'"),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+
+    #[test]
+    fn machine_errors_are_jsonl_records_on_stderr() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["-Mj", "definitely-not-a-command"]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let value: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(value["recordType"], "error");
+        assert_eq!(value["severity"], "error");
+        assert!(
+            value["error"].as_str().unwrap().contains("unknown command"),
+            "{text}"
+        );
+
+        out.clear();
+        err.clear();
+        let code = run_and_report(&strings(&["-z", "definitely-not-a-command"]), &mut out, &mut err);
+        assert_eq!(code, 1);
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("recordType error"), "{text}");
+        assert!(text.contains("severity error"), "{text}");
+        assert!(text.contains("error unknown command"), "{text}");
+    }
+
+    #[test]
+    fn message_tags_prefix_lines_and_raw_text() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut ui = CliUi::new(&mut out, &mut err, true);
+            ui.line("normal line", false);
+            ui.line("error line", true);
+            ui.warning("warning line");
+            ui.text(b"first\n\nsecond\n");
+        }
+        assert_eq!(out, b"info: normal line\ndata: first\n\ndata: second\n");
+        assert_eq!(err, b"error: error line\nwarning: warning line\n");
+    }
+
+    #[test]
+    fn argument_files_are_trimmed_and_batched() {
+        let dir = unique_dir("xargs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("args.txt");
+        std::fs::write(&path, "  //depot/a.txt \n\n\t//depot/b.txt\n//depot/c.txt\n").unwrap();
+        let arguments = read_argument_file(&path.to_string_lossy()).unwrap();
+        assert_eq!(
+            arguments,
+            strings(&["//depot/a.txt", "//depot/b.txt", "//depot/c.txt"])
+        );
+        assert_eq!(
+            batch_arguments(&arguments, 2),
+            vec![strings(&["//depot/a.txt", "//depot/b.txt"]), strings(&["//depot/c.txt"])]
+        );
+        assert_eq!(
+            batch_arguments(&arguments, 1),
+            vec![
+                strings(&["//depot/a.txt"]),
+                strings(&["//depot/b.txt"]),
+                strings(&["//depot/c.txt"])
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn help_documents_machine_and_batch_options() {
+        let text = help_text(None);
+        for expected in [
+            "-Mj, --json",
+            "-G, --marshalled",
+            "-z, --tagged",
+            "-s, --message-tags",
+            "-I, --progress",
+            "-x, --xargs FILE",
+            "-b, --batch-size N",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in {text}");
+        }
     }
 }
 

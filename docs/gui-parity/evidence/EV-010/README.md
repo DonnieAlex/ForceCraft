@@ -5,8 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1028 numbered records, contiguous 1-1028, and every
-record stays named below. The earlier 1-597 records are unchanged. The batch 2
+Index status (2026-12-08): the predecessor set is 1-1008 from the earlier work
+and #508; records 1009-1018 belong to #517 and merge before this branch. This
+change adds 1019-1028. Every record is named below. The earlier 1-597 records
+are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
@@ -59,6 +61,8 @@ case records 718–727; issue #200 added the dashboard recovery records 728–73
 issue #203 added the context menu customization test records 738–739; issue
 #194 added the localisation, date and non-ASCII records 740–749; issue #195
 added the repeatable screenshot driver and its capture records 750–759.
+Issue #508 adds the client machine-readable output, message tags, progress and
+argument-batch records 999–1008.
 
 ## Environment
 
@@ -2855,3 +2859,29 @@ limit is refused rather than partially decoded. No live GUI frame was captured
 for this change; the supported sample and failure paths are deterministic
 parser and reader tests, while the shared preview renderer is covered by
 348–357.
+## Client machine-readable and global output (2026-12-08)
+
+Issue #508 adds `-Mj` JSON lines, `-z` tagged records, `-G` Python-compatible
+marshal records for record-producing commands, `-s` message-type prefixes,
+`-I` progress on stderr, and `-x`/`-b` argument batches. The default text path
+is unchanged. Golden records cover `files`, `fstat`, `changes`, `opened`,
+`print` and error output, and every `-Mj` line is parsed as JSON.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`999-client-output-options.txt`](999-client-output-options.txt) | #508 | Option surface, conflict refusal, `-b` without `-x` and unit coverage. |
+| [`1000-json-records.txt`](1000-json-records.txt) | #508 | Live `-Mj` records for files, fstat, changes, print and opened, parsed as JSON. |
+| [`1001-tagged-records.txt`](1001-tagged-records.txt) | #508 | `-z` record shape, escaping, and warning/error records. |
+| [`1002-marshalled-records.txt`](1002-marshalled-records.txt) | #508 | Python `marshal` round-trip and the explicit raw-command refusal. |
+| [`1003-message-tags.txt`](1003-message-tags.txt) | #508 | `-s` info, warning, error and data prefixes. |
+| [`1004-progress.txt`](1004-progress.txt) | #508 | `-I` download progress on stderr with clean command output. |
+| [`1005-argument-batches.txt`](1005-argument-batches.txt) | #508 | `-x` file expansion and `-b 2` batch concatenation. |
+| [`1006-human-output-stability.txt`](1006-human-output-stability.txt) | #508 | Default human output and byte counts. |
+| [`1007-checks.txt`](1007-checks.txt) | #508 | Client and server test, check, prose and diff results. |
+| [`1008-client-output-summary.txt`](1008-client-output-summary.txt) | #508 | Implemented options, schema, tests and residuals. |
+
+Residual: `-G` supports record-producing commands only; raw print, diff,
+annotate/grep and graph payloads are refused before connecting. Progress shares
+stderr with diagnostic records, so a machine consumer should read stdout or
+ignore `progress:` lines. None of the options changes the wire command or exit
+status.
