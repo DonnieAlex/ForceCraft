@@ -1,0 +1,45 @@
+Client utilities: focused tests
+
+Command:
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client
+
+Results:
+
+  lib unittests        127 passed, 0 failed
+  fcc bin unittests     36 passed, 0 failed
+  output golden tests    8 passed, 0 failed
+  fccload unittests      0
+  doc-tests              0
+
+New coverage in Client/src/utils.rs:
+
+  alias_expands_command_and_appends_arguments
+  alias_supports_quoted_values_and_ten_levels
+  alias_recursion_is_rejected
+  missing_positional_argument_is_an_error
+  ignore_rules_match_files_directories_and_negation
+  ignore_rules_keep_included_paths_and_report_sources
+  ignore_environment_file_overrides_discovery
+  set_precedence_is_command_then_environment_then_config_then_default
+  secret_variables_are_redacted_in_the_listing
+  proxy_credentials_are_not_printed
+  set_and_unset_rewrite_only_the_named_setting
+  ticket_listing_reports_expiry_without_the_ticket_value
+  epoch_formatting_uses_utc_civil_dates
+
+New command-level coverage in Client/src/main.rs:
+
+  aliases_command_lists_the_configured_file
+  ignores_command_lists_patterns_with_their_source
+  set_listing_hides_a_configured_password
+  tickets_command_lists_metadata_without_the_value
+  add_filter_removes_ignored_operands_and_keeps_option_values
+
+The alias cases cover appended arguments, `$1`, `$*`, quoted values, a direct
+self cycle, a two-name cycle and a missing positional argument. The ignore cases
+cover files, directory prefixes, anchoring, negation, a nested one-level
+pattern, an environment-chosen file and a mixed add operand list. The settings
+cases cover all four precedence sources and both password redaction paths. The
+ticket case covers per-user filtering, the expiry fields and two secrets.

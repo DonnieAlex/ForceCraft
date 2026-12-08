@@ -249,6 +249,9 @@ pub struct Config {
     /// Local destination for `print -o`. When set, print bodies go to this
     /// file instead of the terminal sink and may use download resume.
     pub print_output: Option<PathBuf>,
+    /// Effective ignore rules used when the server asks the client to enumerate
+    /// workspace files for add, reconcile or status.
+    pub ignore_rules: crate::utils::IgnoreRules,
 }
 
 pub struct Outcome {
@@ -1819,6 +1822,9 @@ impl<'a> Session<'a> {
         let dir = dir_path.to_string_lossy().into_owned();
         let mut files = Vec::new();
         collect_files(&dir_path, &mut files, 10_000);
+        // A scan for add, reconcile or status must not propose files excluded by
+        // the workspace ignore files.
+        self.cfg.ignore_rules.retain_included(&mut files);
         let tracked: std::collections::HashSet<String> = self.tracked.iter().cloned().collect();
         let skip_tickets = self.cfg.tickets.to_string_lossy().into_owned();
         let skip_trust = self.cfg.trust.to_string_lossy().into_owned();
@@ -3242,6 +3248,7 @@ mod tests {
             ticket_store: net::TicketStoreMode::File,
             trust: std::env::temp_dir().join(format!("fc-trust-{suffix}")),
             print_output: None,
+            ignore_rules: crate::utils::IgnoreRules::empty(std::env::temp_dir()),
         }
     }
 

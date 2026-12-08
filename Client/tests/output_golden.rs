@@ -141,6 +141,7 @@ fn run_case(
         ticket_store: TicketStoreMode::File,
         trust: temporary.join("trust"),
         print_output: None,
+        ignore_rules: forcecraft_client::utils::IgnoreRules::empty(&temporary),
     };
     let mut ui = CaptureUi {
         out: Vec::new(),

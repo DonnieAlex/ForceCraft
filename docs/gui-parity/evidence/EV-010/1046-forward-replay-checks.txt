@@ -37,10 +37,9 @@ Run from the issue worktree with the shared target directory:
    Result: no output.
 
 7. ./scripts/check-evidence-index.sh
-   This branch reserves 1039-1048 while 1029-1038 belong to issue #509, which
-   merges first. On this branch alone the checker reports exactly that ten-file
-   gap and nothing else; the merged result is contiguous. No record was
-   renumbered to hide the dependency.
+   Result: ok: 1048 numbered files, contiguous 1..1048, all indexed.
+   Issue #509 merged before this branch's final head, so the reserved 1029-1038
+   range is present and no record was renumbered.
 
 The integration tests spawn real server processes and query state through
 protocol reads. No test reaches into another process's memory or files.

@@ -25,8 +25,9 @@ be applied twice.
 docs/gui-parity/evidence/EV-010/README.md
 -----------------------------------------
 Added the 1039-1048 row group for this issue and updated the index status line.
-No earlier number was renamed, moved or reused. The reserved ranges 1019-1028
-(#472) and 1029-1038 (#509) are left to their owners.
+No earlier number was renamed, moved or reused. The ranges 1019-1028 (#472) and
+1029-1038 (#509) had already merged before this branch's final head, so the
+numbered set is contiguous 1-1048.
 
 Code comments and prose are original. The only compatibility tokens in the
 change are existing wire/function names and environment variable names.
