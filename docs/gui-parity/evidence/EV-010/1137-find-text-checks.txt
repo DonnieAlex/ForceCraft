@@ -1,0 +1,32 @@
+Find Text checks (issue #475)
+=============================
+
+Commands
+--------
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui
+    → 419 passed, 0 failed
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft-gui
+    → finished clean
+
+  ./scripts/check-original-prose.sh
+    → ok, no copied help or dialog prose
+
+  scripts/check-evidence-index.sh
+    → local run lists 1109-1128 as missing because #514 (1109-1118) and
+      #479 (1119-1128) merge before this branch. The new records are
+      1129-1138 and no existing number was changed. The merged set is
+      contiguous after those two ranges land.
+
+  git diff --check
+    → no whitespace errors
+
+Live smoke
+----------
+A disposable loopback server and workspace produced the numbered and
+case-folded records quoted in 1130, an empty result for a missing word, and
+the usage header for a pattern-less call. The GUI was not driven on a display
+in this environment; the acceptance record is the live core reply shape plus
+the unit and check runs above.

@@ -1,0 +1,34 @@
+Find Text results view
+======================
+
+The Find dialog now has two executable tabs: Find File and Find Text. The
+Search Service tab remains disabled with the hosted-search reason, and the
+Search menu keeps Search Service and Code Review Service disabled with their
+existing reasons and no action.
+
+Find Text fields
+----------------
+* Text: the pattern passed as `-e`; an empty pattern is refused before any
+  command starts.
+* Scope/root: a depot path or wildcard. A folder gains the recursive suffix,
+  a file-like path stays exact, and a workspace path is mapped to its depot
+  path first. `@label` is refused with a reason because content search takes a
+  filespec, not a revision list.
+* Ignore case: adds `-i`.
+* Max lines: clamped to 1..5000. The default is 500.
+* Filter results: a case-insensitive local substring pass over path, line
+  number and matched text.
+
+Result table
+------------
+Columns: File, Rev, Line, Text. A row click selects it, a double-click or the
+Open button jumps to the file, and Enter opens the selected row when neither
+text field has focus. Long bodies show 400 characters with the full text in a
+hover label.
+
+Empty state
+-----------
+After a completed search with no stored rows the view says that no matching
+lines were returned for the text and scope, and repeats that large binary and
+over-limit bodies are skipped without an error row. While a search runs the
+buttons are disabled and a spinner names the single-worker limit.

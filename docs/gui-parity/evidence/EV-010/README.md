@@ -5,12 +5,12 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1128 numbered records, contiguous 1-1128, and every
+Index status (2026-12-08): 1138 numbered records, contiguous 1-1138, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
 1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
-1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514) and 1119-1128 (#479)
-were added in order. The earlier 1-597 records are unchanged. The batch 2
+1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479)
+and 1129-1138 (#475) were added in order. The earlier 1-597 records are unchanged. The batch 2
 records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
@@ -3188,3 +3188,30 @@ share one body, store+lazy remains opt-in, and the profiles are loopback only.
 The evidence-index check is green at this branch head: merging origin/master
 brought the reserved 1069-1118 ranges from #474, #513, #512, #518 and #514, and
 this range adds 1119-1128.
+## Local content-result view (2026-12-08)
+
+Issue #475 fills the desktop content-search gap with a local Find Text view
+over the existing `user-grep` command. The view parses numbered line records,
+keeps a capped result set with an explicit more-results state, jumps to the
+matched file and revision in the Files view, and handles changed or missing
+files. Search Service and Code Review Service stay disabled under decision
+0003 and no network call was added. Records 1109-1118 (#514) and 1119-1128
+(#479) merge before this range, so the merged set is contiguous 1-1138.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1129-find-text-design.txt`](1129-find-text-design.txt) | #475 | Problem, separate state, local cap decision and no-network boundary. |
+| [`1130-find-text-parsing.txt`](1130-find-text-parsing.txt) | #475 | Parser shape, colon handling, rejected inputs and live loopback records. |
+| [`1131-find-text-results-view.txt`](1131-find-text-results-view.txt) | #475 | Tabs, query fields, result columns, filter, empty state and controls. |
+| [`1132-find-text-cap.txt`](1132-find-text-cap.txt) | #475 | Local cap, received-count accounting, more-results and exact-cap states. |
+| [`1133-find-text-navigation.txt`](1133-find-text-navigation.txt) | #475 | Folder listing, row selection, revision pin and one-shot line reveal. |
+| [`1134-find-text-changed-file.txt`](1134-find-text-changed-file.txt) | #475 | Head-move notice, pinned preview and missing-row error. |
+| [`1135-find-text-skips-errors.txt`](1135-find-text-skips-errors.txt) | #475 | Skipped bodies, no matches, core errors and disabled hosted controls. |
+| [`1136-find-text-tests.txt`](1136-find-text-tests.txt) | #475 | Ten new tests plus the updated search-boundary assertions. |
+| [`1137-find-text-checks.txt`](1137-find-text-checks.txt) | #475 | Test, check, prose, evidence-order and whitespace results. |
+| [`1138-find-text-summary.txt`](1138-find-text-summary.txt) | #475 | Delivered behavior, files and residual limits. |
+
+Residual: the hosted search index and review actions remain out of scope. The
+content query is not persisted, skip counts cannot be read from the core, and
+the line reveal is one-shot per jump. The local evidence-index check reports
+1109-1128 as missing until #514 and #479 merge; no record was renumbered.

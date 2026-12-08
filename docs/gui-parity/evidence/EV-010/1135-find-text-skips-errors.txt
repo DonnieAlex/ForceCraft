@@ -1,0 +1,32 @@
+Find Text skips, errors and no matches
+======================================
+
+Skip behavior
+-------------
+The core materializes a body for text commands. A large binary revision or a
+body above the server's text limit has no body to search and contributes no
+rows. A deleted or unreadable file is skipped the same way. These skips are not
+sent as error records, so the view cannot count them; the Find Text note states
+the boundary instead of inventing a skip count. Other non-UTF-8 bytes are
+replaced before matching, as the live loopback capture showed for a small
+binary revision.
+
+No matches
+----------
+An empty reply has no error record. `finish_find_text(false)` marks the search
+executed with zero rows; the view says no matching lines were returned and
+repeats the skip boundary. The tests assert that this state has no error and
+no more-results flag.
+
+Errors
+------
+A core error record is stored on the Find Text state and shown in the error
+color. If the worker fails without a record, the finish path states that the
+core could not complete the content search. A blank pattern or an invalid
+scope is refused before any command starts, with its own reason.
+
+Hosted controls
+---------------
+Search Service and Code Review Service remain disabled. Their reasons still say
+no hosted index or review endpoint exists and that nothing is contacted or
+sent. No network call was added for Find Text.
