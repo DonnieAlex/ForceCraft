@@ -1,0 +1,29 @@
+Full GUI suite and local checks (2026-12-08)
+
+Environment:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+  Branch issue/470-thumbnails at f144d8f plus the working-tree change.
+
+Commands and results:
+  cargo test -p forcecraft-gui
+    381 passed; 0 failed; 0 ignored
+  cargo check -p forcecraft-gui
+    Finished dev profile; no warnings
+  ./scripts/check-original-prose.sh
+    original-prose: ok
+  git diff --check
+    clean (exit 0)
+  scripts/check-evidence-index.sh
+    Reports the reserved gap 939..968 and the newly added 969..978 records.
+
+Why the evidence-index result is expected on this branch:
+  The range is reserved in merge order: #477 owns 939-948, #469 owns 949-958
+  and #506 owns 959-968. All three merge before #470. This branch adds only
+  969-978 and does not renumber or fabricate the reserved records. After those
+  branches land, the numbered set is contiguous and every new file is named by
+  the index. The gap is a merge-order condition, not a missing record in this
+  change.
+
+The GUI build used for the live captures was:
+  c2e0040fd533c93ea2892b7ad84cf1a12453ee729c7d1f454bce0f216515735a
+  target/debug/forcecraft-gui

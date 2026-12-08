@@ -1,0 +1,45 @@
+Thumbnail formats and scene previews — summary (2026-12-08)
+
+Issue #470 is implemented on issue/470-thumbnails. The Files grid still offers
+List, 80, 120 and 160 modes with the same selection, sorting, filtering,
+context-menu and persisted-scroll behavior. The pixel source is expanded:
+PNG decodes directly, JPEG/GIF/BMP/WebP convert through a bounded local step,
+and a stored `thumb` revision attribute supplies previews for any row that has
+one, including Maya-style `.ma`/`.mb` scene files.
+
+Kept guarantees
+  - The per-file `ui.files.thumbs.max_mb` cap, source side cap, source pixel
+    cap, and the 256-entry / 64 MiB / 48-megapixel cache caps.
+  - Deterministic `(last_used, key)` eviction, visible-frame protection,
+    `forget_image` on eviction, and the "Loading..." miss/reload path.
+  - The accounting line reports entries, held MiB and decoded megapixels.
+  - Broken, oversized, non-local and unsupported rows remain explicit reason
+    icons.
+
+Added behavior
+  - One read-only stored-preview pass per Files listing when a scene row is
+    present; ordinary image folders do not issue it.
+  - Hex PNG attribute decoding with the same PNG validation and size limits.
+  - Bounded conversion output (160 px side, 10 s, 8 MiB) with the temporary
+    file removed on every path.
+  - A scene row without an attribute has the explicit missing-preview reason;
+    no preview format or sidecar convention was invented.
+
+Tests and checks
+  - Focused thumbnail suite: 17 passed.
+  - Full GUI suite: 381 passed.
+  - `cargo check -p forcecraft-gui`, original-prose and `git diff --check`
+    clean.
+  - The numbered evidence set adds 969-978; 939-968 are reserved for #477,
+    #469 and #506 in that merge order and were not renumbered here.
+
+Residual
+  - Non-PNG local decoding depends on a local converter (magick/convert or the
+    test hook) being available; without it the tile is an explicit reason.
+  - The stored-preview pass is scoped to folders that contain a scene file, so
+    a folder of images without a scene does not read server attributes even if
+    it has them.
+  - Only X11 was exercised; high-DPI texture sizing and native Wayland were not
+    part of this run.
+  - The 64 MiB cache-byte cap is covered by unit tests rather than a live
+    folder of that size.

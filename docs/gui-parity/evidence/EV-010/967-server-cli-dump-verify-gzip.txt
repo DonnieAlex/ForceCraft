@@ -1,0 +1,32 @@
+Checkpoint dump, verification and compression (issue #506)
+Branch: issue/506-server-cli
+
+`-jd FILE` writes a checkpoint to the exact named path without rotating the
+journal. `-z` compresses checkpoint and journal output. `-Z` compresses the
+checkpoint and leaves the rotated journal plain. `-jv` checks the result,
+including a gzip file.
+
+  forcecraft -r ROOT -jd /tmp/opencode/fc-506/backup.db -z
+  forcecraft: checkpoint /tmp/opencode/fc-506/backup.db.gz
+
+  -rw------- backup.db.gz
+  -rw------- backup.blobs
+
+  forcecraft -r ROOT -jv /tmp/opencode/fc-506/backup.db.gz
+  forcecraft: verified /tmp/opencode/fc-506/backup.db.gz
+
+A `-jc -Z` run left the numbered journal uncompressed and produced
+checkpoint.2.db.gz.
+
+Verification reads the file head. A SQLite checkpoint is opened and checked
+with `PRAGMA quick_check`. A journal snapshot is parsed as JSON. A gzip file is
+expanded to a temporary path first, checked the same way, and the temporary file
+is removed. A text file that is neither format fails with a non-zero exit.
+
+Observed malformed case:
+
+  forcecraft -r ROOT -jv broken.journal
+  rc=1
+
+Integration test `journal_rotation_checkpoint_dump_verify_and_gzip_run_and_exit`
+covers `-jd`, `-z`, `-jv` on a gzip file and rejection of a malformed file.

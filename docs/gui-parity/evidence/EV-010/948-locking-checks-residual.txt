@@ -1,0 +1,75 @@
+# Checks and residual
+
+Issue #477, code commit `304541bd77434c4189dd192ac9a88b3849955c9e`. The branch
+also merges `origin/master` after that commit so the evidence numbers 929-938
+are present; the merge changes no `Server/` or `Client/` file.
+
+## Targeted checks
+
+```
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft
+test result: ok. 210 passed; 0 failed
+test result: ok. 373 passed; 0 failed
+test result: ok. 3 passed; 0 failed (tests/replication_forward.rs)
+```
+
+```
+./scripts/check-original-prose.sh
+original-prose: ok
+
+scripts/check-evidence-index.sh
+evidence-index: ok: 948 numbered files, contiguous 1..948, all indexed
+
+git diff --check
+(no output)
+```
+
+The full workspace gate and the parity suites belong to the integration round;
+this issue ran the server package test and the documentation checks.
+
+## No-stats control
+
+The same persistent load was run with `--no-stats` so the counter path was off.
+Single control runs, not medians:
+
+| Shape | Sessions | Req/s | p50 ms | p99 ms |
+|---|---:|---:|---:|---:|
+| read-only | 64 | 145,435 | 0.045 | 0.199 |
+| read-only | 256 | 89,214 | 0.072 | 0.843 |
+| 25% writes | 256 | 48,460 | 1.239 | 26.118 |
+| all writes | 64 | 11,336 | 3.917 | 10.041 |
+| all writes | 256 | 4,028 | 45.222 | 142.825 |
+
+The write rows match the instrumented medians within run-to-run spread. The
+read and mixed rows vary more between runs than the counter cost, so they are
+not evidence of a counter penalty. The counters are also off unless the
+environment variable is set.
+
+## Residual
+
+- Loopback, plain TCP, tmpfs, one host, no TLS and no external load. Network
+  round-trip and real disk are not represented.
+- The persistent harness omits the final `release2` frame to keep one
+  connection open. The server uses that frame only to end the connection, so
+  handlers, state locks and the release-time persistence point are exercised;
+  the product client's close path is not.
+- The all-write shape is `user-add` only. Submit, shelve, sync and resolve
+  bursts are not covered.
+- The lock counters do not separate time spent inside the persistence writer or
+  SQLite from time inside a handler. A future write-path measurement should add
+  a save/commit counter.
+- The all-write 256-session run is a synthetic worst case. It is recorded as the
+  saturation bound, not as a target workload.
+- No GUI or product client behavior changed. `fccload` gained the benchmark-only
+  `--persistent` and `--write-every` flags.
+
+## File scope
+
+- `Server/src/lockstat.rs` (new): counters and snapshot.
+- `Server/src/main.rs`: instrumented guard wrappers and the optional printer.
+- `Client/src/bin/fccload.rs`: benchmark flags and the one-command-per-iteration
+  persistent loop.
+- `scripts/lock-contention.sh` (new): disposable-server harness.
+- `docs/gui-parity/evidence/EV-010/939`-`948` and the EV-010 index.
+- `docs/load-benchmarks.md`: persistent-session section.

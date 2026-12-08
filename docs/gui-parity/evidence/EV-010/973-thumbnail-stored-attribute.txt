@@ -1,0 +1,52 @@
+Stored thumbnail attributes (2026-12-08)
+
+The server already stores previews as a revision attribute named `thumb`: a
+hex-encoded PNG. The grid reads that value with the existing read-only command
+surface; it does not define a new file type, sidecar name or depot layout.
+
+Folder pass
+  - The pass runs only while the Files tab is in a thumbnail mode.
+  - It runs once per Files listing and only when the listing contains a `.ma`
+    or `.mb` scene row. Ordinary image folders do not pay for it.
+  - Command shape: `user-fstat -Oae -A thumb <folder pattern>`.
+  - The reply is parsed into `depot#headRev` keys. Both `attr-thumb` (committed)
+    and `openattr-thumb` (opened) keys are accepted.
+  - The table is pruned to the current listing's revision keys and cleared if
+    it would exceed 1,024 entries or 32 MiB of attribute text.
+  - A failed pass marks the folder attempted, so the grid does not reissue the
+    command on every frame. The affected scene tiles show the explicit missing
+    preview reason instead.
+
+Decode
+  - The value is trimmed, an optional `0x`/`0X` prefix is accepted, and the
+    remaining text must be an even-length sequence of hex digits.
+  - The decoded length is capped by the per-file thumbnail byte cap before any
+    allocation.
+  - The result must carry a PNG header and pass the same side and pixel limits
+    as a local PNG, and the installed loader must accept the pixels.
+  - Malformed values report "the server thumbnail is not valid hexadecimal",
+    "the server thumbnail is not a PNG", or the matching size/limit message.
+
+Live read-back
+  The disposable server held `//depot/assets/scene.ma#1` as a 160x120 stored
+  preview (3,539-byte PNG made for this run) and
+  `//depot/assets/nothumb.ma#1` without any attribute. The ordinary read-only
+  fstat output was:
+
+  ... depotFile //depot/assets/scene.ma
+  ... headRev 1
+  ... attr-thumb 89504e470d0a1a0a0000000d49484452...49454e44ae426082
+
+  ... depotFile //depot/assets/nothumb.ma
+  ... headRev 1
+  (no attr-thumb line)
+
+  The attribute value was written with the existing administrative attribute
+  command, not with a special preview tool. The GUI rendered the `scene.ma`
+  tile from that value and showed the missing-preview reason on `nothumb.ma`.
+
+Cache accounting
+  A stored preview is charged by its decoded PNG bytes and its decoded pixel
+  count, so it participates in the same entry/byte/pixel caps as a local image.
+  The URI identity includes the attribute value hash, so a changed stored
+  preview cannot reuse an older texture.

@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 938 numbered records, contiguous 1–938, and every
+Index status (2026-12-08): 978 numbered records, contiguous 1–978, and every
 record stays named below. The earlier 1–597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
@@ -18,6 +18,8 @@ property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
+Issue #477 adds the persistent-session lock harness, instrumentation, read,
+mixed and write scaling runs, wait detail, decision and checks records 939–948.
 Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
@@ -2650,3 +2652,113 @@ and these documents; no server or client-core code changed.
 Residual: the per-view switching is verified through the in-process GUI model
 and the settings round-trip, not a new live server frame. Sort order remains
 per tab, and only the Jobs table has saved views.
+
+## Persistent-session lock evaluation (2026-12-08)
+
+Issue #477 keeps the existing `Arc<RwLock<State>>` after measuring it with one
+process that holds many protocol connections open and runs many commands per
+connection. Read-only sessions never block on the shared lock. A 25-percent
+write mix reaches 52,798 commands/s at p99 3.4 ms with 64 sessions and 16,018
+commands/s at p99 27.4 ms with 256. The all-write storm saturates above 128
+sessions: 11,404 commands/s at 64, 8,497 at 128 and 4,800 at 256, with the write
+queue at the session count and the guard held for 0.85 of one core at 256.
+The write guard itself averages 0.035 ms; the tail is queueing behind many
+short writers. A striped/row-lock rewrite would have to redesign the
+cross-map checks and the consistent persistence snapshot, so it is not the
+bounded change the issue allowed.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`939-locking-harness.txt`](939-locking-harness.txt) | #477 | One-process, many-connection method, counters, environment and exact flags. |
+| [`940-locking-instrumentation.txt`](940-locking-instrumentation.txt) | #477 | Instrumented guard wrapper, default-off behavior, build and targeted test. |
+| [`941-locking-read-scaling.txt`](941-locking-read-scaling.txt) | #477 | 1/64/256 read sessions: zero blocked shared acquisitions. |
+| [`942-locking-mixed-128.txt`](942-locking-mixed-128.txt) | #477 | 25-percent writes at 64 and 128 sessions. |
+| [`943-locking-mixed-256.txt`](943-locking-mixed-256.txt) | #477 | 25-percent writes at 256 sessions. |
+| [`944-locking-write-128.txt`](944-locking-write-128.txt) | #477 | Write-only at 64 and 128 sessions; the scaling knee. |
+| [`945-locking-write-256.txt`](945-locking-write-256.txt) | #477 | Write-only at 256 sessions; measured saturation. |
+| [`946-locking-wait-detail.txt`](946-locking-wait-detail.txt) | #477 | Raw wait, queue and hold lines behind the tables. |
+| [`947-locking-decision.txt`](947-locking-decision.txt) | #477 | Keep the current lock; reasons and the bounded follow-up. |
+| [`948-locking-checks-residual.txt`](948-locking-checks-residual.txt) | #477 | Checks, no-stats control, residuals and file scope. |
+
+Residual: the run is loopback, plain TCP and tmpfs; the harness omits the final
+`release2` acknowledgement to reuse a connection, so it exercises handlers and
+locks but not the product client's close path. The all-write shape is
+`user-add` only; submit, shelve and sync bursts are not covered.
+## Cross-root folder diff content probe (2026-12-08)
+
+Issue #469 follows folder classification with a bounded `user-print -q`
+payload probe for same-revision pairs on different roots. It compares at most
+32 pairs at 1 MiB per side, labels a completed match "content verified", moves a
+completed difference to Changed, and leaves every unprobed or unreadable row as
+revision identity only. `user-print` exposes no digest and no raw-text mode, so
+text revisions are compared in the server's printed UTF-8 form; binary
+revisions use the raw payload.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`949-folder-diff-byte-probe-design.txt`](949-folder-diff-byte-probe-design.txt) | #469 | Problem, supported command, protocol limit, bounds and state model. |
+| [`950-folder-diff-byte-probe-implementation.txt`](950-folder-diff-byte-probe-implementation.txt) | #469 | Queue, probe schedule, row labels, notice and preserved behaviour. |
+| [`951-folder-diff-byte-probe-equal.txt`](951-folder-diff-byte-probe-equal.txt) | #469 | Equal payloads stay Identical and become content verified. |
+| [`952-folder-diff-byte-probe-different.txt`](952-folder-diff-byte-probe-different.txt) | #469 | Different payloads move the row to Changed and update counts. |
+| [`953-folder-diff-byte-probe-unavailable.txt`](953-folder-diff-byte-probe-unavailable.txt) | #469 | Unreadable sides stay revision identity only and never claim equality. |
+| [`954-folder-diff-probe-size-cap.txt`](954-folder-diff-probe-size-cap.txt) | #469 | 32-pair queue and 1 MiB per-file cap with explicit notice text. |
+| [`955-folder-diff-probe-same-revision-text.txt`](955-folder-diff-probe-same-revision-text.txt) | #469 | Same-revision text pairs are probed; text uses the printed UTF-8 form. |
+| [`956-folder-diff-probe-tests.txt`](956-folder-diff-probe-tests.txt) | #469 | Focused folder diff run: 16 passed. |
+| [`957-folder-diff-probe-check.txt`](957-folder-diff-probe-check.txt) | #469 | Full GUI suite, check, prose, evidence-index and diff results. |
+| [`958-folder-diff-probe-summary.txt`](958-folder-diff-probe-summary.txt) | #469 | Delivered behaviour, protocol limit, files and residuals. |
+
+Residual: the probe's live progress frame was not captured. Only the first 32
+same-revision pairs and the first 1 MiB of each side are proven. Records
+939-948 belong to #477, so the contiguous evidence-index check waits for that
+merge.
+## Server command line and checkpoint modes (2026-12-08)
+
+Issue #506 replaces the permissive startup that ignored unknown arguments. The
+server parses the documented option set, resolves explicit option over
+environment over default, rejects an unknown option before touching a root or
+binding a socket, and runs checkpoint/journal modes without entering the
+listener loop. Case-insensitive mode is refused explicitly because it is not
+implemented.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`959-server-cli-parse.txt`](959-server-cli-parse.txt) | #506 | Parser coverage for the supported options, values, ports and mode flags. |
+| [`960-server-cli-precedence.txt`](960-server-cli-precedence.txt) | #506 | Explicit option beats environment; environment beats the default. |
+| [`961-server-cli-unknown-option.txt`](961-server-cli-unknown-option.txt) | #506 | Unknown option exits 2 with no root and no listener; `-C1` is rejected. |
+| [`962-server-cli-live-root-port-log.txt`](962-server-cli-live-root-port-log.txt) | #506 | Live `-r`, `-p`, `-L`, `-J`, pid file and quiet startup. |
+| [`963-server-cli-journal-option.txt`](963-server-cli-journal-option.txt) | #506 | `-J` selects the active journal and the rotated generation. |
+| [`964-server-cli-checkpoint.txt`](964-server-cli-checkpoint.txt) | #506 | `-jc` writes a SQLite checkpoint, manifests and a truncated journal. |
+| [`965-server-cli-checkpoint-no-listen.txt`](965-server-cli-checkpoint-no-listen.txt) | #506 | A held port proves checkpoint mode never binds. |
+| [`966-server-cli-journal-rotate.txt`](966-server-cli-journal-rotate.txt) | #506 | `-jj` writes numbered journal generations and truncates the active file. |
+| [`967-server-cli-dump-verify-gzip.txt`](967-server-cli-dump-verify-gzip.txt) | #506 | `-jd`, `-z`, `-Z` and `-jv` cover plain and compressed snapshots. |
+| [`968-server-cli-help-and-residual.txt`](968-server-cli-help-and-residual.txt) | #506 | Help text, daemon/inetd/maintenance behavior and the remaining limits. |
+
+Residual: journal snapshots remain full JSON state snapshots rather than an
+append-only record stream, so no journal restore mode is offered. Gzip output
+uses the system `gzip` command. The live runs used empty disposable roots; a
+large-root recovery drill is not part of this record.
+## Expanded thumbnail formats and scene previews (2026-12-08)
+
+Issue #470 keeps the list/80/120/160 grid and extends its pixel sources. PNG
+decodes directly, JPEG/GIF/BMP/WebP use a bounded conversion to a 160 px PNG,
+and a stored `thumb` revision attribute supplies a preview for any row that has
+one, including `.ma`/`.mb` scene files. A scene row without a stored preview
+keeps an explicit reason. The source byte/side/pixel caps and the 256-entry,
+64 MiB and 48-megapixel cache caps are unchanged.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`969-live-thumb80-formats.png`](969-live-thumb80-formats.png) | #470 | Live 80 px grid: PNG, GIF, BMP, JPEG, WebP and a stored scene preview render; broken PNG and missing scene preview are explicit. |
+| [`970-live-thumb160-formats.png`](970-live-thumb160-formats.png) | #470 | Live 160 px grid with the same sources and the full reason lines. |
+| [`971-thumbnail-formats-design.txt`](971-thumbnail-formats-design.txt) | #470 | Source priority, format paths, bounds and refusal vocabulary. |
+| [`972-thumbnail-conversion-path.txt`](972-thumbnail-conversion-path.txt) | #470 | Converter selection, limits, timeout, output validation and cleanup. |
+| [`973-thumbnail-stored-attribute.txt`](973-thumbnail-stored-attribute.txt) | #470 | Folder fstat pass, hex PNG attribute, cache accounting and table bounds. |
+| [`974-thumbnail-maya-missing.txt`](974-thumbnail-maya-missing.txt) | #470 | Missing scene preview reason and the live `nothumb.ma` check. |
+| [`975-thumbnail-tests.txt`](975-thumbnail-tests.txt) | #470 | Focused 17-test run and the new coverage. |
+| [`976-thumbnail-full-check.txt`](976-thumbnail-full-check.txt) | #470 | Full GUI suite, check, prose, diff and the reserved evidence range. |
+| [`977-live-thumbnail-formats.txt`](977-live-thumbnail-formats.txt) | #470 | Live environment, seed, observed frames and cache lines. |
+| [`978-thumbnail-summary.txt`](978-thumbnail-summary.txt) | #470 | Behavior summary, checks and residuals. |
+
+Residual: local non-PNG decoding needs a local converter; without one the tile
+is an explicit reason. The stored-preview pass is limited to listings that
+contain a scene file. Only X11 was exercised.
