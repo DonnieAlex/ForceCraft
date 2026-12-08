@@ -274,6 +274,11 @@ Targets:
   - one client may open it for edit/delete;
   - other clients are refused, with owner/client attribution;
   - the lock belongs to the server, not the workspace or client cache.
+- A move touches both paths: another client's exclusive lock on the source or
+  the destination refuses the move before either open record changes.
+- Integrate/copy and merge refuse a destination held by another client. An
+  existing destination keeps its own type; a new destination inherits the
+  source type, so `+l` is decided by the path being opened.
 - Explicit `p4 lock`/`unlock` remains available for non-`+l` files.
 - Submit, revert, client deletion, and unload release locks.
 - Server restart preserves active locks.
@@ -281,14 +286,30 @@ Targets:
   administrator with an auditable action.
 
 ### 5.2 Implementation
-- `locks` table with unique active lock per depot.
-- Lock row: depot, client, user, open action, acquired, last seen, type.
-- Open/edit/delete/reopen/move/integrate consult the lock table inside the same
-  transaction that creates the open record.
+- The active lock is the server-side `opened` row, keyed by the client-local
+  path. It carries depot, client, open action, change, `locked` and file type,
+  so no separate lock table or lock-record schema change is needed.
+- Add, edit/open/delete, reopen, move/move-add, integrate/copy and merge consult
+  that row before inserting the open. A move checks the source and destination;
+  integrate/copy and merge check the destination and use the destination type
+  (falling back to the source type for a new target).
+- Administrative recovery is the explicit form
+  `unlock -f -r <reason> <depot-or-client-path>`. It is super-user only, accepts
+  a reason of 1–512 characters, and acts only on a lock record that meets the
+  documented orphan criterion: the record names no client, or names a client
+  that is absent from the active client map (an unloaded client's archived spec
+  may still supply owner attribution). A lock owned by a live client is
+  refused, even with `-f`; workspace connectivity is not an orphan criterion.
+- A successful recovery removes the orphaned open row (and therefore its lock)
+  and writes a `lock-recovery` JSON audit line to the configured local audit
+  path. The line names the acting admin and client, previous user and client,
+  depot path, reason, and `state-changed` result. Ordinary `unlock` and
+  `unlock -f` without `-r` keep their previous ownership semantics.
 - Replica/multi-server: locks are owned by the commit server; replicas must
   route lock/open decisions upstream rather than deciding locally.
 - No time-based lease expiry by default (reference locks persist); leases only
-  for orphan detection and admin recovery.
+  for orphan detection and admin recovery. The earlier M0 note that takeover
+  was not implemented is superseded by the explicit recovery path above.
 
 ---
 

@@ -1,13 +1,12 @@
 Typemap focused checks (issue #467)
 
 All commands were run from the issue worktree with the shared target
-directory. The new tests are `typemap_text_types_gain_compressed_storage_on_add`,
+directory after merging origin/master. The new tests are
+`typemap_text_types_gain_compressed_storage_on_add`,
 `typemap_matching_is_case_sensitive` and
 `add_applies_typemap_storage_and_keeps_matching_case_sensitive`.
 
 $ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft typemap
-running 0 tests
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 210 filtered out; finished in 0.00s
 running 8 tests
 test type_lock_tests::typemap_ignores_comments_and_uses_first_match ... ok
 test typemap_tests::typemap_matching_is_case_sensitive ... ok
@@ -17,19 +16,26 @@ test typemap_tests::typemap_text_types_gain_compressed_storage_on_add ... ok
 test typemap_tests::valid_typemap_rows_pass ... ok
 test typemap_tests::typemap_history_records_changes_skips_identical_and_caps ... ok
 test stream_creation_tests::add_applies_typemap_storage_and_keeps_matching_case_sensitive ... ok
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 327 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 340 filtered out; finished in 0.00s
 
 $ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft
-running 335 tests
-test result: ok. 335 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 67.70s
+running 348 tests
+test result: ok. 348 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 66.40s
 
 $ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo check -p forcecraft
-    Checking forcecraft v0.2.0 (/home/alessio/OpenCodeProjects/p4d/fc-wt-467/Server)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.95s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+
+The check reports one `unused_assignments` warning at
+`Server/src/main.rs:7909` (`forwarded_request`); it comes from the merged
+#463 lock-forwarding code, not the typemap change.
 
 $ ./scripts/check-original-prose.sh
 original-prose: ok
 prose rc=0
+
+$ ./scripts/check-evidence-index.sh
+evidence-index: ok: 878 numbered files, contiguous 1..878, all indexed
+evidence-index rc=0
 
 $ git diff --check
 diff-check rc=0

@@ -1,0 +1,26 @@
+Move refused when another client holds the source or destination lock
+Task: #463
+
+Focused tests
+-------------
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::move_refuses
+running 2 tests
+test lock_enforcement_tests::move_refuses_a_source_locked_by_another_client ... ok
+test lock_enforcement_tests::move_refuses_a_destination_locked_by_another_client ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored
+
+Observed behavior
+-----------------
+Source case: client ws1 owns the exclusive open of //depot/a.bin. Client ws2
+sends `user-move //depot/a.bin //depot/renamed.bin`. The server sends
+"//depot/a.bin - can't move exclusive file already opened" followed by
+"... //depot/a.bin - also opened by alice@ws1". The state still has exactly
+one open row, owned by ws1, with its original `edit` action; no move/add or
+move/delete was written.
+
+Destination case: ws1 owns //depot/locked.bin. ws2 tries to move
+//depot/src.txt onto that path. The same refusal names alice@ws1 and the only
+open row remains ws1's destination open.
+
+The checks run before any open mutation, so a refused move leaves no partial
+source action or destination record.

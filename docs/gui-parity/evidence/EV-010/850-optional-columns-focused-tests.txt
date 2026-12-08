@@ -1,0 +1,18 @@
+Optional per-view columns — focused verification (issue #465)
+Run 2026-12-08 in worktree /home/alessio/OpenCodeProjects/p4d/fc-wt-465
+Commit 87c8454 (code), merged origin/master a7bea52 -> edca666
+
+$ CARGO_TARGET_DIR=... cargo test -p forcecraft-gui optional_column
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running unittests src/main.rs (/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/build/forcecraft-gui/fec93f476ff7d3cf/out/forcecraft_gui-fec93f476ff7d3cf)
+
+running 6 tests
+test optional_column_tests::saved_layout_before_the_change_and_unknown_entries_keep_the_view ... ok
+test optional_column_tests::optional_visibility_order_and_width_survive_a_relaunch_and_reset_hides_them ... ok
+test optional_column_tests::workspace_and_pending_placeholders_follow_the_loaded_replies ... ok
+test optional_column_tests::missing_metadata_shows_a_placeholder_and_a_real_reply_fills_the_cell ... ok
+test optional_column_tests::optional_columns_default_off_and_can_be_enabled_and_disabled ... ok
+test optional_column_tests::unavailable_column_is_reported_and_cannot_be_reenabled ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 351 filtered out; finished in 0.06s
+

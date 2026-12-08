@@ -1,0 +1,70 @@
+Optional per-view columns — live seed and server state (issue #465)
+2026-12-08, run against a disposable loopback server
+
+Environment
+-----------
+
+- GUI: target/debug/forcecraft-gui, SHA-256
+  45c3d10c45b6201cdadce141557ee175778b6874e8941a77c358bf718ffff46a
+- Server: target/debug/forcecraft, SHA-256
+  a44a6c559a1f80598e1fe8ee6ade35c908a4fe3e6b10bf2e9247f221761b2c15
+- Client: target/debug/fcc, SHA-256
+  50acfffdf1f1815f0fc1a98e6a09b17bcb8a32afa1c2445911dc0c79561970e8
+- Server root: /tmp/opencode/fc465/root
+- Workspaces: accept-ws (classic, root /tmp/opencode/fc465/ws) and stream-ws
+  (stream //streams/dev, root /tmp/opencode/fc465/streamws)
+- Display: existing X11 display :0, WINIT_UNIX_BACKEND=x11; one GUI process
+  per view, isolated settings and socket.
+- Seed used `fcc user -i`, `fcc depot -i`, `fcc stream -i`, `fcc client -i`,
+  `fcc add`, `fcc submit`, `fcc change -i`, `fcc reopen`, `fcc fix` and
+  `fcc shelve`; no vendor binary was involved.
+
+Seed facts used by the columns
+------------------------------
+
+- Change 6 is a pending changelist with a shelf and job JOB-001.
+- Change 7 is a submitted change with job JOB-001.
+- stream-ws stores Stream //streams/dev; accept-ws is a classic workspace and
+  its stored Stream field is empty.
+- `user-clients` still reports only name/date/root/title. Stream and Options
+  are read separately with `user-client -o`.
+
+Server read-back
+----------------
+
+$ fcc clients
+Client accept-ws 2026/12/08 root /tmp/opencode/fc465/ws ''
+Client stream-ws 2026/12/08 root /tmp/opencode/fc465/streamws ''
+
+$ fcc changes -s pending
+$ fcc changes -s shelved
+Change 6 on 2026/12/07 by accept@accept-ws *pending* 'Pending optional columns'
+
+$ fcc fixes -c 6
+JOB-001 fixed by change 6 on 2026/12/07 by accept@accept-ws (open)
+
+$ fcc changes -m 8
+Change 7 on 2026/12/07 by accept@accept-ws 'Submitted optional jobs'
+Change 5 on 2026/12/07 by accept@accept-ws 'Seed second with a job'
+Change 4 on 2026/12/07 by accept@accept-ws 'Seed base'
+Change 3 on 2026/12/07 by accept@accept-ws 'Stream //streams/dev saved.'
+Change 2 on 2026/12/07 by accept@accept-ws 'Stream //streams/main saved.'
+Change 1 on 2026/12/07 by accept@accept-ws 'Stream //streams/main saved.'
+
+$ fcc fixes -c 7
+JOB-001 fixed by change 7 on 2026/12/07 by accept@accept-ws (closed)
+
+$ fcc client -o stream-ws
+Client:	stream-ws
+Root:	/tmp/opencode/fc465/streamws
+Stream:	//streams/dev
+Options:	noallwrite noclobber nocompress unlocked nomodtime normdir noaltsync
+
+The settings files used the normal persisted layout keys, with the optional
+columns enabled and ordered for the capture, for example:
+
+ui.view.pending.columns=change:100.0:1;user:100.0:1;description:600.0:1;files:60.0:1;client:100.0:1;stream:110.0:1;jobs:120.0:1;shelved:80.0:1
+
+ui.view.workspaces.columns=workspace:250.0:1;stream:180.0:1;options:240.0:1;date_accessed:100.0:1;owner:100.0:1;host:120.0:1;root:160.0:1
+
+ui.view.submitted.columns=change:100.0:1;date_submitted:100.0:1;submitted_by:100.0:1;description:700.0:1;client:100.0:1;stream:110.0:1;jobs:120.0:1;shelved:80.0:0
