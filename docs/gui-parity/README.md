@@ -55,7 +55,7 @@ Those strings are isolated (for example `Server/src/spec_help.rs`) and marked co
 ### Status snapshot (last refreshed 2026-12-08, batch 2 close-out)
 
 Last refreshed 2026-12-08 against merged `origin/master`. The numbered EV-010
-set is complete at 898 records, contiguous 1–898 (issue #303 added 615–620, #195 added 750–759,
+set is complete at 1028 records, contiguous 1–1028 (issue #303 added 615–620, #195 added 750–759,
 issue #288 added 621–630, issue #302 added 631–640, issue #166 added 641–650,
 issue #304 added 651–655, issue #289 added 656–665, issue #291 added 666–675,
 issue #290 added 676–685, issue #192 added 686–695, issue #197 added
@@ -65,26 +65,29 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 767–777, #451 added 778, #459 added 779–798, #452 added 799–808, #453 added
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
-#466 added 889–898). The workspace test list is now 1076 tests (server 577,
-client 129, GUI 370) across nine unit targets, one replication integration
-target and two doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
+#466 added 889–898). Later records extend the same set to 1028: #472 added the
+bounded media-preview records 1019–1028. The last full workspace run recorded
+1076 tests (server 577, client 129, GUI 370); the GUI suite is 405 tests at
+this head across nine unit targets, one replication integration target and two
+doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
 client 69/69 and server 81/81 in both.
 
 | Area | Implemented | Deferred/blocked | Notes |
 |---|---:|---:|---|
 | P0 | 19 / 19 | 0 | All 19 rows, including P0-0.1–P0-0.5, have live acceptance records; P0-0.3 is verified by EV-010 155–158, P0-5 global promotion by 819–828, and P0-14 optional columns by 849–858. Residual sub-items remain `[PENDING]`: P0-5 per-file shelf subsets and stream-spec shelving; Submitted `Shelved` is explicitly unavailable because the changes reply carries no shelf state. |
-| P1 | 17 / 17 | 0 | P1-1 through P1-17 are live-verified. Explicit core gaps remain: P1-3 audio/video, P1-7 charset (MFA login and account management now handled), P1-17 MOTD. |
+| P1 | 17 / 17 | 0 | P1-1 through P1-17 are live-verified. Explicit core gaps remain: P1-3 video and compressed-audio preview (PCM WAV is rendered in-app as a bounded waveform; other codecs state the blocker and open externally), P1-7 charset (MFA login and account management now handled), P1-17 MOTD. |
 | P2 | 4 full + 7 partial | 2 blocked | Full: P2-1, P2-6 (read-only native panel; writes stay CLI-only), P2-7 (theme, icon scaling, font pickers and item counts live-verified), P2-11. Partial: P2-2, P2-3, P2-4, P2-9, P2-10 (policy verified under decision 0002; update/analytics/MOTD `[PENDING]`), P2-12, P2-13. Blocked: P2-5 DVCS (#288; supported subset live-verified 2026-12-06 and recorded by #303; [decision 0008](../decisions/0008-dvcs-transfer-boundary.md) keeps transfer, remote records and offline packages out of scope for the 0.2.x line, and #515 owns the wider command surface; clone/fetch/push remain unsupported), P2-8 hosted search/review (#291/#304; decision 0003 keeps local Find File and CLI `grep` as the supported search paths, with the service controls disabled and no endpoint). |
 
 The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (898 numbered
-evidence items, contiguous 1–898). Client parity: 69/69. Server parity: 81/81
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (1028 numbered
+evidence items, contiguous 1–1028). Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
-and store+lazy modes. Workspace tests: 1076 (server 577, client 129, GUI 370), nine unit
-targets, one replication integration target and two empty doc-test targets.
+and store+lazy modes. The last full workspace run recorded 1076 tests (server
+577, client 129, GUI 370); the GUI suite is 405 tests at this head, across nine
+unit targets, one replication integration target and two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
 
@@ -210,7 +213,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 |---|---|---|---|---|---|---|---|---|
 | P1-1 | B | Revision Graph: branch/date/change/client/delete filters, zoom, export | Verified (live, 2026-12-04) | unassigned (B) | Open a graph for a file, filter to one branch/date range, export an image/PDF. | EV-001 §10 P1-1; EV-010 `328`-`337` | `views/revgraph.rs` | P0-7, P0-14 |
 | P1-2 | B | Time-lapse View (text): aging, lifetimes, users, line numbers, whitespace, revision bounds | Done (live verified 2026-12-04) | unassigned (B) | Open TLV for a text file and step revisions with the configured bounds. | EV-001 §10 P1-2; EV-010 `338-tlv-head-rev5.png`–`347-tlv-live-check.txt` | `views/timelapse.rs` | P0-14 |
-| P1-3 | B | Preview pane: text with syntax highlighting, images, audio/video, Markdown, populated Diff Summary | Verified (live, 2026-12-04; bounded syntax highlighting added 2026-12-08 by #471; audio/video [PENDING]) | unassigned (B) | Select a text, PNG and Markdown file; see correct previews; Diff Summary is populated. | EV-001 §10 P1-3; EV-010 `348`-`357`, `989`-`998` | `views/preview.rs`, `views/details.rs`; now `main.rs:draw_preview` | P0-4 |
+| P1-3 | B | Preview pane: text with syntax highlighting, images, audio/video, Markdown, populated Diff Summary | Verified (live, 2026-12-04; bounded syntax highlighting added 2026-12-08 by #471; bounded PCM WAV audio preview and explicit audio/video blockers added 2026-12-08 by #472) | unassigned (B) | Select a text, PNG and Markdown file; see correct previews; Diff Summary is populated. | EV-001 §10 P1-3; EV-010 `348`-`357`, `989`-`998`, `1019`-`1028` | `views/preview.rs`, `views/details.rs`; now `main.rs:draw_preview` | P0-4 |
 | P1-4 | B | Groups, Remote Mappings, Repos, Git References views with basic actions | Verified (live, 2026-12-04) | unassigned (B) | Each view lists live server data and its primary create/edit/delete/sync action works. | EV-010 `358-gui-groups-empty.png`–`367-gui-remotes-gitrefs-unsupported.png`; EV-001 §10 P1-4; EV-001 §4 | `views/secondary.rs`, `data/parsers.rs`; now `main.rs:5502` | P0-14 |
 | P1-5 | C | Generic spec editor for Label, Job, Branch, Stream, Depot, User, Group | Done (live verified) | unassigned (C) | Create/edit one spec of each type; validation errors appear inline; save round-trips. | EV-001 §10 P1-5; EV-001 §5 specs; EV-010 368-377 | `workflows/specs.rs` | P0-7 |
 | P1-6 | C | Stream actions: create/edit/delete, copy/merge spec, populate, sparse/task, unload/reload, resolve | Done (live verified; CLI parity 2026-12-06) | unassigned (C) | Create a child stream, populate it, unload/reload it from the UI, and get the same server spec as the CLI. | EV-001 §10 P1-6; EV-010 378-387, 600-607 | `workflows/specs.rs`, `workflows/streams.rs` | P1-5 |

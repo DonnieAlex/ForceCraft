@@ -1,0 +1,42 @@
+PCM WAV parser and waveform bounds (#472)
+
+Accepted input
+--------------
+- RIFF/WAVE container with a fmt chunk of at least 16 bytes and a data chunk.
+- Codec tag 1 only: uncompressed integer PCM.
+- Bit depth: 8, 16, 24 or 32.
+- Channels: 1 through 8.
+- Sample rate: 1 through 384000 Hz (zero is refused).
+- Block alignment at least channels x bytes-per-sample and non-zero.
+
+Refusals before sample interpretation
+-------------------------------------
+- Not a RIFF/WAVE container.
+- Missing or short fmt chunk, missing data chunk.
+- Codec tag other than 1, including IEEE float and compressed families.
+- Channel count, sample rate or bit depth outside the accepted set.
+- Block alignment too small for the declared channels and sample width.
+- Sample data above 8 MiB.
+- More than 600 seconds of audio.
+- More than 8,000,000 frames.
+- A data chunk with no complete frame.
+
+Decode bounds
+-------------
+- The shared preview byte cap still runs first, before the file is opened, and
+  again on the bytes actually read.
+- The parser walks chunk headers with checked offsets; a chunk that claims more
+  bytes than remain is truncated to the available data and the loop stops.
+- The sample loop runs once per frame for every channel. The frame count and
+  the sample-data byte count bound that work; the time cap bounds the duration.
+- The waveform keeps at most 1200 buckets. Each bucket is the maximum absolute
+  sample in its range, so memory is O(buckets), not O(file size).
+- Drawing collapses the buckets again to the pixel width, so a narrow pane does
+  not paint more than one line per column.
+
+Interpretation
+--------------
+- 8-bit samples are unsigned and centred at 128.
+- 16/24/32-bit samples are signed little-endian and sign-extended as needed.
+- Missing bytes in a malformed chunk become silence, never a panic or an
+  out-of-bounds read.

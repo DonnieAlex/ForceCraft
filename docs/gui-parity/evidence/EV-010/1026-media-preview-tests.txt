@@ -1,0 +1,33 @@
+Media preview focused tests (#472)
+
+Command
+-------
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft-gui preview_limit_tests
+
+Result
+------
+9 passed, 0 failed, 0 ignored (396 filtered out).
+
+New cases
+---------
+- pcm_wav_preview_decodes_a_bounded_waveform
+  Supported local PCM WAV sample: metadata, frame count, duration, peak values,
+  format label and audio/video classification.
+- compressed_audio_and_video_report_a_precise_blocker
+  Non-PCM WAV tag, MP3 extension and MP4 video message. Each reason names the
+  missing decoder or codec assets and the external-player path.
+- over_long_audio_is_refused_before_sample_decoding
+  The 700-second fixture is refused at the 600-second cap.
+- audio_reads_share_the_preview_payload_cap
+  A 65-byte file is refused at a 64-byte cap with the "Audio preview" label.
+- external_media_open_reports_a_missing_local_copy
+  A depot path with no local copy refuses the external launch and states the
+  sync/mapping remedy.
+
+Existing cases
+--------------
+The four earlier preview-limit cases still pass: cap parsing, inclusive
+boundary and over-cap refusal for text and image, diff cap refusal, and small
+text/image/diff shapes. The audio path therefore reuses the same cap behaviour
+rather than replacing it.

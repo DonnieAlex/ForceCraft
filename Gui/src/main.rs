@@ -1084,12 +1084,14 @@ const TLV_DEEP_REASON: &str =
 
 // File preview pane (P1-3). Text is capped after decoding; the byte cap is a
 // second guard so a single selection can never pull an unbounded payload into
-// memory. Text and image previews, text and image diffs, diff summaries and
-// resolve diffs share one payload cap. Depot fetches use the same cap and abort
-// the command when exceeded; local reads refuse an oversized file before
-// reading it. The default is 8 MiB. `FORCECRAFT_GUI_PREVIEW_MAX_MB` overrides
-// it with a whole number from 1 through 256; an invalid value falls back to the
-// default. The cap is read once per process.
+// memory. Text, image, Markdown and PCM WAV previews, text and image diffs,
+// diff summaries and resolve diffs share one payload cap. Depot fetches use the
+// same cap and abort the command when exceeded; local reads refuse an oversized
+// file before reading it. The default is 8 MiB.
+// `FORCECRAFT_GUI_PREVIEW_MAX_MB` overrides it with a whole number from 1
+// through 256; an invalid value falls back to the default. The cap is read once
+// per process. Audio adds independent duration, frame and sample-data limits
+// so decode work stays bounded even when the byte cap is raised.
 const PREVIEW_DIFF_MAX_MIB_ENV: &str = "FORCECRAFT_GUI_PREVIEW_MAX_MB";
 const PREVIEW_DIFF_MAX_MIB_DEFAULT: u32 = 8;
 const PREVIEW_DIFF_MAX_MIB_MIN: u32 = 1;
@@ -1099,6 +1101,16 @@ const PREVIEW_MAX_LINES: usize = 5_000;
 const PREVIEW_MARKDOWN_MAX_LINES: usize = 2_000;
 const PREVIEW_CACHE_LIMIT: usize = 6;
 const PREVIEW_CACHE_BYTES: usize = 64 * 1024 * 1024;
+// Audio preview decodes only uncompressed PCM WAV. The byte cap above still
+// applies to the file; these limits bound the decode work independently of an
+// operator-raised environment cap. Longer files and larger sample-data blocks
+// are refused before any sample is interpreted, never partially decoded.
+const AUDIO_PREVIEW_MAX_SECONDS: u64 = 600;
+const AUDIO_PREVIEW_MAX_FRAMES: u64 = 8_000_000;
+const AUDIO_PREVIEW_MAX_DECODE_BYTES: usize = 8 * 1024 * 1024;
+const AUDIO_PREVIEW_MAX_BUCKETS: usize = 1200;
+const AUDIO_PREVIEW_MAX_CHANNELS: u16 = 8;
+const AUDIO_PREVIEW_MAX_SAMPLE_RATE: u32 = 384_000;
 
 /// Parse the preview/diff cap in MiB. `None` means the variable is unset and
 /// selects the default; malformed or out-of-range values are rejected so the
@@ -8929,6 +8941,8 @@ enum PreviewKind {
     Text,
     Markdown,
     Image,
+    Audio,
+    Video,
     Binary,
 }
 
@@ -8969,6 +8983,32 @@ struct PreviewContent {
     truncated: bool,
 }
 
+/// A bounded waveform summary for a PCM WAV file. `peaks` holds one maximum
+/// absolute sample per bucket, never the decoded sample stream itself.
+#[derive(Clone, Debug, PartialEq)]
+struct AudioPreview {
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    frames: u64,
+    duration_secs: f64,
+    peaks: Vec<f32>,
+}
+
+impl AudioPreview {
+    fn format_label(&self) -> String {
+        let channels = if self.channels == 1 {
+            "1 channel".to_string()
+        } else {
+            format!("{} channels", self.channels)
+        };
+        format!(
+            "WAV PCM · {} Hz · {channels} · {}-bit",
+            self.sample_rate, self.bits_per_sample
+        )
+    }
+}
+
 struct PreviewMessage {
     request: u64,
     key: String,
@@ -8987,6 +9027,7 @@ struct PreviewState {
     truncated: bool,
     lines: Vec<String>,
     dimensions: Option<(u32, u32)>,
+    audio: Option<AudioPreview>,
     request: u64,
     rx: Option<Receiver<PreviewMessage>>,
     fetch_buf: Vec<u8>,
@@ -9691,6 +9732,41 @@ fn is_markdown_ext(ext: &str) -> bool {
     matches!(ext, "md" | "markdown" | "mdown" | "mkd" | "mkdn")
 }
 
+fn is_audio_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "wav" | "wave" | "mp3" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "aac" | "wma"
+    )
+}
+
+fn is_video_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mp4" | "m4v" | "mov" | "avi" | "mkv" | "webm" | "wmv" | "mpg" | "mpeg"
+            | "ogv" | "flv" | "3gp"
+    )
+}
+
+fn is_pcm_wav_ext(ext: &str) -> bool {
+    matches!(ext, "wav" | "wave")
+}
+
+fn audio_codec_message(ext: &str) -> String {
+    format!(
+        "{} audio preview needs a decoder this build does not include, and no codec \
+         assets are bundled. The file was not decoded. Open it in an external player.",
+        ext.to_ascii_uppercase()
+    )
+}
+
+fn video_codec_message(ext: &str) -> String {
+    format!(
+        "{} video preview needs a decoder this build does not include, and no codec \
+         assets are bundled. The file was not decoded. Open it in an external player.",
+        ext.to_ascii_uppercase()
+    )
+}
+
 fn is_binary_ext(ext: &str) -> bool {
     matches!(
         ext,
@@ -9729,32 +9805,15 @@ fn is_binary_ext(ext: &str) -> bool {
             | "otf"
             | "woff"
             | "woff2"
-            | "mp3"
-            | "wav"
-            | "flac"
-            | "ogg"
-            | "m4a"
-            | "aac"
-            | "mp4"
-            | "mov"
-            | "avi"
-            | "mkv"
-            | "webm"
-            | "wmv"
-    )
+    ) || is_audio_ext(ext)
+        || is_video_ext(ext)
 }
 
 fn binary_preview_message(ext: &str) -> String {
-    if matches!(
-        ext,
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac"
-    ) {
-        "Audio preview is not supported in this build. Use an external player.".to_string()
-    } else if matches!(
-        ext,
-        "mp4" | "mov" | "avi" | "mkv" | "webm" | "wmv"
-    ) {
-        "Video preview is not supported in this build. Use an external player.".to_string()
+    if is_audio_ext(ext) {
+        audio_codec_message(ext)
+    } else if is_video_ext(ext) {
+        video_codec_message(ext)
     } else if matches!(ext, "zip" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "tar") {
         "Archive content is not previewed. Use an external archive tool.".to_string()
     } else {
@@ -9763,7 +9822,11 @@ fn binary_preview_message(ext: &str) -> String {
 }
 
 fn preview_kind_for(ext: &str, filetype: &str) -> PreviewKind {
-    if is_image_ext(ext) {
+    if is_audio_ext(ext) {
+        PreviewKind::Audio
+    } else if is_video_ext(ext) {
+        PreviewKind::Video
+    } else if is_image_ext(ext) {
         PreviewKind::Image
     } else if is_markdown_ext(ext) {
         PreviewKind::Markdown
@@ -9772,6 +9835,201 @@ fn preview_kind_for(ext: &str, filetype: &str) -> PreviewKind {
     } else {
         PreviewKind::Text
     }
+}
+
+fn format_media_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "0:00".to_string();
+    }
+    if seconds < 10.0 {
+        return format!("{seconds:.2} s");
+    }
+    let total = seconds.round() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+/// Decode one integer PCM sample from a little-endian WAV data block. The
+/// caller has already checked the sample width and the frame bounds, so a
+/// missing byte can only mean a malformed chunk; it becomes silence rather than
+/// an out-of-bounds read.
+fn wav_pcm_sample(bytes: &[u8], offset: usize, bits: u16) -> f32 {
+    match bits {
+        8 => {
+            let value = bytes.get(offset).copied().unwrap_or(128) as i32 - 128;
+            value as f32 / 128.0
+        }
+        16 => read_u16_le(bytes, offset).unwrap_or(0) as i16 as f32 / 32_768.0,
+        24 => {
+            let raw = read_u24_le(bytes, offset).unwrap_or(0);
+            let value = if raw & 0x80_0000 != 0 {
+                raw as i32 - 0x100_0000
+            } else {
+                raw as i32
+            };
+            value as f32 / 8_388_608.0
+        }
+        32 => read_u32_le(bytes, offset).unwrap_or(0) as i32 as f32 / 2_147_483_648.0,
+        _ => 0.0,
+    }
+}
+
+/// Parse a RIFF/WAVE file into a bounded waveform summary. Only uncompressed
+/// integer PCM is decoded (8/16/24/32-bit, up to eight channels). Compressed
+/// codecs, long recordings and large sample blocks are refused with a reason
+/// before any sample loop runs, so decode work is bounded by the caps above.
+fn decode_audio_preview(ext: &str, bytes: &[u8]) -> Result<AudioPreview, String> {
+    if !is_pcm_wav_ext(ext) {
+        return Err(audio_codec_message(ext));
+    }
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(
+            "Audio preview supports uncompressed PCM WAV. This file is not a RIFF/WAVE \
+             container and was not decoded. Open it in an external player."
+                .to_string(),
+        );
+    }
+    let mut offset = 12usize;
+    let mut format: Option<(u16, u16, u32, u16, u16)> = None;
+    let mut data: Option<(usize, usize)> = None;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let declared = read_u32_le(bytes, offset + 4).unwrap_or(0) as usize;
+        let body = offset + 8;
+        let available = bytes.len() - body;
+        let size = declared.min(available);
+        if id == b"fmt " {
+            if size < 16 {
+                return Err(
+                    "The WAV format chunk is incomplete; the file was not decoded. Open it \
+                     in an external player."
+                        .to_string(),
+                );
+            }
+            let format_tag = read_u16_le(bytes, body).unwrap_or(0);
+            let channels = read_u16_le(bytes, body + 2).unwrap_or(0);
+            let sample_rate = read_u32_le(bytes, body + 4).unwrap_or(0);
+            let block_align = read_u16_le(bytes, body + 12).unwrap_or(0);
+            let bits = read_u16_le(bytes, body + 14).unwrap_or(0);
+            format = Some((format_tag, channels, sample_rate, block_align, bits));
+        } else if id == b"data" {
+            data = Some((body, size));
+        }
+        if declared > available {
+            break;
+        }
+        offset = body.saturating_add(declared).saturating_add(declared & 1);
+    }
+    let Some((format_tag, channels, sample_rate, block_align, bits)) = format else {
+        return Err(
+            "The WAV has no format chunk; the file was not decoded. Open it in an external \
+             player."
+                .to_string(),
+        );
+    };
+    if format_tag != 1 {
+        return Err(format!(
+            "The WAV codec tag {format_tag} is not uncompressed PCM; this build has no \
+             compressed-audio decoder and bundles no codec assets. The file was not decoded. \
+             Open it in an external player."
+        ));
+    }
+    if channels == 0 || channels > AUDIO_PREVIEW_MAX_CHANNELS {
+        return Err(format!(
+            "The WAV declares {channels} channels; audio preview decodes 1 to {} channels. \
+             The file was not decoded.",
+            AUDIO_PREVIEW_MAX_CHANNELS
+        ));
+    }
+    if sample_rate == 0 || sample_rate > AUDIO_PREVIEW_MAX_SAMPLE_RATE {
+        return Err(format!(
+            "The WAV declares a {sample_rate} Hz sample rate; audio preview decodes up to {} \
+             Hz. The file was not decoded.",
+            AUDIO_PREVIEW_MAX_SAMPLE_RATE
+        ));
+    }
+    if !matches!(bits, 8 | 16 | 24 | 32) {
+        return Err(format!(
+            "The WAV declares {bits}-bit samples; audio preview decodes 8, 16, 24 or 32-bit \
+             PCM. The file was not decoded."
+        ));
+    }
+    let bytes_per_sample = usize::from(bits / 8);
+    let minimum_align = usize::from(channels) * bytes_per_sample;
+    if usize::from(block_align) < minimum_align || block_align == 0 {
+        return Err(format!(
+            "The WAV block alignment ({block_align} bytes) cannot hold {channels} channels of \
+             {bits}-bit samples. The file was not decoded."
+        ));
+    }
+    let Some((data_start, data_len)) = data else {
+        return Err(
+            "The WAV has no data chunk; the file was not decoded. Open it in an external \
+             player."
+                .to_string(),
+        );
+    };
+    if data_len > AUDIO_PREVIEW_MAX_DECODE_BYTES {
+        return Err(format!(
+            "The WAV sample data is {}; audio preview decodes at most {}. The file was not \
+             decoded. Open it in an external player.",
+            human_bytes(data_len),
+            human_bytes(AUDIO_PREVIEW_MAX_DECODE_BYTES)
+        ));
+    }
+    let frames = data_len as u64 / u64::from(block_align);
+    if frames == 0 {
+        return Err(
+            "The WAV data chunk holds no complete audio frames; the file was not decoded."
+                .to_string(),
+        );
+    }
+    let duration_secs = frames as f64 / f64::from(sample_rate);
+    if duration_secs > AUDIO_PREVIEW_MAX_SECONDS as f64 {
+        return Err(format!(
+            "The audio is {} long; audio preview decodes at most {} ({} seconds). The file \
+             was not decoded. Open it in an external player.",
+            format_media_duration(duration_secs),
+            format_media_duration(AUDIO_PREVIEW_MAX_SECONDS as f64),
+            AUDIO_PREVIEW_MAX_SECONDS
+        ));
+    }
+    if frames > AUDIO_PREVIEW_MAX_FRAMES {
+        return Err(format!(
+            "The audio holds {frames} frames; audio preview decodes at most \
+             {AUDIO_PREVIEW_MAX_FRAMES}. The file was not decoded. Open it in an external \
+             player."
+        ));
+    }
+    let buckets = (frames as usize).min(AUDIO_PREVIEW_MAX_BUCKETS);
+    let mut peaks = vec![0f32; buckets];
+    let step = usize::from(block_align);
+    for frame in 0..frames as usize {
+        let start = data_start + frame * step;
+        let mut peak = 0f32;
+        for channel in 0..usize::from(channels) {
+            let sample = wav_pcm_sample(bytes, start + channel * bytes_per_sample, bits).abs();
+            peak = peak.max(sample);
+        }
+        let bucket = frame as u128 * buckets as u128 / frames as u128;
+        if let Some(slot) = peaks.get_mut(bucket as usize) {
+            *slot = slot.max(peak);
+        }
+    }
+    Ok(AudioPreview {
+        sample_rate,
+        channels,
+        bits_per_sample: bits,
+        frames,
+        duration_secs,
+        peaks,
+    })
 }
 
 /// Cap decoded text at the preview limits without splitting a UTF-8 character.
@@ -10027,10 +10285,10 @@ fn read_local_preview_with_limit(
     if !metadata.is_file() {
         return Err(format!("Not a regular file: {path}"));
     }
-    let label = if kind == PreviewKind::Image {
-        "Image preview"
-    } else {
-        "Text preview"
+    let label = match kind {
+        PreviewKind::Image => "Image preview",
+        PreviewKind::Audio => "Audio preview",
+        _ => "Text preview",
     };
     check_preview_payload_limit(label, metadata.len(), max)?;
     let file =
@@ -11825,6 +12083,61 @@ fn syntax_layout_job(line: &str, spans: &[SyntaxSpan]) -> egui::text::LayoutJob 
         );
     }
     job
+}
+
+fn draw_audio_preview(ui: &mut egui::Ui, audio: &AudioPreview) {
+    ui.label(
+        RichText::new(audio.format_label())
+            .monospace()
+            .size(11.0)
+            .color(theme_text_dim()),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Duration {} · {} frames",
+            format_media_duration(audio.duration_secs),
+            audio.frames
+        ))
+        .size(11.0)
+        .color(theme_text_dim()),
+    );
+    let available = ui.available_size();
+    let height = available.y.max(80.0).min(220.0);
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(available.x.max(1.0), height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, theme_bg_alt());
+    let mid = rect.center().y;
+    painter.line_segment(
+        [Pos2::new(rect.left(), mid), Pos2::new(rect.right(), mid)],
+        Stroke::new(1.0_f32, theme_hairline()),
+    );
+    if audio.peaks.is_empty() {
+        return;
+    }
+    let columns = (rect.width().round() as usize).clamp(1, AUDIO_PREVIEW_MAX_BUCKETS);
+    let mut column_peaks = vec![0f32; columns];
+    let count = audio.peaks.len();
+    for (index, peak) in audio.peaks.iter().enumerate() {
+        let column = (index.saturating_mul(columns) / count).min(columns - 1);
+        column_peaks[column] = column_peaks[column].max(*peak);
+    }
+    let amplitude = rect.height() * 0.42;
+    let width = rect.width();
+    for (index, peak) in column_peaks.iter().enumerate() {
+        let half = peak.clamp(0.0, 1.0) * amplitude;
+        if half < 0.5 {
+            continue;
+        }
+        let x = rect.left() + (index as f32 + 0.5) * width / columns as f32;
+        painter.line_segment(
+            [Pos2::new(x, mid - half), Pos2::new(x, mid + half)],
+            Stroke::new(1.0_f32, theme_accent()),
+        );
+    }
 }
 
 fn draw_text_preview(
@@ -49698,6 +50011,16 @@ impl App {
                 self.preview.pending_fetch = false;
                 return;
             }
+            if target.kind == PreviewKind::Video {
+                self.preview.error = Some(video_codec_message(&target.ext));
+                self.preview.pending_fetch = false;
+                return;
+            }
+            if target.kind == PreviewKind::Audio && !is_pcm_wav_ext(&target.ext) {
+                self.preview.error = Some(audio_codec_message(&target.ext));
+                self.preview.pending_fetch = false;
+                return;
+            }
             if let Some(content) = self.preview_cache.get(&target.key).cloned() {
                 self.apply_preview_bytes(content.bytes, content.truncated);
                 return;
@@ -49825,6 +50148,7 @@ impl App {
         self.preview.truncated = truncated;
         self.preview.lines.clear();
         self.preview.dimensions = None;
+        self.preview.audio = None;
         self.preview.bytes = Some(bytes.clone());
         let mut cacheable = true;
         match self.preview.kind {
@@ -49874,6 +50198,19 @@ impl App {
             }
             PreviewKind::Binary => {
                 self.preview.error = Some(binary_preview_message(&self.preview.ext));
+            }
+            PreviewKind::Audio => match decode_audio_preview(&self.preview.ext, &bytes[..]) {
+                Ok(audio) => {
+                    self.preview.audio = Some(audio);
+                }
+                Err(message) => {
+                    self.preview.error = Some(message);
+                    cacheable = false;
+                }
+            },
+            PreviewKind::Video => {
+                self.preview.error = Some(video_codec_message(&self.preview.ext));
+                cacheable = false;
             }
             PreviewKind::Text | PreviewKind::Markdown => {
                 match decode_preview_text(&bytes[..], truncated, &self.preview.ext) {
@@ -49956,6 +50293,12 @@ impl App {
         };
         self.ensure_preview(&target);
         let language = preview_syntax_language(&target.ext, self.preview.truncated);
+        let media_path = if target.depot.is_empty() {
+            target.local.clone()
+        } else {
+            target.depot.clone()
+        };
+        let mut open_media = false;
 
         let inner = rect.shrink2(Vec2::new(10.0, 4.0));
         let mut markdown = self.preview_markdown;
@@ -50034,6 +50377,20 @@ impl App {
                     }
                 });
                 ui.separator();
+                if matches!(target.kind, PreviewKind::Audio | PreviewKind::Video) {
+                    ui.horizontal(|ui| {
+                        if ui.button("Open in external player").clicked() {
+                            open_media = true;
+                        }
+                        if target.kind == PreviewKind::Audio && is_pcm_wav_ext(&target.ext) {
+                            ui.label(
+                                RichText::new("Bounded waveform preview")
+                                    .size(11.0)
+                                    .color(theme_text_dim()),
+                            );
+                        }
+                    });
+                }
                 if let Some(error) = &self.preview.error {
                     ui.label(RichText::new(error).color(theme_diff_remove()));
                 } else if self.preview.loading || self.preview.pending_fetch {
@@ -50080,6 +50437,10 @@ impl App {
                                 );
                             });
                     }
+                } else if target.kind == PreviewKind::Audio {
+                    if let Some(audio) = &self.preview.audio {
+                        draw_audio_preview(ui, audio);
+                    }
                 } else if target.kind == PreviewKind::Binary {
                     ui.label(
                         RichText::new("No text preview is available for this file type.")
@@ -50104,6 +50465,9 @@ impl App {
                 }
             },
         );
+        if open_media {
+            self.open_external(&media_path);
+        }
         if changed {
             self.preview_markdown = markdown;
             self.preview_image_fit = fit;
@@ -82824,15 +83188,62 @@ mod activity_cancel_tests {
 #[cfg(test)]
 mod preview_limit_tests {
     use super::{
-        check_preview_payload_limit, decode_preview_text, parse_diff_text_with_limit,
-        parse_preview_diff_max_mib, read_local_image_bytes_with_limit,
-        read_local_preview_with_limit, DiffLineKind, PreviewKind,
-        PREVIEW_DIFF_MAX_MIB_DEFAULT, PREVIEW_DIFF_MAX_MIB_MAX, PREVIEW_DIFF_MAX_MIB_MIN,
+        audio_codec_message, check_preview_payload_limit, decode_audio_preview,
+        decode_preview_text, format_media_duration, parse_diff_text_with_limit,
+        parse_preview_diff_max_mib, preview_kind_for, read_local_image_bytes_with_limit,
+        read_local_preview_with_limit, video_codec_message, App, DiffLineKind, PreviewKind,
+        SettingsTestGuard, PREVIEW_DIFF_MAX_MIB_DEFAULT, PREVIEW_DIFF_MAX_MIB_MAX,
+        PREVIEW_DIFF_MAX_MIB_MIN, egui,
     };
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TestFile(PathBuf);
+
+    /// Build a tiny RIFF/WAVE fixture. The caller chooses the codec tag so an
+    /// unsupported-codec case can reuse the same valid container shape.
+    fn pcm_wav(tag: u16, sample_rate: u32, channels: u16, bits: u16, frames: usize) -> Vec<u8> {
+        let bytes_per_sample = usize::from(bits / 8);
+        let block_align = usize::from(channels) * bytes_per_sample;
+        let data_len = frames * block_align;
+        let mut out = Vec::with_capacity(44 + data_len);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&((sample_rate as usize * block_align) as u32).to_le_bytes());
+        out.extend_from_slice(&(block_align as u16).to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for frame in 0..frames {
+            for channel in 0..usize::from(channels) {
+                let value: i16 = if (frame + channel) % 2 == 0 {
+                    16_384
+                } else {
+                    -16_384
+                };
+                match bits {
+                    8 => out.push((i32::from(value) / 256 + 128) as u8),
+                    16 => out.extend_from_slice(&value.to_le_bytes()),
+                    24 => {
+                        let wide = i32::from(value) << 8;
+                        out.extend_from_slice(&wide.to_le_bytes()[0..3]);
+                    }
+                    32 => {
+                        let wide = i32::from(value) << 16;
+                        out.extend_from_slice(&wide.to_le_bytes());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
 
     impl TestFile {
         fn new(tag: &str, bytes: &[u8]) -> Self {
@@ -82940,6 +83351,100 @@ mod preview_limit_tests {
         .expect("small diff");
         assert_eq!(parsed.rows[1].kind, DiffLineKind::Remove);
         assert_eq!(parsed.rows[2].kind, DiffLineKind::Add);
+    }
+
+    #[test]
+    fn pcm_wav_preview_decodes_a_bounded_waveform() {
+        let bytes = pcm_wav(1, 8_000, 1, 16, 32);
+        let audio = decode_audio_preview("wav", &bytes).expect("PCM WAV preview");
+        assert_eq!(audio.sample_rate, 8_000);
+        assert_eq!(audio.channels, 1);
+        assert_eq!(audio.bits_per_sample, 16);
+        assert_eq!(audio.frames, 32);
+        assert!((audio.duration_secs - 32.0 / 8_000.0).abs() < 1e-9);
+        assert_eq!(audio.peaks.len(), 32);
+        assert!(
+            audio
+                .peaks
+                .iter()
+                .all(|peak| (*peak - 0.5).abs() < 0.01),
+            "{:?}",
+            audio.peaks
+        );
+        assert!(audio.format_label().contains("WAV PCM"));
+        assert!(audio.format_label().contains("8000 Hz"));
+        assert_eq!(format_media_duration(700.0), "11:40");
+        assert!(matches!(preview_kind_for("wav", ""), PreviewKind::Audio));
+        assert!(matches!(preview_kind_for("mp4", ""), PreviewKind::Video));
+
+        let file = TestFile::new("pcm-wav", &bytes);
+        let (read, truncated) = read_local_preview_with_limit(
+            file.path().to_str().unwrap(),
+            PreviewKind::Audio,
+            4096,
+        )
+        .expect("a local PCM WAV at the cap is read");
+        assert_eq!(read, bytes);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn compressed_audio_and_video_report_a_precise_blocker() {
+        let float_wav = pcm_wav(3, 8_000, 1, 16, 8);
+        let reason = decode_audio_preview("wav", &float_wav)
+            .expect_err("a non-PCM codec tag must be refused");
+        assert!(reason.contains("codec tag 3"), "{reason}");
+        assert!(reason.contains("not decoded"), "{reason}");
+        assert!(reason.contains("external player"), "{reason}");
+
+        let reason = decode_audio_preview("mp3", b"ID3").expect_err("MP3 needs a decoder");
+        assert!(reason.contains("MP3"), "{reason}");
+        assert!(reason.contains("no codec assets"), "{reason}");
+        assert!(reason.contains("external player"), "{reason}");
+
+        let reason = video_codec_message("mp4");
+        assert!(reason.contains("MP4"), "{reason}");
+        assert!(reason.contains("video"), "{reason}");
+        assert!(reason.contains("external player"), "{reason}");
+        assert_eq!(reason, audio_codec_message("mp4").replace("audio", "video"));
+    }
+
+    #[test]
+    fn over_long_audio_is_refused_before_sample_decoding() {
+        // One Hz keeps the fixture tiny while describing a 700-second stream.
+        let bytes = pcm_wav(1, 1, 1, 8, 700);
+        let reason = decode_audio_preview("wav", &bytes)
+            .expect_err("audio beyond the time cap must be refused");
+        assert!(reason.contains("11:40"), "{reason}");
+        assert!(reason.contains("10:00"), "{reason}");
+        assert!(reason.contains("not decoded"), "{reason}");
+    }
+
+    #[test]
+    fn audio_reads_share_the_preview_payload_cap() {
+        let over = TestFile::new("audio-over", &vec![0u8; 65]);
+        let reason = read_local_preview_with_limit(
+            over.path().to_str().unwrap(),
+            PreviewKind::Audio,
+            64,
+        )
+        .expect_err("an over-cap audio file must be refused before decoding");
+        assert!(reason.contains("Audio preview"), "{reason}");
+        assert!(reason.contains("limit"), "{reason}");
+        assert!(reason.contains("not loaded"), "{reason}");
+    }
+
+    #[test]
+    fn external_media_open_reports_a_missing_local_copy() {
+        let _settings = SettingsTestGuard::new("media-missing");
+        let mut app = App::new(egui::Context::default(), None);
+        assert!(!app.open_external("//depot/media/clip.mp4"));
+        assert!(
+            app.status.contains("File is not available locally"),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains("Sync it"), "{}", app.status);
     }
 }
 

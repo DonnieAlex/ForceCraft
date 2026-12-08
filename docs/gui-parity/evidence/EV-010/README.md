@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 998 numbered records, contiguous 1-998, and every
+Index status (2026-12-08): 1028 numbered records, contiguous 1-1028, and every
 record stays named below. The earlier 1-597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
@@ -24,7 +24,9 @@ Issue #469 adds the cross-root folder diff byte probe records 949–958. Issue
 #506 adds the server command line and checkpoint records 959–968. Issue #470
 adds the expanded thumbnail formats and scene preview records 969–978. Issue
 #507 adds the filetype keyword, mode-bit, auto-detection, alias, retention and
-check records 979–988.
+check records 979–988. Issue #472 adds the bounded media-preview design, PCM WAV
+sample and waveform, codec, time-cap, over-cap, missing-copy, test, check and
+summary records 1019–1028.
 Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
@@ -2822,3 +2824,34 @@ Residual: highlighting is line-local, so a block comment or triple-quoted string
 that continues on the next line restarts plain. It is a lexical preview aid, not
 a parser. An over-cap file was not recaptured live; the byte cap stays covered
 by 348–357 and the new line/character fallback test.
+
+## Bounded media preview (2026-12-08)
+
+Issue #472 adds one decoded media type to the Preview tab: uncompressed PCM WAV
+renders as a bounded waveform with sample rate, channel count, bit depth,
+duration and frame count. Compressed audio and every video container state the
+exact no-decoder/no-codec-assets blocker and offer the existing validated
+external-open action. No playback, audio output, frame extraction or bundled
+codec asset is added. Text, Markdown, image and binary routing and the shared
+byte cap are unchanged.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1019-media-preview-design.txt`](1019-media-preview-design.txt) | #472 | Classification, fetch flow, external-open path and the no-player boundary. |
+| [`1020-media-preview-wav-sample.txt`](1020-media-preview-wav-sample.txt) | #472 | Deterministic 8 kHz/16-bit mono PCM fixture and decoded metadata. |
+| [`1021-media-preview-waveform.txt`](1021-media-preview-waveform.txt) | #472 | Accepted PCM shapes, pre-decode refusals and waveform/decode bounds. |
+| [`1022-media-preview-unsupported-codec.txt`](1022-media-preview-unsupported-codec.txt) | #472 | Non-PCM WAV tag, MP3 and MP4 reasons and the external-player action. |
+| [`1023-media-preview-time-cap.txt`](1023-media-preview-time-cap.txt) | #472 | A 700-second stream refused at the 600-second cap before decode. |
+| [`1024-media-preview-over-cap.txt`](1024-media-preview-over-cap.txt) | #472 | Audio shares the preview payload cap and refuses over-cap bytes. |
+| [`1025-media-preview-missing-local.txt`](1025-media-preview-missing-local.txt) | #472 | Depot-only selection with no local copy and the sync/mapping remedy. |
+| [`1026-media-preview-tests.txt`](1026-media-preview-tests.txt) | #472 | Focused 9-test run and coverage map. |
+| [`1027-media-preview-check.txt`](1027-media-preview-check.txt) | #472 | `cargo check`, the 405-test GUI suite and repository checks. |
+| [`1028-media-preview-summary.txt`](1028-media-preview-summary.txt) | #472 | Delivered behaviour, source map and residuals. |
+
+Residual: the waveform is amplitude-only and not a transport. Video and
+compressed audio remain external-open states because this build has no decoder
+and bundles no codec assets. WAV beyond the byte, time, frame or sample-data
+limit is refused rather than partially decoded. No live GUI frame was captured
+for this change; the supported sample and failure paths are deterministic
+parser and reader tests, while the shared preview renderer is covered by
+348–357.

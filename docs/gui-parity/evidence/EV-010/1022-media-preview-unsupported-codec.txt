@@ -1,0 +1,28 @@
+Unsupported codec messages (#472)
+
+Non-PCM WAV tag
+---------------
+The PCM fixture is rebuilt with format tag 3 (IEEE float) while keeping the same
+valid container shape. decode_audio_preview refuses it with:
+
+  The WAV codec tag 3 is not uncompressed PCM; this build has no
+  compressed-audio decoder and bundles no codec assets. The file was not
+  decoded. Open it in an external player.
+
+Compressed audio by extension
+-----------------------------
+An MP3 fixture is refused before the reader runs:
+
+  MP3 audio preview needs a decoder this build does not include, and no codec
+  assets are bundled. The file was not decoded. Open it in an external player.
+
+Video by extension
+------------------
+An MP4 selection is classified as Video and refused with:
+
+  MP4 video preview needs a decoder this build does not include, and no codec
+  assets are bundled. The file was not decoded. Open it in an external player.
+
+The preview pane shows the reason in the error colour and keeps the
+"Open in external player" button. No frame, thumbnail or fake transport is
+drawn for these files.

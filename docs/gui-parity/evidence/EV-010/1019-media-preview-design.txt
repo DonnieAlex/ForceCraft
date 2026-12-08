@@ -1,0 +1,39 @@
+Bounded media preview design (#472)
+
+Scope
+-----
+The Preview tab gains one decoded media type and one explicit blocker:
+
+- In-app: uncompressed PCM WAV rendered as a bounded waveform with sample rate,
+  channel count, bit depth, duration and frame count.
+- Not in-app: compressed audio (MP3, FLAC, OGG/Opus, M4A/AAC, WMA) and every
+  video container. Each states that this build has no decoder and bundles no
+  codec assets, then offers the existing validated external launch.
+
+No playback, audio output, video frame extraction or simulated player surface is
+added. The waveform is a static content preview, not a transport control.
+
+Flow
+----
+1. preview_kind_for classifies audio extensions as Audio, video extensions as
+   Video, and leaves text, Markdown, image and binary routing unchanged.
+2. ensure_preview short-circuits video and non-WAV audio with their precise
+   reasons. A WAV file continues through the shared preview reader.
+3. read_local_preview_with_limit applies the existing byte cap before the read
+   and again after it, with the label "Audio preview".
+4. Depot WAV files use the existing user-print preview fetch and stream guard.
+5. decode_audio_preview parses the RIFF/WAVE chunks and refuses unsupported
+   codecs, caps or malformed headers before interpreting a sample.
+6. The worker result reaches apply_preview_bytes on the UI thread. The parser
+   stores only peak buckets, never the sample stream, so the cache keeps the
+   same shape as the other preview kinds.
+7. draw_preview shows the metadata, the waveform and the external-player button.
+
+External-open path
+------------------
+The button calls the existing open_external path, which resolves a depot path
+through the have listing or the current view mapping, checks that the local file
+exists, then launches the OS opener with an argv vector. A depot-only selection
+with no local copy refuses with "File is not available locally ... Sync it or
+check the workspace mapping." No shell string, network fetch or guessed path is
+involved.
