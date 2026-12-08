@@ -1,0 +1,38 @@
+EV-010 908 — checks, finding 9 decision and residuals
+
+Checks
+------
+`cargo check -p forcecraft`
+Finished dev profile; no errors.
+
+`./scripts/check-original-prose.sh`
+original-prose: ok
+
+`git diff --check`
+no output, exit 0.
+
+Finding 9 — duplicate store iterators
+-------------------------------------
+`for_each_store_record` and `for_each_store_listing_row` share query
+construction and row dedup, but differ in:
+- selected columns (head row vs head row plus content id/size/digest);
+- row decoding and the per-row access/view filter;
+- listing max/selected statistics versus per-depot history loading and visitor.
+
+A clean shared helper would need a generic row decoder plus different visitor
+state and error-stage semantics. That would enlarge this security patch and
+change code paths that are already covered by separate tests. It was left
+unchanged deliberately; no behavior changed here.
+
+Residual
+--------
+- Forwarded commands are still not applied to the replica snapshot; a later
+  pull is required for read-your-writes.
+- Replica `sync` materializes from the snapshot already present; it does not
+  refresh that snapshot.
+- The replica forwards only the existing metadata subset and still requires the
+  commit server's FORCECRAFT_FORWARD_USERS allowlist.
+- The MFA cross-account test and the two-server authentication test are
+  loopback tests, not a distributed deployment exercise.
+- No GUI/client file was edited; the concurrent GUI/client review agent owns
+  Gui/src/main.rs and Client/src/session.rs.

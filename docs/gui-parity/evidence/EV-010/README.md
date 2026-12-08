@@ -5,11 +5,14 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 898 numbered records plus the batch 2 review
-records 909–918, and every record stays named below. Records 899–908 belong to
-the server review branch and are intentionally absent here until that branch
-merges; this branch does not renumber or fill them. The earlier 1–597 records
-are unchanged. Issue #450
+Index status (2026-12-08): 918 numbered records, contiguous 1–918, and every
+record stays named below. The earlier 1–597 records are unchanged. The batch 2
+server review records 899–908 cover replica authentication ordering, MFA
+account binding and redaction, `+l` type preservation, targeted unshelve
+priming, replica sync, registration ordering and their checks. The batch 2
+GUI/client review records 909–918 cover MFA success classification, enrollment
+capture clearing, shelf promotion acknowledgements, the unused-helper removal
+and their checks. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
@@ -2520,6 +2523,39 @@ server-side change was made.
 | [`897-mfa-checks.txt`](897-mfa-checks.txt) | #466 | Prose, diff, check and test results; expected 859–888 evidence gap. |
 | [`898-mfa-summary.txt`](898-mfa-summary.txt) | #466 | Behavior, verified counts, server-change decision and residuals. |
 
+Residual: the CLI exits 1 on a successful confirm/disable because the server
+acknowledgement uses an 8-prefixed message id; the GUI uses the acknowledgement
+text. The enrollment surface is unit-tested rather than captured live because
+the live frame would contain the real one-time secret. Only Linux X11 was
+exercised for the GUI frame.
+## Batch 2 server security review (2026-12-08)
+
+Seven verified server findings from the independent batch 2 review are fixed on
+`fix/review-server-security`. The replica now authenticates the end user before
+forwarding, MFA challenges are bound to the password account, `+l` survives
+type-change requests and submit, MFA codes are redacted from the audit log,
+self-disable requires a code even for super users, unshelve primes only its
+named shelf, and a replica serves `sync`/`update` from its own snapshot. The
+duplicate store iterators were reviewed and deliberately left separate.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`899-server-auth-forward-design.txt`](899-server-auth-forward-design.txt) | server review | Finding 1: challenge ordering, security=0 behavior and HMAC/allowlist preservation. |
+| [`900-server-mfa-account-binding.txt`](900-server-mfa-account-binding.txt) | server review | Finding 2: stored password account, mismatch refusal and cross-user test. |
+| [`901-server-lock-type-preservation.txt`](901-server-lock-type-preservation.txt) | server review | Finding 3: `+l` rejection on edit/move/reopen, submit backstop and two-client test. |
+| [`902-server-mfa-audit-redaction.txt`](902-server-mfa-audit-redaction.txt) | server review | Finding 4: audit argument redaction and the code-absent test. |
+| [`903-server-mfa-self-disable.txt`](903-server-mfa-self-disable.txt) | server review | Finding 5: self-disable always needs a code; super-user other-account path and docs. |
+| [`904-server-unshelve-targeted-prime.txt`](904-server-unshelve-targeted-prime.txt) | server review | Finding 6: named-shelf parsing and the unrelated-shelf test. |
+| [`905-server-replica-sync.txt`](905-server-replica-sync.txt) | server review | Finding 7: replica `sync`/`update`, read-set docs and the live two-process test. |
+| [`906-server-replica-registration-order.txt`](906-server-replica-registration-order.txt) | server review | Finding 8: no user/client registration for forwarded or rejected commands. |
+| [`907-server-fix-tests.txt`](907-server-fix-tests.txt) | server review | Two-server authentication test, MFA cross-user test and full binary suite. |
+| [`908-server-fix-checks.txt`](908-server-fix-checks.txt) | server review | `cargo check`, prose, diff, the finding 9 decision and residuals. |
+
+Residual: forwarded commands still return only the commit reply and are not
+applied to the replica snapshot until the next pull; `sync` materialization
+uses the replica snapshot and does not refresh it; the duplicate store iterators
+remain separate because a shared generic row decoder would enlarge the diff
+without changing behavior.
 Residual: the server review branch changes the successful confirm/disable
 acknowledgement to the normal success prefix; until it merges, a CLI run of
 those two commands still exits 1. The GUI no longer depends on the sentence and

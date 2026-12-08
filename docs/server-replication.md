@@ -35,8 +35,12 @@ configuration and keeps the old fail-closed behavior.
 In replica mode:
 
 - Read commands (`files`, `fstat`, `print`, `filelog`, `annotate`, `changes`,
-  `describe`, `sync`, `opened`, `have`, `where`, `dirs`, `sizes`, spec reads and
-  the other read-only commands) are served normally.
+  `describe`, `opened`, `have`, `where`, `dirs`, `sizes`, spec reads and the
+  other read-only commands) are served normally.
+- `sync`/`update` are served locally from the replica snapshot so a workspace
+  can materialize without writing to the commit server. They update the
+  replica's workspace/have view only; they never change depot content or lock
+  records.
 - Authentication handshakes and `p4 pull` remain available so clients can
   connect and the local snapshot can be refreshed.
 - A command outside the forwarded subset that could change state, content or
@@ -52,10 +56,13 @@ In replica mode:
 - No open or lock record is created locally. Rejected `add`/`edit`/`lock`
   attempts leave `opened` empty on the replica unless the command was in the
   forwarded subset and the commit server accepted it.
-- A forwarded command is sent before any local handler, store read or state
-  mutation runs. Its real reply frames are relayed unchanged. A transport
-  failure produces one explicit error and a release; the replica snapshot stays
-  as it was.
+- A forwarded or rejected command is decided before the local handler or store
+  read runs, and the replica does not register the asserted user or client for
+  it. At `security>=1` the end user must first complete the replica's ticket
+  challenge; an unauthenticated request is challenged or refused and never
+  relayed. A forwarded command's real reply frames are relayed unchanged. A
+  transport failure produces one explicit error and a release; the replica
+  snapshot stays as it was.
 
 ## Forwarded write and lock subset
 
@@ -108,10 +115,11 @@ Commit-server side:
   administrator still cannot use `property -a`/`-d`, and lock/unlock still
   requires write access or ownership of the open record. The replica cannot
   grant a permission the commit server would refuse.
-- Under `security>=1`, a forwarded frame skips the interactive ticket
-  challenge because the HMAC is the peer authentication. The target user must
-  still exist and pass the normal protection checks, and the client spec must
-  already exist if the command needs workspace context.
+- Under `security>=1`, the replica authenticates the end user before forwarding;
+  a forwarded frame then skips a second interactive ticket challenge on the
+  commit server because the HMAC is the peer authentication. The target user
+  must still exist and pass the normal protection checks, and the client spec
+  must already exist if the command needs workspace context.
 
 Forwarding requires both sides to share the replication secret and the commit
 server to list the user. Without that configuration the subset returns a

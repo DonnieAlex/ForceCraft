@@ -1,0 +1,31 @@
+EV-010 903 — self-disable always requires a current code (finding 5)
+
+Problem
+-------
+The disable branch required a code only for `target == user && !super_user`.
+A super user could remove their own MFA record without proving a current factor,
+leaving a stolen ticket as the only barrier to changing authentication policy.
+
+Change
+------
+`target == user` now requires `-c CODE` and a successful
+verify_login_code for every account, including super users. The code-less path
+remains only for a super user disabling a different account (`target != user`).
+A code-less self attempt returns the existing "A current MFA code is required to
+disable your own MFA" message and leaves the record enabled.
+
+Docs
+----
+docs/server-mfa.md now states the self-disable rule explicitly and distinguishes
+it from a super user disabling another account.
+
+Test
+----
+mfa_protocol_tests::a_super_user_still_needs_a_code_to_disable_their_own_mfa
+
+With alice as a super user:
+- `disable -u alice` without a code is refused and alice stays enabled;
+- `disable -u alice -c <current code>` disables alice;
+- `disable -u bob` without a code still disables bob.
+
+Result: passed.
