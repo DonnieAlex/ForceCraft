@@ -390,7 +390,7 @@ source anchor at all.
 | P1-4 Groups/Remotes/Repos/Git refs | shell rows only | PARTIAL | No view for any of the four; the separate Branches/Labels/Jobs tabs are also empty shells |
 | P1-5 Generic spec editor | none | NONE | No label/job/branch/stream/depot/user/group editor |
 | P1-6 Stream actions | `Streams` list/details | PARTIAL | No create/edit/delete/populate/sparse/unload/switch |
-| P1-7 Connection manager | `connection_dialog`, logout | PARTIAL | No recents/favourites/environment/charset/password/MFA/reconnect |
+| P1-7 Connection manager | `connection_dialog`, `mfa_management_dialog` | PARTIAL | Recents/favourites/environment/password/reconnect still absent; MFA login and management are live, charset is fixed UTF-8 (#466) |
 | P1-8 Multi-window/docking | `tear_off` bool | PARTIAL | Cosmetic only |
 | P1-9 Bookmarks/Go To | menu stubs | NONE | No store, menu, or navigation |
 | P1-10 Custom tools/HTML | menu stubs | NONE | No manager/surface |

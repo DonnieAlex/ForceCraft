@@ -2,7 +2,7 @@
 
 Status: M0–M8 delivered. SQLite/WAL/CAS, streaming listings, strict-WAL
 durability, replication and the scoped security work are delivered.
-Last updated 2026-12-07.
+Last updated 2026-12-08.
 Scope: ForceCraft server, client-facing behaviour, administration UI
 Non-goal: reproducing or linking vendor code or its on-disk database format.
 Compatibility target: `p4` wire protocol and command semantics only.
@@ -176,10 +176,11 @@ snapshot as historical.
   including comments, first-match order, line-number validation and a bounded
   audit history (`admin typemaphistory`). The GUI ships a full editor,
   validation, effective-type preview and import/export.
-- Remaining gaps: lock takeover/recovery, replica lock semantics and full
-  type/modifier validation. The typemap `text` vs `text+C` canonicalisation and
-  the case-matching rule are resolved in §6.5. Per-file Change Filetype exists
-  in the GUI and feeds `reopen -t`.
+- Remaining gaps: takeover of a live lock (orphaned-lock recovery is delivered
+  and audited), replica lock semantics and full type/modifier validation. The
+  typemap `text` vs `text+C` canonicalisation and the case-matching rule are
+  resolved in §6.5. Per-file Change Filetype exists in the GUI and feeds
+  `reopen -t`.
 
 ### Historical pre-store snapshot (superseded; retained for context)
 
@@ -385,6 +386,11 @@ Verified against the reference server on 2026-12-08 (EV-010 869–878):
   case-sensitive server. Case-insensitive server mode is a deliberate
   divergence for now; the GUI "test a path" mirror uses the same exact-case
   rule.
+- ForceCraft additionally accepts `utf16be`, `utf16le`, `utf32`, `utf32be`
+  and `utf32le` rows. The reference rejected those in the fixture, so they are
+  not reference-verified and are not treated as text storage for `+C`; only
+  the five confirmed bases above receive it. A later reference pass can either
+  confirm or narrow the accepted set.
 
 ---
 

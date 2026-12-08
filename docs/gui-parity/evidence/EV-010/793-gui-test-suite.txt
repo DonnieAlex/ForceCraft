@@ -352,4 +352,3 @@ test unloaded_surface_tests::unload_action_without_a_workspace_selection_reports
 test theme_tests::theme_surface_preferences_apply_to_the_live_style ... ok
 
 test result: ok. 345 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.35s
-

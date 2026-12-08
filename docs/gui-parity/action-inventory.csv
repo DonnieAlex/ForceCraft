@@ -109,7 +109,7 @@ ACTION-015,Actions,Actions,Reconcile Offline Work...,ReconcileDialog,yes,live-di
 ACTION-016,Actions,Actions > Shelving,Shelve Files...,Noop,no,stub,,,No shelve workflow,P0-5
 ACTION-017,Actions,Actions > Shelving,Unshelve...,Noop,no,disabled,,,item_disabled,P0-5
 ACTION-018,Actions,Actions > Shelving,Delete Shelved...,Noop,no,disabled,,,item_disabled,P0-5
-ACTION-019,Actions,Actions > Shelving,Make Shelf Global,Noop,no,disabled,,,item_disabled,P0-5
+ACTION-019,Actions,Actions > Shelving,Make Shelf Global,MakeShelfGlobal,yes,implemented,,Shelf promotion confirmation,Confirms global shelf promotion; ForceCraft extension,P0-5
 ACTION-020,Actions,Actions,Change Filetype...,Noop,no,disabled,,,item_disabled,P0-8
 ACTION-021,Actions,Actions,Lock,Lock,yes,live,Files,,user-lock <target>; displayed Ctrl+L is not handled,
 ACTION-022,Actions,Actions,Unlock,Unlock,yes,live,Files,,user-unlock <target>; displayed Ctrl+U is not handled,

@@ -33,11 +33,11 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 | **EV-007** | Settings persistence inspection: only `server`, `user`, `client`, `cwd`, `insecure` are saved; layout/tabs/columns/filters are not | Implementation source | Available | `Gui/src/main.rs` anchors `settings_path`, `load_settings`, `save_settings`, `App::new`, `persist_settings` | Direct source |
 | **EV-008** | Command/menu coverage inspection: `Action::Noop` remains; 161 `Noop` references in menu definitions; many commands are shells | Implementation source | Available | `Gui/src/main.rs` anchors `Action`, `handle_action`, `menu_defs` | Direct source |
 | **EV-009** | Build/check of the GUI after the P0-0 safety gate | Build | Available | `cargo build -p forcecraft-gui` clean at commit `3c7fb86` | Direct build |
-| **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-07): disposable server/workspace, 777 numbered records across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary (re-verified), theme re-verification, the GUI accessibility audit (focus order, labels, disabled reasons and contrast), the GUI MFA login challenge and the fixed-UTF-8 charset limits, the GUI thumbnail cache eviction pass, the HTML tab sanitizer tests, the image/folder diff edge cases (dimensions, unreadable and oversized images, cross-root caveat, classification, cap and folder revision refusal), the dashboard partial-refresh and reconnect recovery run, the theme surface, the client-boundary sync/submit cancel run, and the P0/P1/P2 acceptance checks | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
+| **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-08): disposable server/workspace, 898 numbered records across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary (re-verified), theme re-verification, the GUI accessibility audit (focus order, labels, disabled reasons and contrast), the GUI MFA login challenge and the fixed-UTF-8 charset limits, the GUI thumbnail cache eviction pass, the HTML tab sanitizer tests, the image/folder diff edge cases (dimensions, unreadable and oversized images, cross-root caveat, classification, cap and folder revision refusal), the dashboard partial-refresh and reconnect recovery run, the theme surface, the client-boundary sync/submit cancel run, optional per-view columns, GUI MFA management, administrative lock recovery, typemap canonicalisation and bounded replica write/lock forwarding, and the P0/P1/P2 acceptance checks | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
 | **EV-011** | Companion source audit: per-action wiring matrix, view/dialog states, filter facade, persistence surface, destructive-action risks, ownership hotspots. Includes `action-inventory.csv` (338 action rows) and `dialog-view-inventory.csv` (82 rows). | Implementation source audit | Available | [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md), [`action-inventory.csv`](action-inventory.csv), [`dialog-view-inventory.csv`](dialog-view-inventory.csv) | High for source anchors; medium for "live" semantics (command fired, reply not asserted) |
 
-> Index refresh (2026-12-08): the EV-010 numbered set is complete at 888
-> records, contiguous 1–888, and every record is named here or in
+> Index refresh (2026-12-08): the EV-010 numbered set is complete at 898
+> records, contiguous 1–898, and every record is named here or in
 > `evidence/EV-010/README.md`. Issue #164 added the stream workspace and
 > CLI/GUI stream parity records 598–607; issue #210 added the strict-WAL
 > SIGKILL/counter records 608–609; issue #162 added the stream populate/import
@@ -64,12 +64,17 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > typemap canonicalisation and case records 869–878. Issue #464 adds the
 > bounded replica write/lock forwarding records 879–888 (design, supported
 > subset, unit tests, two-server acceptance run, per-case state checks, checks
-> and summary). See
+> and summary). Issue #465 added the optional per-view column records 849–858;
+> issue #463 added the lock enforcement and admin recovery records 859–868;
+> issue #467 added the typemap records 869–878; issue #464 added the bounded
+> replica forwarding records 879–888; issue #466 added the GUI MFA management
+> records 889–898. See
 > [`evidence/EV-010/README.md`](evidence/EV-010/README.md#replica-writelock-forwarding-issue-464-2026-12-08).
-> At this branch the client suite is 127 tests (103 lib + 24 fcc) and the GUI
-> suite is 341; `cargo check -p forcecraft-gui` is clean. The server suite and
-> parity matrix were not rerun for this GUI/client change; 69/69 client and
-> 81/81 server remain the last recorded matrix results.
+> At this head the workspace suite is 1053 tests (server 561 including the
+> replication integration test, client 129, GUI 363); `cargo check
+> -p forcecraft-gui` is clean, and the 42/42 command, 70/70 authorization,
+> daemon and topology harnesses plus 69/69 client and 81/81 server parity were
+> green in the batch-2 gate.
 
 > EV-006 is deliberately a directory link. The parallel RE effort owns its file
 > names; do not invent or create files under `docs/re/`. When a file lands, add

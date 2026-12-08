@@ -30,4 +30,3 @@ test instance_socket_tests::focus_message_round_trips_and_socket_is_private ... 
 test instance_socket_tests::launch_path_is_forwarded_before_the_sender_exits ... ok
 
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 342 filtered out; finished in 0.00s
-

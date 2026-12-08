@@ -15,8 +15,9 @@
 >   Windows is build groundwork and macOS is unsupported.
 > - The password-mangling investigation is resolved; see
 >   [`Client/MANGLE.md`](../Client/MANGLE.md).
-> - The current matrix is server 81/81, client 69/69, and 974 workspace tests
->   (server 520, client 122, GUI 332).
+> - The current matrix (2026-12-08) is server 81/81 and client 69/69 in both
+>   metadata modes, with 1053 workspace tests (server 561 including the
+>   replication integration test, client 129, GUI 363).
 > - The initial-password bootstrap is off by default, not merely disableable;
 >   see [`server-security.md`](server-security.md) for the loopback and explicit
 >   remote opt-ins.
