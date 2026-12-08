@@ -45,3 +45,7 @@ unimplemented.
   — the core negotiates one encoding marker; `-C`, `-Q` and configured charset
   names accept UTF-8 spellings only, every other value is refused before
   connecting, and non-UTF-8 text is reported as an error rather than replaced.
+- [0010 — Client identity, retry and language boundaries](0010-client-option-boundaries.md)
+  — `-H` and `P4HOST` set the reported host, `-r` retries only pre-command
+  connection timeouts (0-10) with no replay, messages stay English-only with
+  explicit refusals, and `--script` is refused because no engine exists.

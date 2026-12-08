@@ -5,12 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1078 numbered records, contiguous 1-1078, and every
+Index status (2026-12-08): 1088 numbered records, contiguous 1-1088, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
-1049-1058 (#473), 1059-1068 (#515) and 1069-1078 (#474) were added in order.
-The earlier 1-597 records are unchanged. The batch 2account binding and redaction, `+l` type preservation, targeted unshelve
-priming, replica sync, registration ordering and their checks. The batch 2
+1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474) and 1079-1088 (#513)
+were added in order. The earlier 1-597 records are unchanged. The batch 2priming, replica sync, registration ordering and their checks. The batch 2
 GUI/client review records 909–918 cover MFA success classification, enrollment
 capture clearing, shelf promotion acknowledgements, the unused-helper removal
 and their checks. The batch 2 server protocol review records 919–928 cover
@@ -3058,3 +3057,34 @@ history and replica write forwarding are out of scope. No live GUI window frame
 was captured and no interoperability run against a different server implementation was made. The read is
 a ForceCraft extension, so a server that does not implement it is treated as
 having no notice.
+## Client identity and retry options (2026-12-08)
+
+Issue #513 closes the remaining identity, locale, retry and scripting options.
+`-H HOST` and `P4HOST`/`FCCHOST` set the client host sent in the greeting and
+every command frame. `-r N` retries only a timed-out connection before the
+command is sent, with a bound of 0-10 and no command replay. `-L` and
+`P4LANGUAGE` keep an English-only surface and refuse other languages before
+connecting. `--script` is refused because no engine exists. `-C`, `-Q` and the
+configured charset names keep the UTF-8-only rule from decision 0009. The
+reasons and rejected alternatives are recorded in [decision
+0010](../../decisions/0010-client-option-boundaries.md). Records 1069-1078
+(#474) merge before this change, so the merged set is contiguous 1-1088.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1079-client-host-design.txt`](1079-client-host-design.txt) | #513 | Host override, precedence, greeting and command fields, validation and tests. |
+| [`1080-client-host-refusal.txt`](1080-client-host-refusal.txt) | #513 | Live refusals for bad option and configured hosts; accepted values reach the connect step. |
+| [`1081-client-retry-design.txt`](1081-client-retry-design.txt) | #513 | Bounded retry loop, pre-command scope and the no-replay rule. |
+| [`1082-client-retry-classification.txt`](1082-client-retry-classification.txt) | #513 | Count refusals, non-retryable refused connection and the tested decision table. |
+| [`1083-client-language-policy.txt`](1083-client-language-policy.txt) | #513 | English-only accepted spellings and live option/configured refusals. |
+| [`1084-client-script-refusal.txt`](1084-client-script-refusal.txt) | #513 | `--script` refusal, message and the missing engine boundary. |
+| [`1085-client-charset-boundary.txt`](1085-client-charset-boundary.txt) | #513 | Decision 0009 retained: UTF-8 aliases accepted, conversion values refused. |
+| [`1086-client-option-tests.txt`](1086-client-option-tests.txt) | #513 | Focused host, retry, language, script and wire tests. |
+| [`1087-client-option-checks.txt`](1087-client-option-checks.txt) | #513 | Client tests, check, prose check and whitespace check. |
+| [`1088-client-option-summary.txt`](1088-client-option-summary.txt) | #513 | Delivered behavior, source map and residuals. |
+
+Residual: a translated message catalog and an embedded scripting language are
+not implemented. Their refusals are deliberate and documented; adding either
+needs a separate issue and a tested surface. Retries cover connection and
+greeting timeouts only, because replaying a command frame after a timeout could
+duplicate a server-side operation.

@@ -276,6 +276,9 @@ fn real_main(
     // Precedence: command line, environment, P4CONFIG/P4ENVIRO, defaults.
     // Both FCC* and P4* spellings are accepted; FCC wins when both are set.
     let lookup = |name: &str| config::resolve(name, &settings);
+    if let Some(value) = lookup("P4LANGUAGE") {
+        validate_language_value("P4LANGUAGE", &value)?;
+    }
 
     // The core negotiates one encoding and writes `charset=1`. A configured
     // value that names a different encoding cannot be honored, so refuse it
@@ -300,6 +303,7 @@ fn real_main(
         .clone()
         .or_else(|| lookup("P4CLIENT"))
         .unwrap_or_else(|| net::hostname());
+    let host = resolve_host(opts.host.clone(), lookup("P4HOST"))?;
     let password = opts.password.clone().or_else(|| lookup("P4PASSWD"));
     let tickets = lookup("P4TICKETS")
         .or_else(|| lookup("FORCECRAFT_TICKETS"))
@@ -413,7 +417,7 @@ fn real_main(
         user,
         client,
         cwd,
-        host: net::hostname(),
+        host,
         insecure: opts.insecure,
         ca_file,
         password,
@@ -615,9 +619,28 @@ fn run_one(
 
     let outcome = {
         let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
-        Session::open_with_proxy(&cfg, &mut ui, proxy)?
-            .with_output(opts.output)
-            .run(func, &server_args)?
+        let mut retries_used = 0;
+        let session = loop {
+            match Session::open_with_proxy(&cfg, &mut ui, proxy) {
+                Ok(session) => break session,
+                Err(error) => {
+                    if retry_action(retries_used, opts.retries, &error) == RetryAction::Stop {
+                        return Err(error);
+                    }
+                    retries_used += 1;
+                    ui.warning(&format!(
+                        "connection attempt did not complete ({error}); retrying \
+                         ({retries_used}/{})",
+                        opts.retries
+                    ));
+                }
+            }
+        };
+        let result = session.with_output(opts.output).run(func, &server_args);
+        match result {
+            Ok(outcome) => outcome,
+            Err(error) => return Err(command_timeout_error(error)),
+        }
     };
     // A read of an unset MOTD returns an empty payload; only the read path
     // supplies the sentence, so `-i` and `-d` keep their server message only.
@@ -671,6 +694,8 @@ struct Options {
     user: Option<String>,
     client: Option<String>,
     cwd: Option<String>,
+    /// `-H HOST`: client host name reported at greeting and in command frames.
+    host: Option<String>,
     password: Option<String>,
     insecure: bool,
     ca_file: Option<String>,
@@ -684,6 +709,9 @@ struct Options {
     xargs: Option<String>,
     /// `-b N`: arguments per command invocation when `-x` is used.
     batch_size: Option<usize>,
+    /// `-r N`: extra attempts for a connection that times out before the
+    /// command is sent. Zero keeps the single-attempt default.
+    retries: usize,
 }
 
 fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>), String> {
@@ -720,6 +748,23 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                     let value =
                         option_value(argv, &mut i, "--command-charset", inline)?;
                     validate_charset_value("--command-charset", &value)?;
+                }
+                "host" => {
+                    let value = option_value(argv, &mut i, "--host", inline)?;
+                    validate_host_value("--host", &value)?;
+                    opts.host = Some(value);
+                }
+                "retries" => {
+                    let value = option_value(argv, &mut i, "--retries", inline)?;
+                    opts.retries = parse_retry_count(&value, "--retries")?;
+                }
+                "language" => {
+                    let value = option_value(argv, &mut i, "--language", inline)?;
+                    validate_language_value("--language", &value)?;
+                }
+                "script" => {
+                    require_no_value("--script", &inline)?;
+                    return Err(unsupported_script());
                 }
                 "password" => {
                     opts.password = Some(option_value(argv, &mut i, "--password", inline)?)
@@ -791,7 +836,7 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
             let mut j = 0;
             while j < chars.len() {
                 match chars[j] {
-                    'p' | 'u' | 'c' | 'd' | 'P' | 'x' | 'b' | 'C' | 'Q' => {
+                    'p' | 'u' | 'c' | 'd' | 'H' | 'r' | 'L' | 'P' | 'x' | 'b' | 'C' | 'Q' => {
                         let rest: String = chars[j + 1..].iter().collect();
                         let inline = if rest.is_empty() { None } else { Some(rest) };
                         let flag = format!("-{}", chars[j]);
@@ -804,6 +849,12 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                             'u' => opts.user = Some(value),
                             'c' => opts.client = Some(value),
                             'd' => opts.cwd = Some(value),
+                            'H' => {
+                                validate_host_value("-H", &value)?;
+                                opts.host = Some(value);
+                            }
+                            'r' => opts.retries = parse_retry_count(&value, "-r")?,
+                            'L' => validate_language_value("-L", &value)?,
                             'P' => opts.password = Some(value),
                             'x' => opts.xargs = Some(value),
                             'b' => opts.batch_size = Some(parse_batch_size(&value, "-b")?),
@@ -897,6 +948,150 @@ fn parse_batch_size(value: &str, flag: &str) -> Result<usize, String> {
     match value.parse::<usize>() {
         Ok(size) if size > 0 => Ok(size),
         _ => Err(format!("option {flag} needs a positive batch size")),
+    }
+}
+
+/// Upper bound for `-r`. A larger value would turn a broken route into a long
+/// unattended stall, so the count stays small and explicit.
+const MAX_RETRIES: usize = 10;
+
+/// Parse the retry count. Every timeout attempt is bounded by the transport
+/// read timeout, so the worst case is (N + 1) short attempts, never a loop.
+fn parse_retry_count(value: &str, flag: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(count) if count <= MAX_RETRIES => Ok(count),
+        _ => Err(format!(
+            "option {flag} needs a retry count from 0 to {MAX_RETRIES} \
+             (0 disables connection retries)"
+        )),
+    }
+}
+
+/// A host name is reported to the server as one frame value. It must be
+/// present, free of whitespace and free of control bytes so the greeting and
+/// command frames cannot be split or made ambiguous.
+fn validate_host_value(source: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{source} needs a non-empty host name"));
+    }
+    if trimmed.len() != value.len() || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "{source} '{value}' is not a single host name; remove spaces and control \
+             characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the reported host with the same precedence as the other identity
+/// settings: explicit option, configured value, then the machine host name.
+fn resolve_host(
+    command_line: Option<String>,
+    configured: Option<String>,
+) -> Result<String, String> {
+    if let Some(host) = command_line {
+        validate_host_value("-H", &host)?;
+        return Ok(host);
+    }
+    if let Some(host) = configured {
+        validate_host_value("P4HOST", &host)?;
+        return Ok(host);
+    }
+    Ok(net::hostname())
+}
+
+/// The message catalog is English. Accept the spellings that name English and
+/// refuse any value that would otherwise be ignored while the user expects
+/// translated text.
+fn language_is_english(value: &str) -> bool {
+    let lowered = value.trim().to_ascii_lowercase();
+    matches!(lowered.as_str(), "c" | "posix")
+        || lowered
+            .split(['_', '-', '.'])
+            .next()
+            .is_some_and(|first| first == "en")
+}
+
+fn unsupported_language(source: &str, value: &str) -> String {
+    format!(
+        "{source} '{value}' is not supported: this client ships English messages only \
+         and has no translation catalog. Use en or unset {source} (#513)."
+    )
+}
+
+fn validate_language_value(source: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!(
+            "{source} needs a language name; English (en) is the only supported \
+             language (#513)"
+        ));
+    }
+    if language_is_english(value) {
+        Ok(())
+    } else {
+        Err(unsupported_language(source, value.trim()))
+    }
+}
+
+/// `--script` would need an embedded command language, its own state model and
+/// a security boundary. This build has none of those, so it refuses rather
+/// than accepting the flag and behaving like a plain command line.
+fn unsupported_script() -> String {
+    "--script is not supported: this client embeds no scripting engine or \
+     command language. Run fcc from a shell, or use -x FILE for a plain \
+     argument list (#513)."
+        .to_string()
+}
+
+/// True only for transport failures that can be retried before any command
+/// frame is sent. A timeout, an interrupted system call or a temporarily
+/// unavailable socket is safe to try again after a fresh connection; a
+/// refused address, a certificate failure or a protocol rejection is not.
+fn is_retryable_network_timeout(error: &str) -> bool {
+    let lowered = error.to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "would block",
+        "wouldblock",
+        "resource temporarily unavailable",
+        "os error 110",
+        "interrupted system call",
+        "os error 4",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryAction {
+    Retry,
+    Stop,
+}
+
+/// Decide one retry step. `used` is the number of retries already performed,
+/// so a limit of zero always stops and the loop can never exceed the limit.
+fn retry_action(used: usize, retries: usize, error: &str) -> RetryAction {
+    if used < retries && is_retryable_network_timeout(error) {
+        RetryAction::Retry
+    } else {
+        RetryAction::Stop
+    }
+}
+
+/// Add the non-retryable explanation for a timeout that happened after the
+/// command was written. Replaying that command could submit or change state
+/// twice, so the user gets the outcome and the reason instead of a retry.
+fn command_timeout_error(error: String) -> String {
+    if is_retryable_network_timeout(&error) {
+        format!(
+            "{error}\nThe command was already sent and may have been applied, so it \
+             was not retried. Check the server state before running it again."
+        )
+    } else {
+        error
     }
 }
 
@@ -2366,6 +2561,22 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
+        "  -H, --host NAME       client host sent at greeting and in commands (env P4HOST/FCCHOST)"
+    );
+    let _ = writeln!(
+        text,
+        "  -r, --retries N       retry a timed-out connection N times, 0-10 (default 0)"
+    );
+    let _ = writeln!(
+        text,
+        "  -L, --language NAME   message language: English only (env P4LANGUAGE/FCCLANGUAGE)"
+    );
+    let _ = writeln!(
+        text,
+        "      --script          refused: this build has no embedded scripting engine"
+    );
+    let _ = writeln!(
+        text,
         "  -C, --charset NAME    only UTF-8; other encodings are refused (#513)"
     );
     let _ = writeln!(
@@ -2519,6 +2730,14 @@ fn help_text(topic: Option<&str>) -> String {
     let _ = writeln!(
         text,
         "             P4PASSWD|FCCPASSWD, P4TICKETS|FCCTICKETS, P4CONFIG|FCCCONFIG,"
+    );
+    let _ = writeln!(
+        text,
+        "             P4HOST|FCCHOST (reported client host),"
+    );
+    let _ = writeln!(
+        text,
+        "             P4LANGUAGE|FCCLANGUAGE (English only; other values are refused),"
     );
     let _ = writeln!(
         text,
@@ -2925,6 +3144,190 @@ mod tests {
         assert!(opts.insecure);
         assert_eq!(opts.port, "1666");
         assert_eq!(command.as_deref(), Some("info"));
+    }
+
+    #[test]
+    fn host_option_and_environment_set_the_reported_host() {
+        let (opts, command, _) = parse_args(&strings(&[
+            "-H",
+            "build-01.example",
+            "-r",
+            "3",
+            "info",
+        ]))
+        .unwrap();
+        assert_eq!(opts.host.as_deref(), Some("build-01.example"));
+        assert_eq!(opts.retries, 3);
+        assert_eq!(command.as_deref(), Some("info"));
+
+        let (opts, _, _) = parse_args(&strings(&[
+            "--host=cli.example",
+            "--retries=0",
+            "info",
+        ]))
+        .unwrap();
+        assert_eq!(opts.host.as_deref(), Some("cli.example"));
+        assert_eq!(opts.retries, 0);
+
+        let (opts, _, _) = parse_args(&strings(&["-vHcluster.example", "info"])).unwrap();
+        assert!(opts.verbose);
+        assert_eq!(opts.host.as_deref(), Some("cluster.example"));
+
+        assert_eq!(
+            resolve_host(Some("cli.example".to_string()), Some("env.example".to_string()))
+                .unwrap(),
+            "cli.example"
+        );
+        assert_eq!(
+            resolve_host(None, Some("env.example".to_string())).unwrap(),
+            "env.example"
+        );
+        assert_eq!(resolve_host(None, None).unwrap(), net::hostname());
+
+        for bad in ["", "two words", "tab\there", "line\nbreak"] {
+            let error = validate_host_value("-H", bad).unwrap_err();
+            assert!(error.contains("-H"), "{bad:?}: {error}");
+            assert!(
+                error.contains("host name") || error.contains("single host"),
+                "{bad:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_count_is_bounded_and_only_timeouts_are_retried() {
+        assert_eq!(parse_retry_count("0", "-r").unwrap(), 0);
+        assert_eq!(parse_retry_count("10", "-r").unwrap(), 10);
+        for bad in ["11", "-1", "many", ""] {
+            let error = parse_retry_count(bad, "-r").unwrap_err();
+            assert!(error.contains("0 to 10"), "{bad:?}: {error}");
+            assert!(error.contains("0 disables"), "{bad:?}: {error}");
+        }
+
+        for timeout in [
+            "connect example:1666: Connection timed out",
+            "read protocol greeting: Resource temporarily unavailable (os error 11)",
+            "read from server: operation would block",
+        ] {
+            assert!(is_retryable_network_timeout(timeout), "{timeout}");
+        }
+        for fatal in [
+            "connect 127.0.0.1:1666: Connection refused",
+            "certificate verification failed",
+            "unexpected handshake reply 'release'",
+        ] {
+            assert!(!is_retryable_network_timeout(fatal), "{fatal}");
+        }
+
+        // The decision helper is the loop guard: three timeout failures with a
+        // limit of two make exactly three attempts and two retries.
+        let mut used = 0;
+        let mut attempts = 0;
+        for _ in 0..3 {
+            attempts += 1;
+            if retry_action(used, 2, "read protocol greeting: timed out") == RetryAction::Stop {
+                break;
+            }
+            used += 1;
+        }
+        assert_eq!((attempts, used), (3, 2));
+
+        // A non-retryable failure stops immediately even with a larger limit.
+        assert_eq!(
+            retry_action(1, 5, "connect: Connection refused"),
+            RetryAction::Stop
+        );
+        assert_eq!(retry_action(0, 0, "read timed out"), RetryAction::Stop);
+
+        let error = command_timeout_error("read from server: timed out".to_string());
+        assert!(error.contains("command was already sent"), "{error}");
+        assert!(error.contains("not retried"), "{error}");
+        assert_eq!(
+            command_timeout_error("connection refused".to_string()),
+            "connection refused"
+        );
+    }
+
+    #[test]
+    fn language_and_script_refusals_are_explicit() {
+        for accepted in ["en", "EN", "en_US", "en-US.UTF-8", "C", "POSIX"] {
+            validate_language_value("-L", accepted)
+                .unwrap_or_else(|error| panic!("{accepted}: {error}"));
+        }
+        for refused in ["fr", "de_DE", "ja", "klingon"] {
+            let error = validate_language_value("-L", refused).unwrap_err();
+            assert!(error.contains("English messages only"), "{refused}: {error}");
+            assert!(error.contains("no translation catalog"), "{refused}: {error}");
+            assert!(error.contains("#513"), "{refused}: {error}");
+        }
+        let error = validate_language_value("-L", "").unwrap_err();
+        assert!(error.contains("needs a language name"), "{error}");
+
+        let error = parse_args(&strings(&["-L", "fr", "info"])).unwrap_err();
+        assert!(error.contains("English messages only"), "{error}");
+        let error = parse_args(&strings(&["--language", "de", "info"])).unwrap_err();
+        assert!(error.contains("English messages only"), "{error}");
+
+        let error = parse_args(&strings(&["--script", "info"])).unwrap_err();
+        assert!(error.contains("--script is not supported"), "{error}");
+        assert!(error.contains("no scripting engine"), "{error}");
+        assert!(error.contains("#513"), "{error}");
+
+        // Both refusals are parse-time, before any connection attempt.
+        for args in [&["-L", "fr", "info"][..], &["--script", "info"][..]] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&strings(args), &mut out, &mut err);
+            assert_eq!(code, 1, "{args:?}");
+            assert!(out.is_empty(), "{args:?} wrote to stdout");
+            assert!(
+                !String::from_utf8_lossy(&err).contains("Connection refused"),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&err)
+            );
+        }
+    }
+
+    #[test]
+    fn configured_language_is_refused_before_connecting() {
+        let dir = unique_dir("language-config");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".p4config"), "P4LANGUAGE=fr\n").unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&[
+                "-d",
+                dir.to_str().expect("utf-8 test path"),
+                "-p",
+                "127.0.0.1:1",
+                "info",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("P4LANGUAGE 'fr'"), "{text}");
+        assert!(text.contains("#513"), "{text}");
+        assert!(!text.contains("Connection refused"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn help_documents_identity_retry_and_locale_boundaries() {
+        let text = help_text(None);
+        assert!(text.contains("-H, --host NAME"), "{text}");
+        assert!(text.contains("-r, --retries N"), "{text}");
+        assert!(text.contains("-L, --language NAME"), "{text}");
+        assert!(text.contains("--script"), "{text}");
+        assert!(text.contains("P4HOST|FCCHOST"), "{text}");
+        assert!(text.contains("P4LANGUAGE|FCCLANGUAGE"), "{text}");
+        assert!(text.contains("English only"), "{text}");
+        assert!(text.contains("no embedded scripting engine"), "{text}");
     }
 
     #[test]
