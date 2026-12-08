@@ -1,0 +1,28 @@
+Issue #508 — default human output stays byte-stable
+
+With none of the new options set, the client uses the original renderers. The
+same live workspace produced the ordinary text below; the machine formats only
+change the sink selected by Session, not the human branch.
+
+$ fcc files //depot/...
+//depot/a.txt#1 - add change 1 (text)
+//depot/b.txt#1 - add change 1 (text)
+$ wc -c human-files.txt
+76 human-files.txt
+
+$ fcc print //depot/a.txt
+//depot/a.txt#1 - add change 1 (text)
+alpha
+beta
+$ wc -c human-print.txt
+49 human-print.txt
+
+The default CLI output sink still writes normal lines and raw content to stdout,
+errors and warnings to stderr, and keeps the existing trailing blank-line rules.
+No test asserts a changed default string.
+
+Unit coverage:
+- cli_ui_routes_lines_text_and_debug_by_stream
+- server_messages_route_by_code_and_set_the_exit_error
+- specification_output_has_exactly_one_trailing_blank_line
+- file_content_output_keeps_its_exact_bytes

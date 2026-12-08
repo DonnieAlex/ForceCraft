@@ -1,0 +1,52 @@
+Issue #508 — global output option surface
+
+The client accepts the machine-readable and batch options before the command.
+The help text names each option; the short forms are clustered like the other
+global flags.
+
+$ fcc help | sed -n '/global options/,/client version/p'
+global options (before the command):
+  -p, --port ADDR       server as host:port or ssl:host:port (env P4PORT/FCCPORT)
+  -u, --user NAME       user name (env P4USER/FCCUSER)
+  -c, --client NAME     client/workspace name (env P4CLIENT/FCCCLIENT)
+  -d, --cwd PATH        working directory sent to the server
+  -P, --password PASS   password for login/passwd (env P4PASSWD/FCCPASSWD)
+      --insecure        accept any TLS certificate (testing only)
+      --ca-file PATH    validate the server chain and name against a CA PEM file
+      --proxy URL       HTTP CONNECT or SOCKS5 proxy (env FORCECRAFT_PROXY)
+      --ticket-store M  ticket storage: file (default) or keyring
+  -v, --verbose         show wire message names on stderr
+  -Mj, --json            one JSON object per output record
+  -G, --marshalled       Python-compatible records for record commands
+  -z, --tagged           field value lines with a blank record separator
+  -s, --message-tags     prefix human lines with info, warning, error or data
+  -I, --progress         write transfer progress to stderr
+  -x, --xargs FILE       read command arguments from FILE, one per line
+  -b, --batch-size N     arguments per command when -x is used (default 1)
+  -h, --help            this help
+  -V, --version         client version
+
+Conflicting representations are refused:
+
+$ fcc -Mj -z info
+recordType error
+severity error
+error choose one output format: -Mj, -G or -z (conflict at -z)
+(exit 1)
+
+-b is refused without an argument file:
+
+$ fcc -b 2 info
+fcc: option -b needs an argument file: -x FILE -b N
+(exit 1)
+
+Unit coverage:
+- machine_and_global_output_options_are_parsed
+- conflicting_or_incomplete_output_options_are_rejected
+- help_documents_machine_and_batch_options
+
+Files:
+- Client/src/output.rs
+- Client/src/main.rs
+- Client/src/session.rs
+- Client/src/ui.rs

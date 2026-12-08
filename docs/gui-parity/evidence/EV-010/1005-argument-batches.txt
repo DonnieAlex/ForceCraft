@@ -1,0 +1,24 @@
+Issue #508 — -x and -b argument batches
+
+The argument file had three non-empty lines. -b 2 produced two invocations: the
+first with two arguments, the second with one. -Mj records from both runs are
+concatenated on stdout.
+
+$ cat args.txt
+//depot/a.txt
+//depot/b.txt
+//depot/...
+
+$ fcc -x args.txt -b 2 -Mj files
+{"action":"add","change":"change 1","depotFile":"//depot/a.txt","depotRev":"#1","message":"//depot/a.txt#1 - add change 1 (text)","recordType":"message","serverCode":"352327915","type":"text"}
+{"action":"add","change":"change 1","depotFile":"//depot/b.txt","depotRev":"#1","message":"//depot/b.txt#1 - add change 1 (text)","recordType":"message","serverCode":"352327915","type":"text"}
+{"action":"add","change":"change 1","depotFile":"//depot/a.txt","depotRev":"#1","message":"//depot/a.txt#1 - add change 1 (text)","recordType":"message","serverCode":"352327915","type":"text"}
+{"action":"add","change":"change 1","depotFile":"//depot/b.txt","depotRev":"#1","message":"//depot/b.txt#1 - add change 1 (text)","recordType":"message","serverCode":"352327915","type":"text"}
+
+The default batch size is one argument per invocation. Empty lines are skipped
+and surrounding whitespace is trimmed. -x combined with a spec read from stdin
+is refused.
+
+Unit coverage:
+- argument_files_are_trimmed_and_batched
+- machine_and_global_output_options_are_parsed

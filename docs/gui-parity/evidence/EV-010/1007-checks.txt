@@ -1,0 +1,30 @@
+Issue #508 — targeted checks
+
+All commands ran from the issue worktree with
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target.
+
+$ cargo test -p forcecraft-client
+     Running unittests src/lib.rs
+test result: ok. 109 passed; 0 failed; 0 ignored
+     Running unittests src/main.rs
+test result: ok. 31 passed; 0 failed; 0 ignored
+     Running unittests src/bin/fccload.rs
+test result: ok. 0 passed; 0 failed; 0 ignored
+     Running tests/output_golden.rs
+test result: ok. 8 passed; 0 failed; 0 ignored
+   Doc-tests forcecraft_client
+test result: ok. 0 passed; 0 failed; 0 ignored
+
+$ cargo test -p forcecraft --bin forcecraft
+test result: ok. 373 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
+finished in 66.73s
+
+$ cargo check -p forcecraft-client
+    Checking forcecraft-client v0.2.0
+    Finished `dev` profile
+
+$ ./scripts/check-original-prose.sh
+original-prose: ok
+
+$ git diff --check
+(no output; exit 0)

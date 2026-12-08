@@ -1,0 +1,20 @@
+Issue #508 — -I progress on stderr
+
+A forced sync restores a missing workspace file. Progress lines go to stderr;
+stdout keeps the ordinary command text.
+
+$ rm -f a.txt
+$ fcc -I sync -f //depot/a.txt >out 2>err; echo $?
+0
+$ cat out
+//depot/a.txt#1 - refreshing /tmp/opencode/fc508-ev/ws/a.txt
+$ cat err
+progress: /tmp/opencode/fc508-ev/ws/a.txt: downloading (11 bytes)
+progress: /tmp/opencode/fc508-ev/ws/a.txt: 11/11 bytes
+progress: /tmp/opencode/fc508-ev/ws/a.txt: complete (11 bytes)
+$ test -s a.txt && echo restored
+restored
+
+Progress uses the debug/stderr sink. It is not written to stdout and therefore
+cannot enter a -Mj, -z or -G stdout stream. The machine formats themselves are
+selected independently of -I.

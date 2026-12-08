@@ -1,0 +1,24 @@
+Issue #508 — -s message-type prefixes
+
+-s prefixes each human output line with its type. Informational lines use
+`info:`, warnings use `warning:`, errors use `error:`, raw text lines use
+`data:` and specification forms use `spec:`. Blank separator lines stay blank.
+
+$ fcc -s files //depot/...
+info: //depot/a.txt#1 - add change 1 (text)
+info: //depot/b.txt#1 - add change 1 (text)
+
+$ fcc -s opened
+(stdout empty)
+
+$ fcc -s opened 2>&1 >/dev/null
+warning: File(s) not opened on this client.
+
+$ fcc -s print //depot/a.txt
+info: //depot/a.txt#1 - add change 1 (text)
+data: alpha
+data: beta
+
+Unit coverage:
+- message_tags_prefix_lines_and_raw_text
+- cli_ui_routes_lines_text_and_debug_by_stream
