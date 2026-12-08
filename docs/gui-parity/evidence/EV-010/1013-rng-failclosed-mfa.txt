@@ -1,0 +1,14 @@
+MFA enrollment and confirmation
+
+Enrollment material is generated in this order: secret, recovery codes, one
+salt per recovery-code hash. Every step now propagates a random-source error,
+and the MFA record is inserted only after all material exists. A failure leaves
+no pending record, no recovery hash and no secret.
+
+The `user-mfa` handler checks the random source before `enroll` and `confirm`
+and refuses both with a command-specific message. Confirmation itself does not
+create a credential, but it completes a security state transition, so it shares
+the same fail-closed gate. `status` and `disable` are unchanged.
+
+A refusal is audited with the function name and the reason, and the command
+releases normally so a client can report the error.

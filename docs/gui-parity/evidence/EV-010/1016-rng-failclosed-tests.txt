@@ -1,0 +1,24 @@
+Forced-failure tests
+
+A test-only thread-local switch makes `random_bytes` fail without touching the
+real OS source. `RandomFailureGuard` enables it and clears it on drop so a
+panicking test cannot leak the switch into another test on the same thread.
+
+New tests:
+
+- `authentication_challenge_is_refused_when_randomness_is_unavailable`
+  sends a non-exempt request, asserts the refusal message and asserts no
+  `client-Crypto` frame.
+- `ticket_issue_is_refused_when_randomness_is_unavailable` completes the
+  password step, asserts the refusal message, asserts no `client-SetPassword`
+  frame and asserts the ticket map has no entry.
+- `mfa_enrollment_is_refused_when_randomness_is_unavailable` asserts the
+  refusal message and that the account is not left pending.
+- `mfa_confirmation_is_refused_when_randomness_is_unavailable` creates a
+  pending enrollment before enabling the switch, then asserts the refusal and
+  that the account is not enabled.
+- `random_failure_refuses_password_material` asserts `random_bytes`,
+  `random_hex` and `hash_password` all return errors.
+
+Existing round-trip tests were updated for the result-returning helpers.
+Targeted run: 389 passed, 0 failed.

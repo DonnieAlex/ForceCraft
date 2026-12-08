@@ -1,0 +1,30 @@
+Fail closed when the OS random source is unavailable
+
+Problem
+-------
+The server used a helper that, on an OS random-source failure, built bytes
+from wall-clock time, process id, a counter and SHA-256. Those bytes fed login
+tickets, per-connection proof-of-possession challenges, MFA secrets, recovery
+codes, recovery-code salts and password salts. A process restarted in the same
+second could therefore reproduce predictable authentication material.
+
+Decision
+--------
+Security material now has no degraded mode. The operating-system source either
+supplies bytes or the operation is refused with an explicit error. The
+time/process/counter/SHA-256 fallback is removed entirely.
+
+The refusal is visible in three places:
+
+1. the client receives a normal server message that names the cause;
+2. the operation leaves no ticket, challenge, MFA record or password change;
+3. the audit trail receives a refusal record with the reason.
+
+Scope
+-----
+Security paths: login ticket and challenge, per-connection auth challenge,
+MFA enrollment secret, recovery codes and their salts, password salt.
+
+Non-security paths: the dm-* correlation identifier still uses the existing
+time-based generator. It is not a credential, is not checked by any verifier
+and is not used for authentication, so it is deliberately outside this change.
