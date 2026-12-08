@@ -6,8 +6,7 @@ dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
 Index status (2026-12-08): 968 numbered records, contiguous 1–968, and every
-record stays named below. The earlier 1–597 records are unchanged. Issue #506
-adds the server command-line and checkpoint records 959–968. The batch 2
+record stays named below. The earlier 1–597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
@@ -19,6 +18,8 @@ property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
+Issue #477 adds the persistent-session lock harness, instrumentation, read,
+mixed and write scaling runs, wait detail, decision and checks records 939–948.
 Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
@@ -2652,6 +2653,64 @@ Residual: the per-view switching is verified through the in-process GUI model
 and the settings round-trip, not a new live server frame. Sort order remains
 per tab, and only the Jobs table has saved views.
 
+## Persistent-session lock evaluation (2026-12-08)
+
+Issue #477 keeps the existing `Arc<RwLock<State>>` after measuring it with one
+process that holds many protocol connections open and runs many commands per
+connection. Read-only sessions never block on the shared lock. A 25-percent
+write mix reaches 52,798 commands/s at p99 3.4 ms with 64 sessions and 16,018
+commands/s at p99 27.4 ms with 256. The all-write storm saturates above 128
+sessions: 11,404 commands/s at 64, 8,497 at 128 and 4,800 at 256, with the write
+queue at the session count and the guard held for 0.85 of one core at 256.
+The write guard itself averages 0.035 ms; the tail is queueing behind many
+short writers. A striped/row-lock rewrite would have to redesign the
+cross-map checks and the consistent persistence snapshot, so it is not the
+bounded change the issue allowed.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`939-locking-harness.txt`](939-locking-harness.txt) | #477 | One-process, many-connection method, counters, environment and exact flags. |
+| [`940-locking-instrumentation.txt`](940-locking-instrumentation.txt) | #477 | Instrumented guard wrapper, default-off behavior, build and targeted test. |
+| [`941-locking-read-scaling.txt`](941-locking-read-scaling.txt) | #477 | 1/64/256 read sessions: zero blocked shared acquisitions. |
+| [`942-locking-mixed-128.txt`](942-locking-mixed-128.txt) | #477 | 25-percent writes at 64 and 128 sessions. |
+| [`943-locking-mixed-256.txt`](943-locking-mixed-256.txt) | #477 | 25-percent writes at 256 sessions. |
+| [`944-locking-write-128.txt`](944-locking-write-128.txt) | #477 | Write-only at 64 and 128 sessions; the scaling knee. |
+| [`945-locking-write-256.txt`](945-locking-write-256.txt) | #477 | Write-only at 256 sessions; measured saturation. |
+| [`946-locking-wait-detail.txt`](946-locking-wait-detail.txt) | #477 | Raw wait, queue and hold lines behind the tables. |
+| [`947-locking-decision.txt`](947-locking-decision.txt) | #477 | Keep the current lock; reasons and the bounded follow-up. |
+| [`948-locking-checks-residual.txt`](948-locking-checks-residual.txt) | #477 | Checks, no-stats control, residuals and file scope. |
+
+Residual: the run is loopback, plain TCP and tmpfs; the harness omits the final
+`release2` acknowledgement to reuse a connection, so it exercises handlers and
+locks but not the product client's close path. The all-write shape is
+`user-add` only; submit, shelve and sync bursts are not covered.
+## Cross-root folder diff content probe (2026-12-08)
+
+Issue #469 follows folder classification with a bounded `user-print -q`
+payload probe for same-revision pairs on different roots. It compares at most
+32 pairs at 1 MiB per side, labels a completed match "content verified", moves a
+completed difference to Changed, and leaves every unprobed or unreadable row as
+revision identity only. `user-print` exposes no digest and no raw-text mode, so
+text revisions are compared in the server's printed UTF-8 form; binary
+revisions use the raw payload.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`949-folder-diff-byte-probe-design.txt`](949-folder-diff-byte-probe-design.txt) | #469 | Problem, supported command, protocol limit, bounds and state model. |
+| [`950-folder-diff-byte-probe-implementation.txt`](950-folder-diff-byte-probe-implementation.txt) | #469 | Queue, probe schedule, row labels, notice and preserved behaviour. |
+| [`951-folder-diff-byte-probe-equal.txt`](951-folder-diff-byte-probe-equal.txt) | #469 | Equal payloads stay Identical and become content verified. |
+| [`952-folder-diff-byte-probe-different.txt`](952-folder-diff-byte-probe-different.txt) | #469 | Different payloads move the row to Changed and update counts. |
+| [`953-folder-diff-byte-probe-unavailable.txt`](953-folder-diff-byte-probe-unavailable.txt) | #469 | Unreadable sides stay revision identity only and never claim equality. |
+| [`954-folder-diff-probe-size-cap.txt`](954-folder-diff-probe-size-cap.txt) | #469 | 32-pair queue and 1 MiB per-file cap with explicit notice text. |
+| [`955-folder-diff-probe-same-revision-text.txt`](955-folder-diff-probe-same-revision-text.txt) | #469 | Same-revision text pairs are probed; text uses the printed UTF-8 form. |
+| [`956-folder-diff-probe-tests.txt`](956-folder-diff-probe-tests.txt) | #469 | Focused folder diff run: 16 passed. |
+| [`957-folder-diff-probe-check.txt`](957-folder-diff-probe-check.txt) | #469 | Full GUI suite, check, prose, evidence-index and diff results. |
+| [`958-folder-diff-probe-summary.txt`](958-folder-diff-probe-summary.txt) | #469 | Delivered behaviour, protocol limit, files and residuals. |
+
+Residual: the probe's live progress frame was not captured. Only the first 32
+same-revision pairs and the first 1 MiB of each side are proven. Records
+939-948 belong to #477, so the contiguous evidence-index check waits for that
+merge.
 ## Server command line and checkpoint modes (2026-12-08)
 
 Issue #506 replaces the permissive startup that ignored unknown arguments. The

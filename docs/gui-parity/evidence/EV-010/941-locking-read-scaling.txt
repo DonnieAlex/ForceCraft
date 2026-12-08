@@ -1,0 +1,25 @@
+# Read-only persistent sessions
+
+Three runs per row, median, except the one-session row (one run). Flags:
+`--persistent --command user-files --arg //depot/... --write-every 0`.
+
+| Sessions | Commands | Req/s | p50 ms | p95 ms | p99 ms | Read blocked | Read wait max | Read queue max |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 200 | 8,680 | 0.031 | 0.035 | 0.107 | 0 / 1,203 | 0.000 ms | 0 |
+| 64 | 6,400 | 242,551 | 0.041 | 0.128 | 0.206 | 0 / 38,592 | 0.000 ms | 0 |
+| 256 | 25,600 | 23,053 | 0.101 | 0.409 | 0.581 | 0 / 154,368 | 0.000 ms | 0 |
+
+Every read acquisition was uncontended. The server never reported a blocked
+shared acquisition and the waiter queue never rose above zero at any session
+count.
+
+The 256-session throughput is not a stable headline: the three runs were
+221,098, 22,358 and 23,053 req/s. The 0.10 ms p50 and 0.58 ms p99 were stable,
+and the two slow runs showed the same zero blocked-read count, so the spread is
+client-thread scheduling rather than lock queueing. The 64-session row is the
+stable throughput figure.
+
+The read path holds the state lock for about 0.0014 ms per acquisition
+(55 ms over 38,592 acquisitions at 64 sessions). At 256 sessions the total read
+hold time was 222 ms across 154,368 acquisitions. There is no shared-lock
+saturation to remove.

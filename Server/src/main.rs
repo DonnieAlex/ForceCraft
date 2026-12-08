@@ -14,13 +14,16 @@ use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod lockstat;
 mod metadata;
 mod mfa;
 mod spec_help;
@@ -36,27 +39,158 @@ const SERVER_VERSION_DATE: &str = "2026/11/22";
 /// panic while a guard was held is a bug, but one failed request should not
 /// take the whole server down.
 trait LockExt<T> {
-    fn read_ok(&self) -> RwLockReadGuard<'_, T>;
-    fn write_ok(&self) -> RwLockWriteGuard<'_, T>;
+    fn read_ok(&self) -> StateReadGuard<'_, T>;
+    fn write_ok(&self) -> StateWriteGuard<'_, T>;
+}
+
+/// Shared-state read guard. When lock statistics are enabled it also records
+/// how long the guard was held, so the benchmark can separate wait time from
+/// handler time inside the critical section.
+struct StateReadGuard<'a, T> {
+    guard: RwLockReadGuard<'a, T>,
+    held_since: Option<Instant>,
+}
+
+impl<T> Deref for StateReadGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> Drop for StateReadGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Some(started) = self.held_since {
+            lockstat::read_held(started.elapsed());
+        }
+    }
+}
+
+struct StateWriteGuard<'a, T> {
+    guard: RwLockWriteGuard<'a, T>,
+    held_since: Option<Instant>,
+}
+
+impl<T> Deref for StateWriteGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for StateWriteGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for StateWriteGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Some(started) = self.held_since {
+            lockstat::write_held(started.elapsed());
+        }
+    }
 }
 
 impl<T> LockExt<T> for RwLock<T> {
-    fn read_ok(&self) -> RwLockReadGuard<'_, T> {
-        match self.read() {
-            Ok(guard) => guard,
-            Err(error) => {
+    fn read_ok(&self) -> StateReadGuard<'_, T> {
+        if !lockstat::enabled() {
+            let guard = match self.read() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    eprintln!("forcecraft: recovering poisoned state read lock");
+                    error.into_inner()
+                }
+            };
+            return StateReadGuard {
+                guard,
+                held_since: None,
+            };
+        }
+        // Try the uncontended path first so the timer only runs when the
+        // benchmark actually needs a wait measurement.
+        match self.try_read() {
+            Ok(guard) => {
+                lockstat::read_fast();
+                StateReadGuard {
+                    guard,
+                    held_since: Some(Instant::now()),
+                }
+            }
+            Err(TryLockError::Poisoned(error)) => {
+                lockstat::read_fast();
                 eprintln!("forcecraft: recovering poisoned state read lock");
-                error.into_inner()
+                StateReadGuard {
+                    guard: error.into_inner(),
+                    held_since: Some(Instant::now()),
+                }
+            }
+            Err(TryLockError::WouldBlock) => {
+                lockstat::read_enqueue();
+                let started = Instant::now();
+                let guard = match self.read() {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        eprintln!("forcecraft: recovering poisoned state read lock");
+                        error.into_inner()
+                    }
+                };
+                lockstat::read_slow(started.elapsed());
+                lockstat::read_dequeue();
+                StateReadGuard {
+                    guard,
+                    held_since: Some(Instant::now()),
+                }
             }
         }
     }
 
-    fn write_ok(&self) -> RwLockWriteGuard<'_, T> {
-        match self.write() {
-            Ok(guard) => guard,
-            Err(error) => {
+    fn write_ok(&self) -> StateWriteGuard<'_, T> {
+        if !lockstat::enabled() {
+            let guard = match self.write() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    eprintln!("forcecraft: recovering poisoned state write lock");
+                    error.into_inner()
+                }
+            };
+            return StateWriteGuard {
+                guard,
+                held_since: None,
+            };
+        }
+        match self.try_write() {
+            Ok(guard) => {
+                lockstat::write_fast();
+                StateWriteGuard {
+                    guard,
+                    held_since: Some(Instant::now()),
+                }
+            }
+            Err(TryLockError::Poisoned(error)) => {
+                lockstat::write_fast();
                 eprintln!("forcecraft: recovering poisoned state write lock");
-                error.into_inner()
+                StateWriteGuard {
+                    guard: error.into_inner(),
+                    held_since: Some(Instant::now()),
+                }
+            }
+            Err(TryLockError::WouldBlock) => {
+                lockstat::write_enqueue();
+                let started = Instant::now();
+                let guard = match self.write() {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        eprintln!("forcecraft: recovering poisoned state write lock");
+                        error.into_inner()
+                    }
+                };
+                lockstat::write_slow(started.elapsed());
+                lockstat::write_dequeue();
+                StateWriteGuard {
+                    guard,
+                    held_since: Some(Instant::now()),
+                }
             }
         }
     }
@@ -5538,6 +5672,16 @@ fn run_server() -> std::io::Result<()> {
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             println!("forcecraft: metadata stats {}", metadata::metrics().snapshot());
+        });
+    }
+    if lockstat::enabled() {
+        let secs = lockstat::interval_secs().max(1);
+        if !quiet {
+            eprintln!("forcecraft: lock stats enabled every {secs}s");
+        }
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(secs));
+            println!("forcecraft: lockstats {}", lockstat::snapshot());
         });
     }
     if !quiet {
