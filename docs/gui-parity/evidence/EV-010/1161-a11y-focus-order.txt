@@ -1,0 +1,69 @@
+Accessibility follow-up audit — live focus order (issue #478)
+
+A forward Tab pass with XTest and a fresh AT-SPI read after each key, on the
+Files view with //depot/... listed and the Log panel open. Each line is the
+focused node after one Tab; "role/name" comes from AT-SPI.
+
+   1: button 'File' rect=6,23,30,24
+   2: button 'Edit' rect=42,23,33,24
+   3: button 'Search' rect=81,23,50,24
+   4: button 'View' rect=137,23,38,24
+   5: button 'Actions' rect=181,23,54,24
+   6: button 'Connection' rect=241,23,79,24
+   7: button 'Tools' rect=326,23,42,24
+   8: button 'Window' rect=374,23,59,24
+   9: button 'Help' rect=439,23,38,24
+  10: button 'Refresh' rect=15,53,62,54
+  11: button 'Get Latest Revision' rect=95,53,77,54
+  12: button 'Submit' rect=190,53,59,54
+  13: button 'Revert Files' rect=557,53,55,54
+  14: button 'Diff Files Against' rect=650,53,38,54
+  15: entry 'Address bar' rect=23,121,1492,23
+  16: button 'Address history' rect=1499,119,24,27
+  17: button 'Bookmarks for this connection' rect=1526,120,32,25
+  18: button 'Select folder to view' rect=1562,120,32,25
+  19: button 'Notifications: 1 unread' rect=1457,978,34,19
+  20: button 'Activity: 0 running, 0 queued' rect=1531,978,34,19
+  21: button 'Update check: local placeholder' rect=1571,978,28,19
+  22: toggle button 'Log panel tab, selected' rect=0,703,101,39
+  23: button 'Close the Log panel' rect=77,714,16,16
+  24: unknown '' rect=14,748,1572,222
+  25: unknown '' rect=1572,748,14,222
+  26: toggle button 'Depot navigation tab, selected' rect=0,152,87,37
+  27: toggle button 'Workspace navigation tab' rect=87,152,118,37
+  28: button 'Change the sort order of files' rect=722,158,32,25
+  29: button 'Filter workspace' rect=760,159,24,23
+  30: button 'Workspace: accept-ws' rect=5,194,779,27
+  31: entry 'Filter tree by name or path' rect=27,226,753,20
+  32: toggle button 'depot · expanded' rect=5,251,779,23
+  33: toggle button 'depot · collapsed' rect=5,278,779,23
+  34: button 'Add a view' rect=797,162,24,23
+  35: toggle button 'Files in Folder tab, selected' rect=823,152,160,39
+  36: button 'Close Files in Folder tab' rect=959,162,16,16
+  37: toggle button 'Pending Changelists tab' rect=983,152,162,39
+  38: toggle button 'History tab' rect=1145,152,96,39
+  39: toggle button 'Workspaces tab' rect=1241,152,124,39
+  40: toggle button 'Submitted Changelists tab' rect=1365,152,137,39
+  41: <no focused node with non-zero bounds>
+  42: button 'View mode: List' rect=1510,163,66,28
+  43: button 'Tear off the Files in Folder tab' rect=1576,165,24,23
+  44: toggle button 'File column, sorted ascending' rect=797,191,343,23
+  45: toggle button 'Revision column' rect=1140,191,100,23
+  46: toggle button 'Date Modified column' rect=1240,191,150,23
+  47: toggle button 'Size column' rect=1390,191,100,23
+  48: toggle button 'Ext. column' rect=1490,191,100,23
+  49: toggle button 'FileType column' rect=1590,191,80,23
+  50: toggle button 'Depot Location column' rect=1670,191,200,23
+
+Observations
+  - Every stop is named except the log scroll viewport (steps 24-25). The
+    scrollbars are focusable for keyboard scrolling but have no label; this is
+    recorded as a residual rather than restyling the log panel.
+  - Disabled toolbar commands (Checkout, Mark for Add, Mark for Delete, Time-
+    lapse, Revision Graph, Cancel in this state) are absent from the pass, as
+    intended; their enabled/disabled reasons are already on the toolbar.
+  - Step 41 is the off-screen tab strip content: a hidden tab can take focus
+    at zero bounds and the tree reader skips it. Activating the tab strip by
+    pointer restores the expected order.
+  - The order follows the visual layout, and each named stop carries the
+    selected/pressed state where it applies.

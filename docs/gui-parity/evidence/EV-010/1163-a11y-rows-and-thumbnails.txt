@@ -1,0 +1,32 @@
+Accessibility follow-up audit — table rows, tree rows and thumbnails (issue #478)
+
+With //depot/... listed, the live AT-SPI tree now exposes one named node per
+data row instead of unnamed click targets. A row's name joins its visible
+cells with " | " so a screen reader can read the record without opening the
+details pane:
+
+  toggle button 'hello.txt | #2/2 | 08/12/2026 22:56 UTC | 52 bytes | TXT | text | //depot/src/hello.txt | #2 | checked out | edit | 2 | /tmp/opencode/fc-478/ws/src/hello.txt | accept | no' rect=797,214,803,23
+  toggle button 'main.rs | #1/1 | 08/12/2026 22:56 UTC | 36 bytes | RS | text | //depot/src/main.rs | #1 | current | 1 | /tmp/opencode/fc-478/ws/src/main.rs' rect=797,241,803,23
+  toggle button 'pixel.png | #1/1 | 08/12/2026 22:56 UTC | 802 bytes | PNG | text | //depot/assets/pixel.png | #1 | current | 1 | /tmp/opencode/fc-478/ws/assets/pixel.png' rect=797,268,803,23
+  toggle button 'readme.md | #1/1 | 08/12/2026 22:56 UTC | 38 bytes | MD | text | //depot/docs/readme.md | #1 | current | 1 | /tmp/opencode/fc-478/ws/docs/readme.md' rect=797,295,803,23
+  toggle button 'wide.png | #1/1 | 08/12/2026 22:56 UTC | 305 bytes | PNG | text | //depot/assets/wide.png | #1 | current | 1 | /tmp/opencode/fc-478/ws/assets/wide.png' rect=797,322,803,23
+
+The workspace/depot tree rows carry the node label, suffix and expansion
+state. The two "depot" rows in this seed are the depot root and its child:
+
+  toggle button 'depot · expanded' rect=5,251,779,23
+  toggle button 'depot · collapsed' rect=5,278,779,23
+
+In 80-pixel thumbnail mode each tile is now a named selectable node. The name
+contains the visible name and the revision/status caption, so the tile is
+usable without reading the painted pixels:
+
+  toggle button 'pixel.png · #1/1 · current' rect=810,209,104,132
+  toggle button 'wide.png · #1/1 · current' rect=922,209,104,132
+
+The full frame is saved as a11y-thumbnails.png; it shows the same two tiles
+with their captions and the cache accounting line.
+
+Residual: the scrollable table/tree containers are still single unnamed areas
+(the rows inside are named), and the row name is a joined string rather than a
+grid with column relationships. Both are recorded in the summary.

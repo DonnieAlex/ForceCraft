@@ -5,13 +5,13 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1158 numbered records, contiguous 1-1158, and every
+Index status (2026-12-08): 1168 numbered records, contiguous 1-1168, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
 1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
 1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
-1129-1138 (#475), 1139-1148 (#511) and 1149-1158 (#510) were added in order. The earlier 1-597 records are unchanged. The batch 2
-records cover capture clearing, shelf promotion acknowledgements, the
+1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510) and 1159-1168 (#478)
+were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -1871,6 +1871,39 @@ silent Tab stops. The dark header gradient, muted/log text, accent, error and
 removed-diff ink and the light dim/muted/accent/warning/added-diff ink were
 retuned to clear 4.5:1. Residual: no live screen-reader/AT-SPI client was run,
 and only Linux X11/Xwayland was exercised.
+
+## GUI accessibility follow-up: live AT-SPI pass (issue #478, 2026-12-08)
+
+A live AT-SPI pass over the shell and the new surfaces using pyatspi on the
+session accessibility bus, AT-SPI actions, XTest keyboard/pointer input and the
+built-in frame hook. The run closed the earlier "no assistive client" gap and
+found unnamed custom controls that the source audit could not see. No
+screen-reader speech engine or accerciser was available; the observations are
+the live tree (role, name, state, bounds) and a 50-step focus order.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1159-a11y-audit-method.txt`](1159-a11y-audit-method.txt) | #478 | Method, binaries, private nested display, disposable server/workspace seed, AT-SPI tools, coverage and method limits. |
+| [`1160-a11y-baseline-tree.txt`](1160-a11y-baseline-tree.txt) | #478 | Pre-fix tree excerpts: unnamed frame, menu titles, entries, nav tabs, status icons, log tabs, table rows and missing thumbnail tiles. |
+| [`1161-a11y-focus-order.txt`](1161-a11y-focus-order.txt) | #478 | 50-step forward Tab order with the live focused role/name/rect after each step. |
+| [`1162-a11y-shell-and-menu-labels.txt`](1162-a11y-shell-and-menu-labels.txt) | #478 | Post-fix shell names, frame title, navigation/status controls and every Help menu item. |
+| [`1163-a11y-rows-and-thumbnails.txt`](1163-a11y-rows-and-thumbnails.txt) | #478 | Named Files rows, tree rows, and 80-pixel thumbnail tiles with captions. |
+| [`1164-a11y-find-text.txt`](1164-a11y-find-text.txt) | #478 | Find Text fields, tabs, options, result cells and the window-title residual. |
+| [`1165-a11y-mfa.txt`](1165-a11y-mfa.txt) | #478 | MFA management and login prompt names on a security-enabled disposable server, with secrets omitted. |
+| [`1166-a11y-motd.txt`](1166-a11y-motd.txt) | #478 | Message of the Day opened through the real Help menu item; body and actions named. |
+| [`1167-a11y-tests-checks.txt`](1167-a11y-tests-checks.txt) | #478 | Full GUI suite 422 passed, 10 a11y tests, cargo check, prose and whitespace checks, contrast note, reserved evidence gap. |
+| [`1168-a11y-summary.txt`](1168-a11y-summary.txt) | #478 | Verified defects fixed, coverage and the honest residual list. |
+
+Supporting frames (not numbered records): [`a11y-thumbnails.png`](a11y-thumbnails.png),
+[`a11y-find-text.png`](a11y-find-text.png) and [`a11y-motd.png`](a11y-motd.png).
+
+The pass fixed the unnamed window/frame, menu titles and items, address/tree
+filter/Find Text/MFA entries, navigation and filter controls, bottom-panel tabs,
+status activity/update icons, table/tree rows and thumbnail tiles. Residual:
+egui window title bars are paint-only, table/tree containers do not publish grid
+semantics, the log scroll viewport is an unnamed focus stop, there are no live
+regions/announcements, only the dark palette and X11/Xwayland were exercised
+live, and the evidence gap 1139-1158 stays reserved for #511 and #510.
 
 ## GUI MFA challenge and charset limits (issue #197, 2026-12-06)
 

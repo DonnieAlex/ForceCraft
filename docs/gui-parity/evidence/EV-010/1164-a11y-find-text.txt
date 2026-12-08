@@ -1,0 +1,44 @@
+Accessibility follow-up audit — Find Text surface (issue #478)
+
+The Find Text dialog was opened with the acceptance hook, ran a content
+search for "seed" over //depot/..., and was read through AT-SPI. The four
+editable fields now carry names; the tabs, option controls, buttons and result
+grid already published labels.
+
+  toggle button 'Find File' rect=230,183,65,26
+  toggle button 'Find Text' states=pressed rect=301,183,71,26
+  toggle button 'Search Service' rect=378,183,101,26
+  label 'Find Text searches the text revisions the server stores. ...'
+  label 'Text:' rect=230,259,30,18
+  entry 'Text to find' rect=315,259,430,18 text='seed'
+  label 'Scope/root:' rect=230,287,71,18
+  entry 'Search scope' rect=315,288,300,18
+  toggle button 'Depot' states=pressed rect=625,286,54,26
+  toggle button 'Workspace' rect=685,286,82,26
+  check box 'Ignore case (-i)' rect=311,314,105,20
+  label 'Max lines:' rect=422,315,60,18
+  entry 'Maximum result lines' rect=492,316,64,18 text='500'
+  button 'Find' rect=230,406,42,26
+  button 'Open' rect=278,406,49,26
+  button 'Close' rect=333,406,48,26
+  label 'Showing 1 of at most 500 matching line(s).'
+  label 'Filter results:' rect=230,461,77,18
+  entry 'Filter results' rect=317,462,280,18
+  label 'File' rect=230,487,20,18
+  label 'Rev' rect=562,487,22,18
+  label 'Line' rect=626,487,25,18
+  label 'Text' rect=690,487,26,18
+  toggle button '//depot/src/main.rs' states=pressed rect=230,512,320,26
+  toggle button '#1' states=pressed rect=562,512,52,26
+  toggle button '2' states=pressed rect=626,512,52,26
+  toggle button '    println!("seed");' states=pressed rect=690,512,520,26
+
+The result row is four selectable cells with the correct visible text, so a
+reader can move through path, revision, line and content. The dialog's egui
+window title bar ("Find") is not a labelled node: the content and controls are
+named, but the window container itself is an unnamed area. The same limitation
+applies to the other egui windows and is recorded as a residual.
+
+No announcement callbacks or live regions exist in this dialog; static labels
+and the row names are the accessible output. The supporting frame is saved as
+a11y-find-text.png.

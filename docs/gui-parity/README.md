@@ -479,6 +479,22 @@ had no prioritised row, or to current source that contradicts the roadmap's
   3:1. Seven `a11y_tests` added; `cargo test -p forcecraft-gui` 256 passed.
   A live screen-reader/AT-SPI client was not run. Evidence EV-010 686–695.
 
+- 2026-12-08: GUI accessibility follow-up audited live over AT-SPI (issue
+  #478). A pyatspi pass on the session accessibility bus covered the shell,
+  Files list and thumbnails, tree rows, menu popups, Find Text, Jobs
+  per-job-view columns, Message of the Day and both MFA surfaces. It found and
+  fixed unnamed custom controls that the 2026-12-06 source audit could not see:
+  the window/frame, menu titles and items, address/tree-filter/Find Text/MFA
+  entries, navigation tabs, tree sort/filter, workspace selector, filter
+  disclosure and icons, bottom-panel tabs, status icons, table/tree rows and
+  thumbnail tiles now publish names, selected states and focus rings. A
+  50-step Tab order is recorded; three new `a11y_tests` and the full GUI suite
+  (422 passed) are green. Residual: egui window title bars are paint-only, the
+  table/tree containers do not publish grid semantics, the log scroll viewport
+  is an unnamed focus stop, there are no live-region announcements, and only
+  the dark palette on X11/Xwayland was exercised live. Evidence EV-010
+  1159–1168.
+
 - 2026-12-06: GUI MFA login and charset limits handled (issue #197). A login
   challenged with `dm-Mfa` opens an in-window 6-digit/recovery prompt and
   submits the code through the shared client session; a wrong or replayed code

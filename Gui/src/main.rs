@@ -816,6 +816,36 @@ fn detail_tab_accessible_label(label: &str, selected: bool) -> String {
     }
 }
 
+/// Spoken name for the left navigation tabs. The painted strip only shows
+/// "Depot" and "Workspace"; assistive technology gets the tab role and state.
+fn nav_tab_accessible_label(label: &str, selected: bool) -> String {
+    if selected {
+        format!("{label} navigation tab, selected")
+    } else {
+        format!("{label} navigation tab")
+    }
+}
+
+/// Spoken name for the workspace selector. It is a button with a visible
+/// value, so the current workspace stays in the name when one is chosen.
+fn workspace_combo_accessible_label(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        "Workspace selector".to_string()
+    } else {
+        format!("Workspace: {name}")
+    }
+}
+
+/// Spoken name for the bottom-panel tabs (Log, Dashboard).
+fn bottom_tab_accessible_label(label: &str, selected: bool) -> String {
+    if selected {
+        format!("{label} panel tab, selected")
+    } else {
+        format!("{label} panel tab")
+    }
+}
+
 
 /// Resolves a saved preference to the palette that should be painted. System
 /// mode samples the platform when the preference is applied; when no signal is
@@ -17631,6 +17661,19 @@ fn paint_menu_popup(
                                 response = response.on_hover_text(reason.as_str());
                             }
                         }
+                        let item_label = if shortcut.is_empty() {
+                            label.clone()
+                        } else {
+                            format!("{label}, {shortcut}")
+                        };
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::Button,
+                                *enabled,
+                                *checked,
+                                item_label.clone(),
+                            )
+                        });
                         if response.hovered() && *enabled {
                             painter.rect_filled(
                                 row.shrink2(Vec2::new(2.0, 1.0)),
@@ -17709,6 +17752,14 @@ fn paint_menu_popup(
                                 response = response.on_hover_text(reason.as_str());
                             }
                         }
+                        let submenu_label = format!("{label} submenu");
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                *enabled,
+                                submenu_label.clone(),
+                            )
+                        });
                         if response.hovered() && *enabled {
                             painter.rect_filled(
                                 row.shrink2(Vec2::new(2.0, 1.0)),
@@ -41294,6 +41345,13 @@ impl App {
                         Id::new(("menu-title", index)),
                         Sense::click(),
                     );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            *label,
+                        )
+                    });
                     if response.hovered() {
                         ui.painter().rect_filled(rect, 0.0, theme_bg_alt());
                     }
@@ -41323,6 +41381,7 @@ impl App {
                         self.open_menu = Some(index);
                         self.menu_submenu.clear();
                     }
+                    paint_focus_ring(ui, rect, &response);
                     rects.push(rect);
                     x += width + 6.0;
                 }
@@ -41795,6 +41854,13 @@ impl App {
                         .margin(egui::Margin::ZERO)
                         .text_color(theme_text_soft()),
                 );
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::TextEdit,
+                        true,
+                        "Address bar",
+                    )
+                });
                 if response.lost_focus()
                     && ui.input(|input| input.key_pressed(egui::Key::Enter))
                 {
@@ -42098,6 +42164,16 @@ impl App {
                     Id::new("status-activity"),
                     Sense::click(),
                 );
+                let running = if self.busy.is_some() { 1 } else { 0 };
+                let queued = self.queued.len();
+                activity.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("Activity: {running} running, {queued} queued"),
+                    )
+                });
+                paint_focus_ring(ui, activity_rect, &activity);
                 if activity.hovered() {
                     painter.rect_filled(activity_rect, 1.0, theme_hover());
                 }
@@ -42137,6 +42213,14 @@ impl App {
                     Id::new("status-update"),
                     Sense::click(),
                 );
+                update.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        "Update check: local placeholder",
+                    )
+                });
+                paint_focus_ring(ui, update_rect, &update);
                 if update.hovered() {
                     painter.rect_filled(update_rect, 1.0, theme_hover());
                 }
@@ -42240,6 +42324,26 @@ impl App {
         if workspace.clicked() {
             self.handle_action(Action::SelectLeft(LeftTab::Workspace));
         }
+        let depot_active = self.left_tab == LeftTab::Depot;
+        let workspace_active = self.left_tab == LeftTab::Workspace;
+        depot.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                depot_active,
+                nav_tab_accessible_label("Depot", depot_active),
+            )
+        });
+        workspace.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                workspace_active,
+                nav_tab_accessible_label("Workspace", workspace_active),
+            )
+        });
+        paint_focus_ring(ui, depot_rect, &depot);
+        paint_focus_ring(ui, workspace_rect, &workspace);
         for (active, tab_rect, icon, label) in [
             (self.left_tab == LeftTab::Depot, depot_rect, "depot_tab", "Depot"),
             (
@@ -42303,7 +42407,11 @@ impl App {
                 ui,
                 Rect::from_center_size(button.center(), icon_vec(18.0)),
             );
-            response.clone().on_hover_text(tooltip);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip)
+            });
+            let _ = response.clone().on_hover_text(tooltip);
+            paint_focus_ring(ui, button, response);
         }
         if sort.clicked() {
             let entries: Vec<MenuNode> = TreeSortMode::ALL
@@ -42377,6 +42485,14 @@ impl App {
         painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, theme_field_border()));
         self.workspace_combo_rect = rect;
         let response = ui.interact(rect, Id::new("workspace-combo"), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                workspace_combo_accessible_label(&self.workspace_choice),
+            )
+        });
+        paint_focus_ring(ui, rect, &response);
         if response.hovered() {
             painter.rect_filled(rect, 0.0, theme_hover());
         }
@@ -42437,6 +42553,13 @@ impl App {
                 .text_color(theme_text_soft())
                 .hint_text("Filter tree by name or path"),
         );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::TextEdit,
+                true,
+                "Filter tree by name or path",
+            )
+        });
         if response.changed() {
             self.tree_filter_changed_at = Some(Instant::now());
             self.mark_ui_dirty();
@@ -42541,6 +42664,27 @@ impl App {
                                 );
                                 let response = response.interact(Sense::click());
                                 let selected = selected_id.as_deref() == Some(node.id.as_str());
+                                let mut tree_label = node.name.clone();
+                                if !node.suffix.is_empty() {
+                                    tree_label.push_str(" · ");
+                                    tree_label.push_str(&node.suffix);
+                                }
+                                if !node.children.is_empty() {
+                                    tree_label.push_str(if expanded_set.contains(&node.id) {
+                                        " · expanded"
+                                    } else {
+                                        " · collapsed"
+                                    });
+                                }
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel,
+                                        true,
+                                        selected,
+                                        tree_label.clone(),
+                                    )
+                                });
+                                paint_focus_ring(ui, row_rect, &response);
                                 let painter = ui.painter();
                                 if response.hovered() && !selected {
                                     painter.rect_filled(row_rect, 0.0, theme_hover());
@@ -45594,6 +45738,19 @@ impl App {
             Id::new(("filter-disclosure", index)),
             Sense::click(),
         );
+        disclosure.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                filter.expanded,
+                if filter.expanded {
+                    "Hide the filter builder, expanded"
+                } else {
+                    "Show the filter builder, collapsed"
+                },
+            )
+        });
+        paint_focus_ring(ui, triangle_rect, &disclosure);
         if disclosure.clicked() {
             self.filters[index].expanded = !self.filters[index].expanded;
             self.mark_ui_dirty();
@@ -45631,6 +45788,14 @@ impl App {
                 Id::new(("pending-jobview-clear", index)),
                 Sense::click(),
             );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    "Clear the job view from Pending",
+                )
+            });
+            paint_focus_ring(ui, link_rect, &response);
             painter.text(
                 Pos2::new(link_rect.left(), header_y + header_height / 2.0),
                 Align2::LEFT_CENTER,
@@ -45704,7 +45869,13 @@ impl App {
             icon_image(icon, 18.0)
                 .tint(tint)
                 .paint_at(ui, Rect::from_center_size(button.center(), icon_vec(18.0)));
-            response.clone().on_hover_text(tip);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip)
+            });
+            let _ = response.clone().on_hover_text(tip);
+            if enabled {
+                paint_focus_ring(ui, button, &response);
+            }
             if response.clicked() && enabled {
                 filter_action = Some(match slot {
                     0 => Action::ClearFilter,
@@ -45768,7 +45939,8 @@ impl App {
                     let selected_text = choice
                         .clone()
                         .unwrap_or_else(|| "Default (all jobs)".to_string());
-                    egui::ComboBox::from_id_salt("jobs-view-selector")
+                    let combo_label = format!("Job view: {selected_text}");
+                    let combo_response = egui::ComboBox::from_id_salt("jobs-view-selector")
                         .width(220.0)
                         .selected_text(selected_text)
                         .show_ui(ui, |ui| {
@@ -45798,6 +45970,13 @@ impl App {
                                 );
                             }
                         });
+                    combo_response.response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            combo_label.clone(),
+                        )
+                    });
                     let apply = ui.add_enabled(
                         run_reason.is_none(),
                         egui::Button::new("Apply").small(),
@@ -45879,11 +46058,18 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Quick filter:").color(theme_text_dim()));
-                    ui.add(
+                    let quick_filter = ui.add(
                         egui::TextEdit::singleline(&mut self.jobs_keyword)
                             .hint_text("Job, status, user or description")
                             .desired_width(360.0),
                     );
+                    quick_filter.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::TextEdit,
+                            true,
+                            "Quick filter",
+                        )
+                    });
                     if !self.jobs_keyword.is_empty() && ui.small_button("Clear").clicked() {
                         self.jobs_keyword.clear();
                         self.mark_ui_dirty();
@@ -48087,6 +48273,24 @@ impl App {
                                 }
                             }
                             let caption = caption.join(" · ");
+                            let mut tile_label = name.clone();
+                            if !caption.is_empty() {
+                                tile_label.push_str(" · ");
+                                tile_label.push_str(&caption);
+                            }
+                            if let Some(reason) = &reason_text {
+                                tile_label.push_str(" · ");
+                                tile_label.push_str(reason);
+                            }
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    selected,
+                                    tile_label.clone(),
+                                )
+                            });
+                            paint_focus_ring(ui, cell_rect, &response);
                             let text_width = (cell_w - 8.0).max(10.0);
                             let text_left = cell_rect.left() + 4.0;
                             let name_y = area_rect.bottom() + 3.0;
@@ -48275,6 +48479,28 @@ impl App {
                             let selected = (selected_set.contains(&index)
                                 || (selected_set.is_empty() && selected_row == Some(index)))
                                 && !(row.span_all && row.toggle == RowToggle::HistoryRoot);
+                            let mut row_label = String::new();
+                            for cell in &row.cells {
+                                let text = cell.text.trim();
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                if !row_label.is_empty() {
+                                    row_label.push_str(" | ");
+                                }
+                                row_label.push_str(text);
+                            }
+                            if row_label.is_empty() {
+                                row_label.push_str("Empty row");
+                            }
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    selected,
+                                    row_label.clone(),
+                                )
+                            });
                             if selected {
                                 let fill = if table_focused || response.has_focus() {
                                     theme_selection()
@@ -57816,6 +58042,15 @@ impl App {
                     let tab_response =
                         ui.interact(tab_rect, Id::new("log-tab"), Sense::click());
                     let active = self.bottom_tab == BottomTab::Log;
+                    tab_response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            active,
+                            bottom_tab_accessible_label("Log", active),
+                        )
+                    });
+                    paint_focus_ring(ui, tab_rect, &tab_response);
                     if active {
                         painter.rect_filled(tab_rect, 0.0, theme_bg_raised());
                         painter.rect_filled(
@@ -57856,6 +58091,14 @@ impl App {
                         );
                         let close_response =
                             ui.interact(close_rect, Id::new("log-close"), Sense::click());
+                        close_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                "Close the Log panel",
+                            )
+                        });
+                        paint_focus_ring(ui, close_rect, &close_response);
                         if close_response.clicked() {
                             self.show_log = false;
                             if self.dashboard_open {
@@ -57892,6 +58135,15 @@ impl App {
                     let tab_response =
                         ui.interact(tab_rect, Id::new("dashboard-tab"), Sense::click());
                     let active = self.bottom_tab == BottomTab::Dashboard;
+                    tab_response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            active,
+                            bottom_tab_accessible_label("Dashboard", active),
+                        )
+                    });
+                    paint_focus_ring(ui, tab_rect, &tab_response);
                     if active {
                         painter.rect_filled(tab_rect, 0.0, theme_bg_raised());
                         painter.rect_filled(
@@ -57935,6 +58187,14 @@ impl App {
                             Id::new("dashboard-close"),
                             Sense::click(),
                         );
+                        close_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                "Close the Dashboard panel",
+                            )
+                        });
+                        paint_focus_ring(ui, close_rect, &close_response);
                         if close_response.clicked() {
                             self.dashboard_open = false;
                             self.bottom_tab = BottomTab::Log;
@@ -63552,11 +63812,18 @@ impl App {
                         ui.label(prompt_text);
                         ui.add_space(8.0);
                         ui.label("Code:");
-                        ui.add_sized(
+                        let mfa_code = ui.add_sized(
                             [330.0, 22.0],
                             egui::TextEdit::singleline(&mut prompt.code)
                                 .hint_text("6 digits or recovery code"),
                         );
+                        mfa_code.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::TextEdit,
+                                true,
+                                "MFA code",
+                            )
+                        });
                         if prompt.phase == MfaPhase::Checking {
                             ui.label(RichText::new("Checking the code…").color(theme_text_soft()));
                         }
@@ -63867,11 +64134,18 @@ impl App {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("Current code:");
-                        ui.add_sized(
+                        let confirm_code = ui.add_sized(
                             [220.0, 22.0],
                             egui::TextEdit::singleline(&mut self.mfa_manage.confirm_code)
                                 .hint_text("6 digits or recovery code"),
                         );
+                        confirm_code.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::TextEdit,
+                                true,
+                                "Confirmation code",
+                            )
+                        });
                         if ui
                             .add_enabled(!busy, egui::Button::new("Confirm Enrollment"))
                             .clicked()
@@ -63899,11 +64173,18 @@ impl App {
                     );
                     ui.horizontal(|ui| {
                         ui.label("Current code:");
-                        ui.add_sized(
+                        let disable_code = ui.add_sized(
                             [220.0, 22.0],
                             egui::TextEdit::singleline(&mut self.mfa_manage.disable_code)
                                 .hint_text("6 digits or recovery code"),
                         );
+                        disable_code.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::TextEdit,
+                                true,
+                                "Current code for disabling MFA",
+                            )
+                        });
                         if ui
                             .add_enabled(
                                 !busy && self.mfa_manage.disable_confirmed,
@@ -65544,6 +65825,13 @@ impl App {
                         .desired_width(430.0)
                         .hint_text("text to find in file contents"),
                 );
+                pattern.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::TextEdit,
+                        true,
+                        "Text to find",
+                    )
+                });
                 if !active
                     && pattern.lost_focus()
                     && ui.input(|input| input.key_pressed(egui::Key::Enter))
@@ -65563,6 +65851,13 @@ impl App {
                             .desired_width(300.0)
                             .hint_text("//... (whole depot), //depot/folder, or a workspace path"),
                     );
+                    scope.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::TextEdit,
+                            true,
+                            "Search scope",
+                        )
+                    });
                     if scope.changed() {
                         self.find_text.scope_is_file = false;
                         dirty = true;
@@ -65608,6 +65903,13 @@ impl App {
                             .id(Id::new("find-text-max"))
                             .desired_width(64.0),
                     );
+                    max.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::TextEdit,
+                            true,
+                            "Maximum result lines",
+                        )
+                    });
                     if max.changed() {
                         dirty = true;
                     }
@@ -65705,12 +66007,19 @@ impl App {
 
         ui.horizontal(|ui| {
             ui.label("Filter results:");
-            ui.add(
+            let filter_edit = ui.add(
                 egui::TextEdit::singleline(&mut self.find_text.filter)
                     .id(Id::new("find-text-filter"))
                     .desired_width(280.0)
                     .hint_text("substring in path, line number or matched text"),
             );
+            filter_edit.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::TextEdit,
+                    true,
+                    "Filter results",
+                )
+            });
             if !self.find_text.filter.is_empty() && ui.small_button("Clear").clicked() {
                 self.find_text.filter.clear();
                 dirty = true;
@@ -76085,6 +76394,12 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         let title = self.window_title();
+        // The egui/accesskit window node starts unnamed, so a screen reader
+        // would announce an anonymous frame even though the OS title is set.
+        // Keep the accessibility name in step with the title string.
+        let _ = ctx.accesskit_node_builder(egui::accesskit_root_id(), |builder| {
+            builder.set_name(title.as_str());
+        });
         if title != self.last_title {
             self.last_title = title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -93258,6 +93573,56 @@ mod a11y_tests {
         assert_eq!(
             detail_tab_accessible_label("Info", true),
             "Info details tab, selected"
+        );
+    }
+
+    #[test]
+    fn navigation_tabs_name_their_state_for_assistive_technology() {
+        assert_eq!(
+            nav_tab_accessible_label("Depot", false),
+            "Depot navigation tab"
+        );
+        assert_eq!(
+            nav_tab_accessible_label("Depot", true),
+            "Depot navigation tab, selected"
+        );
+        assert_eq!(
+            nav_tab_accessible_label("Workspace", true),
+            "Workspace navigation tab, selected"
+        );
+        assert_ne!(
+            nav_tab_accessible_label("Depot", true),
+            nav_tab_accessible_label("Workspace", true)
+        );
+    }
+
+    #[test]
+    fn workspace_selector_name_carries_the_live_workspace() {
+        assert_eq!(
+            workspace_combo_accessible_label("accept-ws"),
+            "Workspace: accept-ws"
+        );
+        assert_eq!(
+            workspace_combo_accessible_label("  "),
+            "Workspace selector"
+        );
+        assert_eq!(workspace_combo_accessible_label(""), "Workspace selector");
+    }
+
+    #[test]
+    fn bottom_panel_tabs_name_their_panel_and_state() {
+        assert_eq!(bottom_tab_accessible_label("Log", false), "Log panel tab");
+        assert_eq!(
+            bottom_tab_accessible_label("Log", true),
+            "Log panel tab, selected"
+        );
+        assert_eq!(
+            bottom_tab_accessible_label("Dashboard", false),
+            "Dashboard panel tab"
+        );
+        assert_ne!(
+            bottom_tab_accessible_label("Log", true),
+            bottom_tab_accessible_label("Dashboard", true)
         );
     }
 }

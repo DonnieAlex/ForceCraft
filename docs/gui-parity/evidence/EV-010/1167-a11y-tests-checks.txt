@@ -1,0 +1,44 @@
+Accessibility follow-up audit — tests and checks (issue #478)
+
+cargo test -p forcecraft-gui
+  test result: ok. 422 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  finished in 1.63s
+  The suite grew from 405 to 422 tests at this head (the new tests below plus
+  the current branch's other tests).
+
+cargo test -p forcecraft-gui a11y_tests
+  running 10 tests
+  - body_and_secondary_text_clear_aa_on_every_panel_surface
+  - focus_ring_clears_the_graphical_contrast_threshold
+  - table_header_text_clears_aa_on_the_gradient_in_both_palettes
+  - toolbar_accessible_labels_expand_the_short_painted_names
+  - disabled_toolbar_commands_explain_the_missing_precondition
+  - drag_handles_stay_out_of_the_keyboard_tab_order
+  - every_view_and_details_tab_has_a_distinct_accessible_label
+  - navigation_tabs_name_their_state_for_assistive_technology  (new)
+  - workspace_selector_name_carries_the_live_workspace          (new)
+  - bottom_panel_tabs_name_their_panel_and_state                (new)
+  test result: ok. 10 passed; 0 failed
+
+cargo check -p forcecraft-gui
+  Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.07s
+
+./scripts/check-original-prose.sh
+  original-prose: ok
+
+git diff --check
+  no output (clean)
+
+./scripts/check-evidence-index.sh
+  Reports only the reserved gap 1139-1158, which belongs to #511 (#511
+  records 1139-1148) and #510 (#510 records 1149-1158); both merge before this
+  range. No record was renumbered. Records 1159-1168 are named in the EV-010
+  README and in docs/gui-parity/EVIDENCE.md, so the check is green once those
+  two reserved ranges land.
+
+Contrast
+  The palette tokens are unchanged by this pass. The existing contrast tests
+  still pass in both palettes: enabled text and secondary ink clear 4.5:1 on
+  every panel surface, table-header ink clears 4.5:1 on all three header
+  gradient stops, and the accent focus ring clears 3:1. The live frame in this
+  run used the dark palette only.
