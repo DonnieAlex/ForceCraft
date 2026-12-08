@@ -5,7 +5,7 @@ Environment
     superuser accept, loopback bind only.
   - Workspace /tmp/opencode/fc-470-live/ws, client accept-ws, default mapping.
   - GUI /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/forcecraft-gui,
-    SHA-256 1155315e3db0935cf4ca3b5b4913f633de442d0ba10cee80cf4b6fa79bcf3962.
+    SHA-256 c2e0040fd533c93ea2892b7ad84cf1a12453ee729c7d1f454bce0f216515735a.
   - Server and client were the current debug binaries; no server code changed.
   - X11 display, 1600x1000 window, isolated settings and instance socket.
   - The two frames were written by the documented capture hook, then converted

@@ -25,5 +25,5 @@ Why the evidence-index result is expected on this branch:
   change.
 
 The GUI build used for the live captures was:
-  1155315e3db0935cf4ca3b5b4913f633de442d0ba10cee80cf4b6fa79bcf3962
+  c2e0040fd533c93ea2892b7ad84cf1a12453ee729c7d1f454bce0f216515735a
   target/debug/forcecraft-gui
