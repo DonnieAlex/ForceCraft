@@ -23361,6 +23361,7 @@ impl App {
             ticket_store: net::TicketStoreMode::File,
             trust: net::trust_path(),
             print_output: None,
+            print_range: None,
             ignore_rules: forcecraft_client::utils::IgnoreRules::load(
                 &settings,
                 std::path::Path::new(&self.cwd),
