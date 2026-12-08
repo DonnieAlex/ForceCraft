@@ -1,0 +1,30 @@
+# Decision: fixed UTF-8, no per-connection conversion (#473)
+
+Outcome: charset conversion is out of scope for the 0.2.x line.
+
+Decision record: docs/decisions/0009-charset-boundary.md
+Related option-surface issue: #513
+
+What stays true:
+- The client core negotiates one encoding marker and always writes charset=1
+  (UTF-8). There is no second encode/decode path.
+- -C/--charset, -Q/--command-charset, P4CHARSET/FCCCHARSET and
+  P4COMMANDCHARSET/FCCCOMMANDCHARSET accept only utf8 and utf-8, in any case.
+- Every other non-empty value is refused before a connection is opened.
+- An empty value is refused as a missing name.
+- Non-UTF-8 command arguments are refused by the server; the bytes are not
+  replaced.
+- Non-UTF-8 text previews, diffs, merged editing and form imports report an
+  error and do not display replacement characters.
+- The GUI encoding controls stay disabled and state the same limit.
+
+Why not a bounded conversion:
+- One wire marker has no room for two peers to agree on a table set.
+- Metadata and workspace paths are stored as strings; a partial conversion can
+  store one spelling and later look up another.
+- Replacement fallback would corrupt text silently.
+- A real feature needs a named encoding set, round-trip tests for non-UTF-8
+  paths and an explicit lossy/lossless statement in a separate issue.
+
+P1-7 and P2-9 remain partial on charset conversion. They do not become complete
+or silently supported.

@@ -9475,6 +9475,29 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
         }
 
+        // Command text is UTF-8. A byte sequence that is not valid UTF-8
+        // cannot be converted without changing the value, so refuse it with a
+        // clear message instead of handing a replacement-character version to
+        // a handler. Keyed fields are not checked here: binary transfers and
+        // specification bodies use them with their own framing.
+        if let Some(index) = msg
+            .args()
+            .iter()
+            .position(|arg| std::str::from_utf8(arg).is_err())
+        {
+            let position = (index + 1).to_string();
+            send_message_line(
+                &mut stream,
+                "822220069",
+                "Command argument %arg% is not valid UTF-8. This server stores \
+                 command text as UTF-8 and refuses the bytes rather than replacing \
+                 them; convert the text to UTF-8 first.",
+                &[("arg", &position)],
+            )?;
+            send_release(&mut stream)?;
+            continue 'session;
+        }
+
         if !certificate_checked {
             certificate_checked = true;
             // The TLS handshake completes while the first frame is read.
@@ -42439,6 +42462,41 @@ mod mfa_protocol_tests {
         assert!(has_message(&frames, "Password invalid."), "{frames:?}");
         assert!(!has_message(&frames, "Enter MFA code"), "{frames:?}");
         assert!(!has_message(&frames, "MFA is required"), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_utf8_command_arguments_are_refused_without_replacement() {
+        let root = temp_root("charset-args");
+        let state = Arc::new(RwLock::new(default_state()));
+        let mut message = request("user-files", "alice", "ws");
+        message.put("", b"//depot/caf\xe9.txt".as_slice());
+        let frames = run(&root, &state, &[message]);
+        assert!(
+            has_message(&frames, "is not valid UTF-8"),
+            "{frames:?}"
+        );
+        assert!(
+            frames.iter().any(|frame| {
+                frame.func() == Some("client-Message") && frame.get_str("arg") == Some("1")
+            }),
+            "the refusal names the offending argument without echoing it: {frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|frame| {
+                frame
+                    .get_str("fmt0")
+                    .map(|text| text.contains('\u{FFFD}'))
+                    .unwrap_or(false)
+            }),
+            "the refusal must not echo a replacement character: {frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-OutputText")),
+            "a refused argument must not reach the command handler: {frames:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

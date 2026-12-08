@@ -1,0 +1,29 @@
+# Charset behavior summary (#473)
+
+Decision: fixed UTF-8 for this line; no per-connection conversion.
+Record: docs/decisions/0009-charset-boundary.md.
+
+Delivered:
+- -C/--charset and -Q/--command-charset parse UTF-8 aliases and refuse every
+  other value before connecting. The failure names the option, the value, the
+  fixed charset=1 marker, the absence of conversion and #513.
+- P4CHARSET/FCCCHARSET and P4COMMANDCHARSET/FCCCOMMANDCHARSET go through the
+  same validation, including values from P4CONFIG/P4ENVIRO settings.
+- Empty charset values are refused as a missing name.
+- The server refuses non-UTF-8 command arguments with the argument position and
+  never sends a replacement-character form to a handler.
+- The GUI encoding reason states the fixed boundary, the -C/-Q/P4CHARSET
+  refusal and the non-UTF-8 error behavior.
+- Documentation: decision 0009, decision index, P1-7, P2-9, the parity README
+  rows and the roadmap notes now agree.
+- Tests cover accepted UTF-8 aliases, refused command-line and configured
+  values, empty values, server argument refusal, and non-UTF-8 preview refusal
+  with no U+FFFD.
+
+Residual:
+- Charset conversion remains unsupported. A user who needs another encoding
+  must convert the file or use a UTF-8 locale.
+- P1-7 and P2-9 stay partial on charset conversion.
+- #513 owns the wider option surface and must keep the same -C/-Q refusal.
+- A future conversion feature needs its own decision, encoded set, round-trip
+  tests and an explicit lossy/lossless statement.

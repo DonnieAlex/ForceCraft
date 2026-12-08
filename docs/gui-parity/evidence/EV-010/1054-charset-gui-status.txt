@@ -1,0 +1,21 @@
+The GUI status text and the System Info encoding row match the fixed boundary.
+
+CHARSET_UNAVAILABLE now reads:
+"The client core is fixed to UTF-8 (wire charset=1). There is no
+per-connection conversion: the command-line -C/-Q options and P4CHARSET are
+refused unless they name UTF-8 (#513), and non-UTF-8 content is reported as an
+error rather than replaced. This control stays disabled."
+
+The same constant feeds:
+- the Display preferences encoding notice,
+- the Connection menu encoding entry reason,
+- the System Info "Character encoding" value: "UTF-8 (wire charset=1)".
+
+The System Info source column still says the core is fixed with no
+per-connection switch, which matches the implementation.
+
+Tests:
+$ cargo test -p forcecraft-gui charset
+test localisation_tests::charset_control_reason_names_the_fixed_utf8_core ... ok
+test mfa_tests::charset_and_mfa_management_controls_state_the_exact_limits ... ok
+test result: ok. 2 passed; 0 failed
