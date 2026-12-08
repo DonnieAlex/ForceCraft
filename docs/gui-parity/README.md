@@ -65,7 +65,7 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 767–777, #451 added 778, #459 added 779–798, #452 added 799–808, #453 added
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
-#466 added 889–898). The workspace test list is now 1068 tests (server 569,
+#466 added 889–898). The workspace test list is now 1076 tests (server 577,
 client 129, GUI 370) across nine unit targets, one replication integration
 target and two doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
 client 69/69 and server 81/81 in both.
@@ -83,7 +83,7 @@ existing server commands.
 Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (898 numbered
 evidence items, contiguous 1–898). Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
-and store+lazy modes. Workspace tests: 1068 (server 569, client 129, GUI 370), nine unit
+and store+lazy modes. Workspace tests: 1076 (server 577, client 129, GUI 370), nine unit
 targets, one replication integration target and two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
