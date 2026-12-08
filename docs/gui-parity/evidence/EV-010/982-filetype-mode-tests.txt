@@ -1,0 +1,25 @@
+Issue #507: mode-bit tests
+
+Server integration
+  stream_creation_tests::executable_writeable_type_reports_workspace_bits_on_sync
+- Adds a file with xtext, which is stored as text+x.
+- A forced sync frame reports fileType text+x and perms rox.
+- The same run observes client-CloseFile, so the body reaches the close path.
+
+Client integration
+  session::tests::sync_applies_type_mode_bits_and_preserved_modtime
+- A sync open advertises fileType text+wxm and mtime 1600000000.
+- The destination closes with exact bytes, mode 0755 and that timestamp.
+
+Client unit tests
+  session::tests::workspace_permissions_carry_write_and_execute_modifiers
+- Pins perms_for_type for ro, rw, rox and rwx.
+- Sets a real file to rox, rwx and rw and checks mode bits 0555, 0755 and 0644.
+
+  session::tests::preserved_modtime_round_trips_through_the_download_path
+- Calls the same timestamp helper used after a download close.
+- Asserts the observed file mtime equals 1600000000.
+
+Related client release suites
+- forcecraft-client unit target: 108 passed.
+- fcc binary target: 25 passed.

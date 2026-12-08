@@ -1,0 +1,31 @@
+Issue #507: keyword fixture tests
+
+Fixture body
+  $Id$ $Header$ $Author$ $Date$ $DateTime$ $Change$ $File$ $Revision$
+
+Server integration test
+  stream_creation_tests::submit_expands_keywords_and_limits_ko_on_server
+
+Observed on the text+k file
+- Stored type is text+k after the ktext alias is expanded.
+- Body contains:
+    $Id: //depot/full.txt#1 $
+    $Author: alice $
+    $Change: <n> $
+    $File: //depot/full.txt $
+    $Revision: #1 $
+- A forced sync reports client-OpenFile fileType text+k and perms ro.
+
+Observed on the text+ko file
+- Stored type is text+ko.
+- Id and Header expand.
+- Author, Change and Date remain as literal "$Author$", "$Change$" and "$Date$".
+
+Unit fixture
+  filetype_semantics_tests::keyword_expansion_covers_the_documented_set
+  filetype_semantics_tests::limited_keyword_mode_expands_only_id_and_header
+  filetype_semantics_tests::keyword_capable_bytes_never_expand_for_binary_storage
+
+The unit fixture pins a fixed commit time (1700000000) and asserts the exact
+date, datetime and timezone strings. It also asserts that a second expansion
+pass over the result is byte-identical.

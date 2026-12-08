@@ -1,0 +1,25 @@
+Issue #507: auto-detection tests
+
+Client detector unit test
+  session::tests::detected_type_marks_binary_bytes_and_the_execute_bit
+- Plain UTF-8 text -> text.
+- NUL-containing bytes -> binary.
+- Invalid UTF-8 -> binary.
+- A 0755 shell script -> text+x on Unix.
+
+Server add integration
+  stream_creation_tests::auto_type_add_uses_the_client_checkfile_detection
+- Adds without -t.
+- The simulated CheckFile reply reports binary+x.
+- The resulting open record stores binary+x.
+
+Server reconcile integration
+  stream_creation_tests::reconcile_add_uses_the_per_file_detector_type
+- Sends server-ReconcileAdds with file0 and type0.
+- The resulting add open stores binary+x.
+- The depot path and add action are confirmed in the same test.
+
+Typemap precedence
+  stream_creation_tests::add_applies_typemap_storage_and_keeps_matching_case_sensitive
+- Existing #467 expectations still pass: a matched row wins and an unmatched
+  file keeps text before any detection reply.
