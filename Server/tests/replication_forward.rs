@@ -176,6 +176,179 @@ fn request(server: &Server, message: &Message) -> Vec<Message> {
     read_until_release(&mut stream)
 }
 
+/// `MD5(challenge + ticket)` as the reference client derives it (the older
+/// unbound form the server also accepts).
+fn ticket_response(challenge: &str, ticket: &str) -> String {
+    format!("{:X}", md5::compute(format!("{challenge}{ticket}")))
+}
+
+/// Complete the password/ticket handshake on a fresh connection.
+fn login_stream(server: &Server, user: &str, password: &str) -> TcpStream {
+    let mut stream = server.connect();
+    let mut hello = command_as_client("protocol", &[], user, "ws1");
+    hello.put("mfa", "1");
+    send(&mut stream, &hello);
+    // The protocol reply is a single frame with no release.
+    let _ = read_frame(&mut stream);
+
+    send(&mut stream, &command_as_client("user-login", &[], user, "ws1"));
+    loop {
+        let frame = read_frame(&mut stream);
+        if frame.func() == Some("client-Prompt") {
+            break;
+        }
+    }
+
+    let mut login = command_as_client("dm-Login", &[], user, "ws1");
+    login.put("data", password);
+    send(&mut stream, &login);
+    let mut ticket = None;
+    let mut challenge = None;
+    loop {
+        let frame = read_frame(&mut stream);
+        match frame.func() {
+            Some("client-SetPassword") => {
+                ticket = frame.get_str("data").map(str::to_string);
+            }
+            Some("client-Crypto") => {
+                challenge = frame.get_str("token").map(str::to_string);
+            }
+            Some("flush1") if ticket.is_some() && challenge.is_some() => break,
+            Some("release") | Some("release2") => {
+                panic!("login failed before issuing a ticket")
+            }
+            _ => {}
+        }
+    }
+    let ticket = ticket.expect("login issued a ticket");
+    let challenge = challenge.expect("login issued a challenge");
+    let mut crypto = command_as_client("crypto", &[], user, "ws1");
+    crypto.put("token", ticket_response(&challenge, &ticket));
+    send(&mut stream, &crypto);
+    let frames = read_until_release(&mut stream);
+    let text = message_text(&frames);
+    assert!(
+        text.contains("logged in"),
+        "the ticket proof was not accepted: {text:?}"
+    );
+    stream
+}
+
+fn authenticated_request(
+    server: &Server,
+    user: &str,
+    password: &str,
+    message: &Message,
+) -> Vec<Message> {
+    let mut stream = login_stream(server, user, password);
+    send(&mut stream, message);
+    read_until_release(&mut stream)
+}
+
+fn set_password(server: &Server, user: &str, password: &str) {
+    let mut stream = server.connect();
+    send(&mut stream, &command_as_client("user-passwd", &[], user, "ws1"));
+    loop {
+        let frame = read_frame(&mut stream);
+        if frame.func() == Some("client-Prompt") {
+            break;
+        }
+    }
+    let mut first = command_as_client("dm-Passwd", &[], user, "ws1");
+    first.put("data", password);
+    send(&mut stream, &first);
+    loop {
+        let frame = read_frame(&mut stream);
+        if frame.func() == Some("client-Prompt") {
+            break;
+        }
+    }
+    let mut second = command_as_client("dm-Passwd", &[], user, "ws1");
+    second.put("data", password);
+    send(&mut stream, &second);
+    let frames = read_until_release(&mut stream);
+    assert!(
+        message_text(&frames).contains("Password updated"),
+        "password bootstrap failed: {:?}",
+        message_text(&frames)
+    );
+}
+
+fn enable_security(server: &Server) {
+    let frames = request(
+        server,
+        &command_as_client("user-configure", &["set", "security=2"], "alice", "ws1"),
+    );
+    assert!(
+        message_text(&frames).contains("security"),
+        "security was not enabled: {:?}",
+        message_text(&frames)
+    );
+}
+
+fn seed_submitted_file(commit: &Server, path: &str, body: &str) {
+    let mut stream = commit.connect();
+    send(&mut stream, &command("user-add", &[path]));
+    loop {
+        let frame = read_frame(&mut stream);
+        if frame.func() == Some("client-CheckFile") {
+            break;
+        }
+    }
+    let mut submit = command("user-submit", &["-d", "sync seed"]);
+    submit.put("", path);
+    send(&mut stream, &submit);
+    let mut started = Vec::new();
+    let mut local = None;
+    loop {
+        let frame = read_frame(&mut stream);
+        let done = frame.func() == Some("release");
+        let send_file = frame.func() == Some("client-SendFile");
+        if send_file {
+            local = frame.get_str("path").map(str::to_string);
+        }
+        started.push(frame);
+        if done || send_file {
+            break;
+        }
+    }
+    let local = local.unwrap_or_else(|| {
+        panic!(
+            "submit did not ask for file content: {:?}",
+            message_text(&started)
+        )
+    });
+    let mut open = command("dm-LbrOpen", &[]);
+    open.put("path", local.as_str())
+        .put("user", "alice")
+        .put("client", "ws1");
+    let mut write = command("lbr-WriteFile", &[]);
+    write.put("handle", "submit").put("data", body);
+    let mut submitted = command("dm-SubmitFile", &[]);
+    submitted.put("handle", "submit");
+    send(&mut stream, &open);
+    send(&mut stream, &write);
+    send(&mut stream, &submitted);
+    send(&mut stream, &command("dm-CommitSubmit", &[]));
+    // The commit handler acknowledges with the submitted message and a flush;
+    // the terminal release belongs to the client's next request.
+    let mut frames = Vec::new();
+    loop {
+        let frame = read_frame(&mut stream);
+        let done = frame.func() == Some("flush1")
+            && message_text(&frames).contains("submitted");
+        frames.push(frame);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        message_text(&frames).contains("submitted"),
+        "sync seed submit failed: {:?}",
+        message_text(&frames)
+    );
+}
+
 fn seed_open_and_change(commit: &Server) {
     // Add an open record. The handler inserts it before asking the client for
     // content, so closing after that prompt leaves the open in server state.
@@ -219,6 +392,11 @@ fn opened_text(server: &Server) -> String {
 
 fn changes_text(server: &Server) -> String {
     let frames = request(server, &command("user-changes", &["-s", "pending"]));
+    message_text(&frames)
+}
+
+fn clients_text(server: &Server) -> String {
+    let frames = request(server, &command("user-clients", &[]));
     message_text(&frames)
 }
 
@@ -319,6 +497,13 @@ fn main_test() {
         !commit_property.contains("bob.test"),
         "a denied forwarded write created a commit property row: {commit_property:?}"
     );
+    // The replica must not register the forwarded command's user/client before
+    // it forwards (or rejects) the request.
+    let replica_clients = clients_text(&replica);
+    assert!(
+        !replica_clients.contains("bob-ws"),
+        "a forwarded command registered its client on the replica: {replica_clients:?}"
+    );
 
     // 3. Forwarded changelist delete, then verify the replica snapshot is
     // unchanged while the commit server owns the result.
@@ -381,4 +566,169 @@ fn main_test() {
 #[test]
 fn replication_forwarding_relays_a_write_and_lock_and_fails_closed() {
     main_test();
+}
+
+#[test]
+fn replica_forwarding_requires_end_user_authentication_at_security_two() {
+    let commit = Server::start(
+        &[("FORCECRAFT_FORWARD_USERS", "alice,bob")],
+        "auth-commit",
+    );
+    let replica = Server::start(
+        &[
+            ("FORCECRAFT_REPLICA", "1"),
+            ("FORCECRAFT_MASTER", &commit.addr),
+            ("FORCECRAFT_COMMIT_SERVER", &commit.addr),
+        ],
+        "auth-replica",
+    );
+
+    // Build the open/change fixture while the commit server still allows the
+    // unauthenticated bootstrap used by the other integration test, then add a
+    // password and turn authentication on.
+    seed_open_and_change(&commit);
+    set_password(&commit, "alice", "alice-password-1");
+    enable_security(&commit);
+
+    let frames = request(&replica, &command("user-pull", &[]));
+    let text = message_text(&frames);
+    assert!(
+        text.contains("Pulled change"),
+        "replica did not pull the authenticated commit snapshot: {text:?}"
+    );
+
+    // An unauthenticated replica connection is challenged and a failed proof
+    // must not relay the deferred lock to the commit server.
+    let mut stream = replica.connect();
+    send(&mut stream, &command("user-lock", &["a.txt"]));
+    loop {
+        let frame = read_frame(&mut stream);
+        if frame.func() == Some("client-Crypto") {
+            break;
+        }
+    }
+    let mut bogus = command("crypto", &[]);
+    bogus.put("token", "deadbeef");
+    send(&mut stream, &bogus);
+    let frames = read_until_release(&mut stream);
+    let refused = message_text(&frames);
+    assert!(
+        refused.contains("session has expired"),
+        "an unauthenticated command was not refused: {refused:?}"
+    );
+    assert!(
+        !refused.contains("locking"),
+        "an unauthenticated command reached the lock handler: {refused:?}"
+    );
+
+    let commit_opened = message_text(&authenticated_request(
+        &commit,
+        "alice",
+        "alice-password-1",
+        &command("user-opened", &[]),
+    ));
+    assert!(
+        !commit_opened.contains("*locked*"),
+        "an unauthenticated replica command reached the commit server: {commit_opened:?}"
+    );
+
+    // The same command on an authenticated replica connection is forwarded.
+    let mut stream = login_stream(&replica, "alice", "alice-password-1");
+    send(&mut stream, &command("user-lock", &["a.txt"]));
+    let frames = read_until_release(&mut stream);
+    let forwarded = message_text(&frames);
+    assert!(
+        forwarded.contains("//depot/a.txt - locking"),
+        "an authenticated command was not forwarded: {forwarded:?}"
+    );
+
+    let commit_opened = message_text(&authenticated_request(
+        &commit,
+        "alice",
+        "alice-password-1",
+        &command("user-opened", &[]),
+    ));
+    assert!(
+        commit_opened.contains("*locked*"),
+        "the commit server did not record the authenticated forward: {commit_opened:?}"
+    );
+    let replica_opened = message_text(&authenticated_request(
+        &replica,
+        "alice",
+        "alice-password-1",
+        &command("user-opened", &[]),
+    ));
+    assert!(
+        !replica_opened.contains("*locked*"),
+        "the replica must not decide the forwarded lock locally: {replica_opened:?}"
+    );
+}
+
+#[test]
+fn replica_serves_sync_from_its_local_snapshot() {
+    let commit = Server::start(&[("FORCECRAFT_FORWARD_USERS", "alice")], "sync-commit");
+    seed_submitted_file(&commit, "//depot/sync.txt", "sync-body");
+    let replica = Server::start(
+        &[
+            ("FORCECRAFT_REPLICA", "1"),
+            ("FORCECRAFT_MASTER", &commit.addr),
+            ("FORCECRAFT_COMMIT_SERVER", &commit.addr),
+        ],
+        "sync-replica",
+    );
+    let frames = request(&replica, &command("user-pull", &[]));
+    assert!(
+        message_text(&frames).contains("Pulled change"),
+        "replica did not pull the submitted file: {:?}",
+        message_text(&frames)
+    );
+
+    let mut stream = replica.connect();
+    send(&mut stream, &command("user-sync", &["-f", "sync.txt"]));
+    let mut frames = Vec::new();
+    let mut acknowledged = 0usize;
+    loop {
+        let frame = read_frame(&mut stream);
+        if frame.func() == Some("client-Ack") && frame.get_str("handle") == Some("sync") {
+            acknowledged += 1;
+            let mut took = command("dm-TookFile", &[]);
+            took.put("handle", "sync");
+            send(&mut stream, &took);
+        }
+        let done = frame.func() == Some("release")
+            || (frame.func() == Some("release2"));
+        frames.push(frame);
+        if done {
+            break;
+        }
+    }
+    let text = message_text(&frames);
+    assert!(
+        !text.contains("not in the forwarded write/lock subset"),
+        "replica sync was still rejected: {text:?}"
+    );
+    assert!(
+        acknowledged >= 1,
+        "replica sync did not ask for a file acknowledgement: {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|frame| {
+            frame.func() == Some("client-OpenFile")
+                && frame
+                    .get_str("path")
+                    .is_some_and(|path| path.ends_with("sync.txt"))
+        }),
+        "replica sync did not stream the snapshot file: {frames:?}"
+    );
+
+    let replica_opened = message_text(&request(&replica, &command("user-opened", &[])));
+    assert!(
+        !replica_opened.contains("*locked*"),
+        "sync must not create a local lock: {replica_opened:?}"
+    );
+    let commit_opened = message_text(&request(&commit, &command("user-opened", &[])));
+    assert!(
+        commit_opened.is_empty() || !commit_opened.contains("*locked*"),
+        "sync must not change commit locks: {commit_opened:?}"
+    );
 }

@@ -536,8 +536,18 @@ fn prepare_write_files(
             }
         }
         if func == "user-unshelve" {
-            for change in st.changes.values() {
-                depots.extend(change.shelved.iter().map(|file| file.depot_file.clone()));
+            // `-s` names the shelf to read; `-c` names the changelist that
+            // receives the files. Only the named shelf's rows are needed, so an
+            // unrelated shelf must stay in the store.
+            let shelf = flag_value(&msg.args(), "-s")
+                .and_then(|value| value.parse::<u32>().ok())
+                .or_else(|| change_number_arg(&msg.args()));
+            if let Some(number) = shelf {
+                if let Some(change) = st.changes.get(&number) {
+                    depots.extend(
+                        change.shelved.iter().map(|file| file.depot_file.clone()),
+                    );
+                }
             }
         }
     }
@@ -1205,15 +1215,57 @@ impl Drop for MutationEpochGuard {
 
 /// Render only positional arguments for the audit log. Field values (passwords,
 /// tickets, replicated snapshots) are never recorded.
+///
+/// `user-mfa` one-time codes are also redacted: the subcommand and any `-u`
+/// target stay readable, while `-c` values and the `confirm` positional code are
+/// replaced with `<redacted>`. The generic renderer is unchanged for every
+/// other command.
 fn audit_args(msg: &Message) -> String {
-    msg.args()
+    let raw: Vec<String> = msg
+        .args()
         .iter()
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(4096)
-        .collect()
+        .collect();
+    let rendered = if msg.func() == Some("user-mfa") {
+        let mut out: Vec<String> = Vec::with_capacity(raw.len());
+        let mut positional = 0usize;
+        let mut index = 0usize;
+        while index < raw.len() {
+            match raw[index].as_str() {
+                "-c" => {
+                    out.push("-c".to_string());
+                    out.push("<redacted>".to_string());
+                    index += 2;
+                }
+                "-u" => {
+                    out.push("-u".to_string());
+                    if let Some(value) = raw.get(index + 1) {
+                        out.push(value.clone());
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+                value if !value.starts_with('-') => {
+                    positional += 1;
+                    if positional >= 2 {
+                        out.push("<redacted>".to_string());
+                    } else {
+                        out.push(value.to_string());
+                    }
+                    index += 1;
+                }
+                value => {
+                    out.push(value.to_string());
+                    index += 1;
+                }
+            }
+        }
+        out.join(" ")
+    } else {
+        raw.join(" ")
+    };
+    rendered.chars().take(4096).collect()
 }
 
 /// Append one JSON line for a mutating command request. Only positional
@@ -7925,6 +7977,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     // values are applied only after the challenge succeeds.
     let mut mfa_supported = false;
     let mut mfa_pending = false;
+    // The account whose password was just accepted. The MFA frame may not
+    // choose a different account: the code, ticket, challenge and pending
+    // directory groups must all belong to this stored user.
+    let mut mfa_pending_user: Option<String> = None;
     let mut mfa_pending_groups: Vec<String> = Vec::new();
     let mut mfa_pending_ldap = false;
     let mut deferred: Vec<Message> = Vec::new();
@@ -8139,10 +8195,45 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
         }
 
+        // Classify the request before any local registration. A replica must
+        // decide whether a command is forwarded, rejected or served locally
+        // before it records the asserted user/client, and a security-enabled
+        // replica must authenticate the end user before that forwarding
+        // decision can run.
+        let security: u32 = {
+            let st = state.read_ok();
+            configured_security(&st)
+        };
+        let fname = msg.func().unwrap_or("").to_string();
+        let read_only = message_is_read_only(&msg);
+        // Authentication handshakes are local to the replica and do not change
+        // depot content or locks, so they remain available in replica mode.
+        // `user-sync`/`user-update` materialize a workspace from the local
+        // read-only snapshot; they update the workspace/have view, not depot
+        // content or lock records, so they are also served locally.
+        let replica_allowed = read_only
+            || matches!(
+                fname.as_str(),
+                "user-login"
+                    | "dm-Login"
+                    | "dm-Mfa"
+                    | "user-logout"
+                    | "crypto"
+                    | "client-Crypto"
+                    // Refreshing the local snapshot is a replica-local
+                    // administrative action; the commit decision still lives
+                    // on the master. Forwarding must not reject it.
+                    | "user-pull"
+                    | "user-sync"
+                    | "user-update"
+            );
+
         // Register the user and client the first time they speak. The common
         // case (already registered) needs only a read guard so concurrent
-        // read-only commands do not serialise here.
-        if !user.is_empty() {
+        // read-only commands do not serialise here. A command that will be
+        // forwarded to the commit server or rejected by the replica policy
+        // must not create local user/client state first.
+        if !user.is_empty() && !(replica && !replica_allowed) {
             let workspace_func = matches!(
                 msg.func().unwrap_or(""),
                 "user-add"
@@ -8227,93 +8318,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
         });
         refresh_view_ctx(state, &client, &cwd);
 
-        // Security levels 2+ require a successful ticket challenge.
-        let security: u32 = {
-            let st = state.read_ok();
-            configured_security(&st)
-        };
-        let fname = msg.func().unwrap_or("").to_string();
-        let read_only = message_is_read_only(&msg);
-        // Authentication handshakes are local to the replica and do not change
-        // depot content or locks, so they remain available in replica mode.
-        let replica_allowed = read_only
-            || matches!(
-                fname.as_str(),
-                "user-login"
-                    | "dm-Login"
-                    | "dm-Mfa"
-                    | "user-logout"
-                    | "crypto"
-                    | "client-Crypto"
-                    // Refreshing the local snapshot is a replica-local
-                    // administrative action; the commit decision still lives
-                    // on the master. Forwarding must not reject it.
-                    | "user-pull"
-            );
-        if replica && !replica_allowed {
-            // A supported write or lock decision is sent to the commit server
-            // before any local handler, store read or state mutation runs here.
-            // Everything else gets an explicit routing error.
-            if forwarded_command_allowed(&msg).is_ok() {
-                relay_forwarded_command(
-                    &mut stream, &msg, &user, &client, &cwd, &host, &prog,
-                )?;
-            } else {
-                send_message_line(
-                    &mut stream,
-                    "819997140",
-                    "This server is a read-only replica; %command% is not in the forwarded write/lock subset.",
-                    &[("command", &fname)],
-                )?;
-                send_release(&mut stream)?;
-            }
-            continue 'session;
-        }
-        // A flag-on load defers the file/revision map. Read-only commands use
-        // the store, and their unmatched patterns call the explicit fallback.
-        // The open/submit/shelve write family primes only the depots it can
-        // touch, so the first mutation never clones the whole repository.
-        // Handlers that iterate every file (sync, archive, depot/stream admin),
-        // a missing store and a failed store read keep the full fallback.
-        if !read_only
-            && !matches!(
-                fname.as_str(),
-                "user-login" | "user-logout" | "dm-Login" | "dm-Mfa" | "user-passwd"
-            )
-        {
-            prepare_write_files(state, root, &fname, &msg, &cwd, &client);
-        }
-        if !fname.is_empty()
-            && fname != "protocol"
-            && fname != "release2"
-            && fname != "client-Stats"
-            && fname != "crypto"
-        {
-            let argtext: String = msg
-                .args()
-                .iter()
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(4096)
-                .collect();
-            let mut mons = monitors.lock_ok();
-            let entry = MonProc {
-                id: conn_id,
-                user: user.chars().take(256).collect(),
-                client: client.chars().take(256).collect(),
-                host: host.chars().take(256).collect(),
-                func: fname.clone(),
-                args: argtext,
-                start: std::time::Instant::now(),
-            };
-            if let Some(slot) = mons.iter_mut().find(|m| m.id == conn_id) {
-                *slot = entry;
-            } else {
-                mons.push(entry);
-            }
-        }
+        // Security levels 2+ require a successful ticket challenge before the
+        // request may reach the replica forwarding/rejection decision. An
+        // unauthenticated client therefore gets the same challenge (or refusal)
+        // it would get on the normal path, and no command is relayed to the
+        // commit server on its behalf.
         let exempt = matches!(
             fname.as_str(),
             "protocol"
@@ -8417,6 +8426,72 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
             }
             continue;
+        }
+
+        if replica && !replica_allowed {
+            // A supported write or lock decision is sent to the commit server
+            // after the end user has authenticated here. Everything else gets
+            // an explicit routing error. The replica never runs the local
+            // handler for a forwarded or rejected command.
+            if forwarded_command_allowed(&msg).is_ok() {
+                relay_forwarded_command(
+                    &mut stream, &msg, &user, &client, &cwd, &host, &prog,
+                )?;
+            } else {
+                send_message_line(
+                    &mut stream,
+                    "819997140",
+                    "This server is a read-only replica; %command% is not in the forwarded write/lock subset.",
+                    &[("command", &fname)],
+                )?;
+                send_release(&mut stream)?;
+            }
+            continue 'session;
+        }
+        // A flag-on load defers the file/revision map. Read-only commands use
+        // the store, and their unmatched patterns call the explicit fallback.
+        // The open/submit/shelve write family primes only the depots it can
+        // touch, so the first mutation never clones the whole repository.
+        // Handlers that iterate every file (sync, archive, depot/stream admin),
+        // a missing store and a failed store read keep the full fallback.
+        if !read_only
+            && !matches!(
+                fname.as_str(),
+                "user-login" | "user-logout" | "dm-Login" | "dm-Mfa" | "user-passwd"
+            )
+        {
+            prepare_write_files(state, root, &fname, &msg, &cwd, &client);
+        }
+        if !fname.is_empty()
+            && fname != "protocol"
+            && fname != "release2"
+            && fname != "client-Stats"
+            && fname != "crypto"
+        {
+            let argtext: String = msg
+                .args()
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(4096)
+                .collect();
+            let mut mons = monitors.lock_ok();
+            let entry = MonProc {
+                id: conn_id,
+                user: user.chars().take(256).collect(),
+                client: client.chars().take(256).collect(),
+                host: host.chars().take(256).collect(),
+                func: fname.clone(),
+                args: argtext,
+                start: std::time::Instant::now(),
+            };
+            if let Some(slot) = mons.iter_mut().find(|m| m.id == conn_id) {
+                *slot = entry;
+            } else {
+                mons.push(entry);
+            }
         }
 
         // Only frames that survived authentication may mutate tracked state or
@@ -9288,12 +9363,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send_release(&mut stream)?;
                             continue;
                         }
-                        let self_service = target == user;
-                        let super_user = {
-                            let st = state.read_ok();
-                            is_super_user(&st, &user)
-                        };
-                        if self_service && !super_user {
+                        // Disabling your own account always needs a current
+                        // code, including for super users. Only a super user
+                        // disabling a different account may omit it.
+                        if target == user {
                             let Some(code) = code else {
                                 send_message_line(
                                     &mut stream,
@@ -11067,6 +11140,28 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .unwrap_or_else(|| "text".to_string()),
                     )
                 };
+                // The head type owns the automatic exclusive lock. A `-t` may
+                // change the base type but may not silently drop `+l`, and an
+                // open without `-t` must keep the head type instead of storing
+                // an empty type that release later turns into plain text.
+                if filetype_is_exclusive(&head_type)
+                    && !filetype.is_empty()
+                    && !filetype_is_exclusive(&filetype)
+                {
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile% - can't %action% with type '%type%': the head type '%head%' carries an exclusive lock",
+                        &[
+                            ("depotFile", &depot),
+                            ("action", action),
+                            ("type", &filetype),
+                            ("head", &head_type),
+                        ],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let effective_type = if filetype.is_empty() {
                     head_type
                 } else {
@@ -11116,7 +11211,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 change: 0,
                                 locked: exclusive,
                                 client: client.clone(),
-                                file_type: filetype.clone(),
+                                file_type: effective_type.clone(),
                             },
                         );
                     }
@@ -11201,12 +11296,38 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                let move_type = request.filetype.clone().or_else(|| {
+                let source_head_type = {
                     let st = state.write_ok();
                     st.files
                         .get(&from_depot)
                         .map(|rec| rec.head_type.clone())
-                }).unwrap_or_else(|| "text".to_string());
+                        .unwrap_or_else(|| "text".to_string())
+                };
+                let requested_move_type = request.filetype.clone().unwrap_or_default();
+                // The source head's `+l` is not removable through a move's
+                // `-t`; the move/add open inherits the exclusive lock.
+                if filetype_is_exclusive(&source_head_type)
+                    && !requested_move_type.is_empty()
+                    && !filetype_is_exclusive(&requested_move_type)
+                {
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile% - can't move with type '%type%': the source type '%head%' carries an exclusive lock",
+                        &[
+                            ("depotFile", &from_depot),
+                            ("type", &requested_move_type),
+                            ("head", &source_head_type),
+                        ],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
+                let move_type = if requested_move_type.is_empty() {
+                    source_head_type
+                } else {
+                    requested_move_type
+                };
                 let move_exclusive = filetype_is_exclusive(&move_type);
                 let open_conflict = {
                     let st = state.write_ok();
@@ -12547,6 +12668,32 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     )?;
                 } else {
                     if !type_arg.is_empty() {
+                        let head_type = {
+                            let st = state.read_ok();
+                            st.files
+                                .get(&depot)
+                                .map(|record| record.head_type.clone())
+                                .unwrap_or_else(|| "text".to_string())
+                        };
+                        // A type change on an existing `+l` head may not drop
+                        // the exclusive marker; the lock is released by the
+                        // documented lock lifecycle, not by `reopen -t`.
+                        if filetype_is_exclusive(&head_type)
+                            && !filetype_is_exclusive(&type_arg)
+                        {
+                            send_message_line(
+                                &mut stream,
+                                "805379477",
+                                "%depotFile% - can't reopen with type '%type%': the head type '%head%' carries an exclusive lock",
+                                &[
+                                    ("depotFile", &depot),
+                                    ("type", &type_arg),
+                                    ("head", &head_type),
+                                ],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                         let new_exclusive = filetype_is_exclusive(&type_arg);
                         let conflict = if new_exclusive {
                             let st = state.write_ok();
@@ -16929,6 +17076,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // challenge; a code from an earlier attempt must not complete a
                 // later, unverified password step.
                 mfa_pending = false;
+                mfa_pending_user = None;
                 mfa_pending_groups.clear();
                 mfa_pending_ldap = false;
                 if let Some(seconds) = login_backoff_check(&user, peer, admission) {
@@ -17027,6 +17175,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .insert(user.clone(), hash_password(&data));
                     }
                     mfa_pending = true;
+                    mfa_pending_user = Some(user.clone());
                     mfa_pending_groups = ldap_groups;
                     mfa_pending_ldap = ldap_enabled;
                     send_prompt(
@@ -17095,7 +17244,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "dm-Mfa" => {
-                if !mfa_pending {
+                let Some(pending_user) = mfa_pending_user.clone().filter(|_| mfa_pending) else {
                     send_message_line(
                         &mut stream,
                         "819997172",
@@ -17104,8 +17253,29 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     )?;
                     send_release(&mut stream)?;
                     continue;
+                };
+                // The password step chose the account. A frame naming another
+                // user is rejected instead of verifying that other account's
+                // code or issuing a ticket for it.
+                if let Some(claimed) = msg.get_str("user") {
+                    if claimed != pending_user {
+                        admission.auth_failures.fetch_add(1, Ordering::Relaxed);
+                        record_login_failure(&pending_user, peer);
+                        mfa_pending = false;
+                        mfa_pending_user = None;
+                        mfa_pending_groups.clear();
+                        mfa_pending_ldap = false;
+                        send_message_line(
+                            &mut stream,
+                            "819997184",
+                            "The MFA response belongs to a different user; log in again.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                 }
-                if let Some(seconds) = login_backoff_check(&user, peer, admission) {
+                if let Some(seconds) = login_backoff_check(&pending_user, peer, admission) {
                     admission.auth_failures.fetch_add(1, Ordering::Relaxed);
                     send_message_line(
                         &mut stream,
@@ -17119,14 +17289,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let data = msg.get_str("data").unwrap_or_default().to_string();
                 let outcome = {
                     let mut st = state.write_ok();
-                    mfa::verify_login_code(&mut st, &user, &data, unix_now())
+                    mfa::verify_login_code(&mut st, &pending_user, &data, unix_now())
                 };
                 match outcome {
                     mfa::MfaOutcome::Accepted => {
-                        login_reset_after_success(&user, peer, admission);
+                        login_reset_after_success(&pending_user, peer, admission);
                         let groups = std::mem::take(&mut mfa_pending_groups);
                         if !groups.is_empty() {
-                            apply_ldap_group_memberships(state, &user, &groups);
+                            apply_ldap_group_memberships(state, &pending_user, &groups);
                         }
                         let server_addr = local
                             .map(|l| l.to_string())
@@ -17135,15 +17305,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             &mut stream,
                             &mut fseq,
                             state,
-                            &user,
+                            &pending_user,
                             &client,
                             &server_addr,
                             mfa_pending_ldap,
                         )?;
                         mfa_pending = false;
+                        mfa_pending_user = None;
                         mfa_pending_ldap = false;
                         audit_command(
-                            &user,
+                            &pending_user,
                             &client,
                             "login",
                             &Message::new(),
@@ -17158,7 +17329,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     mfa::MfaOutcome::Replay => {
                         admission.auth_failures.fetch_add(1, Ordering::Relaxed);
-                        record_login_failure(&user, peer);
+                        record_login_failure(&pending_user, peer);
                         send_message_line(
                             &mut stream,
                             "819997173",
@@ -17170,7 +17341,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     mfa::MfaOutcome::Invalid => {
                         admission.auth_failures.fetch_add(1, Ordering::Relaxed);
-                        record_login_failure(&user, peer);
+                        record_login_failure(&pending_user, peer);
                         send_message_line(
                             &mut stream,
                             "819997174",
@@ -17232,6 +17403,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     st.ticket_expiry.remove(&user);
                 }
                 mfa_pending = false;
+                mfa_pending_user = None;
                 mfa_pending_groups.clear();
                 mfa_pending_ldap = false;
                 auth_ok = false;
@@ -17988,10 +18160,27 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             } else {
                                 ContentSnapshot::empty()
                             };
-                            let ftype = opened
+                            let mut ftype = opened
                                 .as_ref()
                                 .map(|o| o.file_type.clone())
                                 .unwrap_or_default();
+                            // The head's `+l` is never dropped by a submit that
+                            // merely carried a stale or empty open type. A lock
+                            // removed through the documented lifecycle has
+                            // already changed the head type; until then the
+                            // exclusive marker is preserved.
+                            if !ftype.is_empty() {
+                                let head_type = st
+                                    .files
+                                    .get(depot)
+                                    .map(|record| record.head_type.clone())
+                                    .unwrap_or_default();
+                                if filetype_is_exclusive(&head_type)
+                                    && !filetype_is_exclusive(&ftype)
+                                {
+                                    ftype = head_type;
+                                }
+                            }
                             if let Some(rec) = st.files.get_mut(depot) {
                                 // A later edit/delete: append a new revision.
                                 let rev = rec.head_rev + 1;
@@ -26347,6 +26536,55 @@ mod lock_enforcement_tests {
     }
 
     #[test]
+    fn edit_cannot_strip_the_head_exclusive_lock_and_still_blocks_another_client() {
+        let fixture = fixture("edit-strip-lock", |_, _, _| {});
+
+        let mut strip = message("user-edit", "alice", "ws1", &fixture.ws1);
+        strip.put("", "-t").put("", "text").put("", "//depot/a.bin");
+        let frames = run(&fixture.root_s, &fixture.state, &[strip]);
+        assert!(saw(&frames, "can't edit with type 'text'"), "{frames:?}");
+        assert!(saw(&frames, "exclusive lock"), "{frames:?}");
+        assert!(
+            fixture.state.read_ok().opened.is_empty(),
+            "a refused type-drop must not create an open"
+        );
+
+        let mut edit = message("user-edit", "alice", "ws1", &fixture.ws1);
+        edit.put("", "//depot/a.bin");
+        let frames = run(&fixture.root_s, &fixture.state, &[edit]);
+        assert!(!saw(&frames, "can't edit"), "{frames:?}");
+        {
+            let st = fixture.state.read_ok();
+            let opened = st
+                .opened
+                .values()
+                .find(|entry| entry.depot_file == "//depot/a.bin")
+                .expect("the normal edit opens the file");
+            assert!(opened.locked, "the head +l must lock the open");
+            assert_eq!(opened.file_type, "binary+l");
+        }
+
+        let mut concurrent = message("user-edit", "bob", "ws2", &fixture.ws2);
+        concurrent.put("", "//depot/a.bin");
+        let frames = run(&fixture.root_s, &fixture.state, &[concurrent]);
+        assert!(
+            saw(&frames, "can't edit exclusive file already opened"),
+            "{frames:?}"
+        );
+        assert!(saw(&frames, "alice@ws1"), "{frames:?}");
+        assert!(
+            fixture
+                .state
+                .read_ok()
+                .opened
+                .values()
+                .all(|entry| entry.client == "ws1"),
+            "the concurrent edit must not replace the lock owner"
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
     fn exclusive_lock_survives_restart_and_still_blocks_another_client() {
         let fixture = fixture("restart", |_, _, _| {});
         let mut edit = message("user-edit", "alice", "ws1", &fixture.ws1);
@@ -32284,6 +32522,57 @@ mod audit_tests {
     }
 
     #[test]
+    fn user_mfa_one_time_codes_are_redacted_from_audit_arguments() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("mfa-audit-redaction");
+        let log = root.join("audit.log");
+        start_audit(&log);
+
+        let mut confirm = request("user-mfa", "alice", "ws");
+        for arg in ["confirm", "123456", "-u", "bob"] {
+            confirm.put("", arg);
+        }
+        audit_command(
+            "alice",
+            "ws",
+            "user-mfa",
+            &confirm,
+            None,
+            AUDIT_STATE_CHANGED,
+        );
+
+        let mut disable = request("user-mfa", "alice", "ws");
+        for arg in ["disable", "-c", "654321"] {
+            disable.put("", arg);
+        }
+        audit_command(
+            "alice",
+            "ws",
+            "user-mfa",
+            &disable,
+            None,
+            AUDIT_STATE_CHANGED,
+        );
+
+        let lines = audit_lines(&log);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        let recorded = serde_json::to_string(&lines).unwrap();
+        assert!(recorded.contains("user-mfa"), "{recorded}");
+        assert!(recorded.contains("\"user\":\"alice\""), "{recorded}");
+        assert!(recorded.contains("confirm"), "{recorded}");
+        assert!(recorded.contains("bob"), "{recorded}");
+        assert!(recorded.contains("disable"), "{recorded}");
+        assert!(recorded.contains("<redacted>"), "{recorded}");
+        assert!(
+            !recorded.contains("123456") && !recorded.contains("654321"),
+            "a one-time code reached the audit log: {recorded}"
+        );
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn audit_chain_disabled_keeps_the_default_record_schema() {
         let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let root = temp_root("chain-disabled");
@@ -35429,6 +35718,66 @@ mod lazy_write_tests {
     }
 
     #[test]
+    fn submit_never_writes_a_type_without_the_head_exclusive_marker() {
+        let root = scratch("submit-preserve-lock");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/a.bin";
+        let local = "/ws/a.bin";
+        let cwd = "/ws";
+        let state = loaded_for_write(&root_s, false, |state| {
+            let mut record = file_with_blob(&root_s, "one", "add", 1);
+            record.head_type = "binary+l".to_string();
+            state.files.insert(depot.to_string(), record);
+            // Simulate a stale or pre-fix open whose stored type dropped the
+            // head marker. The submit guard must not publish it.
+            state.opened.insert(
+                local.to_string(),
+                OpenedFile {
+                    depot_file: depot.to_string(),
+                    action: "edit".to_string(),
+                    local_file: local.to_string(),
+                    change: 0,
+                    locked: false,
+                    client: "ws1".to_string(),
+                    file_type: "text".to_string(),
+                },
+            );
+            state.next_change = 5;
+        });
+        let mut submit = message("user-submit", "alice", "ws1", cwd);
+        submit.put("", "-d").put("", "edit a");
+        let mut open = Message::new();
+        open.put("func", "dm-LbrOpen")
+            .put("path", local)
+            .put("user", "alice")
+            .put("client", "ws1");
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "submit")
+            .put("data", "two");
+        let mut submitted = Message::new();
+        submitted
+            .put("func", "dm-SubmitFile")
+            .put("handle", "submit");
+        let commit = message("dm-CommitSubmit", "alice", "ws1", cwd);
+
+        run(
+            &root_s,
+            &state,
+            &[submit, open, write, submitted, commit],
+        );
+
+        let loaded = metadata::load(&root_s).expect("submit persisted");
+        let record = loaded.files.get(depot).expect("submitted file");
+        assert_eq!(
+            record.head_type, "binary+l",
+            "a submit must not strip the head's exclusive marker"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn first_add_and_submit_keep_the_deferred_file_map_bounded() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
@@ -35952,6 +36301,92 @@ mod lazy_write_tests {
             !loaded.opened.contains_key("/ws/a.txt"),
             "the client root basename is not the workspace file"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unshelve_primes_only_the_named_shelf_in_the_store() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let root = scratch("unshelve-target");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut seed = default_state();
+        for (depot, text) in [
+            ("//depot/shelf7.txt", "seven"),
+            ("//depot/shelf8.txt", "eight"),
+        ] {
+            seed.files
+                .insert(depot.to_string(), file_with_blob(&root_s, text, "edit", 1));
+        }
+        for (number, depot) in [
+            (7u32, "//depot/shelf7.txt"),
+            (8u32, "//depot/shelf8.txt"),
+        ] {
+            let content_id = write_blob(&root_s, b"shelved").unwrap();
+            seed.changes.insert(
+                number,
+                ChangeRecord {
+                    number,
+                    user: "alice".to_string(),
+                    client: "ws1".to_string(),
+                    time: 1,
+                    description: "shelf".to_string(),
+                    files: vec![depot.to_string()],
+                    status: "shelved".to_string(),
+                    shelved: vec![ShelvedFile {
+                        depot_file: depot.to_string(),
+                        action: "edit".to_string(),
+                        content: Vec::new(),
+                        content_id,
+                        content_size: 7,
+                        content_digest: md5_hex(b"shelved"),
+                    }],
+                    unsubmitted: false,
+                    global: false,
+                },
+            );
+        }
+        metadata::save(&root_s, &mut seed).unwrap();
+        let flags = metadata::Flags {
+            lazy_revisions: true,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred store state");
+        assert!(loaded.files.is_empty());
+        let state = Arc::new(RwLock::new(loaded));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        let mut unshelve = message("user-unshelve", "alice", "ws1", "/ws");
+        unshelve.put("", "-s").put("", "7");
+        prepare_write_files(
+            &state,
+            &root_s,
+            "user-unshelve",
+            &unshelve,
+            "/ws",
+            "ws1",
+        );
+
+        let st = state.read_ok();
+        assert!(
+            st.files.contains_key("//depot/shelf7.txt"),
+            "the named shelf must be primed for the write"
+        );
+        assert!(
+            !st.files.contains_key("//depot/shelf8.txt"),
+            "an unrelated shelf must stay in the store"
+        );
+
+        drop(st);
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -38656,6 +39091,150 @@ mod mfa_protocol_tests {
             .iter()
             .any(|frame| frame.func() == Some("client-Crypto")));
         assert!(state.read_ok().tickets.contains_key("alice"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_super_user_still_needs_a_code_to_disable_their_own_mfa() {
+        let root = temp_root("mfa-self-disable");
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.protects = "super user alice * //...\n".to_string();
+        }
+        let now = unix_now();
+        let alice_secret = enable_mfa(&state, "alice", now);
+        enable_mfa(&state, "bob", now);
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-mfa", "alice", &["disable", "-u", "alice"])],
+        );
+        assert!(
+            has_message(&frames, "current MFA code is required"),
+            "{frames:?}"
+        );
+        assert!(
+            mfa::is_enabled(&state.read_ok(), "alice"),
+            "a code-less self disable must not remove the record"
+        );
+
+        let code = mfa::totp_code_for_time(&alice_secret, now + 30).unwrap();
+        let frames = run(
+            &root,
+            &state,
+            &[with_args(
+                "user-mfa",
+                "alice",
+                &["disable", "-u", "alice", "-c", &code],
+            )],
+        );
+        assert!(has_message(&frames, "MFA disabled for"), "{frames:?}");
+        assert!(!mfa::is_enabled(&state.read_ok(), "alice"));
+
+        // A super user may still disable another account without a code.
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-mfa", "alice", &["disable", "-u", "bob"])],
+        );
+        assert!(has_message(&frames, "MFA disabled for"), "{frames:?}");
+        assert!(!mfa::is_enabled(&state.read_ok(), "bob"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mfa_code_must_belong_to_the_account_that_supplied_the_password() {
+        let root = temp_root("mfa-cross-user");
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.config.insert("security".to_string(), "1".to_string());
+            for (name, password) in [
+                ("bob", "bob-password-1"),
+                ("carol", "carol-password-1"),
+            ] {
+                st.passwords
+                    .insert(name.to_string(), hash_password(password));
+                st.users
+                    .insert(name.to_string(), format!("{name}@example.test"));
+            }
+        }
+        let now = unix_now();
+        let bob_secret = enable_mfa(&state, "bob", now);
+        let carol_secret = enable_mfa(&state, "carol", now);
+
+        // Carol's password step cannot complete with Bob's MFA code, and no
+        // Bob ticket may be issued.
+        let bob_code = mfa::totp_code_for_time(&bob_secret, now + 30).unwrap();
+        let frames = run(
+            &root,
+            &state,
+            &[
+                protocol_message("carol", true),
+                request("user-login", "carol", "ws"),
+                login_message("carol", "carol-password-1"),
+                mfa_message("bob", &bob_code),
+            ],
+        );
+        assert!(
+            has_message(&frames, "belongs to a different user"),
+            "{frames:?}"
+        );
+        assert!(
+            !state.read_ok().tickets.contains_key("bob"),
+            "a mismatched MFA frame must not issue a Bob ticket"
+        );
+
+        // Each account still completes its own password + TOTP login.
+        let mut carol_logged_in = false;
+        for _ in 0..5 {
+            let code = mfa::totp_code_for_time(&carol_secret, unix_now() + 30).unwrap();
+            let frames = run(
+                &root,
+                &state,
+                &[
+                    protocol_message("carol", true),
+                    request("user-login", "carol", "ws"),
+                    login_message("carol", "carol-password-1"),
+                    mfa_message("carol", &code),
+                ],
+            );
+            carol_logged_in = frames.iter().any(|frame| {
+                frame.func() == Some("client-SetPassword")
+                    && frame.get_str("user") == Some("carol")
+            });
+            if carol_logged_in {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(carol_logged_in, "Carol's own password + TOTP must succeed");
+
+        let mut bob_logged_in = false;
+        for _ in 0..5 {
+            let code = mfa::totp_code_for_time(&bob_secret, unix_now() + 30).unwrap();
+            let frames = run(
+                &root,
+                &state,
+                &[
+                    protocol_message("bob", true),
+                    request("user-login", "bob", "ws"),
+                    login_message("bob", "bob-password-1"),
+                    mfa_message("bob", &code),
+                ],
+            );
+            bob_logged_in = frames.iter().any(|frame| {
+                frame.func() == Some("client-SetPassword")
+                    && frame.get_str("user") == Some("bob")
+            });
+            if bob_logged_in {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(bob_logged_in, "Bob's own password + TOTP must succeed");
         let _ = std::fs::remove_dir_all(&root);
     }
 

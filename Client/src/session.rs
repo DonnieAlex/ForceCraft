@@ -280,14 +280,6 @@ pub struct CancelReport {
 }
 
 impl CancelReport {
-    /// A cancellation that happened before any command byte was sent.
-    pub fn before_start(command: &str) -> Self {
-        Self {
-            command: command.to_string(),
-            ..Self::default()
-        }
-    }
-
     /// True when the stop may have reached the server's commit step.
     pub fn may_have_committed(&self) -> bool {
         self.commit_requested.is_some()

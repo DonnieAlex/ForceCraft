@@ -24,8 +24,10 @@ fcc mfa disable -c 123456      # remove the record; a current code is required
 ```
 
 A super user may name another account with `-u USER`; a self-service call does
-not need the flag. Enrolling another account requires super access. Enabling MFA
-clears the target account's tickets, so a ticket obtained before enrollment
+not need the flag. Enrolling another account requires super access. Disabling
+your own account always requires a current code, including when you are a super
+user; only a super user disabling a different account may omit `-c`. Enabling
+MFA clears the target account's tickets, so a ticket obtained before enrollment
 cannot be used afterwards; disabling it also clears the tickets. At
 `security=0` the server does not authenticate the claimed user name, so run with
 `security>=1` before relying on MFA for identity.
@@ -50,7 +52,10 @@ does not gate login; `enroll` can be repeated until `confirm` succeeds.
    It sends `client-Prompt` with `confirm="dm-Mfa"` and asks for a code.
 4. The client answers with a `dm-Mfa` frame carrying the code in `data`.
 5. Only an accepted TOTP or recovery code reaches the existing ticket issuance
-   and `client-Crypto` proof-of-possession exchange.
+   and `client-Crypto` proof-of-possession exchange. The challenge is bound to
+   the account whose password was just accepted: a `dm-Mfa` frame naming a
+   different user is refused, and the code, ticket and pending directory groups
+   always belong to the stored password account.
 
 A failed MFA answer follows the same per-user+host backoff path as a failed
 password: after five failures the server applies an exponential delay before

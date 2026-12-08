@@ -1,0 +1,42 @@
+EV-010 901 — `+l` cannot be stripped by a type request (finding 3)
+
+Problem
+-------
+When an existing head was `binary+l`, `edit -t text` stored `text` on the open
+and opened it unlocked because locked-ness came from the requested type. Submit
+then wrote the plain type over the locked head. The same shape existed in move
+and reopen, and submit had no backstop.
+
+Change
+------
+For an existing file whose head type contains +l:
+- user-edit/open/delete rejects a `-t` type that lacks +l with a clear
+  `can't <action> with type ... carries an exclusive lock` message and creates
+  no open;
+- user-move rejects a source-head-dropping `-t` before changing either path;
+- user-reopen rejects a `-t` that drops the head marker;
+- an accepted open stores the effective type (including +l) instead of an empty
+  or plain type, so opened/held-lock checks and submit see the marker;
+- dm-CommitSubmit now preserves the current head type when a stale or pre-fix
+  open carries a non-empty type without +l. It never writes a plain type over a
+  +l head.
+- user-add is unchanged: it only accepts paths that are neither tracked nor
+  already open, so there is no existing head lock to drop.
+
+The documented lock lifecycle remains submit, revert, client deletion and
+unload. `reopen -t` no longer bypasses the head marker; the usability roadmap
+was updated to describe the enforced behavior.
+
+Test
+----
+lock_enforcement_tests::edit_cannot_strip_the_head_exclusive_lock_and_still_blocks_another_client
+- `edit -t text` on head binary+l is refused and leaves opened empty;
+- a normal edit opens locked with file_type binary+l;
+- Bob's concurrent edit is refused with alice@ws1 attribution and does not
+  replace the lock owner.
+
+lazy_write_tests::submit_never_writes_a_type_without_the_head_exclusive_marker
+- a fixture head binary+l with a stale open type text submits revision 2 while
+  the head remains binary+l.
+
+Result: both passed in the full binary suite (356 passed, 0 failed).

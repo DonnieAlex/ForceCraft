@@ -1,0 +1,26 @@
+EV-010 906 — no registration before the replica decision (finding 8)
+
+Problem
+-------
+The replica registered the asserted user and client before deciding to forward
+or reject a command. A denied or relayed request could therefore create local
+user/client rows on the replica even though no handler ran.
+
+Change
+------
+Request classification now happens first. The registration block is skipped
+when `replica && !replica_allowed`, i.e. exactly for commands that will be
+forwarded to the commit server or rejected with the routing error. Locally
+served commands still register normally. The "before any local state mutation"
+wording in docs/server-replication.md was replaced with the precise behavior:
+the decision precedes the local handler/store read, and forwarded or rejected
+commands do not register the asserted user/client.
+
+Test
+----
+Server/tests/replication_forward.rs:
+replication_forwarding_relays_a_write_and_lock_and_fails_closed now also asks
+the replica for its client list after a forwarded Bob property write. It asserts
+`bob-ws` is absent, while the commit server still owns the permission decision.
+
+Result: passed.

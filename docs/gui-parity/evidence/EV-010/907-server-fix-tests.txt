@@ -1,0 +1,48 @@
+EV-010 907 — focused and full test results (batch 2 server review)
+
+Two-server authentication test
+------------------------------
+`cargo test -p forcecraft --test replication_forward`
+
+running 3 tests
+- replica_serves_sync_from_its_local_snapshot ... ok
+- replication_forwarding_relays_a_write_and_lock_and_fails_closed ... ok
+- replica_forwarding_requires_end_user_authentication_at_security_two ... ok
+
+test result: ok. 3 passed; 0 failed; 2 filtered out.
+
+The authentication test uses two real loopback processes. It sets a password,
+enables security=2, pulls the replica, proves an unauthenticated lock is
+refused without changing the commit open, then authenticates on the replica and
+proves the same lock is forwarded and decided by the commit server.
+
+MFA cross-user test
+-------------------
+`cargo test -p forcecraft mfa`
+
+running 14 tests, including:
+- mfa_code_must_belong_to_the_account_that_supplied_the_password ... ok
+- a_super_user_still_needs_a_code_to_disable_their_own_mfa ... ok
+- user_mfa_one_time_codes_are_redacted_from_audit_arguments ... ok
+
+test result: ok. 14 passed; 0 failed; 342 filtered out.
+
+Requested replication filter
+----------------------------
+`cargo test -p forcecraft replication`
+
+running 14 tests (replication unit tests) ... ok
+Running tests/replication_forward.rs
+running 1 test (the original forwarding acceptance) ... ok
+test result: ok. 14 passed; 0 failed; then 1 passed; 0 failed; 2 filtered out.
+
+The two newly named acceptance tests do not contain the word "replication", so
+they are run explicitly with `--test replication_forward` above.
+
+Full binary suite
+-----------------
+`cargo test -p forcecraft --bin forcecraft`
+
+test result: ok. 356 passed; 0 failed; 0 ignored; 0 measured; 342 filtered out.
+
+This includes the new lock, submit, unshelve, MFA, audit and lazy-write tests.

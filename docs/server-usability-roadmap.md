@@ -168,8 +168,10 @@ snapshot as historical.
   base is dropped. See §6.5 and EV-010 869–878.
 - `+l` is enforced on **add**, **edit/open/delete**, **reopen -t**, **move**
   and **integrate**: opening sets an exclusive lock, a second client is
-  refused with the reference-style message, and removing `+l` releases the
-  automatic lock.
+  refused with the reference-style message, and a `-t` request cannot drop
+  `+l` while the head carries it. Submit preserves the head marker even if a
+  stale open record has a plain type; the lock is released by the normal
+  submit/revert/client-deletion/unload lifecycle.
 - `opened` marks `+l` files as `*exclusive*`; `fstat` exposes
   `ourLock`/`otherLock`.
 - `user-typemap -o/-i` and `dm-UpdateTypeMapSpec` implement the typemap,

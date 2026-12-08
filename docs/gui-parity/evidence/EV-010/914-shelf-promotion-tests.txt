@@ -1,0 +1,21 @@
+Shelf promotion tests (batch 2 review, GUI/client)
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui global_shelf
+
+Result: 5 passed, 0 failed, 365 filtered out.
+
+Tests:
+  global_shelf_promotion_requires_an_explicit_confirmation
+  global_shelf_promotion_success_sets_the_server_acknowledgement
+  global_shelf_promotion_refusal_keeps_the_dialog_and_reports_the_server
+  global_shelf_without_shelved_files_is_not_reported_as_promoted
+  global_shelf_already_global_is_not_reported_as_newly_promoted
+
+The success test supplies the real success sentence and asserts that the
+dialog closes and the status shows that exact sentence. The two new cases
+supply "has no shelved files" and "already a global shelf", then assert that
+the dialog stays open with the server sentence, that the global status was not
+claimed as a new promotion, and that the shelf row remains. The refusal test
+still keeps the dialog and shows the server error text.

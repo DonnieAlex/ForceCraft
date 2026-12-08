@@ -1,0 +1,17 @@
+MFA enrollment capture on error (batch 2 review, GUI/client)
+
+`parse_capture_as_enrollment` returned immediately when the job carried the
+error flag. The raw capture buffer could already hold a partial enrollment
+reply, including the one-time secret, the otpauth URI and recovery codes, and
+that copy stayed in the dialog until it was closed.
+
+The error branch now clears `capture` before it returns. The malformed-reply
+branch already cleared it after parsing, and both branches now leave no raw
+one-time value in state. The error messages stay generic and never echo a
+secret or recovery code.
+
+`MfaEnrollment` no longer derives Debug. It still derives Clone, PartialEq and
+Eq for the dialog and focused tests. Removing the derived Debug means a future
+`{:?}` or `assert_eq!` cannot print the secret, URI or recovery codes by
+accident; the test that needed the error value now matches the Err variant
+directly instead of calling `unwrap_err`.
