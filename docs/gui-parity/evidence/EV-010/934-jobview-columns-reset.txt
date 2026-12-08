@@ -1,0 +1,32 @@
+Saved job view columns — reset (issue #468)
+2026-12-08
+
+Reset behavior
+--------------
+
+The header chooser's "Reset to defaults" is still the one reset control. Its
+meaning now depends on what owns the current Jobs layout:
+
+- with an applied view that owns a layout, reset restores that view's saved
+  order, widths and visibility;
+- with an applied view that has no layout, reset restores the global fallback;
+- with the Default choice (no applied view), reset restores the schema
+  defaults and updates the global fallback.
+
+The chooser shows a short note when an applied view owns the layout, so the
+behavior is visible before pressing reset.
+
+Focused test
+------------
+
+`saved_job_view_reset_restores_the_view_layout` saves a view, changes the live
+layout as if the chooser were used, routes the change to the view, and asserts
+that `reset_columns_for` returns the view's layout. Clearing the active view
+and resetting again returns the schema default order and visibility. The run is
+in 936.
+
+Source anchors
+--------------
+
+- `App::reset_columns_for`.
+- `App::draw_column_chooser` reset branch and the view note.

@@ -1,0 +1,32 @@
+Saved job view columns — relaunch (issue #468)
+2026-12-08
+
+Restore order
+-------------
+
+`App::new` loads the global Jobs layout from `ui.view.jobs.columns` and copies
+it into `job_columns_fallback`. `restore_ui_state` then calls
+`restore_job_views`, which reads the per-view `cols` entries, rebuilds the
+sorted view list, restores the last applied name, and finally installs that
+view's reconciled layout. A view without a layout leaves the global fallback
+in place.
+
+The last-applied marker is unchanged, so the same view that was active before
+the restart is active after it, and its own columns come back with it.
+
+Observed in the focused run
+---------------------------
+
+In `saved_job_view_columns_save_apply_and_relaunch` the process persists Narrow
+and Wide, restarts into a new App, sees `job_view_active == Some("Wide")` and
+the Wide layout in `column_state[Jobs]`, then applies Narrow and sees the
+Narrow order and widths. `ui.view.jobs.columns` still holds the global layout,
+not the active view's copy.
+
+Source anchors
+--------------
+
+- `App::new` initialises `job_columns_fallback`.
+- `App::restore_ui_state` calls `restore_job_views`.
+- `App::restore_job_views` parses `cols.<name>` and calls
+  `apply_job_view_columns` after the views are assembled.

@@ -1,0 +1,40 @@
+Saved job view columns — checks (issue #468)
+2026-12-08
+
+Full GUI suite
+--------------
+
+Command:
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft-gui
+
+Result:
+test result: ok. 375 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
+finished in 1.59s
+
+Type check
+----------
+
+Command:
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo check -p forcecraft-gui
+
+Result:
+Checking forcecraft-gui v0.2.0
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.56s
+
+Document and tree checks
+------------------------
+
+./scripts/check-original-prose.sh
+  original-prose: ok
+
+scripts/check-evidence-index.sh
+  evidence-index: ok: 938 numbered files, contiguous 1..938, all indexed
+
+git diff --check
+  no output, exit 0
+
+The evidence-index line is the post-edit run that includes records 929-938.
+The earlier pre-edit run reported 928 files, which matches the previous index
+count.
