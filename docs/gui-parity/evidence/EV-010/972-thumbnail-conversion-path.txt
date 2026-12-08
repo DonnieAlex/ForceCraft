@@ -1,0 +1,44 @@
+Thumbnail conversion path (2026-12-08)
+
+The installed image loader in this build decodes PNG only, so the other common
+web and bitmap formats use one bounded conversion step before the loader sees
+them.
+
+Selection
+  - `FORCECRAFT_GUI_THUMB_CONVERTER` names a program explicitly; this is the
+    test and packaging hook.
+  - Otherwise the first working program from `magick` then `convert`.
+  - If neither exists the tile says:
+    "JPG preview needs a local image converter; install ImageMagick (magick or
+    convert)" (the format token changes with the extension).
+
+Invocation
+  - The program is started directly, never through a shell, with a separate
+    argument for the source path and the temporary output path.
+  - Stdin is closed; stdout is discarded; stderr is captured up to 4 KiB for
+    the reason line.
+  - Limits are passed both as command options and as environment settings:
+    64 MiB memory, 128 MiB map, 16,000,000 area pixels, one thread and 10 s.
+  - The image is resized with `160x160>` so the largest grid mode receives the
+    full detail while smaller modes scale it down.
+
+Checks around the process
+  - The source metadata and a bounded read happen first, so the file byte cap
+    and the source header are checked before the converter starts.
+  - The source side and pixel caps are checked before the converter starts.
+  - `try_wait` polls with a 10 s deadline; on expiry the child is killed, the
+    temporary file is removed and the tile reports that the converter did not
+    finish in time.
+  - A non-zero exit removes the output and reports the converter's first stderr
+    line (or the exit status when stderr is empty).
+  - The output file must exist and stay within the output cap. Its PNG header
+    is parsed, the side/pixel caps are checked again, and the installed loader
+    must accept the pixels before the bytes enter the cache.
+  - The temporary file is removed on every success and failure path.
+  - There is no retry storm: a failed conversion becomes a reason icon and the
+    existing five-second retry window applies before it is attempted again.
+
+Coverage
+  `thumbnail_tests` exercises a real non-PNG source through a stub converter,
+  a broken non-PNG header, a failing converter, and a source that is refused by
+  the side/pixel caps before the converter can run.

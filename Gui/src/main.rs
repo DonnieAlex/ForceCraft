@@ -964,13 +964,16 @@ const IMAGE_DIFF_MIN_ZOOM: f32 = 0.1;
 const IMAGE_DIFF_MAX_ZOOM: f32 = 8.0;
 const IMAGE_DIFF_FORMATS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "bmp", "webp"];
 
-// File-view thumbnails (P2-4). The installed loader in this build decodes PNG
-// only, so PNG is the one format that becomes a real thumbnail; every other
-// image format keeps a type icon with an explicit reason. Reads and the
-// validating decode run on a worker thread, and the cache is bounded by entry
-// count, compressed bytes and decoded pixels so scrolling a large folder can
-// never grow memory without limit. `ui.files.thumbs.max_mb` is the per-file
-// read cap (an additive, cache-affecting preference).
+// File-view thumbnails (P2-4). PNG bytes go straight to the installed loader.
+// JPEG/GIF/BMP/WebP use a bounded conversion step that downscales the pixels to
+// the largest thumbnail and then validates the result as PNG. A stored `thumb`
+// revision attribute (the server's real preview slot, a hex-encoded PNG) is
+// preferred when present, which also gives Maya scene files a preview without
+// inventing a sidecar format. Reads, conversion and the validating decode run
+// on a worker thread, and the cache is bounded by entry count, compressed bytes
+// and decoded pixels so scrolling a large folder can never grow memory without
+// limit. `ui.files.thumbs.max_mb` is the per-file read cap (an additive,
+// cache-affecting preference).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ThumbCaps {
     entries: usize,
@@ -993,6 +996,16 @@ const THUMB_STAT_TTL: Duration = Duration::from_secs(2);
 const THUMB_MAX_STAMPS: usize = 2_048;
 const THUMB_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const THUMB_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// Largest side needed by any grid mode. Converted bitmaps are shrunk to this
+/// size before they reach the texture cache.
+const THUMB_CONVERT_SIDE: u32 = 160;
+const THUMB_CONVERT_TIMEOUT: Duration = Duration::from_secs(10);
+const THUMB_CONVERT_MAX_OUTPUT: usize = 8 * 1024 * 1024;
+/// Stored `thumb` attributes are hex strings, so the string budget is twice the
+/// decoded PNG budget. A folder's attribute table is also bounded.
+const THUMB_ATTR_MAX_ENTRIES: usize = 1_024;
+const THUMB_ATTR_MAX_BYTES: usize = 32 * 1024 * 1024;
+const THUMB_CONVERTER_ENV: &str = "FORCECRAFT_GUI_THUMB_CONVERTER";
 
 // Folder diff (P2-3). `user-files -m` bounds each side. The capture limit is
 // a second guard for `@label` queries, which the core does not bound with -m.
@@ -2102,6 +2115,10 @@ impl Default for UnloadedSurface {
 enum Job {
     Info,
     Files,
+    /// One read-only `fstat -Oae -A thumb` pass over the current folder. It
+    /// fills the stored-preview table used by scene tiles; it never changes
+    /// the Files rows.
+    ThumbAttrs,
     /// Find File runs `user-files` with its own result set so a search cannot
     /// clear or reselect the Files/Pending tables.
     FindFiles,
@@ -8981,6 +8998,14 @@ enum ThumbState {
     Failed(String),
 }
 
+/// Where a worker gets the pixels. A stored server thumbnail is preferred for
+/// scene files (and used opportunistically for any file that has one); local
+/// files go through the PNG or conversion path.
+enum ThumbSource {
+    LocalFile { path: String, ext: String },
+    StoredAttribute { value: String },
+}
+
 struct ThumbEntry {
     /// Unique `bytes://` URI; also the handle passed to `forget_image` on
     /// eviction so the decoded texture does not outlive the cache entry.
@@ -9171,11 +9196,36 @@ fn thumb_uri(key: &str) -> String {
     format!("bytes://forcecraft-thumb/{hash:016x}.png")
 }
 
-/// Reads and validates one PNG on a worker thread. The installed loader
-/// decodes the bytes again for the texture, but doing a validating decode here
-/// means a broken PNG degrades to a type icon with a reason instead of an
-/// error glyph inside the cell.
-fn read_thumbnail_png(path: &str, max_bytes: u64) -> Result<(Vec<u8>, (u32, u32)), String> {
+fn is_convertible_image_ext(ext: &str) -> bool {
+    matches!(ext, "jpg" | "jpeg" | "gif" | "bmp" | "webp")
+}
+
+fn is_maya_scene_ext(ext: &str) -> bool {
+    matches!(ext, "ma" | "mb")
+}
+
+/// The server stores previews in the `thumb` revision attribute; a scene row
+/// without one has no preview because the service keeps revisions, not
+/// rendered frames.
+fn maya_preview_unavailable() -> String {
+    "Maya scene preview is unavailable: the server stores no thumbnail for this revision"
+        .to_string()
+}
+
+fn thumb_attr_key(depot: &str, rev: u32) -> String {
+    format!("{depot}#{rev}")
+}
+
+/// True when the current folder listing needs the server attribute pass: a
+/// scene file can only get a preview from a stored thumbnail, while ordinary
+/// images still render from the workspace.
+fn files_need_thumb_attrs(files: &[FileEntry]) -> bool {
+    files.iter().any(|file| {
+        is_maya_scene_ext(extension(basename(&file.depot)).to_ascii_lowercase().as_str())
+    })
+}
+
+fn read_bounded_image_file(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
 
     let metadata = std::fs::metadata(path).map_err(|error| format!("cannot stat: {error}"))?;
@@ -9197,10 +9247,13 @@ fn read_thumbnail_png(path: &str, max_bytes: u64) -> Result<(Vec<u8>, (u32, u32)
     if bytes.len() as u64 > max_bytes {
         return Err("the image grew while it was read; skipped".to_string());
     }
-    let dims = image_dimensions(&bytes, "png")
-        .ok_or_else(|| "the PNG header could not be read".to_string())?;
+    Ok(bytes)
+}
+
+fn check_thumbnail_source_dims(ext: &str, dims: (u32, u32)) -> Result<(), String> {
+    let label = ext.to_ascii_uppercase();
     if dims.0 == 0 || dims.1 == 0 {
-        return Err("the PNG has an empty size".to_string());
+        return Err(format!("the {label} has an empty size"));
     }
     if dims.0 > THUMB_MAX_SIDE || dims.1 > THUMB_MAX_SIDE {
         return Err(format!(
@@ -9216,8 +9269,306 @@ fn read_thumbnail_png(path: &str, max_bytes: u64) -> Result<(Vec<u8>, (u32, u32)
             THUMB_MAX_PIXELS / 1_000_000
         ));
     }
+    Ok(())
+}
+
+/// Reads and validates one PNG on a worker thread. The installed loader
+/// decodes the bytes again for the texture, but doing a validating decode here
+/// means a broken PNG degrades to a type icon with a reason instead of an
+/// error glyph inside the cell.
+fn read_thumbnail_png(path: &str, max_bytes: u64) -> Result<(Vec<u8>, (u32, u32)), String> {
+    let bytes = read_bounded_image_file(path, max_bytes)?;
+    let dims = image_dimensions(&bytes, "png")
+        .ok_or_else(|| "the PNG header could not be read".to_string())?;
+    check_thumbnail_source_dims("png", dims)?;
     egui_extras::image::load_image_bytes(&bytes)
         .map_err(|error| format!("PNG decode failed: {error}"))?;
+    Ok((bytes, dims))
+}
+
+/// Reads one JPEG/GIF/BMP/WebP image and converts it to a bounded PNG through a
+/// local converter. The source header is checked before the converter runs, so
+/// an oversized image never reaches it; the result is checked again because the
+/// converter is an external process.
+fn read_thumbnail_converted(
+    path: &str,
+    ext: &str,
+    max_bytes: u64,
+    converter: Option<&str>,
+) -> Result<(Vec<u8>, (u32, u32)), String> {
+    let bytes = read_bounded_image_file(path, max_bytes)?;
+    let dims = image_dimensions(&bytes, ext).ok_or_else(|| {
+        format!("the {} header could not be read", ext.to_ascii_uppercase())
+    })?;
+    check_thumbnail_source_dims(ext, dims)?;
+    let program = converter.ok_or_else(|| {
+        format!(
+            "{} preview needs a local image converter; install ImageMagick (magick or convert)",
+            ext.to_ascii_uppercase()
+        )
+    })?;
+    convert_thumbnail_file_with(program, path, max_bytes)
+}
+
+fn read_thumbnail_file(
+    path: &str,
+    ext: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, (u32, u32)), String> {
+    if ext == "png" {
+        return read_thumbnail_png(path, max_bytes);
+    }
+    let converter = thumb_converter_program();
+    read_thumbnail_file_with_converter(path, ext, max_bytes, converter.as_deref())
+}
+
+fn read_thumbnail_file_with_converter(
+    path: &str,
+    ext: &str,
+    max_bytes: u64,
+    converter: Option<&str>,
+) -> Result<(Vec<u8>, (u32, u32)), String> {
+    if ext == "png" {
+        return read_thumbnail_png(path, max_bytes);
+    }
+    if is_convertible_image_ext(ext) {
+        return read_thumbnail_converted(path, ext, max_bytes, converter);
+    }
+    Err(format!(
+        "{} format is not a thumbnail image format",
+        ext.to_ascii_uppercase()
+    ))
+}
+
+/// The real server preview slot: a `thumb` revision attribute whose value is a
+/// hex-encoded PNG (the form the thumbnail service writes). Keep the decode and
+/// the image bounds in one place so a malformed or oversized value is an
+/// explicit refusal, not a blank tile.
+fn read_thumbnail_attribute(
+    value: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, (u32, u32)), String> {
+    let bytes = decode_thumb_hex(value, max_bytes)?;
+    let dims = image_dimensions(&bytes, "png")
+        .ok_or_else(|| "the server thumbnail is not a PNG".to_string())?;
+    if dims.0 == 0 || dims.1 == 0 {
+        return Err("the server thumbnail has an empty size".to_string());
+    }
+    if dims.0 > THUMB_MAX_SIDE || dims.1 > THUMB_MAX_SIDE {
+        return Err(format!(
+            "server thumbnail is {}×{}; thumbnails stop at {} px per side",
+            dims.0, dims.1, THUMB_MAX_SIDE
+        ));
+    }
+    if u64::from(dims.0) * u64::from(dims.1) > THUMB_MAX_PIXELS {
+        return Err(format!(
+            "server thumbnail is {}×{}; thumbnails decode at most {} megapixels",
+            dims.0,
+            dims.1,
+            THUMB_MAX_PIXELS / 1_000_000
+        ));
+    }
+    egui_extras::image::load_image_bytes(&bytes)
+        .map_err(|error| format!("server thumbnail PNG decode failed: {error}"))?;
+    Ok((bytes, dims))
+}
+
+fn decode_thumb_hex(value: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let value = value.trim();
+    let value = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if value.is_empty() || value.len() % 2 != 0 {
+        return Err("the server thumbnail is not valid hexadecimal".to_string());
+    }
+    let decoded_len = value.len() / 2;
+    if decoded_len as u64 > max_bytes {
+        return Err(format!(
+            "the server thumbnail is {:.1} MiB; thumbnails stop at {} MiB",
+            decoded_len as f64 / (1024.0 * 1024.0),
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(decoded_len);
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| "the server thumbnail is not valid hexadecimal".to_string())?;
+        let low = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "the server thumbnail is not valid hexadecimal".to_string())?;
+        out.push(((high << 4) | low) as u8);
+    }
+    Ok(out)
+}
+
+fn command_available(program: &str) -> bool {
+    std::process::Command::new(program)
+        .arg("-version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn thumb_converter_program() -> Option<String> {
+    static PROGRAM: OnceLock<Option<String>> = OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            if let Ok(value) = std::env::var(THUMB_CONVERTER_ENV) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+            ["magick", "convert"]
+                .into_iter()
+                .find(|program| command_available(program))
+                .map(str::to_string)
+        })
+        .clone()
+}
+
+/// Convert one image to a PNG no larger than the largest thumbnail grid cell.
+/// The converter runs without a shell, with its own memory/time/thread limits,
+/// a wall-clock timeout and a bounded output read.
+fn convert_thumbnail_file_with(
+    program: &str,
+    path: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, (u32, u32)), String> {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let output = std::env::temp_dir().join(format!(
+        "forcecraft-thumb-{}-{}.png",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let max_output = (max_bytes as usize).min(THUMB_CONVERT_MAX_OUTPUT);
+    let mut command = std::process::Command::new(program);
+    command
+        .arg("-limit")
+        .arg("memory")
+        .arg("64MiB")
+        .arg("-limit")
+        .arg("map")
+        .arg("128MiB")
+        .arg("-limit")
+        .arg("area")
+        .arg(THUMB_MAX_PIXELS.to_string())
+        .arg("-limit")
+        .arg("time")
+        .arg(THUMB_CONVERT_TIMEOUT.as_secs().to_string())
+        .arg("-limit")
+        .arg("thread")
+        .arg("1")
+        .arg(path)
+        .arg("-resize")
+        .arg(format!(
+            "{THUMB_CONVERT_SIDE}x{THUMB_CONVERT_SIDE}>"
+        ))
+        .arg("-strip")
+        .arg(&output)
+        .env("MAGICK_THREAD_LIMIT", "1")
+        .env("MAGICK_MEMORY_LIMIT", "64MiB")
+        .env("MAGICK_MAP_LIMIT", "128MiB")
+        .env("MAGICK_AREA_LIMIT", THUMB_MAX_PIXELS.to_string())
+        .env(
+            "MAGICK_TIME_LIMIT",
+            THUMB_CONVERT_TIMEOUT.as_secs().to_string(),
+        )
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot start the image converter: {error}"))?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() > THUMB_CONVERT_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&output);
+                    return Err("the image converter did not finish in time".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = std::fs::remove_file(&output);
+                return Err(format!("cannot wait for the image converter: {error}"));
+            }
+        }
+    };
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| {
+            let mut buf = Vec::new();
+            let _ = pipe.take(4_096).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+        .unwrap_or_default();
+    if !status.success() {
+        let _ = std::fs::remove_file(&output);
+        let detail = stderr.lines().next().unwrap_or("").trim();
+        return Err(if detail.is_empty() {
+            format!("the image converter failed ({status})")
+        } else {
+            format!("the image converter failed: {detail}")
+        });
+    }
+    let metadata = std::fs::metadata(&output).map_err(|_| {
+        "the image converter produced no thumbnail".to_string()
+    })?;
+    if metadata.len() > max_output as u64 {
+        let _ = std::fs::remove_file(&output);
+        return Err(format!(
+            "the converted thumbnail is {:.1} MiB; thumbnails stop at {} MiB",
+            metadata.len() as f64 / (1024.0 * 1024.0),
+            max_output / (1024 * 1024)
+        ));
+    }
+    let file = std::fs::File::open(&output)
+        .map_err(|error| format!("cannot read the converted thumbnail: {error}"))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_output as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read the converted thumbnail: {error}"))?;
+    let _ = std::fs::remove_file(&output);
+    if bytes.len() > max_output {
+        return Err("the converted thumbnail grew while it was read; skipped".to_string());
+    }
+    let dims = image_dimensions(&bytes, "png")
+        .ok_or_else(|| "the image converter produced a non-PNG thumbnail".to_string())?;
+    if dims.0 == 0 || dims.1 == 0 {
+        return Err("the image converter produced an empty thumbnail".to_string());
+    }
+    if dims.0 > THUMB_MAX_SIDE || dims.1 > THUMB_MAX_SIDE {
+        return Err(format!(
+            "converted thumbnail is {}×{}; thumbnails stop at {} px per side",
+            dims.0, dims.1, THUMB_MAX_SIDE
+        ));
+    }
+    if u64::from(dims.0) * u64::from(dims.1) > THUMB_MAX_PIXELS {
+        return Err(format!(
+            "converted thumbnail is {}×{}; thumbnails decode at most {} megapixels",
+            dims.0,
+            dims.1,
+            THUMB_MAX_PIXELS / 1_000_000
+        ));
+    }
+    egui_extras::image::load_image_bytes(&bytes)
+        .map_err(|error| format!("converted PNG decode failed: {error}"))?;
     Ok((bytes, dims))
 }
 
@@ -18490,6 +18841,13 @@ struct App {
     thumb_tx: Sender<ThumbMessage>,
     thumb_rx: Receiver<ThumbMessage>,
     thumb_max_mb: u32,
+    /// Stored `thumb` revision attributes keyed `depot#rev`. They are read in
+    /// one folder pass only when the listing contains a scene file.
+    thumb_attrs: BTreeMap<String, String>,
+    thumb_attr_buf: BTreeMap<String, String>,
+    thumb_attr_records: Vec<BTreeMap<String, String>>,
+    thumb_attrs_loading: bool,
+    thumb_attrs_loaded: bool,
     workspace_choice: String,
     depot_type: usize,
     expanded_changes: BTreeSet<u32>,
@@ -20681,6 +21039,11 @@ impl App {
             thumb_tx,
             thumb_rx,
             thumb_max_mb: THUMB_DEFAULT_MAX_MB,
+            thumb_attrs: BTreeMap::new(),
+            thumb_attr_buf: BTreeMap::new(),
+            thumb_attr_records: Vec::new(),
+            thumb_attrs_loading: false,
+            thumb_attrs_loaded: false,
             workspace_choice: setting("workspace_choice", String::new()),
             depot_type: 0,
             expanded_changes: BTreeSet::new(),
@@ -24890,6 +25253,7 @@ impl App {
         self.status = match job {
             Job::Info => "Reading server info…",
             Job::Files => "Listing files…",
+            Job::ThumbAttrs => "Reading stored thumbnails…",
             Job::FindFiles => "Searching files…",
             Job::Opened => "Listing pending changelists…",
             Job::Have => "Reading have list…",
@@ -24987,6 +25351,15 @@ impl App {
         match job {
             Job::Files => {
                 self.files_pending.clear();
+                // A new listing may add or advance a revision; ask for its
+                // stored previews again while keeping the previous table for
+                // rows that did not change.
+                self.thumb_attrs_loaded = false;
+                self.thumb_attrs_loading = false;
+            }
+            Job::ThumbAttrs => {
+                self.thumb_attr_buf.clear();
+                self.thumb_attr_records.clear();
             }
             Job::FindFiles => {
                 self.find.results.clear();
@@ -26528,6 +26901,16 @@ impl App {
                                 self.fstat_buf.insert(key, value);
                             }
                         }
+                        Some(Job::ThumbAttrs) => {
+                            if text.trim().is_empty() {
+                                self.flush_thumb_attr_record();
+                            } else if let Some((key, value)) = parse_fstat_field(&text) {
+                                if key == "depotFile" {
+                                    self.flush_thumb_attr_record();
+                                }
+                                self.thumb_attr_buf.insert(key, value);
+                            }
+                        }
                         Some(Job::SaveChange) => {
                             if let Some(number) = parse_created_change(&text) {
                                 self.created_change = Some(number);
@@ -27215,6 +27598,7 @@ impl App {
                 } else {
                     self.files_pending.clear();
                 }
+                self.request_thumb_attrs();
             }
             if job == Job::Opened {
                 if !error {
@@ -27440,6 +27824,9 @@ impl App {
             if job == Job::FstatProps {
                 self.flush_fstat_record();
                 self.finish_fstat_props(error);
+            }
+            if job == Job::ThumbAttrs {
+                self.finish_thumb_attrs(error);
             }
             if job == Job::ResolvePreview {
                 self.finish_resolve_preview(error);
@@ -44710,6 +45097,106 @@ impl App {
         // list and the thumbnail sizes; the grid applies this saved pixel
         // offset on its next draw.
         self.thumb_scroll_restore = Some(self.thumb_scroll.max(0.0));
+        self.request_thumb_attrs();
+        self.mark_ui_dirty();
+    }
+
+    /// Fetch the folder's stored `thumb` attributes once per Files listing.
+    /// The pass only runs in a thumbnail mode and only when a scene file is in
+    /// the listing, so ordinary image folders never pay for it.
+    fn request_thumb_attrs(&mut self) {
+        if self.thumb_attrs_loading {
+            if self.busy.is_none() && self.queued.is_empty() {
+                // A cancelled or dropped pass never delivered its finish
+                // event; allow a fresh attempt.
+                self.thumb_attrs_loading = false;
+            } else {
+                return;
+            }
+        }
+        if self.thumb_attrs_loaded
+            || self.active_tab != MainTab::Files
+            || !self.file_view_mode.is_thumbnails()
+            || !self.connected
+            || self.files.is_empty()
+        {
+            return;
+        }
+        if !files_need_thumb_attrs(&self.files) {
+            self.thumb_attrs_loaded = true;
+            return;
+        }
+        let pattern = files_query_pattern(&self.address);
+        self.thumb_attrs_loading = true;
+        self.thumb_attr_buf.clear();
+        self.thumb_attr_records.clear();
+        self.start(
+            Job::ThumbAttrs,
+            "user-fstat",
+            vec![
+                "-Oae".to_string(),
+                "-A".to_string(),
+                "thumb".to_string(),
+                pattern,
+            ],
+        );
+        if self.busy.is_none() {
+            // The command could not start (no connection/config); do not retry
+            // on every frame.
+            self.thumb_attrs_loading = false;
+            self.thumb_attrs_loaded = true;
+        }
+    }
+
+    fn flush_thumb_attr_record(&mut self) {
+        if self.thumb_attr_buf.is_empty() {
+            return;
+        }
+        let fields = std::mem::take(&mut self.thumb_attr_buf);
+        self.thumb_attr_records.push(fields);
+    }
+
+    /// Store the values from one `fstat -Oae -A thumb` pass. Only revision
+    /// attributes are used; a missing value is not an error, it means the
+    /// service has no preview for that file.
+    fn finish_thumb_attrs(&mut self, error: bool) {
+        self.flush_thumb_attr_record();
+        self.thumb_attrs_loading = false;
+        self.thumb_attrs_loaded = true;
+        let records = std::mem::take(&mut self.thumb_attr_records);
+        if error {
+            return;
+        }
+        for fields in records {
+            let Some(depot) = fields.get("depotFile") else {
+                continue;
+            };
+            let rev = fields
+                .get("headRev")
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            if let Some(value) = fields
+                .get("attr-thumb")
+                .or_else(|| fields.get("openattr-thumb"))
+                .filter(|value| !value.trim().is_empty())
+            {
+                self.thumb_attrs
+                    .insert(thumb_attr_key(depot, rev), value.clone());
+            }
+        }
+        // Keep only the revision keys in the current listing, then enforce a
+        // hard table bound. A folder that exceeds it falls back to the explicit
+        // missing-preview reason instead of growing without limit.
+        let current: BTreeSet<String> = self
+            .files
+            .iter()
+            .map(|file| thumb_attr_key(&file.depot, file.rev))
+            .collect();
+        self.thumb_attrs.retain(|key, _| current.contains(key));
+        let bytes: usize = self.thumb_attrs.values().map(String::len).sum();
+        if self.thumb_attrs.len() > THUMB_ATTR_MAX_ENTRIES || bytes > THUMB_ATTR_MAX_BYTES {
+            self.thumb_attrs.clear();
+        }
         self.mark_ui_dirty();
     }
 
@@ -44746,7 +45233,7 @@ impl App {
         stamp
     }
 
-    fn spawn_thumbnail(&mut self, key: &str, path: &str) {
+    fn spawn_thumbnail(&mut self, key: &str, source: ThumbSource) {
         self.thumb_seq = self.thumb_seq.wrapping_add(1);
         let nonce = self.thumb_seq;
         if let Some(entry) = self.thumb_cache.get_mut(key) {
@@ -44758,10 +45245,17 @@ impl App {
         let tx = self.thumb_tx.clone();
         let ctx = self.ctx.clone();
         let key = key.to_string();
-        let path = path.to_string();
         let max_bytes = u64::from(self.thumb_max_mb) * 1024 * 1024;
         std::thread::spawn(move || {
-            let result = read_thumbnail_png(&path, max_bytes).map(|(bytes, dims)| {
+            let result = match source {
+                ThumbSource::LocalFile { path, ext } => {
+                    read_thumbnail_file(&path, &ext, max_bytes)
+                }
+                ThumbSource::StoredAttribute { value } => {
+                    read_thumbnail_attribute(&value, max_bytes)
+                }
+            }
+            .map(|(bytes, dims)| {
                 let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
                 (bytes, dims)
             });
@@ -44854,65 +45348,14 @@ impl App {
         }
     }
 
-    /// Resolve one row to a thumbnail request/result. Only visible cells call
-    /// this, which keeps loading lazy: rows outside `show_rows` never ask for
-    /// bytes. Unsupported and missing sources become explicit icons.
-    fn thumbnail_for_row(&mut self, row: &TableRow) -> ThumbView {
-        let raw = row.path.clone().unwrap_or_default();
-        let name = if raw.is_empty() {
-            row.cells
-                .first()
-                .map(|cell| cell.text.clone())
-                .unwrap_or_default()
-        } else {
-            basename(&raw).to_string()
-        };
-        let icon = row.icon.unwrap_or_else(|| file_icon(&name));
-        let ext = extension(&name).to_ascii_lowercase();
-        if !is_image_ext(&ext) {
-            // A type icon is the truthful thumbnail for text/binary files.
-            return ThumbView::Icon {
-                icon,
-                reason: Some("not an image".to_string()),
-            };
-        }
-        if ext != "png" {
-            return ThumbView::Icon {
-                icon,
-                reason: Some(format!(
-                    "{} format unsupported (PNG only)",
-                    ext.to_ascii_uppercase()
-                )),
-            };
-        }
-        let local = if raw.starts_with("//") {
-            self.local_path_for_depot(&raw).unwrap_or_default()
-        } else {
-            raw.clone()
-        };
-        let stamp = if local.is_empty() {
-            None
-        } else {
-            self.thumb_stat(&local)
-        };
-        let Some(stamp) = stamp else {
-            return ThumbView::Icon {
-                icon,
-                reason: Some("not local".to_string()),
-            };
-        };
-        let rev = self
-            .have
-            .get(&raw)
-            .copied()
-            .or_else(|| {
-                self.files
-                    .iter()
-                    .find(|file| file.depot == raw)
-                    .map(|file| file.rev)
-            })
-            .unwrap_or(0);
-        let key = format!("{local}|{rev}|{}|{}|{}", stamp.0, stamp.1, stamp.2);
+    /// Resolve one cache key and start at most one worker read. The caller owns
+    /// the icon because a failure keeps that row's type icon.
+    fn thumb_from_source(
+        &mut self,
+        icon: &'static str,
+        key: String,
+        source: ThumbSource,
+    ) -> ThumbView {
         let tick = self.thumb_tick;
         let now = Instant::now();
         match thumb_cache_lookup(&mut self.thumb_cache, &key, tick, now) {
@@ -44929,9 +45372,98 @@ impl App {
             ThumbLookup::Miss => {}
         }
         if self.thumb_inflight.len() < THUMB_MAX_INFLIGHT {
-            self.spawn_thumbnail(&key, &local);
+            self.spawn_thumbnail(&key, source);
         }
         ThumbView::Loading
+    }
+
+    /// Resolve one row to a thumbnail request/result. Only visible cells call
+    /// this, which keeps loading lazy: rows outside `show_rows` never ask for
+    /// bytes. A stored `thumb` attribute wins over local pixels, scene files
+    /// need it, and every missing/unsupported source becomes an explicit icon.
+    fn thumbnail_for_row(&mut self, row: &TableRow) -> ThumbView {
+        let raw = row.path.clone().unwrap_or_default();
+        let name = if raw.is_empty() {
+            row.cells
+                .first()
+                .map(|cell| cell.text.clone())
+                .unwrap_or_default()
+        } else {
+            basename(&raw).to_string()
+        };
+        let icon = row.icon.unwrap_or_else(|| file_icon(&name));
+        let ext = extension(&name).to_ascii_lowercase();
+        let head_rev = self
+            .files
+            .iter()
+            .find(|file| file.depot == raw)
+            .map(|file| file.rev)
+            .unwrap_or(0);
+        let rev = self
+            .have
+            .get(&raw)
+            .copied()
+            .unwrap_or(head_rev);
+        let stored = if raw.starts_with("//") {
+            self.thumb_attrs
+                .get(&thumb_attr_key(&raw, head_rev))
+                .or_else(|| self.thumb_attrs.get(&raw))
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(value) = stored {
+            let key = format!(
+                "stored|{raw}|{rev}|{:016x}",
+                image_bytes_hash(value.as_bytes())
+            );
+            return self.thumb_from_source(icon, key, ThumbSource::StoredAttribute { value });
+        }
+        if is_maya_scene_ext(&ext) {
+            if self.thumb_attrs_loading {
+                return ThumbView::Loading;
+            }
+            return ThumbView::Icon {
+                icon,
+                reason: Some(maya_preview_unavailable()),
+            };
+        }
+        if !is_image_ext(&ext) {
+            // A type icon is the truthful thumbnail for text/binary files.
+            return ThumbView::Icon {
+                icon,
+                reason: Some("not an image".to_string()),
+            };
+        }
+        let local = if raw.starts_with("//") {
+            self.local_path_for_depot(&raw).unwrap_or_default()
+        } else {
+            raw.clone()
+        };
+        let stamp = if local.is_empty() {
+            None
+        } else {
+            self.thumb_stat(&local)
+        };
+        let Some(stamp) = stamp else {
+            if self.thumb_attrs_loading {
+                return ThumbView::Loading;
+            }
+            return ThumbView::Icon {
+                icon,
+                reason: Some("not local".to_string()),
+            };
+        };
+        let key = format!("{local}|{rev}|{}|{}|{}", stamp.0, stamp.1, stamp.2);
+        self.thumb_from_source(
+            icon,
+            key,
+            ThumbSource::LocalFile {
+                path: local,
+                ext,
+            },
+        )
     }
 
     /// Thumbnail presentation for the Files tab. It draws the same
@@ -80765,9 +81297,10 @@ mod preview_limit_tests {
 #[cfg(test)]
 mod thumbnail_tests {
     use super::{
-        read_thumbnail_png, thumb_cache_lookup, thumb_cache_totals, thumb_eviction_order,
-        ThumbCaps, ThumbEntry, ThumbLookup, ThumbState, THUMB_CAPS, THUMB_MAX_PIXELS,
-        THUMB_MAX_SIDE, THUMB_RETRY_AFTER,
+        read_thumbnail_attribute, read_thumbnail_file_with_converter, read_thumbnail_png,
+        thumb_cache_lookup, thumb_cache_totals, thumb_eviction_order, ThumbCaps, ThumbEntry,
+        ThumbLookup, ThumbState, THUMB_CAPS, THUMB_MAX_PIXELS, THUMB_MAX_SIDE,
+        THUMB_RETRY_AFTER,
     };
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -80788,9 +81321,13 @@ mod thumbnail_tests {
 
     impl TestFile {
         fn new(tag: &str, bytes: &[u8]) -> Self {
+            Self::new_ext(tag, "png", bytes)
+        }
+
+        fn new_ext(tag: &str, ext: &str, bytes: &[u8]) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "forcecraft-thumb-{}-{}-{tag}.png",
+                "forcecraft-thumb-{}-{}-{tag}.{ext}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
@@ -80801,6 +81338,45 @@ mod thumbnail_tests {
         fn path(&self) -> &str {
             self.0.to_str().expect("utf-8 fixture path")
         }
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    /// A minimal GIF header carries only dimensions; the converter stub
+    /// ignores the rest, which is enough to exercise the source bound.
+    fn gif_header(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = Vec::from(&b"GIF89a"[..]);
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 0]);
+        bytes
+    }
+
+    #[cfg(unix)]
+    fn converter_script(tag: &str, png: &str, fail: bool) -> TestFile {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = if fail {
+            "#!/bin/sh\nexit 3\n".to_string()
+        } else {
+            format!(
+                "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\ncat '{png}' > \"$out\"\n"
+            )
+        };
+        let file = TestFile::new_ext(tag, "sh", script.as_bytes());
+        let mut permissions = std::fs::metadata(file.path())
+            .expect("stub metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(file.path(), permissions).expect("stub executable");
+        file
     }
 
     impl Drop for TestFile {
@@ -80879,6 +81455,146 @@ mod thumbnail_tests {
             "{reason}"
         );
         assert!(reason.contains("megapixels"), "{reason}");
+    }
+
+    #[test]
+    fn stored_thumb_attribute_decodes_a_hex_png() {
+        let value = hex_encode(ONE_PIXEL_PNG);
+        let (bytes, dims) = read_thumbnail_attribute(&value, 8 * 1024 * 1024)
+            .expect("a stored PNG thumbnail decodes");
+        assert_eq!(dims, (1, 1));
+        assert_eq!(bytes, ONE_PIXEL_PNG);
+
+        let upper = format!("0x{}", value.to_ascii_uppercase());
+        let (_, dims) = read_thumbnail_attribute(&upper, 8 * 1024 * 1024)
+            .expect("an upper-case, prefixed value decodes");
+        assert_eq!(dims, (1, 1));
+    }
+
+    #[test]
+    fn broken_and_oversized_stored_thumbnails_refuse_explicitly() {
+        let bad_hex = read_thumbnail_attribute("not-hex", 8 * 1024 * 1024)
+            .expect_err("a non-hex value is refused");
+        assert_eq!(bad_hex, "the server thumbnail is not valid hexadecimal");
+
+        let odd = read_thumbnail_attribute("abc", 8 * 1024 * 1024)
+            .expect_err("an odd digit count is refused");
+        assert_eq!(odd, "the server thumbnail is not valid hexadecimal");
+
+        let not_png = read_thumbnail_attribute(&hex_encode(b"not a png"), 8 * 1024 * 1024)
+            .expect_err("a non-PNG value is refused");
+        assert_eq!(not_png, "the server thumbnail is not a PNG");
+
+        let big = read_thumbnail_attribute(
+            &hex_encode(&png_header(THUMB_MAX_SIDE + 1, 1)),
+            8 * 1024 * 1024,
+        )
+        .expect_err("the server value uses the same side bound");
+        assert!(
+            big.starts_with(&format!(
+                "server thumbnail is {}×1; thumbnails stop at {}",
+                THUMB_MAX_SIDE + 1,
+                THUMB_MAX_SIDE
+            )),
+            "{big}"
+        );
+    }
+
+    #[test]
+    fn a_maya_scene_without_a_stored_preview_keeps_an_explicit_reason() {
+        let reason = super::maya_preview_unavailable();
+        assert_eq!(
+            reason,
+            "Maya scene preview is unavailable: the server stores no thumbnail for this revision"
+        );
+        assert!(super::is_maya_scene_ext("ma"));
+        assert!(super::is_maya_scene_ext("mb"));
+        assert!(!super::is_maya_scene_ext("maya"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_png_image_converts_through_the_bounded_path() {
+        let png = TestFile::new("stub-output", ONE_PIXEL_PNG);
+        let converter = converter_script("ok-converter", png.path(), false);
+        let gif = TestFile::new_ext("anim", "gif", &gif_header(2, 2));
+        let (bytes, dims) =
+            read_thumbnail_file_with_converter(gif.path(), "gif", 8 * 1024 * 1024, Some(converter.path()))
+                .expect("a GIF header reaches the converter");
+        assert_eq!(dims, (1, 1));
+        assert_eq!(bytes, ONE_PIXEL_PNG);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_non_png_and_converter_failures_refuse_explicitly() {
+        let png = TestFile::new("unused-output", ONE_PIXEL_PNG);
+        let converter = converter_script("ok-converter-2", png.path(), false);
+        let broken = TestFile::new_ext("broken", "gif", b"not a gif at all");
+        assert_eq!(
+            read_thumbnail_file_with_converter(
+                broken.path(),
+                "gif",
+                8 * 1024 * 1024,
+                Some(converter.path())
+            )
+            .expect_err("a broken GIF header is refused"),
+            "the GIF header could not be read"
+        );
+
+        let gif = TestFile::new_ext("anim-fail", "gif", &gif_header(2, 2));
+        let failing = converter_script("failing-converter", png.path(), true);
+        let reason = read_thumbnail_file_with_converter(
+            gif.path(),
+            "gif",
+            8 * 1024 * 1024,
+            Some(failing.path()),
+        )
+        .expect_err("a failing converter is a visible failure");
+        assert!(
+            reason.starts_with("the image converter failed"),
+            "{reason}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_png_caps_refuse_before_the_converter_runs() {
+        let png = TestFile::new("cap-output", ONE_PIXEL_PNG);
+        let converter = converter_script("cap-converter", png.path(), true);
+
+        let wide = TestFile::new_ext("wide-gif", "gif", &gif_header((THUMB_MAX_SIDE + 1) as u16, 1));
+        assert_eq!(
+            read_thumbnail_file_with_converter(
+                wide.path(),
+                "gif",
+                8 * 1024 * 1024,
+                Some(converter.path())
+            )
+            .expect_err("a wide source is refused"),
+            format!(
+                "image is {}×1; thumbnails stop at {} px per side",
+                THUMB_MAX_SIDE + 1,
+                THUMB_MAX_SIDE
+            )
+        );
+
+        let side = (THUMB_MAX_PIXELS as f64).sqrt().ceil() as u16 + 1;
+        let mega = TestFile::new_ext("mega-gif", "gif", &gif_header(side, side));
+        let reason = read_thumbnail_file_with_converter(
+            mega.path(),
+            "gif",
+            8 * 1024 * 1024,
+            Some(converter.path()),
+        )
+        .expect_err("an over-pixel source is refused before conversion");
+        assert!(
+            reason.starts_with(&format!(
+                "image is {}×{}; thumbnails decode at most ",
+                side, side
+            )),
+            "{reason}"
+        );
     }
 
     fn ready_entry(uri: &str, last_used: u64, byte_len: usize, pixels: u64) -> ThumbEntry {

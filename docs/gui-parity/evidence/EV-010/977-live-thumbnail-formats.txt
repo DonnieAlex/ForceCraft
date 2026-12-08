@@ -1,0 +1,56 @@
+Live thumbnail formats and scene previews (2026-12-08)
+
+Environment
+  - Disposable server on 127.0.0.1:19770, root /tmp/opencode/fc-470-live/root,
+    superuser accept, loopback bind only.
+  - Workspace /tmp/opencode/fc-470-live/ws, client accept-ws, default mapping.
+  - GUI /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/forcecraft-gui,
+    SHA-256 1155315e3db0935cf4ca3b5b4913f633de442d0ba10cee80cf4b6fa79bcf3962.
+  - Server and client were the current debug binaries; no server code changed.
+  - X11 display, 1600x1000 window, isolated settings and instance socket.
+  - The two frames were written by the documented capture hook, then converted
+    from PPM to PNG without editing pixels.
+
+Seed (change 1, all submitted)
+  assets/red.png     96x64 PNG
+  assets/photo.jpg  120x90 JPEG
+  assets/anim.gif    80x80 GIF
+  assets/pic.bmp     64x48 BMP
+  assets/shot.webp  110x70 WebP
+  assets/broken.png  text payload with a PNG name
+  assets/scene.ma    ASCII scene with a stored 160x120 PNG preview attribute
+  assets/nothumb.ma  ASCII scene with no stored preview
+  The scene preview was written as the `thumb` revision attribute through the
+  ordinary administrative attribute command; its PNG was 3,539 bytes.
+
+Observed at 80 px (`969-live-thumb80-formats.png`)
+  - Red PNG, green GIF, blue BMP, red-to-orange JPEG and the yellow-to-cyan
+    WebP all rendered as pixels.
+  - `scene.ma` rendered the stored MAYA preview.
+  - `broken.png` showed "the PNG header c...".
+  - `nothumb.ma` showed "Maya scene previ...".
+  - Accounting line: `Thumbnail cache: 7 / 256 entries · 0.0 / 64 MiB ·
+    0.1 / 48 MP`.
+  - The selected row stayed on Workspace root and the grid used seven columns.
+
+Observed at 160 px (`970-live-thumb160-formats.png`)
+  - The same five non-PNG/PNG images and the stored scene preview rendered at
+    the larger size.
+  - `broken.png` showed the full line "the PNG header could not be read".
+  - `nothumb.ma` showed the full line "Maya scene preview is unavailable...".
+  - Accounting line: `Thumbnail cache: 7 / 256 entries · 0.0 / 64 MiB ·
+    0.1 / 48 MP`.
+  - The grid used four columns, so the mode retained its documented layout.
+
+Checks made outside the GUI
+  - `files //depot/assets/...` listed all eight files at #1.
+  - `fstat -Oae -A thumb //depot/assets/scene.ma` returned the hex PNG
+    attribute and `nothumb.ma` returned no attribute.
+  - Direct conversions of the four non-PNG sources produced valid PNG output
+    at their source sizes with the same converter arguments the grid uses.
+
+Residual
+  - The live run used one screenshot-sized window and the X11 backend. The
+    converter path was not exercised on a machine without ImageMagick; that
+    state is covered by the explicit missing-converter reason and by the stub
+    tests.

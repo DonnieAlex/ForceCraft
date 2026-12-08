@@ -1,0 +1,25 @@
+Maya scene without a stored preview (2026-12-08)
+
+The grid recognises `.ma` and `.mb` as scene rows. A scene file cannot be
+rendered in-process, so its only preview source is the stored `thumb` revision
+attribute. When that attribute is absent the tile is a type icon with:
+
+  Maya scene preview is unavailable: the server stores no thumbnail for this
+  revision
+
+At 80 px the caption truncates after "Maya scene previ..."; at 160 px the full
+sentence is visible. The hover text carries the same reason plus the depot
+path.
+
+Live check
+  - `//depot/assets/scene.ma#1` had a stored attribute and rendered the MAYA
+    preview frame in both captures.
+  - `//depot/assets/nothumb.ma#1` had no `attr-thumb` line in
+    `fstat -Oae -A thumb` and rendered the reason icon in both captures.
+  - No `.thumb`, `.png` sidecar, metadata file or other preview convention was
+    read or written.
+
+Test
+  `thumbnail_tests::a_maya_scene_without_a_stored_preview_keeps_an_explicit_reason`
+  asserts the exact sentence and that only `ma`/`mb` count as scene
+  extensions.
