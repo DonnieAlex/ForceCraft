@@ -1,0 +1,29 @@
+Same-revision text probe (P2-3, issue #469)
+Date: 2026-12-08
+
+Case
+----
+The image diff is not the only place where equal revision numbers can mislead.
+Two text revisions on different roots can share a revision number and action
+while holding different text. The folder probe therefore runs for text files as
+well as binary files.
+
+Observed result
+---------------
+- Equal printed text stays Identical and is labelled "content verified".
+- Different printed text moves to Changed and is labelled "Changed (bytes
+  differ)".
+- The proof state is per row; unrelated rows keep their own class.
+
+Protocol limit
+--------------
+`user-print` emits text through the server's UTF-8 text form. The probe
+therefore compares the printed text payload. Equal printed text is reported as
+content verified, which is the strongest claim this command supports for a text
+revision. Binary revisions use the raw payload. The P2-3 notes and the probe
+design record state this limit.
+
+Tests
+-----
+`folder_diff_tests::equal_probe_keeps_a_same_revision_text_row_identical`
+and `folder_diff_tests::same_revision_text_pair_is_reclassified_when_the_probe_differs`.

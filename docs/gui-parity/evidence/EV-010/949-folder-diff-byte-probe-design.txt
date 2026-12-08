@@ -1,0 +1,45 @@
+Cross-root folder diff content probe (P2-3, issue #469)
+Date: 2026-12-08
+
+Problem
+-------
+The folder diff classifies a pair as Identical when the relative path matches
+and the revision number and action match on both sides. A revision number is
+immutable only within one depot path, so equal numbers on two different roots
+do not prove equal content. The folder listing command carries no content
+digest.
+
+Supported probe
+---------------
+The bounded probe uses the existing `user-print -q <path>#<rev>` command, which
+is already the content path used by the image diff. No server command was
+added or changed. The probe runs after classification, one pair at a time, and
+compares the two printed payloads exactly.
+
+Protocol limit
+--------------
+`user-print` returns the raw payload for binary revisions. For text revisions
+the server emits its UTF-8 text representation before sending, so the probe
+compares the printed text payload, not the raw stored bytes. A pair is labelled
+"content verified" rather than claiming raw storage equality, and this limit is
+stated in the P2-3 notes.
+
+Bounds
+------
+- Pair cap: the first 32 same-revision cross-root pairs are probed.
+- Per-file cap: 1 MiB per side.
+- Rows beyond either bound stay Identical and are described as revision
+  identity only.
+- The 2,000-entry folder listing cap and its notice are unchanged.
+
+State
+-----
+A pair is one of: same revision (same depot path and revision), unprobed,
+content verified, content differs, probe unavailable, or above the probe cap.
+Only a completed payload comparison can produce "content verified". A payload
+difference moves the row to Changed.
+
+Scope
+-----
+`Gui/src/main.rs` and the P2-3 evidence and status rows only. No server, client
+core, build or dependency change.

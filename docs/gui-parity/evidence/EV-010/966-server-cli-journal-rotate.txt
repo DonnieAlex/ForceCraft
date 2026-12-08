@@ -1,0 +1,26 @@
+Journal rotation mode (issue #506)
+Branch: issue/506-server-cli
+
+`-jj` rotates the journal without writing a checkpoint. The previous generation
+is written to a numbered file and the active journal is truncated.
+
+  forcecraft -r /tmp/opencode/fc-506/root \
+             -J /tmp/opencode/fc-506/custom.journal -jj
+  forcecraft: journal /tmp/opencode/fc-506/custom.journal.2
+
+Files after the run:
+
+  custom.journal      0 bytes
+  custom.journal.1  945 bytes
+  custom.journal.2  945 bytes
+
+A fresh root behaves the same way: the first `-jj` writes journal.1 from the
+current state and leaves an empty journal behind. Repeating `-jj` advances to
+journal.2 rather than replacing journal.1.
+
+When `-z` is added, the numbered journal is written as a gzip file. The active
+journal stays empty so a following checkpoint or server start sees a clean
+journal path.
+
+Integration test `journal_rotation_checkpoint_dump_verify_and_gzip_run_and_exit`
+covers the fresh-root journal and its numbered generations.

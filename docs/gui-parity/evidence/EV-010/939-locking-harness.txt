@@ -1,0 +1,92 @@
+# Persistent-session lock contention harness
+
+Issue #477. Measurement only; this record describes the method, not a product
+change.
+
+## Why the existing profiles were not enough
+
+`scripts/load-server.py` starts a client process for every operation, so its
+wall-clock result includes process startup and a fresh connection. The existing
+`fccload --iterations` mode also reconnects between iterations. Neither keeps a
+session open long enough to separate command work from connection setup.
+
+## What was measured
+
+One `fccload` process opens N protocol connections, waits at a barrier until
+every peer is connected, then runs M commands on each connection before any
+connection closes. A command's latency is the time from the request frame to
+the server's release frame. Connection setup and the barrier are outside that
+latency.
+
+The wire protocol normally ends a connection when the client sends `release2`.
+The benchmark omits that final acknowledgement and sends the next command on the
+same connection. The server uses `release2` only to close the connection, so
+the command handlers, persistence point and state locks are the same. This is a
+benchmark-only behavior in `fccload`; the product client paths are unchanged.
+
+Two run shapes were used:
+
+- Read-only: every command is `user-files //depot/...`.
+- Mixed: every fourth iteration is `user-add` on a distinct local file; the
+  other iterations are `user-files`.
+- Write-only: every iteration is `user-add` on a distinct local file.
+
+`user-add` is chosen as the write because it takes several short state write
+guards without transferring file bodies, so the measurement isolates metadata
+lock behavior.
+
+## Server-side counters
+
+`Server/src/lockstat.rs` wraps the existing `LockExt` helpers. When
+`FORCECRAFT_LOCK_STATS_SECS` is a positive integer the helpers record:
+
+- total shared and exclusive acquisitions;
+- acquisitions that had to wait, and the wait duration;
+- the deepest waiter queue for each kind;
+- total and maximum guard hold time.
+
+The uncontended path uses `try_read`/`try_write` and does not start a timer.
+With the variable unset the helpers take the original blocking path and record
+nothing. The counters are cumulative and printed every N seconds as
+`forcecraft: lockstats {json}`.
+
+## Environment
+
+```
+host        Linux 6.12.0-264.22.1.el10_3.x86_64
+cpu         32 logical CPUs (Intel Core i9-14900KS)
+memory      187 GiB, /tmp on tmpfs
+rust        rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo       1.100.0 (3acc79c0c 2026-11-05)
+build       cargo build --release -p forcecraft -p forcecraft-client
+code        commit 304541bd77434c4189dd192ac9a88b3849955c9e
+branch      issue/477-locking-eval
+network     loopback only, plain TCP, no TLS
+server env  FORCECRAFT_LOCK_STATS_SECS=1
+            FORCECRAFT_MAX_CONNECTIONS_PER_IP=0
+            FORCECRAFT_GROUP_COMMIT_MS default (2 ms)
+```
+
+`FORCECRAFT_MAX_CONNECTIONS_PER_IP=0` is the disposable-benchmark override used
+by `scripts/session-storm.sh`; a stock server keeps its 256 per-address cap.
+
+## Reproduce
+
+```sh
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo build --release -p forcecraft -p forcecraft-client
+
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+PARITY_TMPDIR=/tmp/opencode \
+  scripts/lock-contention.sh --sessions 64 --iterations 100 --persistent
+
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+PARITY_TMPDIR=/tmp/opencode \
+  scripts/lock-contention.sh --sessions 256 --iterations 100 \
+    --write-every 1 --persistent
+```
+
+The script starts a fresh server and workspace, seeds `//depot/seed.txt`, takes
+the last lockstats sample before and after the load phase and prints the delta
+with the fccload report. `--no-stats` runs the same load without the counter
+side of the harness for an overhead control.

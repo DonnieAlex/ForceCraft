@@ -1,0 +1,45 @@
+Focused thumbnail tests (2026-12-08)
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui thumbnail_tests
+
+Result:
+  running 17 tests
+  test result: ok. 17 passed; 0 failed; 0 ignored; 364 filtered out
+
+New coverage for issue #470
+  - stored_thumb_attribute_decodes_a_hex_png
+      A stored value decodes to the exact PNG bytes; an upper-case value with
+      a `0x` prefix decodes too.
+  - broken_and_oversized_stored_thumbnails_refuse_explicitly
+      Non-hex, odd-length, non-PNG and over-side stored values each return
+      their explicit reason.
+  - a_maya_scene_without_a_stored_preview_keeps_an_explicit_reason
+      The missing-scene sentence is exact and scene detection is limited to
+      `ma`/`mb`.
+  - a_non_png_image_converts_through_the_bounded_path
+      A GIF source reaches the conversion path and produces the expected PNG
+      dimensions and bytes.
+  - broken_non_png_and_converter_failures_refuse_explicitly
+      A broken GIF header and a converter that exits non-zero both produce
+      visible reasons.
+  - non_png_caps_refuse_before_the_converter_runs
+      The over-side and over-pixel source headers are refused before the
+      converter script is invoked.
+
+Existing cache coverage retained
+  - entry_cap_evicts_the_oldest_and_ties_break_by_key
+  - byte_cap_evicts_until_the_compressed_total_fits
+  - pixel_cap_counts_decoded_pixels_not_bytes
+  - cache_hits_refresh_the_eviction_order
+  - visible_entries_are_protected_and_evicted_on_a_later_frame
+  - a_miss_after_eviction_queues_a_reload_instead_of_a_broken_image
+  - failed_entries_show_their_reason_until_the_retry_window_elapses
+  - the_shipped_caps_match_the_documented_bounds
+  - png_below_the_read_cap_loads_with_its_dimensions
+  - oversized_and_unreadable_files_refuse_with_the_reason_the_grid_shows
+  - side_and_pixel_caps_refuse_before_decoding
+
+The converter tests use a temporary executable stub, so they do not depend on
+a system image tool being installed.
