@@ -13,16 +13,12 @@ Result: no whitespace or conflict-marker problems.
 Evidence index
 --------------
 scripts/check-evidence-index.sh
-This branch adds the reserved records 989-998. The documented merge order puts
-issue #507 (records 979-988) immediately before this one. In this standalone
-worktree #507 has not merged yet, so the script reports the expected contiguous
-gap 979-988. A throwaway integration worktree merged origin/master, the #507
-branch and this branch; there the same script reports:
+Result: ok: 998 numbered files, contiguous 1..998, all indexed.
 
-  evidence-index: ok: 998 numbered files, contiguous 1..998, all indexed
-
-So records 989-998 are named correctly and the only missing part in the
-standalone tree is the predecessor range owned by #507.
+The branch includes the preceding batch-3 records 939-988 (merged from
+origin/master: #477, #469, #506, #470 and #507) before adding 989-998, so the
+numbered set is contiguous in this tree and every new record is named in the
+EV-010 README and docs/gui-parity/EVIDENCE.md.
 
 Commit scope
 ------------
