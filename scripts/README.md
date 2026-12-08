@@ -535,6 +535,23 @@ The packaging job runs it before uploading the archive. The expected layout and
 the surrounding release gate are in
 [`docs/release-clean-room.md`](../docs/release-clean-room.md).
 
+# Notice generation
+
+`generate-third-party-notices.py` writes the deterministic combined licence
+texts for a release. It reads the locked graph, prefers the licence files inside
+each crate package, and falls back to the canonical SPDX texts in
+`third-party/licence-texts/` when a package ships none. Generation fails when a
+declared licence has neither a shipped text nor a documented fallback. See
+[`docs/third-party.md`](../docs/third-party.md) and
+[`docs/decisions/0005-licence-text-fallback.md`](../docs/decisions/0005-licence-text-fallback.md).
+
+```sh
+python3 scripts/generate-third-party-notices.py --output THIRD-PARTY-LICENSES.txt
+python3 scripts/generate-third-party-notices.py --check \
+    --output THIRD-PARTY-LICENSES.txt
+scripts/tests/test-generate-third-party-notices.py
+```
+
 # Licence audit
 
 `audit-third-party.sh` reads the locked dependency graph with `cargo metadata`
