@@ -1,0 +1,31 @@
+MFA success classification (batch 2 review, GUI/client)
+
+Branch: fix/review-gui-client, based on master 1857537.
+
+Before this change the server sent the confirm and disable success records
+with an 8-prefixed message id. The client core classifies that prefix as an
+error, so a successful `user-mfa confirm` or `user-mfa disable` exited 1. The
+GUI compensated by matching the acknowledgement wording in two helpers,
+`is_mfa_confirm_success` and `is_mfa_disable_success`, and by rewriting the
+error flag in the poll loop before the activity entry saw it.
+
+The server review fix changes those two ids to the normal success prefix. The
+GUI now uses only the command error flag:
+
+- `MfaManageDialog::note_line` stores a confirm/disable line in the matching
+  error field when the line is an error, and in the shared notice field when it
+  is not. It no longer inspects the sentence.
+- `MfaManageDialog::finish` reports success when the command flag is false,
+  clears the one-time enrollment and code state, and sets the normal enabled or
+  disabled status. It reports failure when the flag is true and keeps the
+  pending enrollment open for a retry.
+- The poll loop no longer rewrites the error flag from the acknowledgement
+  text.
+- When the dialog was closed before the reply arrived, the acknowledgement was
+  never captured. The command flag still decides: a success returns false and
+  clears the hidden one-time state; the dialog uses a short local success
+  notice instead of inventing text from the server. There is no wording-based
+  success path in either case.
+
+The visible notice is the server's own acknowledgement when one arrived; the
+local notice is a fallback only for the genuinely absent case.

@@ -1,0 +1,20 @@
+Unused cancel report helper removal (batch 2 review, GUI/client)
+
+`CancelReport::before_start` in `Client/src/session.rs` had no caller in the
+workspace. A repository-wide search for `before_start` returned only the
+definition. The helper was removed.
+
+Cancellation behavior is unchanged: `RunFailure::Cancelled` is still built from
+`CancelReport::default()` for a stop during connect, and `cancel_report` still
+fills the command, transferred, uploaded and commit fields at the client
+boundary. The existing cancel tests exercise `may_have_committed` and the
+successful and cancelled submit paths.
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client
+
+Result: 104 unit tests, 25 command-line tests, 0 failed.
+
+The public API surface loses only the unused constructor; no cancellation
+message, cancel report field or exit status changed.

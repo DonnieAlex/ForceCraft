@@ -1,0 +1,22 @@
+GUI and client checks (batch 2 review, GUI/client)
+
+Branch: fix/review-gui-client, based on master 1857537.
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui
+    370 passed; 0 failed
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client
+    104 passed; 0 failed (unit binary)
+    25 passed; 0 failed (command-line binary)
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft-gui
+    Finished `dev` profile, no warnings
+
+The GUI total moved from 363 to 370 with four MFA tests, one account-target
+test and two shelf promotion tests, plus the extension of the redaction test.
+No server file was edited. The MFA success path now depends on the server
+review branch that changes the confirm and disable acknowledgement ids; this
+branch does not carry that server change.
