@@ -1,0 +1,37 @@
+Case-insensitive server mode: path collision refusal (issue #511)
+
+Rule
+
+When the mode is on, a new path or open that differs only by case from a
+stored path is refused. The server never merges the request into the stored
+entry and never creates a second entry that would shadow it.
+
+add
+
+Stored: //depot/Dup.txt. Request: add a workspace file whose depot spelling is
+//depot/dup.TXT.
+
+Observed message:
+
+  //depot/dup.TXT - can't add existing file
+
+The opened table contains no entry for //depot/dup.TXT and the stored record
+is untouched.
+
+move
+
+Stored: //depot/one.txt and //depot/two.txt. The first file is opened for edit,
+then a move targets //depot/Two.TXT.
+
+Observed message:
+
+  //depot/Two.TXT - can't move: target names the existing path //depot/two.txt
+
+No move/add open is written. A move whose target differs only by case from the
+source itself is allowed as a case-only rename, because it cannot create a
+second stored path.
+
+Default mode
+
+With the flag off the case difference is a different name and the existing
+exact-name behaviour applies unchanged.

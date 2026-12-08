@@ -1,0 +1,35 @@
+Case-insensitive server mode: specification collision refusal (issue #511)
+
+Rule
+
+Branch, label, depot and stream names participate in case-insensitive lookup.
+A save that would create a second specification whose name differs only by
+case from an existing one is refused. Exact-name edits continue to work.
+
+Branch
+
+  Branch: Trunk saved.
+  Branch: trunk refused:
+    Branch not saved: 'trunk' names the existing branch 'Trunk' and
+    differs only by case.
+
+A fetch with `p4 branch TRUNK` returns the stored spelling `Branch: Trunk`.
+The branch table contains one row.
+
+Label
+
+  Label: Release saved.
+  Label: release refused with the same shape:
+    Label not saved: 'release' names the existing label 'Release' and
+    differs only by case.
+
+A fetch with `p4 label RELEASE` returns the stored spelling. The label table
+contains one row, and the tagged file/revision maps are not touched by the
+refused save.
+
+Depot and stream
+
+The depot and stream validators run the same check before writing, and a depot
+name still cannot collide with a client, label or branch name under the active
+case rule. Typemap rows whose patterns differ only by case are also refused by
+the existing validation.

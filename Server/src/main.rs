@@ -381,7 +381,10 @@ fn files_metadata(state: &State) -> HashMap<String, FileRecord> {
 /// The current `FORCECRAFT_METADATA_STORE` switch. Read at command time so a
 /// test or an operator can flip it without rebuilding; the default is off.
 fn metadata_store_reads() -> bool {
-    metadata::Flags::from_env().store
+    // The indexed queries compare depot keys byte-for-byte. Case-insensitive
+    // mode therefore uses the loaded snapshot so its matcher owns the rule and
+    // a pattern can never miss a stored spelling.
+    !case_insensitive() && metadata::Flags::from_env().store
 }
 
 /// A filespec the metadata store can answer from its depot-path index.
@@ -870,7 +873,7 @@ fn read_selected(
             patterns.is_empty()
                 || patterns
                     .iter()
-                    .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+                    .any(|p| depot_matches(p, depot) || basename_eq(p, depot))
         })
         .filter(|(depot, _)| has_list_access(&st, user, depot))
         .map(|(depot, record)| (depot.clone(), record.without_content()))
@@ -885,10 +888,13 @@ fn label_depots(state: &Arc<RwLock<State>>, patterns: &[String]) -> Vec<String> 
     let mut depots = Vec::new();
     for pat in patterns {
         let name = &pat[1..];
-        if let Some(revs) = st.label_revs.get(name) {
-            depots.extend(revs.keys().cloned());
-        } else if let Some(list) = st.labels.get(name) {
-            depots.extend(list.iter().cloned());
+        let stored = stored_key(&st.label_revs, name).or_else(|| stored_key(&st.labels, name));
+        if let Some(stored) = stored {
+            if let Some(revs) = st.label_revs.get(&stored) {
+                depots.extend(revs.keys().cloned());
+            } else if let Some(list) = st.labels.get(&stored) {
+                depots.extend(list.iter().cloned());
+            }
         }
     }
     depots.sort();
@@ -1273,6 +1279,69 @@ thread_local! {
     /// process environment while other connection threads run.
     static STRICT_WAL_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// Name matching for the current connection. The listener copies the
+    /// stored mode here once per request so the shared path and spec matchers
+    /// do not need to thread a state argument through every call site.
+    static CASE_INSENSITIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether depot paths and specification names match without regard to case
+/// for the request on this thread. The default is the exact, byte-for-byte
+/// spelling so a server that never enables the mode behaves as before.
+fn case_insensitive() -> bool {
+    CASE_INSENSITIVE.with(|mode| mode.get())
+}
+
+fn set_case_insensitive_mode(enabled: bool) {
+    CASE_INSENSITIVE.with(|mode| mode.set(enabled));
+}
+
+/// Compare two names using the active case rule.
+fn names_equal(left: &str, right: &str) -> bool {
+    if case_insensitive() {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+/// The stored key that names `key` under the active case rule. An exact key
+/// always wins; a case-insensitive scan is only considered in mutating mode.
+fn stored_key<V>(map: &HashMap<String, V>, key: &str) -> Option<String> {
+    if map.contains_key(key) {
+        return Some(key.to_string());
+    }
+    if !case_insensitive() {
+        return None;
+    }
+    map.keys()
+        .find(|candidate| candidate.eq_ignore_ascii_case(key))
+        .cloned()
+}
+
+/// A different stored spelling that names the same key under the active case
+/// rule. `None` in exact mode or when only the exact key exists.
+fn case_variant_key<V>(map: &HashMap<String, V>, key: &str) -> Option<String> {
+    if !case_insensitive() {
+        return None;
+    }
+    map.keys()
+        .find(|candidate| candidate.as_str() != key && candidate.eq_ignore_ascii_case(key))
+        .cloned()
+}
+
+/// Read a map entry by its stored spelling when case-insensitive matching is
+/// active. The exact lookup is unchanged in the default mode.
+fn stored_get<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
+    if let Some(value) = map.get(key) {
+        return Some(value);
+    }
+    if !case_insensitive() {
+        return None;
+    }
+    map.iter()
+        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
 }
 
 /// Successful per-command commits performed by strict WAL mode.
@@ -2944,6 +3013,10 @@ struct State {
     attributes: DirtyMap<String, HashMap<String, String>>, // depot -> name -> value
     #[serde(default)]
     archives: Vec<ArchiveEntry>,
+    /// Name matching selected at startup. Persisted so a restart without an
+    /// explicit option keeps the mode the operator last chose.
+    #[serde(default)]
+    case_insensitive: bool,
     next_change: u32,
 }
 
@@ -4602,6 +4675,9 @@ struct ResolvedConfig {
     debug: Option<String>,
     threads: Option<usize>,
     quiet: bool,
+    /// `Some` only when the command line or environment selects a mode. `None`
+    /// keeps the mode stored in the last snapshot.
+    case_insensitive: Option<bool>,
 }
 
 const SERVER_HELP: &str = "\
@@ -4626,7 +4702,7 @@ Start the server (default):
   -v LEVEL           Set the debug-level text shown by configuration commands.
   -N THREADS         Request THREADS worker threads.
   --pid-file[=FILE]  Write the process id to FILE (default ROOT/server.pid).
-  -C1                Request case-insensitive names (rejected: not implemented).
+  -C1                Match depot paths and specification names without case.
 
 Checkpoint and journal:
   -jc [PREFIX]       Write a checkpoint, rotate the journal and truncate it.
@@ -4790,12 +4866,6 @@ fn parse_server_cli(arguments: &[String]) -> Result<ServerCli, String> {
         index += 1;
     }
 
-    if cli.case_insensitive {
-        return Err(
-            "-C1 requests case-insensitive name handling; that mode is not implemented"
-                .to_string(),
-        );
-    }
     if cli.compression != Compression::None && cli.mode == CliMode::Serve {
         return Err("-z and -Z need a checkpoint or journal mode".to_string());
     }
@@ -4824,6 +4894,30 @@ fn parse_server_cli(arguments: &[String]) -> Result<ServerCli, String> {
         return Err("-jv needs a checkpoint or journal file".to_string());
     }
     Ok(cli)
+}
+
+/// Parse a case-handling value. The accepted spellings are intentionally
+/// small and explicit so a typo cannot silently change path identity.
+fn parse_case_handling(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "insensitive" | "1" | "true" | "yes" => Ok(true),
+        "sensitive" | "0" | "false" | "no" => Ok(false),
+        _ => Err(format!(
+            "case handling '{value}' must be 'sensitive' or 'insensitive'"
+        )),
+    }
+}
+
+/// Resolve the optional case mode from the environment. `-C1` wins over the
+/// environment; an absent value leaves the stored snapshot untouched.
+fn case_handling_from_env(env: &HashMap<String, String>) -> Result<Option<bool>, String> {
+    if let Some(value) = env_nonempty(env, "FORCECRAFT_CASE_HANDLING") {
+        return parse_case_handling(&value).map(Some);
+    }
+    if let Some(value) = env_nonempty(env, "FORCECRAFT_CASE_INSENSITIVE") {
+        return parse_case_handling(&value).map(Some);
+    }
+    Ok(None)
 }
 
 /// Parse the accepted listener forms: PORT, HOST:PORT, [V6]:PORT, and a
@@ -4936,6 +5030,11 @@ fn resolve_server_config(
         env_nonempty(env, "FORCECRAFT_THREADS").and_then(|value| value.parse::<usize>().ok())
     });
     let quiet = cli.quiet || env_flag_value(env, "FORCECRAFT_QUIET");
+    let case_insensitive = if cli.case_insensitive {
+        Some(true)
+    } else {
+        case_handling_from_env(env)?
+    };
 
     Ok(ResolvedConfig {
         root,
@@ -4947,6 +5046,7 @@ fn resolve_server_config(
         debug,
         threads,
         quiet,
+        case_insensitive,
     })
 }
 
@@ -4992,6 +5092,42 @@ fn apply_server_config(config: &ResolvedConfig, cli: &ServerCli) {
     if cli.single_threaded {
         std::env::set_var("FORCECRAFT_SINGLE_THREADED", "1");
     }
+    match config.case_insensitive {
+        Some(true) => std::env::set_var("FORCECRAFT_CASE_HANDLING", "insensitive"),
+        Some(false) => std::env::set_var("FORCECRAFT_CASE_HANDLING", "sensitive"),
+        None => std::env::remove_var("FORCECRAFT_CASE_HANDLING"),
+    }
+}
+
+/// Apply an explicit mode to a freshly loaded snapshot. The mode is persisted
+/// immediately when the operator selected it, so the next start without an
+/// option keeps it. With no explicit selection the stored value is retained.
+fn apply_case_mode(config: &ResolvedConfig, root: &str, state: &Arc<RwLock<State>>) {
+    if let Some(mode) = config.case_insensitive {
+        apply_case_mode_value(mode, root, state);
+    }
+}
+
+fn apply_case_mode_value(mode: bool, root: &str, state: &Arc<RwLock<State>>) {
+    let changed = {
+        let mut st = state.write_ok();
+        if st.case_insensitive == mode {
+            false
+        } else {
+            st.case_insensitive = mode;
+            true
+        }
+    };
+    if changed {
+        save_state(root, state);
+    }
+}
+
+/// The explicit mode left in the environment by [`apply_server_config`].
+fn explicit_case_mode_from_env() -> Option<bool> {
+    std::env::var("FORCECRAFT_CASE_HANDLING")
+        .ok()
+        .and_then(|value| parse_case_handling(&value).ok())
 }
 
 fn usage_failure(message: &str) -> ! {
@@ -5575,6 +5711,7 @@ fn run_inetd_server(config: &ResolvedConfig) -> std::io::Result<()> {
     set_blob_root(&root);
     clean_stale_spools(&root);
     let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
+    apply_case_mode(config, &root, &state);
     let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(&state));
     let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
     let admission = Arc::new(AdmissionStats::default());
@@ -5826,6 +5963,9 @@ fn run_server() -> std::io::Result<()> {
 
     // Shared state, loaded from disk if a previous run left one.
     let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
+    if let Some(mode) = explicit_case_mode_from_env() {
+        apply_case_mode_value(mode, &root, &state);
+    }
     {
         let st = state.read_ok();
         let env_super = std::env::var("FORCECRAFT_SUPERUSER")
@@ -6136,6 +6276,7 @@ fn default_state() -> State {
         motd: MotdRecord::default(),
         attributes: DirtyMap::new(),
         archives: Vec::new(),
+        case_insensitive: false,
         next_change: 1,
     }
 }
@@ -7893,6 +8034,12 @@ fn validate_depot_record(st: &State, record: &DepotRecord) -> Result<(), String>
     if !valid_depot_name(&record.name) {
         return Err(format!("Invalid depot name '{}'.", record.name));
     }
+    if let Some(existing) = case_variant_key(&st.depots, &record.name) {
+        return Err(format!(
+            "The name '{}' names the existing depot '{}' and differs only by case.",
+            record.name, existing
+        ));
+    }
     let kind = if record.kind.is_empty() {
         "local"
     } else {
@@ -7924,15 +8071,24 @@ fn validate_depot_record(st: &State, record: &DepotRecord) -> Result<(), String>
     {
         return Err("Depot Map must contain '...'.".to_string());
     }
+    let stream_prefix = format!("//{}/", record.name);
+    let stream_taken = st.streams.keys().any(|name| {
+        name.starts_with(&stream_prefix)
+            || (case_insensitive()
+                && name
+                    .get(..stream_prefix.len())
+                    .map_or(false, |head| head.eq_ignore_ascii_case(&stream_prefix)))
+    });
     if !st.depots.contains_key(&record.name)
         && (st.clients.contains_key(&record.name)
             || st.label_specs.contains_key(&record.name)
             || st.labels.contains_key(&record.name)
             || st.branches.contains_key(&record.name)
-            || st
-                .streams
-                .keys()
-                .any(|name| name.starts_with(&format!("//{}/", record.name))))
+            || case_variant_key(&st.clients, &record.name).is_some()
+            || case_variant_key(&st.label_specs, &record.name).is_some()
+            || case_variant_key(&st.labels, &record.name).is_some()
+            || case_variant_key(&st.branches, &record.name).is_some()
+            || stream_taken)
     {
         return Err(format!("The name '{}' is already in use.", record.name));
     }
@@ -7947,6 +8103,12 @@ fn validate_stream_record_with_depot(
     record: &StreamRecord,
     extra_depot: Option<&DepotRecord>,
 ) -> Result<(), String> {
+    if let Some(existing) = case_variant_key(&st.streams, &record.name) {
+        return Err(format!(
+            "The name '{}' names the existing stream '{}' and differs only by case.",
+            record.name, existing
+        ));
+    }
     let (depot, depth) = parse_stream_name(&record.name)?;
     let depot_record = st
         .depots
@@ -8004,7 +8166,7 @@ fn validate_stream_record_with_depot(
         if parent == record.name {
             return Err("A stream cannot be its own parent.".to_string());
         }
-        let Some(parent_record) = st.streams.get(parent) else {
+        let Some(parent_record) = stored_get(&st.streams, parent) else {
             return Err(format!("Parent stream '{parent}' doesn't exist."));
         };
         let parent_kind = if parent_record.kind.is_empty() {
@@ -9870,6 +10032,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 .unwrap_or_else(|| host.clone())
         });
         refresh_view_ctx(state, &client, &cwd);
+        set_case_insensitive_mode(state.read_ok().case_insensitive);
 
         // Security levels 2+ require a successful ticket challenge before the
         // request may reach the replica forwarding/rejection decision. An
@@ -10385,9 +10548,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         None => (cwd.clone(), false),
                     }
                 };
+                let case_handling = if state.read_ok().case_insensitive {
+                    "insensitive"
+                } else {
+                    "sensitive"
+                };
                 send_info(
                     &mut stream, root, &peer, &local, &started, &host, &user, &client, &cwd,
-                    &client_root, client_known,
+                    &client_root, client_known, case_handling,
                 )?;
             }
 
@@ -10470,7 +10638,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue;
                     }
-                    let existed = state.write_ok().depots.remove(&name).is_some();
+                    let existed = {
+                        let mut st = state.write_ok();
+                        let key = stored_key(&st.depots, &name).unwrap_or_else(|| name.clone());
+                        st.depots.remove(&key).is_some()
+                    };
                     let fmt = if existed {
                         "%domainType% %domainName% deleted."
                     } else {
@@ -10487,7 +10659,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let requested_kind = flag_value(&args, "-t")
                         .or_else(|| flag_value(&args, "--type"))
                         .unwrap_or_default();
-                    let existing = { state.read_ok().depots.get(&name).cloned() };
+                    let existing = {
+                        let st = state.read_ok();
+                        stored_get(&st.depots, &name).cloned()
+                    };
                     let data = match existing {
                         Some(d) => format!(
                             "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\t{}\n\nType:\t{}\n\nMap:\t{}\n{}",
@@ -11117,7 +11292,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if let Some(n) = name.as_ref() {
                             let allowed = {
                                 let st = state.write_ok();
-                                match st.label_specs.get(n) {
+                                match stored_get(&st.label_specs, n) {
                                     Some(l) => l.owner == user || is_super_user(&st, &user),
                                     None => true,
                                 }
@@ -11132,9 +11307,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             .as_ref()
                             .map(|n| {
                                 let mut st = state.write_ok();
-                                st.labels.remove(n);
-                                st.label_revs.remove(n);
-                                st.label_specs.remove(n).is_some()
+                                let key = stored_key(&st.label_specs, n)
+                                    .or_else(|| stored_key(&st.labels, n))
+                                    .or_else(|| stored_key(&st.label_revs, n))
+                                    .unwrap_or_else(|| n.clone());
+                                st.labels.remove(&key);
+                                st.label_revs.remove(&key);
+                                st.label_specs.remove(&key).is_some()
                             })
                             .unwrap_or(false);
                         if deleted {
@@ -11154,9 +11333,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         send_release(&mut stream)?;
                     } else {
-                        let existing = name
-                            .as_ref()
-                            .and_then(|n| state.read_ok().label_specs.get(n).cloned());
+                        let existing = name.as_ref().and_then(|n| {
+                            let st = state.read_ok();
+                            stored_get(&st.label_specs, n).cloned()
+                        });
                         let data = match existing {
                             Some(l) => format!(
                                 "# A ForceCraft Label Specification.\n#\n\nLabel:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nView:\n{}\n",
@@ -11193,9 +11373,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Label").unwrap_or_else(|| "newlabel".to_string());
+                    let collision = {
+                        let st = state.write_ok();
+                        case_variant_key(&st.label_specs, &name)
+                            .or_else(|| case_variant_key(&st.labels, &name))
+                            .or_else(|| case_variant_key(&st.label_revs, &name))
+                    };
+                    if let Some(existing) = collision {
+                        send_message_line(
+                            &mut stream,
+                            "805379470",
+                            "Label not saved: '%name%' names the existing label '%existing%' and differs only by case.",
+                            &[("name", &name), ("existing", &existing)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     let allowed = {
                         let st = state.write_ok();
-                        match st.label_specs.get(&name) {
+                        match stored_get(&st.label_specs, &name) {
                             Some(l) => l.owner == user || is_super_user(&st, &user),
                             None => true,
                         }
@@ -11322,7 +11518,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if let Some(n) = name.as_ref() {
                             let allowed = {
                                 let st = state.write_ok();
-                                match st.branches.get(n) {
+                                match stored_get(&st.branches, n) {
                                     Some(b) => b.owner == user || is_super_user(&st, &user),
                                     None => true,
                                 }
@@ -11335,7 +11531,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         let deleted = name
                             .as_ref()
-                            .map(|n| state.write_ok().branches.remove(n).is_some())
+                            .map(|n| {
+                                let mut st = state.write_ok();
+                                let key = stored_key(&st.branches, n).unwrap_or_else(|| n.clone());
+                                st.branches.remove(&key).is_some()
+                            })
                             .unwrap_or(false);
                         if deleted {
                             send_message_line(
@@ -11354,9 +11554,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         send_release(&mut stream)?;
                     } else {
-                        let existing = name
-                            .as_ref()
-                            .and_then(|n| state.read_ok().branches.get(n).cloned());
+                        let existing = name.as_ref().and_then(|n| {
+                            let st = state.read_ok();
+                            stored_get(&st.branches, n).cloned()
+                        });
                         let data = match existing {
                             Some(b) => format!(
                                 "# A ForceCraft Branch Specification.\n#\n\nBranch:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nView:\n{}\n",
@@ -11393,9 +11594,23 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Branch").unwrap_or_else(|| "newbranch".to_string());
+                    let collision = {
+                        let st = state.write_ok();
+                        case_variant_key(&st.branches, &name)
+                    };
+                    if let Some(existing) = collision {
+                        send_message_line(
+                            &mut stream,
+                            "805379470",
+                            "Branch not saved: '%name%' names the existing branch '%existing%' and differs only by case.",
+                            &[("name", &name), ("existing", &existing)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     let allowed = {
                         let st = state.write_ok();
-                        match st.branches.get(&name) {
+                        match stored_get(&st.branches, &name) {
                             Some(b) => b.owner == user || is_super_user(&st, &user),
                             None => true,
                         }
@@ -12036,12 +12251,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // `sync @label` checks out the revisions recorded in a label.
                 if let Some(lbl) = patterns.iter().find(|p| p.starts_with('@')).cloned() {
                     let name = lbl[1..].to_string();
+                    let label_name = {
+                        let st = state.read_ok();
+                        stored_key(&st.label_revs, &name)
+                            .or_else(|| stored_key(&st.labels, &name))
+                            .unwrap_or_else(|| name.clone())
+                    };
                     let label_depots: Vec<String> = {
                         let st = state.read_ok();
-                        if let Some(revs) = st.label_revs.get(&name) {
+                        if let Some(revs) = st.label_revs.get(&label_name) {
                             revs.keys().cloned().collect()
                         } else {
-                            st.labels.get(&name).cloned().unwrap_or_default()
+                            st.labels.get(&label_name).cloned().unwrap_or_default()
                         }
                     };
                     hydrate_histories(state, root, &label_depots);
@@ -12061,7 +12282,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             st.have_rev.clone(),
                         )
                     };
-                    let known = label_revs.contains_key(&name) || labels.contains_key(&name);
+                    let known = label_revs.contains_key(&label_name) || labels.contains_key(&label_name);
                     if !known {
                         send_message_line(
                             &mut stream,
@@ -12072,10 +12293,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue;
                     }
-                    let mut revs: Vec<(String, u32)> = match label_revs.get(&name) {
+                    let mut revs: Vec<(String, u32)> = match label_revs.get(&label_name) {
                         Some(m) => m.iter().map(|(k, v)| (k.clone(), *v)).collect(),
                         None => labels
-                            .get(&name)
+                            .get(&label_name)
                             .map(|list| {
                                 list.iter()
                                     .map(|d| (d.clone(), files.get(d).map(|r| r.head_rev).unwrap_or(1)))
@@ -12275,7 +12496,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             patterns.is_empty()
                                 || sync_patterns.iter().any(|(p, _, allow_basename)| {
                                     depot_matches(p, depot)
-                                        || (*allow_basename && basename(p) == basename(depot))
+                                        || (*allow_basename && basename_eq(p, depot))
                                 })
                         })
                         .map(|(depot, record)| (depot.clone(), record.without_content()))
@@ -12596,11 +12817,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let (tracked, open_action) = {
                         let st = state.write_ok();
                         (
-                            st.files.contains_key(&depot),
+                            stored_get(&st.files, &depot).is_some(),
                             st.opened
                                 .values()
                                 .find(|opened| {
-                                    opened.depot_file == depot && opened.client == client
+                                    names_equal(&opened.depot_file, &depot)
+                                        && opened.client == client
                                 })
                                 .map(|opened| opened.action.clone()),
                         )
@@ -12789,7 +13011,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue 'session;
                 }
                 let action = if msg.func() == Some("user-delete") { "delete" } else { "edit" };
-                let depot = depot_for(&cwd, &arg);
+                let requested_depot = depot_for(&cwd, &arg);
+                let depot = {
+                    let st = state.write_ok();
+                    stored_key(&st.files, &requested_depot).unwrap_or(requested_depot)
+                };
                 let local = local_for(&cwd, &arg);
                 let allowed = {
                     let st = state.write_ok();
@@ -12953,8 +13179,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue 'session;
                     }
                 }
-                let from_depot = depot_for(&cwd, from);
+                let mut from_depot = depot_for(&cwd, from);
                 let to_depot = depot_for(&cwd, to);
+                // Resolve the source to its stored spelling so the open-record
+                // checks below compare against what the server actually holds.
+                if case_insensitive() {
+                    let st = state.read_ok();
+                    if let Some(stored) = stored_key(&st.files, &from_depot) {
+                        from_depot = stored;
+                    }
+                }
                 let from_local = local_for(&cwd, from);
                 let to_local = local_for(&cwd, to);
                 let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(from, &cwd) && v.borrow().allows_local(to, &cwd)) };
@@ -12971,6 +13205,24 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 };
                 if !allowed {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
+                // A target spelled differently but equal under the active case
+                // rule would become a second stored path. A case-only rename of
+                // the source itself is the one allowed exception.
+                let target_collision = {
+                    let st = state.read_ok();
+                    case_variant_key(&st.files, &to_depot)
+                        .filter(|stored| !names_equal(stored, &from_depot))
+                };
+                if let Some(stored) = target_collision {
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile% - can't move: target names the existing path %path%",
+                        &[("depotFile", &to_depot), ("path", &stored)],
+                    )?;
                     send_release(&mut stream)?;
                     continue 'session;
                 }
@@ -14576,7 +14828,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let depot = opened
                             .values()
                             .filter(|o| show_all || o.client.is_empty() || o.client == client)
-                            .find(|o| o.local_file == *p || o.depot_file == *p || basename(&o.local_file) == basename(p))
+                            .find(|o| o.local_file == *p || o.depot_file == *p || basename_eq(&o.local_file, p))
                             .map(|o| o.depot_file.clone())
                             .unwrap_or_else(|| depot_for(&cwd, p));
                         let local = opened
@@ -14992,7 +15244,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     };
                     let view = {
                         let st = state.write_ok();
-                        st.branches.get(&branch_name).map(|b| b.view.clone())
+                        stored_get(&st.branches, &branch_name).map(|b| b.view.clone())
                     };
                     let Some(view) = view else {
                         send_message_line(
@@ -15747,7 +15999,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut st = state.write_ok();
                 let depots: Vec<String> = st.files.keys().cloned().collect();
                 for depot in depots {
-                    if !patterns.iter().any(|p| depot_matches(p, &depot) || basename(p) == basename(&depot)) {
+                    if !patterns.iter().any(|p| depot_matches(p, &depot) || basename_eq(p, &depot)) {
                         continue;
                     }
                     // Archiving rewrites the head row, so a lazy single
@@ -15828,7 +16080,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut any = false;
                 let depots: Vec<String> = st.files.keys().cloned().collect();
                 for depot in depots {
-                    if !patterns.iter().any(|p| depot_matches(p, &depot) || basename(p) == basename(&depot)) {
+                    if !patterns.iter().any(|p| depot_matches(p, &depot) || basename_eq(p, &depot)) {
                         continue;
                     }
                     let Some(idx) = st.archives.iter().rposition(|e| {
@@ -16196,7 +16448,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         dst_root = parent;
                     }
                 } else if !branch_name.is_empty() {
-                    let spec = { state.write_ok().branches.get(&branch_name).cloned() };
+                    let spec = {
+                        let st = state.write_ok();
+                        stored_get(&st.branches, &branch_name).cloned()
+                    };
                     let Some(spec) = spec else {
                         send_message_line(&mut stream, "855775267", "%type% '%name%' unknown - use '%command%' command to create it.", &[("type", "Branch"), ("name", &branch_name), ("command", "branch")])?;
                         send_release(&mut stream)?;
@@ -16508,7 +16763,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .iter()
                     .filter(|sf| {
                         patterns.is_empty()
-                            || patterns.iter().any(|p| depot_matches(p, &sf.depot_file) || basename(p) == basename(&sf.depot_file))
+                            || patterns.iter().any(|p| depot_matches(p, &sf.depot_file) || basename_eq(p, &sf.depot_file))
                     })
                     .cloned()
                     .collect();
@@ -18593,7 +18848,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .unwrap_or(name.as_str());
                     let (exists, kind) = {
                         let st = state.read_ok();
-                        match st.depots.get(depot) {
+                        match stored_get(&st.depots, depot) {
                             Some(record) => (true, record.kind.clone()),
                             None if depot == "depot" => (true, "local".to_string()),
                             None => (false, String::new()),
@@ -18643,9 +18898,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
-                    let name = last_nonflag_arg(&msg).unwrap_or_default();
+                    let requested = last_nonflag_arg(&msg).unwrap_or_default();
                     let outcome: Result<bool, String> = {
                         let mut st = state.write_ok();
+                        let name = stored_key(&st.streams, &requested)
+                            .unwrap_or_else(|| requested.clone());
                         if !st.streams.contains_key(&name) {
                             Ok(false)
                         } else if let Some(child) = st
@@ -18694,13 +18951,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             &mut stream,
                             "301996260",
                             "%domainType% %domainName% deleted.",
-                            &[("domainType", "Stream"), ("domainName", &name)],
+                            &[("domainType", "Stream"), ("domainName", &requested)],
                         )?,
                         Ok(false) => send_message_line(
                             &mut stream,
                             "838998050",
                             "%type% '%name%' doesn't exist.",
-                            &[("type", "Stream"), ("name", &name)],
+                            &[("type", "Stream"), ("name", &requested)],
                         )?,
                         Err(message) => {
                             send_message_line(&mut stream, "822220069", &message, &[])?
@@ -18709,9 +18966,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                 } else {
                     let name = last_nonflag_arg(&msg);
-                    let existing = name
-                        .as_ref()
-                        .and_then(|n| state.read_ok().streams.get(n).cloned());
+                    let existing = name.as_ref().and_then(|n| {
+                        let st = state.read_ok();
+                        stored_get(&st.streams, n).cloned()
+                    });
                     let data = match existing {
                         Some(s) => format!(
                             "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nParentView:\t{}\n\nPaths:\n{}\n",
@@ -19486,7 +19744,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             file_args.is_empty()
                                 || file_args.iter().any(|p| {
                                     depot_matches(p, &o.depot_file)
-                                        || basename(p) == basename(&o.depot_file)
+                                        || basename_eq(p, &o.depot_file)
                                         || o.local_file == *p
                                 })
                         })
@@ -21081,6 +21339,7 @@ fn send_info(
     cwd: &str,
     client_root: &str,
     client_known: bool,
+    case_handling: &str,
 ) -> std::io::Result<()> {
     let peer_str = peer.map(|p| p.to_string()).unwrap_or_default();
     let client_ip = peer
@@ -21118,7 +21377,12 @@ fn send_info(
         &[("id", SERVER_VERSION), ("idDate", SERVER_VERSION_DATE)],
     )?;
     send_message_line(stream, "285219960", "Server license: %license%", &[("license", "none")])?;
-    send_message_line(stream, "285220266", "Case Handling: %caseHandling%", &[("caseHandling", "sensitive")])?;
+    send_message_line(
+        stream,
+        "285220266",
+        "Case Handling: %caseHandling%",
+        &[("caseHandling", case_handling)],
+    )?;
     send_release(stream)
 }
 
@@ -21544,7 +21808,7 @@ fn resolve_record_matches(rec: &ResolveRecord, patterns: &[String], cwd: &str) -
             pattern == &rec.depot
                 || pattern == &rec.local
                 || file == rec.depot.as_str()
-                || basename(file) == basename(&rec.depot)
+                || basename_eq(file, &rec.depot)
                 || depot_matches(file, &rec.depot)
                 || depot_for(cwd, file) == rec.depot
         })
@@ -22762,6 +23026,11 @@ fn basename(p: &str) -> &str {
     }
 }
 
+/// Compare only the final path component under the active case rule.
+fn basename_eq(left: &str, right: &str) -> bool {
+    names_equal(basename(left), basename(right))
+}
+
 /// The value following a `-x` flag, as text.
 fn flag_value(args: &[&[u8]], flag: &str) -> Option<String> {
     let mut i = 0;
@@ -23327,7 +23596,7 @@ fn listing_matches(patterns: &[String], depot: &str) -> bool {
     patterns.is_empty()
         || patterns
             .iter()
-            .any(|pattern| depot_matches(pattern, depot) || basename(pattern) == basename(depot))
+            .any(|pattern| depot_matches(pattern, depot) || basename_eq(pattern, depot))
 }
 
 /// Literal text before the first `*` in a wildcard filespec. `depot_matches`
@@ -23945,7 +24214,9 @@ fn send_files(
                 if name != "depot" {
                     let is_archive = {
                         let st = state.read_ok();
-                        st.depots.get(name).map(|d| d.kind == "archive").unwrap_or(false)
+                        stored_get(&st.depots, name)
+                            .map(|d| d.kind == "archive")
+                            .unwrap_or(false)
                     };
                     if is_archive {
                         send_message_line(stream, "554768759", "[%argc% - no|No] such file(s).", &[("argc", p)])?;
@@ -23962,10 +24233,14 @@ fn send_files(
             let mut depots = Vec::new();
             for p in &patterns {
                 let name = &p[1..];
-                if let Some(revs) = st.label_revs.get(name) {
-                    depots.extend(revs.keys().cloned());
-                } else if let Some(list) = st.labels.get(name) {
-                    depots.extend(list.iter().cloned());
+                let stored =
+                    stored_key(&st.label_revs, name).or_else(|| stored_key(&st.labels, name));
+                if let Some(stored) = stored {
+                    if let Some(revs) = st.label_revs.get(&stored) {
+                        depots.extend(revs.keys().cloned());
+                    } else if let Some(list) = st.labels.get(&stored) {
+                        depots.extend(list.iter().cloned());
+                    }
                 }
             }
             depots.sort();
@@ -24001,8 +24276,8 @@ fn send_files(
         };
         for pat in &patterns {
             let name = &pat[1..];
-            let known = label_revs.contains_key(name) || labels.contains_key(name);
-            if !known {
+            let stored = stored_key(&label_revs, name).or_else(|| stored_key(&labels, name));
+            let Some(label_name) = stored else {
                 send_message_line(
                     stream,
                     "822351973",
@@ -24010,11 +24285,11 @@ fn send_files(
                     &[("arg", name)],
                 )?;
                 continue;
-            }
-            let revs: Vec<(String, u32)> = match label_revs.get(name) {
+            };
+            let revs: Vec<(String, u32)> = match label_revs.get(&label_name) {
                 Some(m) => m.iter().map(|(k, v)| (k.clone(), *v)).collect(),
                 None => labels
-                    .get(name)
+                    .get(&label_name)
                     .map(|list| list.iter().map(|d| (d.clone(), files.get(d).map(|r| r.head_rev).unwrap_or(1))).collect())
                     .unwrap_or_default(),
             };
@@ -24280,7 +24555,7 @@ fn send_fstat(
                 .files
                 .iter()
                 .filter(|(depot, _)| {
-                    depot_matches(&pattern, depot) || basename(&pattern) == basename(depot)
+                    depot_matches(&pattern, depot) || basename_eq(&pattern, depot)
                 })
                 .filter(|(depot, _)| has_list_access(&st, user, depot))
                 .map(|(depot, record)| (depot.clone(), record.without_content()))
@@ -24420,8 +24695,8 @@ fn send_fstat(
         .filter(|o| !existing.contains(&o.depot_file))
         .filter(|o| {
             depot_matches(&pattern, &o.depot_file)
-                || basename(&pattern) == basename(&o.depot_file)
-                || basename(&pattern) == basename(&o.local_file)
+                || basename_eq(&pattern, &o.depot_file)
+                || basename_eq(&pattern, &o.local_file)
         })
         .cloned()
         .collect();
@@ -24594,7 +24869,7 @@ fn send_changes(
             || file_patterns.iter().any(|p| {
                 c.files
                     .iter()
-                    .any(|f| depot_matches(p, f) || basename(p) == basename(f))
+                    .any(|f| depot_matches(p, f) || basename_eq(p, f))
             });
         ok_status && ok_client && ok_user && ok_files
     });
@@ -25290,7 +25565,7 @@ fn split_sync_rev(p: &str) -> (&str, SyncRev) {
 fn sync_pattern_matches(pattern: &str, depot: &str, allow_basename: bool) -> bool {
     depot_matches(pattern, depot)
         || pattern == depot
-        || (allow_basename && basename(pattern) == basename(depot))
+        || (allow_basename && basename_eq(pattern, depot))
 }
 
 /// Text and revision number for one `diff2` operand. A requested revision that
@@ -26129,7 +26404,7 @@ fn send_print_store(
             .filter_map(|p| {
                 let (path, rev) = split_rev(p);
                 (depot_matches(path, depot)
-                    || basename(path) == basename(depot)
+                    || basename_eq(path, depot)
                     || path == depot)
                     .then_some(rev)
             })
@@ -26327,10 +26602,14 @@ fn send_print(
             }
             for p in &patterns {
                 if let Some(name) = p.strip_prefix('@') {
-                    if let Some(map) = st.label_revs.get(name) {
-                        targets.extend(map.keys().cloned());
-                    } else if let Some(list) = st.labels.get(name) {
-                        targets.extend(list.iter().cloned());
+                    let stored =
+                        stored_key(&st.label_revs, name).or_else(|| stored_key(&st.labels, name));
+                    if let Some(stored) = stored {
+                        if let Some(map) = st.label_revs.get(&stored) {
+                            targets.extend(map.keys().cloned());
+                        } else if let Some(list) = st.labels.get(&stored) {
+                            targets.extend(list.iter().cloned());
+                        }
                     }
                 } else if all_revs || split_rev(p).1.is_some() {
                     let (path, _) = split_rev(p);
@@ -26339,7 +26618,7 @@ fn send_print(
                             .keys()
                             .filter(|depot| {
                                 depot_matches(path, depot)
-                                    || basename(path) == basename(depot)
+                                    || basename_eq(path, depot)
                                     || path == depot.as_str()
                             })
                             .cloned(),
@@ -26364,7 +26643,7 @@ fn send_print(
                         || patterns.iter().any(|p| {
                             let (path, _) = split_rev(p);
                             depot_matches(path, depot)
-                                || basename(path) == basename(depot)
+                                || basename_eq(path, depot)
                                 || path == depot.as_str()
                         })
                 })
@@ -26382,16 +26661,16 @@ fn send_print(
         };
         for pat in &patterns {
             let name = &pat[1..];
-            let known = label_revs.contains_key(name) || labels.contains_key(name);
-            if !known {
+            let stored = stored_key(&label_revs, name).or_else(|| stored_key(&labels, name));
+            let Some(label_name) = stored else {
                 send_message_line(stream, "822351973", "Invalid changelist/client/label/date '@%arg%'.", &[("arg", name)])?;
                 label_error = true;
                 continue;
-            }
-            let revs: Vec<(String, u32)> = match label_revs.get(name) {
+            };
+            let revs: Vec<(String, u32)> = match label_revs.get(&label_name) {
                 Some(m) => m.iter().map(|(k, v)| (k.clone(), *v)).collect(),
                 None => labels
-                    .get(name)
+                    .get(&label_name)
                     .map(|list| list.iter().map(|d| (d.clone(), files.get(d).map(|r| r.head_rev).unwrap_or(1))).collect())
                     .unwrap_or_default(),
             };
@@ -26407,7 +26686,7 @@ fn send_print(
         for p in &patterns {
             let (path, rev) = split_rev(p);
             for (depot, rec) in &files {
-                if depot_matches(path, depot) || basename(path) == basename(depot) || path == depot {
+                if depot_matches(path, depot) || basename_eq(path, depot) || path == depot {
                     selected.push((depot.clone(), rec.clone(), rev));
                 }
             }
@@ -26532,7 +26811,7 @@ fn send_filelog(
                 st.files
                     .keys()
                     .filter(|depot| {
-                        depot_matches(pattern, depot) || basename(pattern) == basename(depot)
+                        depot_matches(pattern, depot) || basename_eq(pattern, depot)
                     })
                     .filter(|depot| has_list_access(&st, user, depot))
                     .cloned()
@@ -26544,7 +26823,7 @@ fn send_filelog(
                 .files
                 .iter()
                 .filter(|(depot, _)| {
-                    depot_matches(pattern, depot) || basename(pattern) == basename(depot)
+                    depot_matches(pattern, depot) || basename_eq(pattern, depot)
                 })
                 .filter(|(depot, _)| has_list_access(&st, user, depot))
                 .map(|(depot, record)| (depot.clone(), record.without_content()))
@@ -27321,7 +27600,7 @@ fn send_where(
     };
     let mut selected: Vec<String> = files
         .keys()
-        .filter(|d| depot_matches(&depot_pat, d) || basename(&depot_pat) == basename(d))
+        .filter(|d| depot_matches(&depot_pat, d) || basename_eq(&depot_pat, d))
         .cloned()
         .collect();
     selected.sort();
@@ -28031,24 +28310,39 @@ fn typemap_lookup(table: &str, depot: &str) -> Option<String> {
         let mut parts = line.split_whitespace();
         let Some(kind) = parts.next() else { continue };
         let Some(pattern) = parts.next() else { continue };
-        let matched = if let Some(rest) = pattern.strip_prefix("//depot/") {
-            if let Some(stem) = rest.strip_prefix("....") {
-                depot.ends_with(&format!(".{}", stem))
-            } else if let Some(stem) = rest.strip_suffix("....") {
-                depot.contains(&format!("/{}", stem.trim_end_matches('.')))
-            } else {
-                depot_matches(pattern, depot)
-            }
-        } else if let Some(stem) = pattern.strip_prefix("....") {
-            depot.ends_with(&format!(".{}", stem))
-        } else {
-            depot_matches(pattern, depot)
-        };
-        if matched {
+        if typemap_pattern_matches(pattern, depot) {
             return Some(kind.to_string());
         }
     }
     None
+}
+
+/// Whether one stored typemap row selects `depot`. The stored kind and pattern
+/// spelling are never rewritten; only the comparison follows the case mode.
+fn typemap_pattern_matches(pattern: &str, depot: &str) -> bool {
+    if !case_insensitive() {
+        return typemap_pattern_matches_exact(pattern, depot);
+    }
+    typemap_pattern_matches_exact(
+        &pattern.to_ascii_lowercase(),
+        &depot.to_ascii_lowercase(),
+    )
+}
+
+fn typemap_pattern_matches_exact(pattern: &str, depot: &str) -> bool {
+    if let Some(rest) = pattern.strip_prefix("//depot/") {
+        if let Some(stem) = rest.strip_prefix("....") {
+            depot.ends_with(&format!(".{}", stem))
+        } else if let Some(stem) = rest.strip_suffix("....") {
+            depot.contains(&format!("/{}", stem.trim_end_matches('.')))
+        } else {
+            depot_matches(pattern, depot)
+        }
+    } else if let Some(stem) = pattern.strip_prefix("....") {
+        depot.ends_with(&format!(".{}", stem))
+    } else {
+        depot_matches(pattern, depot)
+    }
 }
 
 /// Match a depot path against a simple depot pattern (`...` and `*`).
@@ -28056,6 +28350,16 @@ fn typemap_lookup(table: &str, depot: &str) -> Option<String> {
 /// trailing `...` remains recursive. Keep this separate from the looser file
 /// pattern matcher so protections cannot over-grant nested paths.
 fn depot_matches_strict(pattern: &str, path: &str) -> bool {
+    if !case_insensitive() {
+        return depot_matches_strict_exact(pattern, path);
+    }
+    depot_matches_strict_exact(
+        &pattern.to_ascii_lowercase(),
+        &path.to_ascii_lowercase(),
+    )
+}
+
+fn depot_matches_strict_exact(pattern: &str, path: &str) -> bool {
     fn component_matches(pattern: &str, value: &str) -> bool {
         let pattern = pattern.as_bytes();
         let value = value.as_bytes();
@@ -28106,6 +28410,13 @@ fn depot_matches_strict(pattern: &str, path: &str) -> bool {
 }
 
 fn depot_matches(pattern: &str, path: &str) -> bool {
+    if !case_insensitive() {
+        return depot_matches_exact(pattern, path);
+    }
+    depot_matches_exact(&pattern.to_ascii_lowercase(), &path.to_ascii_lowercase())
+}
+
+fn depot_matches_exact(pattern: &str, path: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix("...") {
         return path.starts_with(prefix);
     }
@@ -28399,7 +28710,7 @@ fn send_sizes(
         patterns.is_empty()
             || patterns
                 .iter()
-                .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+                .any(|p| depot_matches(p, depot) || basename_eq(p, depot))
     };
     if use_store {
         let streamed = if summary {
@@ -30965,6 +31276,296 @@ mod stream_creation_tests {
         assert_eq!(bounded.lines().count(), MOTD_MAX_LINES + 1, "{bounded}");
         assert!(bounded.ends_with("truncated by the server.]"), "{bounded}");
     }
+
+    fn case_workspace(tag: &str) -> (std::path::PathBuf, Arc<RwLock<State>>, String) {
+        let root = scratch(tag);
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_s = workspace.to_string_lossy().into_owned();
+        let state = admin_state();
+        state.write_ok().case_insensitive = true;
+        state.write_ok().clients.insert(
+            "wsa".to_string(),
+            format!(
+                "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{workspace_s}\n\nView:\n\t//depot/... //wsa/...\n"
+            ),
+        );
+        (root, state, workspace_s)
+    }
+
+    #[test]
+    fn case_insensitive_mode_matches_files_fstat_add_sync_and_typemap() {
+        let (root, state, workspace_s) = case_workspace("case-mixed");
+        seed_source_file(&root, &state, "//depot/Mixed/Case.TXT", b"body\n", "add");
+        state.write_ok().typemap = "text+Sw //depot/....txt".to_string();
+
+        let files = run(
+            &root,
+            &state,
+            &[cwd_args("user-files", &workspace_s, &["//depot/mixed/case.txt"])],
+        );
+        assert!(
+            files
+                .iter()
+                .any(|frame| frame.get_str("depotFile") == Some("//depot/Mixed/Case.TXT")),
+            "files did not preserve the stored spelling: {files:#?}"
+        );
+
+        let fstat = run(
+            &root,
+            &state,
+            &[cwd_args("user-fstat", &workspace_s, &["//depot/mixed/case.txt"])],
+        );
+        assert!(
+            fstat
+                .iter()
+                .any(|frame| frame.get_str("depotFile") == Some("//depot/Mixed/Case.TXT")),
+            "fstat did not match the stored spelling: {fstat:#?}"
+        );
+
+        let local = root.join("workspace/New.TXT");
+        std::fs::write(&local, b"new\n").unwrap();
+        let local_s = local.to_string_lossy().into_owned();
+        let add = run(
+            &root,
+            &state,
+            &[cwd_args("user-add", &workspace_s, &[local_s.as_str()])],
+        );
+        assert!(has_fmt(&add, "opened for"), "{add:#?}");
+        assert!(
+            add.iter().any(|frame| frame.get_str("action") == Some("add")),
+            "{add:#?}"
+        );
+        let add_type = {
+            let st = state.read_ok();
+            st.opened
+                .values()
+                .find(|opened| opened.depot_file == "//depot/New.TXT")
+                .map(|opened| opened.file_type.clone())
+        };
+        assert_eq!(add_type.as_deref(), Some("text+CSw"));
+
+        run(
+            &root,
+            &state,
+            &[cwd_args(
+                "user-sync",
+                &workspace_s,
+                &["//depot/mixed/case.txt"],
+            )],
+        );
+        assert!(
+            state
+                .read_ok()
+                .have
+                .contains_key(&have_key("wsa", "//depot/Mixed/Case.TXT")),
+            "sync did not record the stored depot path"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn case_insensitive_mode_refuses_case_only_add_and_move_collisions() {
+        let (root, state, workspace_s) = case_workspace("case-collision");
+        seed_source_file(&root, &state, "//depot/Dup.txt", b"one\n", "add");
+        seed_source_file(&root, &state, "//depot/one.txt", b"one\n", "add");
+        seed_source_file(&root, &state, "//depot/two.txt", b"two\n", "add");
+
+        let dup_local = root.join("workspace/dup.TXT");
+        std::fs::write(&dup_local, b"duplicate\n").unwrap();
+        let dup_s = dup_local.to_string_lossy().into_owned();
+        let add = run(
+            &root,
+            &state,
+            &[cwd_args("user-add", &workspace_s, &[dup_s.as_str()])],
+        );
+        assert!(has_fmt(&add, "can't add existing file"), "{add:#?}");
+        assert!(
+            !state
+                .read_ok()
+                .opened
+                .values()
+                .any(|opened| opened.depot_file.eq_ignore_ascii_case("//depot/dup.TXT")),
+            "the colliding add was stored"
+        );
+
+        let one_local = root.join("workspace/one.txt");
+        let move_from = one_local.to_string_lossy().into_owned();
+        let move_to = root
+            .join("workspace/Two.TXT")
+            .to_string_lossy()
+            .into_owned();
+        let edit = run(
+            &root,
+            &state,
+            &[cwd_args("user-edit", &workspace_s, &[move_from.as_str()])],
+        );
+        assert!(has_fmt(&edit, "opened for"), "{edit:#?}");
+        assert!(
+            edit.iter().any(|frame| frame.get_str("action") == Some("edit")),
+            "{edit:#?}"
+        );
+        let moved = run(
+            &root,
+            &state,
+            &[cwd_args(
+                "user-move",
+                &workspace_s,
+                &[move_from.as_str(), move_to.as_str()],
+            )],
+        );
+        assert!(has_fmt(&moved, "can't move"), "{moved:#?}");
+        assert!(
+            !state
+                .read_ok()
+                .opened
+                .values()
+                .any(|opened| opened.depot_file == "//depot/Two.TXT"),
+            "the colliding move was stored"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn branch_spec_text(name: &str) -> String {
+        format!(
+            "Branch:\t{name}\n\nOwner:\talice\n\nDescription:\n\tcase fixture\n\nOptions:\tunlocked\n\nView:\n\t//depot/... //depot/...\n"
+        )
+    }
+
+    fn label_spec_text(name: &str) -> String {
+        format!(
+            "Label:\t{name}\n\nOwner:\talice\n\nDescription:\n\tcase fixture\n\nOptions:\tunlocked noautoreload\n\nView:\n\t//depot/...\n"
+        )
+    }
+
+    #[test]
+    fn case_insensitive_mode_refuses_case_only_branch_and_label_saves() {
+        let (root, state, workspace_s) = case_workspace("case-specs");
+
+        let saved_branch = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateBranchSpec",
+                &branch_spec_text("Trunk"),
+            )],
+        );
+        assert!(saved(&saved_branch, "Trunk"), "{saved_branch:#?}");
+        let fetched = run(
+            &root,
+            &state,
+            &[cwd_args("user-branch", &workspace_s, &["TRUNK"])],
+        );
+        assert!(spec_output(&fetched).contains("Branch:\tTrunk"), "{fetched:#?}");
+
+        let collision = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateBranchSpec",
+                &branch_spec_text("trunk"),
+            )],
+        );
+        assert!(has_fmt(&collision, "not saved"), "{collision:#?}");
+        assert_eq!(state.read_ok().branches.len(), 1);
+        assert!(state.read_ok().branches.contains_key("Trunk"));
+
+        let saved_label = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateLabelSpec",
+                &label_spec_text("Release"),
+            )],
+        );
+        assert!(saved(&saved_label, "Release"), "{saved_label:#?}");
+        let fetched_label = run(
+            &root,
+            &state,
+            &[cwd_args("user-label", &workspace_s, &["RELEASE"])],
+        );
+        assert!(
+            spec_output(&fetched_label).contains("Label:\tRelease"),
+            "{fetched_label:#?}"
+        );
+
+        let collision = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateLabelSpec",
+                &label_spec_text("release"),
+            )],
+        );
+        assert!(has_fmt(&collision, "not saved"), "{collision:#?}");
+        assert_eq!(state.read_ok().label_specs.len(), 1);
+        assert!(state.read_ok().label_specs.contains_key("Release"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_mode_stays_exact_and_info_reports_sensitive() {
+        let root = scratch("case-default");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_s = workspace.to_string_lossy().into_owned();
+        let state = admin_state();
+        state.write_ok().clients.insert(
+            "wsa".to_string(),
+            format!(
+                "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{workspace_s}\n\nView:\n\t//depot/... //wsa/...\n"
+            ),
+        );
+        seed_source_file(&root, &state, "//depot/Case.txt", b"body\n", "add");
+
+        let files = run(
+            &root,
+            &state,
+            &[cwd_args("user-files", &workspace_s, &["//depot/case.txt"])],
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|frame| frame.get_str("depotFile") == Some("//depot/Case.txt")),
+            "exact mode matched a different spelling: {files:#?}"
+        );
+
+        let info = run(&root, &state, &[request("user-info", "alice", "wsa")]);
+        assert!(
+            info.iter()
+                .any(|frame| frame.get_str("caseHandling") == Some("sensitive")),
+            "{info:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn case_insensitive_mode_persists_across_reload() {
+        let root = scratch("case-persist");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = admin_state();
+        state.write_ok().case_insensitive = true;
+        {
+            let mut st = state.write_ok();
+            metadata::save(&root_s, &mut st).unwrap();
+        }
+        let loaded = load_state(&root_s);
+        assert!(loaded.case_insensitive, "the mode was not persisted");
+
+        let state = Arc::new(RwLock::new(loaded));
+        let info = run(&root, &state, &[request("user-info", "alice", "wsa")]);
+        assert!(
+            info.iter()
+                .any(|frame| frame.get_str("caseHandling") == Some("insensitive")),
+            "restarted server did not report the stored mode: {info:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -32215,6 +32816,59 @@ mod typemap_tests {
             Some("text")
         );
         assert_eq!(typemap_lookup(table, "//depot/x.AAA"), None);
+    }
+
+    #[test]
+    fn typemap_matching_is_case_insensitive_when_enabled() {
+        let table = "binary+l //depot/....BBB\ntext //depot/....aaa";
+        set_case_insensitive_mode(true);
+        assert_eq!(
+            typemap_lookup(table, "//depot/w.bbb").as_deref(),
+            Some("binary+l")
+        );
+        assert_eq!(
+            typemap_lookup(table, "//DEPOT/x.AAA").as_deref(),
+            Some("text")
+        );
+        // The stored pattern spelling and kind are never rewritten.
+        assert!(table.contains("....BBB"));
+        set_case_insensitive_mode(false);
+        assert_eq!(typemap_lookup(table, "//depot/w.bbb"), None);
+    }
+
+    #[test]
+    fn case_mode_flag_and_environment_resolution() {
+        let mut cli = ServerCli::default();
+        cli.case_insensitive = true;
+        let config = resolve_server_config(&cli, &HashMap::new()).unwrap();
+        assert_eq!(config.case_insensitive, Some(true));
+
+        let cli = ServerCli::default();
+        let env = HashMap::from([(
+            "FORCECRAFT_CASE_HANDLING".to_string(),
+            "insensitive".to_string(),
+        )]);
+        let config = resolve_server_config(&cli, &env).unwrap();
+        assert_eq!(config.case_insensitive, Some(true));
+
+        let env = HashMap::from([(
+            "FORCECRAFT_CASE_INSENSITIVE".to_string(),
+            "0".to_string(),
+        )]);
+        let config = resolve_server_config(&ServerCli::default(), &env).unwrap();
+        assert_eq!(config.case_insensitive, Some(false));
+
+        let env = HashMap::from([(
+            "FORCECRAFT_CASE_HANDLING".to_string(),
+            "sometimes".to_string(),
+        )]);
+        assert!(resolve_server_config(&ServerCli::default(), &env).is_err());
+    }
+
+    #[test]
+    fn duplicate_typemap_patterns_differing_only_by_case_are_refused() {
+        let table = "text //depot/....txt\nbinary //depot/....TXT";
+        assert!(validate_typemap_table(table).is_err());
     }
 }
 
@@ -43169,9 +43823,11 @@ mod launch_action_tests {
     }
 
     #[test]
-    fn case_insensitive_mode_is_explicitly_rejected() {
-        let error = parse_server_cli(&args(&["-C1"])).unwrap_err();
-        assert!(error.contains("not implemented"), "{error}");
+    fn case_insensitive_mode_is_accepted() {
+        let cli = parse_server_cli(&args(&["-C1"])).unwrap();
+        assert!(cli.case_insensitive);
+        let config = resolve_server_config(&cli, &env(&[])).unwrap();
+        assert_eq!(config.case_insensitive, Some(true));
     }
 
     #[test]

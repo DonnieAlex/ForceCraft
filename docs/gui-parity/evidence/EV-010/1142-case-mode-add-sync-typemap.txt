@@ -1,0 +1,33 @@
+Case-insensitive server mode: add, sync and typemap (issue #511)
+
+Typemap fixture
+
+  text+Sw //depot/....txt
+
+Stored file: //depot/Mixed/Case.TXT.
+
+add
+
+A workspace file New.TXT is added while the server is in case-insensitive
+mode. The typemap row uses lower-case .txt, the requested path ends in .TXT,
+and the row still selects the file. The opened record keeps the requested
+spelling and the effective canonical type:
+
+  //depot/New.TXT#1 - opened for add
+  type text+CSw
+
+The stored pattern is unchanged in typemap -o; only the comparison is
+case-insensitive. Sync of //depot/mixed/case.txt records the have row for
+//depot/Mixed/Case.TXT, again preserving the stored spelling.
+
+Default mode
+
+With the flag off, the same .TXT add does not match the .txt typemap row and
+takes the plain text default. The existing exact-case regression test remains
+green.
+
+Store interaction
+
+The indexed depot queries are not used in case-insensitive mode. The loaded
+snapshot answers files, fstat, print, grep, sizes and where, so no index range
+can exclude a stored spelling that differs only by case.

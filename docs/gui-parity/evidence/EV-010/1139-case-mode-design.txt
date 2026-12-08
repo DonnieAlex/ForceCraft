@@ -1,0 +1,38 @@
+Case-insensitive server mode: design (issue #511)
+
+Decision
+
+The default remains exact matching. A server started with -C1, or with
+FORCECRAFT_CASE_HANDLING=insensitive (FORCECRAFT_CASE_INSENSITIVE is an
+alias), matches depot paths, typemap patterns and specification names without
+regard to ASCII case. Stored spellings are never rewritten: a response always
+shows the path or spec name that was first stored.
+
+Scope
+
+- Depot path matching: files, fstat, sync, print, grep, sizes, where,
+  protections and client-view checks.
+- Typemap row patterns, including the ....ext and //depot/... forms.
+- Specification lookups and saves for branches, labels, depots and streams.
+- Command output: user-info reports Case Handling: insensitive when the mode
+  is on and Case Handling: sensitive when it is off.
+
+Implementation shape
+
+- State carries a persisted case_insensitive flag. A fresh snapshot defaults
+  to false.
+- The listener copies the stored flag into a per-connection matcher before
+  each request, so the shared path matchers do not need a state argument.
+- The indexed metadata queries compare depot keys byte-for-byte. In
+  case-insensitive mode those queries are skipped and the loaded snapshot
+  answers reads, so the matcher owns the rule and a pattern cannot miss a
+  stored spelling.
+- An explicit option or environment value wins over the stored flag and is
+  saved immediately. With no explicit value, the stored flag is kept.
+
+Why a separate mode
+
+A repository authored with mixed case can otherwise create a second path that
+differs only by case, or fail to find a file that the caller spells
+differently. The opt-in flag keeps the default byte-identical path for
+existing deployments that depend on exact spelling.

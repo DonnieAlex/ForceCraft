@@ -3215,3 +3215,29 @@ Residual: the hosted search index and review actions remain out of scope. The
 content query is not persisted, skip counts cannot be read from the core, and
 the line reveal is one-shot per jump. The local evidence-index check reports
 1109-1128 as missing until #514 and #479 merge; no record was renumbered.
+## Case-insensitive server mode (2026-12-08)
+
+Issue #511 adds an opt-in server mode selected by `-C1` or
+`FORCECRAFT_CASE_HANDLING=insensitive`. Depot paths, typemap patterns and
+branch/label/depot/stream names then match without regard to ASCII case while
+the stored spelling is preserved. `p4 info` reports `Case Handling:
+insensitive`; the default stays `sensitive`. A new path or specification that
+differs only by case from an existing one is refused on add, move, branch,
+label, depot and stream save. The selected mode is persisted with the server
+state.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1139-case-mode-design.txt`](1139-case-mode-design.txt) | #511 | Mode scope, persisted flag, per-connection matcher and the snapshot read fallback. |
+| [`1140-case-mode-config.txt`](1140-case-mode-config.txt) | #511 | `-C1`, environment values, precedence and the `p4 info` report. |
+| [`1141-case-mode-path-matching.txt`](1141-case-mode-path-matching.txt) | #511 | Mixed-case `files` and `fstat` return the stored spelling. |
+| [`1142-case-mode-add-sync-typemap.txt`](1142-case-mode-add-sync-typemap.txt) | #511 | Cross-case typemap match on add, effective type and sync have row. |
+| [`1143-case-mode-collisions.txt`](1143-case-mode-collisions.txt) | #511 | Add and move refuse a case-only target with no partial open. |
+| [`1144-case-mode-spec-collisions.txt`](1144-case-mode-spec-collisions.txt) | #511 | Branch and label saves refuse a case-only duplicate; fetch keeps stored spelling. |
+| [`1145-case-mode-default.txt`](1145-case-mode-default.txt) | #511 | Default mode remains exact, reports `sensitive` and keeps the indexed read path. |
+| [`1146-case-mode-restart.txt`](1146-case-mode-restart.txt) | #511 | The saved mode reloads and is reported after restart. |
+| [`1147-case-mode-tests.txt`](1147-case-mode-tests.txt) | #511 | Focused cases and the 404-test binary run. |
+| [`1148-case-mode-checks.txt`](1148-case-mode-checks.txt) | #511 | Test, check, prose and whitespace results; ASCII-only and GUI-mirror residual. |
+
+The ranges 1119-1128 (#479) and 1129-1138 (#475) merge before this range. No
+record was renumbered.
