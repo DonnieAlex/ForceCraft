@@ -36,8 +36,8 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 | **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-07): disposable server/workspace, 777 numbered records across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary (re-verified), theme re-verification, the GUI accessibility audit (focus order, labels, disabled reasons and contrast), the GUI MFA login challenge and the fixed-UTF-8 charset limits, the GUI thumbnail cache eviction pass, the HTML tab sanitizer tests, the image/folder diff edge cases (dimensions, unreadable and oversized images, cross-root caveat, classification, cap and folder revision refusal), the dashboard partial-refresh and reconnect recovery run, the theme surface, the client-boundary sync/submit cancel run, and the P0/P1/P2 acceptance checks | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
 | **EV-011** | Companion source audit: per-action wiring matrix, view/dialog states, filter facade, persistence surface, destructive-action risks, ownership hotspots. Includes `action-inventory.csv` (338 action rows) and `dialog-view-inventory.csv` (82 rows). | Implementation source audit | Available | [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md), [`action-inventory.csv`](action-inventory.csv), [`dialog-view-inventory.csv`](dialog-view-inventory.csv) | High for source anchors; medium for "live" semantics (command fired, reply not asserted) |
 
-> Index refresh (2026-12-07): the EV-010 numbered set is complete at 777
-> records, contiguous 1–777, and every record is named here or in
+> Index refresh (2026-12-08): the EV-010 numbered set is complete at 888
+> records, contiguous 1–888, and every record is named here or in
 > `evidence/EV-010/README.md`. Issue #164 added the stream workspace and
 > CLI/GUI stream parity records 598–607; issue #210 added the strict-WAL
 > SIGKILL/counter records 608–609; issue #162 added the stream populate/import
@@ -58,6 +58,14 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > 762–766; issue #456 added the cancel build/live/test records 767–777.
 > The nested 738–759 records are the context-menu, localisation and screenshot
 > helper sets named in `evidence/EV-010/README.md`.
+>
+> Issue #465 added the optional-column records 849–858; issue #463 added the
+> lock enforcement and admin recovery records 859–868; issue #467 added the
+> typemap canonicalisation and case records 869–878. Issue #464 adds the
+> bounded replica write/lock forwarding records 879–888 (design, supported
+> subset, unit tests, two-server acceptance run, per-case state checks, checks
+> and summary). See
+> [`evidence/EV-010/README.md`](evidence/EV-010/README.md#replica-writelock-forwarding-issue-464-2026-12-08).
 > At this branch the client suite is 127 tests (103 lib + 24 fcc) and the GUI
 > suite is 341; `cargo check -p forcecraft-gui` is clean. The server suite and
 > parity matrix were not rerun for this GUI/client change; 69/69 client and

@@ -1,0 +1,53 @@
+Forwarded metadata writes (issue #464) — 2026-12-08
+
+Property write
+
+Sent to the replica:
+
+  property -a -n replica.test -v 7
+
+Relayed reply:
+
+  Property replica.test added.
+
+State checks:
+
+- commit `property -l -n replica.test`: replica.test = 7
+- replica `property -l -n replica.test`: no matching row
+
+The commit server applied its normal admin/super check. The replica did not
+touch its own state.
+
+Changelist delete
+
+Sent to the replica:
+
+  change -d 1
+
+Relayed reply:
+
+  Change 1 deleted.
+
+State checks:
+
+- commit `changes -s pending`: change 1 is absent;
+- replica `changes -s pending`: change 1 is still present.
+
+Permission check
+
+The commit server is started with FORCECRAFT_FORWARD_USERS=alice,bob. The same
+property command is then sent from the replica as user bob:
+
+  property -a -n bob.test -v 1
+
+Relayed reply:
+
+  You don't have permission for this operation.
+
+Bob is on the forwarding allowlist but is not an administrator on the commit
+server, so require_admin denies the handler. No bob.test row appears on the
+commit server. The replica cannot turn allowlist membership into a permission
+it does not have.
+
+Both writes prove the same boundary: the real reply is relayed, the commit
+server owns the row, and the replica snapshot stays unchanged.

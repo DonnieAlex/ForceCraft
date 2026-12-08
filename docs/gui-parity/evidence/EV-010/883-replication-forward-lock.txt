@@ -1,0 +1,26 @@
+Forwarded lock decision (issue #464) — 2026-12-08
+
+Setup in the two-server test:
+
+- commit seeds //depot/a.txt open for add at /ws/a.txt;
+- the replica pulls the signed snapshot and serves `opened` locally;
+- the test sends `lock a.txt` to the replica with user alice, client ws1 and
+  cwd /ws.
+
+Observed on the replica connection:
+
+  //depot/a.txt#1 - add default change (text)
+  ...
+  //depot/a.txt - locking
+
+The first lines are the replicated open; the locking line came from the commit
+server handler and was relayed unchanged with its release.
+
+State checks after the reply:
+
+- commit `opened`: //depot/a.txt#1 - add default change (text) *locked*
+- replica `opened`: //depot/a.txt#1 - add default change (text)
+
+The commit server made the decision. The replica snapshot was not rewritten,
+so it still reports the previous unlocked state until the next pull. This is
+the documented no-read-your-writes limit, not a local lock.

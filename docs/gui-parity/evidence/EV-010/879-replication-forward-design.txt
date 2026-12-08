@@ -1,0 +1,34 @@
+Replica write/lock forwarding design (issue #464) — 2026-12-08
+
+Topology
+
+  client -> replica:1667 -> local snapshot for reads
+                     \-> fc-forward, signed -> commit:1666 -> handler + reply
+
+The replica stays read-only. A supported write or lock decision is sent before
+any local handler, store read or state mutation. The commit server runs the
+normal command handler and the replica relays the real reply frames (including
+the release) back to the client.
+
+Transport reuse
+
+The relay extends the existing server-to-server replication channel:
+
+- the same FORCECRAFT_REPL_SECRET and HMAC-SHA256 construction as
+  fc-dumpstate/fc-loadstate and fc-fetchblob;
+- the same timestamp/replay window (FORCECRAFT_REPL_WINDOW_SECONDS);
+- the same TLS policy and FORCECRAFT_ALLOW_PLAIN_REPLICATION gate;
+- the same peer_stream() client for plain and ssl: peers;
+- no new listener, port or unsigned request type.
+
+The outer fc-forward frame carries a hex-encoded client frame in "data", signed
+over that exact string. The commit server decodes exactly one frame, requires a
+signature (legacy unsigned mode does not enable forwarding), checks the
+command subset and checks FORCECRAFT_FORWARD_USERS before dispatch.
+
+Failure boundary
+
+The replica forwards before prepare_write_files and before the local command
+match. A transport, authentication or timeout failure emits one explicit error
+and a release. No local open, lock, revision, change or property row is created
+by a failed forward, and the replica snapshot is not rewritten.
