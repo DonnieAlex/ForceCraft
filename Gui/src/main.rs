@@ -4161,7 +4161,7 @@ struct NotificationState {
 }
 
 /// One connection session's view of the server-stored Message of the Day
-/// (decision 0010). `checked` prevents a second automatic read in the same
+/// (decision 0011). `checked` prevents a second automatic read in the same
 /// session, `notified` prevents a dismissed notice from being recreated, and
 /// the text is bounded again on the client side in case a peer ignores the
 /// server-side limit.
@@ -28020,7 +28020,7 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
-    // Message of the Day (decision 0010)
+    // Message of the Day (decision 0011)
     // -----------------------------------------------------------------------
 
     fn reset_motd_session(&mut self) {

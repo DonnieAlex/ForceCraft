@@ -2233,7 +2233,7 @@ struct PropRecord {
 }
 
 /// One server-wide Message of the Day. This is a ForceCraft extension rather
-/// than a reference protocol record (decision 0010). The message is bounded at
+/// than a reference protocol record (decision 0011). The message is bounded at
 /// write time and the metadata stays with the text so a reader can show when
 /// and by whom it was last changed.
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -16729,7 +16729,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
-            // ForceCraft-specific Message of the Day (decision 0010). Read is
+            // ForceCraft-specific Message of the Day (decision 0011). Read is
             // available to every authenticated user; setting or clearing the
             // server-wide text is a super-user operation. The body is returned
             // as raw output data so a CLI can pipe it and a GUI can render it

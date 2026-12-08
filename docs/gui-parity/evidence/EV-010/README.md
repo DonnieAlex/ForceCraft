@@ -5,11 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1068 numbered records, contiguous 1-1068, and every
+Index status (2026-12-08): 1078 numbered records, contiguous 1-1078, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
-1049-1058 (#473) and 1059-1068 (#515) were added in order. The earlier 1-597
-records are unchanged. The batch 2account binding and redaction, `+l` type preservation, targeted unshelve
+1049-1058 (#473), 1059-1068 (#515) and 1069-1078 (#474) were added in order.
+The earlier 1-597 records are unchanged. The batch 2account binding and redaction, `+l` type preservation, targeted unshelve
 priming, replica sync, registration ordering and their checks. The batch 2
 GUI/client review records 909–918 cover MFA success classification, enrollment
 capture clearing, shelf promotion acknowledgements, the unused-helper removal
@@ -2977,7 +2977,7 @@ identity. Forwarding remains a bounded metadata-only subset.
 ## Charset boundary (2026-12-08)
 
 Issue #473 resolves the charset boundary. [Decision
-0009](../../decisions/0009-charset-boundary.md) keeps per-connection conversion
+0009](../../../decisions/0009-charset-boundary.md) keeps per-connection conversion
 out of scope for the 0.2.x line. `-C`/`-Q` and the configured charset names
 accept UTF-8 spellings only and refuse every other value before connecting
 (#513); the server refuses non-UTF-8 command arguments instead of replacing
@@ -3028,3 +3028,33 @@ stable record format; no record can be saved until a store and a reopened
 decision exist. The two earlier evidence ranges 1039-1048 (#516) and 1049-1058
 (#473) must merge before this range, so the local evidence-index check reports
 those numbers as missing until then.
+
+## Message of the Day (2026-12-08)
+
+Issue #474 adds a ForceCraft-specific, server-stored Message of the Day under
+[decision 0011](../../../decisions/0011-motd-command.md). The server keeps one
+bounded plain-text notice; any authenticated session reads it and a super user
+sets or clears it. The desktop reads it once per connection session, shows one
+dismissible information notice and a non-modal full-text window, and states an
+unset notice explicitly. The server protocol and CLI paths were exercised on a
+disposable loopback server; the GUI behavior is focused-tested without a live
+window capture.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1069-motd-decision.txt`](1069-motd-decision.txt) | #474 | Decision 0011 scope, chosen option and the reason the action is no longer a permanent disabled placeholder. |
+| [`1070-motd-server-storage.txt`](1070-motd-server-storage.txt) | #474 | `MotdRecord`, the `State` field, the read/write/clear flow and restart persistence. |
+| [`1071-motd-authorization.txt`](1071-motd-authorization.txt) | #474 | Any authenticated read; super-user set and clear; live ordinary-user refusal and unchanged text. |
+| [`1072-motd-bounded-input.txt`](1072-motd-bounded-input.txt) | #474 | 8192-byte and 200-line caps, write refusal, legacy read bounding and the live oversized case. |
+| [`1073-motd-session-once.txt`](1073-motd-session-once.txt) | #474 | `Job::Motd` trigger, per-session `checked` flag, reset points and the focused GUI test. |
+| [`1074-motd-dismissal.txt`](1074-motd-dismissal.txt) | #474 | Session dismissal, no automatic re-creation and the new-session cycle. |
+| [`1075-motd-no-startup-block.txt`](1075-motd-no-startup-block.txt) | #474 | Queued read, non-modal window and the modal-state test. |
+| [`1076-motd-cli.txt`](1076-motd-cli.txt) | #474 | `fcc motd` mapping, help text, terminal newline and live read/set/clear output. |
+| [`1077-motd-checks.txt`](1077-motd-checks.txt) | #474 | Focused and full test counts, check, prose, whitespace and evidence-index results. |
+| [`1078-live-motd-summary.txt`](1078-live-motd-summary.txt) | #474 | Full disposable-server transcript and the residual limits. |
+
+Residual: the notice is plain text and server-wide; per-user notices, expiry,
+history and replica write forwarding are out of scope. No live GUI window frame
+was captured and no reference-server interoperability run was made. The read is
+a ForceCraft extension, so a server that does not implement it is treated as
+having no notice.

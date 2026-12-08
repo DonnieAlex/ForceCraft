@@ -1,4 +1,4 @@
-# Decision 0010 — A server-stored Message of the Day
+# Decision 0011 — A server-stored Message of the Day
 
 Status: accepted, 2026-12-08. Issue: #474. Related: #293, #305. Supersedes no
 earlier record; it extends the surface described by decision 0002 without

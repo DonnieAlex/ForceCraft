@@ -1,0 +1,74 @@
+Message of the Day live summary (issue #474)
+Date: 2026-12-08
+
+Environment:
+- disposable loopback server on 127.0.0.1:19676 with an empty temporary root;
+- FORCECRAFT_SUPERUSER=alice;
+- built `forcecraft` and `fcc` from this branch in a private target directory;
+- isolated ticket file and workspace under /tmp/opencode;
+- no reference binary or external service was used.
+
+Transcript:
+
+== environment ==
+server: /tmp/opencode/fc-wt-474-target/debug/forcecraft
+client: /tmp/opencode/fc-wt-474-target/debug/fcc
+port: 19676 root: /tmp/opencode/fc-motd-evidence-root
+server log:
+forcecraft: metadata flags lazy_revisions=false store=false shadow=false shadow_sample=1000 shadow_store=false shadow_store_sample=1000 stats_secs=0 cache_entries=10000 cache_bytes=67108864
+forcecraft: listening on 127.0.0.1:19676 (root /tmp/opencode/fc-motd-evidence-root)
+
+== read with no notice ==
+No Message of the Day is set.
+exit=0
+
+== set as super user alice ==
+Message of the Day saved.
+exit=0
+
+== read ==
+Welcome to the forge.
+Second line.
+exit=0
+
+== set as ordinary user bob ==
+You don't have permission for this operation.
+exit=1
+
+== read unchanged after bob ==
+Welcome to the forge.
+Second line.
+exit=0
+
+== 9000-byte body refused ==
+Message of the Day is limited to 8192 bytes.
+exit=1
+
+== read unchanged after oversized ==
+Welcome to the forge.
+Second line.
+exit=0
+
+== clear ==
+Message of the Day cleared.
+exit=0
+
+== read after clear ==
+No Message of the Day is set.
+exit=0
+
+== set before restart ==
+Message of the Day saved.
+exit=0
+== restart, read persisted notice ==
+Persisted notice.
+exit=0
+
+Residual:
+- No live GUI window frame was captured. The notification, dismissal, bounds,
+  empty state and non-modal behavior are covered by focused GUI tests.
+- No reference-server interoperability run was made. The command is a
+  ForceCraft extension and a server that does not implement it is treated as
+  having no notice.
+- The notice is plain text and server-wide. Per-user notices, expiry, history
+  and replica write forwarding are out of scope for this change.

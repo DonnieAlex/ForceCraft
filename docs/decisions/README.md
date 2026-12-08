@@ -37,7 +37,7 @@ unimplemented.
 - [0009 — Text stays UTF-8; no per-connection charset conversion](0009-charset-boundary.md)
   — one negotiated encoding, explicit refusals for other names, and no
   conversion tables or lossy fallback.
-- [0010 — A server-stored Message of the Day](0010-motd-command.md) — a
+- [0011 — A server-stored Message of the Day](0011-motd-command.md) — a
   ForceCraft-specific `motd` command stores one bounded plain-text notice,
   readable by any authenticated session and writable only by a super user; the
   desktop reads it once per session as a dismissible, non-blocking notice.

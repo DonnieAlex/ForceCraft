@@ -1,0 +1,30 @@
+Message of the Day decision (issue #474)
+Date: 2026-12-08
+Decision: docs/decisions/0011-motd-command.md
+
+Question: the desktop has a Message of the Day action but the client core had no
+command for it, so the action was disabled with a no-command reason and the
+roadmap kept the Help gap.
+
+Chosen option A: a ForceCraft-specific, server-stored notice and a `motd`
+command. ForceCraft owns both the client and the server, so the notice is real
+product metadata rather than a hosted service. Option B kept a permanent gap
+with no user value. Option C hid the feature inside a generic property with no
+natural empty state, writer identity or update time.
+
+Scope fixed by the decision:
+- one server-wide plain-text notice;
+- readable by any authenticated session;
+- set or cleared only by a super user;
+- 8192 bytes and 200 lines;
+- one automatic desktop read per connection session;
+- dismissible notification and a non-modal full-text window;
+- no startup block and no new endpoint.
+
+Rejected descriptions:
+- the notice is not an update or analytics signal (decision 0002 is unchanged);
+- the notice is not a reference protocol field, so compatibility is preserved
+  by leaving every reference command and field untouched.
+
+Decision 0010 belongs to #513 (client option boundaries). This record is 0011
+to avoid reusing that number; no existing record was renumbered.
