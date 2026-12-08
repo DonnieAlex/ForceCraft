@@ -1,0 +1,37 @@
+Commit-server restart persistence test
+Issue #516
+
+Test: Server/tests/replication_forward.rs
+      replication_forward_counter_survives_a_commit_server_restart
+
+Method
+------
+The test helper starts the commit server on a fresh root and a free port. A new
+restart() method stops that process, starts a new process against the same root
+on a different free port, and waits until it listens. Only the root carries
+across; no memory, connection or counter is shared.
+
+Sequence
+--------
+1. Fresh commit server, FORCECRAFT_FORWARD_USERS=alice.
+   Send frame with replica "restart-replica", seq 7, inner
+   user-property -a -n restart.test -v 7.
+   Observed: "Property restart.test added."
+
+2. Stop the process and start a new one on the same root.
+
+3. Replay the identical frame (seq 7).
+   Observed: an error record containing "replay rejected".
+   Commit property read: restart.test = 7, unchanged.
+
+4. Send a fresh frame: same identity, seq 8, value 8.
+   Observed: "Property restart.test set."
+   Commit property read: restart.test = 8.
+
+What each step proves
+---------------------
+Step 3 fails only if the counter was read from the metadata store after the
+restart. An in-memory-only implementation would accept it. Step 4 proves the
+refusal is not a permanent lockout: the persisted floor is 7, so 8 is accepted
+and normal forwarding resumes. The test does not reuse the process id, the
+socket or the in-memory state.

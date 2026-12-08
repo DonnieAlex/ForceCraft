@@ -1,0 +1,48 @@
+Captured-frame replay test
+Issue #516
+
+Test: Server/tests/replication_forward.rs
+      replication_forward_replay_is_refused_without_state_change
+
+Setup
+-----
+One commit server process with FORCECRAFT_FORWARD_USERS=alice and a fresh root.
+The test acts as a replica and builds the exact outer frame with
+forcecraft::repl::sign_forward_frame, so the bytes are the same shape a real
+replica sends. The shared secret is the test secret used by the file.
+
+Sequence
+--------
+1. Build frame A: replica "replay-replica", seq 1, inner
+   user-property -a -n replay.test -v 1.
+   Send to the commit server.
+   Observed: "Property replay.test added."
+   Commit property read: replay.test = 1.
+
+2. Build frame B: same replica, seq 2, inner
+   user-property -a -n replay.test -v 2.
+   Send to the commit server.
+   Observed: "Property replay.test set."
+   Commit property read: replay.test = 2.
+
+3. Send the identical frame A object again.
+   Observed: an error record containing "replay rejected".
+   Commit property read: replay.test = 2, unchanged.
+
+4. Send the identical frame B object again.
+   Observed: an error record containing "replay rejected".
+   Commit property read: replay.test = 2, unchanged.
+
+Why this is the right case
+--------------------------
+A naive receiver would accept step 3 and set the property back to 1, which is
+the rollback effect reported in review. The assertion checks both the refusal
+and the value, so a refusal that still ran the handler would fail. The second
+replay checks that the newest counter is a duplicate too, not a special
+idempotent retry. Legitimate retries are expected to allocate a fresh counter.
+
+Failure path beyond the counter
+-------------------------------
+The same file also covers an out-of-window frame and a plaintext frame without
+opt-in. Both are refused and the queried property remains absent, so neither a
+timestamp failure nor a transport-policy failure changes state.

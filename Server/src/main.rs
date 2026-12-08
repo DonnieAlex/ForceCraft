@@ -8572,6 +8572,94 @@ fn forward_target() -> Option<String> {
     None
 }
 
+/// Replica-local file holding the forwarding identity and the last counter it
+/// allocated. It is not part of `State`: it belongs to this replica only and is
+/// never replicated back to a peer.
+const FORWARD_STATE_FILE: &str = "forward.state";
+
+/// Serializes counter allocation across connection threads so two forwarded
+/// commands from the same replica cannot reuse a value.
+static FORWARD_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+fn forward_state_path(root: &str) -> PathBuf {
+    Path::new(root).join(FORWARD_STATE_FILE)
+}
+
+fn parse_forward_state(text: &str) -> Option<(String, u64)> {
+    let mut lines = text.lines();
+    let replica = lines.next()?.trim();
+    let seq = lines.next()?.trim().parse::<u64>().ok()?;
+    if !forcecraft::repl::valid_replica_id(replica) {
+        return None;
+    }
+    Some((replica.to_string(), seq))
+}
+
+fn write_forward_state(root: &str, replica: &str, seq: u64) -> Result<(), String> {
+    let path = forward_state_path(root);
+    let tmp = path.with_extension("tmp");
+    let write = || -> std::io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        writeln!(file, "{replica}")?;
+        writeln!(file, "{seq}")?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    };
+    write().map_err(|error| format!("could not persist the forwarded-frame counter: {error}"))?;
+    Ok(())
+}
+
+/// Allocate and persist the next forwarded-frame counter for this replica.
+///
+/// The counter is written before the frame leaves the process, so a crash can
+/// burn a value but can never reuse one. The identity is generated once and
+/// stored beside the counter unless `FORCECRAFT_REPLICA_ID` pins it; a new
+/// identity starts its own sequence, which is the supported rebuild path.
+fn next_forward_sequence(root: &str) -> Result<(String, u64), String> {
+    let _guard = FORWARD_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stored = std::fs::read_to_string(forward_state_path(root))
+        .ok()
+        .and_then(|text| parse_forward_state(&text));
+    let configured = std::env::var("FORCECRAFT_REPLICA_ID")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let replica = match configured {
+        Some(replica) => {
+            if !forcecraft::repl::valid_replica_id(&replica) {
+                return Err(
+                    "FORCECRAFT_REPLICA_ID must use only ASCII letters, digits, '.', '-' or '_'"
+                        .to_string(),
+                );
+            }
+            replica
+        }
+        None => match &stored {
+            Some((replica, _)) => replica.clone(),
+            None => forcecraft::repl::random_replica_id()
+                .map_err(|error| format!("cannot create a replica identifier: {error}"))?,
+        },
+    };
+    let seq = match &stored {
+        Some((stored_replica, seq)) if stored_replica == &replica => seq
+            .checked_add(1)
+            .ok_or_else(|| "forwarded-frame counter is exhausted".to_string())?,
+        _ => 1,
+    };
+    write_forward_state(root, &replica, seq)?;
+    Ok((replica, seq))
+}
+
 /// Upper bounds for one forwarded request and its complete reply.
 ///
 /// The supported subset is metadata-only, so these caps are far above any real
@@ -8674,11 +8762,15 @@ fn forward_allowlist_contains(configured: &str, user: &str) -> bool {
 
 /// Verify and unwrap one `fc-forward` request from an authenticated replica.
 ///
-/// The outer frame carries a hex-encoded client frame in `data`, signed with
-/// the same timestamp/HMAC construction as the snapshot endpoints. Forwarding
-/// requires a signature (legacy unsigned mode is refused) and the decoded
-/// command must be inside [`forwarded_command_allowed`].
-fn decode_forward_request(msg: &Message, tls: bool) -> Result<Message, String> {
+/// The outer frame carries a hex-encoded client frame in `data`. Its MAC covers
+/// the replica identifier, the per-replica counter, the timestamp and that
+/// payload, so neither the identity nor the counter can be rewritten in flight.
+/// The commit server then advances its persisted counter for that replica;
+/// a duplicate or stale counter is refused before the inner command is decoded
+/// or dispatched. Forwarding always requires a signature (legacy unsigned mode
+/// is refused) and the decoded command must be inside
+/// [`forwarded_command_allowed`].
+fn decode_forward_request(msg: &Message, tls: bool, root: &str) -> Result<Message, String> {
     if !tls && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
         return Err(
             "forwarding requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1)".to_string(),
@@ -8694,17 +8786,35 @@ fn decode_forward_request(msg: &Message, tls: bool) -> Result<Message, String> {
     if data.len() > FORWARD_MAX_REQUEST_BYTES * 2 {
         return Err("forwarded payload exceeds the size cap".to_string());
     }
-    let auth = forcecraft::repl::verify_frame(
+    let replica = msg
+        .get_str("replica")
+        .ok_or_else(|| "missing forwarded replica identifier".to_string())?;
+    if !forcecraft::repl::valid_replica_id(replica) {
+        return Err("invalid forwarded replica identifier".to_string());
+    }
+    let counter: u64 = msg
+        .get_str("seq")
+        .ok_or_else(|| "missing forwarded counter".to_string())?
+        .trim()
+        .parse()
+        .map_err(|_| "invalid forwarded counter".to_string())?;
+    forcecraft::repl::verify_forward_frame(
         &secret,
+        replica,
+        counter,
         msg.get_str("ts").unwrap_or_default(),
         msg.get_str("mac").unwrap_or_default(),
         data,
         forcecraft::repl::window_seconds_from_env(),
-        false,
     )
     .map_err(|error| format!("forwarded request authentication failed: {error}"))?;
-    if auth != forcecraft::repl::FrameAuth::Signed {
-        return Err("forwarded requests must be signed".to_string());
+    if !metadata::accept_forward_counter(root, replica, counter)
+        .map_err(|error| format!("could not record the forwarded counter: {error}"))?
+    {
+        return Err(
+            "forwarded frame replay rejected: the counter is not newer than the last accepted value"
+                .to_string(),
+        );
     }
     let bytes = decode_hex(data).map_err(|_| "forwarded payload is not valid hex".to_string())?;
     if bytes.len() > FORWARD_MAX_REQUEST_BYTES {
@@ -8730,7 +8840,11 @@ fn decode_forward_request(msg: &Message, tls: bool) -> Result<Message, String> {
 
 /// Send one command to the commit server over the authenticated replication
 /// channel and return every reply frame up to and including its `release`.
-fn forward_to_commit(frame: &Message) -> Result<Vec<Message>, String> {
+///
+/// The replica allocates and persists the next counter before writing the
+/// request. Reusing a counter is therefore impossible after a crash; at worst a
+/// value is skipped, which the receiver accepts.
+fn forward_to_commit(frame: &Message, root: &str) -> Result<Vec<Message>, String> {
     let target = forward_target().ok_or_else(|| {
         "no commit server is configured (set FORCECRAFT_COMMIT_SERVER or FORCECRAFT_MASTER)"
             .to_string()
@@ -8744,11 +8858,15 @@ fn forward_to_commit(frame: &Message) -> Result<Vec<Message>, String> {
         return Err("forwarded command exceeds the size cap".to_string());
     }
     let payload = hex_bytes(&bytes);
-    let (timestamp, mac) = forcecraft::repl::sign_frame(&secret, &payload);
+    let (replica, counter) = next_forward_sequence(root)?;
+    let (timestamp, mac) =
+        forcecraft::repl::sign_forward_frame(&secret, &replica, counter, &payload);
     let mut request = Message::new();
     request
         .put("func", "fc-forward")
         .put("data", payload)
+        .put("replica", replica)
+        .put("seq", counter.to_string())
         .put("ts", timestamp.to_string())
         .put("mac", mac);
 
@@ -8807,6 +8925,7 @@ fn relay_forwarded_command(
     cwd: &str,
     host: &str,
     prog: &str,
+    root: &str,
 ) -> std::io::Result<()> {
     let mut frame = msg.clone();
     frame
@@ -8815,7 +8934,7 @@ fn relay_forwarded_command(
         .put("cwd", cwd)
         .put("host", host)
         .put("prog", prog);
-    match forward_to_commit(&frame) {
+    match forward_to_commit(&frame, root) {
         Ok(replies) => {
             for reply in replies {
                 send(stream, &reply)?;
@@ -9337,7 +9456,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
                 continue 'session;
             }
-            match decode_forward_request(&msg, stream.is_tls()) {
+            match decode_forward_request(&msg, stream.is_tls(), root) {
                 Ok(inner) => {
                     msg = inner;
                     forwarded_request = true;
@@ -9724,7 +9843,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             // handler for a forwarded or rejected command.
             if forwarded_command_allowed(&msg).is_ok() {
                 relay_forwarded_command(
-                    &mut stream, &msg, &user, &client, &cwd, &host, &prog,
+                    &mut stream, &msg, &user, &client, &cwd, &host, &prog, root,
                 )?;
             } else {
                 send_message_line(
@@ -31151,6 +31270,39 @@ mod replication_forward_tests {
         assert!(!forward_allowlist_contains("bob, alice", "carol"));
         assert!(!forward_allowlist_contains("*", ""));
         assert!(forward_allowlist_contains("*", "carol"));
+    }
+
+    #[test]
+    fn forwarded_counter_is_allocated_and_persisted() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "forcecraft-forward-state-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create forward state root");
+        let root_s = root.to_string_lossy().into_owned();
+
+        let (first_replica, first_seq) =
+            next_forward_sequence(&root_s).expect("allocate first counter");
+        assert_eq!(first_seq, 1);
+        let (second_replica, second_seq) =
+            next_forward_sequence(&root_s).expect("allocate second counter");
+        assert_eq!(second_replica, first_replica);
+        assert_eq!(second_seq, 2);
+
+        // Read the file independently: a restarted replica must resume from the
+        // persisted identity and counter, not start over at one.
+        let text = std::fs::read_to_string(forward_state_path(&root_s))
+            .expect("forward state file exists");
+        let (persisted_replica, persisted_seq) =
+            parse_forward_state(&text).expect("persisted state parses");
+        assert_eq!(persisted_replica, first_replica);
+        assert_eq!(persisted_seq, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

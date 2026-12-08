@@ -23,24 +23,12 @@ struct Server {
 
 impl Server {
     fn start(env: &[(&str, &str)], tag: &str) -> Self {
+        Self::start_with_root(temp_root(tag), env)
+    }
+
+    fn start_with_root(root: PathBuf, env: &[(&str, &str)]) -> Self {
         let port = free_port();
-        let root = temp_root(tag);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_forcecraft"));
-        command
-            .env("FORCECRAFT_BIND", "127.0.0.1")
-            .env("FORCECRAFT_PORT", port.to_string())
-            .env("FORCECRAFT_ROOT", &root)
-            .env("FORCECRAFT_SUPERUSER", "alice")
-            .env("FORCECRAFT_REPL_SECRET", SECRET)
-            .env("FORCECRAFT_ALLOW_PLAIN_REPLICATION", "1")
-            .env_remove("FORCECRAFT_REPLICA")
-            .env_remove("FORCECRAFT_READ_ONLY")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for (name, value) in env {
-            command.env(name, value);
-        }
-        let child = command.spawn().expect("start forcecraft server");
+        let child = spawn_server(&root, port, env);
         let addr = format!("127.0.0.1:{port}");
         wait_ready(&addr);
         Self { child, addr, root }
@@ -51,6 +39,17 @@ impl Server {
         let _ = self.child.wait();
     }
 
+    /// Stop this process and start a new one against the same root, on a fresh
+    /// port. The store, including the persisted forwarding counters, is the
+    /// only thing that carries across.
+    fn restart(&mut self, env: &[(&str, &str)]) {
+        self.stop();
+        let port = free_port();
+        self.child = spawn_server(&self.root, port, env);
+        self.addr = format!("127.0.0.1:{port}");
+        wait_ready(&self.addr);
+    }
+
     fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(&self.addr).expect("connect to server");
         stream
@@ -58,6 +57,25 @@ impl Server {
             .unwrap();
         stream
     }
+}
+
+fn spawn_server(root: &std::path::Path, port: u16, env: &[(&str, &str)]) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forcecraft"));
+    command
+        .env("FORCECRAFT_BIND", "127.0.0.1")
+        .env("FORCECRAFT_PORT", port.to_string())
+        .env("FORCECRAFT_ROOT", root)
+        .env("FORCECRAFT_SUPERUSER", "alice")
+        .env("FORCECRAFT_REPL_SECRET", SECRET)
+        .env("FORCECRAFT_ALLOW_PLAIN_REPLICATION", "1")
+        .env_remove("FORCECRAFT_REPLICA")
+        .env_remove("FORCECRAFT_READ_ONLY")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.spawn().expect("start forcecraft server")
 }
 
 impl Drop for Server {
@@ -174,6 +192,26 @@ fn request(server: &Server, message: &Message) -> Vec<Message> {
     let mut stream = server.connect();
     send(&mut stream, message);
     read_until_release(&mut stream)
+}
+
+/// Build the exact signed envelope a replica sends, so a test can capture one
+/// and replay the identical frame.
+fn signed_forward_frame(replica: &str, seq: u64, inner: &Message, secret: &str) -> Message {
+    let payload: String = encode(inner)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let (timestamp, mac) =
+        forcecraft::repl::sign_forward_frame(secret, replica, seq, &payload);
+    let mut outer = Message::new();
+    outer
+        .put("func", "fc-forward")
+        .put("data", payload)
+        .put("replica", replica)
+        .put("seq", seq.to_string())
+        .put("ts", timestamp.to_string())
+        .put("mac", mac);
+    outer
 }
 
 /// `MD5(challenge + ticket)` as the reference client derives it (the older
@@ -566,6 +604,197 @@ fn main_test() {
 #[test]
 fn replication_forwarding_relays_a_write_and_lock_and_fails_closed() {
     main_test();
+}
+
+#[test]
+fn replication_forward_replay_is_refused_without_state_change() {
+    let commit = Server::start(
+        &[("FORCECRAFT_FORWARD_USERS", "alice")],
+        "replay-commit",
+    );
+    let replica = "replay-replica";
+
+    // First write sets one value. Capturing the outer frame is enough to replay
+    // it later: it is exactly what the replica put on the wire.
+    let first = signed_forward_frame(
+        replica,
+        1,
+        &command(
+            "user-property",
+            &["-a", "-n", "replay.test", "-v", "1"],
+        ),
+        SECRET,
+    );
+    let text = message_text(&request(&commit, &first));
+    assert!(
+        text.contains("Property replay.test added."),
+        "the initial forwarded write was refused: {text:?}"
+    );
+    assert!(
+        property_text(&commit, "replay.test").contains("replay.test = 1"),
+        "the initial forwarded write did not reach the commit store"
+    );
+
+    // A later legitimate write advances the value and the replica counter.
+    let second = signed_forward_frame(
+        replica,
+        2,
+        &command(
+            "user-property",
+            &["-a", "-n", "replay.test", "-v", "2"],
+        ),
+        SECRET,
+    );
+    let text = message_text(&request(&commit, &second));
+    assert!(
+        text.contains("Property replay.test set."),
+        "the second forwarded write was refused: {text:?}"
+    );
+    assert!(property_text(&commit, "replay.test").contains("replay.test = 2"));
+
+    // Replaying the captured first frame must not roll the value back.
+    let text = message_text(&request(&commit, &first));
+    assert!(
+        text.contains("replay rejected"),
+        "the captured frame was not refused as a replay: {text:?}"
+    );
+    assert!(
+        property_text(&commit, "replay.test").contains("replay.test = 2"),
+        "a replayed frame changed commit state"
+    );
+
+    // Replaying the newest frame is also a duplicate, not an idempotent retry.
+    let text = message_text(&request(&commit, &second));
+    assert!(
+        text.contains("replay rejected"),
+        "a duplicate counter was not refused: {text:?}"
+    );
+    assert!(property_text(&commit, "replay.test").contains("replay.test = 2"));
+}
+
+#[test]
+fn replication_forward_counter_survives_a_commit_server_restart() {
+    let env: &[(&str, &str)] = &[("FORCECRAFT_FORWARD_USERS", "alice")];
+    let mut commit = Server::start(env, "restart-commit");
+    let replica = "restart-replica";
+
+    let first = signed_forward_frame(
+        replica,
+        7,
+        &command(
+            "user-property",
+            &["-a", "-n", "restart.test", "-v", "7"],
+        ),
+        SECRET,
+    );
+    let text = message_text(&request(&commit, &first));
+    assert!(
+        text.contains("Property restart.test added."),
+        "the pre-restart write was refused: {text:?}"
+    );
+
+    commit.restart(env);
+
+    // With no in-process memory of the counter, the persisted value must still
+    // reject the captured frame. A server that only kept it in memory would
+    // happily apply this replay.
+    let text = message_text(&request(&commit, &first));
+    assert!(
+        text.contains("replay rejected"),
+        "a counter was not persisted across restart: {text:?}"
+    );
+    assert!(
+        property_text(&commit, "restart.test").contains("restart.test = 7"),
+        "the replayed frame changed state after the restart"
+    );
+
+    // A fresh counter after the restart is accepted, so legitimate forwarding
+    // resumes rather than staying stuck.
+    let next = signed_forward_frame(
+        replica,
+        8,
+        &command(
+            "user-property",
+            &["-a", "-n", "restart.test", "-v", "8"],
+        ),
+        SECRET,
+    );
+    let text = message_text(&request(&commit, &next));
+    assert!(
+        text.contains("Property restart.test set."),
+        "forwarding did not resume after the restart: {text:?}"
+    );
+    assert!(property_text(&commit, "restart.test").contains("restart.test = 8"));
+}
+
+#[test]
+fn replication_forward_frame_outside_the_window_is_refused() {
+    let commit = Server::start(
+        &[("FORCECRAFT_FORWARD_USERS", "alice")],
+        "window-commit",
+    );
+    let inner = command(
+        "user-property",
+        &["-a", "-n", "window.test", "-v", "1"],
+    );
+    let payload: String = encode(&inner)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let timestamp = forcecraft::repl::now_unix().saturating_sub(900);
+    let mac = forcecraft::repl::compute_forward_mac(
+        SECRET,
+        "window-replica",
+        1,
+        timestamp,
+        &payload,
+    );
+    let mut frame = Message::new();
+    frame
+        .put("func", "fc-forward")
+        .put("data", payload)
+        .put("replica", "window-replica")
+        .put("seq", "1")
+        .put("ts", timestamp.to_string())
+        .put("mac", mac);
+    let text = message_text(&request(&commit, &frame));
+    assert!(
+        text.contains("window"),
+        "an out-of-window frame was not refused: {text:?}"
+    );
+    assert!(
+        !property_text(&commit, "window.test").contains("window.test"),
+        "an out-of-window frame changed commit state"
+    );
+}
+
+#[test]
+fn replication_forward_plaintext_requires_explicit_opt_in() {
+    let commit = Server::start(
+        &[
+            ("FORCECRAFT_FORWARD_USERS", "alice"),
+            ("FORCECRAFT_ALLOW_PLAIN_REPLICATION", ""),
+        ],
+        "plain-commit",
+    );
+    let frame = signed_forward_frame(
+        "plain-replica",
+        1,
+        &command(
+            "user-property",
+            &["-a", "-n", "plain.test", "-v", "1"],
+        ),
+        SECRET,
+    );
+    let text = message_text(&request(&commit, &frame));
+    assert!(
+        text.contains("forwarding requires TLS"),
+        "plaintext forwarding was not refused: {text:?}"
+    );
+    assert!(
+        !property_text(&commit, "plain.test").contains("plain.test"),
+        "a refused plaintext frame changed commit state"
+    );
 }
 
 #[test]
