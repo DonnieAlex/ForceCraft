@@ -5501,7 +5501,7 @@ mod tests {
             ("repo", &["-o", "-i", "-d"]),
             ("push", &["FORCECRAFT_EDGE"]),
             ("pull", &["FORCECRAFT_MASTER"]),
-            ("logappend", &["only the audit log is configured", "refused"]),
+            ("logappend", &["only the audit log is configured", "JSON audit record"]),
         ];
         for (topic, expected) in cases {
             let text = help_text(Some(topic));
