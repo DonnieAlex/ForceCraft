@@ -1,0 +1,17 @@
+Audio time cap refusal (#472)
+
+Fixture
+-------
+A 1 Hz, one-channel, 8-bit WAV with 700 frames describes 700 seconds of audio in
+a 700-byte data chunk. It is small enough to pass the byte cap, so the refusal
+can only come from the time limit.
+
+Observed
+--------
+decode_audio_preview returns:
+
+  The audio is 11:40 long; audio preview decodes at most 10:00 (600 seconds).
+  The file was not decoded. Open it in an external player.
+
+The check runs after the header duration is computed and before the sample loop.
+No frame is interpreted and no peak bucket is allocated for the refused file.

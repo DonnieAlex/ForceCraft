@@ -1,0 +1,19 @@
+Over-cap audio refusal (#472)
+
+Fixture
+-------
+A 65-byte temporary file is passed to the audio reader with a 64-byte cap. The
+content is not a valid WAV; the reader must refuse it on size before the parser
+sees it.
+
+Observed
+--------
+read_local_preview_with_limit(path, PreviewKind::Audio, 64) returns:
+
+  Audio preview is 65 B; the preview/diff limit is 64 B. The content was not
+  loaded.
+
+The file is not opened beyond the metadata check. The same helper is used by the
+normal 8 MiB default and by FORCECRAFT_GUI_PREVIEW_MAX_MB, so a raised or lowered
+operator cap still produces an explicit refusal instead of a partial read. The
+parser also enforces the independent 8 MiB sample-data limit documented in 1021.

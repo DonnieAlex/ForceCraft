@@ -1,0 +1,44 @@
+Bounded media preview summary (#472)
+
+Delivered
+---------
+- Uncompressed PCM WAV files preview in-app as a bounded waveform with sample
+  rate, channel count, bit depth, duration and frame count.
+- The parser accepts 8/16/24/32-bit integer PCM, one to eight channels and up to
+  384 kHz, and refuses non-PCM tags, malformed chunks and out-of-range headers.
+- Caps: the existing shared preview byte cap (default 8 MiB, 1-256 through
+  FORCECRAFT_GUI_PREVIEW_MAX_MB), plus an independent 8 MiB sample-data limit,
+  600 seconds and 8,000,000 frames. Refusals happen before sample decode.
+- Compressed audio and all video containers show the exact no-decoder and
+  no-codec-assets reason. No player, frame extraction or playback is simulated.
+- The external-player action reuses the validated OS launch path and refuses a
+  depot-only file with no local copy using the sync/mapping message.
+- Text, Markdown, image and binary routing, their caps, the Diff Summary and the
+  preview cache are unchanged.
+
+Source map
+----------
+PreviewKind::Audio, PreviewKind::Video
+AudioPreview
+is_audio_ext, is_video_ext, is_pcm_wav_ext
+audio_codec_message, video_codec_message, preview_kind_for
+decode_audio_preview, wav_pcm_sample, format_media_duration
+draw_audio_preview
+draw_preview, ensure_preview, apply_preview_bytes
+
+Tests
+-----
+Focused preview_limit_tests 9 passed; full GUI suite 405 passed. See 1026 and
+1027.
+
+Residual
+--------
+- No audio output or video decoding exists in this build. Compressed audio and
+  video remain external-open states by design, not hidden failures.
+- The waveform shows amplitude shape only; it is not a seekable transport and
+  does not report loudness, tags or cover art.
+- WAV files above the shared byte cap or the 10-minute/8-million-frame/8 MiB
+  decode limits are refused even if the operator raises the byte cap.
+- No live GUI frame was captured for this record; the supported sample and all
+  failure paths are deterministic parser and reader tests. The shared preview
+  renderer itself was live-verified in EV-010 348-357.

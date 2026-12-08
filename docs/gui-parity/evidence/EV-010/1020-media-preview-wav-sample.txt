@@ -1,0 +1,32 @@
+Deterministic PCM WAV sample (#472)
+
+Fixture
+-------
+The focused test builds a tiny RIFF/WAVE file in memory and on disk. No media
+device, sound server or external decoder is used, so the result is deterministic
+on every host.
+
+- Container: RIFF, WAVE, one fmt chunk, one data chunk.
+- Codec tag: 1 (uncompressed PCM).
+- Sample rate: 8000 Hz.
+- Channels: 1.
+- Bit depth: 16.
+- Frames: 32 (alternating +16384 and -16384 samples).
+- Payload: 64 bytes of sample data plus the 44-byte header.
+
+Observed
+--------
+decode_audio_preview("wav", &fixture) returns Ok with:
+
+- sample_rate = 8000
+- channels = 1
+- bits_per_sample = 16
+- frames = 32
+- duration = 32 / 8000 = 0.004 seconds
+- peaks length = 32, each peak = 0.5 (16384 / 32768)
+- format label = "WAV PCM · 8000 Hz · 1 channel · 16-bit"
+
+The same fixture is written to a temporary file and read through
+read_local_preview_with_limit, which returns the exact bytes, confirming the
+local path and the shared cap gate. This is the supported local sample required
+by the issue; the waveform itself is drawn from the returned peak buckets.

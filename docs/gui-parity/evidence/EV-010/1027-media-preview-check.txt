@@ -1,0 +1,35 @@
+Media preview build and suite check (#472)
+
+Check
+-----
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo check -p forcecraft-gui
+
+Finished the dev profile with no warnings and no errors. The change is confined
+to Gui/src/main.rs: no dependency, feature, build script, bundled asset or
+network call was added.
+
+Full GUI suite
+--------------
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft-gui
+
+405 passed, 0 failed, 0 ignored.
+
+Repository checks
+-----------------
+- ./scripts/check-original-prose.sh
+  Result: ok (exit 0).
+- git diff --check
+  Result: no whitespace or conflict-marker problems.
+- scripts/check-evidence-index.sh
+  Result: ok: 1028 numbered files, contiguous 1..1028, all indexed. The branch
+  is merged with the predecessor records #471 (989-998), #508 (999-1008) and
+  #517 (1009-1018) before adding 1019-1028; the range was not renumbered and no
+  placeholder record was created.
+
+Scope
+-----
+Gui/src/main.rs, docs/gui-parity/P1.md, docs/gui-parity/README.md,
+docs/gui-parity/EVIDENCE.md and the EV-010 README plus records 1019-1028. No
+dependency, codec asset, network path or other source file changed.

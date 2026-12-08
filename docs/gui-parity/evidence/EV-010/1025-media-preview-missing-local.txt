@@ -1,0 +1,30 @@
+Missing local copy and external launch (#472)
+
+Behaviour
+---------
+The media pane's "Open in external player" button calls the existing
+open_external path with the selected depot path when one exists, otherwise the
+local path. That path:
+
+1. resolves a depot file through the have listing or the current view mapping;
+2. checks that the resolved local path is a regular file;
+3. launches the OS opener with an argv vector (no shell string).
+
+Missing copy
+------------
+A depot-only selection has no have row and no local workspace copy. The action
+does not guess a path and does not launch anything. It returns false and leaves:
+
+  File is not available locally: //depot/media/clip.mp4. Sync it or check the
+  workspace mapping.
+
+The preview pane remains on screen with the reason and the button, so the user
+can sync and retry. The focused test drives App::open_external with a depot path
+and asserts that the status contains both "File is not available locally" and
+"Sync it".
+
+Failure handling
+----------------
+If the resolved file exists but the OS opener cannot start, the existing path
+reports "Could not open <path>: <error>" in the log and status. No network
+access, download or bundled player is involved.
