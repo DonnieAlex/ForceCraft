@@ -1,0 +1,15 @@
+Bounded replica forwarding: documentation update
+Issue #518
+
+docs/server-replication.md adds a "Forwarding connection bound" subsection
+under the topology and configuration material. It records:
+- the two environment variables and their defaults;
+- the 0-disables-forwarding rule and the default fallback for an unreadable
+  value;
+- where the permit is taken and returned;
+- the exact local refusal and its fail-closed consequences;
+- why the current protocol does not allow safe connection reuse and why a
+  strict cap is used instead of a pool.
+
+The document's status line already described forwarding as bounded; the new
+text makes the operational bound and the refusal path concrete.

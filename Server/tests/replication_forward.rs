@@ -11,6 +11,7 @@ use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SECRET: &str = "replica-forward-integration-secret";
@@ -960,4 +961,98 @@ fn replica_serves_sync_from_its_local_snapshot() {
         commit_opened.is_empty() || !commit_opened.contains("*locked*"),
         "sync must not change commit locks: {commit_opened:?}"
     );
+}
+
+/// One forwarded connection is held open by a stand-in commit peer until the
+/// test releases it. With a cap of one, a second client must be refused before
+/// a second connection is opened, and a command sent after the first reply must
+/// forward normally again.
+#[test]
+fn replication_forwarding_caps_concurrent_connections_and_refuses_excess() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stand-in commit");
+    let addr = listener.local_addr().unwrap().to_string();
+    let (held_tx, held_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let commit_peer = std::thread::spawn(move || {
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept forwarded connection");
+            let request = decode(&mut stream)
+                .expect("read forwarded request")
+                .expect("forwarded request frame");
+            assert_eq!(request.func(), Some("fc-forward"));
+            if index == 0 {
+                held_tx.send(()).expect("signal the held request");
+                release_rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("release the held request");
+            }
+            let mut reply = Message::new();
+            reply
+                .put("func", "client-Message")
+                .put("fmt0", "Property %name% added.")
+                .put("name", if index == 0 { "held" } else { "released" });
+            stream.write_all(&encode(&reply)).expect("write reply");
+            let mut release = Message::new();
+            release.put("func", "release");
+            stream.write_all(&encode(&release)).expect("write release");
+            stream.flush().expect("flush reply");
+        }
+    });
+
+    let replica = Server::start(
+        &[
+            ("FORCECRAFT_REPLICA", "1"),
+            ("FORCECRAFT_MASTER", &addr),
+            ("FORCECRAFT_COMMIT_SERVER", &addr),
+            ("FORCECRAFT_FORWARD_MAX_INFLIGHT", "1"),
+            ("FORCECRAFT_FORWARD_MAX_INFLIGHT_PER_USER", "1"),
+        ],
+        "cap-replica",
+    );
+
+    // First client holds the only permitted forwarded connection.
+    let mut held = replica.connect();
+    send(
+        &mut held,
+        &command("user-property", &["-a", "-n", "held", "-v", "1"]),
+    );
+    held_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the first forwarded request did not reach the commit peer");
+
+    // A second client must be refused immediately rather than opening a second
+    // connection to the commit server.
+    let refused = message_text(&request(
+        &replica,
+        &command("user-property", &["-a", "-n", "excess", "-v", "1"]),
+    ));
+    assert!(
+        refused.contains("forwarding capacity exceeded"),
+        "the over-cap request was not refused: {refused:?}"
+    );
+    assert!(
+        !refused.contains("Property excess added"),
+        "the over-cap request reached the commit peer: {refused:?}"
+    );
+
+    // Release the first request: its real reply is relayed and the slot returns.
+    release_tx.send(()).expect("release the commit peer");
+    let held_reply = message_text(&read_until_release(&mut held));
+    assert!(
+        held_reply.contains("Property held added."),
+        "the permitted forwarded command did not relay its reply: {held_reply:?}"
+    );
+
+    // A later command proves the permit was released after the reply.
+    let next = message_text(&request(
+        &replica,
+        &command("user-property", &["-a", "-n", "next", "-v", "1"]),
+    ));
+    assert!(
+        next.contains("Property released added."),
+        "forwarding did not resume after the held request finished: {next:?}"
+    );
+
+    commit_peer.join().expect("stand-in commit peer panicked");
 }

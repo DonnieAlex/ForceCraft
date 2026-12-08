@@ -1,0 +1,17 @@
+Bounded replica forwarding: limiter unit test
+Issue #518
+
+Test: replication_forward_tests::forward_inflight_limiter_bounds_total_and_per_user
+
+The test builds a limiter with total=3 and per-user=1 and checks:
+1. alice acquires the first slot.
+2. a second alice request is refused with "forwarding capacity exceeded";
+3. bob and carol fill the total;
+4. dave is refused even though he has no user slot, because the total is full;
+5. releasing alice frees both her user slot and one total slot;
+6. alice can acquire again while dave is still refused at the total;
+7. after all holders release, dave acquires normally.
+
+This covers both dimensions independently and proves that a slot is reusable
+after release. The limiter state is constructed directly in the test, so the
+result does not depend on process environment or on test order.

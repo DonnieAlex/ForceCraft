@@ -1,0 +1,30 @@
+Bounded replica forwarding: concurrency cap test
+Issue #518
+
+Test:
+replication_forwarding_caps_concurrent_connections_and_refuses_excess
+File: Server/tests/replication_forward.rs
+
+Setup
+- A stand-in commit peer listens on loopback and accepts exactly two
+  connections.
+- The replica starts with FORCECRAFT_FORWARD_MAX_INFLIGHT=1 and
+  FORCECRAFT_FORWARD_MAX_INFLIGHT_PER_USER=1 and targets that peer.
+- The stand-in reads the first forwarded frame, signals the test, then waits.
+
+Sequence
+1. Client A sends a property write and holds the only permitted connection.
+2. Client B sends a property write on a separate client connection.
+3. Client B receives the local capacity refusal and no second connection is
+   accepted by the stand-in; the refusal text is asserted and the stand-in's
+   synthesized success text must be absent.
+4. The test releases the stand-in, which sends one reply and a release.
+5. Client A receives the relayed reply, proving the first command finished.
+6. Client C sends another property write; the stand-in accepts its connection
+   and replies, proving the permit was returned after release.
+
+The test is deterministic: the first request is known to be inside
+forward_to_commit before the second client is started, because the stand-in
+signals after reading the forwarded frame. A second socket cannot be opened
+without the stand-in accepting it, so the refusal is proven at the replica
+boundary rather than inferred from timing.

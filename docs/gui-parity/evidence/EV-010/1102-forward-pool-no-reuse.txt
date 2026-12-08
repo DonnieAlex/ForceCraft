@@ -1,0 +1,21 @@
+Bounded replica forwarding: why connections are capped, not pooled
+Issue #518
+
+The current forwarding conversation is one command that ends at the reply's
+release frame. The commit server keeps connection-scoped identity,
+authentication and client state for the life of that connection. The forwarding
+frame carries the asserted user and client, but the protocol has no per-frame
+session reset or connection lease that would let one socket safely serve
+different users or commands.
+
+A reusable pool would also have to decide what to do when:
+- a reply ends mid-stream or its size/frame cap trips;
+- a read times out while the commit handler may still be running;
+- a client disconnects while its request is in flight.
+
+In each case the socket may be desynchronised and must be discarded rather than
+returned. Adding that generation/lease protocol is a larger change than this
+issue. Until it exists, a strict cap gives the required bound without sharing
+session state between users. Each forwarded command therefore keeps its own
+connection, and the number of such connections is capped per replica and per
+user.
