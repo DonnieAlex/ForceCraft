@@ -1,0 +1,24 @@
+Unsupported command-line charset values fail before any connection.
+
+$ fcc -C iso8859-1 info
+fcc: -C 'iso8859-1' is not supported: this client always uses UTF-8 (wire charset=1) and does not convert other encodings (#513). Convert the text to UTF-8 before connecting.
+exit=1
+
+$ fcc -Q cp1252 info
+fcc: -Q 'cp1252' is not supported: this client always uses UTF-8 (wire charset=1) and does not convert other encodings (#513). Convert the text to UTF-8 before connecting.
+exit=1
+
+$ fcc --charset=shift_jis info
+fcc: --charset 'shift_jis' is not supported: this client always uses UTF-8 (wire charset=1) and does not convert other encodings (#513). Convert the text to UTF-8 before connecting.
+exit=1
+
+$ fcc --command-charset latin1 info
+fcc: --command-charset 'latin1' is not supported: this client always uses UTF-8 (wire charset=1) and does not convert other encodings (#513). Convert the text to UTF-8 before connecting.
+exit=1
+
+$ fcc -C "" info
+fcc: -C needs a character-set name; UTF-8 is the only supported value (#513)
+exit=1
+
+The message names the option, the unsupported value, the fixed encoding, the
+absence of conversion and #513. The command does not run.

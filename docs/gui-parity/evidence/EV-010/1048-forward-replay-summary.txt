@@ -1,0 +1,50 @@
+Forwarded-frame replay protection: summary
+Issue #516
+
+Delivered
+---------
+- Per-replica identity and strictly increasing counter on every forwarded
+  frame, both covered by the HMAC.
+- Replica allocates and fsyncs the counter before sending; a restart resumes
+  the persisted sequence.
+- Commit server stores the highest accepted counter per identity in the
+  authoritative metadata database and advances it in one IMMEDIATE transaction
+  before the inner command runs.
+- Duplicate and stale counters are refused with no state change. Out-of-window
+  frames are still refused.
+- Rebuild and rotation behaviour documented. A fresh root gets a new identity;
+  a pinned identity is rotated or its stored row is cleared.
+- Plaintext forwarding stays refused by default and, when explicitly enabled,
+  still enforces the HMAC, counter and window. Missing secret or counter store
+  fails closed.
+- Allowlist, command subset, permission checks and the existing snapshot
+  signing path are unchanged.
+- Two-process replay, restart-persistence, out-of-window and plaintext tests
+  added; focused signature and store unit tests added.
+
+Files
+-----
+Server/src/repl.rs
+Server/src/main.rs
+Server/src/metadata.rs
+Server/tests/replication_forward.rs
+docs/server-replication.md
+docs/server-security.md
+docs/gui-parity/evidence/EV-010/1039..1048 and README.md
+
+Residual
+--------
+- A replica identity is only as trustworthy as the shared secret. Any holder of
+  the secret can create a new identity and begin a new sequence; the counter
+  protects captured frames from replay, not a compromised replica.
+- The commit server records the counter before the command runs. A crash
+  between the counter commit and the handler loses that one legitimate command;
+  the client sees no reply and must retry with a fresh counter. No replay is
+  possible.
+- Counter rows for abandoned identities are not pruned automatically. They are
+  one small row per identity and do not affect future identities.
+- A commit-server restore from an older backup can leave a replica below the
+  restored floor; the operator rotates that identity. The server cannot detect
+  a restore.
+- Forwarding remains a bounded metadata-only subset. This change does not add
+  content or multi-frame write transport.

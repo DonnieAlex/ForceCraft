@@ -1,0 +1,24 @@
+Configured charset names are checked before connecting. This covers the
+environment and the per-directory settings file through the same lookup.
+
+$ P4CHARSET=iso8859-1 fcc -p 127.0.0.1:1 info
+fcc: P4CHARSET 'iso8859-1' is not supported: this client always uses UTF-8 (wire charset=1) and does not convert other encodings (#513). Convert the text to UTF-8 before connecting.
+exit=1
+
+$ P4COMMANDCHARSET=cp1252 fcc -p 127.0.0.1:1 info
+fcc: P4COMMANDCHARSET 'cp1252' is not supported: this client always uses UTF-8 (wire charset=1) and does not convert other encodings (#513). Convert the text to UTF-8 before connecting.
+exit=1
+
+$ P4CHARSET=utf8 fcc version
+fcc 0.2.0
+exit=0
+
+A .p4config containing P4CHARSET=iso8859-1 is also refused before the port is
+contacted:
+
+$ fcc -d <dir with P4CHARSET=iso8859-1> -p 127.0.0.1:1 info
+fcc: P4CHARSET 'iso8859-1' is not supported: this client always uses UTF-8 (wire charset=1) and does not convert other encodings (#513). Convert the text to UTF-8 before connecting.
+exit=1
+
+The unit test configured_charset_is_checked_before_connecting asserts the same
+path and that no "Connection refused" text appears.

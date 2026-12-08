@@ -271,6 +271,15 @@ fn real_main(
     // Precedence: command line, environment, P4CONFIG/P4ENVIRO, defaults.
     // Both FCC* and P4* spellings are accepted; FCC wins when both are set.
     let lookup = |name: &str| config::resolve(name, &settings);
+
+    // The core negotiates one encoding and writes `charset=1`. A configured
+    // value that names a different encoding cannot be honored, so refuse it
+    // before opening a connection instead of silently treating it as UTF-8.
+    for name in ["P4CHARSET", "P4COMMANDCHARSET"] {
+        if let Some(value) = lookup(name) {
+            validate_charset_value(name, &value)?;
+        }
+    }
     let port = if opts.port_cli {
         opts.port.clone()
     } else {
@@ -676,6 +685,15 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                 "user" => opts.user = Some(option_value(argv, &mut i, "--user", inline)?),
                 "client" => opts.client = Some(option_value(argv, &mut i, "--client", inline)?),
                 "cwd" => opts.cwd = Some(option_value(argv, &mut i, "--cwd", inline)?),
+                "charset" => {
+                    let value = option_value(argv, &mut i, "--charset", inline)?;
+                    validate_charset_value("--charset", &value)?;
+                }
+                "command-charset" => {
+                    let value =
+                        option_value(argv, &mut i, "--command-charset", inline)?;
+                    validate_charset_value("--command-charset", &value)?;
+                }
                 "password" => {
                     opts.password = Some(option_value(argv, &mut i, "--password", inline)?)
                 }
@@ -746,7 +764,7 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
             let mut j = 0;
             while j < chars.len() {
                 match chars[j] {
-                    'p' | 'u' | 'c' | 'd' | 'P' | 'x' | 'b' => {
+                    'p' | 'u' | 'c' | 'd' | 'P' | 'x' | 'b' | 'C' | 'Q' => {
                         let rest: String = chars[j + 1..].iter().collect();
                         let inline = if rest.is_empty() { None } else { Some(rest) };
                         let flag = format!("-{}", chars[j]);
@@ -762,6 +780,8 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                             'P' => opts.password = Some(value),
                             'x' => opts.xargs = Some(value),
                             'b' => opts.batch_size = Some(parse_batch_size(&value, "-b")?),
+                            'C' => validate_charset_value("-C", &value)?,
+                            'Q' => validate_charset_value("-Q", &value)?,
                             _ => unreachable!(),
                         }
                         break;
@@ -855,6 +875,42 @@ fn parse_batch_size(value: &str, flag: &str) -> Result<usize, String> {
 
 fn unknown_global_option(arg: &str) -> String {
     format!("unknown global option '{arg}' (put command options after the command)")
+}
+
+/// True for the UTF-8 spellings the fixed-encoding core can honor. The wire
+/// negotiation carries a single marker, so a name is either UTF-8 or it is
+/// outside what this client can do.
+fn charset_is_utf8(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "utf8" | "utf-8"
+    )
+}
+
+/// Refuse a charset setting that would require conversion. The same sentence
+/// serves `-C`, `-Q`, `P4CHARSET` and `P4COMMANDCHARSET` so the failure is
+/// testable and never varies by entry point.
+fn unsupported_charset(source: &str, value: &str) -> String {
+    format!(
+        "{source} '{value}' is not supported: this client always uses UTF-8 \
+         (wire charset=1) and does not convert other encodings (#513). Convert \
+         the text to UTF-8 before connecting."
+    )
+}
+
+/// Accept UTF-8 aliases and reject everything else without a fallback.
+fn validate_charset_value(source: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!(
+            "{source} needs a character-set name; UTF-8 is the only supported \
+             value (#513)"
+        ));
+    }
+    if charset_is_utf8(value) {
+        Ok(())
+    } else {
+        Err(unsupported_charset(source, value.trim()))
+    }
 }
 
 /// Parsed `fcc move`/`fcc rename` arguments.
@@ -2260,6 +2316,14 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
+        "  -C, --charset NAME    only UTF-8; other encodings are refused (#513)"
+    );
+    let _ = writeln!(
+        text,
+        "  -Q, --command-charset NAME  same UTF-8-only rule for command text (#513)"
+    );
+    let _ = writeln!(
+        text,
         "      --insecure        accept any TLS certificate (testing only)"
     );
     let _ = writeln!(
@@ -2401,6 +2465,10 @@ fn help_text(topic: Option<&str>) -> String {
     let _ = writeln!(
         text,
         "             P4PASSWD|FCCPASSWD, P4TICKETS|FCCTICKETS, P4CONFIG|FCCCONFIG,"
+    );
+    let _ = writeln!(
+        text,
+        "             P4CHARSET|FCCCHARSET (UTF-8 only; other values are refused),"
     );
     let _ = writeln!(
         text,
@@ -2831,6 +2899,69 @@ mod tests {
     }
 
     #[test]
+    fn charset_options_accept_utf8_and_refuse_conversion() {
+        for args in [
+            &["-C", "utf8", "info"][..],
+            &["-CUTF-8", "info"][..],
+            &["--charset=utf-8", "info"][..],
+            &["-Q", "UTF8", "info"][..],
+            &["--command-charset", "utf-8", "info"][..],
+        ] {
+            parse_args(&strings(args)).unwrap_or_else(|error| {
+                panic!("{args:?} should be accepted as UTF-8: {error}")
+            });
+        }
+
+        for (args, flag) in [
+            (&["-C", "iso8859-1", "info"][..], "-C"),
+            (&["-Q", "cp1252", "info"][..], "-Q"),
+            (&["--charset=shift_jis", "info"][..], "--charset"),
+            (&["--command-charset", "latin1", "info"][..], "--command-charset"),
+        ] {
+            let error = parse_args(&strings(args)).unwrap_err();
+            assert!(error.contains(flag), "{args:?}: {error}");
+            assert!(error.contains("is not supported"), "{args:?}: {error}");
+            assert!(error.contains("always uses UTF-8"), "{args:?}: {error}");
+            assert!(error.contains("wire charset=1"), "{args:?}: {error}");
+            assert!(error.contains("#513"), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn configured_charset_is_checked_before_connecting() {
+        let dir = unique_dir("charset-config");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".p4config"),
+            "P4CHARSET=iso8859-1\n",
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&[
+                "-d",
+                dir.to_str().expect("utf-8 test path"),
+                "-p",
+                "127.0.0.1:1",
+                "info",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("P4CHARSET 'iso8859-1'"), "{text}");
+        assert!(text.contains("#513"), "{text}");
+        assert!(
+            !text.contains("Connection refused"),
+            "the refusal must happen before a connection attempt: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_option_values_name_the_option() {
         for (args, flag) in [
             (&["-p"][..], "-p"),
@@ -2838,8 +2969,12 @@ mod tests {
             (&["-c"][..], "-c"),
             (&["-d"][..], "-d"),
             (&["-P"][..], "-P"),
+            (&["-C"][..], "-C"),
+            (&["-Q"][..], "-Q"),
             (&["--port"][..], "--port"),
             (&["--user"][..], "--user"),
+            (&["--charset"][..], "--charset"),
+            (&["--command-charset"][..], "--command-charset"),
             (&["--ca-file"][..], "--ca-file"),
             (&["--proxy"][..], "--proxy"),
             (&["--ticket-store"][..], "--ticket-store"),
