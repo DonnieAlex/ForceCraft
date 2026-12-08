@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 858 numbered records, contiguous 1–858, and every
+Index status (2026-12-08): 868 numbered records, contiguous 1–868, and every
 record stays named below. The earlier 1–597 records are unchanged. Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
@@ -15,7 +15,8 @@ the lazy small-body record 778; issue #459 adds the launch-path records
 the streaming read-memory records 809–818; issue #455 adds the global-shelf
 records 819–828; issue #454 adds the first-write records 829–838; issue #457
 adds the Get Revision records 839–848; issue #465 adds the optional-column
-records 849–858. Issue #164
+records 849–858; issue #463 adds the lock enforcement and admin recovery
+records 859–868. Issue #164
 added the stream workspace and CLI/GUI stream parity records 598–607; issue
 #210 added the server strict-WAL SIGKILL/counter records 608–609; issue #162
 added the stream populate/import records 610–614; issue #303 added the
@@ -2412,3 +2413,30 @@ Residual: Submitted Jobs/Stream reads cover the 200 newest rows; older rows
 keep `—`. Shelf file counts appear only when the process learned the files;
 an older shelf shows `yes` instead of a guessed count. Only Linux X11 was
 exercised, and the server/wire replies were not changed.
+## Lock enforcement and administrative recovery (issue #463, 2026-12-08)
+
+Server-only change. `+l` is now checked on the source and destination of a
+move, and on the destination of integrate/copy using the destination type. An
+explicit `unlock -f -r <reason>` lets a super user recover a lock record only
+when it meets the documented orphan criterion (no client, or a client absent
+from the active map), and writes a `lock-recovery` JSON audit line naming the
+acting admin and the previous owner/client.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`859-lock-enforcement-design.txt`](859-lock-enforcement-design.txt) | #463 | Lock representation, move/integrate rules, target-type choice, supported orphan criterion, admin command, audit fields and unchanged normal-unlock behavior. |
+| [`860-move-lock-conflict-tests.txt`](860-move-lock-conflict-tests.txt) | #463 | Source and destination move conflicts refused with `alice@ws1`; two isolated tests pass and the opens stay unchanged. |
+| [`861-move-lock-holder-test.txt`](861-move-lock-holder-test.txt) | #463 | The lock holder's own move succeeds and produces ws1 move/delete plus move/add records. |
+| [`862-integrate-lock-conflict-test.txt`](862-integrate-lock-conflict-test.txt) | #463 | Integrate into another client's locked target is refused with the owner; no open or resolve is written. |
+| [`863-integrate-target-type-and-holder-tests.txt`](863-integrate-target-type-and-holder-tests.txt) | #463 | An existing `binary+l` target opens locked even when the source is plain text; the holder may copy its own file; merge follows the same target-type rule. |
+| [`864-lock-restart-persistence-test.txt`](864-lock-restart-persistence-test.txt) | #463 | A `+l` open persists through `metadata::load`; ws2 still gets the owner-attributed move refusal after restart. |
+| [`865-admin-lock-recovery-audit-test.txt`](865-admin-lock-recovery-audit-test.txt) | #463 | Orphaned open is removed, recovery names `unknown@orphan-ws`, and the JSON audit carries admin, previous owner/client, depot, reason and result. |
+| [`866-recovery-authorization-and-live-lock-tests.txt`](866-recovery-authorization-and-live-lock-tests.txt) | #463 | Non-admin `-f -r` is denied and leaves the orphan; an admin cannot recover a lock owned by a live client. |
+| [`867-normal-unlock-semantics-tests.txt`](867-normal-unlock-semantics-tests.txt) | #463 | Plain unlock and `unlock -f` without a reason still clear only the caller's own flag. |
+| [`868-lock-enforcement-checks.txt`](868-lock-enforcement-checks.txt) | #463 | Targeted lock suite, full server binary suite, `cargo check`, original-prose check, `git diff --check` and the expected 849–858 evidence-index gap. |
+
+Residual: the recovery action has no GUI surface and is a server/CLI form only;
+the orphan criterion recognises a missing client record, not a stale connection;
+an orphaned open's resolves and have rows are left untouched; the audit record
+uses the configured local JSON path and shipping queue, so an unconfigured
+server writes no audit line.

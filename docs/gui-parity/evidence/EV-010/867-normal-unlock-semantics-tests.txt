@@ -1,0 +1,25 @@
+Normal unlock semantics are unchanged
+Task: #463
+
+Plain unlock
+------------
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::normal_unlock
+running 1 test
+test lock_enforcement_tests::normal_unlock_only_changes_the_callers_own_lock ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+
+ws1 owns the locked //depot/a.bin open and runs `unlock //depot/a.bin`. The
+server emits "//depot/a.bin - unlocking" and clears only ws1's `locked` flag.
+
+Reference force flag without a recovery reason
+----------------------------------------------
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::unlock_force_flag
+running 1 test
+test lock_enforcement_tests::unlock_force_flag_without_a_reason_keeps_normal_unlock_semantics ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+
+`unlock -f //depot/a.bin` also takes the ordinary path: it emits the same
+unlocking line and clears the caller's own flag. Only the explicit `-f -r`
+pair enters administrative recovery, so existing `unlock -f` use is not
+reinterpreted. Ownership is never transferred to another client by normal
+unlock.

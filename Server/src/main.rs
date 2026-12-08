@@ -1241,15 +1241,8 @@ fn audit_record(
         !result.is_empty(),
         "audit records must carry an explicit result"
     );
-    let path = std::env::var("FORCECRAFT_AUDIT_LOG")
-        .ok()
-        .filter(|value| !value.is_empty());
-    let shipper = auditship::shipper();
-    if path.is_none() && shipper.is_none() {
-        return;
-    }
     let args: String = args.chars().take(4096).collect();
-    let value = serde_json::json!({
+    audit_value(serde_json::json!({
         "time": unix_now(),
         "user": user.chars().take(256).collect::<String>(),
         "client": client.chars().take(256).collect::<String>(),
@@ -1257,7 +1250,19 @@ fn audit_record(
         "ip": peer.map(|addr| addr.ip().to_string()).unwrap_or_default(),
         "args": args,
         "result": result,
-    });
+    }));
+}
+
+/// Write one already-built audit record through the local file and, when
+/// configured, the shipping queue.
+fn audit_value(value: serde_json::Value) {
+    let path = std::env::var("FORCECRAFT_AUDIT_LOG")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let shipper = auditship::shipper();
+    if path.is_none() && shipper.is_none() {
+        return;
+    }
     let line = match path.as_deref() {
         Some(path) => append_audit_value(path, &value),
         None => {
@@ -1270,6 +1275,38 @@ fn audit_record(
     if let (Some(shipper), Some(line)) = (shipper, line) {
         shipper.enqueue(&line);
     }
+}
+
+/// Maximum length of the reason required for an administrative lock recovery.
+/// A bounded free-text field keeps the audit record small and forces the
+/// operator to state why the lock is being taken over.
+const LOCK_RECOVERY_REASON_MAX: usize = 512;
+
+/// Record a successful administrative lock recovery. The generic request line
+/// names the acting user and client; this record adds the previous owner,
+/// previous client, depot path and the operator-supplied reason.
+fn audit_lock_recovery(
+    user: &str,
+    client: &str,
+    peer: Option<std::net::SocketAddr>,
+    depot: &str,
+    previous_user: &str,
+    previous_client: &str,
+    reason: &str,
+) {
+    audit_value(serde_json::json!({
+        "time": unix_now(),
+        "user": user.chars().take(256).collect::<String>(),
+        "client": client.chars().take(256).collect::<String>(),
+        "func": "lock-recovery",
+        "ip": peer.map(|addr| addr.ip().to_string()).unwrap_or_default(),
+        "args": "",
+        "result": AUDIT_STATE_CHANGED,
+        "depot": depot,
+        "previousUser": previous_user,
+        "previousClient": previous_client,
+        "reason": reason.chars().take(LOCK_RECOVERY_REASON_MAX).collect::<String>(),
+    }));
 }
 
 /// Warn once when chaining is requested without a local file to chain.
@@ -10836,6 +10873,33 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
+                // A move also touches the source: it records a move/delete for
+                // that path. Refuse before changing either open when another
+                // client holds the source's exclusive lock.
+                let source_conflict = {
+                    let st = state.write_ok();
+                    exclusive_open_conflict(&st, &client, &from_depot)
+                };
+                if let Some((owner, other_client)) = source_conflict {
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile% - can't move exclusive file already opened",
+                        &[("depotFile", &from_depot)],
+                    )?;
+                    send_message_line(
+                        &mut stream,
+                        "805379478",
+                        "... %depotFile% - also opened by %user%@%client%",
+                        &[
+                            ("depotFile", &from_depot),
+                            ("user", &owner),
+                            ("client", &other_client),
+                        ],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 send_message_line(
                     &mut stream,
                     "335550951",
@@ -11612,10 +11676,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue 'session;
                     }
-                    st.files
+                    let source_type = st
+                        .files
                         .get(&from_depot)
                         .map(|rec| rec.head_type.clone())
-                        .unwrap_or_else(|| "text".to_string())
+                        .unwrap_or_else(|| "text".to_string());
+                    st.files
+                        .get(&to_depot)
+                        .map(|rec| rec.head_type.clone())
+                        .filter(|kind| !kind.is_empty())
+                        .unwrap_or(source_type)
                 };
                 let merge_exclusive = filetype_is_exclusive(&merge_type);
                 let open_conflict = {
@@ -12405,13 +12475,140 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "user-lock" | "user-unlock" => {
                 let lock = msg.func() == Some("user-lock");
-                let args: Vec<String> = msg
+                let raw: Vec<String> = msg
                     .args()
                     .iter()
                     .map(|a| String::from_utf8_lossy(a).into_owned())
-                    .filter(|a| !a.starts_with('-'))
                     .collect();
-                for arg in args {
+                let recovery = !lock
+                    && raw.iter().any(|a| a == "-f")
+                    && raw.iter().any(|a| a == "-r");
+                let reason = text_flag_value(&raw, "-r")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let mut paths = Vec::new();
+                let mut skip_next = false;
+                for arg in &raw {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if recovery && arg == "-r" {
+                        skip_next = true;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        continue;
+                    }
+                    paths.push(arg.clone());
+                }
+                if recovery {
+                    // Administrative takeover is deliberately narrow: it needs
+                    // super access, an explicit force flag, a bounded reason and
+                    // a record that meets the documented orphan criterion.
+                    let super_user = {
+                        let st = state.read_ok();
+                        is_super_user(&st, &user)
+                    };
+                    if !super_user {
+                        send_message_line(
+                            &mut stream,
+                            "805705769",
+                            "You don't have permission for this operation.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                    if reason.is_empty() || reason.chars().count() > LOCK_RECOVERY_REASON_MAX {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "Lock recovery needs a reason of 1 to 512 characters after -r.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                    if paths.is_empty() {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "No file(s) specified for lock recovery.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                    let mut targets = Vec::new();
+                    let mut failure = None;
+                    {
+                        // Recovery may run against a store-backed deferred file
+                        // map; prime each target so an empty open `file_type`
+                        // still resolves its `+l` head type.
+                        let mut st = state.write_ok();
+                        for arg in &paths {
+                            let depot = depot_for(&cwd, arg);
+                            ensure_history_for_write(&mut st, root, &depot);
+                        }
+                    }
+                    {
+                        let st = state.read_ok();
+                        for arg in &paths {
+                            let depot = depot_for(&cwd, arg);
+                            match orphaned_lock_record(&st, &depot) {
+                                Ok((local, previous_user, previous_client)) => {
+                                    targets.push((depot, local, previous_user, previous_client));
+                                }
+                                Err(message) => {
+                                    failure = Some((depot, message));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((depot, message)) = failure {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "%depotFile% - %reason%",
+                            &[("depotFile", &depot), ("reason", &message)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                    {
+                        let mut st = state.write_ok();
+                        for (_, local, _, _) in &targets {
+                            st.opened.remove(local);
+                        }
+                    }
+                    for (depot, _, previous_user, previous_client) in targets {
+                        audit_lock_recovery(
+                            &user,
+                            &client,
+                            peer,
+                            &depot,
+                            &previous_user,
+                            &previous_client,
+                            &reason,
+                        );
+                        send_message_line(
+                            &mut stream,
+                            "285219096",
+                            "%depotFile% - lock recovered from %user%@%client%",
+                            &[
+                                ("depotFile", &depot),
+                                ("user", &previous_user),
+                                ("client", &previous_client),
+                            ],
+                        )?;
+                    }
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
+                for arg in paths {
                     let local = local_for(&cwd, &arg);
                     let depot = depot_for(&cwd, &arg);
                     if lock {
@@ -12580,7 +12777,20 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         } else {
                             "branch"
                         };
-                        let exclusive = filetype_is_exclusive(&source.head_type);
+                        // The target's type decides whether this open is
+                        // exclusive. A new target inherits the source type;
+                        // an existing target keeps its own type even when the
+                        // source is `+l`.
+                        let target_type = {
+                            let st = state.read_ok();
+                            st.files
+                                .get(&to_depot)
+                                .map(|rec| rec.head_type.clone())
+                                .filter(|kind| !kind.is_empty())
+                        };
+                        let effective_type =
+                            target_type.unwrap_or_else(|| source.head_type.clone());
+                        let exclusive = filetype_is_exclusive(&effective_type);
                         let open_conflict = {
                             let st = state.write_ok();
                             exclusive_open_conflict(&st, &client, &to_depot)
@@ -12704,7 +12914,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     change: 0,
                                     locked: exclusive,
                                     client: client.clone(),
-                                    file_type: source.head_type.clone(),
+                                    file_type: effective_type.clone(),
                                 },
                             );
                         }
@@ -23765,6 +23975,21 @@ fn client_owner_name(st: &State, client: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Owner attribution for a lock record, including an unloaded client whose
+/// archived spec still names an owner. Falls back to `unknown` so a message
+/// never renders an empty `@client` pair.
+fn lock_owner_name(st: &State, client: &str) -> String {
+    let owner = client_owner_name(st, client);
+    if !owner.is_empty() {
+        return owner;
+    }
+    st.archived_clients
+        .get(client)
+        .map(|entry| entry.owner.clone())
+        .filter(|owner| !owner.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 /// Return the owner/client of another exclusive open for this depot path.
 fn exclusive_open_conflict(st: &State, client: &str, depot: &str) -> Option<(String, String)> {
     for entry in st
@@ -23772,19 +23997,73 @@ fn exclusive_open_conflict(st: &State, client: &str, depot: &str) -> Option<(Str
         .values()
         .filter(|entry| entry.depot_file == depot && entry.client != client)
     {
-        let kind = if entry.file_type.is_empty() {
-            st.files
-                .get(depot)
-                .map(|rec| rec.head_type.clone())
-                .unwrap_or_default()
-        } else {
-            entry.file_type.clone()
-        };
-        if entry.locked || filetype_is_exclusive(&kind) {
-            return Some((client_owner_name(st, &entry.client), entry.client.clone()));
+        if opened_record_holds_lock(st, entry) {
+            return Some((lock_owner_name(st, &entry.client), entry.client.clone()));
         }
     }
     None
+}
+
+/// Whether an open record currently owns an exclusive lock. A `+l` open owns
+/// the lock by its file type even if an explicit unlock cleared the flag;
+/// `entry.locked` covers explicit locks on non-exclusive files.
+fn opened_record_holds_lock(st: &State, entry: &OpenedFile) -> bool {
+    if entry.locked {
+        return true;
+    }
+    let kind = if entry.file_type.is_empty() {
+        st.files
+            .get(&entry.depot_file)
+            .map(|rec| rec.head_type.clone())
+            .unwrap_or_default()
+    } else {
+        entry.file_type.clone()
+    };
+    filetype_is_exclusive(&kind)
+}
+
+/// Supported orphan criterion for administrative lock recovery.
+///
+/// A lock record is orphaned only when the record itself names no client or
+/// names a client that is absent from the server's client map (for example a
+/// legacy snapshot, or a workspace record imported without its client). An
+/// owner workspace being offline, idle or unreachable is deliberately not a
+/// criterion: connectivity is not persisted in the lock record.
+fn lock_record_is_orphaned(st: &State, entry: &OpenedFile) -> bool {
+    entry.client.is_empty() || !st.clients.contains_key(&entry.client)
+}
+
+/// Validate the single exclusive lock record for `depot` and return the open
+/// key plus the previous owner/client for the audit record.
+///
+/// A live lock, an absent lock or a corrupt set of several lock records is
+/// refused. Validation does not mutate state, so a multi-path recovery can
+/// validate every target before removing any record.
+fn orphaned_lock_record(st: &State, depot: &str) -> Result<(String, String, String), String> {
+    let candidates: Vec<(String, OpenedFile)> = st
+        .opened
+        .iter()
+        .filter(|(_, entry)| entry.depot_file == depot && opened_record_holds_lock(st, entry))
+        .map(|(local, entry)| (local.clone(), entry.clone()))
+        .collect();
+    match candidates.as_slice() {
+        [] => Err("no exclusive lock is recorded for this path".to_string()),
+        [(local, entry)] => {
+            if !lock_record_is_orphaned(st, entry) {
+                return Err(format!(
+                    "the lock is still owned by {}@{}; only an orphaned lock can be recovered",
+                    lock_owner_name(st, &entry.client),
+                    entry.client
+                ));
+            }
+            Ok((
+                local.clone(),
+                lock_owner_name(st, &entry.client),
+                entry.client.clone(),
+            ))
+        }
+        _ => Err("more than one active lock record exists for this path".to_string()),
+    }
 }
 
 fn send_opened(
@@ -25256,6 +25535,631 @@ mod type_lock_tests {
         let conflict = exclusive_open_conflict(&st, "w2", "//depot/a.bin");
         assert_eq!(conflict, Some(("u1".to_string(), "w1".to_string())));
         assert_eq!(exclusive_open_conflict(&st, "w1", "//depot/a.bin"), None);
+    }
+}
+
+#[cfg(test)]
+mod lock_enforcement_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-locks-{tag}-{}-{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn client_spec(client: &str, owner: &str, root: &str) -> String {
+        format!(
+            "Client:\t{client}\n\nOwner:\t{owner}\n\nRoot:\t{root}\n\nView:\n\t//depot/... //{client}/...\n"
+        )
+    }
+
+    fn file_record(kind: &str, content: &str) -> FileRecord {
+        let digest = md5_hex(content.as_bytes());
+        FileRecord {
+            head_rev: 1,
+            head_action: "add".to_string(),
+            head_type: kind.to_string(),
+            head_time: 1,
+            head_change: 1,
+            head_mod_time: 1,
+            client_file: String::new(),
+            content: content.as_bytes().to_vec(),
+            content_id: String::new(),
+            content_size: content.len() as u64,
+            content_digest: digest.clone(),
+            revisions: vec![Revision {
+                rev: 1,
+                action: "add".to_string(),
+                change: 1,
+                time: 1,
+                content: content.as_bytes().to_vec(),
+                content_id: String::new(),
+                content_size: content.len() as u64,
+                content_digest: digest,
+            }],
+            history_lazy: false,
+        }
+    }
+
+    fn opened_record(
+        depot: &str,
+        client: &str,
+        local: &str,
+        locked: bool,
+        kind: &str,
+    ) -> OpenedFile {
+        OpenedFile {
+            depot_file: depot.to_string(),
+            action: "edit".to_string(),
+            local_file: local.to_string(),
+            change: 0,
+            locked,
+            client: client.to_string(),
+            file_type: kind.to_string(),
+        }
+    }
+
+    fn message(func: &str, user: &str, client: &str, cwd: &str) -> Message {
+        let mut message = Message::new();
+        message
+            .put("func", func)
+            .put("user", user)
+            .put("client", client)
+            .put("cwd", cwd);
+        message
+    }
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Drive one connection through `handle_client`. The audit tests install a
+    /// process-wide log and environment, so hold their lock for the run.
+    fn run(root: &str, state: &Arc<RwLock<State>>, messages: &[Message]) -> Vec<Message> {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) =
+            spawn_persist_writer(root.to_string(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream,
+            None,
+            None,
+            root,
+            state,
+            &monitors,
+            1,
+            &persist,
+            false,
+            None,
+            &admission,
+        )
+        .unwrap();
+        drop(persist);
+        let bytes = output.lock().unwrap().clone();
+        let mut reader = Cursor::new(bytes);
+        let mut frames = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            frames.push(message);
+        }
+        frames
+    }
+
+    fn frame_text(frames: &[Message]) -> String {
+        let mut out = Vec::new();
+        for message in frames {
+            if let Some(fmt) = message.get_str("fmt0") {
+                let mut rendered = fmt.to_string();
+                for (key, value) in &message.fields {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(key);
+                    let value = String::from_utf8_lossy(value);
+                    rendered = rendered.replace(&format!("%{key}%"), &value);
+                }
+                out.push(rendered);
+            } else {
+                out.extend(
+                    message
+                        .fields
+                        .iter()
+                        .map(|(_, value)| String::from_utf8_lossy(value).into_owned()),
+                );
+            }
+        }
+        out.join("\n")
+    }
+
+    fn saw(frames: &[Message], needle: &str) -> bool {
+        frame_text(frames).contains(needle)
+    }
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        root_s: String,
+        ws1: String,
+        ws2: String,
+        state: Arc<RwLock<State>>,
+    }
+
+    fn fixture(tag: &str, seed: impl FnOnce(&mut State, &str, &str)) -> Fixture {
+        let root = scratch(tag);
+        let root_s = root.to_string_lossy().into_owned();
+        let ws1 = root.join("ws1");
+        let ws2 = root.join("ws2");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+        let ws1_s = ws1.to_string_lossy().into_owned();
+        let ws2_s = ws2.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state
+            .clients
+            .insert("ws1".to_string(), client_spec("ws1", "alice", &ws1_s));
+        state
+            .clients
+            .insert("ws2".to_string(), client_spec("ws2", "bob", &ws2_s));
+        state
+            .files
+            .insert("//depot/a.bin".to_string(), file_record("binary+l", "one"));
+        state
+            .files
+            .insert("//depot/src.txt".to_string(), file_record("text", "one"));
+        state.files.insert(
+            "//depot/dst.bin".to_string(),
+            file_record("binary+l", "one"),
+        );
+        seed(&mut state, &ws1_s, &ws2_s);
+        Fixture {
+            root,
+            root_s,
+            ws1: ws1_s,
+            ws2: ws2_s,
+            state: Arc::new(RwLock::new(state)),
+        }
+    }
+
+    #[test]
+    fn move_refuses_a_source_locked_by_another_client() {
+        let fixture = fixture("move-source", |state, ws1, _| {
+            state.opened.insert(
+                format!("{ws1}/a.bin"),
+                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
+            );
+        });
+        let mut move_request = message("user-move", "bob", "ws2", &fixture.ws2);
+        move_request
+            .put("", "//depot/a.bin")
+            .put("", "//depot/renamed.bin");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[move_request]);
+
+        assert!(saw(&frames, "can't move exclusive file already opened"));
+        assert!(saw(&frames, "alice@ws1"));
+        let st = fixture.state.read_ok();
+        assert_eq!(st.opened.len(), 1, "the refused move must not mutate opens");
+        assert!(st.opened.values().all(|entry| entry.client == "ws1"));
+        assert_eq!(
+            st.opened.values().next().unwrap().action,
+            "edit",
+            "the source open must keep its action"
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn move_refuses_a_destination_locked_by_another_client() {
+        let fixture = fixture("move-target", |state, ws1, _| {
+            state.files.insert(
+                "//depot/locked.bin".to_string(),
+                file_record("binary+l", "one"),
+            );
+            state.opened.insert(
+                format!("{ws1}/locked.bin"),
+                opened_record(
+                    "//depot/locked.bin",
+                    "ws1",
+                    &format!("{ws1}/locked.bin"),
+                    true,
+                    "binary+l",
+                ),
+            );
+        });
+        let mut move_request = message("user-move", "bob", "ws2", &fixture.ws2);
+        move_request
+            .put("", "//depot/src.txt")
+            .put("", "//depot/locked.bin");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[move_request]);
+
+        assert!(saw(&frames, "can't move exclusive file already opened"));
+        assert!(saw(&frames, "alice@ws1"));
+        let st = fixture.state.read_ok();
+        assert!(st
+            .opened
+            .values()
+            .all(|entry| entry.client == "ws1" && entry.depot_file == "//depot/locked.bin"));
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn move_allows_the_lock_holder() {
+        let fixture = fixture("move-holder", |state, ws1, _| {
+            state.opened.insert(
+                format!("{ws1}/a.bin"),
+                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
+            );
+        });
+        let mut move_request = message("user-move", "alice", "ws1", &fixture.ws1);
+        move_request
+            .put("", "//depot/a.bin")
+            .put("", "//depot/renamed.bin");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[move_request]);
+
+        assert!(!saw(&frames, "can't move exclusive"));
+        let st = fixture.state.read_ok();
+        assert!(st
+            .opened
+            .values()
+            .any(|entry| entry.action == "move/delete" && entry.client == "ws1"));
+        assert!(st
+            .opened
+            .values()
+            .any(|entry| entry.action == "move/add" && entry.client == "ws1"));
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn integrate_refuses_a_target_locked_by_another_client() {
+        let fixture = fixture("integrate-target", |state, ws1, _| {
+            state.opened.insert(
+                format!("{ws1}/dst.bin"),
+                opened_record(
+                    "//depot/dst.bin",
+                    "ws1",
+                    &format!("{ws1}/dst.bin"),
+                    true,
+                    "binary+l",
+                ),
+            );
+        });
+        let mut integrate = message("user-integrate", "bob", "ws2", &fixture.ws2);
+        integrate.put("", "//depot/src.txt").put("", "//depot/dst.bin");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[integrate]);
+
+        assert!(saw(&frames, "can't integrate exclusive file already opened"));
+        assert!(saw(&frames, "alice@ws1"));
+        let st = fixture.state.read_ok();
+        assert!(st
+            .opened
+            .values()
+            .all(|entry| entry.client == "ws1" && entry.depot_file == "//depot/dst.bin"));
+        assert!(st.resolves.is_empty());
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn integrate_uses_the_target_type_for_its_exclusive_open() {
+        let fixture = fixture("integrate-type", |_, _, _| {});
+        let mut integrate = message("user-integrate", "bob", "ws2", &fixture.ws2);
+        integrate.put("", "//depot/src.txt").put("", "//depot/dst.bin");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[integrate]);
+
+        assert!(!saw(&frames, "can't integrate exclusive"));
+        let st = fixture.state.read_ok();
+        let opened = st
+            .opened
+            .values()
+            .find(|entry| entry.depot_file == "//depot/dst.bin")
+            .expect("the integrate opens the target");
+        assert_eq!(opened.client, "ws2");
+        assert!(opened.locked, "an existing +l target must open as locked");
+        assert_eq!(opened.file_type, "binary+l");
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn integrate_allows_the_lock_holder_to_copy_from_its_file() {
+        let fixture = fixture("integrate-holder", |state, ws1, _| {
+            state.opened.insert(
+                format!("{ws1}/a.bin"),
+                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
+            );
+        });
+        let mut integrate = message("user-integrate", "alice", "ws1", &fixture.ws1);
+        integrate.put("", "//depot/a.bin").put("", "//depot/copy.bin");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[integrate]);
+
+        assert!(!saw(&frames, "can't integrate exclusive"));
+        let st = fixture.state.read_ok();
+        assert!(st
+            .opened
+            .values()
+            .any(|entry| entry.depot_file == "//depot/copy.bin" && entry.client == "ws1"));
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn merge_uses_the_target_type_for_its_exclusive_open() {
+        let fixture = fixture("merge-type", |_, _, _| {});
+        let mut merge = message("user-merge", "bob", "ws2", &fixture.ws2);
+        merge.put("", "//depot/src.txt").put("", "//depot/dst.bin");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[merge]);
+
+        assert!(!saw(&frames, "can't merge exclusive"));
+        let st = fixture.state.read_ok();
+        let opened = st
+            .opened
+            .values()
+            .find(|entry| entry.depot_file == "//depot/dst.bin")
+            .expect("the merge opens the target");
+        assert_eq!(opened.client, "ws2");
+        assert!(opened.locked, "an existing +l target must open as locked");
+        assert_eq!(opened.file_type, "binary+l");
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn exclusive_lock_survives_restart_and_still_blocks_another_client() {
+        let fixture = fixture("restart", |_, _, _| {});
+        let mut edit = message("user-edit", "alice", "ws1", &fixture.ws1);
+        edit.put("", "//depot/a.bin");
+        let frames = run(&fixture.root_s, &fixture.state, &[edit]);
+        assert!(!saw(&frames, "can't edit exclusive"), "the first client opens");
+        {
+            let st = fixture.state.read_ok();
+            let opened = st
+                .opened
+                .values()
+                .find(|entry| entry.depot_file == "//depot/a.bin")
+                .expect("the first client owns the open");
+            assert!(opened.locked);
+            assert!(opened_record_holds_lock(&st, opened));
+        }
+
+        let loaded = metadata::load(&fixture.root_s).expect("the lock is persisted");
+        let restarted = Arc::new(RwLock::new(loaded));
+        let mut move_request = message("user-move", "bob", "ws2", &fixture.ws2);
+        move_request
+            .put("", "//depot/a.bin")
+            .put("", "//depot/renamed.bin");
+        let frames = run(&fixture.root_s, &restarted, &[move_request]);
+        assert!(saw(&frames, "can't move exclusive file already opened"));
+        assert!(saw(&frames, "alice@ws1"));
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn normal_unlock_only_changes_the_callers_own_lock() {
+        let fixture = fixture("unlock", |state, ws1, _| {
+            state.opened.insert(
+                format!("{ws1}/a.bin"),
+                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
+            );
+        });
+        let mut unlock = message("user-unlock", "alice", "ws1", &fixture.ws1);
+        unlock.put("", "//depot/a.bin");
+        let frames = run(&fixture.root_s, &fixture.state, &[unlock]);
+
+        assert!(saw(&frames, "//depot/a.bin - unlocking"));
+        let st = fixture.state.read_ok();
+        let opened = st
+            .opened
+            .values()
+            .find(|entry| entry.depot_file == "//depot/a.bin")
+            .unwrap();
+        assert!(!opened.locked);
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn unlock_force_flag_without_a_reason_keeps_normal_unlock_semantics() {
+        let fixture = fixture("unlock-force", |state, ws1, _| {
+            state.opened.insert(
+                format!("{ws1}/a.bin"),
+                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
+            );
+        });
+        let mut unlock = message("user-unlock", "alice", "ws1", &fixture.ws1);
+        unlock.put("", "-f").put("", "//depot/a.bin");
+        let frames = run(&fixture.root_s, &fixture.state, &[unlock]);
+
+        assert!(saw(&frames, "//depot/a.bin - unlocking"));
+        let st = fixture.state.read_ok();
+        let opened = st
+            .opened
+            .values()
+            .find(|entry| entry.depot_file == "//depot/a.bin")
+            .unwrap();
+        assert!(!opened.locked);
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    fn super_protects() -> String {
+        "super user admin * //...\nwrite user bob * //...\n".to_string()
+    }
+
+    struct AuditGuard {
+        previous: Option<String>,
+        log: std::path::PathBuf,
+    }
+
+    impl AuditGuard {
+        fn install(tag: &str) -> Self {
+            let log = std::env::temp_dir().join(format!(
+                "forcecraft-lock-audit-{tag}-{}-{}.json",
+                std::process::id(),
+                random_hex(6)
+            ));
+            let _ = std::fs::remove_file(&log);
+            let previous = std::env::var("FORCECRAFT_AUDIT_LOG").ok();
+            std::env::set_var("FORCECRAFT_AUDIT_LOG", &log);
+            std::env::remove_var("FORCECRAFT_AUDIT_MAX_BYTES");
+            std::env::remove_var("FORCECRAFT_AUDIT_MAX_BACKUPS");
+            std::env::remove_var(AUDIT_CHAIN_ENV);
+            reset_audit_log_for_tests();
+            Self { previous, log }
+        }
+    }
+
+    impl Drop for AuditGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("FORCECRAFT_AUDIT_LOG", value),
+                None => std::env::remove_var("FORCECRAFT_AUDIT_LOG"),
+            }
+            reset_audit_log_for_tests();
+            let _ = std::fs::remove_file(&self.log);
+        }
+    }
+
+    fn audit_lines(path: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect()
+    }
+
+    #[test]
+    fn admin_recovers_an_orphaned_lock_and_records_the_audit() {
+        let fixture = fixture("admin-recover", |state, _, _| {
+            state.protects = super_protects();
+            state.opened.insert(
+                "/old/orphan.bin".to_string(),
+                opened_record("//depot/a.bin", "orphan-ws", "/old/orphan.bin", true, "binary+l"),
+            );
+        });
+        let audit = AuditGuard::install("admin-recover");
+        let mut recover = message("user-unlock", "admin", "admin-ws", &fixture.ws2);
+        recover
+            .put("", "-f")
+            .put("", "-r")
+            .put("", "the recorded workspace no longer exists")
+            .put("", "//depot/a.bin");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[recover]);
+
+        assert!(saw(&frames, "lock recovered from unknown@orphan-ws"));
+        let st = fixture.state.read_ok();
+        assert!(
+            st.opened.values().all(|entry| entry.client != "orphan-ws"),
+            "the orphan record is removed"
+        );
+        let lines = audit_lines(&audit.log);
+        let record = lines
+            .iter()
+            .find(|line| line["func"] == "lock-recovery")
+            .expect("a lock-recovery audit record");
+        assert_eq!(record["user"], "admin");
+        assert_eq!(record["client"], "admin-ws");
+        assert_eq!(record["depot"], "//depot/a.bin");
+        assert_eq!(record["previousClient"], "orphan-ws");
+        assert_eq!(record["previousUser"], "unknown");
+        assert_eq!(record["reason"], "the recorded workspace no longer exists");
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn non_admin_cannot_recover_an_orphaned_lock() {
+        let fixture = fixture("non-admin", |state, _, _| {
+            state.protects = super_protects();
+            state.opened.insert(
+                "/old/orphan.bin".to_string(),
+                opened_record("//depot/a.bin", "orphan-ws", "/old/orphan.bin", true, "binary+l"),
+            );
+        });
+        let mut recover = message("user-unlock", "bob", "ws2", &fixture.ws2);
+        recover
+            .put("", "-f")
+            .put("", "-r")
+            .put("", "try to take the lock")
+            .put("", "//depot/a.bin");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[recover]);
+
+        assert!(saw(&frames, "You don't have permission for this operation."));
+        let st = fixture.state.read_ok();
+        assert!(st
+            .opened
+            .values()
+            .any(|entry| entry.client == "orphan-ws" && entry.locked));
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn admin_cannot_recover_a_live_lock() {
+        let fixture = fixture("live-lock", |state, ws1, _| {
+            state.protects = super_protects();
+            state.opened.insert(
+                format!("{ws1}/a.bin"),
+                opened_record("//depot/a.bin", "ws1", &format!("{ws1}/a.bin"), true, "binary+l"),
+            );
+        });
+        let mut recover = message("user-unlock", "admin", "admin-ws", &fixture.ws2);
+        recover
+            .put("", "-f")
+            .put("", "-r")
+            .put("", "force a live lock")
+            .put("", "//depot/a.bin");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[recover]);
+
+        assert!(saw(&frames, "still owned by alice@ws1"));
+        let st = fixture.state.read_ok();
+        assert!(st
+            .opened
+            .values()
+            .any(|entry| entry.client == "ws1" && entry.locked));
+        let _ = std::fs::remove_dir_all(&fixture.root);
     }
 }
 

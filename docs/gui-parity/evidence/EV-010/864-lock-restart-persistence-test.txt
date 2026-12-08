@@ -1,0 +1,18 @@
+Exclusive lock survives restart and still blocks another client
+Task: #463
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::exclusive_lock_survives_restart
+running 1 test
+test lock_enforcement_tests::exclusive_lock_survives_restart_and_still_blocks_another_client ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+
+Step 1: ws1 runs `user-edit //depot/a.bin` for a `binary+l` head. The in-memory
+open is locked and `opened_record_holds_lock` is true.
+
+Step 2: the state is reloaded from metadata.db with `metadata::load`, which is
+the restart path. The ws2 connection then runs `user-move //depot/a.bin
+//depot/renamed.bin` against the reloaded state. The server refuses with
+"can't move exclusive file already opened" and names alice@ws1.
+
+The persisted open row is sufficient: no separate lease, heartbeat or lock
+table is needed for the lock to cross a restart.

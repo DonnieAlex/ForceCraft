@@ -1,0 +1,15 @@
+Move holder may move its own exclusively locked source
+Task: #463
+
+$ CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft lock_enforcement_tests::move_allows_the_lock_holder
+running 1 test
+test lock_enforcement_tests::move_allows_the_lock_holder ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+
+Client ws1 owns the `+l` open of //depot/a.bin and moves it to
+//depot/renamed.bin. No "can't move exclusive" line is emitted. The final
+state contains ws1's move/delete for the source and ws1's move/add for the
+destination, both still attached to the same client.
+
+This confirms the conflict check is scoped to other clients and does not block
+the owner from moving a file it already holds.
