@@ -1,0 +1,40 @@
+# Representative lockstat lines
+
+Issue #477. The lines below are raw deltas from one run of each shape, not
+medians. They show the shape of the counters behind the tables.
+
+Read-only, 64 sessions:
+
+```
+read  acquisitions=38592 blocked=0 (0.00%) wait_total=0.000ms
+      wait_avg=0.000ms wait_max=0.000ms queue_max=0
+      held_total=53.234ms held_avg=0.001ms held_max=0.276ms
+write acquisitions=0
+```
+
+Mixed 25 percent writes, 256 sessions:
+
+```
+write acquisitions=32511 blocked=18577 (57.14%) wait_total=27848.243ms
+      wait_avg=1.499ms wait_max=78.295ms queue_max=252
+      held_total=353.332ms held_avg=0.011ms held_max=0.514ms
+```
+
+Write-only, 256 sessions:
+
+```
+read  acquisitions=333568 blocked=91204 (27.34%) wait_total=598242.249ms
+      wait_avg=6.559ms wait_max=112.313ms queue_max=255
+      held_total=138.395ms held_avg=0.000ms held_max=0.272ms
+write acquisitions=128511 blocked=75496 (58.75%) wait_total=125609.002ms
+      wait_avg=1.664ms wait_max=82.681ms queue_max=252
+      held_total=4591.492ms held_avg=0.036ms held_max=2.926ms
+```
+
+The gap between `held_max` and `wait_max` is the useful signal. In the
+write-only run, a writer's own critical section peaked at 2.9 ms while another
+writer could wait 82.7 ms and a reader could wait 112.3 ms. The long tail is
+time spent queued behind other writers, not one slow handler holding the lock.
+
+The read-only run has no blocked acquisition, so its p99 is handler and
+scheduling latency, not lock latency.

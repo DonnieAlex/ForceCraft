@@ -1,0 +1,28 @@
+# Write-only persistent sessions, 64 and 128
+
+Flags: `--persistent --command user-files --arg //depot/... --write-every 1`.
+Every iteration is `user-add` on a distinct local file. Three runs per row,
+median.
+
+| Sessions | Commands | Req/s | p50 ms | p95 ms | p99 ms | Server CPU |
+|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 6,400 | 11,404 | 3.903 | 9.070 | 10.134 | 1.21 s |
+| 128 | 12,800 | 8,497 | 13.212 | 25.620 | 32.176 | 3.52 s |
+
+| Sessions | Read blocked | Read wait avg | Read wait max | Read queue | Write blocked | Write wait avg | Write wait max | Write queue |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 25.46% | 0.229 ms | 3.734 ms | 63 | 58.36% | 0.414 ms | 20.315 ms | 62 |
+| 128 | 26.05% | 1.157 ms | 19.925 ms | 126 | 58.17% | 0.971 ms | 40.438 ms | 125 |
+
+Write guard hold time:
+
+| Sessions | Write acquisitions | Hold total | Hold average | Held one core |
+|---:|---:|---:|---:|---:|
+| 64 | 32,127 | 284.4 ms | 0.009 ms | 0.51 |
+| 128 | 64,255 | 1,059.0 ms | 0.016 ms | 0.70 |
+
+The per-acquisition hold stays in the microseconds. The queue depth is one
+waiter per session, which means almost every writer that arrives while another
+holds the lock is queued once. Throughput falls from 11.4k to 8.5k commands/s
+between 64 and 128 sessions even though the server uses only 2.3 cores; the
+single exclusive gate is the limiting structure at this write ratio.
