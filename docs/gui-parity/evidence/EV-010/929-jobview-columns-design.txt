@@ -1,0 +1,72 @@
+Saved job view columns — design and source map (issue #468)
+2026-12-08, worktree /home/alessio/OpenCodeProjects/p4d/fc-wt-468
+
+This record is the design and source map for records 930-938. The change is
+confined to Gui/src/main.rs and the parity documents. The wire replies, the
+client core and the server are unchanged.
+
+Model
+-----
+
+Every saved job view keeps the condition rows it already had and gains an
+optional column layout: the ordered ids, widths and visibility of the Jobs
+table. The layout uses the existing ColumnState shape, so it reuses the same
+parse, format, reconcile and default helpers as the global view state.
+
+A view with no layout is valid. That covers records written before this change
+and a damaged `cols` entry. Such a view delegates to the global Jobs layout,
+which the header chooser still edits while the Default (all jobs) choice is
+active. The global layout therefore remains the fallback rather than being
+replaced by a fixed schema default.
+
+Storage
+-------
+
+Per connection the store keeps:
+
+  ui.jobviews.v1.<conn>.view.<name>=<conditions>
+  ui.jobviews.v1.<conn>.cols.<name>=id:width:visible;...
+
+The `cols` key is additive. A missing key loads as None; a key whose records
+cannot be parsed loads as None. The view row key is unchanged, so an older
+reader ignores `cols` and a newer reader still loads older views. Names are
+percent-encoded like the existing view key, and the connection key still scopes
+one server/user/workspace combination.
+
+Reconciliation
+--------------
+
+A stored layout is reconciled against the current Jobs schema when it is used,
+not when it is loaded. Unknown and removed ids are dropped, current schema ids
+that the layout lacks are appended at their default position and width, widths
+are clamped, and at least one column stays visible. The view itself is never
+discarded because of its column ids. An id from a newer build is therefore
+ignored without losing the saved conditions.
+
+Applying a view installs its reconciled layout. Applying the Default choice,
+deleting the active view, or loading a view without a layout installs the
+global fallback. Editing columns in the chooser writes the change back to the
+active view; with the Default choice it updates the global fallback. The global
+Jobs layout is still written to `ui.view.jobs.columns`, so the two layouts stay
+separate.
+
+Source map (Gui/src/main.rs)
+----------------------------
+
+- `JobView` gained `columns: Option<Vec<ColumnState>>`.
+- `App::job_columns_fallback` holds the global Jobs layout.
+- `App::apply_job_view_columns` installs the active view layout or the
+  fallback.
+- `App::store_job_view_columns` routes a chooser edit to the active view or to
+  the fallback.
+- `App::reset_columns_for` implements the chooser reset rule.
+- `restore_job_views` reads `cols.<name>`, keeps a malformed entry as None, and
+  applies the restored active view after the views are assembled.
+- `write_job_views` writes `cols.<name>` only when a view owns a layout.
+- `commit_job_view` snapshots the current Jobs layout for a new view and keeps
+  an existing view's layout, including an older None.
+- `apply_job_view_choice`, `delete_job_view`, `persist_ui_state` and
+  `draw_column_chooser` keep the view layout and the global fallback in sync.
+
+No command, setting outside the existing job-view namespace, or server field
+was added.

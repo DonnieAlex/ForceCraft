@@ -1,0 +1,33 @@
+Saved job view columns — removed and newer ids (issue #468)
+2026-12-08
+
+Reconcile rule
+--------------
+
+A saved layout is a hint, not a schema. When it is applied, every saved id is
+matched against the current Jobs schema by id:
+
+- a known id keeps its position, width and visibility;
+- an unknown id (removed here, or added by a newer build) is dropped;
+- a current id missing from the save is appended at its schema position and
+  width with its default visibility;
+- width values are clamped and at least one column stays visible.
+
+The saved conditions are untouched, so an old view survives a Jobs schema
+change and a view authored by a newer build remains usable. The original
+`cols` value is not rewritten merely because it was reconciled, which avoids
+losing ids that a later build might understand.
+
+Focused test
+------------
+
+`saved_job_view_columns_drop_unknown_ids_and_append_current_schema` seeds
+`job:250:1;status:90:0;gone:120:1;future_field:80:1`. After applying the view
+the live order is the current schema order, `gone` and `future_field` are
+absent, `job` keeps width 250 and `status` stays hidden. The run is in 936.
+
+Source anchors
+--------------
+
+- `reconcile_column_state` (the shared id-based reconciliation).
+- `App::apply_job_view_columns` (reconcile at use, not at load).

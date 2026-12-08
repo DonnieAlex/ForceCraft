@@ -10968,6 +10968,10 @@ fn save_settings_to(
 //   ui.jobviews.v1.<conn>.view.<name>=<rows>
 //                                          named job view (per connection;
 //                                          rows are field|operator|value)
+//   ui.jobviews.v1.<conn>.cols.<name>=<columns>
+//                                          optional per-view column order,
+//                                          widths and visibility (same
+//                                          encoding as `ui.view.*.columns`)
 //   ui.jobviews.v1.<conn>.last=<name>      last applied job view
 //   ui.jobviews.v1.<conn>.pending=<name>|<changes>
 //                                          active Pending job-view bridge
@@ -16592,6 +16596,14 @@ struct FilterDialog {
 // percent-encoded, so switching connections cannot read another server's
 // views. A malformed view is dropped; a malformed last/pending marker falls
 // back to Default/none.
+//
+// A view may also own a column layout (`cols.<name>`), encoded with the same
+// column-state format as the global view. Applying the view installs that
+// layout on the Jobs table. A view without a layout (older records, or a
+// malformed `cols` entry) keeps the global chooser's layout, so the chooser
+// remains the fallback. Unknown or removed column ids are reconciled against
+// the current Jobs schema when the layout is used; the view itself is never
+// discarded for that reason.
 // ---------------------------------------------------------------------------
 
 const JOB_VIEW_STORE_VERSION: &str = "1";
@@ -16727,6 +16739,9 @@ struct JobViewRow {
 struct JobView {
     name: String,
     rows: Vec<JobViewRow>,
+    /// Saved Jobs column order, widths and visibility. `None` means the view
+    /// predates per-view columns and delegates to the global chooser.
+    columns: Option<Vec<ColumnState>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18520,6 +18535,10 @@ struct App {
     tree_dirty: bool,
     tree_cache: Option<LiveTreeCache>,
     column_state: [Vec<ColumnState>; MAIN_TAB_COUNT],
+    /// Global Jobs layout used when no saved view supplies its own columns.
+    /// The header chooser edits this while the Default view is active; it is
+    /// what an old view falls back to and what `ui.view.jobs.columns` stores.
+    job_columns_fallback: Vec<ColumnState>,
     history_file_state: Vec<ColumnState>,
     history: HistoryState,
     /// True after a History "Get Revision" sync so the finish chain refreshes
@@ -20558,6 +20577,7 @@ impl App {
         } else {
             default_column_state(&history_file_columns())
         };
+        let job_columns_fallback = column_state[MainTab::Jobs.index()].clone();
         let mut expanded = BTreeSet::new();
         expanded.insert("depot:".to_string());
         expanded.insert("ws:".to_string());
@@ -20701,6 +20721,7 @@ impl App {
             tree_dirty: true,
             tree_cache: None,
             column_state,
+            job_columns_fallback,
             history_file_state,
             history: HistoryState::default(),
             refresh_after_history_sync: false,
@@ -23645,9 +23666,22 @@ impl App {
         );
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
+            // The Jobs tab's global layout is the fallback the chooser edits
+            // while no saved view is applied. A view's own copy is written
+            // with the job-view store instead, so switching views does not
+            // overwrite the global layout.
+            if tab == MainTab::Jobs && self.job_view_active.is_none() {
+                self.job_columns_fallback =
+                    self.column_state[tab.index()].clone();
+            }
+            let column_state = if tab == MainTab::Jobs {
+                &self.job_columns_fallback
+            } else {
+                &self.column_state[tab.index()]
+            };
             values.insert(
                 format!("{prefix}.columns"),
-                format_column_state(&self.column_state[tab.index()]),
+                format_column_state(column_state),
             );
             let columns = tab.columns();
             values.insert(
@@ -43796,6 +43830,8 @@ impl App {
         }
         let prefix = format!("{JOB_VIEW_STORE_PREFIX}{connection}.");
         let mut views: Vec<JobView> = Vec::new();
+        let mut column_raw: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let mut last_raw = None;
         let mut pending_raw = None;
         // A hand-edited file can contain two keys that decode to the same name
@@ -43813,6 +43849,10 @@ impl App {
                 last_raw = Some(raw.clone());
             } else if suffix == "pending" {
                 pending_raw = Some(raw.clone());
+            } else if let Some(encoded_name) = suffix.strip_prefix("cols.") {
+                if let Some(name) = decode_connection_field(encoded_name) {
+                    column_raw.insert(name, raw.clone());
+                }
             } else if let Some(encoded_name) = suffix.strip_prefix("view.") {
                 let Some(name) = decode_connection_field(encoded_name) else {
                     continue;
@@ -43828,7 +43868,17 @@ impl App {
                 let Some(rows) = decode_job_view_rows(raw) else {
                     continue;
                 };
-                views.push(JobView { name, rows });
+                // A malformed or empty column entry is ignored as a whole; the
+                // view keeps loading and falls back to the global chooser.
+                let columns = column_raw
+                    .remove(&name)
+                    .and_then(|raw| parse_column_state(&raw))
+                    .filter(|state| !state.is_empty());
+                views.push(JobView {
+                    name,
+                    rows,
+                    columns,
+                });
             }
         }
         views.sort_by(|left, right| {
@@ -43868,6 +43918,11 @@ impl App {
             }
         }
         self.job_views = views;
+        // Restoring the active view also restores the columns it owns. With no
+        // active view (or a view without columns) this installs the global
+        // fallback, so a connection switch cannot leave a previous view's
+        // layout on screen.
+        self.apply_job_view_columns();
     }
 
     fn write_job_views(&self, values: &mut std::collections::HashMap<String, String>) {
@@ -43897,6 +43952,12 @@ impl App {
                 format!("{prefix}view.{}", encode_connection_field(&view.name)),
                 encode_job_view_rows(&view.rows),
             );
+            if let Some(columns) = &view.columns {
+                values.insert(
+                    format!("{prefix}cols.{}", encode_connection_field(&view.name)),
+                    format_column_state(columns),
+                );
+            }
         }
         if let Some(name) = self
             .job_view_active
@@ -43997,7 +44058,14 @@ impl App {
             self.status = reason;
             return;
         }
+        // Leaving the Default choice for a saved view preserves the global
+        // layout as the fallback; moving between saved views does not.
+        if self.job_view_active.is_none() {
+            self.job_columns_fallback =
+                self.column_state[MainTab::Jobs.index()].clone();
+        }
         self.job_view_active = self.job_view_choice_name();
+        self.apply_job_view_columns();
         if let Some(name) = &self.job_view_active {
             self.status = format!("Applied job view \"{name}\"");
         } else {
@@ -44119,9 +44187,21 @@ impl App {
         }
         let rows = normalize_job_view_rows(rows);
         validate_job_view_rows(&rows)?;
+        // A new view snapshots the current Jobs layout. Editing an existing
+        // view keeps whatever layout it already owned, including the older
+        // "no columns, use the global chooser" state.
+        let columns = if let Some(old) = original {
+            self.job_views
+                .iter()
+                .find(|view| view.name.as_str() == old)
+                .and_then(|view| view.columns.clone())
+        } else {
+            Some(self.column_state[MainTab::Jobs.index()].clone())
+        };
         let replacement = JobView {
             name: name.to_string(),
             rows,
+            columns,
         };
         let mut previous_name = None;
         if let Some(old) = original {
@@ -44161,6 +44241,7 @@ impl App {
         }
         self.job_view_active = Some(name.to_string());
         self.job_view_choice = Some(name.to_string());
+        self.apply_job_view_columns();
         self.mark_ui_dirty();
         self.flush_ui_state(true);
         self.refresh_jobs();
@@ -44231,6 +44312,7 @@ impl App {
         if self.job_view_active.as_deref() == Some(name) {
             self.job_view_active = None;
             self.job_view_choice = None;
+            self.apply_job_view_columns();
             self.refresh_jobs();
         } else if self.job_view_choice.as_deref() == Some(name) {
             self.job_view_choice = self.job_view_active.clone();
@@ -45701,6 +45783,53 @@ impl App {
         } else {
             &mut self.column_state[tab.index()]
         }
+    }
+
+    /// Install the active job view's column layout on the Jobs table. A view
+    /// without a saved layout uses the global fallback, which is also what the
+    /// Default (all jobs) choice uses.
+    fn apply_job_view_columns(&mut self) {
+        let columns = MainTab::Jobs.columns();
+        let saved = self
+            .active_job_view()
+            .and_then(|view| view.columns.clone())
+            .unwrap_or_else(|| self.job_columns_fallback.clone());
+        self.column_state[MainTab::Jobs.index()] =
+            reconcile_column_state(&columns, Some(saved));
+    }
+
+    /// Record a chooser edit. While a saved view is applied, the edit belongs
+    /// to that view; otherwise it updates the global fallback.
+    fn store_job_view_columns(&mut self) {
+        let state = self.column_state[MainTab::Jobs.index()].clone();
+        if let Some(name) = self.job_view_active.clone() {
+            if let Some(view) = self
+                .job_views
+                .iter_mut()
+                .find(|view| view.name == name)
+            {
+                view.columns = Some(state);
+                return;
+            }
+        }
+        self.job_columns_fallback = state;
+    }
+
+    /// Columns restored by the chooser's "Reset to defaults". For an applied
+    /// job view this is the layout the view saved, not the schema defaults;
+    /// other views and the Default choice reset to the schema.
+    fn reset_columns_for(&self, tab: MainTab, history_file: bool) -> Vec<ColumnState> {
+        let columns = self.column_schema(tab, history_file);
+        if tab == MainTab::Jobs && !history_file {
+            if let Some(view) = self.active_job_view() {
+                let saved = view
+                    .columns
+                    .clone()
+                    .unwrap_or_else(|| self.job_columns_fallback.clone());
+                return reconcile_column_state(&columns, Some(saved));
+            }
+        }
+        default_column_state(&columns)
     }
 
     /// Schema positions of the visible columns, in saved display order. The
@@ -56417,6 +56546,18 @@ impl App {
         } else {
             "Columns"
         };
+        let reset_note = if chooser.tab == MainTab::Jobs && !chooser.history_file {
+            self.active_job_view()
+                .filter(|view| view.columns.is_some())
+                .map(|view| {
+                    format!(
+                        "Reset restores the columns saved with job view \"{}\".",
+                        view.name
+                    )
+                })
+        } else {
+            None
+        };
         egui::Window::new(title)
             .id(Id::new((
                 "column-chooser",
@@ -56498,6 +56639,13 @@ impl App {
                     }
                     ui.label("Order and visibility are saved automatically.");
                 });
+                if let Some(note) = &reset_note {
+                    ui.label(
+                        RichText::new(note)
+                            .small()
+                            .color(theme_text_dim()),
+                    );
+                }
                 ui.label(
                     RichText::new(
                         "Optional columns fill from existing per-record replies; — means \
@@ -56508,7 +56656,7 @@ impl App {
                 );
             });
         if reset {
-            state = default_column_state(&columns);
+            state = self.reset_columns_for(chooser.tab, chooser.history_file);
             changed = true;
         } else if let Some((id, delta)) = moved {
             if let Some(from) = state.iter().position(|entry| entry.id == id) {
@@ -56524,6 +56672,9 @@ impl App {
         }
         if changed {
             *self.column_state_for_mut(chooser.tab, chooser.history_file) = state;
+            if chooser.tab == MainTab::Jobs && !chooser.history_file {
+                self.store_job_view_columns();
+            }
             self.mark_ui_dirty();
             // Enabling an optional column may need its per-record reply. The
             // worker queue serializes the reads behind any running command.
@@ -86647,6 +86798,39 @@ mod job_view_query_tests {
         }
     }
 
+    fn column_layout(entries: &[(&str, f32, bool)]) -> Vec<ColumnState> {
+        entries
+            .iter()
+            .map(|(id, width, visible)| ColumnState {
+                id: (*id).to_string(),
+                width: *width,
+                visible: *visible,
+            })
+            .collect()
+    }
+
+    fn layout_ids(state: &[ColumnState]) -> Vec<String> {
+        state.iter().map(|entry| entry.id.clone()).collect()
+    }
+
+    fn layout_tuples(state: &[ColumnState]) -> Vec<(String, f32, bool)> {
+        state
+            .iter()
+            .map(|entry| (entry.id.clone(), entry.width, entry.visible))
+            .collect()
+    }
+
+    fn app_jobs_layout(app: &App) -> Vec<(String, f32, bool)> {
+        layout_tuples(&app.column_state[MainTab::Jobs.index()])
+    }
+
+    /// Put the live Jobs layout where the header chooser would leave it while
+    /// no saved view is applied.
+    fn set_global_jobs_layout(app: &mut App, state: Vec<ColumnState>) {
+        app.column_state[MainTab::Jobs.index()] = state.clone();
+        app.job_columns_fallback = state;
+    }
+
     fn app_with_connection(tag: &str) -> (SettingsTestGuard, App) {
         let guard = SettingsTestGuard::new(tag);
         let mut values = HashMap::new();
@@ -86927,6 +87111,7 @@ mod job_view_query_tests {
         app.job_views.push(JobView {
             name: "Closed".to_string(),
             rows: closed.clone(),
+            columns: None,
         });
         app.job_view_active = Some("Closed".to_string());
         app.job_view_choice = Some("Closed".to_string());
@@ -87005,6 +87190,249 @@ mod job_view_query_tests {
         assert_eq!(
             stored.get(&format!("{prefix}last")).map(String::as_str),
             Some(encode_connection_field("Older").as_str())
+        );
+    }
+
+    #[test]
+    fn saved_job_view_columns_save_apply_and_relaunch() {
+        let (guard, mut app) = app_with_connection("job-view-columns");
+        let narrow = column_layout(&[
+            ("job", 220.0, true),
+            ("status", 90.0, false),
+            ("date", 120.0, false),
+            ("user", 110.0, true),
+            ("description", 500.0, true),
+        ]);
+        set_global_jobs_layout(&mut app, narrow.clone());
+        app.commit_job_view("Narrow", &asset_rows(), None)
+            .expect("save Narrow");
+        let saved = app
+            .job_views
+            .iter()
+            .find(|view| view.name == "Narrow")
+            .and_then(|view| view.columns.as_ref())
+            .expect("Narrow owns its columns");
+        assert_eq!(layout_tuples(saved), layout_tuples(&narrow));
+
+        // Return to Default and give the global chooser another layout before
+        // saving the second view.
+        app.connected = true;
+        app.configured = false;
+        app.job_view_choice = None;
+        app.apply_job_view_choice();
+        let wide = column_layout(&[
+            ("description", 800.0, true),
+            ("job", 180.0, true),
+            ("status", 100.0, true),
+            ("date", 150.0, true),
+            ("user", 120.0, false),
+        ]);
+        set_global_jobs_layout(&mut app, wide.clone());
+        app.commit_job_view("Wide", &asset_rows(), None)
+            .expect("save Wide");
+        app.persist_ui_state();
+
+        let connection = app.job_view_connection_key();
+        let prefix = format!("{JOB_VIEW_STORE_PREFIX}{connection}.");
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get(&format!(
+                "{prefix}cols.{}",
+                encode_connection_field("Narrow")
+            )),
+            Some(&format_column_state(&narrow))
+        );
+        assert_eq!(
+            stored.get(&format!(
+                "{prefix}cols.{}",
+                encode_connection_field("Wide")
+            )),
+            Some(&format_column_state(&wide))
+        );
+
+        let mut restored = App::new(egui::Context::default(), None);
+        // The last applied view is Wide, so its own layout comes back.
+        assert_eq!(restored.job_view_active.as_deref(), Some("Wide"));
+        assert_eq!(app_jobs_layout(&restored), layout_tuples(&wide));
+        restored.connected = true;
+        restored.configured = false;
+        restored.job_view_choice = Some("Narrow".to_string());
+        restored.apply_job_view_choice();
+        assert_eq!(app_jobs_layout(&restored), layout_tuples(&narrow));
+    }
+
+    #[test]
+    fn saved_job_view_malformed_columns_fall_back_to_the_chooser() {
+        let _guard = SettingsTestGuard::new("job-view-columns-malformed");
+        let mut settings = HashMap::new();
+        settings.insert("server".to_string(), "jobs.example.com:1666".to_string());
+        settings.insert("user".to_string(), "alice".to_string());
+        settings.insert("client".to_string(), "ws".to_string());
+        settings.insert(
+            JOB_VIEW_STORE_VERSION_KEY.to_string(),
+            JOB_VIEW_STORE_VERSION.to_string(),
+        );
+        let prefix =
+            format!("{JOB_VIEW_STORE_PREFIX}jobs.example.com:1666|alice|ws.");
+        settings.insert(
+            format!("{prefix}view.Good"),
+            encode_job_view_rows(&asset_rows()),
+        );
+        // No complete id:width:visible record survives; the view must remain
+        // usable without inventing a column layout.
+        settings.insert(
+            format!("{prefix}cols.Good"),
+            "garbage;::;status:oops:1;job:120".to_string(),
+        );
+        save_settings(&settings).expect("seed malformed columns");
+
+        let mut app = App::new(egui::Context::default(), None);
+        assert_eq!(names(&app.job_views), vec!["Good"]);
+        assert!(app.job_views[0].columns.is_none());
+        let fallback = default_column_state(&MainTab::Jobs.columns());
+        assert_eq!(app_jobs_layout(&app), layout_tuples(&fallback));
+
+        app.connected = true;
+        app.configured = false;
+        app.job_view_choice = Some("Good".to_string());
+        app.apply_job_view_choice();
+        assert_eq!(app_jobs_layout(&app), layout_tuples(&fallback));
+    }
+
+    #[test]
+    fn saved_job_view_columns_drop_unknown_ids_and_append_current_schema() {
+        let _guard = SettingsTestGuard::new("job-view-columns-removed");
+        let mut settings = HashMap::new();
+        settings.insert("server".to_string(), "jobs.example.com:1666".to_string());
+        settings.insert("user".to_string(), "alice".to_string());
+        settings.insert("client".to_string(), "ws".to_string());
+        settings.insert(
+            JOB_VIEW_STORE_VERSION_KEY.to_string(),
+            JOB_VIEW_STORE_VERSION.to_string(),
+        );
+        let prefix =
+            format!("{JOB_VIEW_STORE_PREFIX}jobs.example.com:1666|alice|ws.");
+        settings.insert(
+            format!("{prefix}view.Removed columns"),
+            encode_job_view_rows(&asset_rows()),
+        );
+        settings.insert(
+            format!("{prefix}cols.Removed columns"),
+            "job:250.0:1;status:90.0:0;gone:120.0:1;future_field:80.0:1".to_string(),
+        );
+        save_settings(&settings).expect("seed removed column");
+
+        let mut app = App::new(egui::Context::default(), None);
+        assert_eq!(names(&app.job_views), vec!["Removed columns"]);
+        assert!(app.job_views[0].columns.is_some());
+        app.connected = true;
+        app.configured = false;
+        app.job_view_choice = Some("Removed columns".to_string());
+        app.apply_job_view_choice();
+
+        let state = &app.column_state[MainTab::Jobs.index()];
+        assert_eq!(
+            layout_ids(state),
+            vec!["job", "status", "date", "user", "description"],
+            "unknown ids are dropped and current columns are appended"
+        );
+        let job = state.iter().find(|entry| entry.id == "job").unwrap();
+        assert!((job.width - 250.0).abs() < 0.01);
+        let status = state.iter().find(|entry| entry.id == "status").unwrap();
+        assert!(!status.visible, "saved visibility is kept");
+        assert!(state.iter().any(|entry| entry.visible));
+    }
+
+    #[test]
+    fn saved_job_view_reset_restores_the_view_layout() {
+        let (_guard, mut app) = app_with_connection("job-view-columns-reset");
+        let global = column_layout(&[
+            ("job", 200.0, true),
+            ("status", 100.0, true),
+            ("date", 150.0, true),
+            ("user", 140.0, true),
+            ("description", 600.0, true),
+        ]);
+        set_global_jobs_layout(&mut app, global);
+        app.commit_job_view("Assets", &asset_rows(), None)
+            .expect("save Assets");
+
+        let view_layout = column_layout(&[
+            ("description", 900.0, true),
+            ("job", 260.0, true),
+            ("user", 90.0, false),
+            ("status", 100.0, false),
+            ("date", 150.0, false),
+        ]);
+        app.column_state[MainTab::Jobs.index()] = view_layout.clone();
+        app.store_job_view_columns();
+        let reset = app.reset_columns_for(MainTab::Jobs, false);
+        assert_eq!(
+            layout_tuples(&reset),
+            layout_tuples(&view_layout),
+            "reset restores the layout saved with the applied view"
+        );
+
+        app.job_view_active = None;
+        let schema = app.reset_columns_for(MainTab::Jobs, false);
+        assert_eq!(
+            layout_tuples(&schema),
+            layout_tuples(&default_column_state(&MainTab::Jobs.columns())),
+            "the Default choice resets to the schema"
+        );
+    }
+
+    #[test]
+    fn saved_job_view_columns_leave_the_global_chooser_layout_alone() {
+        let (guard, mut app) = app_with_connection("job-view-columns-global");
+        let global = column_layout(&[
+            ("job", 333.0, true),
+            ("status", 111.0, true),
+            ("date", 150.0, true),
+            ("user", 140.0, true),
+            ("description", 700.0, true),
+        ]);
+        set_global_jobs_layout(&mut app, global.clone());
+        app.commit_job_view("Mine", &asset_rows(), None)
+            .expect("save Mine");
+
+        let view_layout = column_layout(&[
+            ("description", 1000.0, true),
+            ("job", 180.0, true),
+            ("status", 80.0, false),
+            ("user", 100.0, true),
+            ("date", 130.0, false),
+        ]);
+        app.column_state[MainTab::Jobs.index()] = view_layout.clone();
+        app.store_job_view_columns();
+        app.connected = true;
+        app.configured = false;
+
+        // Default restores the global chooser layout.
+        app.job_view_choice = None;
+        app.apply_job_view_choice();
+        assert_eq!(app_jobs_layout(&app), layout_tuples(&global));
+
+        // Applying the view again installs its own layout.
+        app.job_view_choice = Some("Mine".to_string());
+        app.apply_job_view_choice();
+        assert_eq!(app_jobs_layout(&app), layout_tuples(&view_layout));
+
+        // Persistence keeps the two layouts separate: the global key holds the
+        // fallback and the view key holds the view's copy.
+        app.persist_ui_state();
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get("ui.view.jobs.columns"),
+            Some(&format_column_state(&global))
+        );
+        let connection = app.job_view_connection_key();
+        assert_eq!(
+            stored.get(&format!(
+                "{JOB_VIEW_STORE_PREFIX}{connection}.cols.{}",
+                encode_connection_field("Mine")
+            )),
+            Some(&format_column_state(&view_layout))
         );
     }
 }

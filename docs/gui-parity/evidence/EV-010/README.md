@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 928 numbered records, contiguous 1–928, and every
+Index status (2026-12-08): 938 numbered records, contiguous 1–938, and every
 record stays named below. The earlier 1–597 records are unchanged. The batch 2
 server review records 899–908 cover replica authentication ordering, MFA
 account binding and redaction, `+l` type preservation, targeted unshelve
@@ -15,7 +15,10 @@ capture clearing, shelf promotion acknowledgements, the unused-helper removal
 and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
-sync preview resolve state, lock-recovery revalidation and their checks. Issue #450
+sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
+adds the per-job-view column design, save/apply, relaunch, malformed,
+removed-id, reset, global-fallback, test, check and summary records 929–938.
+Issue #450
 added the M8 client/server parity rerun records 760–761; issue #458 adds the
 theme-surface build record 762 and the live records 763–766; issue #456 adds
 the cancel build record 767 and the live/test records 768–777; issue #451 adds
@@ -2621,3 +2624,29 @@ connection per command. None of these were changed here.
 Residual: the tests drive the in-process handler, not a live multi-process
 server. The lock-recovery test simulates the second pass by making the client
 record live before the guarded removal rather than pausing a real thread.
+
+## Saved job view columns (2026-12-08)
+
+Issue #468 adds an optional Jobs column layout to each saved job view. The
+layout stores order, widths and visibility, is applied when the view is
+applied, and is reconciled against the current Jobs schema when used. A view
+without a layout, including an older record or a damaged entry, keeps using
+the global header-chooser layout. The change is confined to `Gui/src/main.rs`
+and these documents; no server or client-core code changed.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`929-jobview-columns-design.txt`](929-jobview-columns-design.txt) | #468 | Model, storage keys, reconciliation and source map. |
+| [`930-jobview-columns-save-apply.txt`](930-jobview-columns-save-apply.txt) | #468 | New-view snapshot, existing-layout preservation and apply path. |
+| [`931-jobview-columns-relaunch.txt`](931-jobview-columns-relaunch.txt) | #468 | Restore order and the active view's layout after a restart. |
+| [`932-jobview-columns-malformed.txt`](932-jobview-columns-malformed.txt) | #468 | Incomplete `cols` entries are ignored and fall back to the chooser. |
+| [`933-jobview-columns-removed.txt`](933-jobview-columns-removed.txt) | #468 | Removed and newer ids are dropped; current schema ids are appended. |
+| [`934-jobview-columns-reset.txt`](934-jobview-columns-reset.txt) | #468 | Reset restores the applied view's layout; Default resets to the schema. |
+| [`935-jobview-columns-global-fallback.txt`](935-jobview-columns-global-fallback.txt) | #468 | The global chooser layout and a view layout stay separate. |
+| [`936-jobview-columns-tests.txt`](936-jobview-columns-tests.txt) | #468 | Focused job-view run: 12 passed. |
+| [`937-jobview-columns-check.txt`](937-jobview-columns-check.txt) | #468 | Full GUI suite, check, prose, evidence-index and diff results. |
+| [`938-jobview-columns-summary.txt`](938-jobview-columns-summary.txt) | #468 | Summary, behavior and residuals. |
+
+Residual: the per-view switching is verified through the in-process GUI model
+and the settings round-trip, not a new live server frame. Sort order remains
+per tab, and only the Jobs table has saved views.
