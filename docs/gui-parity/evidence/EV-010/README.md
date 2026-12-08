@@ -5,11 +5,12 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1108 numbered records, contiguous 1-1108, and every
+Index status (2026-12-08): 1118 numbered records, contiguous 1-1118, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
 1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
 1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
-1089-1098 (#512) and 1099-1108 (#518) were added in order. The earlier 1-597
+1089-1098 (#512), 1099-1108 (#518) and 1109-1118 (#514) were added in order.
+The earlier 1-597
 records are unchanged. The batch 2capture clearing, shelf promotion acknowledgements, the unused-helper removal
 and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
@@ -3140,7 +3141,16 @@ keeps one bounded connection per forwarded command and documents the reason.
 | [`1106-forward-pool-checks.txt`](1106-forward-pool-checks.txt) | #518 | Test, check, prose, whitespace and index notes. |
 | [`1107-forward-pool-docs.txt`](1107-forward-pool-docs.txt) | #518 | Operational limits and no-pool rationale in the replication guide. |
 | [`1108-forward-pool-summary.txt`](1108-forward-pool-summary.txt) | #518 | Delivered behavior, files and residual limits. |
+| [`1109-command-options-matrix.txt`](1109-command-options-matrix.txt) | #514 | Implemented and refused option matrix for every covered command. |
+| [`1110-print-byte-window.txt`](1110-print-byte-window.txt) | #514 | Client-side offset/size window, per-body reset and file-backed print. |
+| [`1111-print-window-tests.txt`](1111-print-window-tests.txt) | #514 | Parsing, window arithmetic and loopback differential cases. |
+| [`1112-forwarded-options.txt`](1112-forwarded-options.txt) | #514 | Options that already have a server or client handler and stay unchanged. |
+| [`1113-refusals-before-connect.txt`](1113-refusals-before-connect.txt) | #514 | Refusal text and proof that no session or socket is opened. |
+| [`1114-help-surface.txt`](1114-help-surface.txt) | #514 | Per-topic help for implemented and refused options. |
+| [`1115-tests.txt`](1115-tests.txt) | #514 | Client test suites and the new cases. |
+| [`1116-checks.txt`](1116-checks.txt) | #514 | Check, prose, whitespace and shared-target notes. |
+| [`1117-option-contract-design.txt`](1117-option-contract-design.txt) | #514 | Table matching, cluster detection, refusal shape and destructive rules. |
+| [`1118-summary.txt`](1118-summary.txt) | #514 | Implemented and refused lists plus residual option groups. |
 
-The earlier ranges 1069-1078 (#474), 1079-1088 (#513) and 1089-1098 (#512)
-must merge before this range, so the local evidence-index check reports those
-numbers as missing until then. No record was renumbered.
+The ranges 1069-1078 (#474), 1079-1088 (#513), 1089-1098 (#512) and
+1099-1108 (#518) merged before this range. No record was renumbered.

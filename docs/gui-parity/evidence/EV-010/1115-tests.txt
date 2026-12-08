@@ -8,10 +8,10 @@ Command:
 Result:
 
     Running unittests src/lib.rs
-    test result: ok. 129 passed; 0 failed; 0 ignored
+    test result: ok. 130 passed; 0 failed; 0 ignored
 
     Running unittests src/main.rs
-    test result: ok. 45 passed; 0 failed; 0 ignored
+    test result: ok. 58 passed; 0 failed; 0 ignored
 
     Running unittests src/bin/fccload.rs
     test result: ok. 0 passed; 0 failed; 0 ignored

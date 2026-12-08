@@ -8,6 +8,9 @@
     $ ./scripts/check-original-prose.sh
     original-prose: ok
 
+    $ ./scripts/check-evidence-index.sh --dir docs/gui-parity/evidence/EV-010
+    evidence-index: ok: 1118 numbered files, contiguous 1..1118, all indexed
+
     $ git diff --check
     git diff --check: clean
 
