@@ -376,7 +376,9 @@ shell access on the server host.
 Replicas run with `FORCECRAFT_REPLICA=1`, serve reads only, and reject every
 write or lock decision before its handler. See `server-replication.md`. There
 is no journal transport, so a replica must be populated from a verified backup
-or shared snapshot; it never decides locks locally.
+or shared snapshot; it never decides locks locally. Forwarded write/lock frames
+carry a signed per-replica counter that the commit server persists, so a
+captured frame cannot be replayed after it has been accepted once.
 
 ## Known limitations
 
