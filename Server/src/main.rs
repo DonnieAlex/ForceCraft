@@ -30734,6 +30734,126 @@ mod stream_creation_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn motd_read_write_denied_and_bounds() {
+        fn render(frames: &[Message]) -> String {
+            let mut out = Vec::new();
+            for message in frames {
+                if let Some(fmt) = message.get_str("fmt0") {
+                    let mut rendered = fmt.to_string();
+                    for (key, value) in &message.fields {
+                        if key.is_empty() {
+                            continue;
+                        }
+                        let key = String::from_utf8_lossy(key);
+                        let value = String::from_utf8_lossy(value);
+                        rendered = rendered.replace(&format!("%{key}%"), &value);
+                    }
+                    out.push(rendered);
+                }
+            }
+            out.join("\n")
+        }
+        let root = scratch("motd");
+        let state = admin_state();
+
+        // A super user can set the message through the same follow-up frame a
+        // client produces after `client-InputData`.
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec("dm-UpdateMotdSpec", "Welcome to the forge.\n")],
+        );
+        assert!(has_fmt(&frames, "Message of the Day saved."), "{frames:#?}");
+        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
+        assert_eq!(state.read_ok().motd.updated_by, "alice");
+
+        // Any authenticated user can read it as raw output data.
+        let frames = run(&root, &state, &[with_args("user-motd", &["-o"])]);
+        assert_eq!(spec_output(&frames), "Welcome to the forge.");
+
+        // The write landed in metadata, not just in memory.
+        let root_s = root.to_string_lossy().into_owned();
+        let loaded = metadata::load(&root_s).expect("MOTD persisted");
+        assert_eq!(loaded.motd.message, "Welcome to the forge.");
+        assert_eq!(loaded.motd.updated_by, "alice");
+
+        // A non-super user is refused and the stored text is unchanged.
+        let mut bob = request("dm-UpdateMotdSpec", "bob", "wsb");
+        bob.put("data", "not mine");
+        let frames = run(&root, &state, &[bob]);
+        assert!(
+            has_fmt(&frames, "You don't have permission"),
+            "{frames:#?}"
+        );
+        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
+
+        // A body above the byte cap is refused, not truncated silently.
+        let oversized = "x".repeat(MOTD_MAX_BYTES + 1);
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec("dm-UpdateMotdSpec", &oversized)],
+        );
+        let rendered = render(&frames);
+        assert!(rendered.contains("limited to"), "{rendered}");
+        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
+
+        // A body above the line cap is refused too.
+        let many_lines = "line\n".repeat(MOTD_MAX_LINES + 1);
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec("dm-UpdateMotdSpec", &many_lines)],
+        );
+        let rendered = render(&frames);
+        assert!(rendered.contains("limited to"), "{rendered}");
+        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
+
+        // Clearing is also super-only and leaves an explicit empty state.
+        let frames = run(&root, &state, &[with_args("user-motd", &["-d"])]);
+        assert!(has_fmt(&frames, "Message of the Day cleared."), "{frames:#?}");
+        assert!(state.read_ok().motd.message.is_empty());
+        let frames = run(&root, &state, &[with_args("user-motd", &["-o"])]);
+        assert_eq!(spec_output(&frames), "");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn motd_write_requests_client_input_and_refuses_unknown_options() {
+        let root = scratch("motd-input");
+        let state = admin_state();
+
+        let frames = run(&root, &state, &[with_args("user-motd", &["-i"])]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.func() == Some("client-InputData")
+                    && frame.get_str("confirm") == Some("dm-UpdateMotdSpec")
+            }),
+            "{frames:#?}"
+        );
+
+        let frames = run(&root, &state, &[with_args("user-motd", &["-x"])]);
+        assert!(has_fmt(&frames, "unknown option"), "{frames:#?}");
+        assert!(state.read_ok().motd.message.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_motd_message_truncates_legacy_state() {
+        let oversized = format!("{}\n{}", "a".repeat(MOTD_MAX_BYTES), "b".repeat(100));
+        let bounded = bounded_motd_message(&oversized);
+        assert!(bounded.len() <= MOTD_MAX_BYTES + 64, "{}", bounded.len());
+        assert!(bounded.contains("truncated by the server"), "{bounded}");
+
+        let many_lines = "x\n".repeat(MOTD_MAX_LINES + 10);
+        let bounded = bounded_motd_message(&many_lines);
+        assert_eq!(bounded.lines().count(), MOTD_MAX_LINES + 1, "{bounded}");
+        assert!(bounded.ends_with("truncated by the server.]"), "{bounded}");
+    }
 }
 
 #[cfg(test)]
@@ -35579,105 +35699,6 @@ mod audit_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn motd_read_write_denied_and_bounds() {
-        let root = scratch("motd");
-        let state = admin_state();
-
-        // A super user can set the message through the same follow-up frame a
-        // client produces after `client-InputData`.
-        let frames = run(
-            &root,
-            &state,
-            &[update_spec("dm-UpdateMotdSpec", "Welcome to the forge.\n")],
-        );
-        assert!(has_fmt(&frames, "Message of the Day saved."), "{frames:#?}");
-        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
-        assert_eq!(state.read_ok().motd.updated_by, "alice");
-
-        // Any authenticated user can read it as raw output data.
-        let frames = run(&root, &state, &[with_args("user-motd", &["-o"])]);
-        assert_eq!(spec_output(&frames), "Welcome to the forge.");
-
-        // The write landed in metadata, not just in memory.
-        let root_s = root.to_string_lossy().into_owned();
-        let loaded = metadata::load(&root_s).expect("MOTD persisted");
-        assert_eq!(loaded.motd.message, "Welcome to the forge.");
-        assert_eq!(loaded.motd.updated_by, "alice");
-
-        // A non-super user is refused and the stored text is unchanged.
-        let mut bob = request("dm-UpdateMotdSpec", "bob", "wsb");
-        bob.put("data", "not mine");
-        let frames = run(&root, &state, &[bob]);
-        assert!(
-            has_fmt(&frames, "You don't have permission"),
-            "{frames:#?}"
-        );
-        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
-
-        // A body above the byte cap is refused, not truncated silently.
-        let oversized = "x".repeat(MOTD_MAX_BYTES + 1);
-        let frames = run(
-            &root,
-            &state,
-            &[update_spec("dm-UpdateMotdSpec", &oversized)],
-        );
-        assert!(has_fmt(&frames, "limited to"), "{frames:#?}");
-        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
-
-        // A body above the line cap is refused too.
-        let many_lines = "line\n".repeat(MOTD_MAX_LINES + 1);
-        let frames = run(
-            &root,
-            &state,
-            &[update_spec("dm-UpdateMotdSpec", &many_lines)],
-        );
-        assert!(has_fmt(&frames, "limited to"), "{frames:#?}");
-        assert_eq!(state.read_ok().motd.message, "Welcome to the forge.");
-
-        // Clearing is also super-only and leaves an explicit empty state.
-        let frames = run(&root, &state, &[with_args("user-motd", &["-d"])]);
-        assert!(has_fmt(&frames, "Message of the Day cleared."), "{frames:#?}");
-        assert!(state.read_ok().motd.message.is_empty());
-        let frames = run(&root, &state, &[with_args("user-motd", &["-o"])]);
-        assert_eq!(spec_output(&frames), "");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn motd_write_requests_client_input_and_refuses_unknown_options() {
-        let root = scratch("motd-input");
-        let state = admin_state();
-
-        let frames = run(&root, &state, &[with_args("user-motd", &["-i"])]);
-        assert!(
-            frames.iter().any(|frame| {
-                frame.func() == Some("client-InputData")
-                    && frame.get_str("confirm") == Some("dm-UpdateMotdSpec")
-            }),
-            "{frames:#?}"
-        );
-
-        let frames = run(&root, &state, &[with_args("user-motd", &["-x"])]);
-        assert!(has_fmt(&frames, "unknown option"), "{frames:#?}");
-        assert!(state.read_ok().motd.message.is_empty());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn bounded_motd_message_truncates_legacy_state() {
-        let oversized = format!("{}\n{}", "a".repeat(MOTD_MAX_BYTES), "b".repeat(100));
-        let bounded = bounded_motd_message(&oversized);
-        assert!(bounded.len() <= MOTD_MAX_BYTES + 64, "{}", bounded.len());
-        assert!(bounded.contains("truncated by the server"), "{bounded}");
-
-        let many_lines = "x\n".repeat(MOTD_MAX_LINES + 10);
-        let bounded = bounded_motd_message(&many_lines);
-        assert_eq!(bounded.lines().count(), MOTD_MAX_LINES + 1, "{bounded}");
-        assert!(bounded.ends_with("truncated by the server.]"), "{bounded}");
-    }
 }
 
 #[cfg(test)]

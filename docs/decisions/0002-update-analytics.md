@@ -22,8 +22,10 @@ centre call `note_update_placeholder`. That path opens the dashboard, writes a
 local note and adds a dismissible notification. It does not resolve a host,
 open a socket, compare versions or trust any reply. Help → What's New renders
 release notes compiled into the build; `help_release_feed` returns `None` and
-has no URL fallback. The Help menu already disables online help, support and
-Message of the Day because the client core exposes no command for them.
+has no URL fallback. The Help menu disables online help and support because the
+client core exposes no command for them. Message of the Day now uses the
+ForceCraft-specific `motd` command recorded in decision 0010; this record does
+not change that path.
 
 There is no analytics module, queue, identifier, beacon or consent store. The
 GUI depends on `eframe`, `egui_extras` and `forcecraft-client`; no update or

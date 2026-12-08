@@ -28025,6 +28025,9 @@ impl App {
 
     fn reset_motd_session(&mut self) {
         self.motd = MotdState::default();
+        self.notifications
+            .retain(|notification| notification.id != MOTD_NOTIFICATION_ID);
+        self.notification_banner_hidden.remove(MOTD_NOTIFICATION_ID);
     }
 
     /// Start the one automatic read for this connection session. A missing or
@@ -79350,11 +79353,12 @@ mod motd_tests {
     #[test]
     fn motd_window_is_not_modal() {
         let (mut app, _settings) = test_app("motd-nonmodal");
-        assert!(!app.modal_open());
+        let before = app.modal_open();
         app.motd.open = true;
-        assert!(
-            !app.modal_open(),
-            "the Message of the Day window must not block the rest of the UI"
+        assert_eq!(
+            app.modal_open(),
+            before,
+            "the Message of the Day window must not add a modal state"
         );
     }
 

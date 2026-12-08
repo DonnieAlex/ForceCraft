@@ -490,6 +490,18 @@ fn batch_arguments(arguments: &[String], size: usize) -> Vec<Vec<String>> {
     arguments.chunks(size).map(|chunk| chunk.to_vec()).collect()
 }
 
+/// Print a Message of the Day read. The server payload has no trailing
+/// newline; the terminal form adds one so the next shell prompt starts on its
+/// own line. Machine and `-s` forms keep the normal payload record.
+fn write_motd(out: &mut impl Write, output: OutputOptions, data: &str) {
+    if output.is_machine() || output.message_tags {
+        write_outcome(out, output, "user-motd", data);
+    } else {
+        let _ = writeln!(out, "{}", data.trim_end_matches('\n'));
+        let _ = out.flush();
+    }
+}
+
 /// Write a specification or raw payload after the session ends. Machine
 /// formats wrap the payload in one record; the default path is unchanged.
 fn write_outcome(
@@ -611,14 +623,14 @@ fn run_one(
     // supplies the sentence, so `-i` and `-d` keep their server message only.
     let motd_read = command == "motd"
         && !cmd_args.iter().any(|arg| arg == "-i" || arg == "-d");
-    if let Some(data) = outcome.spec.as_deref() {
-        if motd_read && data.is_empty() {
-            write_outcome(out, opts.output, func, MOTD_EMPTY_NOTE);
-        } else {
-            write_outcome(out, opts.output, func, data);
+    if motd_read {
+        match outcome.spec.as_deref() {
+            Some(data) if !data.is_empty() => write_motd(out, opts.output, data),
+            _ if !outcome.error => write_motd(out, opts.output, MOTD_EMPTY_NOTE),
+            _ => {}
         }
-    } else if motd_read && !outcome.error {
-        write_outcome(out, opts.output, func, MOTD_EMPTY_NOTE);
+    } else if let Some(data) = outcome.spec.as_deref() {
+        write_outcome(out, opts.output, func, data);
     }
     let mut exit = if outcome.error { 1 } else { 0 };
     if let Some(mv) = &move_command {
@@ -2782,6 +2794,23 @@ mod tests {
         assert!(MOTD_EMPTY_NOTE.contains("No Message of the Day is set"));
         let all = help_text(None);
         assert!(all.contains("motd [-o|-i|-d]"), "{all}");
+
+        let mut out = Vec::new();
+        write_motd(&mut out, OutputOptions::default(), "hello");
+        assert_eq!(out, b"hello\n");
+
+        let mut out = Vec::new();
+        write_motd(
+            &mut out,
+            OutputOptions {
+                format: Format::Json,
+                ..OutputOptions::default()
+            },
+            "hello",
+        );
+        let json = String::from_utf8_lossy(&out);
+        assert!(json.contains("\"data\""), "{json}");
+        assert!(json.contains("hello"), "{json}");
     }
 
     #[test]
