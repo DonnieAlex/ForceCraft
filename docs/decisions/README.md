@@ -34,3 +34,7 @@ unimplemented.
   and fetch stay refusals, remote/remotes/zip/unzip are non-goals for the
   0.2.x line, and any future transport must reuse the session with
   repository-scoped permissions, atomic refs and package validation.
+- [0010 — Client identity, retry and language boundaries](0010-client-option-boundaries.md)
+  — `-H` and `P4HOST` set the reported host, `-r` retries only pre-command
+  connection timeouts (0-10) with no replay, messages stay English-only with
+  explicit refusals, and `--script` is refused because no engine exists.

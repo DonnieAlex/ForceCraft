@@ -463,7 +463,8 @@ impl<'a> Session<'a> {
         let policy = net::trust_policy(cfg.ca_file.as_deref(), pinned, cfg.insecure);
         let mut link = net::connect_with_proxy(&cfg.addr, policy, cancel.as_ref(), proxy)
             .map_err(|error| open_failure(cancel.as_ref(), error))?;
-        let greeted = net::greet(&mut link.conn, &cfg.addr, &cfg.user, &cfg.client, &cfg.cwd);
+        let greeted =
+            net::greet(&mut link.conn, &cfg.addr, &cfg.user, &cfg.client, &cfg.cwd, &cfg.host);
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(open_failure(cancel.as_ref(), net::cancelled_message()));
         }
@@ -3319,6 +3320,43 @@ mod tests {
         token.cancel();
         let outcome = runner.join().unwrap();
         assert_eq!(outcome.err().as_deref(), Some(net::CANCELLED));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn configured_host_is_reported_in_greeting_and_command() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(hello.func(), Some("protocol"));
+            assert_eq!(hello.get_str("host"), Some("build-01.example"));
+            let mut reply = Message::new();
+            reply.put("func", "protocol");
+            stream.write_all(&encode(&reply)).unwrap();
+            stream.flush().unwrap();
+
+            let command = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(command.func(), Some("user-info"));
+            assert_eq!(command.get_str("host"), Some("build-01.example"));
+            let mut release = Message::new();
+            release.put("func", "release");
+            stream.write_all(&encode(&release)).unwrap();
+            stream.flush().unwrap();
+            // Read the release acknowledgement so the client can finish.
+            let _ = decode(&mut stream);
+        });
+
+        let mut cfg = test_config(port);
+        cfg.host = "build-01.example".to_string();
+        let mut ui = SilentUi;
+        let session = Session::open(&cfg, &mut ui).expect("open a session");
+        let outcome = session.run("user-info", &[]).expect("run info");
+        assert!(!outcome.error);
         server.join().unwrap();
     }
 
