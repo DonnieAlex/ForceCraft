@@ -18730,7 +18730,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 send_message_line(
                                     &mut stream,
                                     RANDOM_UNAVAILABLE_CODE,
-                                    RANDOM_PASSWORD_REFUSED,
+                                    RANDOM_LOGIN_REFUSED,
                                     &[],
                                 )?;
                                 send_release(&mut stream)?;
@@ -18776,7 +18776,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send_message_line(
                                 &mut stream,
                                 RANDOM_UNAVAILABLE_CODE,
-                                RANDOM_PASSWORD_REFUSED,
+                                RANDOM_LOGIN_REFUSED,
                                 &[],
                             )?;
                             send_release(&mut stream)?;
