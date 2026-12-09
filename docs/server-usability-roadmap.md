@@ -234,8 +234,10 @@ Indexes: `(client, depot)`, `(depot, rev)`, `(change)`, `(client, change)`,
 - `blobs/<aa>/<bb>/<sha256>`; atomic temp-file write + rename.
 - `revisions.content_id` references the blob; `digest` remains the
   p4-visible MD5.
-- Deduplicate identical content automatically; optional zstd/gzip per blob
-  with a stored-compression flag.
+- Deduplicate identical content automatically. The optional zstd/gzip
+  compression idea in the original design note was never implemented; every
+  blob is a whole, uncompressed body and a literal `+C` request is refused
+  (§6.6).
 - Stream upload from `client-WriteFile` chunks directly to a temp file while
   hashing; never accumulate a full asset in memory.
 - 64-bit sizes and quotas; disk-full and interrupted-transfer recovery.
@@ -349,7 +351,8 @@ Targets:
   - known base types (`text`, `binary`, `symlink`, `apple`, `resource`,
     `unicode`, …);
   - valid modifiers (`+l`, `+S`, `+C`, `+w`, `+x`, `+k`, `+ko`, `+m`, `+D`,
-    `+E`, …);
+    `+E`, …), with a literal `+C`/`+D` request refused before mutation and
+    the typemap's `+C` row marker kept only for display (§6.6);
   - pattern syntax (`//depot/...`, `....ext`, `*`, `%%` rules as supported);
   - duplicate/conflicting patterns and empty filetype/pattern;
   - unsupported combinations explained inline.
@@ -429,6 +432,36 @@ Verified against the reference server on 2026-12-08 (EV-010 869–878):
   not reference-verified and are not treated as text storage for `+C`; only
   the five confirmed bases above receive it. A later reference pass can either
   confirm or narrow the accepted set.
+
+### 6.6 Storage-modifier decision (EV-010 1277–1286)
+
+Revision, shelf and archive bodies are stored as one whole blob per distinct
+body under `blobs/<aa>/<bb>/<sha256>`. Identical bodies share that blob; the
+p4-visible MD5 and byte size describe the uncompressed content. The store has
+no compression codec, delta chain or archive trigger, so only storage forms it
+can actually provide are accepted.
+
+| Token | Decision | Testable effect |
+|---|---|---|
+| `+F` | accepted | keeps the token; the body is a full CAS blob at its exact byte size |
+| `+S`, `+S1`–`+S3` | accepted | keeps the token; a successful submit prunes older revision rows while `head_rev` stays monotonic |
+| `+C` | refused when written literally in `-t` or `reopen -t`; kept only as the server-assigned compatibility display marker of §6.5 and in the historical `ctext`/`cxtext` aliases | no compression; the body is still a full blob |
+| `+D` | refused in client types and typemap rows | no delta encoding; no new file type carries `+D` |
+| `+X`, `+E` | refused | the server runs no archive trigger |
+| other letters, `+S0`, `+S4` and above | refused | explicit validation reason, no mutation |
+
+A literal storage request fails before an open or spec write with
+`+C is refused: compressed storage is not implemented by this content-addressed store`
+or `+D is refused: delta storage is not implemented by this content-addressed store`.
+The typemap is the one compatibility exception: `typemap -o` echoes the row
+text verbatim and the canonical applied type can carry the `+C` label so the
+verified display and parity behavior in §6.5 is unchanged. That label never
+changes physical storage, and it cannot be requested directly with `-t`.
+Historical aliases keep their compatibility spelling for the same reason.
+`+l` exclusive opens, `+k`/`+ko` keyword expansion and the client `+x`/`+w`/`+m`
+handling are unaffected by this decision. Type validation, blob accounting and
+the client help wording are covered by EV-010 1277–1286; `fcc help filetypes`
+lists `+C` and `+D` as refused and describes the full-blob store.
 
 ---
 
@@ -595,4 +628,6 @@ remains opt-in; the default path keeps the whole-map snapshot.
   types.
 - Whether multi-server deployments need lock leases or commit-server forwarding
   only.
-- Blob compression policy by type and per-depot quota defaults.
+- Blob compression policy by type is closed for this server: there is no
+  per-blob compression and a literal `+C` is refused (§6.6). Per-depot quota
+  defaults remain open.

@@ -1,0 +1,21 @@
+Issue #561: typemap display and parity boundary
+
+The typemap remains a compatibility surface: its row text is echoed verbatim by
+typemap -o and the applied type keeps the reference-verified canonical display
+from EV-010 869-878. The focused tests still observe:
+
+  text -> text+C, unicode -> unicode+C, symlink -> symlink+C,
+  text+Sw -> text+CSw, text+ko -> text+Cko,
+  text+D -> text (legacy row, marker suppressed),
+  binary+C -> binary, binary+Cl -> binary+l.
+
+add_applies_typemap_storage_and_keeps_matching_case_sensitive still observes
+text+C and text+CSw on opened rows for a bare text row and a text+Sw row.
+This display is a label only; the body is still a full CAS blob (record 1279).
+
+New typemap rows are validated with the same decision as client types except
+for the historical +C display marker: text+C passes, text+D is refused with
+"line 1: ... delta storage ...". A literal +C in -t is still refused, so the
+marker cannot be requested directly even though a legacy row can display it.
+The GUI typemap editor label was not changed by this lane; its modifier list is
+recorded as residual in record 1286.

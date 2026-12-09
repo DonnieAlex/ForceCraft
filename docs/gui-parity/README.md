@@ -91,6 +91,14 @@ and store+lazy modes. The last full workspace run recorded 1292 tests (server
 651, client 210, GUI 431); the GUI suite is 431 tests at this head, across nine
 unit targets, one replication integration target and two empty doc-test targets.
 
+Storage-modifier semantics are documented in
+[`../server-usability-roadmap.md`](../server-usability-roadmap.md#66-storage-modifier-decision-ev-010-12771286):
+`+F` and `+S1`–`+S3` are accepted with full CAS bodies and real retention,
+literal `+C`/`+D` requests are refused before mutation, and the typemap keeps
+its verified display marker while `fcc help filetypes` describes the store
+honestly. Live and focused records are EV-010 1277–1286; lane #560 owns
+1267–1276 and merges first, so this lane does not renumber earlier records.
+
 ## 1. Purpose and rules of engagement
 
 1. **One row, one outcome.** Every row names a verifiable acceptance check. A

@@ -1,0 +1,23 @@
+Issue #561: client help accuracy
+
+Observed from the built client with `fcc help filetypes`:
+
+  +F          full content-addressed body; the exact storage form on this server
+  +S          keep only the head revision
+  +S1..+S3    keep that many revisions; the supported retention range is 1-3
+
+  Every revision body is stored whole under its SHA-256 content address.
+  Identical bodies share one blob; there is no compression or delta chain,
+  so +F is the exact form and +S<n> only prunes older revision records.
+
+  Refused modifiers:
+    +C          compressed storage is not implemented by this content-addressed store
+    +D          delta storage is not implemented by this content-addressed store
+    +X and +E   need an archive trigger, which this server does not run
+
+The help also states that a literal +C/+D in -t is refused before the file is
+opened, that ctext/cxtext are compatibility spellings whose +C token is only a
+type label, and that a typemap-applied label never changes physical storage.
+The client test help_filetypes_covers_bases_modifiers_and_aliases now checks
+both refusal lines, the storage-model paragraph and the absence of the older
+"accepted for compatibility; storage stays" wording.

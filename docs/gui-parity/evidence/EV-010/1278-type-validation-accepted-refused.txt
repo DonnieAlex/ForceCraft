@@ -1,0 +1,27 @@
+Issue #561: type validation and precise refusal reasons
+
+validate_type splits literal storage requests from alias-expanded tokens. A
+literal +C/+D in the argument is refused before alias expansion and before any
+open or spec write:
+
+  +C is refused: compressed storage is not implemented by this content-addressed store
+  +D is refused: delta storage is not implemented by this content-addressed store
+
+Accepted spellings observed in the focused test:
+  text+F -> text+F, binary+F -> binary+F, text+FSw -> text+FSw,
+  text+S -> text+S, text+S1/S2/S3 -> unchanged, text+FS2 -> text+FS2.
+
+Refused spellings observed in the focused test:
+  text+C, text+CDFSw, +C, ctext+C -> +C reason;
+  text+D, text+FDC, +D -> +D reason.
+  text+X and text+E -> archive trigger reason;
+  text+Q -> unsupported modifier; text+S0 and text+S9 -> range 1-3.
+
+The historical aliases ctext/cxtext remain compatibility spellings and expand
+to the canonical text+C/text+Cx display token; they are not requests to
+compress. Typemap rows may carry the same display marker but a row with +D is
+refused with a line-numbered delta-storage reason.
+
+Handler check: a user-add -t text+C and a user-add -t text+D each produced a
+client-Message with a reason field naming the missing storage form; state.read_ok()
+still had zero opened rows and zero file rows after both commands.

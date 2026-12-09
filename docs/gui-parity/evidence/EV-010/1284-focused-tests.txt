@@ -1,0 +1,29 @@
+Issue #561: focused test runs
+
+Server, filter filetype_semantics_tests:
+  running 7 tests; 7 passed; 0 failed
+
+Server, filter refused_storage_requests_leave_the_state_unchanged:
+  running 1 test; 1 passed; 0 failed
+
+Server, filter storage_blob_tests and typemap_tests were exercised by the full
+binary run below:
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft
+  test result: ok. 440 passed; 0 failed
+
+Client:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client
+  134 + 67 + 9 passed; 0 failed (210 total; two empty doc-test targets)
+
+New or changed tests:
+  filetype_semantics_tests::storage_modifier_decision_table_is_explicit
+  filetype_semantics_tests::unsupported_storage_modifiers_are_rejected_explicitly
+  typemap_tests::typemap_rows_cannot_request_delta_storage
+  typemap_tests::typemap_text_types_gain_the_display_marker_on_add
+  storage_blob_tests::accepted_storage_types_use_one_full_blob_per_distinct_body
+  stream_creation_tests::retention_modifier_purges_older_revisions_on_submit
+  stream_creation_tests::refused_storage_requests_leave_the_state_unchanged
+  client help_filetypes_covers_bases_modifiers_and_aliases

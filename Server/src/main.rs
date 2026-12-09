@@ -17044,7 +17044,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send_message_line(
                                 &mut stream,
                                 "301996597",
-                                "Not archiving %depotFile%%depotRev%: stored in delta format (+D).",
+                                "Not archiving %depotFile%%depotRev%: text revisions stay in the full content store.",
                                 &[("depotFile", &depot), ("depotRev", &format!("#{}", rv.rev))],
                             )?;
                         }
@@ -29897,6 +29897,21 @@ fn filetype_parts(kind: &str) -> (String, String) {
     }
 }
 
+const COMPRESSION_UNAVAILABLE_REASON: &str =
+    "compressed storage is not implemented by this content-addressed store";
+const DELTA_UNAVAILABLE_REASON: &str =
+    "delta storage is not implemented by this content-addressed store";
+
+/// Storage tokens written directly in a type request, before alias expansion.
+/// A historical alias such as `ctext` is a compatibility spelling, not a
+/// request to compress; only a literal `+C`/`+D` asks for a storage form.
+fn explicit_storage_requests(kind: &str) -> impl Iterator<Item = char> + '_ {
+    let modifiers = kind.split_once('+').map(|(_, mods)| mods).unwrap_or("");
+    modifiers
+        .chars()
+        .filter(|ch| matches!(ch, 'C' | 'D'))
+}
+
 /// Parse a modifier string into canonical tokens. `+ko` is one token and
 /// `+S<n>` keeps its retention count. Unknown and unsupported tokens are
 /// rejected instead of being stored silently.
@@ -29957,11 +29972,23 @@ fn parse_filetype_modifiers(modifiers: &str) -> Result<Vec<String>, String> {
 
 /// Expand an alias and validate every modifier. Returns the canonical type
 /// string. A leading `+` stays partial so `reopen -t +x` can merge with the
-/// current base.
-fn validate_filetype(kind: &str) -> Result<String, String> {
+/// current base. `typemap_compat` keeps the historical `+C` display marker in
+/// typed spec rows; no other caller may ask for a storage form the CAS cannot
+/// provide.
+fn validate_type(kind: &str, typemap_compat: bool) -> Result<String, String> {
     let kind = kind.trim();
     if kind.is_empty() {
         return Err("empty filetype".to_string());
+    }
+    for ch in explicit_storage_requests(kind) {
+        let reason = match ch {
+            // A typed row may carry the reference display marker, but a
+            // client-requested `+C` would promise compression we do not do.
+            'C' if typemap_compat => continue,
+            'C' => COMPRESSION_UNAVAILABLE_REASON,
+            _ => DELTA_UNAVAILABLE_REASON,
+        };
+        return Err(format!("+{ch} is refused: {reason}"));
     }
     let (base, modifiers) = filetype_parts(kind);
     let base = base.to_ascii_lowercase();
@@ -29979,6 +30006,17 @@ fn validate_filetype(kind: &str) -> Result<String, String> {
         out.push_str(&tokens.join(""));
     }
     Ok(out)
+}
+
+/// Validate a type supplied by a client command or a detected add.
+fn validate_filetype(kind: &str) -> Result<String, String> {
+    validate_type(kind, false)
+}
+
+/// Validate a typemap row type. The row spelling is kept verbatim for the
+/// specification round-trip, including the historical `+C` display marker.
+fn validate_typemap_type(kind: &str) -> Result<String, String> {
+    validate_type(kind, true)
 }
 
 /// Merge a partial `+modifier` type onto a concrete base.
@@ -31096,7 +31134,7 @@ fn validate_typemap_table(table: &str) -> Result<(), String> {
             return Err(format!("line {number}: expected '<filetype> <path pattern>'"));
         }
         let (kind, pattern) = (parts[0], parts[1]);
-        let canonical = match validate_filetype(kind) {
+        let canonical = match validate_typemap_type(kind) {
             Ok(canonical) => canonical,
             Err(reason) => return Err(format!("line {number}: {reason}")),
         };
@@ -31130,11 +31168,13 @@ fn validate_typemap_table(table: &str) -> Result<(), String> {
 /// Effective file type for a path matched by the server TypeMap.
 ///
 /// The reference server stores the table text verbatim, so `typemap -o` echoes
-/// a bare `text` unchanged. The type applied by `add` is canonicalised: a
-/// text-storage base carries the compressed-storage modifier unless the row
-/// already selects another storage form, and a compression modifier on a
-/// binary-storage base is dropped. An explicit `add -t` bypasses this helper.
-/// Observed against the reference server in EV-010 869-878.
+/// a bare `text` unchanged. The applied type is canonicalised for display: a
+/// text-storage base gains the historical `+C` marker unless the row selects
+/// another storage form, and `+C` on a binary-storage base is dropped. The
+/// marker is a compatibility token only; every body is still a full CAS blob.
+/// `+D` is dropped by the same display rule and is refused when requested
+/// directly. An explicit `add -t` bypasses this helper. Observed against the
+/// reference server in EV-010 869-878; storage decision in EV-010 1277-1286.
 fn typemap_effective_type(kind: &str) -> String {
     const TEXT_STORAGE: &[&str] = &["text", "unicode", "utf8", "utf16", "symlink"];
     let (base, modifiers) = filetype_parts(kind);
@@ -31144,9 +31184,9 @@ fn typemap_effective_type(kind: &str) -> String {
     let storage = |wanted: &[char]| modifiers.chars().any(|ch| wanted.contains(&ch));
     let mut canonical = String::new();
     if text_storage {
-        // +D selects delta storage, +F full storage and +X uncompressed
-        // storage; each suppresses compression. Delta is not reported in the
-        // effective type, while +F and +X are.
+        // +D is a display-only legacy token here; it is never stored on a
+        // file and never selects delta encoding. +F is the exact full-blob
+        // form. Each suppresses the inherited +C display marker.
         let has_delta = storage(&['D']);
         if !has_delta && !storage(&['C', 'F', 'X']) {
             canonical.push('C');
@@ -34147,8 +34187,39 @@ mod stream_creation_tests {
         assert_eq!(record.head_rev, 2);
         assert_eq!(record.revisions.len(), 1, "only the head revision is kept");
         assert_eq!(record.revisions[0].rev, 2);
+        let head_blob = record.revisions[0].content_id.clone();
         drop(st);
+        // Retention prunes revision rows; the head body stays a full blob and
+        // no delta representation is introduced.
+        let root_s = root.to_string_lossy().into_owned();
+        let head_path = blob_path(&root_s, &head_blob).expect("valid blob id");
+        assert_eq!(std::fs::metadata(head_path).unwrap().len(), 4);
+        assert_eq!(read_blob(&root_s, &head_blob).unwrap(), b"two\n");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refused_storage_requests_leave_the_state_unchanged() {
+        let (root, state, workspace_s) =
+            ft_workspace("filetype-refused", &[("refused.txt", b"body\n")]);
+        let local = format!("{workspace_s}/refused.txt");
+        for (kind, reason) in [
+            ("text+C", "compressed storage"),
+            ("text+D", "delta storage"),
+        ] {
+            let add = cwd_args("user-add", &workspace_s, &["-t", kind, local.as_str()]);
+            let frames = run(&root, &state, &[add]);
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.get_str("reason").is_some_and(|r| r.contains(reason))),
+                "no precise reason for {kind}: {frames:?}"
+            );
+            let st = state.read_ok();
+            assert!(st.opened.is_empty(), "{kind} wrote an open record");
+            assert!(st.files.is_empty(), "{kind} wrote a file record");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -35117,6 +35188,45 @@ mod storage_blob_tests {
         assert_eq!(one, two);
         assert_eq!(read_blob(&root_s, &one).unwrap(), b"hello");
         assert!(blob_path(&root_s, &one).unwrap().is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accepted_storage_types_use_one_full_blob_per_distinct_body() {
+        let root = scratch("accounting");
+        let root_s = root.to_string_lossy().into_owned();
+        // A highly compressible body still occupies its exact byte count:
+        // there is no compression, delta chain or per-revision copy.
+        let body = b"repeat repeat repeat repeat repeat repeat repeat\n";
+        let ids: Vec<String> = (0..3).map(|_| write_blob(&root_s, body).unwrap()).collect();
+        assert!(ids.iter().all(|id| id == &ids[0]));
+        let other = write_blob(&root_s, b"different body\n").unwrap();
+        assert_ne!(other, ids[0]);
+
+        fn count_blobs(root: &std::path::Path) -> usize {
+            let mut files = Vec::new();
+            fn visit(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+                let Ok(entries) = std::fs::read_dir(dir) else { return };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        visit(&path, files);
+                    } else {
+                        files.push(path);
+                    }
+                }
+            }
+            visit(&root.join("blobs"), &mut files);
+            files.len()
+        }
+        assert_eq!(count_blobs(&root), 2, "identical bodies share one blob");
+        let path = blob_path(&root_s, &ids[0]).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), body.len() as u64);
+        assert_eq!(read_blob(&root_s, &ids[0]).unwrap(), body);
+        // The accepted storage tokens keep their spelling and use this store.
+        for kind in ["text+F", "text+S", "text+S1", "text+S3", "text+FS2"] {
+            assert_eq!(validate_filetype(kind).as_deref(), Ok(kind), "{kind}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -36190,11 +36300,56 @@ mod filetype_semantics_tests {
     fn unsupported_storage_modifiers_are_rejected_explicitly() {
         let error = validate_filetype("text+X").unwrap_err();
         assert!(error.contains("archive trigger"), "{error}");
+        let error = validate_filetype("text+E").unwrap_err();
+        assert!(error.contains("archive trigger"), "{error}");
         let error = validate_filetype("text+Q").unwrap_err();
         assert!(error.contains("unsupported modifier"), "{error}");
         let error = validate_filetype("text+S9").unwrap_err();
         assert!(error.contains("range 1-3"), "{error}");
-        assert_eq!(validate_filetype("text+CDFSw").as_deref(), Ok("text+CDFSw"));
+        let error = validate_filetype("text+S0").unwrap_err();
+        assert!(error.contains("range 1-3"), "{error}");
+    }
+
+    #[test]
+    fn storage_modifier_decision_table_is_explicit() {
+        // Accepted: +F is the exact physical form and +S<n> is real retention.
+        for (input, canonical) in [
+            ("text+F", "text+F"),
+            ("text+FSw", "text+FSw"),
+            ("text+S", "text+S"),
+            ("text+S1", "text+S1"),
+            ("text+S2", "text+S2"),
+            ("text+S3", "text+S3"),
+            ("binary+F", "binary+F"),
+        ] {
+            assert_eq!(validate_filetype(input).as_deref(), Ok(canonical), "{input}");
+        }
+        // Refused: no client request may promise compression or delta storage.
+        for input in ["text+C", "text+CDFSw", "+C", "ctext+C"] {
+            let error = validate_filetype(input).unwrap_err();
+            assert!(
+                error.contains("+C is refused") && error.contains("compressed storage"),
+                "{input}: {error}"
+            );
+        }
+        for input in ["text+D", "text+FDC", "+D"] {
+            let error = validate_filetype(input).unwrap_err();
+            assert!(
+                error.contains("+D is refused") && error.contains("delta storage"),
+                "{input}: {error}"
+            );
+        }
+        // Historical aliases remain compatibility spellings; their inherited
+        // +C marker is a typemap-style display token, not a storage request.
+        assert_eq!(validate_filetype("ctext").as_deref(), Ok("text+C"));
+        assert_eq!(validate_filetype("cxtext+w").as_deref(), Ok("text+Cxw"));
+        assert_eq!(validate_typemap_type("text+C").as_deref(), Ok("text+C"));
+        assert!(validate_typemap_type("text+D").is_err());
+        // Previously recorded locks and keyword/mode behavior stay intact.
+        assert!(filetype_is_exclusive("text+Sl"));
+        assert_eq!(filetype_keyword_mode("text+CSkw"), Some(true));
+        assert_eq!(filetype_download_perms("text+CSwx"), "rwx");
+        assert!(filetype_preserves_modtime("text+CSm"));
     }
 
     #[test]
@@ -36286,6 +36441,15 @@ mod typemap_tests {
     }
 
     #[test]
+    fn typemap_rows_cannot_request_delta_storage() {
+        let error = validate_typemap_table("text+D //depot/....txt").unwrap_err();
+        assert!(error.contains("delta storage"), "{error}");
+        assert!(error.contains("line 1"), "{error}");
+        // The historical +C display marker is still a valid spec row.
+        assert!(validate_typemap_table("text+C //depot/....txt").is_ok());
+    }
+
+    #[test]
     fn typemap_history_records_changes_skips_identical_and_caps() {
         let mut st = default_state();
         record_typemap_change(&mut st, "alice", "binary //depot/....png".to_string());
@@ -36323,8 +36487,9 @@ mod typemap_tests {
     }
 
     #[test]
-    fn typemap_text_types_gain_compressed_storage_on_add() {
-        // A bare text-storage row is stored unchanged but applied with +C.
+    fn typemap_text_types_gain_the_display_marker_on_add() {
+        // A bare text-storage row is stored unchanged but applied with the
+        // historical +C display marker. No body is compressed.
         for (mapped, effective) in [
             ("text", "text+C"),
             ("unicode", "unicode+C"),
@@ -36335,8 +36500,8 @@ mod typemap_tests {
             ("text+l", "text+Cl"),
             ("text+Sw", "text+CSw"),
             ("text+ko", "text+Cko"),
-            // +D selects delta storage and is not reported; it also suppresses
-            // compression. +F and +X select other storage forms.
+            // A legacy +D row is never applied to a file and never selects
+            // delta encoding; +F is the exact full-blob form.
             ("text+D", "text"),
             ("text+Dw", "text+w"),
             ("text+F", "text+F"),

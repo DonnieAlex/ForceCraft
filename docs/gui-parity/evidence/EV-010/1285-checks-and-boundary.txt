@@ -1,0 +1,24 @@
+Issue #561: checks, prose and numbering boundary
+
+Checks run in this worktree:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft  -> ok
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client            -> ok
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft                  -> Finished dev profile
+  ./scripts/check-original-prose.sh            -> original-prose: ok
+  git diff --check                             -> no output
+
+Changed paths:
+  Server/src/main.rs
+  Client/src/main.rs
+  docs/server-usability-roadmap.md (§3.2, §6.2, new §6.6, §9)
+  docs/gui-parity/README.md
+  docs/gui-parity/evidence/EV-010/1277-1286 and the EV-010 index
+
+This lane reserves 1277-1286. Lane #560 owns 1267-1276 and merges first; no
+earlier record was renamed or renumbered. Server/src/main.rs and Cargo.lock
+were not rebased or force-pushed. The server archive message no longer claims
+delta storage for text revisions; its message id and substitution tokens are
+unchanged.
