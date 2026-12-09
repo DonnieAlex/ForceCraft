@@ -7,6 +7,7 @@
 //! both servers rather than reaching into either process.
 
 use forcecraft::protocol::{decode, encode, Message};
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -1127,6 +1128,58 @@ fn has_error(frames: &[Message]) -> bool {
     frames.iter().any(|frame| frame.func() == Some("client-Message"))
 }
 
+/// One bounded content-write command. `source` and `body` are present only on
+/// the replica-side staging request: the signed descriptor carries neither.
+fn content_frame(
+    action: &str,
+    depot: &str,
+    body: &[u8],
+    source: Option<&str>,
+    include_body: bool,
+) -> Message {
+    let digest = Sha256::digest(body);
+    let id: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut msg = command_as_client(
+        "user-contentwrite",
+        &[action, depot, &id, &body.len().to_string()],
+        "alice",
+        "ws1",
+    );
+    msg.put("desc", "forwarded content");
+    if let Some(source) = source {
+        msg.put("sourceAddr", source);
+    }
+    if include_body {
+        msg.put("data", body);
+    }
+    msg
+}
+
+fn depot_files(server: &Server) -> String {
+    message_text(&request(server, &command("user-files", &["//depot/..."])))
+}
+
+fn all_changes(server: &Server) -> String {
+    message_text(&request(server, &command("user-changes", &[])))
+}
+
+fn archive_file(server: &Server, depot: &str) -> PathBuf {
+    server.root.join("archive").join(depot.trim_start_matches('/'))
+}
+
+fn content_replica_pair(tag: &str) -> (Server, Server) {
+    let commit = Server::start(&[("FORCECRAFT_FORWARD_USERS", "alice")], tag);
+    let replica = Server::start(
+        &[
+            ("FORCECRAFT_REPLICA", "1"),
+            ("FORCECRAFT_MASTER", &commit.addr),
+            ("FORCECRAFT_COMMIT_SERVER", &commit.addr),
+        ],
+        &format!("{tag}-replica"),
+    );
+    (commit, replica)
+}
+
 fn edge_files(server: &Server) -> String {
     message_text(&request(
         server,
@@ -1217,4 +1270,168 @@ fn replication_snapshot_replay_is_refused_between_two_servers() {
     assert_eq!(applied_stamp(&edge), ts2);
     let files = edge_files(&edge);
     assert!(files.contains("a.txt") && files.contains("b.txt"), "{files:?}");
+}
+
+/// One supported content write is applied only on the commit server. The
+/// replica shows the new file only after the next `p4 pull`.
+#[test]
+fn replication_forwards_one_content_write_and_refreshes_only_on_pull() {
+    let (commit, replica) = content_replica_pair("content-commit");
+
+    let pulled = message_text(&request(&replica, &command("user-pull", &[])));
+    assert!(
+        pulled.contains("Pulled change"),
+        "replica did not pull the empty snapshot: {pulled:?}"
+    );
+    assert!(!depot_files(&replica).contains("fwd.txt"));
+
+    let body = b"forwarded body";
+    let reply = message_text(&request(
+        &replica,
+        &content_frame("add", "//depot/fwd.txt", body, None, true),
+    ));
+    assert!(
+        reply.contains("fwd.txt - added in change"),
+        "the content write was not relayed: {reply:?}"
+    );
+
+    // The commit server owns the write; the replica snapshot is untouched.
+    assert!(depot_files(&commit).contains("fwd.txt"));
+    assert_eq!(
+        std::fs::read(archive_file(&commit, "//depot/fwd.txt")).expect("commit archive"),
+        body
+    );
+    assert!(!depot_files(&replica).contains("fwd.txt"));
+    assert!(!archive_file(&replica, "//depot/fwd.txt").exists());
+
+    // Refresh happens only on pull. A master signing two different snapshots
+    // inside one second would make the second one an equal-timestamp replay,
+    // so cross the second boundary before pulling again.
+    std::thread::sleep(Duration::from_millis(1_100));
+    let pulled = message_text(&request(&replica, &command("user-pull", &[])));
+    assert!(
+        pulled.contains("Pulled change"),
+        "the second pull was refused: {pulled:?}"
+    );
+    assert!(depot_files(&replica).contains("fwd.txt"));
+    assert_eq!(
+        std::fs::read(archive_file(&replica, "//depot/fwd.txt")).expect("replica archive"),
+        body
+    );
+}
+
+/// The bounded subset refuses an oversized body, an unsupported action and a
+/// body whose SHA-256 does not match its declared id. None of them changes
+/// either server's depot state.
+#[test]
+fn replication_content_write_refuses_oversized_and_unsupported_without_state_change() {
+    let (commit, replica) = content_replica_pair("content-refuse");
+
+    let oversized = vec![7u8; 65_537];
+    let reply = message_text(&request(
+        &replica,
+        &content_frame("add", "//depot/big.txt", &oversized, None, true),
+    ));
+    assert!(
+        reply.contains("exceeds the 65536-byte forwarded subset limit"),
+        "oversized content was not refused: {reply:?}"
+    );
+
+    let reply = message_text(&request(
+        &replica,
+        &content_frame("replace", "//depot/bad.txt", b"body", None, true),
+    ));
+    assert!(
+        reply.contains("not in the forwarded subset"),
+        "unsupported action was not refused: {reply:?}"
+    );
+
+    let mut mismatched = content_frame("add", "//depot/bad.txt", b"correct", None, true);
+    mismatched.put("data", b"tamperd".as_slice());
+    let reply = message_text(&request(&replica, &mismatched));
+    assert!(
+        reply.contains("sha256 does not match"),
+        "a mismatched body was staged: {reply:?}"
+    );
+
+    // The same command sent straight to the commit server has no signed
+    // envelope, so it is refused even though the body is well formed.
+    let direct = message_text(&request(
+        &commit,
+        &content_frame("add", "//depot/direct.txt", b"body", None, true),
+    ));
+    assert!(
+        direct.contains("only through the signed forwarding channel"),
+        "an unsigned content write reached the commit handler: {direct:?}"
+    );
+
+    for path in ["big.txt", "bad.txt", "direct.txt"] {
+        assert!(!depot_files(&commit).contains(path));
+        assert!(!depot_files(&replica).contains(path));
+        let depot = format!("//depot/{path}");
+        assert!(!archive_file(&commit, &depot).exists());
+        assert!(!archive_file(&replica, &depot).exists());
+    }
+}
+
+/// Replaying a captured content write is refused by the signed counter, and a
+/// commit server that is gone produces an explicit error with no local write.
+#[test]
+fn replication_content_write_replay_and_transport_failure_leave_no_state_change() {
+    let (mut commit, replica) = content_replica_pair("content-replay");
+    let body = b"replay body";
+
+    // Stage the body once through the supported path, then send the same
+    // staged object to a different path under a test-controlled replica id.
+    let staged = message_text(&request(
+        &replica,
+        &content_frame("add", "//depot/staged.txt", body, None, true),
+    ));
+    assert!(
+        staged.contains("staged.txt - added in change"),
+        "staging write was refused: {staged:?}"
+    );
+
+    let descriptor = content_frame(
+        "add",
+        "//depot/replay.txt",
+        body,
+        Some(&replica.addr),
+        false,
+    );
+    let signed = signed_forward_frame("content-replay-replica", 1, &descriptor, SECRET);
+    let first = message_text(&request(&commit, &signed));
+    assert!(
+        first.contains("replay.txt - added in change"),
+        "the first signed content write was refused: {first:?}"
+    );
+    let changes = all_changes(&commit);
+
+    let replay = message_text(&request(&commit, &signed));
+    assert!(
+        replay.contains("replay rejected"),
+        "the captured content frame was not refused: {replay:?}"
+    );
+    assert_eq!(all_changes(&commit), changes, "a replay changed commit state");
+    assert_eq!(
+        std::fs::read(archive_file(&commit, "//depot/replay.txt")).expect("replay archive"),
+        body
+    );
+
+    // A missing commit server is reported precisely and never applied here.
+    commit.stop();
+    let failed = message_text(&request(
+        &replica,
+        &content_frame("add", "//depot/failed.txt", b"failed body", None, true),
+    ));
+    assert!(
+        failed.contains("is unreachable"),
+        "an unreachable commit was not reported: {failed:?}"
+    );
+    assert!(!depot_files(&replica).contains("failed.txt"));
+    assert!(!archive_file(&replica, "//depot/failed.txt").exists());
+
+    commit.restart(&[("FORCECRAFT_FORWARD_USERS", "alice")]);
+    assert!(!depot_files(&commit).contains("failed.txt"));
+    assert!(!archive_file(&commit, "//depot/failed.txt").exists());
 }

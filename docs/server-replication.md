@@ -1,16 +1,18 @@
 # Replicas and lock ownership
 
 Status: read-only replica mode · bounded in-server write/lock forwarding
-implemented · depot-content forwarding blocked
+implemented · bounded single-file depot-content forwarding implemented ·
+multi-frame content commands blocked
 
 ForceCraft has a single authoritative server process. That process owns depot
 content, changelists, opens and **all lock decisions**. There is no journal
 shipping or multi-master replication transport in this codebase, so a replica
 must not pretend to own locks or accept writes locally.
 
-A replica can forward a small, explicitly bounded metadata subset to the commit
-server over the authenticated replication channel. The commit server still makes
-the decision; the replica never applies the forwarded command itself.
+A replica can forward a small, explicitly bounded metadata/lock subset and one
+bounded single-file content write to the commit server over the authenticated
+replication channel. The commit server still makes the decision; the replica
+never applies a forwarded depot write itself and never decides a lock locally.
 
 ## Read-only replica mode
 
@@ -66,7 +68,8 @@ In replica mode:
 
 ## Forwarded write and lock subset
 
-The supported subset is deliberately metadata-only and single-round-trip:
+The supported subset is deliberately small and single-round-trip on the
+forwarding channel:
 
 | Command | Accepted form | Commit-server decision |
 |---|---|---|
@@ -74,13 +77,51 @@ The supported subset is deliberately metadata-only and single-round-trip:
 | `property -a` | `-n <name> -v <value>` with optional `-s <n>` | Admin/super check, property row |
 | `property -d` | `-n <name>` with optional `-s <n>` | Admin/super check, property row |
 | `change -d` | exactly one change number | Ownership/super check, open-file guard, change row |
+| `contentwrite` | `add`, `edit` or `delete`, one `//depot/...` path, SHA-256 id, decimal size, optional `desc` | Write permission, file state, digest/size verification, one submitted change |
 
 Everything else is outside the subset and returns the routing error above. In
-particular, content and workspace commands (`add`, `edit`, `delete`, `move`,
-`submit`, `shelve`, `unshelve`, `resolve`, `revert`, `integrate`, `merge`,
-`reopen`, `sync`) need multi-frame client interaction or blob transfer and are
-not forwarded by this path. Use the broker whole-command redirect for them, or
-perform them directly against the commit server.
+particular the ordinary content and workspace commands (`add`, `edit`, `delete`,
+`move`, `submit`, `shelve`, `unshelve`, `resolve`, `revert`, `integrate`, `merge`,
+`reopen`, `sync`) need multi-frame client interaction and are not forwarded by
+this path. Use the broker whole-command redirect for them, or perform them
+directly against the commit server. The `contentwrite` row is a separate,
+compact command for one small file; it does not make the ordinary commands
+forwardable.
+
+### Bounded depot-content writes
+
+`contentwrite` accepts four positional arguments — action (`add`, `edit` or
+`delete`), one concrete `//depot/...` path, the SHA-256 id of the staged body and
+its decimal size — plus an optional `desc` field for the change description.
+The body is carried in a keyed `data` field on the replica hop only. The subset
+accepts at most 65,536 bytes, one file, one action and one submitted change per
+command. An `add` requires that the file does not already exist; `edit` and
+`delete` require that it does. An `edit` must carry content. Wildcards, `..`,
+revision and `@` specifiers and non-`//depot/` paths are refused.
+
+The replica verifies the body's size and SHA-256 before staging it as an
+immutable object in its CAS. Staging writes no depot row, change, open record or
+lock and does not change the replica snapshot; an unreferenced object left by a
+failed forward is reclaimed by the existing CAS garbage collector. The signed
+`fc-forward` frame then carries only the compact descriptor and the replica's
+reachable `host:port`, so the existing request cap, counter, HMAC and in-flight
+cap apply unchanged. Set `FORCECRAFT_ADVERTISE_ADDR` on the replica when it sits
+behind NAT; otherwise its configured bind address and port are used.
+
+On the commit server the permission and file-state checks run before any body
+is fetched. The object is then fetched from that replica over the authenticated
+`fc-fetchblob` transport, which streams 64 KiB frames and verifies the declared
+size and SHA-256 before an atomic publish. The handler repeats the verification
+after reading the object. A bad digest, a wrong size, a truncated stream or an
+unreachable source produces one explicit error and no depot change. Only after
+every check passes are the file revision, change row and archive mirror written
+under one state write lock and saved. The commit server never accepts
+`contentwrite` outside the signed forwarding envelope; a direct request is
+refused.
+
+A successful content write changes the commit server only. The replica keeps its
+previous snapshot until the next `p4 pull`; there is no read-your-writes
+guarantee on the replica and no local write is applied on a failed forward.
 
 ### Topology and configuration
 
@@ -234,7 +275,10 @@ It must be refreshed by an external process; it does not poll or tail a journal.
 fetches every referenced blob that is missing locally over one authenticated
 `fc-fetchblob` connection; each object is SHA-256/size verified before the
 atomic publish. A pulled replica can serve `print`/`sync` without a separate
-blob copy step.
+blob copy step. A forwarded `contentwrite` uses the same transport in reverse:
+the replica stages the body in its CAS, the commit server fetches it with a
+signed `fc-fetchblob` request, and the same digest/size rules gate the depot
+change.
 
 Blob bodies stream in fixed 64 KiB frames, so sender and receiver memory use
 does not grow with the object size. A connection cut mid-body removes the
@@ -344,13 +388,14 @@ and open decision on the commit server.
 ## What is not implemented
 
 - Journal/replication transport from commit to replicas.
-- Forwarding depot-content or multi-frame write commands (`add`, `edit`,
+- Forwarding the ordinary multi-frame content commands (`add`, `edit`, `delete`,
   `submit`, `shelve`, `resolve`, `integrate`, and the rest of the write family).
-  They need a workspace/blob exchange that this relay does not carry; use the
-  broker or the commit server directly.
-- Applying a successful forwarded decision to the replica snapshot. The replica
-  keeps its previous snapshot until the next `p4 pull`; there are no
-  read-your-writes guarantees on the replica.
+  Only the compact single-file `contentwrite` row above is supported; the
+  ordinary commands still need a workspace exchange that this relay does not
+  carry. Use the broker or the commit server directly.
+- Applying a successful forwarded decision to the replica snapshot, including a
+  content write. The replica keeps its previous snapshot until the next
+  `p4 pull`; there are no read-your-writes guarantees on the replica.
 - Replica consistency checks, multi-commit-server failover or lock transfer.
 
 Those require a replication protocol and conflict model that do not exist in

@@ -9310,8 +9310,151 @@ fn forwarded_command_allowed(msg: &Message) -> Result<(), String> {
             }
             Ok(())
         }
+        "user-contentwrite" => forwarded_content_write(msg).map(|_| ()),
         _ => Err(format!("{func} is not in the forwarded subset")),
     }
+}
+
+/// Largest body accepted by the bounded depot-content forwarding subset.
+///
+/// One command carries one small file. The bound keeps the staged body in one
+/// CAS object and one 64 KiB transfer chunk, and keeps the signed descriptor
+/// far below the forwarding request cap.
+const FORWARD_CONTENT_MAX_BYTES: usize = 64 * 1024;
+
+/// One accepted depot-content write forwarded from a replica.
+///
+/// `blob_id` is the canonical lowercase SHA-256 content address. The body
+/// never travels on the signed forwarding channel: it is staged in the
+/// replica's CAS and fetched by the commit server over `fc-fetchblob`.
+struct ForwardContentWrite {
+    action: String,
+    depot: String,
+    blob_id: String,
+    size: u64,
+    description: String,
+}
+
+/// Validate the grammar of one bounded content write.
+///
+/// The command takes four positional arguments: action, depot path, SHA-256
+/// content id and decimal size. An optional `desc` field carries the change
+/// description. A keyed `data` field carries the body on the replica side and
+/// is stripped before the descriptor is signed.
+fn forwarded_content_write(msg: &Message) -> Result<ForwardContentWrite, String> {
+    if msg.func() != Some("user-contentwrite") {
+        return Err("not a content-write command".to_string());
+    }
+    let args = msg.args();
+    if args.len() != 4 {
+        return Err(
+            "a content write needs exactly four arguments: action, depot path, sha256 and size"
+                .to_string(),
+        );
+    }
+    let mut text = Vec::with_capacity(4);
+    for (index, arg) in args.iter().enumerate() {
+        text.push(
+            std::str::from_utf8(arg)
+                .map_err(|_| format!("content-write argument {} is not UTF-8", index + 1))?
+                .to_string(),
+        );
+    }
+    let action = &text[0];
+    if !matches!(action.as_str(), "add" | "edit" | "delete") {
+        return Err(format!(
+            "content action '{action}' is not in the forwarded subset"
+        ));
+    }
+    let depot = &text[1];
+    if !depot.starts_with("//depot/")
+        || depot.ends_with('/')
+        || depot.contains("..")
+        || depot.contains('*')
+        || depot.contains('@')
+        || depot.contains('#')
+        || depot.chars().any(char::is_control)
+    {
+        return Err("a content write needs one concrete //depot/ path".to_string());
+    }
+    let blob_id = forcecraft::blobtransfer::canonical_blob_id(&text[2])
+        .ok_or_else(|| "content write has an invalid sha256 id".to_string())?;
+    let size: u64 = text[3]
+        .trim()
+        .parse()
+        .map_err(|_| "content write has an invalid size".to_string())?;
+    if size > FORWARD_CONTENT_MAX_BYTES as u64 {
+        return Err(format!(
+            "content write of {size} bytes exceeds the {}-byte forwarded subset limit",
+            FORWARD_CONTENT_MAX_BYTES
+        ));
+    }
+    if action == "edit" && size == 0 {
+        return Err("an edit must carry content".to_string());
+    }
+    let description = msg.get_str("desc").unwrap_or("").to_string();
+    if description.len() > 1_024 {
+        return Err("content write description is too long".to_string());
+    }
+    Ok(ForwardContentWrite {
+        action: action.clone(),
+        depot: depot.clone(),
+        blob_id,
+        size,
+        description,
+    })
+}
+
+/// Whether a forwarded content source is a plain `host:port` with no framing
+/// characters. The address is signed by the replica and checked before the
+/// commit server opens a fetch connection to it.
+fn valid_content_source_addr(addr: &str) -> bool {
+    let addr = addr.trim();
+    if addr.is_empty() || addr.len() > 256 {
+        return false;
+    }
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty()
+        || !host.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'[' | b']' | b':')
+        })
+    {
+        return false;
+    }
+    port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+/// Address the commit server can reach to fetch staged content from this
+/// replica. Behind NAT an operator pins `FORCECRAFT_ADVERTISE_ADDR`; otherwise
+/// the replica's configured bind address and port are used.
+fn replica_source_addr() -> Result<String, String> {
+    if let Ok(value) = std::env::var("FORCECRAFT_ADVERTISE_ADDR") {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return if valid_content_source_addr(&value) {
+                Ok(value)
+            } else {
+                Err("FORCECRAFT_ADVERTISE_ADDR is not a valid host:port".to_string())
+            };
+        }
+    }
+    let bind = std::env::var("FORCECRAFT_BIND").unwrap_or_default();
+    let bind = bind.trim();
+    let host = if bind.is_empty() || bind == "0.0.0.0" || bind == "::" {
+        "127.0.0.1"
+    } else {
+        bind
+    };
+    let port = std::env::var("FORCECRAFT_PORT").unwrap_or_else(|_| "1666".to_string());
+    let port = port.trim();
+    let port = if port.is_empty() { "1666" } else { port };
+    let addr = format!("{host}:{port}");
+    if !valid_content_source_addr(&addr) {
+        return Err("cannot determine the replica's listening address".to_string());
+    }
+    Ok(addr)
 }
 
 /// Whether the commit server trusts this asserted user on the forwarding path.
@@ -9414,6 +9557,210 @@ fn decode_forward_request(msg: &Message, tls: bool, root: &str) -> Result<Messag
     Ok(inner)
 }
 
+/// Install one verified content write as a single submitted change.
+///
+/// The archive mirror and the file, revision and change rows are installed
+/// under one write lock and the state is saved before success is reported. A
+/// publish failure happens before any row is installed. If the save itself
+/// fails, the error is reported after the in-memory change was installed; that
+/// matches the existing submit path.
+fn commit_forwarded_content(
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    write: &ForwardContentWrite,
+    body: &[u8],
+    user: &str,
+    client: &str,
+) -> Result<u32, String> {
+    let now = unix_now();
+    let snapshot = ContentSnapshot::from_parts(
+        body.to_vec(),
+        write.blob_id.clone(),
+        body.len() as u64,
+        md5_hex(body),
+    );
+    let change = {
+        let mut st = state.write_ok();
+        if !ensure_history_for_write(&mut st, root, &write.depot) {
+            return Err(format!(
+                "the history for {} is unavailable; no change was committed",
+                write.depot
+            ));
+        }
+        write_archive_snapshot(root, &write.depot, &snapshot)
+            .map_err(|error| format!("could not publish the file body: {error}"))?;
+        note_state_mutation();
+        let change = st.next_change;
+        st.next_change += 1;
+        let next_rev = st
+            .files
+            .get(&write.depot)
+            .map(|record| record.head_rev + 1)
+            .unwrap_or(1);
+        let action = write.action.clone();
+        if let Some(record) = st.files.get_mut(&write.depot) {
+            record.head_rev = next_rev;
+            record.head_action = action.clone();
+            if record.head_type.is_empty() {
+                record.head_type = "text".to_string();
+            }
+            record.head_time = now;
+            record.head_mod_time = now;
+            record.head_change = change;
+            record.content = snapshot.content.clone();
+            record.content_id = snapshot.content_id.clone();
+            record.content_size = snapshot.content_size;
+            record.content_digest = snapshot.content_digest.clone();
+            record.revisions.push(Revision {
+                rev: next_rev,
+                action,
+                change,
+                time: now,
+                content: snapshot.content.clone(),
+                content_id: snapshot.content_id.clone(),
+                content_size: snapshot.content_size,
+                content_digest: snapshot.content_digest.clone(),
+            });
+        } else {
+            st.files.insert(
+                write.depot.clone(),
+                FileRecord {
+                    head_rev: 1,
+                    head_action: action.clone(),
+                    head_type: "text".to_string(),
+                    head_time: now,
+                    head_change: change,
+                    head_mod_time: now,
+                    client_file: write.depot.clone(),
+                    content: snapshot.content.clone(),
+                    content_id: snapshot.content_id.clone(),
+                    content_size: snapshot.content_size,
+                    content_digest: snapshot.content_digest.clone(),
+                    revisions: vec![Revision {
+                        rev: 1,
+                        action,
+                        change,
+                        time: now,
+                        content: snapshot.content.clone(),
+                        content_id: snapshot.content_id.clone(),
+                        content_size: snapshot.content_size,
+                        content_digest: snapshot.content_digest.clone(),
+                    }],
+                    history_lazy: false,
+                },
+            );
+        }
+        st.changes.insert(
+            change,
+            ChangeRecord {
+                number: change,
+                user: user.to_string(),
+                client: client.to_string(),
+                time: now,
+                description: write.description.clone(),
+                files: vec![write.depot.clone()],
+                status: "submitted".to_string(),
+                shelved: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        st.counters.insert("change".to_string(), change.to_string());
+        st.counters
+            .insert("maxCommitChange".to_string(), change.to_string());
+        change
+    };
+    save_state_to(root, "state.json", state)
+        .map_err(|error| format!("could not persist the change: {error}"))?;
+    Ok(change)
+}
+
+/// Apply one signed content write on the commit server.
+///
+/// Permission and file existence are decided before any content is fetched.
+/// The body is then fetched from the replica over the authenticated CAS
+/// transport and checked against the signed SHA-256 id and size. No depot row
+/// is touched until every check passes.
+fn handle_forwarded_content_write(
+    stream: &mut impl Write,
+    msg: &Message,
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    forwarded: bool,
+    user: &str,
+    client: &str,
+) -> std::io::Result<()> {
+    let mut reject = |message: String| -> std::io::Result<()> {
+        send_message_line(stream, "819997120", "%message%", &[("message", &message)])
+    };
+    if !forwarded {
+        return reject(
+            "A content write is available only through the signed forwarding channel.".to_string(),
+        );
+    }
+    let write = match forwarded_content_write(msg) {
+        Ok(write) => write,
+        Err(error) => return reject(format!("Forwarded content write rejected: {error}")),
+    };
+    if msg.get(b"data").is_some() {
+        return reject(
+            "A forwarded content write must stage its body in the CAS, not inline.".to_string(),
+        );
+    }
+    let source = msg.get_str("sourceAddr").unwrap_or_default();
+    if !valid_content_source_addr(source) {
+        return reject("Forwarded content write has no valid source address.".to_string());
+    }
+    {
+        let st = state.read_ok();
+        if !has_write_access(&st, user, &write.depot) {
+            return reject("You don't have permission for this operation.".to_string());
+        }
+        let exists = st.files.contains_key(&write.depot);
+        if write.action == "add" && exists {
+            return reject(format!("{} - the file already exists.", write.depot));
+        }
+        if write.action != "add" && !exists {
+            return reject(format!("{} - no such file.", write.depot));
+        }
+    }
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return reject("replication secret is not configured".to_string());
+    }
+    if let Err(error) = fetch_remote_blobs(source, root, std::slice::from_ref(&write.blob_id)) {
+        return reject(format!("Forwarded content could not be staged: {error}"));
+    }
+    let body = match read_blob(root, &write.blob_id) {
+        Ok(body) => body,
+        Err(error) => return reject(format!("Forwarded content is unavailable: {error}")),
+    };
+    if body.len() as u64 != write.size || sha256_hex(&body) != write.blob_id {
+        return reject("Forwarded content failed digest or size verification.".to_string());
+    }
+    match commit_forwarded_content(root, state, &write, &body, user, client) {
+        Ok(change) => {
+            let verb = match write.action.as_str() {
+                "add" => "added",
+                "edit" => "edited",
+                _ => "deleted",
+            };
+            send_message_line(
+                stream,
+                "301996240",
+                "%path% - %verb% in change %change%.",
+                &[
+                    ("path", &write.depot),
+                    ("verb", verb),
+                    ("change", &change.to_string()),
+                ],
+            )?;
+        }
+        Err(error) => return reject(error),
+    }
+    Ok(())
+}
+
 /// Send one command to the commit server over the authenticated replication
 /// channel and return every reply frame up to and including its `release`.
 ///
@@ -9488,13 +9835,50 @@ fn forward_to_commit(frame: &Message, root: &str) -> Result<Vec<Message>, String
     }
 }
 
+/// Verify and stage one content write in the replica's CAS, then replace the
+/// body with a compact descriptor that carries a source address the commit
+/// server can fetch from.
+///
+/// Staging writes only an immutable content-addressed object. It creates no
+/// local file, change, open or lock row and does not change the replica
+/// snapshot. An unreferenced object left by a failed forward is reclaimed by
+/// the existing CAS garbage collector.
+fn stage_forward_content(frame: &mut Message, root: &str) -> Result<(), String> {
+    let write = forwarded_content_write(frame)?;
+    let body = frame
+        .get(b"data")
+        .ok_or_else(|| "a content write on a replica needs a data body".to_string())?;
+    if body.len() as u64 != write.size {
+        return Err(format!(
+            "content write declares {} bytes but supplied {}",
+            write.size,
+            body.len()
+        ));
+    }
+    if sha256_hex(body) != write.blob_id {
+        return Err("content sha256 does not match the declared blob id".to_string());
+    }
+    write_blob(root, body).map_err(|error| format!("could not stage forwarded content: {error}"))?;
+    let source = replica_source_addr()?;
+    let mut descriptor = Message::new();
+    for (key, value) in &frame.fields {
+        if key.as_slice() != b"data" {
+            descriptor.put(key.as_slice(), value.as_slice());
+        }
+    }
+    descriptor.put("sourceAddr", source.as_str());
+    *frame = descriptor;
+    Ok(())
+}
+
 /// Relay the commit server's real reply for one forwarded write or lock.
 ///
 /// The client identity is copied from the replica's authenticated session so
 /// the commit server evaluates the same user, client and workspace. A transport
 /// failure becomes one explicit error line and a release; no handler ran on the
 /// replica, so no local open, lock, revision, change or property row can be
-/// created by the failed attempt.
+/// created by the failed attempt. A content write first stages its body in the
+/// replica's CAS; the signed forwarding channel carries only the descriptor.
 fn relay_forwarded_command(
     stream: &mut impl Write,
     msg: &Message,
@@ -9512,6 +9896,19 @@ fn relay_forwarded_command(
         .put("cwd", cwd)
         .put("host", host)
         .put("prog", prog);
+    if frame.func() == Some("user-contentwrite") {
+        if let Err(error) = stage_forward_content(&mut frame, root) {
+            let target = forward_target().unwrap_or_else(|| "commit".to_string());
+            send_message_line(
+                stream,
+                "822220069",
+                "%path% - forwarded command failed: %error%",
+                &[("path", &target), ("error", &error)],
+            )?;
+            send_release(stream)?;
+            return Ok(());
+        }
+    }
     match forward_to_commit(&frame, root) {
         Ok(replies) => {
             for reply in replies {
@@ -10851,7 +11248,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             // after the end user has authenticated here. Everything else gets
             // an explicit routing error. The replica never runs the local
             // handler for a forwarded or rejected command.
-            if forwarded_command_allowed(&msg).is_ok() {
+            if fname == "user-contentwrite" || forwarded_command_allowed(&msg).is_ok() {
                 relay_forwarded_command(
                     &mut stream, &msg, &user, &client, &cwd, &host, &prog, root,
                 )?;
@@ -10972,6 +11369,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         &[("id", &id)],
                     )?;
                 }
+                send_release(&mut stream)?;
+            }
+
+            // A bounded depot-content write is accepted only after the signed
+            // forwarding envelope has been verified and unwrapped. A direct
+            // request never carries the counter, HMAC or allowlist decision.
+            "user-contentwrite" => {
+                handle_forwarded_content_write(
+                    &mut stream,
+                    &msg,
+                    root,
+                    &state,
+                    forwarded_request,
+                    &user,
+                    &client,
+                )?;
                 send_release(&mut stream)?;
             }
 
@@ -35241,7 +35654,9 @@ mod replication_forward_tests {
 
     #[test]
     fn forwarded_subset_is_bounded() {
+        let sha = sha256_hex(b"body");
         for (func, args) in [
+            ("user-contentwrite", vec!["add", "//depot/a.txt", sha.as_str(), "4"]),
             ("user-lock", vec!["a.txt"]),
             ("user-unlock", vec!["a.txt"]),
             ("user-property", vec!["-a", "-n", "k", "-v", "v"]),
@@ -35277,6 +35692,88 @@ mod replication_forward_tests {
         // A read-only command never reaches the forwarding decision, but the
         // subset helper must still refuse it rather than widen by accident.
         assert!(forwarded_command_allowed(&frame("user-files", &[])).is_err());
+        // The ordinary multi-frame content commands stay outside the subset.
+        for func in ["user-add", "user-edit", "user-delete", "user-submit"] {
+            assert!(forwarded_command_allowed(&frame(func, &["a.txt"])).is_err());
+        }
+    }
+
+    #[test]
+    fn forwarded_content_write_grammar_is_bounded() {
+        let sha = sha256_hex(b"body");
+        let valid = frame(
+            "user-contentwrite",
+            &["edit", "//depot/a.txt", sha.as_str(), "4"],
+        );
+        let write = forwarded_content_write(&valid).expect("valid content write");
+        assert_eq!(write.action, "edit");
+        assert_eq!(write.depot, "//depot/a.txt");
+        assert_eq!(write.blob_id, sha);
+        assert_eq!(write.size, 4);
+        assert!(forwarded_command_allowed(&valid).is_ok());
+
+        for (func, args) in [
+            ("user-contentwrite", vec!["replace", "//depot/a.txt", sha.as_str(), "4"]),
+            ("user-contentwrite", vec!["add", "a.txt", sha.as_str(), "4"]),
+            ("user-contentwrite", vec!["add", "//depot/../a.txt", sha.as_str(), "4"]),
+            ("user-contentwrite", vec!["add", "//depot/a.txt", "not-hex", "4"]),
+            ("user-contentwrite", vec!["add", "//depot/a.txt", sha.as_str(), "x"]),
+            ("user-contentwrite", vec!["add", "//depot/a.txt", sha.as_str(), "65537"]),
+            ("user-contentwrite", vec!["edit", "//depot/a.txt", sha.as_str(), "0"]),
+            ("user-contentwrite", vec!["add", "//depot/a.txt", sha.as_str()]),
+        ] {
+            assert!(
+                forwarded_command_allowed(&frame(func, &args)).is_err(),
+                "{args:?} must not be forwardable"
+            );
+        }
+    }
+
+    #[test]
+    fn content_source_addr_is_bounded() {
+        assert!(valid_content_source_addr("127.0.0.1:1667"));
+        assert!(valid_content_source_addr("[::1]:1667"));
+        assert!(!valid_content_source_addr(""));
+        assert!(!valid_content_source_addr("host"));
+        assert!(!valid_content_source_addr("host:0"));
+        assert!(!valid_content_source_addr("host:not-a-port"));
+        assert!(!valid_content_source_addr("host:1667\nrelease"));
+        assert!(!valid_content_source_addr(&format!("{}:1667", "a".repeat(300))));
+    }
+
+    #[test]
+    fn staging_verifies_content_before_writing_the_cas() {
+        let root = std::env::temp_dir().join(format!("fc-stage-{}", random_hex(8).unwrap()));
+        std::fs::create_dir_all(&root).expect("create staging root");
+        let sha = sha256_hex(b"body");
+
+        let mut bad = frame(
+            "user-contentwrite",
+            &["add", "//depot/a.txt", sha.as_str(), "4"],
+        );
+        bad.put("data", b"bod!");
+        assert!(stage_forward_content(&mut bad, root.to_str().unwrap()).is_err());
+
+        let mut oversized = frame(
+            "user-contentwrite",
+            &["add", "//depot/a.txt", sha.as_str(), "65537"],
+        );
+        oversized.put("data", vec![0u8; 65_537].as_slice());
+        assert!(stage_forward_content(&mut oversized, root.to_str().unwrap()).is_err());
+
+        let mut good = frame(
+            "user-contentwrite",
+            &["add", "//depot/a.txt", sha.as_str(), "4"],
+        );
+        good.put("data", b"body".as_slice());
+        stage_forward_content(&mut good, root.to_str().unwrap()).expect("stage content");
+        assert!(good.get(b"data").is_none(), "body stayed in the signed descriptor");
+        assert!(!good.get_str("sourceAddr").unwrap_or_default().is_empty());
+        assert_eq!(
+            read_blob(root.to_str().unwrap(), &sha).expect("read staged blob"),
+            b"body"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

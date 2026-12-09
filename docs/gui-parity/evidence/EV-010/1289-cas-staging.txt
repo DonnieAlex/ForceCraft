@@ -1,0 +1,17 @@
+# Content staging and verification (issue #562)
+
+On the replica, the body's declared size and SHA-256 are checked before it is
+written into the content-addressed store. The signed frame then carries only the
+descriptor and a validated host:port from which the object can be fetched; the
+body is not duplicated in the forwarding request. Behind NAT an operator can pin
+that address with FORCECRAFT_ADVERTISE_ADDR.
+
+On the commit server, permission and file existence are decided first. The
+object is fetched with a signed fc-fetchblob request over the existing 64 KiB
+chunk transport, which checks every chunk size, the declared byte count and the
+SHA-256 digest before an atomic publish. The handler repeats the digest and size
+check on the bytes it reads. Only then are the revision, change row, counters
+and archive mirror written under one state write lock and saved. A truncation,
+wrong digest, wrong size or unreachable source produces one error and no depot
+change. A failed replica-side forward leaves no file, change or open row; the
+staged object is unreferenced and reclaimed by the existing CAS collector.

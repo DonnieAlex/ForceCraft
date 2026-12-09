@@ -1,0 +1,17 @@
+# Bounded content-write subset (issue #562)
+
+The forwarded subset gains one command, `contentwrite`, with exactly four
+positional arguments: action, one `//depot/...` path, a SHA-256 id and a decimal
+byte count. The action is `add`, `edit` or `delete`. An optional `desc` field
+carries the submitted change description. The body travels in a keyed `data`
+field only on the replica hop.
+
+The bound is one small file per command: 65,536 bytes, one action and one
+submitted change. Wildcards, `..`, `@` and `#` specifiers, paths outside
+`//depot/`, an edit with an empty body and a description longer than 1,024 bytes
+are refused. The ordinary `add`, `edit`, `delete`, `submit`, `shelve`, `resolve`
+and `integrate` commands stay outside the subset; this row does not widen them.
+
+The repository-transfer boundary in decision 0008 is untouched. This row moves
+depot content between two ForceCraft servers over the existing replication
+channel; it is not a repository fetch, push or package operation.

@@ -3567,3 +3567,30 @@ record was renumbered.
 Residual: no live interoperability matrix was re-run by this lane. Legacy
 unsigned mode still has no replay ordering; a legacy root with only a timestamp
 mirror refuses equal-timestamp retries until a strictly newer snapshot arrives.
+
+## Bounded depot-content forwarding (issue #562, 2026-12-09)
+
+The replica relay now accepts one bounded content row: add, edit or delete of a
+single file up to 65,536 bytes. The replica stages the body in its CAS, forwards
+a compact descriptor over the signed channel, and the commit server fetches the
+object with digest and size verification before applying one submitted change.
+No depot write is applied on the replica; its snapshot still changes only on the
+next pull. This lane adds 1287-1296 after lane #561 recorded 1277-1286; no
+earlier record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1287-subset-and-boundary.txt`](1287-subset-and-boundary.txt) | #562 | Accepted command grammar, one-file limit and the untouched repository-transfer boundary. |
+| [`1288-signed-channel.txt`](1288-signed-channel.txt) | #562 | Counter, HMAC, allowlist, permission check, in-flight cap and fail-closed behavior carry over. |
+| [`1289-cas-staging.txt`](1289-cas-staging.txt) | #562 | Replica staging, reverse fc-fetchblob verification and atomic commit-side application. |
+| [`1290-two-server-success.txt`](1290-two-server-success.txt) | #562 | One supported write on the commit server, no local write, then visibility after pull. |
+| [`1291-refusals.txt`](1291-refusals.txt) | #562 | Oversized, unsupported action, digest mismatch and unsigned direct request refused with no state change. |
+| [`1292-replay-and-failure.txt`](1292-replay-and-failure.txt) | #562 | Captured frame replay refused; unreachable commit leaves no local or commit file. |
+| [`1293-tests.txt`](1293-tests.txt) | #562 | Replication tests, binary suite and checker output with the new test names. |
+| [`1294-checks.txt`](1294-checks.txt) | #562 | Original prose, whitespace and compile checks. |
+| [`1295-docs-and-boundary.txt`](1295-docs-and-boundary.txt) | #562 | Operator doc changes and the unchanged decision 0008 boundary. |
+| [`1296-summary.txt`](1296-summary.txt) | #562 | Delivered behavior, numbering boundary and honest residual list. |
+
+Residual: the ordinary multi-frame content commands remain outside the subset,
+the replica needs a pull to see a forwarded write, and a failed state save after
+verification is reported as a failure without rolling back the in-memory change.

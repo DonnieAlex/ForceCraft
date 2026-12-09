@@ -1,0 +1,12 @@
+# Two-server success and pull-only refresh (issue #562)
+
+Two loopback server processes were started from the integration harness. The
+replica pulled the empty snapshot, then received one `contentwrite add` for
+`//depot/fwd.txt` with a 14-byte body. The relayed reply named the new change.
+The commit server listed the file and its archive held the exact body bytes.
+The replica listed no such file and had no archive entry, proving the write was
+not applied locally.
+
+After a short wait past the snapshot second boundary, the replica pulled again.
+The file and its body then appeared on the replica from the signed snapshot and
+the blob fetch. No other refresh path was used.

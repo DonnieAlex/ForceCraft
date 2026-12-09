@@ -1,0 +1,16 @@
+# Test runs (issue #562)
+
+Commands and results, with CARGO_TARGET_DIR set to the shared build directory:
+
+- `cargo test -p forcecraft replication`: 21 replication unit tests passed;
+  10 replication integration tests passed, 0 failed (2 filtered out in that
+  binary).
+- `cargo test -p forcecraft --bin forcecraft`: 448 passed, 0 failed.
+- `cargo check -p forcecraft`: finished the dev profile clean.
+
+New unit tests: `forwarded_subset_is_bounded`,
+`forwarded_content_write_grammar_is_bounded`, `content_source_addr_is_bounded`,
+`staging_verifies_content_before_writing_the_cas`. New integration tests:
+`replication_forwards_one_content_write_and_refreshes_only_on_pull`,
+`replication_content_write_refuses_oversized_and_unsupported_without_state_change`,
+`replication_content_write_replay_and_transport_failure_leave_no_state_change`.

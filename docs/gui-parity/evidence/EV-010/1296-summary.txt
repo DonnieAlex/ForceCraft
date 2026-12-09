@@ -1,0 +1,18 @@
+# Bounded content forwarding summary (issue #562)
+
+Delivered: `contentwrite` forwards add/edit/delete of one file up to 65,536 bytes
+from a replica to the commit server. The body is staged in the replica CAS and
+fetched by the commit server with digest and size verification; no partial depot
+write is applied on a failed attempt. The signed counter, HMAC, allowlist,
+permission checks, fail-closed behavior and in-flight cap are unchanged. The
+replica still refreshes only on pull.
+
+Records 1287-1296 follow lane #561's 1277-1286 range; no earlier record was
+renumbered.
+
+Residual: the ordinary multi-frame content commands are still outside the
+subset. Taking the write into the replica requires a pull, so there is no
+read-your-writes view there. If a state save fails after verification, the
+in-memory change is reported as failed but is not rolled back, matching the
+existing submit path. The live interoperability matrix was not re-run by this
+lane.
