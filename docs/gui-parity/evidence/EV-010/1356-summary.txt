@@ -1,0 +1,23 @@
+Evidence 1356 — summary and residual (issue #579, 2026-12-09)
+
+Delivered: the opt-in desktop helper advertises ten types the client opens as
+local paths (plain text, Markdown, Rust, Python, shell, C source/header, JSON,
+YAML and PNG). --mime accepts a subset and refuses every other well-formed
+type with a concrete reason. Registration remains per-user and opt-in;
+--default still keeps existing or unreadable defaults, and --uninstall removes
+only this entry. The tarball checker enforces the exact type set and refuses
+icon or association files. No icon ships, for the packaging reason in 1352.
+Release notes and operator docs were updated to match.
+
+Residual:
+  - the evidence index has the documented 1297-1346 gap until the five
+    preceding lanes merge; this lane did not fabricate their records;
+  - only script, packaging and documentation checks were run; no live GUI
+    frame was captured for a desktop double-click, and no real xdg-mime or
+    desktop database was modified;
+  - PNG is the only image type claimed because this build decodes PNG only;
+    other formats remain available through a user's Open With program;
+  - Windows and macOS association fragments remain out of scope.
+
+Confidence: high for the script and packaging claims, medium for the overall
+release claim until the round gate runs.

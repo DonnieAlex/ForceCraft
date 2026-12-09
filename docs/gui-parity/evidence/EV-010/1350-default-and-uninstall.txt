@@ -1,0 +1,23 @@
+Evidence 1350 — defaults stay opt-in and reversible (issue #579)
+
+A sandbox stub xdg-mime answered query default with three different states:
+text/plain belonged to other-editor.desktop, image/png already named this
+entry, application/json exited with a failure, and the remaining seven types
+had no default. The helper was invoked with --default on a private desktop
+directory.
+
+Observed:
+
+  "kept existing default for text/plain: other-editor.desktop"
+  "left default for application/json unchanged (query failed)"
+
+The stub log contained exactly eight "forcecraft-gui.desktop <type>" calls,
+one for each unclaimed type, and no call for text/plain or application/json.
+A plain install without --default made no xdg-mime default call even with the
+stub first on PATH and no display variables set.
+
+--uninstall removed only the entry the helper owned, printed "defaults were
+not changed", and reported that --default is ignored with --uninstall. The
+packaged path repeated the existing-default and uninstall checks (1353).
+
+Confidence: high; stubbed calls only, no real desktop database was touched.

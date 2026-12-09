@@ -1,0 +1,28 @@
+Evidence 1349 — explicit refusals (issue #579)
+
+The helper checks MIME syntax first, then membership in the supported set. A
+well-formed type outside the set is refused with a concrete reason:
+
+  image/jpeg       "this build's image paths decode PNG only; other image
+                    pixels are measured but not rendered"
+  image/svg+xml    same PNG-only reason
+  application/pdf  "the GUI has no document renderer for this type"
+  video/mp4        "the GUI has no audio or video preview"
+  application/octet-stream
+                   "binary content is not previewed; use an external
+                    Open With program"
+  inode/directory  "folders are selected by workspace path, not by a desktop
+                    MIME association"
+  application/x-unknown-format
+                   "not a text/config type or PNG that the GUI previews or
+                    diffs (see docs/os-integration.md)"
+
+Malformed syntax is still refused as "invalid MIME type: plain". A mixed list
+"text/plain;image/jpeg;" fails as a whole and writes no entry, so no partial
+advertisement is left behind.
+
+scripts/tests/test-install-gui-desktop.sh checks each refusal name and reason
+and the absence of an entry for the mixed list. The packaged helper was checked
+separately for image/jpeg and also wrote no entry.
+
+Confidence: high; deterministic local checks.

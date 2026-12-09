@@ -1,0 +1,20 @@
+Evidence 1353 — tarball gate and packaged path (issue #579)
+
+The throwaway archive in scripts/tests/test-release-tarball-desktop.sh has the
+same 15 members as the release layout. Observed gate result:
+
+  check-release-tarball: ok (<archive>, 15 entries, notices present)
+
+check-release-tarball.sh now checks the helper for each of the ten advertised
+types, for the supported-list assignment, for the refusal message, for
+--uninstall, and for the absence of icon or association entries. A variant
+without install-gui-desktop-linux.sh is refused with "missing required entry:
+install-gui-desktop-linux.sh"; a variant with forcecraft.png is refused with
+the icon-entry message in 1352.
+
+The unpacked helper registered the shipped binary, advertised all ten types,
+refused image/jpeg without writing an entry, kept an existing default for
+text/plain while setting an unclaimed type, and uninstalled the entry without
+touching defaults. All packaging assertions passed: 39 ok, 0 failed.
+
+Confidence: high; deterministic throwaway archive, no release download.

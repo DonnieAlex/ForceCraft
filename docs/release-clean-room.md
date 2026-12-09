@@ -118,13 +118,19 @@ later.
 - [ ] The archive contains no prebuilt `.desktop` file, MIME definition, icon
       theme entry, registry fragment or automatic association hook. It does
       carry `install-gui-desktop-linux.sh` as an opt-in, per-user post-install
-      step: the user runs it from the unpacked directory to advertise
-      `text/plain`. Unpacking alone still registers no OS association, and the
-      helper leaves existing defaults alone. See
+      step: the user runs it from the unpacked directory to advertise the
+      supported text/code/config types and PNG, and may narrow that set with
+      `--mime`. Unpacking alone still registers no OS association, and the
+      helper leaves existing defaults alone. No icon file ships: the project
+      mark is original, but a flat archive has no stable icon install path, so
+      the entry has no `Icon=` key. See
       [`os-integration.md`](os-integration.md).
 - [ ] The desktop helper syntax, behaviour and packaged path checks pass
       (`scripts/tests/test-install-gui-desktop.sh` and
-      `scripts/tests/test-release-tarball-desktop.sh`).
+      `scripts/tests/test-release-tarball-desktop.sh`). Both check every
+      registered type, refusal reasons, uninstall and existing-default
+      behaviour; the helper's syntax and --mime validation are checked before
+      the tests in the packaging job.
 - [ ] The tarball contains no `target/`, cache, editor backup, local settings,
       test certificate, private key or vendor binary.
 - [ ] `forcecraft-sbom.cdx.json` was generated from the frozen lockfile with
@@ -307,8 +313,8 @@ record the then-current counts in that sign-off.
 - `scripts/check-original-prose.sh` — source prose gate.
 - `scripts/check-evidence-index.sh` — numbered GUI evidence index gate.
 - `scripts/audit-third-party.sh` — locked dependency licence audit.
-- `scripts/check-release-tarball.sh` — required file, notice, desktop helper and
-  path inspection for a packaged release tarball.
+- `scripts/check-release-tarball.sh` — required file, notice, desktop helper,
+  registered MIME types and path inspection for a packaged release tarball.
 - `scripts/tests/test-release-tarball-desktop.sh` — throwaway-archive check for
   the packaged registration path.
 - `scripts/check-source-archive.sh` — required tree and forbidden-path

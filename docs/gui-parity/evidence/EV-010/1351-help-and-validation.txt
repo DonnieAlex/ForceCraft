@@ -1,0 +1,15 @@
+Evidence 1351 — help and validation (issue #579)
+
+scripts/install-gui-desktop-linux.sh --help now describes a semicolon-separated
+list of supported MIME types, names the supported text/code/config set and PNG,
+states that existing defaults are never replaced, and shows two examples: a
+narrow "text/plain;image/png;" list and an explicit refusal for image/jpeg.
+The help points at docs/os-integration.md for the type and refusal tables.
+
+Validation order is syntax, then supported membership. The syntax check still
+accepts only type/subtype tokens with the existing character class and still
+fails closed on an empty list, a missing binary or an unknown option. The new
+membership check emits "unsupported MIME type: <value> (<reason>)".
+
+Confidence: high; help text and validation paths exercised by the shell checks
+recorded in 1354.

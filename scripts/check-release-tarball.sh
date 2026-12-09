@@ -95,6 +95,21 @@ notices=(
     THIRD-PARTY-LICENSES.txt
 )
 
+# The helper must advertise exactly these supported types. The same list is
+# documented in docs/os-integration.md; a change here is a packaging decision.
+desktop_types=(
+    text/plain
+    text/markdown
+    text/x-rust
+    text/x-python
+    text/x-shellscript
+    text/x-csrc
+    text/x-chdr
+    application/json
+    application/yaml
+    image/png
+)
+
 for name in "${required[@]}" "${notices[@]}"; do
     has_entry "$name" || problems+=("missing required entry: $name")
 done
@@ -107,6 +122,9 @@ for entry in "${entries[@]}"; do
             ;;
         target/*|.git/*|.github/*|__pycache__/*|*.pyc|.DS_Store|*~|*.swp)
             problems+=("non-release entry: $entry")
+            ;;
+        *.desktop|*.xml|*.png|*.svg|*.ico|hicolor/*)
+            problems+=("association or icon entry must not ship: $entry")
             ;;
     esac
 done
@@ -126,7 +144,11 @@ check_content() {
 }
 
 check_content install-gui-desktop-linux.sh 'Register the ForceCraft desktop client'
-check_content install-gui-desktop-linux.sh 'MIME_LIST=text/plain'
+check_content install-gui-desktop-linux.sh 'MIME_LIST=\$\(IFS'
+for type in "${desktop_types[@]}"; do
+    check_content install-gui-desktop-linux.sh "$type"
+done
+check_content install-gui-desktop-linux.sh 'unsupported MIME type'
 check_content install-gui-desktop-linux.sh '--uninstall'
 check_content NOTICE 'ForceCraft'
 check_content LICENSE 'licen[cs]e'

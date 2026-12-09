@@ -1,0 +1,26 @@
+Evidence 1348 — registered types in the generated entry (issue #579)
+
+Command (sandbox binary, private desktop directory):
+
+  scripts/install-gui-desktop-linux.sh --dry-run --bin <sandbox>/forcecraft-gui \
+      --desktop-dir <sandbox>/apps
+
+Observed MimeType line:
+
+  MimeType=text/plain;text/markdown;text/x-rust;text/x-python;text/x-shellscript;text/x-csrc;text/x-chdr;application/json;application/yaml;image/png;
+
+The real install writes the same line into forcecraft-gui.desktop with
+Exec="<sandbox>/forcecraft-gui" %f, Type=Application and Terminal=false.
+scripts/tests/test-install-gui-desktop.sh asserts the exact line, each type
+separately, and that the entry has exactly one MimeType line.
+
+A narrow request is still honoured:
+
+  --mime "text/plain;text/x-rust;" ->
+  MimeType=text/plain;text/x-rust;
+
+The packaged helper was also run from a throwaway unpacked tarball with no
+--bin; it registered the shipped binary and the same ten types (see 1353).
+
+Confidence: high; repeatable local shell checks with no display or default
+change.

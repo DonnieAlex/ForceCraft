@@ -46,10 +46,32 @@ is shipped beside `forcecraft-gui` in the release tarball. It writes one
   choice;
 - `Exec` names that binary and appends `%f`, so the desktop passes exactly one
   selected file;
-- default `MimeType=text/plain;` advertises ForceCraft as an **Open With**
-  handler without changing the default. The client accepts local file paths;
-  it does not parse type-specific content, so other types are only advertised
-  when the user asks for them with `--mime "text/plain;text/x-rust;"`;
+- the default `MimeType=` line advertises the types ForceCraft can actually
+  open as local paths. Installing the entry is an **Open With** advertisement;
+  it never changes a default. The supported set is:
+
+  | MIME type | Why the client handles it |
+  |---|---|
+  | `text/plain` | Line-based text preview and diff; the original advertised type. |
+  | `text/markdown` | Markdown documents are opened as workspace text. |
+  | `text/x-rust`, `text/x-python`, `text/x-shellscript` | Source and script files are previewed and diffed as text. |
+  | `text/x-csrc`, `text/x-chdr` | C source and headers are opened as workspace text. |
+  | `application/json`, `application/yaml` | Configuration files are read as text; the GUI does not parse their structure. |
+  | `image/png` | PNG is the one format this build decodes for preview, thumbnails, image diff and time lapse. |
+
+  `--mime LIST` accepts a subset of that set, for example
+  `--mime "text/plain;text/x-rust;"`. A well-formed type outside the set is
+  refused with a reason rather than silently advertised:
+
+  | Refused type | Reason given |
+  |---|---|
+  | JPEG, GIF, BMP, WebP, TIFF, SVG | The image paths measure other formats' headers but only decode PNG pixels in this build. |
+  | PDF and PostScript | The GUI has no document renderer. |
+  | Audio and video | The GUI has no audio or video preview. |
+  | Binary and executable types | Binary bodies are not previewed; an external Open With program is the honest route. |
+  | `inode/directory` | Folders are selected by workspace path, not by a desktop document association. |
+  | Any other well-formed type | It is not a text/config type or PNG that the GUI previews or diffs. |
+
 - `--default` runs `xdg-mime default` only for a type whose current default is
   empty or already this entry. An existing default is kept with an explicit
   message; an unreadable default is treated as owned by another handler;
@@ -60,10 +82,11 @@ is shipped beside `forcecraft-gui` in the release tarball. It writes one
   the entry gone, the desktop resolves that type from its remaining handlers.
 
 The script does not copy the binary and does not require root. It validates the
-binary path and every MIME type, quotes the `Exec` token, refreshes the desktop
-database when the tool exists, and fails closed on a missing binary or a bad
-MIME value. No display, session manager or `xdg-mime` is needed for the plain
-install, so the step is safe in a headless install.
+binary path, the syntax of every MIME type and its membership in the supported
+set, quotes the `Exec` token, refreshes the desktop database when the tool
+exists, and fails closed on a missing binary, an invalid value or an unsupported
+type with a reason. No display, session manager or `xdg-mime` is needed for the
+plain install, so the step is safe in a headless install.
 
 After unpacking the tarball, registration is a separate, user-run step:
 
@@ -71,17 +94,19 @@ After unpacking the tarball, registration is a separate, user-run step:
 mkdir forcecraft-package
 tar -xzf forcecraft-linux-x86_64.tar.gz -C forcecraft-package
 cd forcecraft-package               # the archive is flat, not versioned
-./install-gui-desktop-linux.sh      # advertise text/plain
+./install-gui-desktop-linux.sh      # advertise the supported types
 # ./install-gui-desktop-linux.sh --dry-run
+# ./install-gui-desktop-linux.sh --mime "text/plain;image/png;"
 # ./install-gui-desktop-linux.sh --uninstall
 ```
 
 Unpacking alone writes no association; the server installer remains
 server-only and never acts as a desktop hook. The
 [`scripts/tests/test-install-gui-desktop.sh`](../scripts/tests/test-install-gui-desktop.sh)
-check covers the dry run, the generated entry, invalid MIME, a missing binary,
-uninstall, a headless install and an existing default left in place. The
-packaged path is covered by
+check covers the dry run, the generated entry, every registered type, invalid
+MIME, refusal reasons, a missing binary, uninstall, a headless install, an
+existing default left in place, an unreadable default and an unclaimed default
+that is set. The packaged path is covered by
 [`scripts/tests/test-release-tarball-desktop.sh`](../scripts/tests/test-release-tarball-desktop.sh).
 
 ### In-app association map
@@ -209,10 +234,20 @@ file, icon theme entry or MIME XML, and no package hook runs on unpack. The
 shipped script is the documented, opt-in post-install step for the per-user
 entry; the server installer stays server-only and creates no association.
 
+No icon ships. The project mark is original and has provenance in
+[`ASSETS.md`](../ASSETS.md), so the clean-room policy does allow it; the reason
+is packaging honesty instead. The archive is flat and can be unpacked anywhere,
+so an `Icon=` line could only point at a temporary unpack path, and an icon
+theme file would need an install location and a theme-name convention the helper
+does not own. The generated entry therefore has no `Icon=` key and the tarball
+gate refuses icon and `.desktop` entries. A user who installs a mark into an
+icon theme can add `Icon=` to the entry by hand, as described above.
+
 The packaging check
 [`scripts/check-release-tarball.sh`](../scripts/check-release-tarball.sh)
-verifies the archive layout, the notice set and the presence of the desktop
-registration script with its advertised type and uninstall option. It does not
+verifies the archive layout, the notice set, the presence of the desktop
+registration script, every type it advertises, its refusal path and its
+uninstall option, and the absence of icon or association files. It does not
 claim that anyone ran the script. The behaviour checks are
 [`scripts/tests/test-install-gui-desktop.sh`](../scripts/tests/test-install-gui-desktop.sh)
 and
@@ -228,9 +263,10 @@ The client and script now cover the runtime path:
    protocol — done;
 3. select the path after the workspace mapping resolves it, with a visible error
    when it is outside the workspace or missing — done;
-4. add the `.desktop` `MimeType=` line and `%f` — done in the per-user script;
+4. add the `.desktop` `MimeType=` line and `%f` — done in the per-user script,
+   now with only the supported text/config types and PNG;
 5. ship that script in the tarball and document the opt-in post-install step —
-   done, with the packaged path verified by the tarball test.
+   done, with the packaged path verified by the tarball test for every type.
 
 Still open:
 
@@ -239,7 +275,10 @@ Still open:
 - provide a Windows registry/installer association fragment, which would need
   a supported Windows artifact first;
 - provide a macOS document type or UTI, which is out of scope because macOS is
-  unsupported.
+  unsupported;
+- ship an icon in the flat tarball, for the packaging reason in section 4 —
+  original artwork is allowed by policy, but there is no stable install path
+  for it.
 
 The tarball is honest about shipping the binary and an opt-in registration
 script: no menu entry exists until the user runs it.
@@ -261,10 +300,14 @@ under `instance_socket_tests` and `os_integration_tests` in `Gui/src/main.rs`:
 
 Windows and macOS single-instance behaviour is not tested because those targets
 are not supported. The desktop entry generator has its own shell check,
-`scripts/tests/test-install-gui-desktop.sh`: dry run, install, uninstall,
-invalid MIME, a missing binary, a headless install and an existing default kept
-in place. The packaged path has a second shell check,
+`scripts/tests/test-install-gui-desktop.sh`: dry run, install, every registered
+type, a narrow subset, invalid MIME, a refusal for each unsupported category,
+a missing binary, uninstall, a headless install, an existing default kept in
+place, an unreadable default left alone and an unclaimed default that is set.
+The packaged path has a second shell check,
 `scripts/tests/test-release-tarball-desktop.sh`: a throwaway archive with the
-required entries, a missing-script failure, and the unpacked helper registering
-and removing an entry that points at the shipped binary. No test claims a
-Windows or macOS association.
+required entries, a missing-script failure, a packaged-icon failure, the
+unpacked helper registering every type and pointing at the shipped binary, a
+packaged refusal, `--default` keeping an existing default, and uninstall
+removing the entry without changing defaults. No test claims a Windows or macOS
+association.

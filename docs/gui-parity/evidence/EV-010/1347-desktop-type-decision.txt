@@ -1,0 +1,33 @@
+Evidence 1347 — desktop type decision (issue #579, 2026-12-09)
+
+Scope: decide which MIME types the packaged Linux desktop helper may advertise.
+No vendor asset, icon or association file was consulted or copied.
+
+Observation basis: docs/os-integration.md describes launch paths as local files
+and folders that the client selects in the workspace tree. The client previews
+and diffs text line by line; the installed image loader decodes PNG only. Other
+image formats get header dimensions and bounded thumbnail conversion, not pixel
+rendering, and there is no document, audio or video renderer.
+
+Decision: advertise only types whose content this build can open through those
+paths:
+
+  text/plain
+  text/markdown
+  text/x-rust
+  text/x-python
+  text/x-shellscript
+  text/x-csrc
+  text/x-chdr
+  application/json
+  application/yaml
+  image/png
+
+Text and code types are offered for preview/diff, not for language-specific
+parsing: JSON and YAML are read as text. PNG is the only image type offered.
+Binary bodies, documents, other image formats, media, folders and unknown types
+are outside the advertised set and are refused by the helper with a reason.
+
+Method: source/document review plus the script dry run recorded in 1348.
+Confidence: high for the documented client behavior; no new live GUI capture
+was made by this packaging lane.
