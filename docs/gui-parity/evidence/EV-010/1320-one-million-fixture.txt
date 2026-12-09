@@ -1,0 +1,26 @@
+One-million-row preflight latency fixture (issue #576, 2026-12-09)
+
+Test: case_folding_tests::one_million_row_preflight_is_bounded, marked ignored
+so the normal suite stays fast. Run explicitly with:
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft \
+    case_folding_tests::one_million_row_preflight_is_bounded -- \
+    --ignored --nocapture
+
+Fixture: 1,000,000 synthetic depot path rows plus two rows whose names differ
+only by ASCII case. The requested argument uses a third spelling of that
+ambiguous name, so the rule must refuse it. The debug-profile test measures
+three paths in one process:
+
+  linear map scan (old preflight shape): 28.46589 ms
+  first preflight (builds the cached index): 1.095788065 s
+  warm preflight median over 1,000 calls: 578 ns
+
+The test asserts that the linear scan detected the variant, that the indexed
+preflight refused the same argument, that the warm median stays below 10 ms,
+and that the warm path is faster than the linear scan. Result: 1 passed, 0
+failed.
+
+The first preflight after a state change still pays a full index build; the
+bound applies to the per-command lookup, not to that one-time rebuild.

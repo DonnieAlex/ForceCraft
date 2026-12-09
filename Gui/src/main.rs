@@ -16602,23 +16602,53 @@ fn typemap_pattern_is_plausible(pattern: &str) -> bool {
     pattern.contains("...")
 }
 
+/// Fold a name the same way the server's case-insensitive mode does: ASCII
+/// `A-Z` only. Non-ASCII code points keep their exact values, so names that
+/// differ only outside ASCII stay distinct here and on the server.
+fn fold_ascii_case(value: &str) -> String {
+    value.to_ascii_lowercase()
+}
+
+/// Interpret the `Case Handling` field of a server info reply. An absent,
+/// stale or unrecognised value is not guessed: callers keep exact-case
+/// behavior and say that the mode is unavailable.
+fn case_mode_from_info(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "insensitive" => Some(true),
+        "sensitive" => Some(false),
+        _ => None,
+    }
+}
+
 /// Local mirror of the server's `typemap_lookup`. Comments and blank lines are
 /// ignored; every other line contributes its first two tokens, even when the
-/// editor marks the row as unrecognised. The match is case-sensitive, like the
-/// server's string comparisons.
-fn typemap_match_row(rows: &[TypemapLine], depot: &str) -> Option<(usize, String)> {
+/// editor marks the row as unrecognised. Offline, or when the server reports
+/// `Case Handling: sensitive`, the comparison is exact. The reported
+/// insensitive mode folds ASCII case only.
+fn typemap_match_row(
+    rows: &[TypemapLine],
+    depot: &str,
+    case_insensitive: bool,
+) -> Option<(usize, String)> {
     for (index, row) in rows.iter().enumerate() {
         let Some((filetype, pattern)) = row.lookup_parts() else {
             continue;
         };
-        if typemap_pattern_matches(pattern, depot) {
+        if typemap_pattern_matches(pattern, depot, case_insensitive) {
             return Some((index, filetype.to_string()));
         }
     }
     None
 }
 
-fn typemap_pattern_matches(pattern: &str, depot: &str) -> bool {
+fn typemap_pattern_matches(pattern: &str, depot: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        return typemap_pattern_matches_exact(&fold_ascii_case(pattern), &fold_ascii_case(depot));
+    }
+    typemap_pattern_matches_exact(pattern, depot)
+}
+
+fn typemap_pattern_matches_exact(pattern: &str, depot: &str) -> bool {
     if let Some(rest) = pattern.strip_prefix("//depot/") {
         if let Some(stem) = rest.strip_prefix("....") {
             depot.ends_with(&format!(".{stem}"))
@@ -68248,6 +68278,30 @@ impl App {
                         }
                     }
                 });
+                let reported_case = self.reported_case_insensitive();
+                let case_note = match reported_case {
+                    Some(true) => {
+                        "Case Handling: insensitive in the server reply; this preview folds \
+                         ASCII case."
+                    }
+                    Some(false) => {
+                        "Case Handling: sensitive in the server reply; this preview uses exact \
+                         case."
+                    }
+                    None => {
+                        "Case Handling is not available from the server; this preview uses exact \
+                         case until server info is refreshed."
+                    }
+                };
+                ui.label(
+                    RichText::new(case_note)
+                        .small()
+                        .color(if reported_case.is_none() {
+                            theme_warning()
+                        } else {
+                            theme_text_dim()
+                        }),
+                );
                 let test = editor.test_path.trim().to_string();
                 if !test.is_empty() {
                     if !test.starts_with("//") {
@@ -68257,7 +68311,7 @@ impl App {
                             ),
                         );
                     } else {
-                        match typemap_match_row(&editor.rows, &test) {
+                        match typemap_match_row(&editor.rows, &test, reported_case.unwrap_or(false)) {
                             Some((index, filetype)) => {
                                 ui.label(
                                     RichText::new(format!(
@@ -72519,6 +72573,14 @@ impl App {
             }
             None
         })
+    }
+
+    /// Case rule reported by the connected server's info reply. `None` while
+    /// offline or before that reply is read: the typemap preview then uses
+    /// exact case and says so instead of guessing a mode.
+    fn reported_case_insensitive(&self) -> Option<bool> {
+        self.help_info_field("Case Handling")
+            .and_then(|value| case_mode_from_info(&value))
     }
 
     fn connection_state_label(&self) -> &'static str {
@@ -94764,5 +94826,74 @@ mod error_window_tests {
         assert!(ErrorAction::ConfirmClear
             .tooltip()
             .contains("cannot be undone"));
+    }
+}
+
+#[cfg(test)]
+mod typemap_case_mirror_tests {
+    use super::*;
+
+    fn rows() -> Vec<TypemapLine> {
+        vec![TypemapLine::Entry {
+            filetype: "binary+l".to_string(),
+            pattern: "//depot/....TXT".to_string(),
+        }]
+    }
+
+    #[test]
+    fn case_mode_is_read_from_the_info_reply_value() {
+        assert_eq!(case_mode_from_info("insensitive"), Some(true));
+        assert_eq!(case_mode_from_info("  Sensitive \n"), Some(false));
+        assert_eq!(case_mode_from_info("sometimes"), None);
+        assert_eq!(case_mode_from_info(""), None);
+    }
+
+    #[test]
+    fn reported_case_uses_the_last_info_reply_line() {
+        let mut app = App::new(egui::Context::default(), None);
+        assert_eq!(app.reported_case_insensitive(), None);
+        app.help_info_lines
+            .push("Case Handling: sensitive".to_string());
+        assert_eq!(app.reported_case_insensitive(), Some(false));
+        app.help_info_lines
+            .push("Case Handling: insensitive".to_string());
+        assert_eq!(app.reported_case_insensitive(), Some(true));
+    }
+
+    #[test]
+    fn mirror_is_exact_without_a_reported_mode_or_with_sensitive_mode() {
+        let rows = rows();
+        assert_eq!(typemap_match_row(&rows, "//depot/a.txt", false), None);
+        assert_eq!(
+            typemap_match_row(&rows, "//depot/a.TXT", false).map(|(_, kind)| kind),
+            Some("binary+l".to_string())
+        );
+    }
+
+    #[test]
+    fn mirror_folds_ascii_when_the_server_reports_insensitive() {
+        let rows = rows();
+        assert_eq!(
+            typemap_match_row(&rows, "//DEPOT/a.txt", true).map(|(_, kind)| kind),
+            Some("binary+l".to_string())
+        );
+        assert_eq!(
+            typemap_match_row(&rows, "//depot/a.TxT", true).map(|(_, kind)| kind),
+            Some("binary+l".to_string())
+        );
+    }
+
+    #[test]
+    fn mirror_leaves_non_ascii_case_distinct_in_both_modes() {
+        let rows = vec![TypemapLine::Entry {
+            filetype: "binary".to_string(),
+            pattern: "//depot/....CAFÉ".to_string(),
+        }];
+        assert_eq!(typemap_match_row(&rows, "//depot/a.café", false), None);
+        assert_eq!(typemap_match_row(&rows, "//depot/a.café", true), None);
+        assert_eq!(
+            typemap_match_row(&rows, "//depot/a.CAFÉ", true).map(|(_, kind)| kind),
+            Some("binary".to_string())
+        );
     }
 }

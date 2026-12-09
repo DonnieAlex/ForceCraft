@@ -1,0 +1,28 @@
+Case-folding boundary (issue #576, 2026-12-09)
+
+Decision: case-insensitive mode folds ASCII only. Non-ASCII case folding is
+out of scope.
+
+The server's fold helper converts ASCII A-Z to a-z and leaves every other
+code point unchanged. The same helper is mirrored in the GUI preview. ASCII
+letters inside a mixed string still fold: "CAFÉ" folds to "cafÉ" with the
+accented letter unchanged. Because the accented letter differs, "CAFÉ" and
+"café" remain distinct names. No locale table or Unicode case map is
+consulted.
+
+Applied consistently in:
+- name comparison and stored-key lookup;
+- the enable-time case-variant inventory;
+- typemap and depot pattern matching in case mode;
+- the cached ambiguity preflight index;
+- the GUI "test a path" preview when the server reports insensitive mode.
+
+Stored spellings are never rewritten. An exact spelling always addresses its
+own entry; when several variants exist and the caller spells none of them
+exactly, the command is refused. Authentication, identity, credential and
+protection namespaces keep their exact-name exceptions.
+
+Rationale: a locale-independent byte rule keeps the stored spelling
+deterministic and keeps the server and GUI in agreement without adding case
+tables. Unicode folding would make a name's identity depend on the active
+locale and could silently merge names the operator considers distinct.

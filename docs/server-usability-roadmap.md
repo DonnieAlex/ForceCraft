@@ -64,7 +64,9 @@ peak-RSS regression recorded in the 2026-12-08 baseline; `fstat` match-set
 materialization for wildcard and bare-basename inputs; hosted search/review and
 OS association packaging in the GUI; Windows live service smoke (#235). The
 persistent-session evaluation kept the current `RwLock` (no striped rewrite);
-case-insensitive mode folds ASCII only. macOS is unsupported (decision 0007).
+case-insensitive mode folds ASCII only: non-ASCII code points keep their exact
+values, and the GUI preview uses the same boundary (#576). macOS is
+unsupported (decision 0007).
 The scoped deliveries above are not a claim of complete product parity.
 
 The storage-v2 design and milestone checklists in §3–§7 are retained as the
@@ -423,10 +425,24 @@ Verified against the reference server on 2026-12-08 (EV-010 869–878):
   specification, so the case rule does not fold them. Typemap patterns appear
   in the enable-time inventory but are not command operands, so they are not
   part of the per-command refusal.
-- The GUI "test a path" mirror still applies the exact-case rule; it does not
-  read the server mode yet, so a case-insensitive fixture is checked through
-  the server. The remaining divergence is therefore the GUI mirror, not the
-  server.
+- The per-command ambiguity preflight answers from a cached folded-name index
+  instead of scanning every stored map. Each namespace keeps its own folded
+  buckets, so exact spellings win, differently-cased names without an exact
+  spelling are refused, and an exact name in one namespace cannot clear an
+  ambiguity in another. The index is invalidated when a state write guard is
+  released. In a 1M-row fixture the warm preflight median was 578 ns against a
+  28.5 ms linear scan; the first preflight after a change still pays the full
+  build (1.10 s in that fixture). See EV-010 1317–1326.
+- Case folding is deliberately ASCII-only. `A-Z` folds; every non-ASCII code
+  point keeps its exact value, so names that differ only outside ASCII remain
+  distinct in lookups, inventories, typemap matching and the GUI preview.
+  Locale tables and Unicode case folding are out of scope: they would make the
+  stored spelling depend on locale and diverge between the server and the GUI.
+- The GUI "test a path" preview reads `Case Handling` from the last server info
+  reply. It folds ASCII when the server reports `insensitive`, compares exactly
+  when it reports `sensitive`, and states explicitly that it is using exact
+  case when no reply is available (offline or before refresh). The server stays
+  authoritative; the preview does not choose a stored variant.
 - ForceCraft additionally accepts `utf16be`, `utf16le`, `utf32`, `utf32be`
   and `utf32le` rows. The reference rejected those in the fixture, so they are
   not reference-verified and are not treated as text storage for `+C`; only
@@ -620,10 +636,11 @@ remains opt-in; the default path keeps the whole-map snapshot.
 ## 9. Open questions
 
 - Case-insensitive server mode (`-C1`) is implemented and persisted, including
-  the enable-time collision inventory and the refusal to guess among stored
-  variants; the remaining gap is the GUI "test a path" mirror, which still
-  uses the exact-case rule because it does not read the server mode (§6.5,
-  EV-010 1139–1148, 1267–1276).
+  the enable-time collision inventory, the refusal to guess among stored
+  variants, a bounded preflight index and a GUI preview that follows the
+  reported mode or says when it is unavailable. The settled boundary is
+  ASCII-only folding with exact non-ASCII spelling (§6.5, EV-010 1139–1148,
+  1267–1276, 1317–1326).
 - Lock semantics for `move`/`integrate` when source and target have different
   types.
 - Whether multi-server deployments need lock leases or commit-server forwarding
