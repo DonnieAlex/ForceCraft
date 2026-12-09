@@ -1,0 +1,13 @@
+Full GUI suite (2026-12-09, issue #556)
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui
+
+Result tail:
+  test result: ok. 440 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
+  finished in 1.65s
+
+The suite includes the six new error_window_tests cases plus the pre-existing
+activity cancel test that keeps failed command rows reviewable after a refresh.
+The baseline before this lane was 434 passed.

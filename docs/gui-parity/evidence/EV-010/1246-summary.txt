@@ -1,0 +1,28 @@
+Error-window Copy and Clear summary (issue #556, 2026-12-09)
+
+Delivered
+- Copy puts the exact selected Message body on the clipboard, confirms in the
+  window and status bar, and reports a manual-copy fallback when no display
+  server is available.
+- Clear asks first with an inline count and Cancel; confirming removes all
+  entries and resets selection and unread; Previous/Next stay coherent before
+  and after the clear.
+- Buttons remain native egui widgets with stable spoken names and focus rings;
+  the confirmation stays inside the non-modal Errors window.
+
+Evidence
+- 1237 behavior and acceptance mapping; 1238 live clipboard read-back;
+  1239 fallback frame (error-window-copied.png is the success frame);
+  1240 confirmation frame; 1241 frame after clearing;
+  1242 focused tests; 1243 GUI suite; 1244 GUI check;
+  1245 prose, whitespace and index checks.
+
+Checks
+- cargo test -p forcecraft-gui: 440 passed, 0 failed.
+- cargo check -p forcecraft-gui: clean.
+- check-original-prose.sh: ok. git diff --check: clean.
+- check-evidence-index.sh: 1246 numbered files, contiguous 1..1246, all indexed.
+
+Residual
+- No Copy/Clear residual. The separate P0-10 item about silently dropped queued
+  commands is still open and is not claimed by this lane.
