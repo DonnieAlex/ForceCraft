@@ -46,5 +46,5 @@ Residual
 - The flag-off path intentionally keeps the whole-map snapshot.
 - The measurement used a synthetic single-host 1M-row store with no per-row
   body bytes; times are single runs and the memory bound is the claim.
-- EV-010 1237-1246 belong to lane #556 and merge first; this lane's 1247-1256
-  do not renumber them.
+- EV-010 1237-1246 belong to lane #556, which merged first; this lane's
+  1247-1256 do not renumber them.

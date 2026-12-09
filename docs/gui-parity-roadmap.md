@@ -43,8 +43,7 @@ Remaining partial or unsupported work:
   and a per-user Linux `.desktop` registration work; the release tarball does
   not yet install the association (#459,
   [`os-integration.md`](os-integration.md)).
-- Smaller residuals: P0-10 Copy/Clear;
-  P1-3 video and compressed-audio external-open (WAV preview and syntax
+- Smaller residuals: P1-3 video and compressed-audio external-open (WAV preview and syntax
   highlighting are delivered), P1-7 charset conversion (fixed UTF-8;
   [decision 0009](decisions/0009-charset-boundary.md)); P2-10 live update
   check and analytics (MOTD is delivered, #474).

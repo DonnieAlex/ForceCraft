@@ -5,10 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-09): 1236 numbered records, contiguous 1-1236, and every
+Index status (2026-12-09): 1246 numbered records, contiguous 1-1246, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
 1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478),
-1169-1178 (#549), 1207-1216 (#554), 1217-1226 (#555) and 1227-1236 (#557) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
+1169-1178 (#549), 1207-1216 (#554), 1217-1226 (#555), 1227-1236 (#557) and 1237-1246 (#556) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -3488,6 +3488,29 @@ because the client accepts local paths rather than parsing type-specific
 content. The evidence-index check still reports the reserved 1207-1226 gap until
 the earlier lanes merge.
 
+## Error-window Copy and Clear (issue #556, 2026-12-09)
+
+Copy now writes the exact selected Message body to the clipboard, confirms in
+the window and status bar, and reports a manual-copy fallback when no display
+server is available. Clear asks inline first; Cancel keeps every entry and the
+unread count, and confirming resets the list, selection and navigation. This
+lane adds 1237-1246 without renumbering any earlier record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1237-error-window-behavior.txt`](1237-error-window-behavior.txt) | #556 | Acceptance mapping: exact payload, visible feedback, fallback, inline confirmation, navigation and accessibility. |
+| [`1238-live-copy-clipboard.txt`](1238-live-copy-clipboard.txt) | #556 | Live X11 clipboard read-back matched the 52-byte message exactly; success frame `error-window-copied.png`. |
+| [`1239-error-window-copy-fallback.png`](1239-error-window-copy-fallback.png) | #556 | Live frame with the clipboard-unavailable notice and the selectable message. |
+| [`1240-error-window-clear-confirmation.png`](1240-error-window-clear-confirmation.png) | #556 | Live frame with the inline count, "Clear all" and "Cancel" in the non-modal window. |
+| [`1241-error-window-after-clear.png`](1241-error-window-after-clear.png) | #556 | Live frame after confirmation: empty list, disabled navigation and the removal notice. |
+| [`1242-error-window-tests.txt`](1242-error-window-tests.txt) | #556 | Six focused tests: text equality, fallback, clear/cancel, navigation, accessibility and display detection. |
+| [`1243-gui-suite.txt`](1243-gui-suite.txt) | #556 | Full GUI suite: 440 passed, 0 failed. |
+| [`1244-gui-check.txt`](1244-gui-check.txt) | #556 | `cargo check -p forcecraft-gui` finished clean. |
+| [`1245-clean-room-and-whitespace.txt`](1245-clean-room-and-whitespace.txt) | #556 | Original prose, whitespace and evidence-index checks. |
+| [`1246-summary.txt`](1246-summary.txt) | #556 | Delivered behavior, checks and honest residual list. |
+
+Residual: no Copy/Clear residual remains. The separate P0-10 item about silently
+dropped queued commands is still open and is not claimed by this lane.
 ## Bounded wildcard and bare-basename fstat memory (issue #558, 2026-12-09)
 
 Wildcard, bare-basename and root-filespec fstat requests now stream from the
@@ -3497,9 +3520,8 @@ lookup and collection; the snapshot path remains only for a store that cannot
 answer. At 1,000,001 rows the server high-water mark fell from 2,518.3-2,518.6
 MiB to 10.5-10.7 MiB for the wildcard and bare shapes, while exact-path memory
 stayed at 8.6-8.8 MiB. All six before/after outputs were byte-identical with
-the exact argv flags listed in record 1255. This lane adds 1247-1256; numbers
-1237-1246 belong to lane #556, which merges first, and no earlier record was
-renumbered.
+the exact argv flags listed in record 1255. This lane adds 1247-1256 after lane #556 recorded 1237-1246; no earlier
+record was renumbered.
 
 | Artifact | Task | Observation |
 |---|---|---|
@@ -3518,4 +3540,4 @@ Residual: fstat still clones the client's opened, have, attribute and
 client-spec maps for field construction, and qualified exact/prefix lookups
 keep their bounded result list. fstat has no result-count limit in this server;
 the client refuses `fstat -m`. The flag-off path keeps the whole-map snapshot.
-The index check reports the reserved 1237-1246 gap until lane #556 merges.
+With both lanes present the evidence index is contiguous through 1256.

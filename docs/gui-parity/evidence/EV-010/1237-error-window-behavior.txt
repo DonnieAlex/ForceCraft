@@ -1,0 +1,32 @@
+Error-window Copy and Clear behavior (issue #556, 2026-12-09)
+
+Branch: issue/556-error-window, base 098e7f38453339be723179ff5d9844408104e43f.
+Verified source: Gui/src/main.rs SHA-256
+55befd20590bb805676895535f29f9e6d7acee11226230f11e099f735147a63d.
+
+Copy
+- The clipboard payload is ErrorEntry.message exactly as recorded and shown in
+  the Message body. Command, age and repeat count are display metadata and are
+  no longer prefixed to the payload.
+- Success shows "Copied the selected error to the clipboard" inside the window
+  and in the status bar.
+- With no DISPLAY or WAYLAND_DISPLAY the copy is not attempted; the window and
+  status bar show "Clipboard unavailable; select the message text and copy it
+  manually". The message label is explicitly selectable for that path, and the
+  reviewed entry is kept.
+
+Clear
+- The first Clear click opens an inline confirmation in the same window:
+  a count, "This cannot be undone.", "Clear all" and "Cancel".
+- "Clear all" removes every entry, resets the selection to 0, resets the unread
+  count to 0, closes the confirmation and shows a removal count.
+- "Cancel" keeps every entry, the selected row and the unread count.
+- The window is still an ordinary non-modal egui window; no modal flag is set.
+
+Navigation and accessibility
+- Previous/Next keep their painted names, enablement and wrap behavior; state
+  changes go through navigate_errors, which clamps and ignores an empty list.
+- Painted names for all six controls come from ErrorAction::label; egui derives
+  the spoken name from that text and paints the focus ring for the same buttons.
+- FORCECRAFT_GUI_ERRORS is an acceptance-only capture hook. Inert unless set;
+  it seeds two short messages and calls the real Copy or Clear methods.

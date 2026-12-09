@@ -1,6 +1,6 @@
 Evidence boundary and scope — issue #558
 
-Lane #556 owns EV-010 1237-1246 and merges first. This lane owns 1247-1256 and
+Lane #556 owned EV-010 1237-1246 and merged first. This lane owns 1247-1256 and
 does not renumber or rewrite any earlier record. The EV-010 README section that
 introduces this lane states the same boundary.
 
