@@ -1,0 +1,12 @@
+# Documentation and compatibility boundary (issue #559)
+
+`docs/server-replication.md` now states the timestamp-plus-digest replay rule,
+the equal-timestamp rejection, the transaction that commits state and stamp
+together, and the operator consequences for clock skew, re-seeding and legacy
+roots with a timestamp-only mirror.
+
+Unchanged: MAC construction, timestamp and clock-window environment settings,
+signed and legacy frame policy, blob framing and verification, forwarded-frame
+replica identifiers and counters, forwarding in-flight caps, TLS/plaintext
+policy and fail-closed refusals. The new stamp row is local receiver metadata
+and is not part of a replicated `State` or sent to a peer.

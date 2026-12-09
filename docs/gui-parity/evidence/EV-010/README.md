@@ -3510,3 +3510,30 @@ lane adds 1237-1246 without renumbering any earlier record.
 
 Residual: no Copy/Clear residual remains. The separate P0-10 item about silently
 dropped queued commands is still open and is not claimed by this lane.
+
+## Replication snapshot replay and stamp commit (issue #559, 2026-12-09)
+
+Signed snapshots now carry a replay identity of timestamp plus the digest of
+the exact signed payload. An equal timestamp with different bytes is refused;
+the identical frame stays idempotent. The accepted stamp is committed with the
+state in one metadata transaction, and a failed commit restores the previous
+in-memory state. This lane adds 1257-1266 without renumbering any earlier
+record; the reserved 1247-1256 range belongs to lane #558, which merges first.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1257-replay-rule.txt`](1257-replay-rule.txt) | #559 | Timestamp-plus-digest decision table; equal-timestamp last-write-wins is gone. |
+| [`1258-stamp-transaction.txt`](1258-stamp-transaction.txt) | #559 | Stamp row shares the state transaction; the file mirror is written afterwards. |
+| [`1259-idempotency.txt`](1259-idempotency.txt) | #559 | Signed window, duplicate handling, blob fetch and forwarding counter tests retained. |
+| [`1260-two-server-replay.txt`](1260-two-server-replay.txt) | #559 | Two live servers: capture, older replay, equal-second replacement, exact re-send. |
+| [`1261-equal-timestamp-test.txt`](1261-equal-timestamp-test.txt) | #559 | In-window equal-timestamp replacement refused; state, reload and stamp unchanged. |
+| [`1262-crash-window-test.txt`](1262-crash-window-test.txt) | #559 | Deterministic pre-commit failure leaves old state and stamp, then retries cleanly. |
+| [`1263-test-runs.txt`](1263-test-runs.txt) | #559 | 18 replication unit tests, 7 replication integration tests, 434 bin tests. |
+| [`1264-checks.txt`](1264-checks.txt) | #559 | Check, prose and whitespace results; reserved 1247-1256 gap explained. |
+| [`1265-docs-and-boundary.txt`](1265-docs-and-boundary.txt) | #559 | Operator doc changes and unchanged wire/blob/forwarding behavior. |
+| [`1266-summary.txt`](1266-summary.txt) | #559 | Delivered behavior, numbering boundary and honest residual list. |
+
+Residual: no live interoperability matrix was re-run by this lane. The evidence
+index is contiguous only after the earlier 1247-1256 records merge. Legacy
+unsigned mode still has no replay ordering; a legacy root with only a timestamp
+mirror refuses equal-timestamp retries until a strictly newer snapshot arrives.

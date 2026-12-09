@@ -1056,3 +1056,165 @@ fn replication_forwarding_caps_concurrent_connections_and_refuses_excess() {
 
     commit_peer.join().expect("stand-in commit peer panicked");
 }
+
+/// A signed snapshot body captured from a master, or rebuilt with a chosen
+/// timestamp. The test knows the shared secret, so it can model both a real
+/// capture and a second snapshot made in the same wall-clock second.
+#[derive(Clone)]
+struct CapturedSnapshot {
+    data: String,
+    ts: String,
+    mac: String,
+}
+
+fn capture_snapshot(server: &Server) -> CapturedSnapshot {
+    let mut stream = server.connect();
+    let mut hello = Message::new();
+    hello.put("func", "protocol");
+    send(&mut stream, &hello);
+    let _ = read_frame(&mut stream);
+    send(&mut stream, &forcecraft::repl::dump_request(SECRET, false));
+    loop {
+        let frame = read_frame(&mut stream);
+        if frame.func() == Some("fc-state") {
+            return CapturedSnapshot {
+                data: frame
+                    .get_str("data")
+                    .expect("snapshot data")
+                    .to_string(),
+                ts: frame.get_str("ts").expect("snapshot timestamp").to_string(),
+                mac: frame.get_str("mac").expect("snapshot mac").to_string(),
+            };
+        }
+        assert_ne!(
+            frame.func(),
+            Some("release"),
+            "master did not return a snapshot"
+        );
+    }
+}
+
+fn signed_snapshot(data: &str, timestamp: u64) -> CapturedSnapshot {
+    CapturedSnapshot {
+        data: data.to_string(),
+        ts: timestamp.to_string(),
+        mac: forcecraft::repl::compute_mac(SECRET, timestamp, data),
+    }
+}
+
+fn push_snapshot(server: &Server, snapshot: &CapturedSnapshot, master: &str) -> Vec<Message> {
+    let mut request_frame = Message::new();
+    request_frame
+        .put("func", "fc-loadstate")
+        .put("data", snapshot.data.as_str())
+        .put("ts", snapshot.ts.as_str())
+        .put("mac", snapshot.mac.as_str())
+        .put("masterAddr", master);
+    request(server, &request_frame)
+}
+
+fn applied_stamp(server: &Server) -> u64 {
+    let path = server.root.join("replication.stamp");
+    let text = std::fs::read_to_string(path).expect("replica stamp file");
+    text.split_whitespace()
+        .next()
+        .expect("stamp timestamp")
+        .parse()
+        .expect("numeric stamp timestamp")
+}
+
+fn has_error(frames: &[Message]) -> bool {
+    frames.iter().any(|frame| frame.func() == Some("client-Message"))
+}
+
+fn edge_files(server: &Server) -> String {
+    message_text(&request(
+        server,
+        &command("user-files", &["//depot/..."]),
+    ))
+}
+
+#[test]
+fn replication_snapshot_replay_is_refused_between_two_servers() {
+    let master = Server::start(&[], "snapshot-master");
+    seed_submitted_file(&master, "//depot/a.txt", "first body");
+    // The receiver is an edge/mainline server, not a read-only replica: the
+    // signed push path accepts `fc-loadstate` only where snapshots are allowed
+    // to change local state.
+    let edge = Server::start(
+        &[("FORCECRAFT_MASTER", &master.addr)],
+        "snapshot-edge",
+    );
+
+    let pulled = message_text(&request(&edge, &command("user-pull", &[])));
+    assert!(
+        pulled.contains("Pulled change"),
+        "edge did not pull the first snapshot: {pulled:?}"
+    );
+    assert!(
+        edge_files(&edge).contains("a.txt"),
+        "the pulled snapshot is missing the first file"
+    );
+
+    // Install a captured first snapshot at a known timestamp. The edge
+    // already has a stamp from the pull, so the chosen value is strictly newer.
+    let captured_v1 = capture_snapshot(&master);
+    let ts1 = forcecraft::repl::now_unix().max(applied_stamp(&edge) + 1);
+    let v1 = signed_snapshot(&captured_v1.data, ts1);
+    let output = push_snapshot(&edge, &v1, &master.addr);
+    assert!(!has_error(&output), "first snapshot was refused: {output:?}");
+    assert_eq!(applied_stamp(&edge), ts1);
+
+    // The identical signed body is an idempotent re-send: accepted without an
+    // error, without moving the stamp and without changing any file row.
+    let output = push_snapshot(&edge, &v1, &master.addr);
+    assert!(!has_error(&output), "an identical re-send was refused: {output:?}");
+    assert_eq!(applied_stamp(&edge), ts1);
+    assert!(edge_files(&edge).contains("a.txt"));
+    assert!(!edge_files(&edge).contains("b.txt"));
+
+    // A second file produces a newer snapshot. Its timestamp is chosen under
+    // test control so the equal-timestamp case below cannot pass accidentally.
+    seed_submitted_file(&master, "//depot/b.txt", "second body");
+    let captured_v2 = capture_snapshot(&master);
+    let ts2 = ts1 + 1;
+    let v2 = signed_snapshot(&captured_v2.data, ts2);
+    let output = push_snapshot(&edge, &v2, &master.addr);
+    assert!(!has_error(&output), "newer snapshot was refused: {output:?}");
+    assert_eq!(applied_stamp(&edge), ts2);
+    let files = edge_files(&edge);
+    assert!(files.contains("a.txt") && files.contains("b.txt"), "{files:?}");
+
+    // Replaying the captured older body is refused, even though its signature
+    // is still inside the accepted clock window.
+    let output = push_snapshot(&edge, &v1, &master.addr);
+    let text = message_text(&output);
+    assert!(
+        text.contains("older than the state already applied"),
+        "the older captured snapshot was not refused: {text:?}"
+    );
+    assert_eq!(applied_stamp(&edge), ts2);
+    let files = edge_files(&edge);
+    assert!(files.contains("a.txt") && files.contains("b.txt"), "{files:?}");
+
+    // The rollback attempt that matters for equal timestamps: the old body
+    // presented with the newest signed second. It must not win over the state
+    // already accepted at that second.
+    let equal_ts = signed_snapshot(&captured_v1.data, ts2);
+    let output = push_snapshot(&edge, &equal_ts, &master.addr);
+    let text = message_text(&output);
+    assert!(
+        text.contains("already applied here"),
+        "an equal-timestamp replacement was not refused: {text:?}"
+    );
+    assert_eq!(applied_stamp(&edge), ts2);
+    let files = edge_files(&edge);
+    assert!(files.contains("a.txt") && files.contains("b.txt"), "{files:?}");
+
+    // The exact newest body remains idempotent after the rejected attempts.
+    let output = push_snapshot(&edge, &v2, &master.addr);
+    assert!(!has_error(&output), "the newest re-send was refused: {output:?}");
+    assert_eq!(applied_stamp(&edge), ts2);
+    let files = edge_files(&edge);
+    assert!(files.contains("a.txt") && files.contains("b.txt"), "{files:?}");
+}

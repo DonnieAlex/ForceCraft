@@ -1,0 +1,16 @@
+# Test runs (issue #559)
+
+Command: `CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft replication`
+
+- server unit tests matching `replication`: 18 passed, 0 failed.
+- `tests/replication_forward.rs` matching `replication`: 7 passed, 0 failed,
+  including the new two-server snapshot replay test.
+- library and auxiliary binaries: 0 matching tests, no failures.
+
+Command: `CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft`
+
+- 434 passed, 0 failed. This includes the new equal-timestamp rejection test
+  and the deterministic crash-window test.
+
+The shared build directory was cleaned before the runs so the compiled library
+came from this branch's source.

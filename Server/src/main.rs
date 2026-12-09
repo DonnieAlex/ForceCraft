@@ -7389,32 +7389,81 @@ fn mark_replicated_removals(previous: &State, incoming: &mut State) {
     drop_absent_set!(undo_delete);
 }
 
-/// File that records the newest signed replication timestamp applied to this
-/// root. It is intentionally not part of `State`: it belongs to the local
-/// receiver and must never be replicated back to a peer.
+/// File that mirrors the newest applied replication stamp for operators. The
+/// durable copy is a `meta` row committed with the state; this file is a
+/// derived, replaceable cache and is never trusted over the database.
 const REPLICATION_STAMP_FILE: &str = "replication.stamp";
 
 fn replication_stamp_path(root: &str) -> std::path::PathBuf {
     std::path::Path::new(root).join(REPLICATION_STAMP_FILE)
 }
 
+/// Stamp the receiver will enforce: the signed timestamp plus the digest of
+/// the exact payload that carried it.
+fn applied_replication_stamp(root: &str) -> Option<metadata::ReplicationStamp> {
+    if let Ok(Some(stamp)) = metadata::replication_stamp(root) {
+        return Some(stamp);
+    }
+    // A root populated by an older build may have only the timestamp file.
+    // Without a payload digest an equal timestamp cannot be shown to be an
+    // idempotent re-send, so the replay decision treats it as stale.
+    let text = std::fs::read_to_string(replication_stamp_path(root)).ok()?;
+    let mut fields = text.split_whitespace();
+    let timestamp = fields.next()?.parse().ok()?;
+    Some(metadata::ReplicationStamp {
+        timestamp,
+        payload_digest: fields.next().unwrap_or_default().to_string(),
+    })
+}
+
+#[cfg(test)]
 fn last_applied_replication_ts(root: &str) -> u64 {
-    std::fs::read_to_string(replication_stamp_path(root))
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
+    applied_replication_stamp(root)
+        .map(|stamp| stamp.timestamp)
         .unwrap_or(0)
 }
 
-/// True when a signed snapshot predates the newest one already applied here.
-///
-/// Equal timestamps are accepted: that is the idempotent re-send case (and,
-/// for two snapshots in the same wall-clock second, last write wins). A
-/// strictly older timestamp is a stale replay and must not roll the root back.
-fn replication_snapshot_is_stale(root: &str, timestamp: u64) -> bool {
-    timestamp < last_applied_replication_ts(root)
+/// How a signed snapshot relates to the last one this receiver accepted.
+enum SnapshotReplay {
+    /// Newer than anything applied here.
+    Fresh,
+    /// The exact same signed body already applied: a harmless re-send.
+    Identical,
+    /// A captured or superseded body that must not be installed again.
+    Stale(&'static str),
 }
 
-fn record_replication_timestamp(root: &str, timestamp: u64) {
+/// Decide replay status from the durable stamp and the signed payload bytes.
+///
+/// An equal timestamp is accepted only for the identical payload. That closes
+/// the case where two different snapshots signed in the same wall-clock second
+/// let a captured body overwrite newer state, while keeping retries of the
+/// same frame idempotent.
+fn snapshot_replay_decision(root: &str, timestamp: u64, payload: &str) -> SnapshotReplay {
+    let Some(applied) = applied_replication_stamp(root) else {
+        return SnapshotReplay::Fresh;
+    };
+    if timestamp > applied.timestamp {
+        return SnapshotReplay::Fresh;
+    }
+    if timestamp < applied.timestamp {
+        return SnapshotReplay::Stale("older than the state already applied here");
+    }
+    if applied.payload_digest.is_empty() {
+        return SnapshotReplay::Stale(
+            "at the same timestamp as the state already applied here without a payload digest",
+        );
+    }
+    if applied.payload_digest == forcecraft::repl::payload_digest(payload) {
+        SnapshotReplay::Identical
+    } else {
+        SnapshotReplay::Stale("a different snapshot at this timestamp was already applied here")
+    }
+}
+
+/// Refresh the operator-facing stamp mirror after a successful commit. A
+/// failure here is reported but does not undo the committed state or stamp.
+fn write_replication_stamp_file(root: &str, stamp: &metadata::ReplicationStamp) {
     let path = replication_stamp_path(root);
     let tmp = path.with_extension("tmp");
     let write = || -> std::io::Result<()> {
@@ -7426,13 +7475,13 @@ fn record_replication_timestamp(root: &str, timestamp: u64) {
             options.mode(0o600);
         }
         let mut file = options.open(&tmp)?;
-        writeln!(file, "{timestamp}")?;
+        writeln!(file, "{} {}", stamp.timestamp, stamp.payload_digest)?;
         file.sync_all()?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
     };
     if let Err(error) = write() {
-        eprintln!("forcecraft: failed to record replication timestamp: {error}");
+        eprintln!("forcecraft: failed to mirror the replication stamp: {error}");
         let _ = std::fs::remove_file(&tmp);
     }
 }
@@ -7441,14 +7490,14 @@ fn record_replication_timestamp(root: &str, timestamp: u64) {
 ///
 /// The snapshot replaces the previous state instead of merging into it:
 /// present rows are rewritten, missing rows are deleted, counters are copied
-/// verbatim, and content already in the CAS is never rewritten. The signed
-/// timestamp is recorded only after the state committed, so a later snapshot
-/// with an older timestamp can be rejected.
+/// verbatim, and content already in the CAS is never rewritten. The replay
+/// stamp is committed in the same metadata transaction as the state, so a
+/// crash cannot leave newer state beside an older accepted stamp.
 fn install_replicated_state(
     root: &str,
     state: &Arc<RwLock<State>>,
     mut incoming: State,
-    frame_ts: Option<u64>,
+    frame_stamp: Option<metadata::ReplicationStamp>,
 ) -> std::io::Result<()> {
     // A flag-on load may have deferred the old file map. Materialize it so the
     // removal comparison can see every row the incoming snapshot replaces.
@@ -7461,15 +7510,30 @@ fn install_replicated_state(
         let snapshot = incoming.files.clone_inner();
         *current = incoming;
         note_state_mutation();
+        if let Err(error) = persist_locked_with_stamp(
+            root,
+            "state.json",
+            &mut current,
+            frame_stamp.as_ref(),
+        ) {
+            // The transaction did not commit. Restore the durable state in
+            // memory too, so a rejected push never serves the new snapshot.
+            if let Some(mut restored) = metadata::load(root) {
+                hydrate_blobs(root, &mut restored);
+                *current = restored;
+                note_state_mutation();
+            }
+            metadata::invalidate_cache();
+            return Err(error);
+        }
         snapshot
     };
     metadata::invalidate_cache();
     for (depot, record) in archive_snapshot {
         let _ = write_archive_record(root, &depot, &record.content, &record.content_id);
     }
-    save_state_to(root, "state.json", state)?;
-    if let Some(timestamp) = frame_ts {
-        record_replication_timestamp(root, timestamp);
+    if let Some(stamp) = frame_stamp {
+        write_replication_stamp_file(root, &stamp);
     }
     Ok(())
 }
@@ -7673,6 +7737,17 @@ fn save_state(root: &str, state: &Arc<RwLock<State>>) {
 /// Persist state durably. The primary name routes to SQLite metadata; named
 /// checkpoints/journals remain JSON snapshots (including files) for now.
 fn persist_locked(root: &str, name: &str, state: &mut State) -> std::io::Result<()> {
+    persist_locked_with_stamp(root, name, state, None)
+}
+
+/// Same as [`persist_locked`], with an optional replication stamp committed in
+/// the one metadata transaction that writes the state.
+fn persist_locked_with_stamp(
+    root: &str,
+    name: &str,
+    state: &mut State,
+    stamp: Option<&metadata::ReplicationStamp>,
+) -> std::io::Result<()> {
     // Saving rewrites bookkeeping (blob ids, trimmed inline bodies) without
     // changing logical state; keep it out of the request's audit result.
     let _epoch = MutationEpochGuard(state_mutation_epoch());
@@ -7680,7 +7755,10 @@ fn persist_locked(root: &str, name: &str, state: &mut State) -> std::io::Result<
     trim_large_content_dirty(state);
     let dir = std::path::Path::new(root);
     if name == "state.json" {
-        metadata::save(root, state)?;
+        match stamp {
+            Some(stamp) => metadata::save_with_replication_stamp(root, state, stamp)?,
+            None => metadata::save(root, state)?,
+        }
         // The manifest is generated on checkpoint/verify/backup, not on every
         // save: scanning a million revisions per command is not viable.
         Ok(())
@@ -9454,11 +9532,11 @@ fn relay_forwarded_command(
     Ok(())
 }
 
-/// A state snapshot returned by a master, plus the signed frame timestamp it
-/// arrived with.
+/// A state snapshot returned by a master, plus the stamp that must be
+/// committed with it. An identical re-send carries no new stamp.
 struct PulledSnapshot {
     state: State,
-    frame_ts: Option<u64>,
+    frame_stamp: Option<metadata::ReplicationStamp>,
 }
 
 /// Pull a state snapshot from a master ForceCraft server.
@@ -9482,7 +9560,7 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<PulledSnapshot, String> {
                 let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
                 let ts = m.get_str("ts").unwrap_or_default();
                 let mac = m.get_str("mac").unwrap_or_default();
-                let frame_ts = match forcecraft::repl::verify_frame(
+                let signed_timestamp = match forcecraft::repl::verify_frame(
                     &secret,
                     ts,
                     mac,
@@ -9506,14 +9584,19 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<PulledSnapshot, String> {
                         return Err(format!("rejected state from {addr}: {error}"));
                     }
                 };
-                if let Some(timestamp) = frame_ts {
-                    if replication_snapshot_is_stale(root, timestamp) {
-                        return Err(
-                            "master returned a snapshot older than the state already applied here"
-                                .to_string(),
-                        );
-                    }
-                }
+                let frame_stamp = match signed_timestamp {
+                    Some(timestamp) => match snapshot_replay_decision(root, timestamp, data) {
+                        SnapshotReplay::Fresh => Some(metadata::ReplicationStamp {
+                            timestamp,
+                            payload_digest: forcecraft::repl::payload_digest(data),
+                        }),
+                        SnapshotReplay::Identical => None,
+                        SnapshotReplay::Stale(reason) => {
+                            return Err(format!("master returned a snapshot {reason}"));
+                        }
+                    },
+                    None => None,
+                };
                 let state: State =
                     serde_json::from_str(data).map_err(|e| e.to_string())?;
                 // Replicate content as well as metadata: every blob the
@@ -9523,7 +9606,10 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<PulledSnapshot, String> {
                 if !missing.is_empty() {
                     fetch_remote_blobs(addr, root, &missing)?;
                 }
-                return Ok(PulledSnapshot { state, frame_ts });
+                return Ok(PulledSnapshot {
+                    state,
+                    frame_stamp,
+                });
             }
             "release" => return Err("master did not return state".to_string()),
             _ => {}
@@ -11025,23 +11111,41 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     }
                 }
-                let frame_ts = ts.trim().parse::<u64>().ok();
-                if let Some(timestamp) = frame_ts {
-                    if replication_snapshot_is_stale(root, timestamp) {
-                        eprintln!(
-                            "forcecraft: rejected fc-loadstate: snapshot timestamp {timestamp} \
-                             is older than the state already applied here"
-                        );
-                        send_message_line(
-                            &mut stream,
-                            "822220069",
-                            "Replication snapshot is older than the state already applied here.",
-                            &[],
-                        )?;
-                        send_release(&mut stream)?;
-                        continue;
-                    }
-                }
+                let signed_timestamp = ts.trim().parse::<u64>().ok();
+                let frame_stamp = match signed_timestamp {
+                    Some(timestamp) => match snapshot_replay_decision(root, timestamp, data) {
+                        SnapshotReplay::Fresh => Some(metadata::ReplicationStamp {
+                            timestamp,
+                            payload_digest: forcecraft::repl::payload_digest(data),
+                        }),
+                        SnapshotReplay::Identical => {
+                            // The identical signed body is an idempotent
+                            // re-send: no state change and no stamp movement.
+                            audit_command(
+                                &user,
+                                &client,
+                                "fc-loadstate",
+                                &Message::new(),
+                                peer,
+                                AUDIT_NO_STATE_CHANGE,
+                            );
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        SnapshotReplay::Stale(reason) => {
+                            eprintln!("forcecraft: rejected fc-loadstate: snapshot is {reason}");
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                &format!("Replication snapshot replay rejected: {reason}."),
+                                &[],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 match serde_json::from_str::<State>(data) {
                     Ok(new_state) => {
                         // A push may also carry content. The edge fetches any
@@ -11092,7 +11196,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             continue;
                         }
                     }
-                    match install_replicated_state(root, state, new_state, frame_ts) {
+                    match install_replicated_state(root, state, new_state, frame_stamp) {
                         Ok(()) => {
                             // Replacing the whole snapshot is a state change by
                             // definition; this direct record is not covered by
@@ -17927,7 +18031,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     root,
                                     state,
                                     pulled.state,
-                                    pulled.frame_ts,
+                                    pulled.frame_stamp,
                                 ) {
                                     Ok(()) => {
                                         send_message_line(&mut stream, "285219968", "Pulled change %change%.", &[("change", &change)])?;
@@ -40226,6 +40330,109 @@ mod replication_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn an_equal_timestamp_with_a_different_payload_is_rejected() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install();
+        let root = temp_root("equal-timestamp");
+        let state = Arc::new(RwLock::new(default_state()));
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(3);
+        apply(&root, &state, &snapshot_v1(root.to_str().unwrap()), timestamp);
+        assert_v1(&state.read_ok());
+        let recorded = metadata::replication_stamp(root.to_str().unwrap())
+            .unwrap()
+            .expect("a signed apply records a durable stamp");
+
+        // The new snapshot is signed at the same second. Before the replay
+        // guard this was "last write wins" and could roll the root back.
+        let output = apply(
+            &root,
+            &state,
+            &snapshot_v2(root.to_str().unwrap()),
+            timestamp,
+        );
+        assert!(
+            output.iter().any(|message| {
+                message_text(message).contains("already applied here")
+            }),
+            "an equal-timestamp replacement was not rejected: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+        assert_v1(&reload(&root));
+        assert_eq!(
+            metadata::replication_stamp(root.to_str().unwrap()).unwrap(),
+            Some(recorded)
+        );
+
+        // A genuinely newer timestamp still installs the same snapshot.
+        apply(
+            &root,
+            &state,
+            &snapshot_v2(root.to_str().unwrap()),
+            timestamp + 1,
+        );
+        assert_v2(&state.read_ok());
+        assert_v2(&reload(&root));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct FailCommitGuard;
+
+    impl Drop for FailCommitGuard {
+        fn drop(&mut self) {
+            metadata::FAIL_REPLICATION_COMMIT.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_crash_before_the_stamp_commit_keeps_the_old_state_and_stamp() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install();
+        let root = temp_root("crash-window");
+        let root_s = root.to_str().unwrap().to_string();
+        let state = Arc::new(RwLock::new(default_state()));
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(3);
+        apply(&root, &state, &snapshot_v1(&root_s), timestamp);
+        assert_v1(&state.read_ok());
+        let recorded = metadata::replication_stamp(&root_s)
+            .unwrap()
+            .expect("a signed apply records a durable stamp");
+
+        // Stop the stamped save just before its transaction commits. This is
+        // the failure point that used to leave the state swapped in and the
+        // stamp file still at the older value.
+        metadata::FAIL_REPLICATION_COMMIT.store(true, Ordering::SeqCst);
+        let _guard = FailCommitGuard;
+        let output = apply(&root, &state, &snapshot_v2(&root_s), timestamp + 1);
+        assert!(
+            output.iter().any(|message| message_text(message).contains("replication failed")),
+            "the simulated commit failure was not reported: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+        assert_v1(&reload(&root));
+        assert_eq!(metadata::replication_stamp(&root_s).unwrap(), Some(recorded));
+        assert!(!state.read_ok().files.contains_key("//depot/c.txt"));
+
+        // The same frame can be retried once the failure is gone: neither the
+        // state nor the durable stamp was advanced by the interrupted commit.
+        metadata::FAIL_REPLICATION_COMMIT.store(false, Ordering::SeqCst);
+        let output = apply(&root, &state, &snapshot_v2(&root_s), timestamp + 1);
+        assert!(
+            !output.iter().any(|message| message.func() == Some("client-Message")),
+            "the retry after the simulated crash was rejected: {output:?}"
+        );
+        assert_v2(&state.read_ok());
+        assert_v2(&reload(&root));
+        assert_eq!(last_applied_replication_ts(&root_s), timestamp + 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn assert_rejected(
         output: &[Message],
         path: &str,
@@ -40804,7 +41011,7 @@ mod large_blob_replication_tests {
         good_master.join().expect("full master thread");
 
         let state = Arc::new(RwLock::new(default_state()));
-        install_replicated_state(edge.root(), &state, pulled.state, pulled.frame_ts)
+        install_replicated_state(edge.root(), &state, pulled.state, pulled.frame_stamp)
             .expect("install pulled state");
         {
             let current = state.read_ok();

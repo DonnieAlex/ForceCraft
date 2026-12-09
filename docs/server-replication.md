@@ -261,15 +261,46 @@ are verified but not rewritten. Pull and push both use the same install path, so
 a repeated push or pull cannot create duplicate files, changes, opens, have
 records or blobs.
 
-The receiver records the newest signed frame timestamp in
-`<root>/replication.stamp`. A snapshot whose timestamp is strictly older than
-that value is rejected with a replication error and leaves the local state
-untouched, even when the signature is still inside the clock window. Equal
-timestamps are treated as an idempotent re-send (for two different snapshots in
-the same wall-clock second, last write wins). Delete `replication.stamp` only
-when intentionally reseeding a root from a different snapshot source. Legacy
-unsigned mode (`FORCECRAFT_REPL_ALLOW_LEGACY=1`) carries no ordering or replay
-protection and is for rolling upgrades only.
+The receiver's replay guard is a signed timestamp paired with the digest of the
+exact payload bytes that carried it. The digest is inside the signed input
+because the MAC covers the whole payload: changing any snapshot row changes the
+digest even when the timestamp stays the same.
+
+- A snapshot with a strictly newer timestamp is installed normally.
+- A strictly older timestamp is rejected with a replication error and leaves
+  the local state untouched, even when the signature is still inside the clock
+  window.
+- An equal timestamp is installed only when the payload digest is identical to
+  the last accepted one. That is the idempotent re-send of the same signed
+  body: no row, counter or stamp changes. An equal timestamp with a different
+  payload is a replay attempt and is refused; two different snapshots signed in
+  the same second no longer use last-write-wins.
+- The 300-second signed clock window, HMAC verification and the legacy opt-in
+  are unchanged. A frame outside the window is reported as a clock error and a
+  missing or partial signature is never downgraded.
+
+The durable guard is a `replication-stamp` row in the authoritative metadata
+store, committed in the **same SQLite transaction** as the state it protects.
+If the save fails or the process stops before the commit, neither the state nor
+the accepted stamp advances; a rejected push leaves the previous snapshot
+serving reads. `<root>/replication.stamp` is an operator-facing mirror of that
+row (`timestamp digest`) written after the commit. The database row is
+authoritative, so a stale mirror after a crash cannot rewind the guard. Do not
+edit the mirror to accept a snapshot; reseed the whole root instead.
+
+Operator implications:
+
+- Keep source timestamps monotonic. A master whose clock moves backwards can
+  make a genuinely newer snapshot look stale; fix the clock rather than
+  deleting the stamp.
+- To re-seed a root from a different snapshot source, stop the receiver and
+  restore the root from a verified backup. Removing only `replication.stamp`
+  leaves the durable row in `metadata.db` in place. Legacy roots with a
+  timestamp-only mirror and no database row refuse equal-timestamp retries
+  because no payload digest is available; the next strictly newer snapshot
+  migrates them to the paired form.
+- Legacy unsigned mode (`FORCECRAFT_REPL_ALLOW_LEGACY=1`) carries no ordering or
+  replay protection and is for rolling upgrades only.
 
 `p4 push` now reports a rejection from the receiving server instead of treating
 every release frame as success.
