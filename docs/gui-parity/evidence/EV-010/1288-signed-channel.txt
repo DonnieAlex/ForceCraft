@@ -1,0 +1,14 @@
+# Signed channel is unchanged (issue #562)
+
+`contentwrite` is forwarded through the same `fc-forward` envelope as the
+metadata rows. The replica allocates and fsyncs the next counter before sending,
+signs `replica:seq:ts:payload` with the shared secret and holds an in-flight
+permit for the whole exchange. The commit server verifies the signature and
+clock window, advances the persisted counter in one transaction, decodes the
+inner frame, checks the command grammar and the user allowlist, then applies the
+normal write permission check for the asserted user and depot path.
+
+Direct requests without the envelope are refused. Replayed counters, stale
+timestamps, absent secrets, empty allowlists, over-cap requests and plaintext
+without the explicit opt-in keep the fail-closed behavior of the metadata
+subset. The per-process and per-user forwarding caps include content writes.

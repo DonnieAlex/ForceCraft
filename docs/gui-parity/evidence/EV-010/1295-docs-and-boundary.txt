@@ -1,0 +1,11 @@
+# Documentation and boundary (issue #562)
+
+`docs/server-replication.md` now states the bounded content row in the supported
+subset table, describes the accepted grammar and the 65,536-byte limit, explains
+CAS staging and the reverse fc-fetchblob verification, and states that the
+replica snapshot changes only on the next pull. The unbounded write family and
+the read-your-writes gap remain listed under "What is not implemented".
+
+Decision 0008 is untouched: this work moves depot content between two ForceCraft
+servers and does not add repository transfer, remote records, packs or client
+checkouts.

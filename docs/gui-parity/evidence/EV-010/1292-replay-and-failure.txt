@@ -1,0 +1,10 @@
+# Replay and transport failure (issue #562)
+
+A signed descriptor for `//depot/replay.txt` was sent once under a
+test-controlled replica id and applied. The identical frame sent again was
+refused with the replay error; the change list and archive bytes were unchanged.
+
+With the commit process stopped, a content write to the replica reported that
+the commit server was unreachable. The replica listed no `failed.txt` and had no
+archive entry for it. After the commit server restarted against the same root,
+it also listed no `failed.txt` and had no archive entry.

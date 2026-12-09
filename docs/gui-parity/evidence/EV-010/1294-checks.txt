@@ -1,0 +1,8 @@
+# Static checks (issue #562)
+
+`./scripts/check-original-prose.sh` printed `original-prose: ok` and exited 0.
+`git diff --check` produced no output and exited 0. `cargo check -p forcecraft`
+finished the dev profile clean.
+
+No vendor prose, binaries, icons or translations were added. All new wording in
+source, tests, documentation and evidence is original ForceCraft text.

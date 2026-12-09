@@ -1,0 +1,11 @@
+# Bounded subset refusals (issue #562)
+
+The two-server harness sent a 65,537-byte body and got the explicit
+`exceeds the 65536-byte forwarded subset limit` error. An unsupported `replace`
+action was refused as outside the subset. A same-length body whose SHA-256 did
+not match the declared id was refused before the CAS write. A well-formed
+content write sent directly to the commit server without the signed envelope was
+refused as available only through the forwarding channel.
+
+After those attempts, neither server listed `big.txt`, `bad.txt` or `direct.txt`
+and neither had an archive entry for them.
