@@ -1,0 +1,43 @@
+Store+lazy read fix (2026-12-09)
+Issue #554. Code in Server/src/main.rs and Server/src/metadata.rs.
+
+1. A read-only store open
+   `MetadataStore::open_read` opens an existing database with SQLite's read-only
+   and no-mutex flags, with a busy timeout. It does not create a database, set
+   journal mode or run the schema batch. If the database is missing or
+   unreadable it returns an error and the caller keeps the snapshot fallback.
+   Exact-path read helpers, prefix helpers, `stored_file_count` and history
+   hydration use it. Mutating paths keep `MetadataStore::open`, so writes still
+   get the WAL configuration and schema they require.
+
+2. A bounded read-connection pool
+   The streaming `files`, `print`, `grep` and `sizes` scans check out a
+   read-only connection from a process-wide pool instead of opening one per
+   command. The pool keeps at most 16 idle connections per root and at most 8
+   roots; a checked-out connection is returned on drop even if a scan fails.
+   Connections are shared only after a command's read transaction has ended,
+   so a later query on the same connection sees committed writes. No prepared
+   statement or result cursor is shared between commands.
+
+3. Bounded text print
+   `send_output_text_from_blob` streams a lazy text body from its blob in
+   bounded reads of at most one 64 KiB frame plus four carry bytes. It carries
+   an incomplete UTF-8 sequence into the next read and applies lossy conversion
+   to the same byte span that the whole-body conversion would use, so the text
+   frames are the same bytes as before. Binary print already streamed from the
+   blob; this brings text print to the same shape. The MD5 digest, size,
+   filetype and client-visible frame fields are not changed.
+
+4. Lower body-cache defaults
+   `FORCECRAFT_CONTENT_CACHE_BYTES` now defaults to 8 MiB,
+   `FORCECRAFT_CONTENT_CACHE_ENTRIES` to 1024 and
+   `FORCECRAFT_CONTENT_CACHE_ENTRY_BYTES` to 256 KiB. A 1 MiB seed body is read
+   from its blob on demand and is never retained as a cache entry. Smaller
+   repeated text bodies still use the bounded LRU. Operators can raise any of
+   the three values as before.
+
+Correctness boundary
+  Access checks, `-m` early stop, ordered depot scanning, denied-path messages
+  before content, digest metadata and the snapshot fallback are unchanged. A
+  missing or unreadable store still falls back to the loaded snapshot. The
+  write path, group commit and persistence writer are not touched.

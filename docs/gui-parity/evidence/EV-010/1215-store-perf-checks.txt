@@ -1,0 +1,38 @@
+Final checks for the store read fix (2026-12-09)
+Issue #554. Worktree ../fc-wt-554, branch issue/554-store-perf.
+
+Checks run in the worktree
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft
+    test result: ok. 429 passed; 0 failed; 0 ignored; 0 measured;
+    0 filtered out.
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft
+    Finished `dev` profile; no errors.
+  ./scripts/check-original-prose.sh
+    original-prose: ok
+  ./scripts/check-evidence-index.sh
+    evidence-index: ok: 1216 numbered files, contiguous 1..1216, all indexed
+  git diff --check
+    clean
+
+Release binaries used for the published profiles
+  Base server (commit e4bf208):
+    SHA-256 82c0b1e37b5ed27113e14b5046f178f935e280dc4d45f2406f0c433c55516523
+  Fixed server (this branch):
+    SHA-256 c20d0982f0604b5c476250775bee5f44816b59ad6c9c711ee6e0e376f9f40cbc
+  Clean-room client and fccload, unchanged:
+    SHA-256 20586f330fa45c81f7e60c14c1486ff0a26a5b59f1a4174ada645d52614c037b
+
+Live byte check
+  A fresh quick-profile root was seeded with a real client under store+lazy.
+  The fixed server was started with both metadata flags, and a text `p4 print -q
+  //depot/seed/f0.bin` was compared with the seeded workspace file:
+    SHA-256 of both files
+    9e4ed43950e48e3b5335033ed14ad8ff3d3c2f48bcf49b0b8857c27c3f091a15
+  `p4 fstat` still reported headType text; the revision size and MD5 digest
+  fields are produced by the unchanged head record.
+
+The diagnostic counters and the modified harness copy were kept under /tmp and
+are not part of the commit. No generated binaries, reports or sandbox roots
+are added to the tree.

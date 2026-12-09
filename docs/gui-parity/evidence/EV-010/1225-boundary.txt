@@ -1,0 +1,16 @@
+Compatibility and verification boundary (issue #555, 2026-12-09)
+
+The standard `user-streams` reply is unchanged. The new values are appended
+only when the desktop asks for `--meta`; other clients and command scripts
+keep the same rows and the same short functional tokens. The unloaded and
+switch listings are unchanged.
+
+This run records source-level protocol tests and the focused/full unit
+suites. No new live GUI screenshot was captured, so the live-frame claim for
+these three columns is not made here. A server that does not recognise
+`--meta` returns the plain rows, and the columns show the explicit
+unavailable marker rather than guessed values.
+
+Evidence numbering: lane #554 owns records 1207-1216 and merges first; this
+lane owns 1217-1226 and does not renumber any earlier record. The evidence
+index is contiguous once both lanes are present.

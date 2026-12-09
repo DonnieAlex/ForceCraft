@@ -2622,8 +2622,12 @@ impl MainTab {
                 Column::new("parent", "Parent", 100.0),
                 Column::new("type", "Type", 100.0),
                 Column::flex("description", "Description", 1231.0),
-                // TODO(P0-14): `user-streams` only returns name/type/parent/
-                // title, so Owner, Date and Options cannot be populated yet.
+                // `user-streams --meta` appends the stored owner, update date
+                // and options. The columns stay off by default so an existing
+                // layout does not change; an empty token renders as unknown.
+                Column::optional("owner", "Owner", 120.0),
+                Column::optional("date", "Date", 110.0),
+                Column::optional("options", "Options", 180.0),
             ],
             // Branches/Labels have no live model or fetch at all. Jobs uses the
             // saved Job View query and fills Job/Status/User/Description from
@@ -6425,6 +6429,11 @@ struct StreamEntry {
     /// Optional `[...]` token from the list line. This core sends an empty
     /// status, so the graph reports it as not provided instead of guessing.
     status: String,
+    /// Metadata appended by `user-streams --meta`. An empty field means the
+    /// reply did not supply it; the view shows an explicit unavailable cell.
+    owner: String,
+    update: String,
+    options: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16138,8 +16147,27 @@ fn parse_workspace_entry(line: &str) -> Option<WorkspaceEntry> {
     })
 }
 
+/// Split the `owner=… date=… options=…` suffix that `user-streams --meta`
+/// appends. A line from a server without that extension keeps its original
+/// text and returns no metadata, so the columns can show an explicit gap.
+fn split_stream_meta(line: &str) -> (&str, Option<(String, String, String)>) {
+    let Some((head, tail)) = line.rsplit_once(" owner=") else {
+        return (line, None);
+    };
+    let Some((owner, tail)) = tail.split_once(" date=") else {
+        return (line, None);
+    };
+    let Some((update, options)) = tail.split_once(" options=") else {
+        return (line, None);
+    };
+    (
+        head,
+        Some((owner.to_string(), update.to_string(), options.to_string())),
+    )
+}
+
 fn parse_stream_entry(line: &str) -> Option<StreamEntry> {
-    let trimmed = line.trim();
+    let (trimmed, meta) = split_stream_meta(line.trim());
     // The core (and p4) print:
     //   Stream //depot/dev development //depot/main 'dev'
     // Older/demo-shaped lines omit the leading "Stream" keyword. Keep both
@@ -16183,6 +16211,7 @@ fn parse_stream_entry(line: &str) -> Option<StreamEntry> {
         .trim_matches('"')
         .trim()
         .to_string();
+    let (owner, update, options) = meta.unwrap_or_default();
     Some(StreamEntry {
         name: path.rsplit('/').next().unwrap_or(&path).to_string(),
         root: path,
@@ -16190,6 +16219,9 @@ fn parse_stream_entry(line: &str) -> Option<StreamEntry> {
         kind,
         description,
         status,
+        owner,
+        update,
+        options,
     })
 }
 
@@ -30754,7 +30786,7 @@ impl App {
                 self.start(Job::Changes, "user-changes", vec![])
             }
             MainTab::Workspaces => self.start(Job::Clients, "user-clients", vec!["-h".to_string()]),
-            MainTab::Streams => self.start(Job::Streams, "user-streams", vec![]),
+            MainTab::Streams => self.start(Job::Streams, "user-streams", vec!["--meta".to_string()]),
             MainTab::Branches => {
                 self.start(Job::ListSpec(SpecType::Branch), "user-branches", vec![])
             }
@@ -30786,7 +30818,7 @@ impl App {
     fn refresh_spec_view(&mut self, spec: SpecType) {
         match (spec, self.active_tab) {
             (SpecType::Stream, MainTab::Streams) => {
-                self.start(Job::Streams, "user-streams", vec![])
+                self.start(Job::Streams, "user-streams", vec!["--meta".to_string()])
             }
             (SpecType::Branch, MainTab::Branches) => {
                 self.start(Job::ListSpec(SpecType::Branch), "user-branches", vec![])
@@ -30813,7 +30845,7 @@ impl App {
     fn refresh_stream_lists(&mut self, select: Option<String>) {
         self.stream_reselect = select;
         self.refresh_workspaces_after_streams = true;
-        self.start(Job::Streams, "user-streams", vec![]);
+        self.start(Job::Streams, "user-streams", vec!["--meta".to_string()]);
     }
 
     /// Refresh the active list that owns an unloaded/reloaded object so the
@@ -30829,7 +30861,7 @@ impl App {
                 vec![],
             ),
             UnloadKind::Stream => {
-                self.start_or_queue(Job::Streams, "user-streams", vec![])
+                self.start_or_queue(Job::Streams, "user-streams", vec!["--meta".to_string()])
             }
         }
     }
@@ -45327,7 +45359,7 @@ impl App {
         self.stream_graph.loading = true;
         self.stream_graph.error = None;
         self.stream_graph.note = None;
-        self.start(Job::Streams, "user-streams", vec![]);
+        self.start(Job::Streams, "user-streams", vec!["--meta".to_string()]);
         if self.busy.is_none() {
             self.stream_graph.loading = false;
             self.stream_graph.error =
@@ -49679,6 +49711,16 @@ impl App {
                 self.streams
                     .iter()
                     .map(|stream| {
+                        // An empty reply field is unknown, not a blank value:
+                        // show the same explicit marker used by the other
+                        // optional columns instead of inventing a default.
+                        let meta_cell = |value: &str| {
+                            if value.trim().is_empty() {
+                                cell("—")
+                            } else {
+                                cell(value)
+                            }
+                        };
                         TableRow::new(
                             cells_for(
                                 &columns,
@@ -49688,6 +49730,9 @@ impl App {
                                     ("parent", cell(&stream.parent)),
                                     ("type", cell(&stream.kind)),
                                     ("description", cell(&stream.description)),
+                                    ("owner", meta_cell(&stream.owner)),
+                                    ("date", meta_cell(&stream.update)),
+                                    ("options", meta_cell(&stream.options)),
                                 ],
                             ),
                             Some("streams"),
@@ -50631,7 +50676,7 @@ impl App {
             ),
         ]
         .into_iter()
-        .map(|(name, root, parent, kind, description, _owner)| {
+        .map(|(name, root, parent, kind, description, owner)| {
             TableRow::new(
                 cells_for(
                     &columns,
@@ -50641,6 +50686,10 @@ impl App {
                         ("parent", cell(parent)),
                         ("type", cell(kind)),
                         ("description", cell(description)),
+                        ("owner", cell(owner)),
+                        // Demo data has no server reply for these fields.
+                        ("date", cell("—")),
+                        ("options", cell("—")),
                     ],
                 ),
                 Some("streams"),
@@ -52657,28 +52706,43 @@ impl App {
         let painter = ui.painter();
         let row = self.selected_row[MainTab::Streams.index()]
             .and_then(|index| self.visible_rows(MainTab::Streams).into_iter().nth(index));
-        let (name, root, parent, kind, description) = match &row {
+        // The details follow the same row cells as the table, including the
+        // metadata columns whether or not they are visible. A field the reply
+        // did not carry stays explicitly unavailable; no default is invented.
+        fn stream_row_value<'a>(columns: &[Column], row: &'a TableRow, id: &str) -> &'a str {
+            columns
+                .iter()
+                .position(|column| column.id == id)
+                .and_then(|index| row.cells.get(index))
+                .map(|value| value.text.as_str())
+                .unwrap_or("—")
+        }
+        let columns = MainTab::Streams.columns();
+        let (name, root, parent, kind, description, owner, update, options) = match &row {
             Some(row) => (
-                row.cells[0].text.as_str(),
-                row.cells[1].text.as_str(),
-                row.cells[2].text.as_str(),
-                row.cells[3].text.as_str(),
-                row.cells[4].text.as_str(),
+                stream_row_value(&columns, row, "stream"),
+                stream_row_value(&columns, row, "stream_root"),
+                stream_row_value(&columns, row, "parent"),
+                stream_row_value(&columns, row, "type"),
+                stream_row_value(&columns, row, "description"),
+                stream_row_value(&columns, row, "owner"),
+                stream_row_value(&columns, row, "date"),
+                stream_row_value(&columns, row, "options"),
             ),
-            None => ("", "", "", "", ""),
+            None => ("", "", "", "", "", "—", "—", "—"),
         };
         let left = [
             ("Stream:", root),
             ("Stream Root:", root),
-            ("Owner:", self.user.as_str()),
+            ("Owner:", owner),
+            ("Date:", update),
             ("Name:", name),
             ("Parent:", parent),
             ("Type:", kind),
-            ("ParentView:", "none"),
         ];
         let right = [
             ("Description:", description),
-            ("Options:", "allsubmit unlocked"),
+            ("Options:", options),
             ("Paths:", ""),
             ("Components:", ""),
             ("ChangeView:", ""),
@@ -82802,6 +82866,118 @@ mod optional_column_tests {
             "1 file(s)"
         );
     }
+
+    #[test]
+    fn streams_columns_are_default_off_and_persist_order_width_and_reset() {
+        let (mut app, _settings) = test_app("streams-optional-persist");
+        let tab = MainTab::Streams;
+        let columns = tab.columns();
+        let defaults = default_column_state(&columns);
+        for id in ["owner", "date", "options"] {
+            let entry = defaults.iter().find(|entry| entry.id == id).expect(id);
+            assert!(!entry.visible, "{id} is optional and starts hidden");
+            assert!(!column_visible(&app, tab, id));
+        }
+
+        set_column(&mut app, tab, "options", true, 190.0);
+        let owner_index = app.column_state[tab.index()]
+            .iter()
+            .position(|entry| entry.id == "owner")
+            .expect("owner");
+        let mut owner = app.column_state[tab.index()].remove(owner_index);
+        owner.visible = true;
+        owner.width = 133.5;
+        app.column_state[tab.index()].insert(0, owner);
+        app.persist_ui_state();
+
+        let reloaded = App::new(egui::Context::default(), None);
+        let state = &reloaded.column_state[tab.index()];
+        assert_eq!(state[0].id, "owner", "the moved order is restored");
+        assert!(state[0].visible);
+        assert!((state[0].width - 133.5).abs() < 0.01);
+        let options = state.iter().find(|entry| entry.id == "options").unwrap();
+        assert!(options.visible);
+        assert!((options.width - 190.0).abs() < 0.01);
+        assert!(column_visible(&reloaded, tab, "owner"));
+        assert!(column_visible(&reloaded, tab, "options"));
+        assert!(!column_visible(&reloaded, tab, "date"));
+
+        let reset = default_column_state(&columns);
+        assert_eq!(reset.len(), columns.len(), "reset keeps every schema column");
+        for id in ["owner", "date", "options"] {
+            assert!(
+                !reset.iter().find(|entry| entry.id == id).unwrap().visible,
+                "{id} is hidden again after reset"
+            );
+        }
+    }
+
+    #[test]
+    fn streams_unknown_and_removed_saved_columns_are_reconciled() {
+        let tab = MainTab::Streams;
+        let columns = tab.columns();
+        let saved = parse_column_state(
+            "owner:130:1;removed_column:90:1;date:not-a-width;options:190:2;:90:1",
+        )
+        .expect("mixed layout");
+        let state = reconcile_column_state(&columns, Some(saved));
+        assert_eq!(state.len(), columns.len());
+        assert!(!state.iter().any(|entry| entry.id == "removed_column"));
+        let owner = state.iter().find(|entry| entry.id == "owner").unwrap();
+        assert!(owner.visible);
+        assert!((owner.width - 130.0).abs() < 0.01);
+        let date = state.iter().find(|entry| entry.id == "date").unwrap();
+        assert!(!date.visible, "an unparsable width falls back to hidden");
+        let options = state.iter().find(|entry| entry.id == "options").unwrap();
+        assert!(!options.visible, "a saved zero keeps the column hidden");
+
+        let old = parse_column_state("stream:203:1;type:100:1;description:1231:1")
+            .expect("older layout");
+        let state = reconcile_column_state(&columns, Some(old));
+        assert_eq!(state.len(), columns.len());
+        assert_eq!(state[0].id, "stream");
+        for id in ["owner", "date", "options"] {
+            assert!(!state.iter().find(|entry| entry.id == id).unwrap().visible);
+        }
+    }
+
+    #[test]
+    fn streams_reply_metadata_fills_columns_and_missing_values_are_explicit() {
+        let (mut app, _settings) = test_app("streams-optional-values");
+        let plain = "Stream //proj/dev development //proj/main 'dev'[ ]";
+        let with_meta = "Stream //proj/main mainline none 'main'[ ] owner=alice date=2026/12/09 options=allsubmit unlocked";
+        let empty_meta = "Stream //proj/empty development //proj/main 'empty'[ ] owner= date= options=";
+        let plain_entry = parse_stream_entry(plain).expect("plain row");
+        assert_eq!(plain_entry.description, "dev");
+        assert!(plain_entry.status.is_empty());
+        assert_eq!(plain_entry.parent, "//proj/main");
+        assert!(plain_entry.owner.is_empty());
+        assert!(plain_entry.update.is_empty());
+
+        let entry = parse_stream_entry(with_meta).expect("metadata row");
+        assert_eq!(entry.name, "main");
+        assert_eq!(entry.description, "main");
+        assert_eq!(entry.owner, "alice");
+        assert_eq!(entry.update, "2026/12/09");
+        assert_eq!(entry.options, "allsubmit unlocked");
+
+        app.streams = vec![entry, parse_stream_entry(empty_meta).unwrap(), plain_entry];
+        assert_eq!(row_value(&app, MainTab::Streams, 0, "owner"), "alice");
+        assert_eq!(row_value(&app, MainTab::Streams, 0, "date"), "2026/12/09");
+        assert_eq!(
+            row_value(&app, MainTab::Streams, 0, "options"),
+            "allsubmit unlocked"
+        );
+        for row in 1..=2 {
+            for id in ["owner", "date", "options"] {
+                assert_eq!(
+                    row_value(&app, MainTab::Streams, row, id),
+                    "—",
+                    "row {row} has no {id} in the reply"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -83773,6 +83949,9 @@ mod delete_routing_tests {
             kind: "development".to_string(),
             description: String::new(),
             status: String::new(),
+            owner: String::new(),
+            update: String::new(),
+            options: String::new(),
         }
     }
 

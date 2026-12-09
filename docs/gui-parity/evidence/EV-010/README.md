@@ -5,11 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1206 numbered records, contiguous 1-1206, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
-1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
-1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478)
-and 1169-1178 (#549) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
+Index status (2026-12-09): 1236 numbered records, contiguous 1-1236, and every
+record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
+1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478),
+1169-1178 (#549), 1207-1216 (#554), 1217-1226 (#555) and 1227-1236 (#557) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -3416,11 +3415,58 @@ Find Text caps bound retained view text, not the bytes the core sends over the
 wire, and the reserved 1169-1188 evidence gap remains until the earlier review
 ranges merge.
 
+## Store+lazy read fix (2026-12-09, issue #554)
+
+Records 1207-1216 document the profile, the four store-backed handlers that
+held the extra CPU, the retained 1 MiB text body, the fix, the byte-exact and
+cache-bound tests, and the before/after load profiles. Numbers 1217 and above
+are left for later lanes; none of the earlier records was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1207-store-perf-profile-design.txt`](1207-store-perf-profile-design.txt) | #554 | Flags, binaries, harness, handler profile method and root cause. |
+| [`1208-store-perf-handler-cpu.txt`](1208-store-perf-handler-cpu.txt) | #554 | Per-command CPU/RSS for files, fstat, print, changes, filelog and the `files -m 1` control. |
+| [`1209-store-perf-fix-design.txt`](1209-store-perf-fix-design.txt) | #554 | Read-only store open, bounded connection pool, streamed text print and body-cache bounds. |
+| [`1210-store-perf-tests.txt`](1210-store-perf-tests.txt) | #554 | Test names and the 429-test server run plus checks. |
+| [`1211-store-perf-64-client-before.txt`](1211-store-perf-64-client-before.txt) | #554 | 64-client before medians for both clients in both modes. |
+| [`1212-store-perf-64-client-after.txt`](1212-store-perf-64-client-after.txt) | #554 | 64-client after medians and the change against 1211. |
+| [`1213-store-perf-mixed-before.txt`](1213-store-perf-mixed-before.txt) | #554 | Mixed 300-session before medians and exact flags. |
+| [`1214-store-perf-mixed-after.txt`](1214-store-perf-mixed-after.txt) | #554 | Mixed 300-session after medians and the accepted residual. |
+| [`1215-store-perf-checks.txt`](1215-store-perf-checks.txt) | #554 | Final check results, prose/whitespace and hashes. |
+| [`1216-store-perf-summary.txt`](1216-store-perf-summary.txt) | #554 | Delivered change, honest measurements and remaining gaps. |
+
+Residual: the mixed 300-session store+lazy p50 is still above the default path
+because its write half keeps the write-side store setup and persistence path.
+Store+lazy stays opt-in. The 1M and 10M rows were not re-run by this issue.
+## Streams owner, date and options columns (issue #555, 2026-12-09)
+
+The `user-streams --meta` reply appends the stored owner, update date and
+options for each row. The desktop exposes them as three hidden-by-default
+Streams columns with persisted order, width and visibility, and renders an
+explicit unavailable marker when a token is empty. This lane adds 1217-1226
+without renumbering any earlier record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1217-stream-meta-reply-shape.txt`](1217-stream-meta-reply-shape.txt) | #555 | Standard row shape unchanged; `--meta` appends owner/date/options from stored values. |
+| [`1218-server-meta-tests.txt`](1218-server-meta-tests.txt) | #555 | Server protocol tests for real values, empty values and the unchanged default reply; 427 bin tests passed. |
+| [`1219-gui-column-schema.txt`](1219-gui-column-schema.txt) | #555 | Three optional columns, explicit unavailable cells, details panel from reply data and every Streams load requesting the flag. |
+| [`1220-gui-parse-values.txt`](1220-gui-parse-values.txt) | #555 | Suffix parsing preserves the original row fields; real and empty values render as specified. |
+| [`1221-gui-persistence-tests.txt`](1221-gui-persistence-tests.txt) | #555 | Hidden defaults, order/width/relaunch/reset and unknown or removed saved entries. |
+| [`1222-gui-tests.txt`](1222-gui-tests.txt) | #555 | Full GUI suite: 434 passed, 0 failed. |
+| [`1223-gui-check.txt`](1223-gui-check.txt) | #555 | `cargo check -p forcecraft-gui` finished clean. |
+| [`1224-prose-and-whitespace.txt`](1224-prose-and-whitespace.txt) | #555 | Original-prose and whitespace checks clean; no new expressive text. |
+| [`1225-boundary.txt`](1225-boundary.txt) | #555 | Other clients keep the standard reply; no live GUI frame and lane numbering boundary. |
+| [`1226-summary.txt`](1226-summary.txt) | #555 | Delivered behavior, checks and residual. |
+
+Residual: the live-frame claim for the new columns is not made here; the
+protocol and unit tests cover the reply, parsing, layout and unavailable
+values. The evidence index is contiguous once the earlier lane's 1207-1216
+records are merged.
 ## Packaged desktop association from the release tarball (issue #557)
 
 The registration helper now ships in the binary tarball as an opt-in post-install
-step. Records 1227-1236 follow the reserved 1207-1216 (#554) and 1217-1226 (#555)
-ranges; those lanes merge first and no record was renumbered.
+step. This lane adds 1227-1236.
 
 | Artifact | Task | Observation |
 |---|---|---|

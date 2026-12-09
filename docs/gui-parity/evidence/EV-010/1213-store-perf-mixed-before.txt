@@ -1,0 +1,33 @@
+Mixed 300-session profile before the store read fix (2026-12-09)
+Issue #554. Base server SHA-256
+82c0b1e37b5ed27113e14b5046f178f935e280dc4d45f2406f0c433c55516523.
+fccload SHA-256
+20586f330fa45c81f7e60c14c1486ff0a26a5b59f1a4174ada645d52614c037b
+is the clean-room client binary that hosts the load driver.
+
+Reproduce
+  PARITY_TMPDIR=/tmp/opencode \
+    SERVER_BIN=<base server> FCCLOAD=<base fccload> \
+    scripts/session-storm.sh --sessions 300 --mixed
+  PARITY_TMPDIR=/tmp/opencode \
+    SERVER_BIN=<base server> FCCLOAD=<base fccload> \
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    scripts/session-storm.sh --sessions 300 --mixed
+
+Every session comes from loopback, so the harness sets
+FORCECRAFT_MAX_CONNECTIONS_PER_IP=0 on its disposable server; a stock server
+keeps its 256-per-address default. The connection barrier keeps all sockets
+open before any command runs. Median of three fresh-root runs per row.
+
+  Path      Sessions  Count  Errors  p50 ms  p95 ms  p99 ms  Max ms
+  default       300     300       0    3.56   25.94   41.93   53.47
+  store+lazy    300     300       0   34.98   69.19   77.41   84.50
+
+Individual p50/p99 ms
+  default     3.74/41.93, 3.56/26.73, 1.99/53.13
+  store+lazy 33.00/56.25, 34.98/77.41, 40.54/84.42
+
+The reported elapsed_s includes connection setup and the barrier wait, so the
+throughput column is not a stable comparison for this shape. Latencies are
+measured after all sockets are open. The all-loopback storm has no TLS or
+multi-host network component.

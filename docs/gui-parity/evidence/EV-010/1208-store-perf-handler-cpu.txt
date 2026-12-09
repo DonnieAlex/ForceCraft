@@ -1,0 +1,50 @@
+Handler attribution on the branch base (2026-12-09)
+Issue #554. Profile method and binaries are in record 1207.
+
+One command per profile, 2,000 reads, 64 clients, 8 users, 128 x 1 MiB seed.
+Server CPU and peak RSS are per run, not medians. Store+lazy sets both metadata
+flags to 1. The diagnostic copy of the harness skipped submit and sync.
+
+  Command                     Default CPU  Default RSS   Store CPU  Store RSS
+  files //depot/...               1.34 s      11.92 MiB    10.05 s    37.50 MiB
+  fstat //depot/seed/f0.bin       0.82 s      18.71 MiB    14.07 s    47.44 MiB
+  print -q //depot/seed/f0.bin    2.27 s     181.49 MiB    22.92 s   206.83 MiB
+  changes -m 20                   0.70 s      11.53 MiB     0.71 s    11.53 MiB
+  filelog //depot/seed/f0.bin     0.75 s      11.77 MiB    14.29 s    38.01 MiB
+  files -m 1 //depot/...          0.78 s      11.24 MiB    10.67 s    19.91 MiB
+
+The read rotation in the full profile uses 400 of each of the first five
+commands, so the store figures above sum to about 12.4 s of server CPU, which
+matches the full-profile 11.98-12.80 s measured with the clean base binary.
+The `files -m 1` row is the control: suppressing 127 of every 128 emitted rows
+does not reduce the store CPU, so per-command store setup, not row output, is
+the cost. The `print` rows show that body materialization dominates peak RSS on
+both paths.
+
+Process counters at shutdown of a 2,000-command fstat store+lazy run:
+  cache_entries=2 cache_bytes=913 cache_hits=1999 cache_misses=2
+  db_open_count=2389 db_open_ms=5085 db_wal_ms=19568 db_schema_ms=11036
+  cached_file_calls=2000 cached_rev_calls=1
+
+These are cumulative wall milliseconds summed over the worker threads, so they
+exceed the process CPU time; they identify where the time goes rather than add
+to it. The metadata record cache was warm (1,999 hits), which rules out cold
+cache misses as the cause. Each command still opened a store connection and
+paid for the journal-mode pragma and schema batch.
+
+For a 2,000-command `files //depot/...` store+lazy run:
+  listings=2000 listing_rows=256000 listing_ms=36048
+  pf_setup_ms=28627 pf_row_ms=9 pf_access_ms=32 pf_visit_ms=742
+Connection open, statement prepare and query start accounted for about 28.6 s
+of the 36.0 s cumulative listing wall time. Decoding rows, access checks and
+frame emission were under one second combined.
+
+For a 2,000-command `print -q` store+lazy run:
+  pf_body_ms=3717 pf_body_bytes=2097152000
+Two gigabytes of 1 MiB bodies were copied into text strings through the
+scanned read path. That copy is the RSS driver; the store scans add CPU on top.
+
+Limits
+  The temporary counters added atomic increments only. The clean base binary
+  without counters was used for the published before/after full-profile runs
+  in records 1211-1214.
