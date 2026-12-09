@@ -1,0 +1,15 @@
+renameclient moves the view, client-scoped records and one have count
+
+Problem: only the `Client:` field was rewritten, so a mapped view still pointed
+at the old workspace. The have summary also added the parallel `have` and
+`have_rev` maps and reported two records for one depot.
+
+Fix: the active and archived specs have every `View:` right-hand side
+`//old/` rewritten to `//new/`. Fixes, archived streams and tracked
+`client_file` values move too. The summary counts distinct depots across the
+parallel maps. The name is validated before mutation.
+
+Test: `renameclient_moves_client_scoped_records` now seeds an archived view, a
+fix, an archived stream and a client_file, and checks the rewritten view and a
+single have record. `case_mode_renameclient_finds_the_stored_spelling_and_rewrites_the_view`
+covers the case-aware source spelling.

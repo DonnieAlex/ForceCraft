@@ -1,0 +1,32 @@
+Help coverage, dead code and the spec alias (issue #549, client lane)
+
+Date: 2026-12-08
+Branch: fix/549-review-client
+Scope: Client/src/main.rs, Client/src/utils.rs, Client/src/output.rs
+
+Help commands
+  motd now has a CommandDoc and is listed under Client commands. broker, which
+  is forwarded to a server that reports no broker process, is listed under
+  Administration commands and keeps its explicit availability note. The
+  coverage test iterates COMMAND_FUNCS instead of a hand-maintained list, so a
+  new command cannot exist without help text and a group entry.
+
+Dead code
+  IgnoreRule::pattern() was removed; display_pattern() already owns the
+  rendered form. Record::fields() is now documented and compiled for tests
+  only. Record::warning() is used by the warning path recorded in 1179.
+
+logappend help
+  The help now says the note is refused when only the audit log is configured,
+  matching the safe server behavior. It no longer describes the audit log as a
+  fallback target.
+
+Spec alias
+  changelist is accepted by is_spec_command() alongside change, so
+  `changelist -i` reads its documented input form.
+
+Tests
+  help_topic_covers_every_command_in_the_map (derived from COMMAND_FUNCS)
+  help_commands_lists_the_supported_groups_and_names
+  help_per_command_names_the_implemented_options (logappend wording)
+  spec_command_aliases_are_recognized

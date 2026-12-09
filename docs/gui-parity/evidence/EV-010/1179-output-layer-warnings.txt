@@ -1,0 +1,28 @@
+Utility diagnostics use the output layer (issue #549, client lane)
+
+Date: 2026-12-08
+Branch: fix/549-review-client
+Base: origin/master 45a98fc
+Scope: Client/src/main.rs, Client/src/output.rs, docs/client-output.md
+
+Defect
+  The add ignore filter and the aliases, ignores and tickets utilities wrote
+  raw `fcc: ...` lines to stderr. A machine format therefore received text that
+  was not a valid record, and -s did not tag those lines.
+
+Fix
+  report_warning() now mirrors report_error(): a machine format writes a
+  warning record with recordType=warning and severity=warning, -s writes
+  `warning: fcc: ...`, and the default human line stays `fcc: ...`.
+  filter_add_arguments(), cmd_aliases(), cmd_ignores() and cmd_tickets() call
+  it. Record::warning() is now used in production instead of being dead code.
+
+Tests
+  add_filter_removes_ignored_operands_and_keeps_option_values checks both the
+  human line and one JSON warning record.
+  alias_warnings_are_machine_records checks a malformed alias line through the
+  utility path.
+  output::tests::terminal_text_does_not_relay_escape_sequences also covers the
+  warning/record rendering path.
+
+No exit status changes: a warning alone still leaves the command status 0.

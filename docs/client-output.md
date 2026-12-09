@@ -61,6 +61,11 @@ Every object has `recordType`. The remaining fields depend on the type.
 | `fstat` | Every data field from the `client-FstatInfo` record. |
 | `data` | `data` and `encoding` (`utf8` or `base64`). |
 | `spec` | `spec`, the full specification text. |
+| `alias` | `alias` and `expansion`. |
+| `ignore` | `pattern`, `source`, `line` and `negated` (`1` or `0`). |
+| `variable` | `variable`, `value`, `source` and `secret` (`1` or `0`). |
+| `ticket` | `server`, `user`, `expires`, `expiresEpoch` and `store`. |
+| `setting` | `variable`, `action` and `source` for a settings-store edit. |
 | `warning` | `severity`, `warning`, `serverCode` and any data fields. |
 | `error` | `severity`, `error`, `serverCode` and any data fields. |
 
@@ -133,8 +138,10 @@ the client does not substitute a dictionary that drops or mangles the payload.
 `-s` changes only human output. Informational lines start with `info: `,
 warning lines start with `warning: `, error lines start with `error: `, text
 lines start with `data: ` and a specification form starts with `spec: `. Blank
-separator lines stay blank. Raw bytes that are not valid UTF-8 are passed
-through unchanged rather than being converted lossily.
+separator lines stay blank. Control characters other than tab and newline are
+written as visible `\xNN` escapes, so server text cannot send an ESC/OSC
+sequence to the terminal. Raw bytes that are not valid UTF-8 are passed through
+unchanged rather than being converted lossily.
 
 ## 6. Progress (`-I`)
 
@@ -156,13 +163,58 @@ The client stops with the first nonzero command status only after finishing the
 batch loop, and reports the last nonzero status. `-x` cannot be combined with a
 command that reads a specification from stdin (`-i`).
 
-## 8. Compatibility and limits
+## 8. Local utility records
+
+`aliases`, `ignores`, `set` and `tickets` read local files or the settings store
+rather than a server. They accept `-Mj`, `-z` and `-G`, and each row carries the
+stable `recordType` shown in the table above. `-s` prefixes their human lines
+with `info: `.
+
+Diagnostics from these commands, and the ignored-path notices from `add`, are
+warnings, not errors. They go to stderr as `warning` records in a machine format
+and as `warning: fcc: ...` lines under `-s`. Human output keeps the `fcc: ...`
+line and does not change the command status.
+
+`help` and `version` write fixed plain text. They refuse `-Mj`, `-z`, `-G` and
+`-s` instead of accepting a representation they cannot produce. The local
+utilities and `help`/`version` also refuse `-x`; a batch is meaningful only for
+a server command with file arguments. These refusals happen before any local
+store or server is read.
+
+### Local file boundary
+
+Aliases are read from `P4ALIASES`/`FCCALIASES` when set, otherwise from a home
+alias file only. The working directory is not searched for aliases, so a
+repository cannot ship a command that changes local settings, tickets or trust.
+An alias that expands to `set`, `tickets`, `trust`, `aliases` or `ignores` is
+refused; run the utility directly.
+
+Ignore rules come from `P4IGNORE`/`FCCIGNORE` or from `.p4ignore`/`.fccignore`
+in the working directory and its ancestors. Those files are repository input,
+so each file is limited to 256 KiB, each line and pattern is limited to 4 KiB
+and 512 bytes, and at most 4096 rules are applied per file. A larger file,
+overlong line or overlong pattern is skipped with a warning. Glob matching also
+refuses an overlong path, which keeps a scan's match work bounded.
+
+Human and tagged output replaces control characters other than tab and newline
+with visible `\xNN` escapes. A Message of the Day or log tail therefore cannot
+send ESC/OSC sequences to the terminal. JSON already escapes those characters,
+and `print` without a presentation option still writes the stored bytes
+unchanged.
+
+## 9. Compatibility and limits
 
 - The default text output is byte-stable when none of these options is used.
 - Machine formats describe the command result; they do not change the wire
   command, arguments, permissions or workspace changes.
 - `-G` is intentionally narrower than `-Mj` and `-z`: raw-content commands are
   rejected instead of approximated.
+- A short option that takes a value expects the value in the next argument, for
+  example `-o FILE` or `-c 5`. An attached form such as `-oFILE` is refused
+  rather than being forwarded as an unknown token; long options keep the
+  documented `--name=value` form.
 - Field values stay in their protocol spelling. A consumer that needs a bare
   revision number should remove the leading `#` from a `depotRev`/`workRev`
   value; the client does not silently rewrite it.
+- Human and tagged records sanitize control characters for terminal safety.
+  `print` without `-s` or a machine format remains a byte-exact payload path.

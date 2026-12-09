@@ -1,0 +1,30 @@
+Client fix checks (issue #549, client lane, 1179-1188)
+
+Date: 2026-12-08
+Branch: fix/549-review-client
+Base before merge: origin/master 45a98fc
+
+Client
+  cargo test -p forcecraft-client
+    library   134 passed, 0 failed
+    fcc binary 67 passed, 0 failed
+    output_golden 9 passed, 0 failed
+    doctests    0
+  cargo check -p forcecraft-client: clean (no warnings from this change).
+
+Server surface touched by 1186
+  cargo test -p forcecraft typemap_tests: 9 passed, 0 failed.
+  cargo check -p forcecraft: clean.
+  The full server run is not green on this base: 416 passed and two failures
+  in admin_surface_tests (logrotate failed-rename and obliterate audit name).
+  Those are the server lane's 1169-1178 findings and are not changed here.
+
+Repository checks
+  ./scripts/check-original-prose.sh: original-prose: ok
+  git diff --check: clean
+  scripts/check-evidence-index.sh reports the reserved 1169-1178 gap until the
+  server lane merges; records 1179-1188 are present and indexed.
+
+Residual
+  The GUI lane owns the GUI typemap validator and the MOTD manual-open check.
+  The server lane merges first; no evidence record was renumbered.

@@ -1,0 +1,24 @@
+Terminal-safe MOTD, log and utility text (issue #549, security review)
+
+Date: 2026-12-08
+Branch: fix/549-review-client
+Scope: Client/src/output.rs, Client/src/main.rs, docs/client-output.md
+
+Defect
+  Human and tagged output relayed server text unchanged. A Message of the Day
+  or log tail containing ESC/OSC bytes could drive the terminal.
+
+Fix
+  output::sanitize_terminal() keeps tab and newline for layout and renders every
+  other Unicode control character as a visible \xNN or \u{...} escape. It is
+  applied to CliUi lines, warnings, debug text, error text, -s lines, MOTD
+  human output, local utility lines and human specification forms. Tagged
+  escape_tag() does the same for field values. JSON already escapes control
+  characters, and print without a presentation option still writes the stored
+  bytes exactly.
+
+Tests
+  output::tests::terminal_text_does_not_relay_escape_sequences covers direct
+  sanitization, a tagged record and a JSON record.
+  terminal_output_sanitizes_motd_and_log_lines covers MOTD human output and a
+  log line routed through CliUi.
