@@ -1,0 +1,12 @@
+Prose and whitespace checks (issue #555, 2026-12-09)
+
+Command: ./scripts/check-original-prose.sh
+Result: ok.
+
+Command: git diff --check
+Result: no whitespace errors.
+
+No assets, help text, dialog prose or copied documentation were added. All
+new comments and evidence text describe the ForceCraft protocol extension in
+original words; the only new compatibility tokens are the `--meta` flag and
+the `owner`, `updateDate` and `options` reply keys.

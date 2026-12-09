@@ -1,0 +1,20 @@
+Server focused tests (issue #555, 2026-12-09)
+
+New tests in `stream_creation_tests`:
+
+- `streams_reply_keeps_the_standard_row_without_the_metadata_flag`
+  asserts the original format string and that the owner, updateDate and
+  options tag keys are absent without `--meta`.
+- `streams_metadata_flag_reports_the_stored_owner_date_and_options`
+  compares the reply tags with the stored record's owner, formatted update
+  date and options, and checks that a depot argument still filters the rows.
+- `streams_metadata_flag_leaves_missing_values_empty`
+  clears the stored owner, time and options and asserts that the reply sends
+  empty tokens instead of a guessed user, epoch date or option set.
+
+Command: CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+  cargo test -p forcecraft --bin forcecraft
+Result: 427 passed; 0 failed; 0 ignored; 0 filtered out.
+
+One pre-existing compiler warning about an unused `mut` in an upload test
+remains outside this change.

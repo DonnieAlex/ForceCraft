@@ -55,7 +55,9 @@ Those strings are isolated (for example `Server/src/spec_help.rs`) and marked co
 ### Status snapshot (last refreshed 2026-12-08, batch 2 close-out)
 
 Last refreshed 2026-12-08 against merged `origin/master`. The numbered EV-010
-set is complete at 1206 records, contiguous 1–1206 (issue #303 added 615–620, #195 added 750–759,
+set is complete at 1226 records, contiguous 1–1226 once the store-performance
+lane's records 1207–1216 are merged; the Streams-columns lane adds 1217–1226
+without renumbering earlier records (issue #303 added 615–620, #195 added 750–759,
 issue #288 added 621–630, issue #302 added 631–640, issue #166 added 641–650,
 issue #304 added 651–655, issue #289 added 656–665, issue #291 added 666–675,
 issue #290 added 676–685, issue #192 added 686–695, issue #197 added
@@ -65,7 +67,7 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 767–777, #451 added 778, #459 added 779–798, #452 added 799–808, #453 added
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
-#466 added 889–898). Later records extend the same set to 1206 through the merged batches and the final reviews. The last full workspace run recorded
+#466 added 889–898). Later records extend the same set to 1226 through the merged batches, the final reviews and the two outstanding lanes. The last full workspace run recorded
 1292 tests (server 651, client 210, GUI 431); the GUI suite is 431 tests at
 this head across nine unit targets, one replication integration target and two
 doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
@@ -73,7 +75,7 @@ client 69/69 and server 81/81 in both.
 
 | Area | Implemented | Deferred/blocked | Notes |
 |---|---:|---:|---|
-| P0 | 19 / 19 | 0 | All 19 rows, including P0-0.1–P0-0.5, have live acceptance records; P0-0.3 is verified by EV-010 155–158, P0-5 global promotion by 819–828, and P0-14 optional columns by 849–858. Residual sub-items remain `[PENDING]`: P0-5 per-file shelf subsets and stream-spec shelving; Submitted `Shelved` is explicitly unavailable because the changes reply carries no shelf state. |
+| P0 | 19 / 19 | 0 | All 19 rows, including P0-0.1–P0-0.5, have live acceptance records; P0-0.3 is verified by EV-010 155–158, P0-5 global promotion by 819–828, and P0-14 optional columns by 849–858 and 1217–1226. Residual sub-items remain `[PENDING]`: P0-5 per-file shelf subsets and stream-spec shelving; Submitted `Shelved` is explicitly unavailable because the changes reply carries no shelf state. |
 | P1 | 17 / 17 | 0 | P1-1 through P1-17 are live-verified. Explicit core gaps remain: P1-3 video and compressed-audio preview (PCM WAV is rendered in-app as a bounded waveform; other codecs state the blocker and open externally), P1-7 charset conversion (fixed UTF-8 under [decision 0009](../decisions/0009-charset-boundary.md); #473), P1-17 MOTD display (implemented under [decision 0011](../decisions/0011-motd-command.md); live frame `[PENDING]`). |
 | P2 | 4 full + 7 partial | 2 blocked | Full: P2-1, P2-6 (read-only native panel; writes stay CLI-only), P2-7 (theme, icon scaling, font pickers and item counts live-verified), P2-11. Partial: P2-2, P2-3, P2-4, P2-9 (fixed UTF-8 under [decision 0009](../decisions/0009-charset-boundary.md); #473), P2-10 (policy verified under decision 0002; MOTD implemented under decision 0011; update/analytics `[PENDING]`), P2-12, P2-13. Blocked: P2-5 DVCS (#288; supported subset live-verified 2026-12-06 and recorded by #303; [decision 0008](../decisions/0008-dvcs-transfer-boundary.md) keeps transfer, remote records and offline packages out of scope for the 0.2.x line, and #515 owns the wider command surface; clone/fetch/push remain unsupported), P2-8 hosted search/review (#291/#304; decision 0003 keeps local Find File and Find Text as the supported search paths; the desktop content view is implemented under #475, while the hosted index, review actions and service controls stay disabled with no endpoint). |
 
@@ -81,8 +83,9 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (1206 numbered
-evidence items, contiguous 1–1206). Client parity: 69/69. Server parity: 81/81
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (1226 numbered
+evidence items, contiguous 1–1226 once records 1207–1216 from the
+store-performance lane are merged). Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
 and store+lazy modes. The last full workspace run recorded 1292 tests (server
 651, client 210, GUI 431); the GUI suite is 431 tests at this head, across nine
@@ -204,7 +207,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P0-11 | B | Saved filters and filter parity: per-view fields/operators, case/whole-word, named filters, manage/clear/refresh, unloaded/shelved/deleted toggles | Verified (live, 2026-12-04) | unassigned (B) | Save a Pending "my workspace + shelved" filter, relaunch, apply it, get the same rows. | EV-010 `278`-`287`; EV-001 §10 P0-11; EV-002 `FilterState`, `filter_count` | `views/filters.rs`; now `main.rs:1333`, `main.rs:4800` | P0-1, **P0-0.5** |
 | P0-12 | A | View labels and tab lifecycle: reference labels, close/reopen/add, per-tab state preserved | Done (live verified 2026-12-04) | unassigned (A) | Close Pending, reopen it from "+"; its filters/columns/sort are unchanged. | EV-001 §10 P0-12; EV-002 `MainTab::label`, `draw_tab_strip`; EV-010 `298-tab-strip-labels.png`–`307-tab-lifecycle-live.txt` | `state/tabs.rs`, `shell/tabs_ui.rs`; now `main.rs:168`, `main.rs:3817` | P0-1 |
 | P0-13 † | A | Command dispatch parity: menu/toolbar/context/shortcut invoke one action path; no silent `Noop` on daily commands | Verified (live, 2026-12-04) | unassigned (A) | Every in-scope menu/toolbar item invokes a real handler or is explicitly disabled; one dispatch path is used. | EV-010 `308-toolbar-refresh-dispatch.png`–`317-live-command-dispatch.txt`; EV-002 `Action`, `handle_action`, `menu_defs`; EV-011 action inventory | `shell/menu.rs`, `shell/actions.rs`; now `main.rs:343`, `main.rs:2222`, `main.rs:2417` | — |
-| P0-14 † | B | Primary-view column and row-metadata parity: live file/changelist/stream/workspace fields, not placeholders | Verified (live, 2026-12-04; optional reply-backed columns live 2026-12-08) | unassigned (B) | Files shows paths, head/have, status, pending action, checked-out/locked, changelist; Pending/Submitted show the optional client/stream/jobs/shelved columns; Workspaces show stream/options; Streams still lacks owner/date/options because `user-streams` does not return them. | EV-001 §4.1; EV-002 `table_rows`, `MainTab::columns`; EV-010 `318`–`327`, `849`–`858` | `views/table.rs`, `views/*.rs`, `data/parsers.rs`; now `main.rs:224`, `main.rs:5395` | — |
+| P0-14 † | B | Primary-view column and row-metadata parity: live file/changelist/stream/workspace fields, not placeholders | Verified (live, 2026-12-04; optional reply-backed columns live 2026-12-08; Streams owner/date/options implemented and focused-tested 2026-12-09, live frame `[PENDING]`) | unassigned (B) | Files shows paths, head/have, status, pending action, checked-out/locked, changelist; Pending/Submitted show the optional client/stream/jobs/shelved columns; Workspaces show stream/options; Streams shows owner/date/options from the `--meta` reply where the server supplies them. | EV-001 §4.1; EV-002 `table_rows`, `MainTab::columns`; EV-010 `318`–`327`, `849`–`858`, `1217`–`1226` | `views/table.rs`, `views/*.rs`, `data/parsers.rs`; now `main.rs:224`, `main.rs:5395` | — |
 
 ### P1 — important parity
 
@@ -455,6 +458,15 @@ had no prioritised row, or to current source that contradicts the roadmap's
 - 2026-12-07: batch 1 closed four GUI rows. P0-5 adds a confirmed `Make Shelf Global` action over the ForceCraft `shelve -c N -g` extension; the server lists and unshelves a promoted shelf only for users who may read every file (#455, EV-010 819–828). P0-10 makes a deliberate sync/submit stop a typed `Cancelled` outcome, reports published and unpublished bytes, and leaves a pre-commit submit pending with its dialog state (#456, EV-010 767–777). P1-15 implements `Get Revision` for `#N`, `#head` and `#have`, including lazy-history hydration and explicit missing-revision errors (#457, EV-010 839–848). P2-12 adds launch-path intake, single-instance `open` forwarding and a per-user Linux `.desktop` registration script; the tarball association hook remains `[PENDING]` (#459, EV-010 779–798).
 
 - 2026-12-08: batch 2 closed two more GUI rows. P0-14 adds the optional reply-backed columns — Pending Client/Stream/Jobs/Shelved, Submitted Stream/Jobs and Workspaces Stream/Options — hidden by default, persisted with order and width, and reconciled against old or unknown layouts; Submitted `Shelved` stays unavailable with a stated reason because the changes reply carries no shelf state (#465, EV-010 849–858). P1-7 adds the native MFA management dialog: status, enrollment with a one-time secret/URI and recovery codes, confirm, and code-gated disable; the secret and codes never reach settings or the log ring and are cleared on close (#466, EV-010 889–898).
+
+- 2026-12-09: #555 closes the P0-14 Streams residual. The server appends the
+  stored owner, update date and options to `user-streams --meta` while the
+  standard listing stays unchanged. The desktop adds three hidden-by-default
+  Streams columns with persisted order/width/visibility, explicit unavailable
+  cells and no guessed details-panel values. Server bin tests 427 passed, GUI
+  tests 434 passed, and check/prose/whitespace were clean; a live GUI frame for
+  the new columns was not captured. See EV-010 1217–1226; records 1207–1216
+  belong to the store-performance lane and were not renumbered.
 
 - 2026-12-08: P2-5 boundary recorded under #476. [Decision 0008](../decisions/0008-dvcs-transfer-boundary.md) keeps DVCS transfer, named remotes and `zip`/`unzip` packages out of scope for the 0.2.x line; `init`, `clone` and `fetch` remain explicit refusals, `push`/`pull` remain replica operations, and #515 owns precise refusals and help for `remote`, `remotes`, `zip` and `unzip`. The supported repo-spec and graph-read subset is unchanged, and the row stays blocked rather than being marked done.
 

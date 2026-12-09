@@ -1,0 +1,5 @@
+GUI check (issue #555, 2026-12-09)
+
+Command: CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+  cargo check -p forcecraft-gui
+Result: finished the dev profile with no errors or warnings.

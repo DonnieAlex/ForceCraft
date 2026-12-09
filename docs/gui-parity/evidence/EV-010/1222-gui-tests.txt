@@ -1,0 +1,8 @@
+GUI suite (issue #555, 2026-12-09)
+
+Command: CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+  cargo test -p forcecraft-gui
+Result: 434 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out.
+
+The suite includes the nine optional-column tests, three of them new for the
+Streams owner/date/options columns.

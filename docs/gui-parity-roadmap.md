@@ -14,7 +14,8 @@ confident that observation is, and what ForceCraft still needs.
 Completion: P0 19/19 and P1 17/17 rows have live acceptance records; named
 sub-items remain partial. P2 is 13/13 assessed: 4 full, 7 partial with named
 residuals, and 2 blocked with a supported subset. Evidence is the contiguous
-EV-010 set, 1206 records numbered 1–1206, indexed in
+EV-010 set, 1226 records numbered 1–1226 once the store-performance lane's
+1207–1216 records are merged, indexed in
 [`gui-parity/evidence/EV-010/README.md`](gui-parity/evidence/EV-010/README.md);
 row status and acceptance links are on the
 [parity board](gui-parity/README.md).
@@ -42,7 +43,7 @@ Remaining partial or unsupported work:
   and a per-user Linux `.desktop` registration work; the release tarball does
   not yet install the association (#459,
   [`os-integration.md`](os-integration.md)).
-- Smaller residuals: P0-14 Streams owner/date/options and P0-10 Copy/Clear;
+- Smaller residuals: P0-10 Copy/Clear;
   P1-3 video and compressed-audio external-open (WAV preview and syntax
   highlighting are delivered), P1-7 charset conversion (fixed UTF-8;
   [decision 0009](decisions/0009-charset-boundary.md)); P2-10 live update
@@ -308,7 +309,7 @@ Column sets below are **inferred (medium confidence)** from the reference
 | Files in Folder | File/Name, Local Path, Depot Location, Head/Have revision, Revision Status, Date modified, Size, Ext., FileType, Pending Action, Checked Out By, Locked By, Latest Changelist | File, Revision, Date Modified, Size, Ext., FileType | Submit/checked-out/lock metadata, local/depot path columns, thumbnail modes |
 | Pending Changelists | Change, Description, User, Client/Workspace, Date, Stream, Files, Jobs, Shelved | Change, User, Description | Date, Client, Stream, Files count, Jobs, Shelved |
 | Submitted Changelists | Change, Date submitted, Submitted By/User, Client, Stream, Description, Files, Jobs | Change, Date Submitted, Submitted By, Description | Client, Stream, Files/Jobs counts |
-| Streams | Stream, Stream Root, Parent, Parent Root, Type, Owner, Date, Description, Options | Stream, Stream Root, Parent, Type, Description | Owner, Date, Options, tree mode |
+| Streams | Stream, Stream Root, Parent, Parent Root, Type, Owner, Date, Description, Options | Stream, Stream Root, Parent, Type, Description, and hidden-by-default Owner, Date, Options from `user-streams --meta` (#555, EV-010 1217–1226) | tree mode; live GUI frame for the new columns is `[PENDING]` |
 | Workspaces | Workspace, Owner, Date accessed, Host, Root, Stream, Options | Workspace, Date accessed, Owner, Host | Root, Stream, Options, unloaded state |
 | Branch Mappings | Branch Mapping, Owner, Date accessed, Description, Options | Branch Mapping, Date accessed, Owner | Description, Options |
 | Labels | Label, Owner, Date accessed, Description, Options, Global | Label, Date accessed, Owner | Description, Options, Global |
