@@ -5,10 +5,13 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-09): 1246 numbered records, contiguous 1-1246, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
+Index status (2026-12-09): 1286 numbered records, contiguous 1-1286 once lane
+#560's 1267-1276 is merged first, and every record stays named below. The ranges
+989-998 (#471), 999-1008 (#508),1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
 1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478),
-1169-1178 (#549), 1207-1216 (#554), 1217-1226 (#555), 1227-1236 (#557) and 1237-1246 (#556) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
+1169-1178 (#549), 1207-1216 (#554), 1217-1226 (#555), 1227-1236 (#557),
+1237-1246 (#556), 1247-1256 (#558), 1257-1266 (#559), 1267-1276 (#560) and
+1277-1286 (#561) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -3567,3 +3570,30 @@ record was renumbered.
 Residual: no live interoperability matrix was re-run by this lane. Legacy
 unsigned mode still has no replay ordering; a legacy root with only a timestamp
 mirror refuses equal-timestamp retries until a strictly newer snapshot arrives.
+
+## Storage-modifier semantics (issue #561, 2026-12-09)
+
+The CAS stores one whole, deduplicated blob per distinct body. This lane makes
+the accepted filetype tokens match that model: +F and +S1..+S3 keep their
+tokens with real effects, literal +C/+D requests fail before mutation, and the
+typemap keeps its verified display marker. It adds 1277-1286 after lane #559
+recorded 1257-1266; lane #560 owns 1267-1276 and merges first, so no earlier
+record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1277-storage-modifier-decision.txt`](1277-storage-modifier-decision.txt) | #561 | Decision per token and the full-blob CAS model. |
+| [`1278-type-validation-accepted-refused.txt`](1278-type-validation-accepted-refused.txt) | #561 | Accepted/refused sets and the exact refusal reasons. |
+| [`1279-storage-accounting.txt`](1279-storage-accounting.txt) | #561 | One blob per distinct body; exact byte size; no compression container. |
+| [`1280-retention-accounting.txt`](1280-retention-accounting.txt) | #561 | +S1 keeps one revision row with a full 4-byte head blob. |
+| [`1281-typemap-display-parity.txt`](1281-typemap-display-parity.txt) | #561 | Verbatim rows and canonical display preserved; +D row refused on save. |
+| [`1282-client-help.txt`](1282-client-help.txt) | #561 | fcc help filetypes lists +C/+D as refused and describes the store. |
+| [`1283-preserved-behavior.txt`](1283-preserved-behavior.txt) | #561 | +l, +k/+ko and client +x/+w/+m behavior unchanged. |
+| [`1284-focused-tests.txt`](1284-focused-tests.txt) | #561 | Focused and full targeted test runs with the new test names. |
+| [`1285-checks-and-boundary.txt`](1285-checks-and-boundary.txt) | #561 | Cargo checks, prose/whitespace checks and lane numbering boundary. |
+| [`1286-summary.txt`](1286-summary.txt) | #561 | Delivered behavior and the honest residual list. |
+
+Residual: the GUI typemap editor still labels +C/+D with their storage names;
+legacy tables can still display a +C label with no storage effect; ctext and
+cxtext stay accepted as compatibility spellings. No separate-host parity matrix
+was rerun by this lane.

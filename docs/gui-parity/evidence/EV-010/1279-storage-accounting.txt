@@ -1,0 +1,17 @@
+Issue #561: physical storage accounting
+
+Focused test storage_blob_tests::accepted_storage_types_use_one_full_blob_per_distinct_body:
+- A 48-byte, highly compressible body was written three times through
+  write_blob; every call returned the same SHA-256 id and the blobs tree held
+  one file for it.
+- A different body produced a different id; the blobs tree then held exactly
+  two files.
+- The on-disk file length equalled the original 48 bytes, and read_blob
+  returned the original bytes. No compression container or delta sidecar was
+  created.
+- The accepted tokens text+F, text+S, text+S1, text+S3 and text+FS2 all
+  validate unchanged; they select no alternate physical representation.
+
+This is the testable meaning of +F on this server: full body, exact byte size,
+deduplicated by content address. +C and +D cannot change it and are refused as
+requests.
