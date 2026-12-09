@@ -1,0 +1,34 @@
+Regression tests for the store read fix (2026-12-09)
+Issue #554. Tests added in Server/src/main.rs and Server/src/metadata.rs.
+
+Cache bound
+  content_cache_tests::default_budget_never_retains_a_full_size_seed_body
+    A 1 MiB body is rejected by the default per-entry cap and the cache stays
+    empty, so a seed body cannot be retained for the life of the process.
+  content_cache_tests::default_budget_stays_bounded_across_many_lazy_bodies
+    64 bodies at the default entry cap stay within the default byte budget.
+
+Read path
+  store_read_path_tests::read_only_open_does_not_create_or_change_a_database
+    open_read fails on a root with no database and creates no file; after a
+    write-side open it reads the store normally.
+  store_read_path_tests::store_read_connections_are_reused_and_bounded
+    More connections than the per-root cap can be checked out; while they are
+    held the pool has no idle entries, and after drop the pool holds no more
+    than the cap and can hand out another connection.
+
+Byte-exact output
+  store_read_path_tests::text_blob_stream_is_byte_exact_at_frame_and_codepoint_boundaries
+    A body with a multi-byte character and an incomplete sequence across the
+    64 KiB boundary, an invalid byte span and a trailing incomplete sequence
+    is streamed from its blob. The concatenated client-OutputText bytes equal
+    String::from_utf8_lossy of the whole body and equal the whole-body frame
+    emitter exactly.
+
+Checks run in the worktree
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft
+    429 passed, 0 failed.
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft
+    clean.

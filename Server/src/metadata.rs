@@ -1067,7 +1067,7 @@ pub fn hydrate_histories(state: &mut State, root: &str, depots: &[String]) -> us
         );
         return 0;
     }
-    let store = match MetadataStore::open(root) {
+    let store = match MetadataStore::open_read(root) {
         Ok(store) => store,
         Err(error) => {
             eprintln!("forcecraft: cannot open metadata store to hydrate histories: {error}");
@@ -1843,6 +1843,32 @@ impl MetadataStore {
     /// and index batch.
     pub fn open(root: &str) -> io::Result<Self> {
         let conn = open(root)?;
+        Ok(Self {
+            conn,
+            root: root.to_string(),
+        })
+    }
+
+    /// Open an existing database for reads without changing it.
+    ///
+    /// Read commands must not pay for the write-side `PRAGMA journal_mode` and
+    /// schema batch on every invocation. A missing or unreadable store returns
+    /// an error so the caller can use the loaded snapshot; no database file is
+    /// created here.
+    pub fn open_read(root: &str) -> io::Result<Self> {
+        let path = db_path(root);
+        if !path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is missing", path.display()),
+            ));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(io_err)?;
+        conn.busy_timeout(Duration::from_secs(30)).map_err(io_err)?;
         Ok(Self {
             conn,
             root: root.to_string(),

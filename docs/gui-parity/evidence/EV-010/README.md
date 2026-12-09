@@ -5,11 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1206 numbered records, contiguous 1-1206, and every
+Index status (2026-12-09): 1216 numbered records, contiguous 1-1216, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
 1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
-1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478)
-and 1169-1178 (#549) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
+1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478),
+1169-1178 (#549) and 1207-1216 (#554) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -3415,3 +3415,27 @@ The converter command is tested without requiring ImageMagick on the host. The
 Find Text caps bound retained view text, not the bytes the core sends over the
 wire, and the reserved 1169-1188 evidence gap remains until the earlier review
 ranges merge.
+
+## Store+lazy read fix (2026-12-09, issue #554)
+
+Records 1207-1216 document the profile, the four store-backed handlers that
+held the extra CPU, the retained 1 MiB text body, the fix, the byte-exact and
+cache-bound tests, and the before/after load profiles. Numbers 1217 and above
+are left for later lanes; none of the earlier records was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1207-store-perf-profile-design.txt`](1207-store-perf-profile-design.txt) | #554 | Flags, binaries, harness, handler profile method and root cause. |
+| [`1208-store-perf-handler-cpu.txt`](1208-store-perf-handler-cpu.txt) | #554 | Per-command CPU/RSS for files, fstat, print, changes, filelog and the `files -m 1` control. |
+| [`1209-store-perf-fix-design.txt`](1209-store-perf-fix-design.txt) | #554 | Read-only store open, bounded connection pool, streamed text print and body-cache bounds. |
+| [`1210-store-perf-tests.txt`](1210-store-perf-tests.txt) | #554 | Test names and the 429-test server run plus checks. |
+| [`1211-store-perf-64-client-before.txt`](1211-store-perf-64-client-before.txt) | #554 | 64-client before medians for both clients in both modes. |
+| [`1212-store-perf-64-client-after.txt`](1212-store-perf-64-client-after.txt) | #554 | 64-client after medians and the change against 1211. |
+| [`1213-store-perf-mixed-before.txt`](1213-store-perf-mixed-before.txt) | #554 | Mixed 300-session before medians and exact flags. |
+| [`1214-store-perf-mixed-after.txt`](1214-store-perf-mixed-after.txt) | #554 | Mixed 300-session after medians and the accepted residual. |
+| [`1215-store-perf-checks.txt`](1215-store-perf-checks.txt) | #554 | Final check results, prose/whitespace and hashes. |
+| [`1216-store-perf-summary.txt`](1216-store-perf-summary.txt) | #554 | Delivered change, honest measurements and remaining gaps. |
+
+Residual: the mixed 300-session store+lazy p50 is still above the default path
+because its write half keeps the write-side store setup and persistence path.
+Store+lazy stays opt-in. The 1M and 10M rows were not re-run by this issue.
