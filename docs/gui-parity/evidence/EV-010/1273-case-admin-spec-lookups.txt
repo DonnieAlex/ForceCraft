@@ -1,0 +1,16 @@
+Case-insensitive mode: administrative specification fixtures (issue #560)
+
+Fixture mode: insensitive, user `alice` with super access.
+
+  repo save //depot/Project/Repo -> `Repo //depot/Project/Repo saved.`
+  fcc repo -o //depot/project/repo
+                              -> returned the stored `Repo:` field
+  repo save //depot/project/repo -> refused: differs only by case
+  server save Proxy-One         -> `Server Proxy-One saved.`
+  fcc server -o PROXY-ONE       -> returned `ServerID:\tProxy-One`
+  fcc server -d proxy-one       -> `Server Proxy-One deleted.`
+
+The repo and server spec maps kept one entry each and no variant was selected
+for a differently-cased delete or read. Archive depot validation, depot depth
+checks and stream parent resolution use the same stored-key helpers, so a
+case-only variant is recognized as the existing specification.

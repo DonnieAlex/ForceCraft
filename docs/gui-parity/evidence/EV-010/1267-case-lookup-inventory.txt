@@ -1,0 +1,40 @@
+Case-insensitive lookup coverage audit: path and spec inventory (issue #560)
+
+The audit covered every exact `get`, `remove` and `contains_key` on the server's
+path and specification maps. Lookups were classified by where the key comes
+from. Lookups keyed by a name already read from a stored record stay exact:
+they are the stored spelling and a fold would risk changing a key that was
+never supplied by a command.
+
+Converted to the stored-key helpers
+
+- Depot paths: exact-path record reads (`records_for_paths`), history hydration
+  before a write, deferred store priming, flush, server-side diff, two-path
+  diff, integrate source, populate conflict checks, merge target existence,
+  label membership head revisions and client workspace checks derived from a
+  command path.
+- Specification names: depot validation and stream parent resolution,
+  unload/reload of clients, labels and streams, client owner check, client
+  spec read and delete, `user-info`, stream logs, `istat`, interchanges branch
+  checks, job read/save/delete/fix, label sync and tag, labelsync/tag label
+  keys, archive depot validation, repo and server spec read/delete, and
+  repository/identity lookups reached through the client and stream specs.
+- New case-only collision refusals on job, repo and server spec saves, so those
+  names follow the branch, label, depot and stream rule.
+
+Deliberate exact-name exceptions
+
+- Authentication identities: user and group names used for protection checks,
+  passwords, tickets, ticket expiry, MFA enrollment and recovery records,
+  provisioned-account markers and client-certificate mappings. These are
+  admission namespaces, not depot paths or specifications.
+- Generated and internal keys: job number candidates, configuration keys,
+  audit indexes, change/open/have/resolve keys, artifact ids and the dirty-row
+  tracking sets.
+- Map keys taken from another stored record or from a listing result (for
+  example a label's recorded depot paths or a fix's job name). They already
+  carry the stored spelling; a second fold would hide a real difference.
+
+Typemap rows are matched through the case-aware pattern matcher. Their patterns
+are reported at mode enable but are not command operands, so the per-command
+ambiguity refusal does not apply to them.
