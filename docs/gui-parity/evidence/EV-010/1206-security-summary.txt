@@ -1,0 +1,32 @@
+Verified security-review GUI fix — summary (issue #549)
+
+Delivered in Gui/src/main.rs
+  - Server-supplied `have` local paths are confined to the canonical workspace
+    root before they can reach previews, thumbnails, local metadata or launch
+    handling. Outside-root paths, parent-directory escapes and symlink escapes
+    are dropped.
+  - The image converter receives `--` before its input path and writes to a
+    uniquely named temp file created with O_EXCL from random bytes.
+  - Find Text clips each match line to 4096 characters, retains at most 1 MiB
+    of match text, and shows an explicit truncation warning while still
+    counting every received line.
+  - The earlier typemap, MOTD and What's New fixes are unchanged.
+
+Checks
+  cargo test -p forcecraft-gui: 431 passed, 0 failed.
+  cargo check -p forcecraft-gui: clean.
+  scripts/check-original-prose.sh: ok.
+  git diff --check: clean.
+
+Residual
+  - The GUI mirrors the core confinement rule instead of importing it; the two
+    implementations must be kept in step.
+  - The converter invocation test checks the built argument vector without
+    requiring ImageMagick on the test host; no external converter run is part
+    of the suite.
+  - The O_EXCL temp file blocks pre-creation by another process. A same-user
+    attacker who can delete the file after creation is outside this boundary.
+  - The Find Text caps bound retained text, not what the core sends over the
+    wire; the line count cap and the single worker remain unchanged.
+  - The evidence-index check reports the reserved 1169-1188 gap until the
+    server and client review ranges merge; no record was renumbered.

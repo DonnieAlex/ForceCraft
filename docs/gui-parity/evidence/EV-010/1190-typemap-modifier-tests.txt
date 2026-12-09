@@ -1,0 +1,19 @@
+Final-review GUI fix — typemap modifier tests (issue #549)
+
+New tests in Gui/src/main.rs, typemap_validation_tests
+  archive_storage_modifiers_are_rejected_like_the_server
+    - text+E is refused with "needs an archive trigger".
+    - text+X is refused with "needs an archive trigger".
+  retention_modifiers_accept_the_server_range
+    - text+S, text+S1, text+S2 and text+S3 validate with no error.
+    - text+S4 is refused as unsupported, so the range stays bounded.
+
+Command
+  cargo test -p forcecraft-gui typemap_validation_tests
+
+Output
+  running 2 tests
+  test typemap_validation_tests::archive_storage_modifiers_are_rejected_like_the_server ... ok
+  test typemap_validation_tests::retention_modifiers_accept_the_server_range ... ok
+  test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 423 filtered out
+  finished in 0.00s

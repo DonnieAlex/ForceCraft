@@ -5,9 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1188 numbered records, contiguous 1-1188, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
-1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
+Index status (2026-12-08): 1206 numbered records, contiguous 1-1206, and every
+record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
 1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
 1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478)
 and 1169-1178 (#549) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
@@ -3362,3 +3361,57 @@ The client cannot sanitize a caller that writes server bytes directly, so the
 raw `print` payload path stays byte-exact by design. The server change is
 limited to lowercase canonical types and the typemap base requirement; the
 server lane still merges 1169-1178 first.
+## Final-review GUI fixes (2026-12-08, issue #549)
+
+Issue #549 closes three verified GUI review findings. The TypeMap editor now
+accepts the same filetype modifiers as the server, a manual Message of the Day
+open waits for a connection instead of starting a doomed read, and the local
+What's New heading matches the newest entry it lists. Records 1189-1198 follow
+the server review range 1169-1178 and the client review range 1179-1188, which
+merge before this range; no record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1189-final-review-typemap-validator.txt`](1189-final-review-typemap-validator.txt) | #549 | Accepted modifier table, server rule and the archive-trigger refusal. |
+| [`1190-typemap-modifier-tests.txt`](1190-typemap-modifier-tests.txt) | #549 | text+E and text+X refused; text+S through text+S3 accepted; S4 boundary. |
+| [`1191-typemap-help-prose.txt`](1191-typemap-help-prose.txt) | #549 | +D as delta storage, the S1..S3 retention range and the +X archive reason. |
+| [`1192-motd-open-gate.txt`](1192-motd-open-gate.txt) | #549 | Manual open requires configured and connected before it queues a read. |
+| [`1193-motd-gate-test.txt`](1193-motd-gate-test.txt) | #549 | Configured-but-disconnected open states the precondition and starts nothing. |
+| [`1194-whats-new-date.txt`](1194-whats-new-date.txt) | #549 | The local What's New date now matches its 2026-12-08 entries. |
+| [`1195-gui-tests.txt`](1195-gui-tests.txt) | #549 | Full GUI suite: 425 passed, 0 failed. |
+| [`1196-gui-check.txt`](1196-gui-check.txt) | #549 | `cargo check -p forcecraft-gui` finished clean. |
+| [`1197-prose-and-whitespace.txt`](1197-prose-and-whitespace.txt) | #549 | Original-prose check ok, whitespace clean and the reserved index gap noted. |
+| [`1198-summary.txt`](1198-summary.txt) | #549 | Delivered fixes, checks and the honest residual list. |
+
+Residual: the GUI keeps its own base-type and modifier list; the server remains
+authoritative and validates every saved table. Historic base-type aliases stay
+server-only and are not offered by the local preview. The MOTD fixes are unit
+tested, not live-run on a disposable server, and the evidence-index check still
+reports the reserved 1169-1188 gap until those two ranges merge.
+
+## Security-review GUI follow-up (2026-12-08, issue #549)
+
+The security review added two verified GUI findings to the same issue. Server-
+supplied `have` local paths now pass the canonical workspace-root confinement
+before any preview, thumbnail, metadata or launch use, and the image converter
+runs with an option terminator and an O_EXCL random temp output. Find Text now
+bounds the retained match text per line and in total and shows an explicit
+truncation state. Records 1199-1206 extend this range; 1189-1198 keep their
+numbers.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1199-security-review-workspace-paths.txt`](1199-security-review-workspace-paths.txt) | #549 | Canonical-root confinement, symlink handling and the `have` ingestion point. |
+| [`1200-workspace-path-tests.txt`](1200-workspace-path-tests.txt) | #549 | Outside-root, parent escape, symlink, dangling link and live-root tests. |
+| [`1201-converter-invocation-temp.txt`](1201-converter-invocation-temp.txt) | #549 | `--` before the input path and the O_EXCL random temp output. |
+| [`1202-find-text-text-caps.txt`](1202-find-text-text-caps.txt) | #549 | 4096-character line cap, 1 MiB total text cap and the truncation state. |
+| [`1203-find-text-cap-tests.txt`](1203-find-text-cap-tests.txt) | #549 | Per-line and total cap test with received-count accounting. |
+| [`1204-gui-tests-security.txt`](1204-gui-tests-security.txt) | #549 | Full GUI suite: 431 passed, 0 failed. |
+| [`1205-gui-check-prose.txt`](1205-gui-check-prose.txt) | #549 | Check, original-prose and whitespace results plus the reserved index gap. |
+| [`1206-security-summary.txt`](1206-security-summary.txt) | #549 | Delivered security fixes, checks and residual limits. |
+
+Residual: the GUI mirrors the core confinement rule instead of importing it.
+The converter command is tested without requiring ImageMagick on the host. The
+Find Text caps bound retained view text, not the bytes the core sends over the
+wire, and the reserved 1169-1188 evidence gap remains until the earlier review
+ranges merge.

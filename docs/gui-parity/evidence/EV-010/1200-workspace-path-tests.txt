@@ -1,0 +1,24 @@
+Verified security-review GUI fix — workspace path tests (issue #549)
+
+New tests in Gui/src/main.rs, workspace_path_security_tests
+  server_paths_outside_the_workspace_are_rejected
+    - an existing file inside the root is accepted;
+    - /etc/passwd and a root/../escape path are refused.
+  symlinks_cannot_escape_the_workspace_root
+    - a symlink inside the root that targets an outside file is refused;
+    - a dangling symlink is refused.
+  have_paths_are_confined_before_use
+    - App::confined_server_local_path() accepts an inside path and refuses
+      /etc/passwd and a parent-directory escape against the live root.
+
+Command
+  cargo test -p forcecraft-gui workspace_path_security_tests
+
+Output
+  running 5 tests
+  test workspace_path_security_tests::converter_options_end_before_the_input_path ... ok
+  test workspace_path_security_tests::server_paths_outside_the_workspace_are_rejected ... ok
+  test workspace_path_security_tests::converter_output_is_created_exclusively ... ok
+  test workspace_path_security_tests::symlinks_cannot_escape_the_workspace_root ... ok
+  test workspace_path_security_tests::have_paths_are_confined_before_use ... ok
+  test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 426 filtered out

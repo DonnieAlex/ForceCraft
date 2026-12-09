@@ -1,0 +1,29 @@
+Verified security-review GUI fix — server-supplied workspace paths (issue #549)
+
+Problem
+  The core client resolves a server-supplied local path through its workspace
+  confinement helper before it reads, writes, deletes or hashes that path. The
+  GUI accepted `have` local paths verbatim, so a malicious or compromised
+  server could point a preview, thumbnail, property row or OS launch at any
+  file the user can read.
+
+Change in Gui/src/main.rs
+  - Added safe_workspace_path(), matching the core rule: the path must be
+    absolute, must not contain a parent-directory component, and its canonical
+    form (or the canonical nearest existing ancestor for a missing file) must
+    stay inside the canonical root. A symlink is resolved before the
+    containment check; a dangling symlink is refused.
+  - Added App::confined_server_local_path(), which applies the helper against
+    the live workspace root and returns a display string only for an accepted
+    path. It runs at the point of use, so a large `have` batch does not pay for
+    a canonical check on every line it never displays.
+  - The central depot-to-local resolver, the Files local-metadata cell, the
+    resolve workspace path and OS launch target all pass a `have` path through
+    this method before using it. An outside-root or symlinked escape is
+    therefore dropped before a preview, thumbnail, metadata read or launch.
+  - If the workspace root cannot be resolved or canonicalised, the path is
+    refused instead of trusted.
+
+Scope
+  Depot paths, client-view mapping and locally typed workspace paths keep their
+  existing handling. Only the server-supplied `have` local path is constrained.

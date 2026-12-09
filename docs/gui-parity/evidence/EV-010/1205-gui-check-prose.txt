@@ -1,0 +1,16 @@
+Verified security-review GUI fix — checks and prose (issue #549)
+
+cargo check -p forcecraft-gui
+  Checking forcecraft-gui v0.2.0 (...)
+  Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.83s
+
+./scripts/check-original-prose.sh
+  original-prose: ok
+
+git diff --check
+  no output (clean)
+
+./scripts/check-evidence-index.sh
+  Still reports the reserved 1169-1188 gap from the server review range
+  1169-1178 and the client review range 1179-1188, which merge before this
+  range. This change adds 1199-1206; records 1189-1198 keep their numbers.
