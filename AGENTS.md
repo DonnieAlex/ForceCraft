@@ -50,6 +50,17 @@ Board front door: https://github.com/DonnieAlex/ForceCraft/issues/2
 Claimed work is visible in the issue labels and CLAIM comments; do not start a
 claimed issue or duplicate its files.
 
+## GitHub CLI (`gh`)
+
+Never assume `gh` is installed. If it is missing:
+
+- ask the user for permission to install it, and install it only after they agree;
+- an agent that cannot reach the user directly (a subagent, or any unattended or scheduled run) must treat
+  permission as denied and must not install anything.
+
+When `gh` is unavailable, do the work through the GitHub REST API with the credentials already configured
+(the git credential helper), not by downloading tools.
+
 ## 3. Issue board commands
 
 The repository may not have `gh` installed. `scripts/issueboard.py` uses the
