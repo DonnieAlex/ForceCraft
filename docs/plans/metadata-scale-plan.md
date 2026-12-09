@@ -194,8 +194,12 @@ and the [first-write benchmark](../load-benchmarks.md#first-write--1000001-files
 Known follow-ups after M7:
 
 - wildcard, bare-basename and `//...` listings are store-backed as of #452;
-  unbounded `print`, `grep` and `sizes` stream as of #453, but `fstat` still
-  materializes its match set for wildcard and bare-basename inputs;
+  unbounded `print`, `grep` and `sizes` stream as of #453, and wildcard and
+  bare-basename `fstat` now uses the ordered store record cursor as of #558;
+  the exact-path lookup, its access filter and the snapshot fallback are
+  unchanged, and the remaining per-request working set is the client's opened,
+  have, attribute and client-spec maps rather than the repository match set
+  (see [`../gui-parity/evidence/EV-010/1256-fstat-memory-summary.txt`](../gui-parity/evidence/EV-010/1256-fstat-memory-summary.txt));
 - `sync`/`update` and repository administration still materialize the map on
   their first use;
 - string interning was left out of M1;

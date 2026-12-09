@@ -1,0 +1,24 @@
+Focused and full server tests — issue #558
+2026-12-09
+
+Focused tests added in `Server/src/main.rs`:
+
+- `fstat_wildcard_and_bare_patterns_match_snapshot_frames_without_loading_the_map`
+  — seven query shapes compared as complete encoded frames; exact path,
+  wildcards, bare basename through the client view and `//...`; `-T`,
+  `-Oa`, read-denied paths, haveRev, attributes, locks, pending adds and
+  first-opened-client selection; deferred map asserted empty after every case.
+- `fstat_falls_back_to_the_snapshot_only_when_the_store_cannot_answer`
+  — wildcard fstat against a missing store with the flag on produces the same
+  frames as the flag-off snapshot path.
+
+Full results:
+
+- `CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft`
+  — 434 passed, 0 failed, 0 ignored.
+- `cargo test -p forcecraft` — 214 library and 434 binary tests passed, plus
+  the zero-test/doc targets; no failures.
+- Focused filter `cargo test -p forcecraft --bin forcecraft fstat` — 8 passed.
+
+No test was skipped or ignored. The 1M measurement is an external live run
+rather than a unit test, so a 1M seed does not run inside the test suite.

@@ -26802,6 +26802,162 @@ fn opened_report(
     report
 }
 
+/// The `-T` field selector for one fstat reply, parsed once for every row.
+fn fstat_field_filter(msg: &Message) -> Option<Vec<String>> {
+    let index = msg
+        .args()
+        .iter()
+        .position(|arg| *arg == b"-T".as_slice())?;
+    let value = msg.args().get(index + 1).copied()?;
+    Some(
+        String::from_utf8_lossy(value)
+            .split(',')
+            .map(str::trim)
+            .filter(|field| !field.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Whether a field is selected by `-T`. An absent selector keeps the full
+/// reply; `*` and a trailing `*` keep the historical prefix form.
+fn fstat_wanted(filter: &Option<Vec<String>>, name: &str) -> bool {
+    filter.as_ref().map_or(true, |patterns| {
+        patterns.iter().any(|pattern| {
+            pattern == "*"
+                || pattern == name
+                || (pattern.ends_with('*') && name.starts_with(&pattern[..pattern.len() - 1]))
+        })
+    })
+}
+
+/// Write one `client-FstatInfo` frame. Every selection path calls this, so the
+/// field order, `-T` filtering and opened-file reporting stay identical.
+#[allow(clippy::too_many_arguments)]
+fn fstat_emit_record(
+    stream: &mut impl Write,
+    depot_path: &str,
+    rec: &FileRecord,
+    cwd: &str,
+    client: &str,
+    user: &str,
+    filter: &Option<Vec<String>>,
+    show_attrs: bool,
+    opened: &HashMap<String, OpenedFile>,
+    attributes: &DirtyMap<String, HashMap<String, String>>,
+    have: &DirtyMap<String, String>,
+    have_rev: &DirtyMap<String, u32>,
+    clients: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    let rel = depot_path.trim_start_matches("//depot/");
+    let local = VIEW_CTX
+        .with(|v| v.borrow().depot_to_local(depot_path))
+        .unwrap_or_else(|| format!("{}/{}", cwd, rel));
+    let opened_entry = opened.values().find(|o| {
+        o.depot_file.as_str() == depot_path && opened_client_name(o, clients, client, user) == client
+    });
+    let client_file = opened_entry
+        .map(|o| o.local_file.clone())
+        .unwrap_or_else(|| local.clone());
+    let wanted = |name: &str| fstat_wanted(filter, name);
+    let mut fields: Vec<(String, String)> = vec![
+        ("depotFile".to_string(), depot_path.to_string()),
+        ("clientFile".to_string(), client_file),
+        ("isMapped".to_string(), String::new()),
+        ("headAction".to_string(), rec.head_action.clone()),
+        ("headType".to_string(), rec.head_type.clone()),
+        ("headTime".to_string(), rec.head_time.to_string()),
+        ("headRev".to_string(), rec.head_rev.to_string()),
+        ("headChange".to_string(), rec.head_change.to_string()),
+        ("headModTime".to_string(), rec.head_mod_time.to_string()),
+    ];
+    if let Some(have_rev) = fstat_have_rev(have, have_rev, client, depot_path, rec.head_rev) {
+        fields.push(("haveRev".to_string(), have_rev.to_string()));
+    }
+    // `fileSize`/`digest` are ForceCraft extensions in this server version;
+    // keep the default output identical to the reference and require `-T`.
+    if filter.is_some() && wanted("fileSize") {
+        let (file_size, _) = fstat_size_and_digest(rec);
+        fields.push(("fileSize".to_string(), file_size.to_string()));
+    }
+    if filter.is_some() && wanted("digest") {
+        let (_, digest) = fstat_size_and_digest(rec);
+        fields.push(("digest".to_string(), digest));
+    }
+    let open = opened_report(opened, clients, client, user, depot_path);
+    if open.other_open > 0 {
+        fields.push(("otherOpen".to_string(), open.other_open.to_string()));
+    }
+    if open.other_lock {
+        fields.push(("otherLock".to_string(), "1".to_string()));
+    }
+    if let Some(o) = opened_entry {
+        fields.push(("action".to_string(), o.action.clone()));
+        fields.push((
+            "change".to_string(),
+            if o.change == 0 {
+                "default".to_string()
+            } else {
+                format!("change {}", o.change)
+            },
+        ));
+        fields.push((
+            "type".to_string(),
+            if o.file_type.is_empty() {
+                rec.head_type.clone()
+            } else {
+                o.file_type.clone()
+            },
+        ));
+        fields.push(("actionOwner".to_string(), user.to_string()));
+        fields.push(("workRev".to_string(), rec.head_rev.to_string()));
+    }
+    if open.our_lock {
+        fields.push(("ourLock".to_string(), "1".to_string()));
+    }
+    if show_attrs {
+        if let Some(attrs) = attributes.get(depot_path) {
+            for (name, value) in attrs {
+                let key = if opened_entry.is_some() {
+                    format!("openattr-{}", name)
+                } else {
+                    format!("attr-{}", name)
+                };
+                fields.push((key, value.clone()));
+            }
+        }
+    }
+    let mut m = Message::new();
+    for (key, value) in fields {
+        if wanted(&key) {
+            m.put(key, value);
+        }
+    }
+    m.put("func", "client-FstatInfo");
+    send(stream, &m)
+}
+
+/// Selected records from the loaded snapshot, in depot order. Only used when
+/// the store cannot answer a filespec; the ordered cursor never builds it.
+fn fstat_snapshot_selected(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    pattern: &str,
+) -> Vec<(String, FileRecord)> {
+    ensure_snapshot_files(state, root);
+    let st = state.read_ok();
+    let mut selected: Vec<(String, FileRecord)> = st
+        .files
+        .iter()
+        .filter(|(depot, _)| depot_matches(pattern, depot) || basename_eq(pattern, depot))
+        .filter(|(depot, _)| has_list_access(&st, user, depot))
+        .map(|(depot, record)| (depot.clone(), record.without_content()))
+        .collect();
+    selected.sort_by(|a, b| a.0.cmp(&b.0));
+    selected
+}
+
 fn send_fstat(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
@@ -26833,30 +26989,23 @@ fn send_fstat(
         .args()
         .iter()
         .any(|a| a.starts_with(b"-O") && a.contains(&b'a'));
-    let store_selected = if metadata_store_reads() {
+    let filter = fstat_field_filter(msg);
+
+    // Exact paths and `...` prefixes keep the indexed lookup and the existing
+    // collection. Wildcards and bare basenames have no depot-path index: an
+    // ordered record cursor streams them, applying the same matcher and access
+    // filter per row, so no match-set vector or whole-map snapshot is built.
+    let use_store = metadata_store_reads();
+    let store_selected = if use_store {
         store_access_filtered(state, root, user, std::slice::from_ref(&pattern), false)
     } else {
         None
     };
-    if store_selected.is_none() {
-        ensure_snapshot_files(state, root);
-    }
-    let (files, opened, attributes, have, have_rev, clients) = {
+    let scan_store = use_store && store_selected.is_none() && store_lookup(&pattern).is_none();
+
+    let (opened, attributes, have, have_rev, clients) = {
         let st = state.read_ok();
-        let files: HashMap<String, FileRecord> = match store_selected {
-            Some(records) => records.into_iter().collect(),
-            None => st
-                .files
-                .iter()
-                .filter(|(depot, _)| {
-                    depot_matches(&pattern, depot) || basename_eq(&pattern, depot)
-                })
-                .filter(|(depot, _)| has_list_access(&st, user, depot))
-                .map(|(depot, record)| (depot.clone(), record.without_content()))
-                .collect(),
-        };
         (
-            files,
             st.opened.clone(),
             st.attributes.clone(),
             st.have.clone(),
@@ -26864,125 +27013,83 @@ fn send_fstat(
             st.clients.clone_inner(),
         )
     };
-    let mut selected: Vec<(String, FileRecord)> = files.into_iter().collect();
-    selected.sort_by(|a, b| a.0.cmp(&b.0));
-    for (depot_path, rec) in &selected {
-        let rel = depot_path.trim_start_matches("//depot/");
-        let local = VIEW_CTX
-            .with(|v| v.borrow().depot_to_local(depot_path))
-            .unwrap_or_else(|| format!("{}/{}", cwd, rel));
-        let opened_entry = opened.values().find(|o| {
-            o.depot_file.as_str() == depot_path.as_str()
-                && opened_client_name(o, &clients, client, user) == client
-        });
-        let client_file = opened_entry
-            .map(|o| o.local_file.clone())
-            .unwrap_or_else(|| local.clone());
-        let filter = msg
-            .args()
-            .iter()
-            .position(|a| *a == b"-T".as_slice())
-            .and_then(|index| msg.args().get(index + 1).copied())
-            .map(|value| {
-                String::from_utf8_lossy(value)
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|field| !field.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            });
-        let wanted = |name: &str| {
-            filter.as_ref().map_or(true, |patterns| {
-                patterns.iter().any(|pattern| {
-                    pattern == "*"
-                        || pattern == name
-                        || (pattern.ends_with('*')
-                            && name.starts_with(&pattern[..pattern.len() - 1]))
-                })
-            })
-        };
-        let mut fields: Vec<(String, String)> = vec![
-            ("depotFile".to_string(), depot_path.clone()),
-            ("clientFile".to_string(), client_file.clone()),
-            ("isMapped".to_string(), String::new()),
-            ("headAction".to_string(), rec.head_action.clone()),
-            ("headType".to_string(), rec.head_type.clone()),
-            ("headTime".to_string(), rec.head_time.to_string()),
-            ("headRev".to_string(), rec.head_rev.to_string()),
-            ("headChange".to_string(), rec.head_change.to_string()),
-            ("headModTime".to_string(), rec.head_mod_time.to_string()),
-        ];
-        if let Some(have_rev) =
-            fstat_have_rev(&have, &have_rev, client, depot_path, rec.head_rev)
-        {
-            fields.push(("haveRev".to_string(), have_rev.to_string()));
-        }
-        // `fileSize`/`digest` are ForceCraft extensions in this server version;
-        // keep the default output identical to the reference and require `-T`.
-        if filter.is_some() && wanted("fileSize") {
-            let (file_size, _) = fstat_size_and_digest(rec);
-            fields.push(("fileSize".to_string(), file_size.to_string()));
-        }
-        if filter.is_some() && wanted("digest") {
-            let (_, digest) = fstat_size_and_digest(rec);
-            fields.push(("digest".to_string(), digest));
-        }
-        let open = opened_report(&opened, &clients, client, user, depot_path);
-        if open.other_open > 0 {
-            fields.push(("otherOpen".to_string(), open.other_open.to_string()));
-        }
-        if open.other_lock {
-            fields.push(("otherLock".to_string(), "1".to_string()));
-        }
-        if let Some(o) = opened_entry {
-            fields.push(("action".to_string(), o.action.clone()));
-            fields.push((
-                "change".to_string(),
-                if o.change == 0 {
-                    "default".to_string()
-                } else {
-                    format!("change {}", o.change)
-                },
-            ));
-            fields.push((
-                "type".to_string(),
-                if o.file_type.is_empty() {
-                    rec.head_type.clone()
-                } else {
-                    o.file_type.clone()
-                },
-            ));
-            fields.push(("actionOwner".to_string(), user.to_string()));
-            fields.push(("workRev".to_string(), rec.head_rev.to_string()));
-        }
-        if open.our_lock {
-            fields.push(("ourLock".to_string(), "1".to_string()));
-        }
-        if show_attrs {
-            if let Some(attrs) = attributes.get(depot_path) {
-                for (name, value) in attrs {
-                    let key = if opened_entry.is_some() {
-                        format!("openattr-{}", name)
-                    } else {
-                        format!("attr-{}", name)
-                    };
-                    fields.push((key, value.clone()));
+    // Pending adds are the only rows without a store record. Tracking their
+    // depot paths keeps the duplicate check bounded by the opened working set,
+    // not by the number of files the wildcard matches.
+    let opened_depots: HashSet<&str> = opened
+        .values()
+        .map(|entry| entry.depot_file.as_str())
+        .collect();
+    let mut existing: HashSet<String> = HashSet::new();
+    let mut cursor_selected = false;
+
+    let selected: Vec<(String, FileRecord)> = if scan_store {
+        let result = for_each_store_record(
+            root,
+            std::slice::from_ref(&pattern),
+            false,
+            |depot| depot_matches(&pattern, depot) || basename_eq(&pattern, depot),
+            |depot, rec| {
+                let visible = {
+                    let st = state.read_ok();
+                    has_list_access(&st, user, &depot)
+                };
+                if !visible {
+                    return Ok(());
                 }
+                if opened_depots.contains(depot.as_str()) {
+                    existing.insert(depot.clone());
+                }
+                fstat_emit_record(
+                    stream, &depot, &rec, cwd, client, user, &filter, show_attrs, &opened,
+                    &attributes, &have, &have_rev, &clients,
+                )
+            },
+        );
+        match result {
+            Some(result) => {
+                result?;
+                cursor_selected = true;
+                Vec::new()
             }
+            // The store cannot answer: no frame was written yet, so the
+            // snapshot fallback is still the exact historical path.
+            None => fstat_snapshot_selected(state, root, user, &pattern),
         }
-        let mut m = Message::new();
-        for (key, value) in fields {
-            if wanted(&key) {
-                m.put(key, value);
+    } else {
+        match store_selected {
+            Some(records) => {
+                let mut selected: Vec<(String, FileRecord)> = records.into_iter().collect();
+                selected.sort_by(|a, b| a.0.cmp(&b.0));
+                selected
             }
+            None => fstat_snapshot_selected(state, root, user, &pattern),
         }
-        m.put("func", "client-FstatInfo");
-        send(stream, &m)?;
+    };
+
+    if !cursor_selected {
+        existing = selected.iter().map(|(depot, _)| depot.clone()).collect();
+        for (depot_path, rec) in &selected {
+            fstat_emit_record(
+                stream,
+                depot_path,
+                rec,
+                cwd,
+                client,
+                user,
+                &filter,
+                show_attrs,
+                &opened,
+                &attributes,
+                &have,
+                &have_rev,
+                &clients,
+            )?;
+        }
     }
 
     // Files opened for add/move and not yet submitted have no FileRecord yet.
     // Report their workspace metadata so properties/fstat work before commit.
-    let existing: HashSet<String> = selected.iter().map(|(depot, _)| depot.clone()).collect();
     let mut extras: Vec<OpenedFile> = opened
         .values()
         .filter(|o| o.client.is_empty() || o.client == client)
@@ -26995,29 +27102,8 @@ fn send_fstat(
         .cloned()
         .collect();
     extras.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
-    let extra_filter = msg
-        .args()
-        .iter()
-        .position(|a| *a == b"-T".as_slice())
-        .and_then(|index| msg.args().get(index + 1).copied())
-        .map(|value| {
-            String::from_utf8_lossy(value)
-                .split(',')
-                .map(str::trim)
-                .filter(|field| !field.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        });
-    let extra_wanted = |name: &str| {
-        extra_filter.as_ref().map_or(true, |patterns| {
-            patterns.iter().any(|pattern| {
-                pattern == "*"
-                    || pattern == name
-                    || (pattern.ends_with('*')
-                        && name.starts_with(&pattern[..pattern.len() - 1]))
-            })
-        })
-    };
+    let extra_filter = filter.clone();
+    let extra_wanted = |name: &str| fstat_wanted(&extra_filter, name);
     for entry in extras {
         let depot_path = &entry.depot_file;
         if has_list_access(&state.read_ok(), user, depot_path) == false {
@@ -42267,6 +42353,189 @@ mod metadata_read_tests {
             None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn fstat_message(args: &[&str]) -> Message {
+        let mut msg = Message::new();
+        for arg in args {
+            msg.put("", *arg);
+        }
+        msg
+    }
+
+    fn run_fstat(
+        state: &Arc<RwLock<State>>,
+        root: &str,
+        pattern: &str,
+        args: &[&str],
+    ) -> Vec<u8> {
+        refresh_view_ctx(state, "ws", "/ws");
+        let msg = fstat_message(args);
+        let mut out = Vec::new();
+        send_fstat(&mut out, state, root, "ws", "/ws", "alice", pattern, &msg, false).unwrap();
+        out
+    }
+
+    #[test]
+    fn fstat_wildcard_and_bare_patterns_match_snapshot_frames_without_loading_the_map() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let mut state = populated_state();
+        state.files.insert(
+            "//depot/dir/nested/b.txt".to_string(),
+            record(3, 5, "edit", 1_700_000_005),
+        );
+        state.files.insert(
+            "//depot/deny/hidden.bin".to_string(),
+            record(1, 6, "add", 1_700_000_006),
+        );
+        state.clients.insert(
+            "ws".to_string(),
+            "Client:\tws\nOwner:\talice\nRoot:\t/ws\nView:\t//depot/... //ws/...\n".to_string(),
+        );
+        state.protects =
+            "read alice * * //...\nread alice * * -//depot/deny/...\n".to_string();
+        state.have.insert(
+            have_key("ws", "//depot/a.txt"),
+            "/ws/a.txt".to_string(),
+        );
+        state.have_rev.insert(have_key("ws", "//depot/a.txt"), 1);
+        state.attributes.insert(
+            "//depot/a.txt".to_string(),
+            HashMap::from([("note".to_string(), "kept".to_string())]),
+        );
+        // A pending add has no FileRecord; an existing record has an opened
+        // entry that must be reported once, by the first matching client.
+        state.opened.insert(
+            "/ws/pending.bin".to_string(),
+            OpenedFile {
+                depot_file: "//depot/pending.bin".to_string(),
+                action: "add".to_string(),
+                local_file: "/ws/pending.bin".to_string(),
+                change: 0,
+                locked: false,
+                client: "ws".to_string(),
+                file_type: String::new(),
+            },
+        );
+        state.opened.insert(
+            "/ws/dir/b.txt".to_string(),
+            OpenedFile {
+                depot_file: "//depot/dir/b.txt".to_string(),
+                action: "edit".to_string(),
+                local_file: "/ws/dir/b.txt".to_string(),
+                change: 7,
+                locked: true,
+                client: "ws".to_string(),
+                file_type: String::new(),
+            },
+        );
+        state.opened.insert(
+            "/other/dir/b.txt".to_string(),
+            OpenedFile {
+                depot_file: "//depot/dir/b.txt".to_string(),
+                action: "edit".to_string(),
+                local_file: "/other/dir/b.txt".to_string(),
+                change: 8,
+                locked: false,
+                client: "ws2".to_string(),
+                file_type: "binary".to_string(),
+            },
+        );
+        let (root, root_s) = persisted("fstat-cursor", &mut state);
+        let flags = metadata::Flags {
+            lazy_revisions: false,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let deferred = Arc::new(RwLock::new(
+            metadata::load_with(&root_s, &flags).expect("deferred store state"),
+        ));
+        let loaded = Arc::new(RwLock::new(metadata::load(&root_s).expect("loaded state")));
+        assert!(deferred.read_ok().files.is_empty());
+
+        let cases: &[(&str, &[&str])] = &[
+            ("//depot/*.txt", &[]),
+            ("//depot/*.bin", &["-T", "depotFile,headRev,fileSize,digest"]),
+            ("//depot/dir/*", &["-T", "depotFile,head*"]),
+            ("*.txt", &["-Oa", "-T", "depotFile,headRev,attr-note"]),
+            ("//...", &["-Oa"]),
+            ("//depot/a.txt", &[]),
+            ("//depot/deny/*.bin", &[]),
+        ];
+        for (pattern, args) in cases {
+            std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+            let stored = run_fstat(&deferred, &root_s, pattern, args);
+            std::env::remove_var("FORCECRAFT_METADATA_STORE");
+            let snapshot = run_fstat(&loaded, &root_s, pattern, args);
+            assert_eq!(
+                stored, snapshot,
+                "pattern {pattern} flags {args:?} changed the reply"
+            );
+            assert!(
+                !stored.is_empty(),
+                "pattern {pattern} produced no fstat reply"
+            );
+            assert!(
+                deferred.read_ok().files.is_empty(),
+                "pattern {pattern} materialized the whole map"
+            );
+        }
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+        let binary_reply = run_fstat(
+            &deferred,
+            &root_s,
+            "//depot/dir/*.bin",
+            &["-T", "depotFile,headRev,fileSize,digest"],
+        );
+        let text = String::from_utf8_lossy(&binary_reply);
+        assert!(text.contains("depotFile"));
+        assert!(text.contains("fileSize"), "the -T extension field is required");
+        assert!(text.contains("digest"), "the -T digest field is required");
+        let top_reply = run_fstat(&deferred, &root_s, "//depot/*.bin", &[]);
+        let top_text = String::from_utf8_lossy(&top_reply);
+        assert!(!top_text.contains("//depot/deny/hidden.bin"), "access filter");
+        assert!(top_text.contains("//depot/pending.bin"), "pending add is reported");
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fstat_falls_back_to_the_snapshot_only_when_the_store_cannot_answer() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+        let mut state = populated_state();
+        state.clients.insert(
+            "ws".to_string(),
+            "Client:\tws\nOwner:\talice\nRoot:\t/ws\nView:\t//depot/... //ws/...\n".to_string(),
+        );
+        let missing = scratch("fstat-missing-store");
+        let missing_s = missing.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(state));
+        let pattern = "//depot/*.txt";
+        let stored = run_fstat(&state, &missing_s, pattern, &[]);
+        std::env::remove_var("FORCECRAFT_METADATA_STORE");
+        let snapshot = run_fstat(&state, &missing_s, pattern, &[]);
+        assert_eq!(stored, snapshot);
+        assert!(!metadata::exists(&missing_s));
+        assert!(String::from_utf8_lossy(&stored).contains("//depot/a.txt"));
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
+        let _ = std::fs::remove_dir_all(&missing);
     }
 
     #[test]

@@ -1,0 +1,12 @@
+Checks for the fstat memory change — issue #558
+2026-12-09
+
+- `CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft` — 434 passed, 0 failed.
+- `CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo check -p forcecraft` — clean.
+- `./scripts/check-original-prose.sh` — `original-prose: ok`.
+- `git diff --check` — clean (exit 0).
+- `./scripts/check-evidence-index.sh` before this lane — `ok: 1236 numbered files, contiguous 1..1236, all indexed`.
+
+This lane adds 1247-1256 and does not renumber earlier records. Record numbers
+1237-1246 belong to lane #556, which merged first. After merging origin/master
+into this branch, `./scripts/check-evidence-index.sh` is contiguous through 1256.
