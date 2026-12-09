@@ -1,0 +1,12 @@
+an explicit unknown changelist is not reported as created
+
+Problem: `dm-UpdateChangeSpec` with an explicit number that did not exist
+printed "Change N created" but inserted no record.
+
+Fix: the explicit-number branch looks up the change first. A missing change
+returns "Change N unknown." and releases without creating anything; ownership
+is still checked for an existing change.
+
+Test: `explicit_unknown_change_spec_is_not_reported_created` sends change 77
+and checks the unknown message, the absence of "created" and an empty change
+map.

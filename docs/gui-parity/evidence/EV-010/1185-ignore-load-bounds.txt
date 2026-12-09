@@ -1,0 +1,28 @@
+Bounded local ignore input (issue #549, security review)
+
+Date: 2026-12-08
+Branch: fix/549-review-client
+Scope: Client/src/utils.rs, docs/client-output.md
+
+Defect
+  Ignore discovery read repository-controlled .p4ignore/.fccignore files with
+  no bound on file size, line length, rule count or glob input. A large or
+  pathological file could make a pre-connection scan do unbounded parsing or
+  glob-table work.
+
+Fix
+  Documented and enforced limits:
+    file          256 KiB
+    line          4 KiB
+    pattern       512 bytes
+    rules         4096 per file
+    match text    4096 bytes
+  An over-limit file is not read and an over-limit line/pattern is skipped,
+  each with a warning that reaches the output layer. glob_match() refuses an
+  over-limit pattern or path before building its table. The IgnoreRules
+  comment and docs/client-output.md state the working-directory/ancestor
+  boundary.
+
+Tests
+  utils::tests::ignore_files_bound_lines_patterns_and_rule_count covers the
+  long-line skip, the rule cap, the pattern cap and the match-text cap.

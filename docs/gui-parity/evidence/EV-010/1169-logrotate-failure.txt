@@ -1,0 +1,15 @@
+logrotate reports a failed rotation instead of claiming success
+
+Problem: the rotation helper discarded every rename error and the command
+always printed "Rotated ...". A read-only or blocked backup target therefore
+looked successful while the active audit log stayed in place.
+
+Fix: `rotate_audit_log` now returns the collected filesystem failures and
+verifies that the active file became `<log>.1` (or that no active file needed
+rotation). The background size-cap path logs the error, and `user-logrotate`
+prints "Log rotation failed for PATH: REASON." instead of the success line.
+
+Test: `logrotate_reports_a_failed_rename_and_keeps_the_active_log` places a
+non-empty directory at the backup name, so the rename fails even for a
+privileged runner, and checks the active file is untouched and the success
+line is absent.

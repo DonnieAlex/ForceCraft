@@ -1,0 +1,19 @@
+Final-review GUI fix — Message of the Day manual open gate (issue #549)
+
+Problem
+  Opening Help > Message of the Day with a server configured but not connected
+  started a read job. The job could not run, finished as an error pattern and
+  showed "This server did not return a Message of the Day." That message blamed
+  the server for a local precondition the window can state directly.
+
+Change in Gui/src/main.rs
+  open_motd() now requires both configured and connected before it queues the
+  read. When either is missing it keeps the window open, shows "Configure and
+  connect to a server first." and starts no job. The automatic
+  maybe_request_motd() path already required both flags and is unchanged.
+
+Behavior preserved
+  An already checked or loading read still returns early. A successful manual
+  open still sets open_when_ready and brings the window forward after the read.
+  A later connection can still populate the open window through the automatic
+  path.

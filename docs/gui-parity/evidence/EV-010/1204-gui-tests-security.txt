@@ -1,0 +1,15 @@
+Verified security-review GUI fix — full GUI suite (issue #549)
+
+Command
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui
+
+Output tail
+  running 431 tests
+  ...
+  test result: ok. 431 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  finished in 1.62s
+
+The run includes the five workspace-path/converter tests, the Find Text cap
+test and the earlier typemap, MOTD and What's New tests. No existing GUI test
+changed its expectation.

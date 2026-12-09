@@ -1,0 +1,25 @@
+Final-review GUI fix — Message of the Day gate test (issue #549)
+
+New test in Gui/src/main.rs, motd_tests
+  motd_configured_but_disconnected_waits_instead_of_starting_a_job
+    - configured = true, connected = false
+    - open_motd() keeps the window open
+    - loading is false and open_when_ready is false
+    - the error names the configure/connect precondition
+    - no job is queued (busy is none)
+
+The older offline test still covers configured = false. Both now assert the
+same explicit precondition instead of a server-side "did not return" message.
+
+Command
+  cargo test -p forcecraft-gui motd_
+
+Output
+  running 5 tests
+  test motd_tests::motd_without_a_connection_is_explicit_and_starts_nothing ... ok
+  test motd_tests::motd_text_and_empty_state_are_bounded ... ok
+  test motd_tests::motd_window_is_not_modal ... ok
+  test motd_tests::motd_configured_but_disconnected_waits_instead_of_starting_a_job ... ok
+  test motd_tests::motd_notice_is_one_per_session_and_dismissal_holds ... ok
+  test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 420 filtered out
+  finished in 0.06s

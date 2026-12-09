@@ -1,0 +1,14 @@
+logappend keeps the audit log as JSON
+
+Problem: with no P4LOG the command fell back to FORCECRAFT_AUDIT_LOG and
+appended a plain operator line. That broke the one-object-per-line audit format
+and the optional hash chain.
+
+Fix: a server log still receives the timestamped operator line. When only the
+audit log is configured, the note is written through the existing audit record
+path as JSON, so `forcecraft-audit-verify` and a JSON line check both stay
+valid. The help text describes the two cases.
+
+Test: `logappend_writes_json_when_only_the_audit_log_is_configured` appends a
+note, parses every line as JSON and runs the audit verifier. The server log
+path remains covered by the existing log-control test.

@@ -1,0 +1,12 @@
+forwarded-frame counter is durable across a crash
+
+Problem: `write_forward_state` synced the temporary file and renamed it but did
+not sync the parent directory, so a crash could lose the rename and reuse a
+counter.
+
+Fix: the write calls the same directory-sync helper used by the blob store
+after the rename. A failed sync still leaves the error path reported.
+
+Test: `forwarded_counter_is_allocated_and_persisted` now asserts that the
+temporary file is gone, rewrites a counter through the direct writer and reads
+the replacement back.

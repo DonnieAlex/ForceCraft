@@ -1,0 +1,24 @@
+Inline short values and canonical alias refusals (issue #549, client lane)
+
+Date: 2026-12-08
+Branch: fix/549-review-client
+Scope: Client/src/main.rs, docs/client-output.md
+
+Inline values
+  match_option() used to treat -oPATH, -m1, -c5 and -sverified as values, but
+  the client and server read the next argument. Validation now refuses an
+  attached short value with "option -o takes a separate value". The documented
+  fstat -O... field selector stays accepted in place. Long --size=... stays
+  accepted.
+
+Alias refusal text
+  refusal_reason() now matches the canonical command. update -p uses the sync
+  text, changelists -e uses the changes text, and rec -w uses the reconcile
+  text instead of the generic #514 sentence. Messages keep the spelling the
+  user typed.
+
+Tests
+  inline_short_option_values_are_refused_before_a_connection covers
+  print -oPATH, changes -m1, submit -c5 and changes -sverified. It also proves
+  the refusal happens before a connection and that --size=4 still validates.
+  alias_commands_use_canonical_refusal_text covers update, changelists and rec.

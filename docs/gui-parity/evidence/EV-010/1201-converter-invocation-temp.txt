@@ -1,0 +1,27 @@
+Verified security-review GUI fix — converter invocation and temp output (issue #549)
+
+Converter invocation
+  thumb_converter_command() now builds the argument list in one place and puts
+  `--` immediately before the input path. A path that begins with `-` is read
+  as a filename instead of becoming a converter option. The output path is
+  still absolute and is emitted after `-strip`.
+
+Temp output
+  The old output name combined the process id and a predictable counter in the
+  shared temp directory. secure_thumb_output() now reads 128 random bits from
+  /dev/urandom (or a clock fallback), appends the process id and an attempt
+  number, and creates the file with create_new (O_EXCL) in a short retry loop.
+  A pre-created file or symlink at the chosen name makes the open fail rather
+  than following it. The converter then writes into that already-created file.
+  Spawn, timeout, wait and metadata failures remove the temp file.
+
+Tests
+  converter_options_end_before_the_input_path
+    - builds the command with an input path beginning in `-`;
+    - finds `--` and asserts the input path is the next argument.
+  converter_output_is_created_exclusively
+    - two calls return distinct existing files.
+
+Command
+  cargo test -p forcecraft-gui workspace_path_security_tests
+  test result: ok. 5 passed; 0 failed

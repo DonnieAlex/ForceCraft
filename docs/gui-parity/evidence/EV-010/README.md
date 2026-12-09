@@ -5,13 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-08): 1168 numbered records, contiguous 1-1168, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508),
-1009-1018 (#517), 1019-1028 (#472), 1029-1038 (#509), 1039-1048 (#516),
-1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
+Index status (2026-12-08): 1206 numbered records, contiguous 1-1206, and every
+record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1049-1058 (#473), 1059-1068 (#515), 1069-1078 (#474), 1079-1088 (#513),
 1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
-1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510) and 1159-1168 (#478)
-were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
+1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478)
+and 1169-1178 (#549) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -3305,3 +3303,115 @@ server holds it open is refused. `renameuser` refuses while any client,
 change, job, group, property, spec owner or protection rule still names the
 old account, so the operator reassigns those objects first. `zip` and `unzip`
 remain client-side refusals before a session opens.
+
+## Final-review server fixes (2026-12-08, issue #549)
+
+Issue #549 fixes verified final-review findings on the server command surface,
+the audit log, the forwarded counter, rename paths, case-insensitive mode with
+the deferred store, reconcile collision checks, keyword quota accounting,
+malformed loadstate handling and the stop/restart audit line. Records
+1169-1178 follow the reserved 1149-1158 (#510) range.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1169-logrotate-failure.txt`](1169-logrotate-failure.txt) | #549 | Failed rotation returns an error and is not reported as success. |
+| [`1170-logappend-json.txt`](1170-logappend-json.txt) | #549 | Audit-only `logappend` writes a JSON record; audit verification stays valid. |
+| [`1171-forward-counter-durability.txt`](1171-forward-counter-durability.txt) | #549 | The forwarded counter syncs its parent directory after the rename. |
+| [`1172-renameclient-view-and-count.txt`](1172-renameclient-view-and-count.txt) | #549 | Rename rewrites the view and client-scoped records and counts one have row. |
+| [`1173-admin-options-and-logtail-count.txt`](1173-admin-options-and-logtail-count.txt) | #549 | Undocumented options and invalid `-n` values are refused with usage. |
+| [`1174-topology-store-count.txt`](1174-topology-store-count.txt) | #549 | Topology reports the store-backed file count in deferred mode. |
+| [`1175-obliterate-audit-and-format.txt`](1175-obliterate-audit-and-format.txt) | #549 | Refusal audit uses `user-obliterate`; duplicated blob reporting is removed. |
+| [`1176-change-explicit-unknown.txt`](1176-change-explicit-unknown.txt) | #549 | Explicit unknown changelists are refused instead of claimed created. |
+| [`1177-case-store-reconcile-uniform.txt`](1177-case-store-reconcile-uniform.txt) | #549 | Case mode loads the deferred store and all lookups use stored keys. |
+| [`1178-keyword-quota-loadstate-stop-checks.txt`](1178-keyword-quota-loadstate-stop-checks.txt) | #549 | Keyword quota, expansion cap, malformed loadstate, stop audit and checks. |
+
+Residual: the stop/restart audit line is verified by source inspection because
+the handler exits the test process. Reconcile collision coverage uses the
+worker/commit server paths in-process rather than a two-process transport run.
+## Final-review client output and security fixes (issue #549, 2026-12-08)
+
+The client lane closes the verified final-review findings in the machine-output
+and local-utility surfaces, then the security-review findings that touch local
+alias/ignore input, filetype semantics and terminal control characters. Local
+warnings now use the same output layer as errors; every local record has a
+stable type; help and version reject output controls they cannot honor; short
+option values must be separate arguments; alias refusal text uses the canonical
+command; `help commands` lists motd and broker; and `changelist -i` reads its
+specification. On the security side, the working directory no longer supplies
+aliases, an alias cannot invoke a local settings utility, ignore files are
+bounded, filetype help matches storage behavior, typemap rows need a base, and
+human/tagged output sanitizes control characters. Records 1169-1178 are the
+server lane and merge first; this range is 1179-1188 and was not renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1179-output-layer-warnings.txt`](1179-output-layer-warnings.txt) | #549 | Utility and add-filter diagnostics become warning records, `-s` lines, or the unchanged human line. |
+| [`1180-local-record-types.txt`](1180-local-record-types.txt) | #549 | alias, ignore, variable, ticket and setting records with their fields. |
+| [`1181-local-output-validation.txt`](1181-local-output-validation.txt) | #549 | Local utilities and help/version validate the global controls before any read. |
+| [`1182-inline-options-alias-refusals.txt`](1182-inline-options-alias-refusals.txt) | #549 | Attached short values are refused; update/changelists/rec get their precise refusal text. |
+| [`1183-help-dead-code-and-spec-alias.txt`](1183-help-dead-code-and-spec-alias.txt) | #549 | motd/broker coverage, derived command test, dead-code cleanup, logappend wording and `changelist -i`. |
+| [`1184-alias-trust-boundary.txt`](1184-alias-trust-boundary.txt) | #549 | Working-directory aliases are not loaded and an alias cannot run a local settings utility. |
+| [`1185-ignore-load-bounds.txt`](1185-ignore-load-bounds.txt) | #549 | Ignore file, line, pattern, rule and match-text limits with warnings. |
+| [`1186-filetype-semantics-and-perms.txt`](1186-filetype-semantics-and-perms.txt) | #549 | Storage help, lowercase bases, typemap base requirement and server/type permissions. |
+| [`1187-terminal-control-safety.txt`](1187-terminal-control-safety.txt) | #549 | Human, tagged, MOTD, log and utility text escape control characters. |
+| [`1188-client-fix-checks.txt`](1188-client-fix-checks.txt) | #549 | Client and server test/check results, prose, evidence order and whitespace for this range. |
+
+Residual: the GUI lane owns its typemap validation and MOTD open behavior.
+The client cannot sanitize a caller that writes server bytes directly, so the
+raw `print` payload path stays byte-exact by design. The server change is
+limited to lowercase canonical types and the typemap base requirement; the
+server lane still merges 1169-1178 first.
+## Final-review GUI fixes (2026-12-08, issue #549)
+
+Issue #549 closes three verified GUI review findings. The TypeMap editor now
+accepts the same filetype modifiers as the server, a manual Message of the Day
+open waits for a connection instead of starting a doomed read, and the local
+What's New heading matches the newest entry it lists. Records 1189-1198 follow
+the server review range 1169-1178 and the client review range 1179-1188, which
+merge before this range; no record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1189-final-review-typemap-validator.txt`](1189-final-review-typemap-validator.txt) | #549 | Accepted modifier table, server rule and the archive-trigger refusal. |
+| [`1190-typemap-modifier-tests.txt`](1190-typemap-modifier-tests.txt) | #549 | text+E and text+X refused; text+S through text+S3 accepted; S4 boundary. |
+| [`1191-typemap-help-prose.txt`](1191-typemap-help-prose.txt) | #549 | +D as delta storage, the S1..S3 retention range and the +X archive reason. |
+| [`1192-motd-open-gate.txt`](1192-motd-open-gate.txt) | #549 | Manual open requires configured and connected before it queues a read. |
+| [`1193-motd-gate-test.txt`](1193-motd-gate-test.txt) | #549 | Configured-but-disconnected open states the precondition and starts nothing. |
+| [`1194-whats-new-date.txt`](1194-whats-new-date.txt) | #549 | The local What's New date now matches its 2026-12-08 entries. |
+| [`1195-gui-tests.txt`](1195-gui-tests.txt) | #549 | Full GUI suite: 425 passed, 0 failed. |
+| [`1196-gui-check.txt`](1196-gui-check.txt) | #549 | `cargo check -p forcecraft-gui` finished clean. |
+| [`1197-prose-and-whitespace.txt`](1197-prose-and-whitespace.txt) | #549 | Original-prose check ok, whitespace clean and the reserved index gap noted. |
+| [`1198-summary.txt`](1198-summary.txt) | #549 | Delivered fixes, checks and the honest residual list. |
+
+Residual: the GUI keeps its own base-type and modifier list; the server remains
+authoritative and validates every saved table. Historic base-type aliases stay
+server-only and are not offered by the local preview. The MOTD fixes are unit
+tested, not live-run on a disposable server, and the evidence-index check still
+reports the reserved 1169-1188 gap until those two ranges merge.
+
+## Security-review GUI follow-up (2026-12-08, issue #549)
+
+The security review added two verified GUI findings to the same issue. Server-
+supplied `have` local paths now pass the canonical workspace-root confinement
+before any preview, thumbnail, metadata or launch use, and the image converter
+runs with an option terminator and an O_EXCL random temp output. Find Text now
+bounds the retained match text per line and in total and shows an explicit
+truncation state. Records 1199-1206 extend this range; 1189-1198 keep their
+numbers.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1199-security-review-workspace-paths.txt`](1199-security-review-workspace-paths.txt) | #549 | Canonical-root confinement, symlink handling and the `have` ingestion point. |
+| [`1200-workspace-path-tests.txt`](1200-workspace-path-tests.txt) | #549 | Outside-root, parent escape, symlink, dangling link and live-root tests. |
+| [`1201-converter-invocation-temp.txt`](1201-converter-invocation-temp.txt) | #549 | `--` before the input path and the O_EXCL random temp output. |
+| [`1202-find-text-text-caps.txt`](1202-find-text-text-caps.txt) | #549 | 4096-character line cap, 1 MiB total text cap and the truncation state. |
+| [`1203-find-text-cap-tests.txt`](1203-find-text-cap-tests.txt) | #549 | Per-line and total cap test with received-count accounting. |
+| [`1204-gui-tests-security.txt`](1204-gui-tests-security.txt) | #549 | Full GUI suite: 431 passed, 0 failed. |
+| [`1205-gui-check-prose.txt`](1205-gui-check-prose.txt) | #549 | Check, original-prose and whitespace results plus the reserved index gap. |
+| [`1206-security-summary.txt`](1206-security-summary.txt) | #549 | Delivered security fixes, checks and residual limits. |
+
+Residual: the GUI mirrors the core confinement rule instead of importing it.
+The converter command is tested without requiring ImageMagick on the host. The
+Find Text caps bound retained view text, not the bytes the core sends over the
+wire, and the reserved 1169-1188 evidence gap remains until the earlier review
+ranges merge.
