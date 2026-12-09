@@ -4327,9 +4327,7 @@ fn filetypes_help() -> String {
         "  +w          writeable workspace permissions after sync",
         "  +x          executable workspace permissions after sync",
         "  +m          keep the stored modification time on sync",
-        "  +C          accepted for compatibility; storage stays a full content-addressed blob",
-        "  +D          accepted for compatibility; no delta encoding is applied",
-        "  +F          matches the normal full-blob storage",
+        "  +F          full content-addressed body; the exact storage form on this server",
         "  +S          keep only the head revision",
         "  +S1..+S3    keep that many revisions; the supported retention range is 1-3",
     ] {
@@ -4341,7 +4339,20 @@ fn filetypes_help() -> String {
         "Keyword expansion applies only to the text-like bases; a `+k` on a binary base does not rewrite raw bytes."
     );
     let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "Every revision body is stored whole under its SHA-256 content address. Identical bodies share one blob; there is no compression or delta chain, so +F is the exact form and +S<n> only prunes older revision records."
+    );
+    let _ = writeln!(text);
     let _ = writeln!(text, "Refused modifiers:");
+    let _ = writeln!(
+        text,
+        "  +C          compressed storage is not implemented by this content-addressed store"
+    );
+    let _ = writeln!(
+        text,
+        "  +D          delta storage is not implemented by this content-addressed store"
+    );
     let _ = writeln!(
         text,
         "  +X and +E   need an archive trigger, which this server does not run"
@@ -4355,7 +4366,15 @@ fn filetypes_help() -> String {
         "  any other letter is rejected as an unsupported modifier; nothing is stored silently"
     );
     let _ = writeln!(text);
-    let _ = writeln!(text, "Aliases (stored in their canonical form):");
+    let _ = writeln!(
+        text,
+        "A literal +C or +D in -t is refused before the file is opened. The historical aliases ctext and cxtext are still accepted as compatibility spellings; their +C token is only the server's type label, never a compression request. Typemap rows keep their spelling on output, and an applied text type may carry that label; the body is still a full blob."
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "Aliases (stored in their canonical form; ctext and cxtext carry the display-only +C label):"
+    );
     for line in [
         "  xtext       text+x         ktext       text+k",
         "  kxtext      text+kx        ctext       text+C",
@@ -5441,11 +5460,17 @@ mod tests {
         ] {
             assert!(text.contains(base), "filetypes omits base {base}: {text}");
         }
-        for modifier in ["+k", "+ko", "+l", "+w", "+x", "+m", "+C", "+D", "+F", "+S"] {
+        for modifier in ["+k", "+ko", "+l", "+w", "+x", "+m", "+F", "+S"] {
             assert!(
                 text.contains(modifier),
                 "filetypes omits modifier {modifier}: {text}"
             );
+        }
+        for refused in [
+            "+C          compressed storage is not implemented",
+            "+D          delta storage is not implemented",
+        ] {
+            assert!(text.contains(refused), "filetypes omits refusal {refused}: {text}");
         }
         for alias in ["xtext", "ktext", "kxtext", "tempobj", "uresource", "xutf32le"] {
             assert!(text.contains(alias), "filetypes omits alias {alias}: {text}");
@@ -5455,11 +5480,16 @@ mod tests {
         assert!(text.contains("+S0, +S4"), "retention boundary missing: {text}");
         assert!(text.contains("edit -t auto"), "auto-type boundary missing: {text}");
         assert!(
-            text.contains("storage stays a full content-addressed blob"),
+            text.contains("Every revision body is stored whole under its SHA-256 content address"),
             "storage semantics missing: {text}"
         );
         assert!(
-            !text.contains("store a compressed copy per revision"),
+            text.contains("no compression or delta chain"),
+            "storage model missing: {text}"
+        );
+        assert!(
+            !text.contains("store a compressed copy per revision")
+                && !text.contains("accepted for compatibility; storage stays"),
             "compression is overstated: {text}"
         );
     }

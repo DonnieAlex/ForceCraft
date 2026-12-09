@@ -1,0 +1,24 @@
+Case-insensitive mode: enable-time inventory (issue #560)
+
+Fixture
+
+A disposable server root held a state snapshot with two depot paths
+(`//depot/Mix.TXT` and `//depot/mix.txt`), two label specs (`Release` and
+`release`) and two typemap patterns that differ only by case. The server was
+started with `-C1` on a loopback port.
+
+Observed startup output
+
+  forcecraft: case-insensitive mode: 3 case-only name group(s) in stored paths and specs:
+  forcecraft:   depot path: //depot/Mix.TXT | //depot/mix.txt
+  forcecraft:   label spec: Release | release
+  forcecraft:   typemap pattern: //depot/....TXT | //depot/....txt
+  forcecraft: Spell one of the listed names exactly. Other spellings are refused, not resolved to a guessed variant.
+
+A fresh root with the same mode reported
+
+  forcecraft: case-insensitive mode: no case-only variants in stored paths or specs.
+
+The report is emitted on every start with the mode enabled, including a start
+that keeps the mode from the saved state without a command-line option. No
+stored spelling was rewritten by the report or by the mode switch.

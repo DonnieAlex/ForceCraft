@@ -1,0 +1,22 @@
+Issue #561: storage-modifier decision table (2026-12-09)
+
+Every revision, shelf and archive body in this server is one whole blob under
+blobs/<aa>/<bb>/<sha256>. Identical bodies share that content address. The
+p4-visible MD5 and byte size describe the uncompressed body. There is no
+compression codec, delta chain or archive trigger, so a type token that would
+promise one of those is not accepted as a request.
+
+| Token | Decision | Effect that can be tested |
+|---|---|---|
+| +F | accepted | keeps the token; the body is a full CAS blob at its exact byte size |
+| +S, +S1..+S3 | accepted | keeps the token; submit prunes older revision rows while head_rev stays monotonic |
+| +C | refused when written literally in -t or reopen -t; kept only as a server-assigned compatibility display marker and in historical ctext/cxtext aliases | no compression; full blob |
+| +D | refused in client types and typemap rows | no delta encoding; no new file type carries +D |
+| +X, +E | refused | the server runs no archive trigger |
+| other letters, +S0, +S4+ | refused | explicit validation reason, no mutation |
+
+The accepted set is deliberately smaller than the historical token grammar.
+Type display is not rewritten to hide the decision: accepted tokens keep their
+spelling in files/fstat/opened, and refused requests fail before a mutation.
+Server decision implemented in Server/src/main.rs; plan in
+docs/server-usability-roadmap.md §6.6.

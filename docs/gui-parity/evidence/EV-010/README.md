@@ -5,11 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-09): 1246 numbered records, contiguous 1-1246, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
-1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478),
-1169-1178 (#549), 1207-1216 (#554), 1217-1226 (#555), 1227-1236 (#557) and 1237-1246 (#556) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
-unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
+Index status (2026-12-09): 1286 numbered records, contiguous 1-1286, and every
+record stays named below. The ranges 989-998 (#471), 999-1008 (#508),unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
@@ -3540,8 +3537,30 @@ Residual: fstat still clones the client's opened, have, attribute and
 client-spec maps for field construction, and qualified exact/prefix lookups
 keep their bounded result list. fstat has no result-count limit in this server;
 the client refuses `fstat -m`. The flag-off path keeps the whole-map snapshot.
-With both lanes present the evidence index is contiguous through 1266.
 
+## Case-insensitive lookup coverage (issue #560, 2026-12-09)
+
+Remaining path and specification lookups now use the stored-key helpers, the
+enable-time inventory names existing case-only variants and no command picks a
+variant without an exact spelling. This lane adds 1267-1276 after lane #559
+recorded 1257-1266; no earlier record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1267-case-lookup-inventory.txt`](1267-case-lookup-inventory.txt) | #560 | Full exact-lookup inventory, converted categories and deliberate exact-name exceptions. |
+| [`1268-case-variant-report.txt`](1268-case-variant-report.txt) | #560 | Live `-C1` startup inventory of paths, label specs and typemap patterns, plus the empty-set report. |
+| [`1269-case-variant-refusal.txt`](1269-case-variant-refusal.txt) | #560 | Live refusal of a differently-cased ambiguous name and successful exact spelling. |
+| [`1270-case-spec-lookups.txt`](1270-case-spec-lookups.txt) | #560 | Unload/reload, client, stream and job fixtures with mixed-case operands. |
+| [`1271-case-label-lookups.txt`](1271-case-label-lookups.txt) | #560 | Label save, labelsync, tag and delete fixtures on one stored label key. |
+| [`1272-case-path-lookups.txt`](1272-case-path-lookups.txt) | #560 | Flush, two-path diff, hydration and conflict-check fixtures on stored paths. |
+| [`1273-case-admin-spec-lookups.txt`](1273-case-admin-spec-lookups.txt) | #560 | Repo and server spec fixtures plus case-only save refusal. |
+| [`1274-case-default-regression.txt`](1274-case-default-regression.txt) | #560 | Exact-mode live and unit regression; no inventory and no case folding. |
+| [`1275-case-audit-tests.txt`](1275-case-audit-tests.txt) | #560 | Eight new focused tests and the full binary suite result. |
+| [`1276-case-audit-checks.txt`](1276-case-audit-checks.txt) | #560 | Test/check/prose/whitespace results and honest residual list. |
+
+Residual: ASCII folding only, the GUI "test a path" mirror is still exact,
+authentication and protection names stay exact by design, and lookups keyed by
+a name already read from a stored record remain exact.
 ## Replication snapshot replay and stamp commit (issue #559, 2026-12-09)
 
 Signed snapshots now carry a replay identity of timestamp plus the digest of
@@ -3567,6 +3586,33 @@ record was renumbered.
 Residual: no live interoperability matrix was re-run by this lane. Legacy
 unsigned mode still has no replay ordering; a legacy root with only a timestamp
 mirror refuses equal-timestamp retries until a strictly newer snapshot arrives.
+
+With both lanes present the evidence index is contiguous through 1276.
+## Storage-modifier semantics (issue #561, 2026-12-09)
+
+The CAS stores one whole, deduplicated blob per distinct body. This lane makes
+the accepted filetype tokens match that model: +F and +S1..+S3 keep their
+tokens with real effects, literal +C/+D requests fail before mutation, and the
+typemap keeps its verified display marker. It adds 1277-1286.
+record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1277-storage-modifier-decision.txt`](1277-storage-modifier-decision.txt) | #561 | Decision per token and the full-blob CAS model. |
+| [`1278-type-validation-accepted-refused.txt`](1278-type-validation-accepted-refused.txt) | #561 | Accepted/refused sets and the exact refusal reasons. |
+| [`1279-storage-accounting.txt`](1279-storage-accounting.txt) | #561 | One blob per distinct body; exact byte size; no compression container. |
+| [`1280-retention-accounting.txt`](1280-retention-accounting.txt) | #561 | +S1 keeps one revision row with a full 4-byte head blob. |
+| [`1281-typemap-display-parity.txt`](1281-typemap-display-parity.txt) | #561 | Verbatim rows and canonical display preserved; +D row refused on save. |
+| [`1282-client-help.txt`](1282-client-help.txt) | #561 | fcc help filetypes lists +C/+D as refused and describes the store. |
+| [`1283-preserved-behavior.txt`](1283-preserved-behavior.txt) | #561 | +l, +k/+ko and client +x/+w/+m behavior unchanged. |
+| [`1284-focused-tests.txt`](1284-focused-tests.txt) | #561 | Focused and full targeted test runs with the new test names. |
+| [`1285-checks-and-boundary.txt`](1285-checks-and-boundary.txt) | #561 | Cargo checks, prose/whitespace checks and lane numbering boundary. |
+| [`1286-summary.txt`](1286-summary.txt) | #561 | Delivered behavior and the honest residual list. |
+
+Residual: the GUI typemap editor still labels +C/+D with their storage names;
+legacy tables can still display a +C label with no storage effect; ctext and
+cxtext stay accepted as compatibility spellings. No separate-host parity matrix
+was rerun by this lane.
 
 ## Bounded depot-content forwarding (issue #562, 2026-12-09)
 

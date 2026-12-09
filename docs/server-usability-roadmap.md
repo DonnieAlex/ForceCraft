@@ -234,8 +234,10 @@ Indexes: `(client, depot)`, `(depot, rev)`, `(change)`, `(client, change)`,
 - `blobs/<aa>/<bb>/<sha256>`; atomic temp-file write + rename.
 - `revisions.content_id` references the blob; `digest` remains the
   p4-visible MD5.
-- Deduplicate identical content automatically; optional zstd/gzip per blob
-  with a stored-compression flag.
+- Deduplicate identical content automatically. The optional zstd/gzip
+  compression idea in the original design note was never implemented; every
+  blob is a whole, uncompressed body and a literal `+C` request is refused
+  (§6.6).
 - Stream upload from `client-WriteFile` chunks directly to a temp file while
   hashing; never accumulate a full asset in memory.
 - 64-bit sizes and quotas; disk-full and interrupted-transfer recovery.
@@ -349,7 +351,8 @@ Targets:
   - known base types (`text`, `binary`, `symlink`, `apple`, `resource`,
     `unicode`, …);
   - valid modifiers (`+l`, `+S`, `+C`, `+w`, `+x`, `+k`, `+ko`, `+m`, `+D`,
-    `+E`, …);
+    `+E`, …), with a literal `+C`/`+D` request refused before mutation and
+    the typemap's `+C` row marker kept only for display (§6.6);
   - pattern syntax (`//depot/...`, `....ext`, `*`, `%%` rules as supported);
   - duplicate/conflicting patterns and empty filetype/pattern;
   - unsupported combinations explained inline.
@@ -405,7 +408,21 @@ Verified against the reference server on 2026-12-08 (EV-010 869–878):
   by case from an existing one is refused on add, move, branch, label, depot
   and stream save instead of merging or shadowing the stored entry. A
   case-only rename of the same path is the one allowed exception. Typemap rows
-  whose patterns differ only by case are also refused on save.
+  whose patterns differ only by case are also refused on save. Job, repo and
+  server specifications follow the same refusal rule.
+- Every start with the mode enabled prints an inventory of case-only variants
+  already present in depot paths, typemap patterns and specification names. A
+  command that names one of those groups without spelling a listed name
+  exactly is refused; the server does not choose a variant on the caller's
+  behalf. The inventory is also emitted when the mode was persisted by an
+  earlier start. Exact stored spellings keep their usual behavior.
+- Deliberate exact-name exceptions remain in the authentication and
+  protection namespaces: user and group identities, provisioned-account
+  markers, passwords, tickets, MFA records and client-certificate mappings.
+  They name credentials or admission rules rather than depot content or a
+  specification, so the case rule does not fold them. Typemap patterns appear
+  in the enable-time inventory but are not command operands, so they are not
+  part of the per-command refusal.
 - The GUI "test a path" mirror still applies the exact-case rule; it does not
   read the server mode yet, so a case-insensitive fixture is checked through
   the server. The remaining divergence is therefore the GUI mirror, not the
@@ -415,6 +432,36 @@ Verified against the reference server on 2026-12-08 (EV-010 869–878):
   not reference-verified and are not treated as text storage for `+C`; only
   the five confirmed bases above receive it. A later reference pass can either
   confirm or narrow the accepted set.
+
+### 6.6 Storage-modifier decision (EV-010 1277–1286)
+
+Revision, shelf and archive bodies are stored as one whole blob per distinct
+body under `blobs/<aa>/<bb>/<sha256>`. Identical bodies share that blob; the
+p4-visible MD5 and byte size describe the uncompressed content. The store has
+no compression codec, delta chain or archive trigger, so only storage forms it
+can actually provide are accepted.
+
+| Token | Decision | Testable effect |
+|---|---|---|
+| `+F` | accepted | keeps the token; the body is a full CAS blob at its exact byte size |
+| `+S`, `+S1`–`+S3` | accepted | keeps the token; a successful submit prunes older revision rows while `head_rev` stays monotonic |
+| `+C` | refused when written literally in `-t` or `reopen -t`; kept only as the server-assigned compatibility display marker of §6.5 and in the historical `ctext`/`cxtext` aliases | no compression; the body is still a full blob |
+| `+D` | refused in client types and typemap rows | no delta encoding; no new file type carries `+D` |
+| `+X`, `+E` | refused | the server runs no archive trigger |
+| other letters, `+S0`, `+S4` and above | refused | explicit validation reason, no mutation |
+
+A literal storage request fails before an open or spec write with
+`+C is refused: compressed storage is not implemented by this content-addressed store`
+or `+D is refused: delta storage is not implemented by this content-addressed store`.
+The typemap is the one compatibility exception: `typemap -o` echoes the row
+text verbatim and the canonical applied type can carry the `+C` label so the
+verified display and parity behavior in §6.5 is unchanged. That label never
+changes physical storage, and it cannot be requested directly with `-t`.
+Historical aliases keep their compatibility spelling for the same reason.
+`+l` exclusive opens, `+k`/`+ko` keyword expansion and the client `+x`/`+w`/`+m`
+handling are unaffected by this decision. Type validation, blob accounting and
+the client help wording are covered by EV-010 1277–1286; `fcc help filetypes`
+lists `+C` and `+D` as refused and describes the full-blob store.
 
 ---
 
@@ -572,12 +619,15 @@ remains opt-in; the default path keeps the whole-map snapshot.
 
 ## 9. Open questions
 
-- Case-insensitive server mode (`-C1`) is implemented and persisted; the
-  remaining gap is the GUI "test a path" mirror, which still uses the
-  exact-case rule because it does not read the server mode (§6.5, EV-010
-  1139–1148).
+- Case-insensitive server mode (`-C1`) is implemented and persisted, including
+  the enable-time collision inventory and the refusal to guess among stored
+  variants; the remaining gap is the GUI "test a path" mirror, which still
+  uses the exact-case rule because it does not read the server mode (§6.5,
+  EV-010 1139–1148, 1267–1276).
 - Lock semantics for `move`/`integrate` when source and target have different
   types.
 - Whether multi-server deployments need lock leases or commit-server forwarding
   only.
-- Blob compression policy by type and per-depot quota defaults.
+- Blob compression policy by type is closed for this server: there is no
+  per-blob compression and a literal `+C` is refused (§6.6). Per-depot quota
+  defaults remain open.

@@ -1,0 +1,31 @@
+Case-insensitive lookup coverage: focused tests (issue #560)
+
+New cases
+
+  stream_creation_tests::stored_key_does_not_guess_between_case_variants
+  stream_creation_tests::case_variant_report_inventory_lists_paths_specs_and_typemap_patterns
+  stream_creation_tests::ambiguous_case_variants_are_reported_and_no_command_guesses
+  stream_creation_tests::case_mode_unload_reload_resolve_mixed_case_spec_names
+  stream_creation_tests::case_mode_client_stream_and_job_specs_resolve_mixed_case_names
+  stream_creation_tests::case_mode_label_mutations_resolve_mixed_case_label_name
+  stream_creation_tests::case_mode_flush_and_diff_resolve_mixed_case_depot_paths
+  stream_creation_tests::case_mode_repo_and_server_specs_resolve_mixed_case_names
+
+Coverage
+
+- Two stored spellings that match one lookup do not produce a chosen variant.
+- The inventory names paths, specs and typemap patterns and reports an empty
+  set explicitly.
+- A differently-cased argument naming an ambiguous group is refused before a
+  handler runs; an exact spelling still works.
+- Unload/reload, client, stream, job, label, flush, diff, repo and server
+  fixtures use mixed-case arguments and keep the stored key.
+- The default mode remains exact and does not print the inventory.
+
+Observed run
+
+  cargo test -p forcecraft --bin forcecraft case_
+  test result: ok. 21 passed; 0 failed
+
+  cargo test -p forcecraft --bin forcecraft
+  test result: ok. 444 passed; 0 failed

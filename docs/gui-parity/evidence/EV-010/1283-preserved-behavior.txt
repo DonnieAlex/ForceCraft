@@ -1,0 +1,15 @@
+Issue #561: behavior preserved from earlier work
+
+The storage decision is gated on literal tokens only, so earlier type behavior
+is unchanged. The focused decision test asserts:
+  filetype_is_exclusive("text+Sl") is true;
+  filetype_keyword_mode("text+CSkw") is Some(true);
+  filetype_download_perms("text+CSwx") is "rwx";
+  filetype_preserves_modtime("text+CSm") is true.
+
+The full server binary suite also passed the existing lock-enforcement,
+keyword-expansion, workspace-bit and typemap/case-mode tests after the change:
+  439 passed, 0 failed (one run before the handler refusal test was added;
+  the final run is recorded in 1284).
+Client keyword and mode handling was not edited; the client suite remained
+green at 210 tests across its four test binaries.

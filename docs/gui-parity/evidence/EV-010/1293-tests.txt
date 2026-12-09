@@ -5,8 +5,11 @@ Commands and results, with CARGO_TARGET_DIR set to the shared build directory:
 - `cargo test -p forcecraft replication`: 21 replication unit tests passed;
   10 replication integration tests passed, 0 failed (2 filtered out in that
   binary).
-- `cargo test -p forcecraft --bin forcecraft`: 448 passed, 0 failed.
-- `cargo check -p forcecraft`: finished the dev profile clean.
+- `cargo test -p forcecraft --bin forcecraft`: 448 passed, 0 failed before
+  merging mainline; 451 passed, 0 failed on the merged branch, which also
+  carries lanes #560 and #561.
+- `cargo check -p forcecraft`: finished the dev profile clean before and after
+  the mainline merge.
 
 New unit tests: `forwarded_subset_is_bounded`,
 `forwarded_content_write_grammar_is_bounded`, `content_source_addr_is_bounded`,

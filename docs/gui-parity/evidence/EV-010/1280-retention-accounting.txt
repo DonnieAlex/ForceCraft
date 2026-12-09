@@ -1,0 +1,15 @@
+Issue #561: retention accounting for +S<n>
+
+The existing fixture stream_creation_tests::retention_modifier_purges_older_revisions_on_submit
+was extended to inspect the blob. It adds and submits keep.txt with text+S1,
+edits and submits again, then observes:
+
+  head_type = text+S1
+  head_rev = 2
+  revisions.len() = 1, revisions[0].rev = 2
+
+The retained head still points at a valid CAS blob whose on-disk length is 4
+bytes and whose content is exactly b"two\n". Retention prunes revision rows
+after a successful commit; it does not introduce a delta chain and does not
+change the stored body. head_rev remains monotonic, so a purged revision number
+is never reused.

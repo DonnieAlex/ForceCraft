@@ -1,0 +1,27 @@
+Issue #561: summary and residual
+
+Delivered:
+- Documented and tested decision per storage modifier: +F and +S1..+S3 are
+  accepted with real effects; literal +C and +D are refused before mutation;
+  +X/+E, unknown letters and out-of-range retention stay refused.
+- The CAS remains one whole, deduplicated blob per distinct body. Storage
+  accounting tests show exact byte size and no compression or delta sidecar.
+- Typemap row text and the verified applied-type display are preserved. The
+  +C marker there is documented as a display-only compatibility token, not a
+  compression request; a +D row is refused on save.
+- fcc help filetypes now lists +C/+D as refused and describes the full-blob
+  store instead of promising compression or deltas.
+- +l lock enforcement, +k/+ko expansion and client +x/+w/+m behavior are
+  untouched and covered by the passing suite.
+
+Residual:
+- The GUI typemap editor still describes +C as "compressed" and +D as "delta
+  storage"; it was outside this lane's edited files and remains a documentation
+  mismatch to correct in a GUI-owned change.
+- Legacy state or a legacy typemap table written before this change can still
+  display a +C label on a file type. It has no storage effect; no migration
+  rewrites stored spellings.
+- Historical ctext/cxtext aliases remain accepted as compatibility spellings
+  and expand to the display-only +C label; a literal +C in -t is refused.
+- No separate-host interoperability matrix was rerun by this lane; the focused
+  handler checks use the in-process protocol handler.
