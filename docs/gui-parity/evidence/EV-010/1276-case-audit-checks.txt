@@ -3,13 +3,16 @@ Case-insensitive lookup coverage: checks and residual (issue #560)
 Checks
 
   CARGO_TARGET_DIR=<shared target> cargo test -p forcecraft --bin forcecraft
-    442 passed, 0 failed
+    444 passed, 0 failed
   CARGO_TARGET_DIR=<shared target> cargo check -p forcecraft
     finished without warnings from this change
   ./scripts/check-original-prose.sh
     passed
   git diff --check
     passed
+
+The counts above were taken after merging the earlier replication-snapshot
+lane; the binary suite includes that lane's two additional tests.
 
 Live checks
 
