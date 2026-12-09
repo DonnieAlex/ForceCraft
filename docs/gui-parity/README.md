@@ -55,7 +55,7 @@ Those strings are isolated (for example `Server/src/spec_help.rs`) and marked co
 ### Status snapshot (last refreshed 2026-12-08, batch 2 close-out)
 
 Last refreshed 2026-12-08 against merged `origin/master`. The numbered EV-010
-set is complete at 1168 records, contiguous 1–1168 (issue #303 added 615–620, #195 added 750–759,
+set is complete at 1206 records, contiguous 1–1206 (issue #303 added 615–620, #195 added 750–759,
 issue #288 added 621–630, issue #302 added 631–640, issue #166 added 641–650,
 issue #304 added 651–655, issue #289 added 656–665, issue #291 added 666–675,
 issue #290 added 676–685, issue #192 added 686–695, issue #197 added
@@ -65,8 +65,8 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 767–777, #451 added 778, #459 added 779–798, #452 added 799–808, #453 added
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
-#466 added 889–898). Later records extend the same set to 1168 through the merged batches. The last full workspace run recorded
-1257 tests (server 638, client 197, GUI 422); the GUI suite is 422 tests at
+#466 added 889–898). Later records extend the same set to 1206 through the merged batches and the final reviews. The last full workspace run recorded
+1292 tests (server 651, client 210, GUI 431); the GUI suite is 431 tests at
 this head across nine unit targets, one replication integration target and two
 doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
 client 69/69 and server 81/81 in both.
@@ -81,11 +81,11 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (1168 numbered
-evidence items, contiguous 1–1168). Client parity: 69/69. Server parity: 81/81
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (1206 numbered
+evidence items, contiguous 1–1206). Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
-and store+lazy modes. The last full workspace run recorded 1257 tests (server
-638, client 197, GUI 422); the GUI suite is 422 tests at this head, across nine
+and store+lazy modes. The last full workspace run recorded 1292 tests (server
+651, client 210, GUI 431); the GUI suite is 431 tests at this head, across nine
 unit targets, one replication integration target and two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
