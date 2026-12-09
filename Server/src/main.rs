@@ -7,6 +7,7 @@ use forcecraft::auditchain;
 use forcecraft::auditship;
 use forcecraft::merge::{merge, MergeStats};
 use forcecraft::protocol::{decode, encode, Message};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -236,10 +237,13 @@ fn max_text_materialize() -> u64 {
 }
 /// Default byte budget for the lazy-body read cache. Entries are small bodies
 /// already stored in the content-addressed store; the cache only avoids
-/// repeated reads of hot files.
-const DEFAULT_CONTENT_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const DEFAULT_CONTENT_CACHE_ENTRIES: usize = 100_000;
-const DEFAULT_CONTENT_CACHE_ENTRY_BYTES: usize = 1024 * 1024;
+/// repeated reads of hot files. A body larger than the per-entry cap is read
+/// from its blob on demand instead of being retained in memory. Print streams
+/// its text body in bounded frames, so the ordinary 1 MiB file no longer
+/// becomes a resident cache entry.
+const DEFAULT_CONTENT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_CONTENT_CACHE_ENTRIES: usize = 1024;
+const DEFAULT_CONTENT_CACHE_ENTRY_BYTES: usize = 256 * 1024;
 
 // A fixed challenge salt for password hashing. Keeping it constant means the
 // client's hashed password is deterministic, so we can store and compare it.
@@ -435,7 +439,7 @@ fn store_files(root: &str, patterns: &[String]) -> Option<Vec<(String, FileRecor
     for pattern in patterns {
         lookups.push(store_lookup(pattern)?);
     }
-    let store = metadata::MetadataStore::open(root).ok()?;
+    let store = metadata::MetadataStore::open_read(root).ok()?;
     let mut records: HashMap<String, FileRecord> = HashMap::new();
     for lookup in lookups {
         match lookup {
@@ -468,7 +472,7 @@ fn store_exact_files(root: &str, depots: &[String]) -> Option<HashMap<String, Fi
             return None;
         }
     }
-    let store = metadata::MetadataStore::open(root).ok()?;
+    let store = metadata::MetadataStore::open_read(root).ok()?;
     let mut files = HashMap::new();
     for depot in depots {
         if let Some(record) = store.file(depot).ok()? {
@@ -485,7 +489,7 @@ fn store_exact_file(root: &str, depot: &str) -> Option<Option<FileRecord>> {
     if !metadata::exists(root) || !matches!(store_lookup(depot), Some(StoreLookup::Exact(_))) {
         return None;
     }
-    let store = metadata::MetadataStore::open(root).ok()?;
+    let store = metadata::MetadataStore::open_read(root).ok()?;
     match store.file(depot) {
         Ok(record) => Some(record.map(|record| record.without_content())),
         Err(_) => None,
@@ -502,7 +506,7 @@ fn store_prefix_files(root: &str, prefix: &str) -> Option<Vec<(String, FileRecor
     {
         return None;
     }
-    let store = metadata::MetadataStore::open(root).ok()?;
+    let store = metadata::MetadataStore::open_read(root).ok()?;
     let mut records: Vec<(String, FileRecord)> = store
         .files_in(prefix)
         .ok()?
@@ -9701,7 +9705,7 @@ static SERVER_ACTIVE: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
 /// is empty, so the indexed row count is the truthful answer then.
 fn stored_file_count(root: &str, state: &State) -> usize {
     if metadata_store_reads() {
-        metadata::MetadataStore::open(root)
+        metadata::MetadataStore::open_read(root)
             .ok()
             .and_then(|store| store.count_files().ok())
             .unwrap_or(state.files.len())
@@ -25962,6 +25966,97 @@ fn store_record_query(lookups: &[StoreLookup<'_>]) -> (String, Vec<String>) {
 }
 
 
+/// Read-only connections are reusable: opening one and starting its first
+/// query is the largest per-command cost on the store-backed read path. The
+/// pool keeps a small number of idle connections per root so the fork-per-
+/// command client shape does not pay that setup on every request. Connections
+/// are immutable from the reader's point of view, so they need no invalidation
+/// beyond the root key; a committed write is visible to the next query on the
+/// same connection because no read transaction survives a command.
+const MAX_STORE_READ_CONNS_PER_ROOT: usize = 16;
+const MAX_STORE_READ_ROOTS: usize = 8;
+
+struct StoreReadPool {
+    roots: VecDeque<String>,
+    conns: HashMap<String, Vec<Connection>>,
+}
+
+static STORE_READ_POOL: OnceLock<Mutex<StoreReadPool>> = OnceLock::new();
+
+fn store_read_pool() -> &'static Mutex<StoreReadPool> {
+    STORE_READ_POOL.get_or_init(|| {
+        Mutex::new(StoreReadPool {
+            roots: VecDeque::new(),
+            conns: HashMap::new(),
+        })
+    })
+}
+
+/// One checked-out connection. Returning it to the pool happens on drop, so
+/// an error in the middle of a scan cannot leak a slot.
+struct PooledStoreConn {
+    root: String,
+    conn: Option<Connection>,
+}
+
+impl Deref for PooledStoreConn {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("checked-out store connection")
+    }
+}
+
+impl Drop for PooledStoreConn {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        let mut pool = store_read_pool().lock_ok();
+        if let Some(slot) = pool.conns.get_mut(&self.root) {
+            if slot.len() < MAX_STORE_READ_CONNS_PER_ROOT {
+                slot.push(conn);
+                return;
+            }
+        }
+        // The root was evicted while this connection was checked out; drop it.
+    }
+}
+
+fn take_store_read_conn(root: &str) -> Option<PooledStoreConn> {
+    {
+        let mut pool = store_read_pool().lock_ok();
+        if let Some(conn) = pool
+            .conns
+            .get_mut(root)
+            .and_then(|slot| slot.pop())
+        {
+            return Some(PooledStoreConn {
+                root: root.to_string(),
+                conn: Some(conn),
+            });
+        }
+        pool.roots.retain(|name| name != root);
+        pool.roots.push_back(root.to_string());
+        while pool.roots.len() > MAX_STORE_READ_ROOTS {
+            if let Some(oldest) = pool.roots.pop_front() {
+                pool.conns.remove(&oldest);
+            }
+        }
+        pool.conns.entry(root.to_string()).or_default();
+    }
+    let conn = Connection::open_with_flags(
+        metadata::db_path(root),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(Duration::from_secs(30)).ok()?;
+    Some(PooledStoreConn {
+        root: root.to_string(),
+        conn: Some(conn),
+    })
+}
+
 /// Stream head rows from the metadata store in depot order.
 ///
 /// Exact paths and `...` prefixes use the indexed lookup query directly.
@@ -25985,12 +26080,7 @@ fn for_each_store_listing_row(
     if !metadata::exists(root) {
         return None;
     }
-    let conn = rusqlite::Connection::open_with_flags(
-        metadata::db_path(root),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let _ = conn.busy_timeout(Duration::from_secs(30));
+    let conn = take_store_read_conn(root)?;
     let indexed: Option<Vec<StoreLookup<'_>>> = if patterns.is_empty() {
         Some(vec![StoreLookup::Prefix("//")])
     } else {
@@ -26138,12 +26228,7 @@ fn for_each_store_record(
     if !metadata::exists(root) {
         return None;
     }
-    let conn = rusqlite::Connection::open_with_flags(
-        metadata::db_path(root),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let _ = conn.busy_timeout(Duration::from_secs(30));
+    let conn = take_store_read_conn(root)?;
     let indexed: Option<Vec<StoreLookup<'_>>> = if patterns.is_empty() {
         Some(vec![StoreLookup::Prefix("//")])
     } else {
@@ -27389,6 +27474,68 @@ fn send_output_text(stream: &mut impl Write, text: &str) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Stream a text revision from its blob in bounded `client-OutputText` frames.
+///
+/// This is the text counterpart of [`send_output_text`] for a lazy body. It
+/// never materializes the whole file: each read fills at most one frame plus a
+/// few carry bytes. The carry keeps a multi-byte UTF-8 sequence intact across
+/// reads, and lossy handling is applied to the same byte span as the whole-body
+/// conversion, so the emitted text is identical to processing the full blob.
+fn send_output_text_from_blob(
+    stream: &mut impl Write,
+    root: &str,
+    content_id: &str,
+) -> std::io::Result<()> {
+    let Some(path) = blob_path(root, content_id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid blob id",
+        ));
+    };
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0u8; TRANSFER_CHUNK + 4];
+    let mut pending = 0usize;
+    let mut sent = false;
+    loop {
+        let read = file.read(&mut buffer[pending..])?;
+        let len = pending + read;
+        if len == 0 {
+            if !sent {
+                send_output_text(stream, "")?;
+            }
+            return Ok(());
+        }
+        let (emit, keep) = match std::str::from_utf8(&buffer[..len]) {
+            Ok(_) => (len, 0),
+            Err(error) => {
+                let valid = error.valid_up_to();
+                match error.error_len() {
+                    // A complete invalid span converts to one replacement
+                    // character, exactly as the whole-body conversion does.
+                    Some(bad) => (valid + bad, len - valid - bad),
+                    None if valid > 0 => (valid, len - valid),
+                    // An incomplete sequence at the start needs more bytes.
+                    None => (0, len),
+                }
+            }
+        };
+        if emit > 0 {
+            send_output_text(stream, &String::from_utf8_lossy(&buffer[..emit]))?;
+            sent = true;
+        }
+        pending = keep;
+        buffer.copy_within(len - keep..len, 0);
+        if read == 0 {
+            if pending > 0 {
+                send_output_text(stream, &String::from_utf8_lossy(&buffer[..pending]))?;
+            } else if !sent {
+                send_output_text(stream, "")?;
+            }
+            return Ok(());
+        }
+    }
+}
+
 /// Send a raw file-content chunk. The official client expects binary revisions
 /// through `client-OutputBinary`; routing them through `OutputText` would
 /// force a lossy UTF-8 conversion. The final empty chunk carries `commit`.
@@ -28552,20 +28699,12 @@ fn send_print_revision(
                     ("size", &revision.content_size.to_string()),
                 ],
             )?;
-        } else {
-            // Large text is rare and the text output path needs a string.
-            // Documented exception: this is the only print path that loads
-            // a lazy body into memory.
-            match read_blob(root, &revision.content_id) {
-                Ok(data) => send_output_text(stream, &String::from_utf8_lossy(&data))?,
-                Err(error) => {
-                    eprintln!(
-                        "forcecraft: cannot print blob {}: {error}",
-                        revision.content_id
-                    );
-                    send_output_text(stream, "")?;
-                }
-            }
+        } else if let Err(error) = send_output_text_from_blob(stream, root, &revision.content_id) {
+            eprintln!(
+                "forcecraft: cannot print blob {}: {error}",
+                revision.content_id
+            );
+            send_output_text(stream, "")?;
         }
     }
     if !binary {
@@ -37800,9 +37939,9 @@ mod content_cache_tests {
 
     #[test]
     fn cache_budget_bounds_many_distinct_small_bodies() {
-        // The default budget is 64 MiB; model it with 1 KiB bodies so the
-        // assertion is fast. A 64-entry budget must hold 64 KiB, not the
-        // 1,024 KiB the input would retain without eviction.
+        // Model the byte budget with 1 KiB bodies so the assertion is fast. A
+        // 64-entry budget must hold 64 KiB, not the 1,024 KiB the input would
+        // retain without eviction.
         let mut c = cache(64 * 1024, 100_000, 4096);
         for index in 0..1024 {
             let body = vec![(index % 251) as u8; 1024];
@@ -37811,6 +37950,122 @@ mod content_cache_tests {
         assert_eq!(c.bytes, 64 * 1024);
         assert_eq!(c.map.len(), 64);
         assert!(c.bytes <= c.max_bytes);
+    }
+
+    #[test]
+    fn default_budget_never_retains_a_full_size_seed_body() {
+        // A 1 MiB lazy body used to fit the per-entry cap and stay resident
+        // for the whole process. The default cap now keeps only smaller text
+        // bodies; larger ones stream from their blob on demand.
+        assert!(DEFAULT_CONTENT_CACHE_ENTRY_BYTES < 1024 * 1024);
+        let mut c = cache(
+            DEFAULT_CONTENT_CACHE_BYTES,
+            DEFAULT_CONTENT_CACHE_ENTRIES,
+            DEFAULT_CONTENT_CACHE_ENTRY_BYTES,
+        );
+        let body = vec![42u8; 1024 * 1024];
+        c.put("seed", &body);
+        assert!(c.get("seed").is_none());
+        assert_eq!(c.bytes, 0);
+        assert!(c.map.is_empty());
+    }
+
+    #[test]
+    fn default_budget_stays_bounded_across_many_lazy_bodies() {
+        let mut c = cache(
+            DEFAULT_CONTENT_CACHE_BYTES,
+            DEFAULT_CONTENT_CACHE_ENTRIES,
+            DEFAULT_CONTENT_CACHE_ENTRY_BYTES,
+        );
+        let body = vec![7u8; DEFAULT_CONTENT_CACHE_ENTRY_BYTES];
+        for index in 0..64 {
+            c.put(&format!("body{index:03}"), &body);
+        }
+        assert!(c.bytes <= DEFAULT_CONTENT_CACHE_BYTES);
+        assert!(c.map.len() * body.len() <= DEFAULT_CONTENT_CACHE_BYTES);
+    }
+}
+
+#[cfg(test)]
+mod store_read_path_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn scratch_root(tag: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "fc-store-read-{tag}-{}",
+            random_hex(6).unwrap_or_else(|_| "000000".to_string())
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn output_text_bytes(frames: &[u8]) -> Vec<u8> {
+        let mut cursor = Cursor::new(frames);
+        let mut bytes = Vec::new();
+        while let Some(frame) = decode(&mut cursor).unwrap() {
+            if frame.func() == Some("client-OutputText") {
+                if let Some(data) = frame.get(b"data") {
+                    bytes.extend_from_slice(data);
+                }
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn read_only_open_does_not_create_or_change_a_database() {
+        let root = scratch_root("read-only");
+        assert!(metadata::MetadataStore::open_read(&root).is_err());
+        assert!(!metadata::exists(&root));
+
+        let writer = metadata::MetadataStore::open(&root).unwrap();
+        drop(writer);
+        let reader = metadata::MetadataStore::open_read(&root).unwrap();
+        assert_eq!(reader.count_files().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_read_connections_are_reused_and_bounded() {
+        let root = scratch_root("pool");
+        let writer = metadata::MetadataStore::open(&root).unwrap();
+        drop(writer);
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_STORE_READ_CONNS_PER_ROOT + 4 {
+            held.push(take_store_read_conn(&root).expect("read connection"));
+        }
+        assert_eq!(store_read_pool().lock_ok().conns[&root].len(), 0);
+        drop(held);
+        {
+            let pool = store_read_pool().lock_ok();
+            let idle = pool.conns[&root].len();
+            assert!(idle <= MAX_STORE_READ_CONNS_PER_ROOT, "{idle}");
+        }
+        assert!(take_store_read_conn(&root).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn text_blob_stream_is_byte_exact_at_frame_and_codepoint_boundaries() {
+        let root = scratch_root("text-stream");
+        let mut body = b"a".repeat(TRANSFER_CHUNK - 1);
+        body.extend_from_slice("é€\n".as_bytes());
+        body.extend_from_slice(b"bad:\xff\xc3(");
+        body.extend_from_slice(&b"z".repeat(TRANSFER_CHUNK + 3));
+        body.extend_from_slice(b"\xe2\x82"); // incomplete at EOF
+        let id = write_blob(&root, &body).unwrap();
+
+        let mut frames = Vec::new();
+        send_output_text_from_blob(&mut frames, &root, &id).unwrap();
+        let expected = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(output_text_bytes(&frames), expected.as_bytes());
+
+        let mut whole = Vec::new();
+        send_output_text(&mut whole, &expected).unwrap();
+        assert_eq!(output_text_bytes(&frames), output_text_bytes(&whole));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
