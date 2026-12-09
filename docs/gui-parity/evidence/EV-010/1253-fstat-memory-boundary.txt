@@ -1,0 +1,16 @@
+Evidence boundary and scope — issue #558
+
+Lane #556 owns EV-010 1237-1246 and merges first. This lane owns 1247-1256 and
+does not renumber or rewrite any earlier record. The EV-010 README section that
+introduces this lane states the same boundary.
+
+Changed paths are limited to `Server/src/main.rs`, the follow-up bullet in
+`docs/plans/metadata-scale-plan.md`, the EV-010 README and the ten numbered
+records 1247-1256. No GUI, client, workflow, benchmark script or generated file
+was changed. No full gate, parity suite, round merge or branch deletion was run
+by this lane; those stay with the orchestrator.
+
+The measurement store is a synthetic single-host 1M-row store without per-row
+body bytes, served over loopback. It supports a memory and output-parity claim
+for metadata selection, not a claim about multi-host replication, sparse
+content retrieval or hostile concurrency.

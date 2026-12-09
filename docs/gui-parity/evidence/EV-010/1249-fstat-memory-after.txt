@@ -1,0 +1,21 @@
+Large fstat after the change — issue #558
+2026-12-09, code on issue/558-fstat-memory, server binary SHA-256
+1deaefbd3305263f671f327c296338b1ae055ce5755290ce297036d5beefabdc
+
+The seed, binaries, environment, fresh server per command, exact argv flags and
+measurement points are those of record 1248. No store contents changed between
+the two runs. All commands exited 0.
+
+| Command | ms | Output lines | Output bytes | Server VmHWM |
+|---|---:|---:|---:|---:|
+| fstat '//depot/*.bin' | 4,121 | 10,000,000 | 258,577,780 | 10.6 MiB |
+| fstat -T depotFile,headRev,fileSize,digest '//depot/*.bin' | 4,269 | 5,000,000 | 117,788,890 | 10.5 MiB |
+| fstat '*.bin' | 4,421 | 10,000,000 | 258,577,780 | 10.5 MiB |
+| fstat -Oa '//depot/*.bin' | 4,165 | 10,000,000 | 258,577,780 | 10.7 MiB |
+| fstat dir0/file0.bin | 18 | 10 | 247 | 8.6 MiB |
+| fstat -T depotFile,headRev,fileSize,digest dir0/file0.bin | 18 | 5 | 112 | 8.7 MiB |
+
+Wildcard and bare-basename VmHWM fell from 2,518.3-2,518.6 MiB to 10.5-10.7
+MiB; exact-path memory is unchanged within run-to-run noise. The server's
+deferred file map stayed empty on the cursor path. Times are single runs on one
+host; the memory bound is the claim.

@@ -1,0 +1,50 @@
+Bound fstat working memory — issue #558
+2026-12-09
+
+Delivered
+---------
+Wildcard, bare-basename and root-filespec fstat requests now use the ordered
+store record cursor instead of collecting a match set and loading the deferred
+whole file map. Exact paths and `...` prefixes keep their indexed lookup and
+collection. All selection paths share one field writer, so ordering, `-T`
+fields, `-Oa` attributes, access filtering, locks, haveRev, pending adds and
+first-opened-client selection are unchanged. The snapshot path remains only for
+a store that cannot answer before the first row.
+
+Memory at 1,000,001 rows, server VmHWM
+--------------------------------------
+| Command | Before | After |
+|---|---:|---:|
+| fstat '//depot/*.bin' | 2,518.3 MiB | 10.6 MiB |
+| fstat -T depotFile,headRev,fileSize,digest '//depot/*.bin' | 2,518.5 MiB | 10.5 MiB |
+| fstat '*.bin' | 2,518.6 MiB | 10.5 MiB |
+| fstat -Oa '//depot/*.bin' | 2,518.4 MiB | 10.7 MiB |
+| fstat dir0/file0.bin | 8.8 MiB | 8.6 MiB |
+| fstat -T depotFile,headRev,fileSize,digest dir0/file0.bin | 8.7 MiB | 8.7 MiB |
+
+Output parity
+-------------
+All six before/after output pairs were byte-identical under `cmp -s`; the
+SHA-256 digests and line counts are in record 1250. The focused test compares
+complete encoded frames between the store and snapshot paths across seven
+query shapes with exact flags (record 1251).
+
+Checks
+------
+434 server binary tests passed; 214 library tests passed; cargo check, the
+original-prose check and `git diff --check` were clean (record 1252).
+
+Residual
+--------
+- fstat still clones the client's opened, have, attribute and client-spec maps
+  for field construction. They are bounded by that client's state, not by the
+  repository match set.
+- Qualified exact and `...` fstat lookups still collect their bounded indexed
+  result list; this is the behaviour kept unchanged by this issue.
+- fstat has no result-count limit in this server; the client refuses `fstat -m`.
+  The shared cursor's early-limit parameter and `files -m` are unchanged.
+- The flag-off path intentionally keeps the whole-map snapshot.
+- The measurement used a synthetic single-host 1M-row store with no per-row
+  body bytes; times are single runs and the memory bound is the claim.
+- EV-010 1237-1246 belong to lane #556 and merge first; this lane's 1247-1256
+  do not renumber them.

@@ -1,0 +1,23 @@
+Byte-identical fstat output — issue #558
+2026-12-09, before/after binaries and flags as in records 1248 and 1249
+
+The before and after runs wrote their client output to separate files. `cmp -s`
+reported no difference for every pair, and the SHA-256 digests match:
+
+| Command | SHA-256 of output | Lines |
+|---|---|---:|
+| fstat '//depot/*.bin' | c3a13b39ddcc4d27bd6c393d442422e9e8eacadee099805b00763adb4f3e601e | 10,000,000 |
+| fstat -T depotFile,headRev,fileSize,digest '//depot/*.bin' | 1b93a95fcc190009dc0ef636b3bcc73c525d568f91ea7e48873cd6098527a166 | 5,000,000 |
+| fstat '*.bin' | c3a13b39ddcc4d27bd6c393d442422e9e8eacadee099805b00763adb4f3e601e | 10,000,000 |
+| fstat -Oa '//depot/*.bin' | c3a13b39ddcc4d27bd6c393d442422e9e8eacadee099805b00763adb4f3e601e | 10,000,000 |
+| fstat dir0/file0.bin | fe6dcd50748730cbbfbb039447e28bec5060e2b632fa682939242f4c9e221aca | 10 |
+| fstat -T depotFile,headRev,fileSize,digest dir0/file0.bin | 77c4c41624c326ee13161a7f5e37b8f454048c2ed1e0deb1f129daaebae6e060 | 5 |
+
+The same equality holds for ordered rows and field placement. The focused test
+`fstat_wildcard_and_bare_patterns_match_snapshot_frames_without_loading_the_map`
+compares the complete encoded frames of the store and snapshot paths over an
+exact path, several wildcards, a bare wildcard basename mapped through a
+client view, the root filespec, a read-denied subtree, `-T` field lists, `-Oa`,
+have revisions, attributes, locks and a pending add. It also asserts that the
+deferred map stays empty after each store-backed case. `files -m` early stop is
+covered by the existing listing test and was not changed.
