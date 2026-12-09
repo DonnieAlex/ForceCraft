@@ -207,10 +207,12 @@ bind to loopback, contain no credentials, and validate with
 
 ## 5. Content cache and transfer limits
 
-`FORCECRAFT_CONTENT_CACHE_BYTES` (default 64 MiB),
-`FORCECRAFT_CONTENT_CACHE_ENTRIES` (default 100000) and
-`FORCECRAFT_CONTENT_CACHE_ENTRY_BYTES` (default 1 MiB) bound the lazy-body read
-cache. These are cache limits, not repository limits.
+`FORCECRAFT_CONTENT_CACHE_BYTES` (default 8 MiB),
+`FORCECRAFT_CONTENT_CACHE_ENTRIES` (default 1024) and
+`FORCECRAFT_CONTENT_CACHE_ENTRY_BYTES` (default 256 KiB) bound the lazy-body
+read cache. These are cache limits, not repository limits. A body above the
+per-entry cap is read from its blob on demand; text `print` streams its body in
+bounded frames, so a 1 MiB file is not retained.
 
 Related transfer limits:
 

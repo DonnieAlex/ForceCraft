@@ -1,6 +1,6 @@
 # Server load benchmarks
 
-Status: repeatable harness + current baseline · 2026-12-08
+Status: repeatable harness + current baseline · 2026-12-09
 
 The harness is [`scripts/load-server.py`](../scripts/load-server.py). It starts
 a fresh server, creates real client workspaces, seeds content, and runs
@@ -45,7 +45,59 @@ scripts/load-server.py --profile full --out /tmp/load-p4
 scripts/load-server.py --profile full --client fcc --out /tmp/load-fcc
 ```
 
-## Current baseline (2026-12-08, commit `c42937a`)
+<a id="current-baseline-2026-12-09"></a>
+## Current baseline (2026-12-09, issue #554)
+
+These rows replace the 2026-12-08 store+lazy regression measurements. They were
+taken with the same harness, profile and flags described under Method. The
+base binary was commit `e4bf208` (server SHA-256 `82c0b1e3...`); the fixed
+binary is this issue branch (server SHA-256 `c20d0982...`). Both clients use
+SHA-256 `20586f33...`. Every value is the median of three fresh-root runs; all
+phases had zero errors. The host was shared at 10-15 one-minute load, so server
+CPU time and peak RSS are the stronger comparisons.
+
+| Measurement | Client | Path | Before | After | Evidence |
+|---|---|---|---:|---:|---|
+| 64-client full profile, server CPU | `p4` | default | 2.22 s | 2.15 s | [`1211`](gui-parity/evidence/EV-010/1211-store-perf-64-client-before.txt), [`1212`](gui-parity/evidence/EV-010/1212-store-perf-64-client-after.txt) |
+| 64-client full profile, server CPU | `p4` | store+lazy | 11.98 s | 2.50 s | [`1211`](gui-parity/evidence/EV-010/1211-store-perf-64-client-before.txt), [`1212`](gui-parity/evidence/EV-010/1212-store-perf-64-client-after.txt) |
+| 64-client full profile, server CPU | `fcc` | store+lazy | 12.80 s | 2.36 s | [`1211`](gui-parity/evidence/EV-010/1211-store-perf-64-client-before.txt), [`1212`](gui-parity/evidence/EV-010/1212-store-perf-64-client-after.txt) |
+| 64-client read throughput | `p4` | default | 5,111 reads/s | 5,062 reads/s | [`1211`](gui-parity/evidence/EV-010/1211-store-perf-64-client-before.txt), [`1212`](gui-parity/evidence/EV-010/1212-store-perf-64-client-after.txt) |
+| 64-client read throughput | `p4` | store+lazy | 3,532 reads/s | 4,741 reads/s | [`1211`](gui-parity/evidence/EV-010/1211-store-perf-64-client-before.txt), [`1212`](gui-parity/evidence/EV-010/1212-store-perf-64-client-after.txt) |
+| 64-client read p50 | `p4` | default | 22.16 ms | 22.07 ms | [`1211`](gui-parity/evidence/EV-010/1211-store-perf-64-client-before.txt), [`1212`](gui-parity/evidence/EV-010/1212-store-perf-64-client-after.txt) |
+| 64-client read p50 | `p4` | store+lazy | 32.88 ms | 24.15 ms | [`1211`](gui-parity/evidence/EV-010/1211-store-perf-64-client-before.txt), [`1212`](gui-parity/evidence/EV-010/1212-store-perf-64-client-after.txt) |
+| 64-client peak RSS | `p4` | default | 180.72 MiB | 46.84 MiB | [`1211`](gui-parity/evidence/EV-010/1211-store-perf-64-client-before.txt), [`1212`](gui-parity/evidence/EV-010/1212-store-perf-64-client-after.txt) |
+| 64-client peak RSS | `p4` | store+lazy | 172.32 MiB | 35.94 MiB | [`1211`](gui-parity/evidence/EV-010/1211-store-perf-64-client-before.txt), [`1212`](gui-parity/evidence/EV-010/1212-store-perf-64-client-after.txt) |
+| Mixed 300-session p50 / p99 | `fccload` | default | 3.56 / 41.93 ms | 3.63 / 21.71 ms | [`1213`](gui-parity/evidence/EV-010/1213-store-perf-mixed-before.txt), [`1214`](gui-parity/evidence/EV-010/1214-store-perf-mixed-after.txt) |
+| Mixed 300-session p50 / p99 | `fccload` | store+lazy | 34.98 / 77.41 ms | 30.43 / 62.47 ms | [`1213`](gui-parity/evidence/EV-010/1213-store-perf-mixed-before.txt), [`1214`](gui-parity/evidence/EV-010/1214-store-perf-mixed-after.txt) |
+
+The other 64-client rows after the fix are 5,175 reads/s, 506 submits/s and
+1,800 syncs/s at 1.92 s CPU / 47.21 MiB for `fcc` on the default path, and
+4,879 reads/s, 499 submits/s and 2,017 syncs/s at 2.36 s CPU / 38.81 MiB for
+`fcc` on store+lazy. Store+lazy read CPU is now within 1.2x of the default
+path, read p50 is 1-2 ms above it and peak RSS is below it. The 1M and 10M
+startup/listing rows, first-write rows and persistent-session rows below were
+not re-measured by this issue; the earlier values remain in the sections that
+follow.
+
+### What changed in the store read fix
+
+An exact-path store read no longer runs the write-side journal-mode pragma and
+schema batch: `MetadataStore::open_read` opens an existing database read-only
+and keeps the snapshot fallback when the store is missing. Streaming listings
+and prints check out a bounded pool of read-only connections instead of opening
+one per command. Text `print -q` streams the lazy body from its blob in bounded
+frames instead of materializing a 1 MiB string, and the default lazy-body cache
+no longer admits a 1 MiB entry. Digest metadata, ordered output, access checks
+and exact output bytes are unchanged; the profile, root cause and test record
+are in EV-010 [`1207`](gui-parity/evidence/EV-010/1207-store-perf-profile-design.txt)-[`1210`](gui-parity/evidence/EV-010/1210-store-perf-tests.txt).
+
+The mixed 300-session p50 is an accepted residual: 30.43 ms on store+lazy
+against 3.63 ms on the default path after the fix (before: 34.98 ms). Half of
+those sessions run `add`, whose write-side store open, group commit and
+persistence writer are unchanged. See
+[`1214`](gui-parity/evidence/EV-010/1214-store-perf-mixed-after.txt).
+
+## Baseline before the store read fix (2026-12-08, commit `c42937a`)
 
 These rows were re-measured after batches 1-3 with the harnesses, profiles and
 flags below. The 64-client and mixed rows are medians of three fresh-root runs;
@@ -101,7 +153,8 @@ The measured effects on this baseline:
 - The 64-client peak RSS rises from 52-60 MiB to 174-188 MiB. Bounding the
   lazy-body and metadata caches to one entry drops it to 66.4 MiB (default)
   and 70.4 MiB (store+lazy) with throughput unchanged; the delta is retained
-  1 MiB seed bodies, not a metadata map.
+  1 MiB seed bodies, not a metadata map. The 2026-12-09 section above records
+  the fix that removed this cost from both paths.
 - Filetype work has no signal in these profiles because the harnesses do not
   invoke preview, type detection or the GUI.
 
@@ -732,15 +785,16 @@ against the opened base revision and advances the have record to the new head
 - The current baseline includes the default and opt-in store+lazy paths at 64
   clients and at 300 mixed sessions. Store+lazy remains off by default and the
   small-root mixed run is not a claim about 1M-row latency.
-- Every operation forks a client process; server CPU is ~2 s on the default
-  path, so the client scheduler and process startup bound the published
-  throughput. The 2026-12-08 store+lazy rows use 12-13 s of server CPU for the
-  same work; that is recorded as a measured regression, not a harness limit.
-- The 2026-12-08 rows were taken on a shared host at 10-15 one-minute load, so
-  their wall-clock throughput is conservative relative to an idle run.
-- Peak RSS on the 2026-12-08 64-client rows is governed by the bounded
-  lazy-body and metadata caches; bounding both to one entry lowers the same
-  profile to 66-70 MiB. The cache budgets are documented in
+- Every operation forks a client process; server CPU is ~2 s on both paths
+  after the store read fix, so the client scheduler and process startup bound
+  the published throughput. The 2026-12-08 store+lazy rows used 12-13 s of
+  server CPU for the same work; that regression is measured and fixed in the
+  2026-12-09 section above.
+- Rows taken on a shared host at 10-15 one-minute load have conservative
+  wall-clock throughput; server CPU and RSS are the stronger comparisons.
+- Peak RSS on the 2026-12-08 rows was governed by whole-body text printing and
+  a 1 MiB lazy-body cache entry. Text print now streams in bounded frames and
+  the default cache entry cap is 256 KiB; the budgets are documented in
   [`observability.md`](observability.md#5-content-cache-and-transfer-limits).
 - Metrics are single-host loopback; network RTT, TLS and real disk are not
   included.

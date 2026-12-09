@@ -1,0 +1,58 @@
+Store+lazy read regression: profile design and root cause (2026-12-09)
+Issue #554. Branch issue/554-store-perf. Worktree ../fc-wt-554.
+
+Question
+  The 2026-12-08 baseline recorded a store+lazy fork-per-command read profile
+  at 12-13 s of server CPU, 167-188 MiB peak RSS and 32-33 ms read p50, against
+  roughly 2 s, 52-60 MiB and 14-22 ms on the default path. The in-process
+  persistent read path was unchanged, so the cost had to be in the store-backed
+  command handlers rather than the shared lock or the client.
+
+Method
+  Host: Linux x86_64, 32 logical CPUs, loopback, tmpfs server root. Release
+  build. Commit e4bf208 was the branch base; server SHA-256
+  82c0b1e37b5ed27113e14b5046f178f935e280dc4d45f2406f0c433c55516523, clean-room
+  client SHA-256
+  20586f330fa45c81f7e60c14c1486ff0a26a5b59f1a4174ada645d52614c037b.
+  The public profile used scripts/load-server.py --profile full with 64 clients,
+  8 users, 128 seed files of exactly 1,048,576 bytes, 2,000 reads at 128-way
+  concurrency, 64 submits and 128 syncs. Store+lazy means both
+  FORCECRAFT_METADATA_STORE=1 and FORCECRAFT_METADATA_LAZY_REVISIONS=1; default
+  leaves both unset. FORCECRAFT_GROUP_COMMIT_MS stayed at its 2 ms default.
+
+  The five read commands in the rotation were profiled separately. A temporary
+  copy of the harness under /tmp ran 2,000 instances of one command with the
+  same seed and client count and skipped the submit and sync phases:
+    FC554_READ=<files|fstat|print|changes|filelog> \
+      FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+      python3 <profiling copy of load-server.py> --profile full \
+        --server <base server> --out <report>
+  A `files -m 1` variant used the same profile with only one emitted row. The
+  copy was diagnostic only and is not part of the change.
+
+  Temporary process counters in the base build measured metadata store opens,
+  the WAL pragma, the schema batch, cache hits and per-phase wall time. They
+  only added atomic increments and were removed before the fix; record 1208
+  holds the numbers. No source from the profile build is committed.
+
+Finding
+  The extra CPU is in four store-backed handlers, not in one shared helper:
+  files listings, fstat, print and filelog. `changes` stayed near 0.7 s in both
+  modes. A `files -m 1` listing cost as much CPU as an unbounded one, which
+  pointed at per-command connection and query setup rather than the number of
+  emitted rows. Each exact-path read opened a metadata store with the write
+  side's journal-mode pragma and idempotent schema batch, and every streaming
+  scan opened a fresh read-only connection and started a fresh query.
+
+  The RSS spike is a separate body-retention effect. A seed file is submitted
+  as a text type, so `print -q` loaded its whole 1 MiB lazy body into a String
+  before emitting output frames. The lazy-body cache also allowed a 1 MiB entry,
+  so repeated reads retained that body. Bounding both the body and metadata
+  caches to one entry had already been shown in EV-010 1122-1123 to cut peak RSS
+  by about 100 MiB without changing CPU; the body was retained, not a file map.
+
+Decision
+  Remove write-side setup from read-only store opens, reuse a bounded set of
+  read-only connections across commands, stream text bodies in bounded frames,
+  and lower the default body-cache entry cap so a 1 MiB body is not retained.
+  Digest metadata and exact output bytes stay unchanged.

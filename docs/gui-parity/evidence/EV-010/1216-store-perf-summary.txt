@@ -1,0 +1,38 @@
+Store+lazy read regression: outcome (2026-12-09)
+Issue #554. Evidence 1207-1215 holds the profile, design, tests, before/after
+profiles and checks.
+
+Delivered
+  Read-only store opens no longer run the write-side journal-mode pragma and
+  schema batch. Streaming listings and prints reuse a bounded set of read-only
+  connections. Text print streams lazy bodies in bounded frames, and the
+  default cache no longer admits a 1 MiB body. Digest metadata, ordering,
+  access checks, exact bytes and the snapshot fallback are unchanged.
+
+Measured
+  64-client full profile, `p4`, store+lazy:
+    11.98 -> 2.50 s server CPU, 32.88 -> 24.15 ms read p50,
+    172.32 -> 35.94 MiB peak RSS, 3,532 -> 4,741 reads/s.
+  64-client full profile, `fcc`, store+lazy:
+    12.80 -> 2.36 s server CPU, 32.05 -> 23.33 ms read p50,
+    167.77 -> 38.81 MiB peak RSS, 3,589 -> 4,879 reads/s.
+  Default path: CPU and read p50 unchanged, peak RSS 176-181 -> 43-48 MiB
+  because text print no longer materializes a 1 MiB string.
+  Handler profile, 2,000 single-command reads on the base build (store CPU):
+    files 10.05 s, fstat 14.07 s, print 22.92 s, filelog 14.29 s,
+    changes 0.71 s, and a `files -m 1` control at 10.67 s.
+  On the fixed build the same commands cost 2.24 s, 2.99 s, 3.55 s, 2.85 s,
+  0.73 s and 1.06 s respectively.
+  Mixed 300-session profile, store+lazy p50/p99:
+    34.98/77.41 -> 30.43/62.47 ms. Default 3.56/41.93 -> 3.63/21.71 ms.
+  All 24 full-profile runs and all 12 mixed runs had zero errors.
+
+Residual, explicitly accepted
+  The mixed store+lazy p50 of 30.43 ms is still above the default 3.63 ms.
+  Half of those sessions run `add`; its write-side store open, group commit and
+  persistence writer were not changed, and a diagnostic that only changed the
+  write prime to a read-only connection made the mixed p50 worse. Write p50 on
+  the 64-client store+lazy rows also remains above default. Store+lazy is still
+  an opt-in path. The 1M and 10M startup/listing rows were not re-measured.
+  Every reported figure comes from the exact flags and binaries in records
+  1207-1215; no unmeasured claim is made for TLS, multi-host or larger stores.

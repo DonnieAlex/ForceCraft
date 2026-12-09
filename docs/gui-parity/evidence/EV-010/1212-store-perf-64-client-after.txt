@@ -1,0 +1,55 @@
+64-client full profile after the store read fix (2026-12-09)
+Issue #554. Fixed server SHA-256
+c20d0982f0604b5c476250775bee5f44816b59ad6c9c711ee6e0e376f9f40cbc.
+Clean-room client SHA-256
+20586f330fa45c81f7e60c14c1486ff0a26a5b59f1a4174ada645d52614c037b.
+
+Method
+  Identical to record 1211: scripts/load-server.py --profile full --server
+  <fixed server> --client <client>, 64 clients, 8 users, 128 x 1 MiB seed,
+  2,000 reads at 128-way concurrency, 64 submits, 128 syncs. Values below are
+  the median of three fresh-root runs per row.
+
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    scripts/load-server.py --profile full --server <fixed server>
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    scripts/load-server.py --profile full --server <fixed server> --client <fcc>
+
+Results
+  Path      Client  Reads/s  Submits/s  Syncs/s  Read p50/p99 ms  Submit p50 ms  Sync p50 ms  Peak RSS  Server CPU
+  default   p4       5,062      496      1,690      22.07/60.16       92.07        27.58       46.84 MiB   2.15 s
+  default   fcc      5,175      506      1,800      21.75/72.57       82.35        26.04       47.21 MiB   1.92 s
+  store+lazy p4      4,741      499      1,873      24.15/65.07      107.52        23.65       35.94 MiB   2.50 s
+  store+lazy fcc     4,879      499      2,017      23.33/73.91      104.29        20.27       38.81 MiB   2.36 s
+
+Individual runs (reads/s, submit/s, sync/s, read p50 ms, RSS MiB, CPU s)
+  default p4   5195.6/503.8/1752.3/22.07/46.90/2.15
+               5062.3/496.3/1690.3/22.57/46.84/2.06
+               4944.1/460.6/1629.8/22.01/46.82/2.50
+  default fcc  5008.9/523.2/1799.8/21.63/47.35/1.93
+               5342.6/505.8/1792.8/21.83/43.20/1.90
+               5175.2/500.4/1810.3/21.75/47.21/1.92
+  store p4     4692.5/527.0/1872.7/24.19/35.67/2.50
+               4740.9/486.4/1843.6/23.88/35.94/2.50
+               4746.6/499.4/2058.6/24.15/37.08/2.56
+  store fcc    4880.8/493.3/2017.1/23.43/39.73/2.36
+               4879.3/499.2/2071.3/23.33/35.34/2.60
+               4715.9/569.1/2017.1/23.22/38.81/2.33
+
+Change against record 1211 (store+lazy)
+  p4   server CPU 11.98 s -> 2.50 s (1.17x the default 2.15 s);
+       read p50 32.88 -> 24.15 ms (default 22.07 ms);
+       peak RSS 172.32 -> 35.94 MiB; reads/s 3,532 -> 4,741.
+  fcc  server CPU 12.80 s -> 2.36 s (1.23x the default 1.92 s);
+       read p50 32.05 -> 23.33 ms (default 21.75 ms);
+       peak RSS 167.77 -> 38.81 MiB; reads/s 3,589 -> 4,879.
+
+The default path kept its CPU and read latency and dropped from 176-181 MiB to
+43-48 MiB because text print no longer materializes a 1 MiB body. All 12 runs
+had zero errors in every phase and no panic or fatal line in the server log.
+Submit p50 on the store+lazy path is higher than on the default path; the fix
+does not change write-side store setup.
+
+Limits
+  Forked CLI operations on one loopback host, shared at 10-15 one-minute load.
+  Absolute throughput includes client process startup and host contention.
