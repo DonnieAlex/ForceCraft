@@ -53,6 +53,17 @@ pub fn window_seconds_from_env() -> u64 {
         .unwrap_or(DEFAULT_WINDOW_SECONDS)
 }
 
+/// Digest of the exact signed payload bytes.
+///
+/// A receiver stores this alongside the accepted timestamp so it can tell an
+/// idempotent re-send of the same body from a different snapshot presented
+/// with an equal timestamp. Hashing the bytes as signed avoids any dependence
+/// on JSON field order or re-serialization.
+pub fn payload_digest(payload: &str) -> String {
+    let digest = Sha256::digest(payload.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Build the exact bytes covered by the MAC.
 ///
 /// The timestamp is rendered as plain decimal ASCII followed by one colon
@@ -412,6 +423,15 @@ mod tests {
     #[test]
     fn signed_input_is_decimal_timestamp_colon_payload() {
         assert_eq!(signed_input(1700000000, "{\"a\":1}"), b"1700000000:{\"a\":1}");
+    }
+
+    #[test]
+    fn payload_digest_binds_the_exact_signed_bytes() {
+        let first = payload_digest("{\"next_change\":7}");
+        assert_eq!(first.len(), 64);
+        assert_eq!(first, payload_digest("{\"next_change\":7}"));
+        assert_ne!(first, payload_digest("{\"next_change\":8}"));
+        assert_ne!(first, payload_digest("{\"next_change\":7} "));
     }
 
     #[test]

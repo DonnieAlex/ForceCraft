@@ -1,0 +1,15 @@
+# Stamp and state commit in one transaction (issue #559)
+
+`metadata::save_with_replication_stamp` writes the `replication-stamp` meta row
+in the same SQLite transaction as the state row and every normalized entity
+row. The row holds the accepted timestamp and the payload digest.
+
+`install_replicated_state` holds the state write lock across the save. If the
+save fails, it reloads the durable state and restores the in-memory map before
+returning the error to the peer. The operator-facing `<root>/replication.stamp`
+mirror is written only after the transaction commits and is never read in
+preference to the database row.
+
+Consequence: a stop or save failure at the commit boundary cannot leave a newer
+state paired with an older accepted replay guard, and cannot serve the new
+snapshot in memory after the peer was told the push failed.

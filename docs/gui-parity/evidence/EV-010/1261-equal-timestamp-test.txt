@@ -1,0 +1,13 @@
+# Equal-timestamp replacement in isolation (issue #559)
+
+`an_equal_timestamp_with_a_different_payload_is_rejected` applies a first
+snapshot at a known timestamp, then presents a second, different snapshot with
+the same timestamp and a valid signature.
+
+The receiver reports that the replay was refused, keeps the first state in
+both the live map and a fresh metadata load, and keeps the identical durable
+stamp row. A following apply of the same second snapshot at a strictly newer
+timestamp succeeds, which shows the rejection did not poison the receiver.
+
+The check is inside the configured clock window, so only the replay rule can
+tell the two frames apart.
