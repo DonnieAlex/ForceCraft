@@ -1,0 +1,20 @@
+# Packaged desktop registration install
+
+## ./install-gui-desktop-linux.sh --desktop-dir /tmp/opencode/ev557/applications
+install-gui-desktop-linux: binary=/tmp/opencode/ev557/unpacked/forcecraft-gui
+install-gui-desktop-linux: desktop=/tmp/opencode/ev557/applications/forcecraft-gui.desktop
+install-gui-desktop-linux: mime=text/plain; default=0
+install-gui-desktop-linux: installed /tmp/opencode/ev557/applications/forcecraft-gui.desktop
+
+## /tmp/opencode/ev557/applications/forcecraft-gui.desktop
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ForceCraft
+GenericName=Version control client
+Comment=Open a local file in the ForceCraft desktop client
+Exec="/tmp/opencode/ev557/unpacked/forcecraft-gui" %f
+Terminal=false
+Categories=Development;
+MimeType=text/plain;
+StartupNotify=true

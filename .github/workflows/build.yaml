@@ -83,6 +83,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Validate Linux installer syntax
         run: bash -n scripts/install-server-linux.sh
+      - name: Check desktop registration scripts
+        run: |
+          bash -n scripts/install-gui-desktop-linux.sh
+          bash -n scripts/tests/test-install-gui-desktop.sh
+          bash -n scripts/tests/test-release-tarball-desktop.sh
+          scripts/tests/test-install-gui-desktop.sh
+          scripts/tests/test-release-tarball-desktop.sh
       - name: Check original helper prose
         run: scripts/check-original-prose.sh
       - name: Check evidence index
@@ -136,8 +143,9 @@ jobs:
   # One portable tarball plus the matching AGPL source drop.
   #
   # The tarball carries the server, proxy, broker, fcc, the desktop client, the
-  # SBOM and the complete notice set, including the generated third-party
-  # licence texts. The source archive is the git tree at the released commit,
+  # SBOM, the complete notice set and the opt-in desktop registration script.
+  # Unpacking does not register an association; running the helper is a separate
+  # per-user step. The source archive is the git tree at the released commit,
   # rooted in forcecraft-<version>/, so the Corresponding Source travels with
   # every release.
   #
@@ -204,7 +212,7 @@ jobs:
             dist/fcc dist/forcecraft-gui
       - name: Package the single tarball
         run: |
-          cp scripts/install-server-linux.sh dist/
+          cp scripts/install-server-linux.sh scripts/install-gui-desktop-linux.sh dist/
           cp Server/INSTALLATION_INSTRUCTIONS.md dist/
           cp forcecraft-sbom.cdx.json dist/
           cp NOTICE LICENSE ASSETS.md THIRD-PARTY-NOTICES.md dist/
@@ -212,7 +220,8 @@ jobs:
           cp THIRD-PARTY-LICENSES.txt dist/
           tar -czf forcecraft-linux-x86_64.tar.gz -C dist \
             forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui \
-            install-server-linux.sh INSTALLATION_INSTRUCTIONS.md \
+            install-server-linux.sh install-gui-desktop-linux.sh \
+            INSTALLATION_INSTRUCTIONS.md \
             forcecraft-sbom.cdx.json \
             NOTICE LICENSE ASSETS.md THIRD-PARTY.md THIRD-PARTY-NOTICES.md \
             THIRD-PARTY-LICENSES.txt
@@ -338,6 +347,12 @@ jobs:
             `THIRD-PARTY-LICENSES.txt`). `THIRD-PARTY-LICENSES.txt` is also
             published beside the tarball: it indexes every locked dependency
             and reproduces the licence texts.
+
+            The archive also contains `install-gui-desktop-linux.sh`. Desktop
+            registration is opt-in: run that script from the unpacked directory
+            to add a per-user handler for `text/plain`. It does not change an
+            existing default; `./install-gui-desktop-linux.sh --uninstall`
+            removes the entry. See `docs/os-integration.md`.
 
             `forcecraft-sbom.cdx.json` is the CycloneDX 1.5 SBOM generated from
             the locked Cargo graph.

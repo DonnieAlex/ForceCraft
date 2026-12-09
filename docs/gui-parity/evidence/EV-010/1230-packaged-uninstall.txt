@@ -1,0 +1,8 @@
+# Packaged desktop registration uninstall
+
+## ./install-gui-desktop-linux.sh --uninstall --desktop-dir /tmp/opencode/ev557/applications
+install-gui-desktop-linux: removed /tmp/opencode/ev557/applications/forcecraft-gui.desktop
+install-gui-desktop-linux: defaults were not changed
+
+entry present after uninstall:
+no

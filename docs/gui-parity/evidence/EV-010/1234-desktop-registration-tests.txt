@@ -1,0 +1,41 @@
+# Desktop registration tests
+
+## bash -n scripts/install-gui-desktop-linux.sh
+ok
+
+## scripts/tests/test-install-gui-desktop.sh
+ok - dry run writes no desktop entry
+ok - dry run quotes the binary
+ok - dry run lists both MIME types
+ok - dry run shows the default action
+ok - install writes the desktop entry
+ok - entry passes one file
+ok - entry advertises text/plain
+ok - entry is an application
+ok - entry has no terminal
+ok - invalid MIME is refused
+ok - invalid MIME names the value
+ok - a missing binary is refused
+ok - uninstall removes the desktop entry
+ok - uninstall names the removed path
+ok - uninstall leaves defaults alone
+ok - headless install writes the entry
+ok - an existing default is kept
+ok - no default was overwritten
+ok - plain install needs no display
+ok - plain install does not call xdg-mime default
+
+20 passed, 0 failed
+
+## scripts/tests/test-release-tarball-desktop.sh
+ok - tarball gate passes with the script
+ok - tarball gate counts the new entry
+ok - packaged script defaults to text/plain
+ok - packaged script supports uninstall
+ok - a tarball without the registration script is refused
+ok - checker names the missing script
+ok - unpacked install needs no --bin
+ok - entry runs the shipped binary with one file
+ok - unpacked uninstall removes the entry
+
+9 passed, 0 failed

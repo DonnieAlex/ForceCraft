@@ -1,0 +1,25 @@
+# Release tarball contents
+
+## tar -tzf forcecraft-test.tar.gz
+forcecraft
+forcecraft-proxy
+forcecraft-broker
+fcc
+forcecraft-gui
+install-server-linux.sh
+install-gui-desktop-linux.sh
+INSTALLATION_INSTRUCTIONS.md
+forcecraft-sbom.cdx.json
+NOTICE
+LICENSE
+ASSETS.md
+THIRD-PARTY.md
+THIRD-PARTY-NOTICES.md
+THIRD-PARTY-LICENSES.txt
+
+## scripts/check-release-tarball.sh forcecraft-test.tar.gz
+check-release-tarball: ok (/tmp/opencode/ev557/forcecraft-test.tar.gz, 15 entries, notices present)
+
+## required script markers
+129:check_content install-gui-desktop-linux.sh 'MIME_LIST=text/plain'
+130:check_content install-gui-desktop-linux.sh '--uninstall'

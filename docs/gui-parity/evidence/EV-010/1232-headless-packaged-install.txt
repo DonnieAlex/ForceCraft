@@ -1,0 +1,14 @@
+# Headless packaged install
+
+## env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_CURRENT_DESKTOP PATH=<stub> ./install-gui-desktop-linux.sh --desktop-dir /tmp/opencode/ev557/headless
+install-gui-desktop-linux: binary=/tmp/opencode/ev557/unpacked/forcecraft-gui
+install-gui-desktop-linux: desktop=/tmp/opencode/ev557/headless/forcecraft-gui.desktop
+install-gui-desktop-linux: mime=text/plain; default=0
+install-gui-desktop-linux: installed /tmp/opencode/ev557/headless/forcecraft-gui.desktop
+
+## xdg-mime default calls
+none
+
+## /tmp/opencode/ev557/headless/forcecraft-gui.desktop
+Exec="/tmp/opencode/ev557/unpacked/forcecraft-gui" %f
+MimeType=text/plain;

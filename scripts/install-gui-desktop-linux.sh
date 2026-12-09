@@ -7,13 +7,17 @@
 # per-user desktop path. It writes one .desktop entry with a `MimeType` line and
 # a `%f` field code so a desktop launcher passes the chosen file to the client.
 #
-# It does not copy the binary, change the default handler unless --default is
-# given, and never runs as root. Linux x86_64 is the supported target; the
-# Windows and macOS paths are not covered by this script.
+# It does not copy the binary, never runs as root, and changes no default
+# handler unless --default is given and no other handler owns the type. When the
+# script sits beside forcecraft-gui in an unpacked release tarball, that shipped
+# binary is the one it registers; this is the opt-in post-install step for the
+# package. Linux x86_64 is the supported target; the Windows and macOS paths are
+# not covered by this script.
 #
 # Usage: scripts/install-gui-desktop-linux.sh [options]
 #
-# Run it as the same user who will use the desktop session.
+# Run it as the same user who will use the desktop session. No display or
+# desktop session manager is required for the registration itself.
 
 set -euo pipefail
 
@@ -34,22 +38,27 @@ usage() {
 Usage: scripts/install-gui-desktop-linux.sh [options]
 
 Install a per-user .desktop entry that opens local files in forcecraft-gui.
-The entry advertises a handler; it becomes the default only with --default.
+The entry advertises a handler. It becomes the default only with --default,
+and then only for types that have no other default.
 
 Options:
   --bin PATH         forcecraft-gui binary
-                     (default: first of PATH, target/release, target/debug)
+                     (default: beside this script, then PATH, then
+                      target/release, target/debug)
   --desktop-dir DIR  application directory
                      (default: $XDG_DATA_HOME/applications or
                       $HOME/.local/share/applications)
   --mime LIST        semicolon-separated MIME types (default: text/plain)
-  --default          also set the entry as the default handler for those types
+  --default          also set the entry as default where no other handler owns
+                     the type; existing defaults are never replaced
   --uninstall        remove the entry written by this script
   --dry-run          print every action without writing or changing defaults
   -h, --help         show this help
 
 Examples:
-  scripts/install-gui-desktop-linux.sh --dry-run
+  # After unpacking the release tarball, from its directory:
+  ./install-gui-desktop-linux.sh
+  ./install-gui-desktop-linux.sh --dry-run
   scripts/install-gui-desktop-linux.sh --bin /usr/local/bin/forcecraft-gui
   scripts/install-gui-desktop-linux.sh --bin ./target/debug/forcecraft-gui \
       --mime "text/plain;text/x-rust;"
@@ -131,18 +140,24 @@ if ((UNINSTALL)); then
     if ((MAKE_DEFAULT)); then
         echo "install-gui-desktop-linux: --default is ignored with --uninstall" >&2
     fi
+    echo "install-gui-desktop-linux: defaults were not changed"
     exit 0
 fi
 
 if [[ -z $BIN ]]; then
-    if command -v "$APP_NAME" >/dev/null 2>&1; then
+    # The release tarball stages this script beside the binary it ships. Use
+    # that copy first so the packaged path registers the unpacked executable,
+    # not an unrelated build found on PATH.
+    if [[ -x $SCRIPT_DIR/$APP_NAME ]]; then
+        BIN=$SCRIPT_DIR/$APP_NAME
+    elif command -v "$APP_NAME" >/dev/null 2>&1; then
         BIN=$(command -v "$APP_NAME")
     elif [[ -x $REPO_ROOT/target/release/$APP_NAME ]]; then
         BIN=$REPO_ROOT/target/release/$APP_NAME
     elif [[ -x $REPO_ROOT/target/debug/$APP_NAME ]]; then
         BIN=$REPO_ROOT/target/debug/$APP_NAME
     else
-        die "forcecraft-gui not found in PATH or target/; pass --bin"
+        die "forcecraft-gui not found beside this script, in PATH or target/; pass --bin"
     fi
 fi
 [[ -x $BIN ]] || die "not an executable: $BIN"
@@ -175,7 +190,8 @@ if ((DRY_RUN)); then
         IFS=';' read -r -a types <<<"$MIME_LIST"
         for type in "${types[@]}"; do
             [[ -n $type ]] || continue
-            echo "+ xdg-mime default $APP_NAME.desktop $type"
+            echo "+ xdg-mime query default $type"
+            echo "+ xdg-mime default $APP_NAME.desktop $type  (only when unset or already ours)"
         done
     fi
     command -v update-desktop-database >/dev/null 2>&1 \
@@ -198,6 +214,16 @@ if ((MAKE_DEFAULT)); then
     IFS=';' read -r -a types <<<"$MIME_LIST"
     for type in "${types[@]}"; do
         [[ -n $type ]] || continue
+        # Read the current default first. An unreadable value is treated as
+        # "owned by someone else": fail closed instead of replacing it.
+        if ! current=$(xdg-mime query default "$type" 2>/dev/null); then
+            echo "install-gui-desktop-linux: left default for $type unchanged (query failed)" >&2
+            continue
+        fi
+        if [[ -n $current && $current != "$APP_NAME.desktop" ]]; then
+            echo "install-gui-desktop-linux: kept existing default for $type: $current"
+            continue
+        fi
         xdg-mime default "$APP_NAME.desktop" "$type"
     done
 fi

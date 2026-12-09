@@ -96,6 +96,42 @@ fi
     || not_ok "uninstall left the desktop entry"
 expect_contains "uninstall names the removed path" "$SANDBOX/uninstall.txt" \
     "removed $ENTRY"
+expect_contains "uninstall leaves defaults alone" "$SANDBOX/uninstall.txt" \
+    "defaults were not changed"
+
+# A stub xdg-mime reports another owner. --default must not replace it, and
+# neither a headless install nor uninstall may call it to set a default.
+cat >"$SANDBOX/bin/xdg-mime" <<'EOF'
+#!/usr/bin/env bash
+case ${1:-} in
+    query) printf '%s\n' other-editor.desktop ;;
+    default) printf '%s\n' "$*" >> "$XDG_DEFAULT_LOG" ;;
+esac
+EOF
+chmod +x "$SANDBOX/bin/xdg-mime"
+export XDG_DEFAULT_LOG=$SANDBOX/xdg-default-calls
+
+DEFAULT_DIR=$SANDBOX/default-applications
+env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_CURRENT_DESKTOP \
+    PATH="$SANDBOX/bin:$PATH" \
+    "$HELPER" --bin "$BIN" --desktop-dir "$DEFAULT_DIR" --default \
+    >"$SANDBOX/default.txt"
+expect_contains "headless install writes the entry" "$SANDBOX/default.txt" \
+    "installed $DEFAULT_DIR/forcecraft-gui.desktop"
+expect_contains "an existing default is kept" "$SANDBOX/default.txt" \
+    "kept existing default for text/plain: other-editor.desktop"
+[[ ! -e $XDG_DEFAULT_LOG ]] && ok "no default was overwritten" \
+    || not_ok "a default was overwritten"
+
+HEADLESS_DIR=$SANDBOX/headless-applications
+env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_CURRENT_DESKTOP \
+    PATH="$SANDBOX/bin:$PATH" \
+    "$HELPER" --bin "$BIN" --desktop-dir "$HEADLESS_DIR" \
+    >"$SANDBOX/headless.txt"
+expect_contains "plain install needs no display" "$SANDBOX/headless.txt" \
+    "installed $HEADLESS_DIR/forcecraft-gui.desktop"
+[[ ! -e $XDG_DEFAULT_LOG ]] && ok "plain install does not call xdg-mime default" \
+    || not_ok "plain install called xdg-mime default"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))

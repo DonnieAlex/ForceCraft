@@ -5,10 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-09): 1226 numbered records, contiguous 1-1226, and every
+Index status (2026-12-09): 1236 numbered records, contiguous 1-1236, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
 1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478),
-1169-1178 (#549) and 1207-1216 (#554) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
+1169-1178 (#549), 1207-1216 (#554), 1217-1226 (#555) and 1227-1236 (#557) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -3463,3 +3463,26 @@ Residual: the live-frame claim for the new columns is not made here; the
 protocol and unit tests cover the reply, parsing, layout and unavailable
 values. The evidence index is contiguous once the earlier lane's 1207-1216
 records are merged.
+## Packaged desktop association from the release tarball (issue #557)
+
+The registration helper now ships in the binary tarball as an opt-in post-install
+step. This lane adds 1227-1236.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1227-packaged-registration-design.txt`](1227-packaged-registration-design.txt) | #557 | Workflow staging, checker requirement, documented opt-in step and the default MIME type. |
+| [`1228-packaged-dry-run.txt`](1228-packaged-dry-run.txt) | #557 | Dry run from the unpacked artifact names the shipped binary and writes no entry. |
+| [`1229-packaged-install.txt`](1229-packaged-install.txt) | #557 | Install with no `--bin` registers the shipped binary for `text/plain`. |
+| [`1230-packaged-uninstall.txt`](1230-packaged-uninstall.txt) | #557 | Uninstall removes the entry and leaves defaults unchanged. |
+| [`1231-existing-default-preserved.txt`](1231-existing-default-preserved.txt) | #557 | `--default` keeps another handler's default and makes no `xdg-mime default` call. |
+| [`1232-headless-packaged-install.txt`](1232-headless-packaged-install.txt) | #557 | Install succeeds with no display and no default change. |
+| [`1233-release-tarball-contents.txt`](1233-release-tarball-contents.txt) | #557 | Tarball layout and checker result with the registration script. |
+| [`1234-desktop-registration-tests.txt`](1234-desktop-registration-tests.txt) | #557 | Script behavior and packaged-path shell tests. |
+| [`1235-release-clean-room-check.txt`](1235-release-clean-room-check.txt) | #557 | Prose, syntax, tarball, whitespace and evidence-index results. |
+| [`1236-packaging-summary.txt`](1236-packaging-summary.txt) | #557 | Delivered step, verification and honest residual list. |
+
+Residual: registration is a user-run step, not an unpack hook; no prebuilt
+`.desktop` file or icon is shipped. Only `text/plain` is advertised by default
+because the client accepts local paths rather than parsing type-specific
+content. The evidence-index check still reports the reserved 1207-1226 gap until
+the earlier lanes merge.

@@ -3,10 +3,10 @@
 # Inspect a ForceCraft release tarball for the files the release checklist
 # requires. This is a packaging gate, not a build: it reads the archive only.
 #
-# The checks cover the shipped binaries, the installer material, the SBOM and
-# the notice set (NOTICE, LICENSE, ASSETS.md, the third-party index, the
-# MPL/font notices and the generated full licence texts). It also rejects
-# obviously unsafe or non-release entries.
+# The checks cover the shipped binaries, the installer and desktop registration
+# material, the SBOM and the notice set (NOTICE, LICENSE, ASSETS.md, the
+# third-party index, the MPL/font notices and the generated full licence
+# texts). It also rejects obviously unsafe or non-release entries.
 #
 # Usage: scripts/check-release-tarball.sh [ARCHIVE]
 #        Default ARCHIVE: forcecraft-linux-x86_64.tar.gz
@@ -70,7 +70,9 @@ has_entry() {
 
 problems=()
 
-# Binaries, installer material and build metadata promised by the package.
+# Binaries, installer and desktop registration material, and build metadata
+# promised by the package. The desktop helper is opt-in: it ships with the
+# tarball but no association is written just by unpacking the archive.
 required=(
     forcecraft
     forcecraft-proxy
@@ -78,6 +80,7 @@ required=(
     fcc
     forcecraft-gui
     install-server-linux.sh
+    install-gui-desktop-linux.sh
     INSTALLATION_INSTRUCTIONS.md
     forcecraft-sbom.cdx.json
 )
@@ -122,6 +125,9 @@ check_content() {
     fi
 }
 
+check_content install-gui-desktop-linux.sh 'Register the ForceCraft desktop client'
+check_content install-gui-desktop-linux.sh 'MIME_LIST=text/plain'
+check_content install-gui-desktop-linux.sh '--uninstall'
 check_content NOTICE 'ForceCraft'
 check_content LICENSE 'licen[cs]e'
 check_content ASSETS.md 'Asset provenance'
