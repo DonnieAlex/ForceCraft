@@ -405,7 +405,21 @@ Verified against the reference server on 2026-12-08 (EV-010 869–878):
   by case from an existing one is refused on add, move, branch, label, depot
   and stream save instead of merging or shadowing the stored entry. A
   case-only rename of the same path is the one allowed exception. Typemap rows
-  whose patterns differ only by case are also refused on save.
+  whose patterns differ only by case are also refused on save. Job, repo and
+  server specifications follow the same refusal rule.
+- Every start with the mode enabled prints an inventory of case-only variants
+  already present in depot paths, typemap patterns and specification names. A
+  command that names one of those groups without spelling a listed name
+  exactly is refused; the server does not choose a variant on the caller's
+  behalf. The inventory is also emitted when the mode was persisted by an
+  earlier start. Exact stored spellings keep their usual behavior.
+- Deliberate exact-name exceptions remain in the authentication and
+  protection namespaces: user and group identities, provisioned-account
+  markers, passwords, tickets, MFA records and client-certificate mappings.
+  They name credentials or admission rules rather than depot content or a
+  specification, so the case rule does not fold them. Typemap patterns appear
+  in the enable-time inventory but are not command operands, so they are not
+  part of the per-command refusal.
 - The GUI "test a path" mirror still applies the exact-case rule; it does not
   read the server mode yet, so a case-insensitive fixture is checked through
   the server. The remaining divergence is therefore the GUI mirror, not the
@@ -572,10 +586,11 @@ remains opt-in; the default path keeps the whole-map snapshot.
 
 ## 9. Open questions
 
-- Case-insensitive server mode (`-C1`) is implemented and persisted; the
-  remaining gap is the GUI "test a path" mirror, which still uses the
-  exact-case rule because it does not read the server mode (§6.5, EV-010
-  1139–1148).
+- Case-insensitive server mode (`-C1`) is implemented and persisted, including
+  the enable-time collision inventory and the refusal to guess among stored
+  variants; the remaining gap is the GUI "test a path" mirror, which still
+  uses the exact-case rule because it does not read the server mode (§6.5,
+  EV-010 1139–1148, 1267–1276).
 - Lock semantics for `move`/`integrate` when source and target have different
   types.
 - Whether multi-server deployments need lock leases or commit-server forwarding

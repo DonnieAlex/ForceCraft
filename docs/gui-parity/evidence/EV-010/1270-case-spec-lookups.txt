@@ -1,0 +1,28 @@
+Case-insensitive mode: specification lookup fixtures (issue #560)
+
+Fixture mode: insensitive, stored spellings `wsa`, `Rel-One`,
+`//Streams/main` and `Job-One`.
+
+unload / reload
+
+  fcc unload -c WSA        -> client wsa unloaded; archived under wsa
+  fcc unload -l REL-ONE    -> label Rel-One unloaded; archived under Rel-One
+  fcc unload -s //STREAMS/MAIN -> stream //Streams/main unloaded
+  fcc reload -c wSa        -> client wsa restored from the archive
+  fcc reload -l rel-one    -> label Rel-One restored
+  fcc reload -s //streams/MAIN -> stream //Streams/main restored
+
+No duplicate active or archived entry was created and the stored spelling was
+kept in both maps.
+
+client, stream and job
+
+  fcc client -o WSA        -> returned the spec with `Client:\twsa`
+  fcc streamlog //proj/MAIN -> returned depotFile `//Proj/main`
+  fcc istat //PROJ/main    -> stream found, no unknown-stream refusal
+  job save Job-One         -> `Job Job-One saved.`
+  fcc job -o JOB-ONE       -> returned the spec with `Job:\tJob-One`
+  job save job-one         -> refused: differs only by case
+  fcc job -d job-ONE       -> `Job Job-One deleted.`
+
+The job spec was removed and no case-only duplicate was written.

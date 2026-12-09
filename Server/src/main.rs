@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -624,10 +624,11 @@ fn load_deferred_files(state: &Arc<RwLock<State>>, root: &str, depots: &[String]
         return true;
     }
     for depot in depots {
-        if st.files.contains_key(depot) || st.files.removed_keys().contains(depot) {
+        let depot = stored_key(&st.files, depot).unwrap_or_else(|| depot.clone());
+        if st.files.contains_key(&depot) || st.files.removed_keys().contains(&depot) {
             continue;
         }
-        match store.file(depot) {
+        match store.file(&depot) {
             Ok(Some(record)) => {
                 st.files.insert_untracked(depot.clone(), record);
             }
@@ -731,19 +732,27 @@ fn records_for_paths(
     depots: &[String],
     use_store: bool,
 ) -> HashMap<String, FileRecord> {
+    let resolved: Vec<String> = {
+        let st = state.read_ok();
+        depots
+            .iter()
+            .map(|depot| stored_key(&st.files, depot).unwrap_or_else(|| depot.clone()))
+            .collect()
+    };
     if use_store {
-        if let Some(files) = store_exact_files(root, depots) {
+        if let Some(files) = store_exact_files(root, &resolved) {
             return files;
         }
     }
     ensure_snapshot_files(state, root);
     let st = state.read_ok();
-    depots
+    resolved
         .iter()
         .filter_map(|depot| {
+            let stored = stored_key(&st.files, depot).unwrap_or_else(|| depot.clone());
             st.files
-                .get(depot)
-                .map(|record| (depot.clone(), record.without_content()))
+                .get(&stored)
+                .map(|record| (stored, record.without_content()))
         })
         .collect()
 }
@@ -1011,7 +1020,7 @@ fn hydrate_histories(state: &Arc<RwLock<State>>, root: &str, depots: &[String]) 
 /// Returns false only when neither source can guarantee a complete history, so
 /// a caller can leave the record untouched instead of saving a truncated one.
 fn ensure_history_for_write(state: &mut State, root: &str, depot: &str) -> bool {
-    let depot = depot.to_string();
+    let depot = stored_key(&state.files, depot).unwrap_or_else(|| depot.to_string());
     metadata::hydrate_histories(state, root, std::slice::from_ref(&depot));
     if state.files.get(&depot).is_none() && !state.files_loaded {
         // A flag-on load deferred the map. Read through the store for this one
@@ -1325,6 +1334,8 @@ fn names_equal(left: &str, right: &str) -> bool {
 
 /// The stored key that names `key` under the active case rule. An exact key
 /// always wins; a case-insensitive scan is only considered in mutating mode.
+/// When several stored spellings match and none is exact, the result is `None`:
+/// the server never chooses one of them on the caller's behalf.
 fn stored_key<V>(map: &HashMap<String, V>, key: &str) -> Option<String> {
     if map.contains_key(key) {
         return Some(key.to_string());
@@ -1332,9 +1343,12 @@ fn stored_key<V>(map: &HashMap<String, V>, key: &str) -> Option<String> {
     if !case_insensitive() {
         return None;
     }
-    map.keys()
-        .find(|candidate| candidate.eq_ignore_ascii_case(key))
-        .cloned()
+    let mut matches = map.keys().filter(|candidate| candidate.eq_ignore_ascii_case(key));
+    let first = matches.next()?.clone();
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
 }
 
 /// A different stored spelling that names the same key under the active case
@@ -1349,17 +1363,158 @@ fn case_variant_key<V>(map: &HashMap<String, V>, key: &str) -> Option<String> {
 }
 
 /// Read a map entry by its stored spelling when case-insensitive matching is
-/// active. The exact lookup is unchanged in the default mode.
+/// active. The exact lookup is unchanged in the default mode. An ambiguous
+/// name has no unique entry, so it resolves to `None`.
 fn stored_get<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
-    if let Some(value) = map.get(key) {
-        return Some(value);
+    let stored = stored_key(map, key)?;
+    map.get(&stored)
+}
+
+/// A stored name group whose members differ only by ASCII case. The report at
+/// mode enable uses these groups to name every existing collision; the command
+/// preflight uses the path and specification groups to refuse an abbreviated
+/// or differently-cased name that would otherwise pick one member.
+struct CaseVariantGroup {
+    kind: &'static str,
+    names: Vec<String>,
+}
+
+fn collect_case_variant_groups(
+    groups: &mut Vec<CaseVariantGroup>,
+    kind: &'static str,
+    names: impl IntoIterator<Item = String>,
+) {
+    let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in names {
+        folded
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .push(name);
     }
-    if !case_insensitive() {
-        return None;
+    for (_, mut spellings) in folded {
+        spellings.sort();
+        spellings.dedup();
+        if spellings.len() > 1 {
+            groups.push(CaseVariantGroup { kind, names: spellings });
+        }
     }
-    map.iter()
-        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
-        .map(|(_, value)| value)
+}
+
+fn typemap_patterns(table: &str) -> Vec<String> {
+    table
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1).map(str::to_string))
+        .collect()
+}
+
+/// Inventory the case-only variants already present in paths and specs. User
+/// and group identities, passwords and authentication tickets are deliberately
+/// not part of this inventory: those are exact-name namespaces.
+fn case_variant_groups(st: &State) -> Vec<CaseVariantGroup> {
+    let mut groups = Vec::new();
+    collect_case_variant_groups(&mut groups, "depot path", st.files.keys().cloned());
+    collect_case_variant_groups(&mut groups, "typemap pattern", typemap_patterns(&st.typemap));
+    for (kind, names) in [
+        ("client spec", st.clients.keys().cloned().collect::<Vec<_>>()),
+        ("archived client", st.archived_clients.keys().cloned().collect()),
+        ("depot spec", st.depots.keys().cloned().collect()),
+        ("stream spec", st.streams.keys().cloned().collect()),
+        ("archived stream", st.archived_streams.keys().cloned().collect()),
+        ("branch spec", st.branches.keys().cloned().collect()),
+        ("label spec", st.label_specs.keys().cloned().collect()),
+        ("label", st.labels.keys().cloned().collect()),
+        ("archived label", st.archived_labels.keys().cloned().collect()),
+        ("job spec", st.jobs.keys().cloned().collect()),
+        ("repo spec", st.repos.keys().cloned().collect()),
+        ("server spec", st.servers.keys().cloned().collect()),
+    ] {
+        collect_case_variant_groups(&mut groups, kind, names);
+    }
+    groups.sort_by(|a, b| (a.kind, &a.names).cmp(&(b.kind, &b.names)));
+    groups
+}
+
+/// Lines emitted when case-insensitive mode is enabled. An empty inventory is
+/// reported explicitly so the operator knows the scan ran.
+fn case_variant_report_lines(st: &State) -> Vec<String> {
+    let groups = case_variant_groups(st);
+    let mut lines = Vec::new();
+    if groups.is_empty() {
+        lines.push(
+            "forcecraft: case-insensitive mode: no case-only variants in stored paths or specs."
+                .to_string(),
+        );
+        return lines;
+    }
+    lines.push(format!(
+        "forcecraft: case-insensitive mode: {} case-only name group(s) in stored paths and specs:",
+        groups.len()
+    ));
+    for group in &groups {
+        lines.push(format!(
+            "forcecraft:   {}: {}",
+            group.kind,
+            group.names.join(" | ")
+        ));
+    }
+    lines.push(
+        "forcecraft: Spell one of the listed names exactly. Other spellings are refused, \
+         not resolved to a guessed variant."
+            .to_string(),
+    );
+    lines
+}
+
+fn log_case_variant_report(st: &State) {
+    for line in case_variant_report_lines(st) {
+        eprintln!("{line}");
+    }
+}
+
+/// True when a name has two stored spellings in one namespace and does not
+/// itself name an exact entry. The exact spelling always wins, so it is never
+/// treated as ambiguous. No allocation is needed: the scan stops once a second
+/// spelling has been found.
+fn map_has_ambiguous_variant<V>(map: &HashMap<String, V>, name: &str) -> bool {
+    if map.contains_key(name) {
+        return false;
+    }
+    let mut first: Option<&str> = None;
+    for key in map.keys() {
+        if !key.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if let Some(earlier) = first {
+            if earlier != key {
+                return true;
+            }
+        } else {
+            first = Some(key);
+        }
+    }
+    false
+}
+
+/// Refuse a command argument that names an ambiguous stored path or spec
+/// without using one of its exact spellings. Typemap patterns are reported at
+/// enable time but are not command operands, so they are not checked here.
+fn ambiguous_command_argument<'a>(msg: &'a Message, st: &State) -> Option<&'a [u8]> {
+    msg.args().iter().find(|arg| {
+        let Ok(name) = std::str::from_utf8(arg) else { return false };
+        map_has_ambiguous_variant(&st.files, name)
+            || map_has_ambiguous_variant(&st.clients, name)
+            || map_has_ambiguous_variant(&st.archived_clients, name)
+            || map_has_ambiguous_variant(&st.depots, name)
+            || map_has_ambiguous_variant(&st.streams, name)
+            || map_has_ambiguous_variant(&st.archived_streams, name)
+            || map_has_ambiguous_variant(&st.branches, name)
+            || map_has_ambiguous_variant(&st.label_specs, name)
+            || map_has_ambiguous_variant(&st.labels, name)
+            || map_has_ambiguous_variant(&st.archived_labels, name)
+            || map_has_ambiguous_variant(&st.jobs, name)
+            || map_has_ambiguous_variant(&st.repos, name)
+            || map_has_ambiguous_variant(&st.servers, name)
+    }).copied()
 }
 
 /// Successful per-command commits performed by strict WAL mode.
@@ -2204,7 +2359,7 @@ fn refresh_view_ctx(state: &Arc<RwLock<State>>, client: &str, cwd: &str) {
     }
     let (spec, streams) = {
         let st = state.read_ok();
-        (st.clients.get(client).cloned(), st.streams.clone())
+        (stored_get(&st.clients, client).cloned(), st.streams.clone())
     };
     let root = spec
         .as_ref()
@@ -2219,7 +2374,7 @@ fn refresh_view_ctx(state: &Arc<RwLock<State>>, client: &str, cwd: &str) {
         .and_then(|s| spec_field(s, "Stream"))
         .unwrap_or_default();
     if !stream.is_empty() {
-        if let Some(sr) = streams.get(&stream) {
+        if let Some(sr) = stored_get(&streams, &stream) {
             for line in sr.paths.lines() {
                 let mut parts = line.split_whitespace();
                 let kind = parts.next().unwrap_or("");
@@ -5859,6 +6014,12 @@ fn run_inetd_server(config: &ResolvedConfig) -> std::io::Result<()> {
     clean_stale_spools(&root);
     let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
     apply_case_mode(config, &root, &state);
+    {
+        let st = state.read_ok();
+        if st.case_insensitive {
+            log_case_variant_report(&st);
+        }
+    }
     let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(&state));
     let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
     let admission = Arc::new(AdmissionStats::default());
@@ -6112,6 +6273,12 @@ fn run_server() -> std::io::Result<()> {
     let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
     if let Some(mode) = explicit_case_mode_from_env() {
         apply_case_mode_value(mode, &root, &state);
+    }
+    {
+        let st = state.read_ok();
+        if st.case_insensitive {
+            log_case_variant_report(&st);
+        }
     }
     {
         let st = state.read_ok();
@@ -8250,7 +8417,7 @@ fn validate_depot_record(st: &State, record: &DepotRecord) -> Result<(), String>
     }
     if kind == "stream" {
         let depth = parse_stream_depth(&record.name, &record.stream_depth)?;
-        if let Some(existing) = st.depots.get(&record.name) {
+        if let Some(existing) = stored_get(&st.depots, &record.name) {
             let old_depth = parse_stream_depth(&record.name, &existing.stream_depth)?;
             if old_depth != depth
                 && st
@@ -8279,15 +8446,11 @@ fn validate_depot_record(st: &State, record: &DepotRecord) -> Result<(), String>
                     .get(..stream_prefix.len())
                     .map_or(false, |head| head.eq_ignore_ascii_case(&stream_prefix)))
     });
-    if !st.depots.contains_key(&record.name)
-        && (st.clients.contains_key(&record.name)
-            || st.label_specs.contains_key(&record.name)
-            || st.labels.contains_key(&record.name)
-            || st.branches.contains_key(&record.name)
-            || case_variant_key(&st.clients, &record.name).is_some()
-            || case_variant_key(&st.label_specs, &record.name).is_some()
-            || case_variant_key(&st.labels, &record.name).is_some()
-            || case_variant_key(&st.branches, &record.name).is_some()
+    if stored_key(&st.depots, &record.name).is_none()
+        && (stored_key(&st.clients, &record.name).is_some()
+            || stored_key(&st.label_specs, &record.name).is_some()
+            || stored_key(&st.labels, &record.name).is_some()
+            || stored_key(&st.branches, &record.name).is_some()
             || stream_taken)
     {
         return Err(format!("The name '{}' is already in use.", record.name));
@@ -8310,10 +8473,8 @@ fn validate_stream_record_with_depot(
         ));
     }
     let (depot, depth) = parse_stream_name(&record.name)?;
-    let depot_record = st
-        .depots
-        .get(&depot)
-        .or_else(|| extra_depot.filter(|candidate| candidate.name == depot));
+    let depot_record = stored_get(&st.depots, &depot)
+        .or_else(|| extra_depot.filter(|candidate| names_equal(&candidate.name, &depot)));
     let Some(depot_record) = depot_record else {
         return Err(format!("Depot '{depot}' doesn't exist."));
     };
@@ -8426,10 +8587,8 @@ fn resolve_stream_parent_name(
         Some(value) if value.is_empty() => fallback.to_string(),
         Some(value) if value.eq_ignore_ascii_case("none") => "none".to_string(),
         Some(value) if value.starts_with("//") => value.to_string(),
-        Some(value) if st.depots.contains_key(value) => {
-            let depth = st
-                .depots
-                .get(value)
+        Some(value) if stored_key(&st.depots, value).is_some() => {
+            let depth = stored_get(&st.depots, value)
                 .and_then(|record| parse_stream_depth(value, &record.stream_depth).ok())
                 .unwrap_or(1);
             default_mainline_name(value, depth)
@@ -8506,8 +8665,9 @@ fn unload_object(
 ) -> Result<(), String> {
     match kind {
         UnloadKind::Client => {
-            let Some(spec) = st.clients.get(name).cloned() else {
-                if st.archived_clients.contains_key(name) {
+            let stored = stored_key(&st.clients, name).unwrap_or_else(|| name.to_string());
+            let Some(spec) = st.clients.get(&stored).cloned() else {
+                if stored_key(&st.archived_clients, name).is_some() {
                     return Err(format!("Client '{}' is already unloaded.", name));
                 }
                 return Err(format!("Client '{}' doesn't exist.", name));
@@ -8518,7 +8678,7 @@ fn unload_object(
             if owner != user && !is_super_user(st, user) {
                 return Err("You don't have permission for this operation.".to_string());
             }
-            if client_has_open_files(st, name) {
+            if client_has_open_files(st, &stored) {
                 return Err(format!(
                     "Client '{}' has files open; revert them before unloading.",
                     name
@@ -8533,21 +8693,24 @@ fn unload_object(
                 description,
                 root,
             };
-            st.archived_clients.insert(name.to_string(), entry);
-            st.clients.remove(name);
+            st.archived_clients.insert(stored.clone(), entry);
+            st.clients.remove(&stored);
             // A conflict belongs to a live client workspace; unloading the
             // client drops its resolve state rather than leaking it forever.
-            remove_resolves_for_client(st, name);
+            remove_resolves_for_client(st, &stored);
             Ok(())
         }
         UnloadKind::Label => {
-            let record = if let Some(label) = st.label_specs.get(name) {
+            let stored = stored_key(&st.label_specs, name)
+                .or_else(|| stored_key(&st.labels, name))
+                .unwrap_or_else(|| name.to_string());
+            let record = if let Some(label) = st.label_specs.get(&stored) {
                 label.clone()
-            } else if st.labels.contains_key(name) {
+            } else if st.labels.contains_key(&stored) {
                 // labelsync/tag can create a label without a spec; mirror the
                 // implicit spec that `user-labels` shows.
                 LabelRecord {
-                    name: name.to_string(),
+                    name: stored.clone(),
                     owner: user.to_string(),
                     time: unix_now(),
                     description: format!("Created by {}.", user),
@@ -8555,7 +8718,7 @@ fn unload_object(
                     view: "//depot/...".to_string(),
                 }
             } else {
-                if st.archived_labels.contains_key(name) {
+                if stored_key(&st.archived_labels, name).is_some() {
                     return Err(format!("Label '{}' is already unloaded.", name));
                 }
                 return Err(format!("Label '{}' doesn't exist.", name));
@@ -8565,17 +8728,18 @@ fn unload_object(
             }
             let spec = label_spec_text(&record);
             st.archived_labels.insert(
-                name.to_string(),
+                stored.clone(),
                 ArchivedLabel { spec, record },
             );
             // Keep `labels`/`label_revs`: those are the tagged depot content and
             // revision map, not the active spec.
-            st.label_specs.remove(name);
+            st.label_specs.remove(&stored);
             Ok(())
         }
         UnloadKind::Stream => {
-            let Some(record) = st.streams.get(name).cloned() else {
-                if st.archived_streams.contains_key(name) {
+            let stored = stored_key(&st.streams, name).unwrap_or_else(|| name.to_string());
+            let Some(record) = st.streams.get(&stored).cloned() else {
+                if stored_key(&st.archived_streams, name).is_some() {
                     return Err(format!("Stream '{}' is already unloaded.", name));
                 }
                 return Err(format!("Stream '{}' doesn't exist.", name));
@@ -8585,8 +8749,8 @@ fn unload_object(
             }
             let spec = stream_spec_text(&record);
             st.archived_streams
-                .insert(name.to_string(), ArchivedStream { spec, record });
-            st.streams.remove(name);
+                .insert(stored.clone(), ArchivedStream { spec, record });
+            st.streams.remove(&stored);
             Ok(())
         }
     }
@@ -8603,24 +8767,27 @@ fn reload_object(
 ) -> Result<(), String> {
     match kind {
         UnloadKind::Client => {
-            if st.clients.contains_key(name) {
+            if stored_key(&st.clients, name).is_some() {
                 return Err(format!("Client '{}' is already loaded.", name));
             }
-            let Some(archived) = st.archived_clients.get(name).cloned() else {
+            let stored =
+                stored_key(&st.archived_clients, name).unwrap_or_else(|| name.to_string());
+            let Some(archived) = st.archived_clients.get(&stored).cloned() else {
                 return Err(format!("Client '{}' is not unloaded.", name));
             };
             if archived.owner != user && !is_super_user(st, user) {
                 return Err("You don't have permission for this operation.".to_string());
             }
-            st.clients.insert(name.to_string(), archived.spec);
-            st.archived_clients.remove(name);
+            st.clients.insert(stored.clone(), archived.spec);
+            st.archived_clients.remove(&stored);
             Ok(())
         }
         UnloadKind::Label => {
-            if st.label_specs.contains_key(name) {
+            if stored_key(&st.label_specs, name).is_some() {
                 return Err(format!("Label '{}' is already loaded.", name));
             }
-            let Some(archived) = st.archived_labels.get(name).cloned() else {
+            let stored = stored_key(&st.archived_labels, name).unwrap_or_else(|| name.to_string());
+            let Some(archived) = st.archived_labels.get(&stored).cloned() else {
                 return Err(format!("Label '{}' is not unloaded.", name));
             };
             if archived.record.owner != user && !is_super_user(st, user) {
@@ -8628,17 +8795,18 @@ fn reload_object(
             }
             let mut record = archived.record;
             if record.name.is_empty() {
-                record.name = name.to_string();
+                record.name = stored.clone();
             }
-            st.label_specs.insert(name.to_string(), record);
-            st.archived_labels.remove(name);
+            st.label_specs.insert(stored.clone(), record);
+            st.archived_labels.remove(&stored);
             Ok(())
         }
         UnloadKind::Stream => {
-            if st.streams.contains_key(name) {
+            if stored_key(&st.streams, name).is_some() {
                 return Err(format!("Stream '{}' is already loaded.", name));
             }
-            let Some(archived) = st.archived_streams.get(name).cloned() else {
+            let stored = stored_key(&st.archived_streams, name).unwrap_or_else(|| name.to_string());
+            let Some(archived) = st.archived_streams.get(&stored).cloned() else {
                 return Err(format!("Stream '{}' is not unloaded.", name));
             };
             if archived.record.owner != user && !is_super_user(st, user) {
@@ -8646,10 +8814,10 @@ fn reload_object(
             }
             let mut record = archived.record;
             if record.name.is_empty() {
-                record.name = name.to_string();
+                record.name = stored.clone();
             }
-            st.streams.insert(name.to_string(), record);
-            st.archived_streams.remove(name);
+            st.streams.insert(stored.clone(), record);
+            st.archived_streams.remove(&stored);
             Ok(())
         }
     }
@@ -10398,6 +10566,26 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             continue 'session;
         }
 
+        let enabled_case_mode = state.read_ok().case_insensitive;
+        set_case_insensitive_mode(enabled_case_mode);
+        if enabled_case_mode {
+            let ambiguous = {
+                let st = state.read_ok();
+                ambiguous_command_argument(&msg, &st).map(|arg| String::from_utf8_lossy(arg).into_owned())
+            };
+            if let Some(name) = ambiguous {
+                send_message_line(
+                    &mut stream,
+                    "822220069",
+                    "The name '%name%' has case-only variants in stored paths or specs; \
+                     spell one of the stored names exactly. The server does not choose a variant.",
+                    &[("name", &name)],
+                )?;
+                send_release(&mut stream)?;
+                continue 'session;
+            }
+        }
+
         if !certificate_checked {
             certificate_checked = true;
             // The TLS handshake completes while the first frame is read.
@@ -10446,8 +10634,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
         if !client.is_empty() && !user.is_empty() {
             let owner_conflict = {
                 let st = state.read_ok();
-                st.clients
-                    .get(&client)
+                stored_get(&st.clients, &client)
                     .and_then(|spec| spec_field(spec, "Owner"))
                     .filter(|owner| !owner.is_empty() && owner != &user)
                     .map(|owner| (owner, is_super_user(&st, &user)))
@@ -11170,7 +11357,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             "user-info" => {
                 let (client_root, client_known) = {
                     let st = state.read_ok();
-                    match st.clients.get(&client) {
+                    match stored_get(&st.clients, &client) {
                         Some(spec) => (spec_field(spec, "Root").unwrap_or_else(|| cwd.clone()), true),
                         None => (cwd.clone(), false),
                     }
@@ -11374,7 +11561,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             String::new()
                         },
                     };
-                    let is_new = { state.read_ok().depots.get(&name).is_none() };
+                    // A case-only duplicate counts as existing here; the save
+                    // below then refuses it instead of adding a second depot.
+                    let is_new = {
+                        let st = state.read_ok();
+                        stored_key(&st.depots, &name).is_none()
+                    };
                     // A new stream depot is created together with its first
                     // mainline. Existing depots keep the ordinary edit path so
                     // repeated saves and manual edits do not add streams.
@@ -11525,9 +11717,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     .find(|candidate| names_equal(candidate, &name))
                                     .cloned()
                             });
-                        (stored, st.user_specs.contains_key(&name)
-                            || st.users.contains_key(&name)
-                            || st.provisioned_users.contains(&name))
+                        (
+                            stored,
+                            stored_key(&st.user_specs, &name).is_some()
+                                || stored_key(&st.users, &name).is_some()
+                                || st
+                                    .provisioned_users
+                                    .iter()
+                                    .any(|candidate| names_equal(candidate, &name)),
+                        )
                     };
                     let stored = stored.unwrap_or_else(|| name.clone());
                     if !names_equal(&name, &stored) {
@@ -12363,8 +12561,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
                     let mut st = state.write_ok();
-                    let existed = st.jobs.remove(&name).is_some();
-                    st.fixes.remove(&name);
+                    let stored = stored_key(&st.jobs, &name).unwrap_or_else(|| name.clone());
+                    let existed = st.jobs.remove(&stored).is_some();
+                    st.fixes.remove(&stored);
                     drop(st);
                     if existed {
                         send_message_line(&mut stream, "285219084", "Job %job% deleted.", &[("job", &name)])?;
@@ -12374,7 +12573,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                 } else {
                     let name = last_nonflag_arg(&msg);
-                    let existing = name.as_ref().and_then(|n| state.read_ok().jobs.get(n).cloned());
+                    let existing = name
+                        .as_ref()
+                        .and_then(|n| stored_get(&state.read_ok().jobs, n).cloned());
                     let data = match existing {
                         Some(j) => format!(
                             "# A ForceCraft Job Specification.\n#\n\nJob:\t{}\n\nStatus:\t{}\n\nUser:\t{}\n\nDate:\t{}\n\nDescription:\n\t{}\n",
@@ -12416,8 +12617,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             }
                             n += 1;
                         }
+                    } else if let Some(existing) = case_variant_key(&st.jobs, &name) {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "Job '%name%' names the existing job '%existing%' and differs only by case.",
+                            &[("name", &name), ("existing", &existing)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
                     } else {
-                        name
+                        stored_key(&st.jobs, &name).unwrap_or(name)
                     };
                     let time = st
                         .jobs
@@ -13682,7 +13893,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let (head_rev, head_type) = {
                     let st = state.write_ok();
                     (
-                        st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1),
+                        stored_get(&st.files, &depot).map(|r| r.head_rev).unwrap_or(1),
                         st.files
                             .get(&depot)
                             .map(|r| r.head_type.clone())
@@ -14846,7 +15057,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     // `p4 merge` always has a base and target; when the target
                     // depot exists the server owns an unresolved conflict until
                     // the client accepts a side.
-                    if st.files.contains_key(&to_depot) {
+                    if stored_key(&st.files, &to_depot).is_some() {
                         record_resolve_conflict(
                             &mut st,
                             &client,
@@ -15267,11 +15478,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             "user-flush" => {
                 let arg = first_arg(&msg);
                 let depot = if arg.starts_with("//") { arg.clone() } else { format!("//depot/{}", basename(&arg)) };
+                let depot = {
+                    let st = state.read_ok();
+                    stored_key(&st.files, &depot).unwrap_or(depot)
+                };
                 let local = {
-                    state.write_ok().files.get(&depot).map(|f| f.client_file.clone()).unwrap_or_default()
+                    let st = state.write_ok();
+                    stored_get(&st.files, &depot).map(|f| f.client_file.clone()).unwrap_or_default()
                 };
                 if !local.is_empty() {
-                    let rev = { state.write_ok().files.get(&depot).map(|f| f.head_rev).unwrap_or(1) };
+                    let rev = {
+                        let st = state.write_ok();
+                        stored_get(&st.files, &depot).map(|f| f.head_rev).unwrap_or(1)
+                    };
                     let mut st = state.write_ok();
                     let hk = have_key(&client, &depot);
                     st.have.insert(hk.clone(), local);
@@ -15546,6 +15765,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .find(|o| o.local_file == path)
                     .map(|o| o.depot_file.clone())
                     .unwrap_or_else(|| depot_for(&cwd, &path));
+                let depot = {
+                    let st = state.read_ok();
+                    stored_key(&st.files, &depot).unwrap_or(depot)
+                };
                 let stored = if metadata_store_reads() {
                     store_exact_file(root, &depot)
                 } else {
@@ -15636,8 +15859,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let args = msg.args();
                 let f1 = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let f2 = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let (p1, want1) = split_rev(&f1);
-                let (p2, want2) = split_rev(&f2);
+                let (typed_p1, want1) = split_rev(&f1);
+                let (typed_p2, want2) = split_rev(&f2);
+                let p1 = {
+                    let st = state.read_ok();
+                    stored_key(&st.files, typed_p1).unwrap_or_else(|| typed_p1.to_string())
+                };
+                let p2 = {
+                    let st = state.read_ok();
+                    stored_key(&st.files, typed_p2).unwrap_or_else(|| typed_p2.to_string())
+                };
+                let p1 = p1.as_str();
+                let p2 = p2.as_str();
                 let allowed = {
                     let st = state.read_ok();
                     has_read_access(&st, &user, p1) && has_read_access(&st, &user, p2)
@@ -15966,7 +16199,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         ensure_history_for_write(&mut st, root, &to_depot);
                     }
                 }
-                let source = { state.write_ok().files.get(&from_depot).cloned() };
+                let source = {
+                    let st = state.write_ok();
+                    stored_get(&st.files, &from_depot).cloned()
+                };
                 match source {
                     Some(source) => {
                         let local = local_for(&cwd, &to);
@@ -16195,12 +16431,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                let label_key = {
+                    let st = state.read_ok();
+                    stored_key(&st.label_specs, &label)
+                        .or_else(|| stored_key(&st.labels, &label))
+                        .or_else(|| stored_key(&st.label_revs, &label))
+                        .unwrap_or_else(|| label.clone())
+                };
                 let (label_exists, label_owned) = {
                     let st = state.write_ok();
                     (
-                        st.label_specs.contains_key(&label) || st.labels.contains_key(&label),
-                        st.label_specs
-                            .get(&label)
+                        stored_key(&st.label_specs, &label).is_some()
+                            || stored_key(&st.labels, &label).is_some(),
+                        stored_get(&st.label_specs, &label)
                             .map(|l| l.owner == user)
                             .unwrap_or(false)
                             || is_super_user(&st, &user),
@@ -16225,12 +16468,12 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let depot = depot_for(&cwd, &file);
                     if delete {
                         let mut st = state.write_ok();
-                        if let Some(revs) = st.label_revs.get_mut(&label) {
+                        if let Some(revs) = st.label_revs.get_mut(&label_key) {
                             revs.remove(&depot);
                         }
                         let removed = st
                             .labels
-                            .get_mut(&label)
+                            .get_mut(&label_key)
                             .map(|v| {
                                 let before = v.len();
                                 v.retain(|f| f != &depot);
@@ -16246,20 +16489,20 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     } else {
                         let added = {
                             let mut st = state.write_ok();
-                            st.label_specs.entry(label.clone()).or_insert_with(|| LabelRecord {
-                                name: label.clone(),
+                            st.label_specs.entry(label_key.clone()).or_insert_with(|| LabelRecord {
+                                name: label_key.clone(),
                                 owner: user.clone(),
                                 time: unix_now(),
                                 description: format!("Created by {}.", user),
                                 options: "unlocked noautoreload".to_string(),
                                 view: "//depot/...".to_string(),
                             });
-                            let head = st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1);
+                            let head = stored_get(&st.files, &depot).map(|r| r.head_rev).unwrap_or(1);
                             st.label_revs
-                                .entry(label.clone())
+                                .entry(label_key.clone())
                                 .or_default()
                                 .insert(depot.clone(), head);
-                            let list = st.labels.entry(label.clone()).or_insert_with(Vec::new);
+                            let list = st.labels.entry(label_key.clone()).or_insert_with(Vec::new);
                             if list.contains(&depot) {
                                 false
                             } else {
@@ -16300,12 +16543,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     i += 1;
                 }
+                let label_key = {
+                    let st = state.read_ok();
+                    stored_key(&st.label_specs, &label)
+                        .or_else(|| stored_key(&st.labels, &label))
+                        .or_else(|| stored_key(&st.label_revs, &label))
+                        .unwrap_or_else(|| label.clone())
+                };
                 let (label_exists, label_owned) = {
                     let st = state.write_ok();
                     (
-                        st.label_specs.contains_key(&label) || st.labels.contains_key(&label),
-                        st.label_specs
-                            .get(&label)
+                        stored_key(&st.label_specs, &label).is_some()
+                            || stored_key(&st.labels, &label).is_some(),
+                        stored_get(&st.label_specs, &label)
                             .map(|l| l.owner == user)
                             .unwrap_or(false)
                             || is_super_user(&st, &user),
@@ -16330,17 +16580,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let depot = depot_for(&cwd, &file);
                     let mut st = state.write_ok();
                     if delete {
-                        if let Some(revs) = st.label_revs.get_mut(&label) {
+                        if let Some(revs) = st.label_revs.get_mut(&label_key) {
                             revs.remove(&depot);
                         }
                     } else {
-                        let head = st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1);
+                        let head = stored_get(&st.files, &depot).map(|r| r.head_rev).unwrap_or(1);
                         st.label_revs
-                            .entry(label.clone())
+                            .entry(label_key.clone())
                             .or_default()
                             .insert(depot.clone(), head);
                     }
-                    let list = st.labels.entry(label.clone()).or_insert_with(Vec::new);
+                    let list = st.labels.entry(label_key.clone()).or_insert_with(Vec::new);
                     if delete {
                         list.retain(|f| f != &depot);
                         send_message_line(&mut stream, "301996305", "%depotFile%%haveRev% - deleted", &[("depotFile", &depot), ("haveRev", "#1")])?;
@@ -16369,7 +16619,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut rows: Vec<(String, FixRecord, JobRecord)> = Vec::new();
                 for (job, list) in &fixes {
                     if let Some(jf) = &job_filter {
-                        if job != jf {
+                        if !names_equal(job, jf) {
                             continue;
                         }
                     }
@@ -16411,15 +16661,21 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let change_num = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
                 if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let change = change_num.unwrap_or(0);
+                    let job_key = {
+                        let st = state.read_ok();
+                        stored_key(&st.jobs, &job)
+                            .or_else(|| stored_key(&st.fixes, &job))
+                            .unwrap_or_else(|| job.clone())
+                    };
                     let removed = {
                         let mut st = state.write_ok();
-                        match st.fixes.get_mut(&job) {
+                        match st.fixes.get_mut(&job_key) {
                             Some(list) => {
                                 let before = list.len();
                                 list.retain(|f| f.change != change);
                                 let removed = list.len() != before;
                                 if list.is_empty() {
-                                    st.fixes.remove(&job);
+                                    st.fixes.remove(&job_key);
                                 }
                                 removed
                             }
@@ -16439,7 +16695,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let job_exists = { state.write_ok().jobs.contains_key(&job) };
+                let job_key = {
+                    let st = state.read_ok();
+                    stored_key(&st.jobs, &job).unwrap_or_else(|| job.clone())
+                };
+                let job_exists = { state.read_ok().jobs.contains_key(&job_key) };
                 if !job_exists {
                     send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &job)])?;
                     send_release(&mut stream)?;
@@ -16462,7 +16722,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     };
                     {
                         let mut st = state.write_ok();
-                        let entry = st.fixes.entry(job.clone()).or_insert_with(Vec::new);
+                        let entry = st.fixes.entry(job_key.clone()).or_insert_with(Vec::new);
                         if !entry.iter().any(|f| f.change == change) {
                             entry.push(FixRecord {
                                 change,
@@ -16473,7 +16733,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             });
                         }
                         if status == "closed" {
-                            if let Some(j) = st.jobs.get_mut(&job) {
+                            if let Some(j) = st.jobs.get_mut(&job_key) {
                                 j.status = "closed".to_string();
                             }
                         }
@@ -16647,7 +16907,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let patterns: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
                 let depot_ok = {
                     let st = state.write_ok();
-                    st.depots.get(&archive_depot).map(|d| d.kind == "archive").unwrap_or(archive_depot == "depot")
+                    stored_get(&st.depots, &archive_depot)
+                        .map(|d| d.kind == "archive")
+                        .unwrap_or(archive_depot == "depot")
                 };
                 if !depot_ok {
                     send_message_line(&mut stream, "822220069", "Depot '%depot%' is not an archive depot.", &[("depot", &archive_depot)])?;
@@ -16814,7 +17076,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let opened = st.opened.get(&local).cloned().or_else(|| {
                             if force { None } else { None }
                         });
-                        let rev = st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1);
+                        let rev = stored_get(&st.files, &depot).map(|r| r.head_rev).unwrap_or(1);
                         (opened, rev)
                     };
                     if opened.is_none() && !force {
@@ -17074,13 +17336,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if !target_stream.is_empty() {
                     let parent = {
                         let st = state.read_ok();
-                        let Some(record) = st.streams.get(&target_stream) else {
+                        let Some(record) = stored_get(&st.streams, &target_stream) else {
                             drop(st);
                             send_message_line(&mut stream, "855775267", "%type% '%name%' unknown - use '%command%' command to create it.", &[("type", "Stream"), ("name", &target_stream), ("command", "stream")])?;
                             send_release(&mut stream)?;
                             continue;
                         };
-                        if !parent_arg.is_empty() && !st.streams.contains_key(&parent_arg) {
+                        if !parent_arg.is_empty() && stored_key(&st.streams, &parent_arg).is_none() {
                             drop(st);
                             send_message_line(&mut stream, "855775267", "%type% '%name%' unknown - use '%command%' command to create it.", &[("type", "Stream"), ("name", &parent_arg), ("command", "stream")])?;
                             send_release(&mut stream)?;
@@ -17169,7 +17431,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 plan.sort_by(|a, b| a.0.cmp(&b.0));
                 let conflict = {
                     let st = state.read_ok();
-                    plan.iter().any(|(_, to, _, _)| st.files.contains_key(to))
+                    plan.iter().any(|(_, to, _, _)| stored_key(&st.files, to).is_some())
                 };
                 if conflict {
                     send_message_line(&mut stream, "805575334", "Can't populate target path when files already exist.", &[])?;
@@ -17203,7 +17465,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let now = unix_now();
                 let commit = {
                     let mut st = state.write_ok();
-                    let still_conflict = plan.iter().any(|(_, to, _, _)| st.files.contains_key(to));
+                    let still_conflict =
+                        plan.iter().any(|(_, to, _, _)| stored_key(&st.files, to).is_some());
                     let still_allowed = plan.iter().all(|(from, to, _, _)| {
                         has_read_access(&st, &user, from) && has_write_access(&st, &user, to)
                     });
@@ -17475,7 +17738,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "user-streamlog" => {
                 let name = last_nonflag_arg(&msg).unwrap_or_default();
-                let stream_rec = { state.read_ok().streams.get(&name).cloned() };
+                let stream_rec = {
+                    let st = state.read_ok();
+                    stored_get(&st.streams, &name).cloned()
+                };
                 let Some(stream_rec) = stream_rec else {
                     send_message_line(&mut stream, "838998050", "%type% '%name%' doesn't exist.", &[("type", "Stream"), ("name", &name)])?;
                     send_release(&mut stream)?;
@@ -17500,7 +17766,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let (parent, parent_change) = {
                     let st = state.read_ok();
                     let parent = if stream_rec.parent.is_empty() { "none".to_string() } else { stream_rec.parent.clone() };
-                    let pc = st.streams.get(&parent).map(|p| p.change).unwrap_or(0);
+                    let pc = stored_get(&st.streams, &parent).map(|p| p.change).unwrap_or(0);
                     (parent, pc)
                 };
                 send_message_line(
@@ -17521,10 +17787,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let name = last_nonflag_arg(&msg).unwrap_or_default();
                 let (stream_rec, parent_rec) = {
                     let st = state.read_ok();
-                    let stream_rec = st.streams.get(&name).cloned();
+                    let stream_rec = stored_get(&st.streams, &name).cloned();
                     let parent_rec = stream_rec
                         .as_ref()
-                        .and_then(|s| if s.parent.is_empty() || s.parent == "none" { None } else { st.streams.get(&s.parent).cloned() });
+                        .and_then(|s| if s.parent.is_empty() || s.parent == "none" { None } else { stored_get(&st.streams, &s.parent).cloned() });
                     (stream_rec, parent_rec)
                 };
                 let Some(stream_rec) = stream_rec else {
@@ -17896,7 +18162,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let args = msg.args();
                 let branch = flag_value(&args, "-b").unwrap_or_default();
                 if !branch.is_empty() {
-                    let known = { state.read_ok().branches.contains_key(&branch) };
+                    let known = {
+                        let st = state.read_ok();
+                        stored_key(&st.branches, &branch).is_some()
+                    };
                     if !known {
                         send_message_line(
                             &mut stream,
@@ -20461,7 +20730,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let repo_exists = { state.read_ok().repos.contains_key(&repo) };
+                let repo_exists = {
+                    let st = state.read_ok();
+                    stored_key(&st.repos, &repo).is_some()
+                };
                 if !repo_exists {
                     send_message_line(&mut stream, "822231145", "Repo '%repo%' doesn't exist.", &[("repo", &repo)])?;
                     send_release(&mut stream)?;
@@ -20612,10 +20884,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
                     if !valid_name(&name) {
                         send_message_line(&mut stream, "822165610", "Repo name '%repo%' invalid. Specify name as //depot/repo/name.", &[("repo", &name)])?;
-                    } else if state.write_ok().repos.remove(&name).is_some() {
-                        send_message_line(&mut stream, "285229160", "Repo %repoName% deleted.", &[("repoName", &name)])?;
                     } else {
-                        send_message_line(&mut stream, "822231145", "Repo '%repo%' doesn't exist.", &[("repo", &name)])?;
+                        let mut st = state.write_ok();
+                        let stored = stored_key(&st.repos, &name).unwrap_or_else(|| name.clone());
+                        if st.repos.remove(&stored).is_some() {
+                            send_message_line(&mut stream, "285229160", "Repo %repoName% deleted.", &[("repoName", &stored)])?;
+                        } else {
+                            send_message_line(&mut stream, "822231145", "Repo '%repo%' doesn't exist.", &[("repo", &name)])?;
+                        }
                     }
                     send_release(&mut stream)?;
                 } else {
@@ -20628,7 +20904,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let existing = if name.is_empty() {
                         None
                     } else {
-                        state.read_ok().repos.get(&name).cloned()
+                        let st = state.read_ok();
+                        stored_get(&st.repos, &name).cloned()
                     };
                     let data = match existing {
                         Some(r) => format!(
@@ -20664,6 +20941,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         && safe_rel_path(name.trim_start_matches("//")).is_some())
                     {
                         send_message_line(&mut stream, "822165610", "Repo name '%repo%' invalid. Specify name as //depot/repo/name.", &[("repo", &name)])?;
+                    } else if let Some(existing) = {
+                        let st = state.read_ok();
+                        case_variant_key(&st.repos, &name)
+                    } {
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "Repo '%name%' names the existing repo '%existing%' and differs only by case.",
+                            &[("name", &name), ("existing", &existing)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
                     } else {
                         let owner = spec_field(&spec, "Owner").unwrap_or_else(|| user.clone());
                         let desc = spec_field(&spec, "Description").unwrap_or_default();
@@ -20753,7 +21042,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
-                    let existed = state.write_ok().servers.remove(&name).is_some();
+                    let existed = {
+                        let mut st = state.write_ok();
+                        let stored = stored_key(&st.servers, &name).unwrap_or_else(|| name.clone());
+                        st.servers.remove(&stored).is_some()
+                    };
                     if existed {
                         send_message_line(&mut stream, "285219479", "Server %serverName% deleted.", &[("serverName", &name)])?;
                     } else {
@@ -20762,9 +21055,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                 } else {
                     let name = last_nonflag_arg(&msg);
-                    let existing = name
-                        .as_ref()
-                        .and_then(|n| state.read_ok().servers.get(n).cloned());
+                    let existing = name.as_ref().and_then(|n| {
+                        let st = state.read_ok();
+                        stored_get(&st.servers, n).cloned()
+                    });
                     let data = match existing {
                         Some(srv) => format!(
                             "# A ForceCraft Server Specification.\n#\n\nServerID:\t{}\n\nType:\t{}\n\nServices:\t{}\n\nDescription:\n\t{}\n",
@@ -20793,6 +21087,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let kind = spec_field(&spec, "Type").unwrap_or_else(|| "server".to_string());
                     let services = spec_field(&spec, "Services").unwrap_or_else(|| "standard".to_string());
                     let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    if let Some(existing) = {
+                        let st = state.read_ok();
+                        case_variant_key(&st.servers, &id)
+                    } {
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "Server '%name%' names the existing server '%existing%' and differs only by case.",
+                            &[("name", &id), ("existing", &existing)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     state.write_ok().servers.insert(
                         id.clone(),
                         ServerRecord { id: id.clone(), kind, services, description: desc },
@@ -23044,9 +23351,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     let existed = {
                         let mut st = state.write_ok();
-                        let existed = st.clients.remove(&name).is_some();
+                        let stored = stored_key(&st.clients, &name).unwrap_or_else(|| name.clone());
+                        let existed = st.clients.remove(&stored).is_some();
                         if existed {
-                            purge_client_workspace_state(&mut st, &name);
+                            purge_client_workspace_state(&mut st, &stored);
                         }
                         existed
                     };
@@ -23763,7 +24071,7 @@ fn target_blocks_integrate(
     target_depot: &str,
     allow_local_io: bool,
 ) -> bool {
-    let Some(target) = st.files.get(target_depot) else {
+    let Some(target) = stored_get(&st.files, target_depot) else {
         return false;
     };
     if !allow_local_io {
@@ -24354,7 +24662,7 @@ fn write_workspace_content(
 /// True when `local` is inside the client workspace root. Resolve records carry
 /// a client-supplied path; never write a source revision outside that root.
 fn workspace_local_allowed(st: &State, client: &str, local: &str) -> bool {
-    let Some(spec) = st.clients.get(client) else {
+    let Some(spec) = stored_get(&st.clients, client) else {
         return false;
     };
     let root = spec_field(spec, "Root").unwrap_or_default();
@@ -24434,7 +24742,7 @@ struct RemoteSafeProbe {
 /// applies its own canonical workspace confinement before writing. This check
 /// only prevents the server from forwarding an obviously escaped path.
 fn remote_workspace_local_allowed(st: &State, client: &str, local: &str) -> bool {
-    let Some(spec) = st.clients.get(client) else {
+    let Some(spec) = stored_get(&st.clients, client) else {
         return false;
     };
     let root = spec_field(spec, "Root").unwrap_or_default();
@@ -34402,6 +34710,282 @@ mod stream_creation_tests {
             "restarted server did not report the stored mode: {info:#?}"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stored_key_does_not_guess_between_case_variants() {
+        let mut map = HashMap::new();
+        map.insert("//depot/A.txt".to_string(), 1);
+        map.insert("//depot/a.txt".to_string(), 2);
+        set_case_insensitive_mode(true);
+        assert_eq!(stored_key(&map, "//depot/A.TXT"), None);
+        assert_eq!(stored_get(&map, "//depot/A.TXT"), None);
+        assert_eq!(stored_key(&map, "//depot/A.txt").as_deref(), Some("//depot/A.txt"));
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn case_variant_report_inventory_lists_paths_specs_and_typemap_patterns() {
+        let mut st = default_state();
+        st.files.insert("//depot/Mix.TXT".to_string(), FileRecord::default());
+        st.files.insert("//depot/mix.txt".to_string(), FileRecord::default());
+        st.label_specs.insert(
+            "Release".to_string(),
+            LabelRecord { name: "Release".to_string(), owner: "alice".to_string(), ..Default::default() },
+        );
+        st.label_specs.insert(
+            "release".to_string(),
+            LabelRecord { name: "release".to_string(), owner: "alice".to_string(), ..Default::default() },
+        );
+        st.typemap = "text //depot/....TXT\ntext //depot/....txt\n".to_string();
+
+        let lines = case_variant_report_lines(&st);
+        assert!(
+            lines.iter().any(|line| line.contains("depot path: //depot/Mix.TXT | //depot/mix.txt")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("label spec: Release | release")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("typemap pattern: //depot/....TXT | //depot/....txt")),
+            "{lines:#?}"
+        );
+        assert!(lines.iter().any(|line| line.contains("one of the listed names exactly")));
+
+        let empty = case_variant_report_lines(&default_state());
+        assert!(empty[0].contains("no case-only variants"), "{empty:#?}");
+    }
+
+    #[test]
+    fn ambiguous_case_variants_are_reported_and_no_command_guesses() {
+        let (root, state, workspace_s) = case_workspace("case-ambiguous");
+        seed_source_file(&root, &state, "//depot/A.txt", b"upper\n", "add");
+        seed_source_file(&root, &state, "//depot/a.txt", b"lower\n", "add");
+
+        let report = case_variant_report_lines(&state.read_ok());
+        assert!(report.iter().any(|line| line.contains("//depot/A.txt | //depot/a.txt")));
+
+        let refused = run(
+            &root,
+            &state,
+            &[cwd_args("user-files", &workspace_s, &["//depot/A.TXT"])],
+        );
+        assert!(has_fmt(&refused, "case-only variants"), "{refused:#?}");
+        assert!(
+            !refused.iter().any(|frame| frame.get_str("depotFile").is_some()),
+            "a variant was selected: {refused:#?}"
+        );
+
+        let exact = run(
+            &root,
+            &state,
+            &[cwd_args("user-files", &workspace_s, &["//depot/A.txt"])],
+        );
+        assert!(
+            exact.iter().any(|frame| frame.get_str("depotFile") == Some("//depot/A.txt")),
+            "{exact:#?}"
+        );
+
+        state.write_ok().case_insensitive = false;
+        let default_mode = run(
+            &root,
+            &state,
+            &[cwd_args("user-files", &workspace_s, &["//depot/A.TXT"])],
+        );
+        assert!(!has_fmt(&default_mode, "case-only variants"), "{default_mode:#?}");
+        assert!(!default_mode.iter().any(|frame| frame.get_str("depotFile").is_some()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn case_mode_unload_reload_resolve_mixed_case_spec_names() {
+        let (root, state, _workspace_s) = case_workspace("case-unload");
+        {
+            let mut st = state.write_ok();
+            st.label_specs.insert(
+                "Rel-One".to_string(),
+                LabelRecord { name: "Rel-One".to_string(), owner: "alice".to_string(), ..Default::default() },
+            );
+            st.streams.insert(
+                "//Streams/main".to_string(),
+                StreamRecord { name: "//Streams/main".to_string(), owner: "alice".to_string(), ..Default::default() },
+            );
+        }
+        for (flag, name) in [("-c", "WSA"), ("-l", "REL-ONE"), ("-s", "//STREAMS/MAIN")] {
+            let frames = run(&root, &state, &[with_args("user-unload", &[flag, name])]);
+            assert!(has_fmt(&frames, "unloaded."), "{name}: {frames:#?}");
+        }
+        {
+            let st = state.read_ok();
+            assert!(!st.clients.contains_key("wsa"));
+            assert!(!st.label_specs.contains_key("Rel-One"));
+            assert!(!st.streams.contains_key("//Streams/main"));
+            assert!(st.archived_clients.contains_key("wsa"));
+            assert!(st.archived_labels.contains_key("Rel-One"));
+            assert!(st.archived_streams.contains_key("//Streams/main"));
+        }
+        for (flag, name) in [("-c", "wSa"), ("-l", "rel-one"), ("-s", "//streams/MAIN")] {
+            let frames = run(&root, &state, &[with_args("user-reload", &[flag, name])]);
+            assert!(has_fmt(&frames, "reloaded."), "{name}: {frames:#?}");
+        }
+        {
+            let st = state.read_ok();
+            assert!(st.clients.contains_key("wsa"));
+            assert!(st.label_specs.contains_key("Rel-One"));
+            assert!(st.streams.contains_key("//Streams/main"));
+            assert!(st.archived_clients.is_empty());
+            assert!(st.archived_labels.is_empty());
+            assert!(st.archived_streams.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn case_mode_client_stream_and_job_specs_resolve_mixed_case_names() {
+        let (root, state, _workspace_s) = case_workspace("case-spec-lookup");
+        {
+            let mut st = state.write_ok();
+            st.streams.insert(
+                "//Proj/main".to_string(),
+                StreamRecord { name: "//Proj/main".to_string(), owner: "alice".to_string(), ..Default::default() },
+            );
+        }
+        let client = run(&root, &state, &[with_args("user-client", &["-o", "WSA"])]);
+        assert!(spec_output(&client).contains("Client:\twsa"), "{client:#?}");
+        let streamlog = run(&root, &state, &[with_args("user-streamlog", &["//proj/MAIN"])]);
+        assert!(has_field(&streamlog, "depotFile", "//Proj/main"), "{streamlog:#?}");
+        let istat = run(&root, &state, &[with_args("user-istat", &["//PROJ/main"])]);
+        assert!(!has_fmt(&istat, "doesn't exist"), "{istat:#?}");
+
+        let saved_frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateJobSpec",
+                "Job:\tJob-One\n\nStatus:\topen\n\nUser:\talice\n\nDescription:\n\tfixture\n",
+            )],
+        );
+        assert!(
+            has_fmt(&saved_frames, "saved.") && has_field(&saved_frames, "job", "Job-One"),
+            "{saved_frames:#?}"
+        );
+        let fetched = run(&root, &state, &[with_args("user-job", &["-o", "JOB-ONE"])]);
+        assert!(spec_output(&fetched).contains("Job:\tJob-One"), "{fetched:#?}");
+        let collision = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateJobSpec",
+                "Job:\tjob-one\n\nStatus:\topen\n\nUser:\talice\n\nDescription:\n\tfixture\n",
+            )],
+        );
+        assert!(has_fmt(&collision, "differs only by case"), "{collision:#?}");
+        let deleted = run(&root, &state, &[with_args("user-job", &["-d", "job-ONE"])]);
+        assert!(has_fmt(&deleted, "deleted."), "{deleted:#?}");
+        assert!(state.read_ok().jobs.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn case_mode_label_mutations_resolve_mixed_case_label_name() {
+        let (root, state, workspace_s) = case_workspace("case-label-name");
+        seed_source_file(&root, &state, "//depot/Mix.txt", b"body\n", "add");
+        let saved_frames = run(
+            &root,
+            &state,
+            &[update_spec("dm-UpdateLabelSpec", &label_spec_text("Rel-One"))],
+        );
+        assert!(saved(&saved_frames, "Rel-One"), "{saved_frames:#?}");
+        let synced = run(
+            &root,
+            &state,
+            &[cwd_args("user-labelsync", &workspace_s, &["-l", "rel-ONE", "Mix.txt"])],
+        );
+        assert!(!has_fmt(&synced, "unknown"), "{synced:#?}");
+        assert!(state.read_ok().label_revs.contains_key("Rel-One"));
+        let tagged = run(
+            &root,
+            &state,
+            &[cwd_args("user-tag", &workspace_s, &["-l", "REL-ONE", "Mix.txt"])],
+        );
+        assert!(!has_fmt(&tagged, "unknown"), "{tagged:#?}");
+        let removed = run(
+            &root,
+            &state,
+            &[cwd_args("user-labelsync", &workspace_s, &["-d", "rEL-one", "Mix.txt"])],
+        );
+        assert!(!has_fmt(&removed, "unknown"), "{removed:#?}");
+        assert_eq!(state.read_ok().label_specs.len(), 1);
+        assert!(state.read_ok().label_specs.contains_key("Rel-One"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn case_mode_flush_and_diff_resolve_mixed_case_depot_paths() {
+        let (root, state, workspace_s) = case_workspace("case-path-lookup");
+        seed_source_file(&root, &state, "//depot/Mixed.TXT", b"one\n", "add");
+        seed_source_file(&root, &state, "//depot/Other.TXT", b"two\n", "add");
+        {
+            let mut st = state.write_ok();
+            st.files
+                .get_mut(&"//depot/Mixed.TXT".to_string())
+                .unwrap()
+                .client_file =
+                root.join("workspace/Mixed.TXT").to_string_lossy().into_owned();
+        }
+        let flushed = run(
+            &root,
+            &state,
+            &[cwd_args("user-flush", &workspace_s, &["//depot/mixed.txt"])],
+        );
+        assert!(!has_fmt(&flushed, "no such file"), "{flushed:#?}");
+        assert!(state.read_ok().have.contains_key(&have_key("wsa", "//depot/Mixed.TXT")));
+        let diff = run(
+            &root,
+            &state,
+            &[with_args("user-diff2", &["//depot/mixed.txt", "//depot/other.txt"])],
+        );
+        assert!(!has_fmt(&diff, "no such file"), "{diff:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn case_mode_repo_and_server_specs_resolve_mixed_case_names() {
+        let (root, state, _workspace_s) = case_workspace("case-admin-specs");
+        let repo_spec = "Repo:\t//depot/Project/Repo\n\nOwner:\talice\n\nDescription:\n\tfixture\n\nDefaultBranch:\tmain\n\nOptions:\tlfs\n";
+        let saved_frames = run(&root, &state, &[update_spec("dm-UpdateRepoSpec", repo_spec)]);
+        assert!(
+            has_fmt(&saved_frames, "saved.")
+                && has_field(&saved_frames, "repoName", "//depot/Project/Repo"),
+            "{saved_frames:#?}"
+        );
+        let fetched = run(
+            &root,
+            &state,
+            &[with_args("user-repo", &["-o", "//depot/project/repo"])],
+        );
+        assert!(has_field(&fetched, "data", "Repo:\t//depot/Project/Repo"), "{fetched:#?}");
+        let collision = run(
+            &root,
+            &state,
+            &[update_spec("dm-UpdateRepoSpec", &repo_spec.replace("Project/Repo", "project/repo"))],
+        );
+        assert!(has_fmt(&collision, "differs only by case"), "{collision:#?}");
+
+        let server_spec = "ServerID:\tProxy-One\n\nType:\tproxy\n\nServices:\tstandard\n\nDescription:\n\tfixture\n";
+        let saved_frames = run(&root, &state, &[update_spec("dm-UpdateServerSpec", server_spec)]);
+        assert!(
+            has_fmt(&saved_frames, "saved.") && has_field(&saved_frames, "serverName", "Proxy-One"),
+            "{saved_frames:#?}"
+        );
+        let fetched = run(&root, &state, &[with_args("user-server", &["-o", "PROXY-ONE"])]);
+        assert!(has_field(&fetched, "data", "ServerID:\tProxy-One"), "{fetched:#?}");
+        let deleted = run(&root, &state, &[with_args("user-server", &["-d", "proxy-one"])]);
+        assert!(has_fmt(&deleted, "deleted."), "{deleted:#?}");
+        assert!(state.read_ok().servers.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

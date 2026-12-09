@@ -5,10 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-09): 1246 numbered records, contiguous 1-1246, and every
+Index status (2026-12-09): 1276 numbered records, contiguous 1-1276, and every
 record stays named below. The ranges 989-998 (#471), 999-1008 (#508),1089-1098 (#512), 1099-1108 (#518), 1109-1118 (#514), 1119-1128 (#479),
 1129-1138 (#475), 1139-1148 (#511), 1149-1158 (#510), 1159-1168 (#478),
-1169-1178 (#549), 1207-1216 (#554), 1217-1226 (#555), 1227-1236 (#557) and 1237-1246 (#556) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
+1169-1178 (#549), 1207-1216 (#554), 1217-1226 (#555), 1227-1236 (#557), 1237-1246 (#556), 1247-1256 (#558), 1257-1266 (#559) and 1267-1276 (#560) were added in order. The earlier 1-597 records are unchanged. The batch 2records cover capture clearing, shelf promotion acknowledgements, the
 unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
@@ -3541,3 +3541,27 @@ client-spec maps for field construction, and qualified exact/prefix lookups
 keep their bounded result list. fstat has no result-count limit in this server;
 the client refuses `fstat -m`. The flag-off path keeps the whole-map snapshot.
 With both lanes present the evidence index is contiguous through 1256.
+
+## Case-insensitive lookup coverage (issue #560, 2026-12-09)
+
+Remaining path and specification lookups now use the stored-key helpers, the
+enable-time inventory names existing case-only variants and no command picks a
+variant without an exact spelling. This lane adds 1267-1276 after lane #559
+recorded 1257-1266; no earlier record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1267-case-lookup-inventory.txt`](1267-case-lookup-inventory.txt) | #560 | Full exact-lookup inventory, converted categories and deliberate exact-name exceptions. |
+| [`1268-case-variant-report.txt`](1268-case-variant-report.txt) | #560 | Live `-C1` startup inventory of paths, label specs and typemap patterns, plus the empty-set report. |
+| [`1269-case-variant-refusal.txt`](1269-case-variant-refusal.txt) | #560 | Live refusal of a differently-cased ambiguous name and successful exact spelling. |
+| [`1270-case-spec-lookups.txt`](1270-case-spec-lookups.txt) | #560 | Unload/reload, client, stream and job fixtures with mixed-case operands. |
+| [`1271-case-label-lookups.txt`](1271-case-label-lookups.txt) | #560 | Label save, labelsync, tag and delete fixtures on one stored label key. |
+| [`1272-case-path-lookups.txt`](1272-case-path-lookups.txt) | #560 | Flush, two-path diff, hydration and conflict-check fixtures on stored paths. |
+| [`1273-case-admin-spec-lookups.txt`](1273-case-admin-spec-lookups.txt) | #560 | Repo and server spec fixtures plus case-only save refusal. |
+| [`1274-case-default-regression.txt`](1274-case-default-regression.txt) | #560 | Exact-mode live and unit regression; no inventory and no case folding. |
+| [`1275-case-audit-tests.txt`](1275-case-audit-tests.txt) | #560 | Eight new focused tests and the full binary suite result. |
+| [`1276-case-audit-checks.txt`](1276-case-audit-checks.txt) | #560 | Test/check/prose/whitespace results and honest residual list. |
+
+Residual: ASCII folding only, the GUI "test a path" mirror is still exact,
+authentication and protection names stay exact by design, and lookups keyed by
+a name already read from a stored record remain exact.

@@ -1,0 +1,28 @@
+Case-insensitive mode: no silent variant selection (issue #560)
+
+The enable-time inventory names each case-only group. A command argument that
+matches a group without spelling one of its stored names exactly is refused
+before the handler runs, so no lookup can select a variant on the caller's
+behalf.
+
+Live refusal
+
+The fixture from 1268 was served on a loopback port with `-C1`.
+
+  $ fcc files //depot/MIX.TXT
+  The name '//depot/MIX.TXT' has case-only variants in stored paths or specs; spell one of the stored names exactly. The server does not choose a variant.
+
+No depot row was reported and the request made no state change.
+
+Exact spelling
+
+  $ fcc files //depot/Mix.TXT
+  //depot/Mix.TXT#0 -  change 0 ()
+  //depot/mix.txt#0 -  change 0 ()
+
+A pattern query returns both stored rows; it does not resolve a name to one
+variant. Single-name lookups (spec reads, deletes and history reads) use the
+same refusal rule.
+
+The stored-key helpers also return no entry when a map holds two spellings that
+match a lookup and no exact key exists. An exact key still wins.

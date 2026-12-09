@@ -1,0 +1,32 @@
+Case-insensitive lookup coverage: checks and residual (issue #560)
+
+Checks
+
+  CARGO_TARGET_DIR=<shared target> cargo test -p forcecraft --bin forcecraft
+    442 passed, 0 failed
+  CARGO_TARGET_DIR=<shared target> cargo check -p forcecraft
+    finished without warnings from this change
+  ./scripts/check-original-prose.sh
+    passed
+  git diff --check
+    passed
+
+Live checks
+
+  -C1 startup with case variants printed the inventory in 1268.
+  A differently-cased name was refused without selecting a variant (1269).
+  An exact spelling was served with both stored rows (1269).
+  A default-mode server printed no inventory and did not fold case (1274).
+
+Residual
+
+- Case folding is ASCII only. Non-ASCII spellings remain byte-distinct.
+- The GUI "test a path" mirror still uses the exact-case rule; it does not read
+  the server mode. Case-insensitive fixtures are checked through the server.
+- Authentication, protection-group and credential namespaces keep exact names
+  by design; they are not depot paths or specifications.
+- Exact-mode behavior is unchanged: the stored-key helpers only scan for a
+  case-insensitive match when the mode is enabled, and the inventory is only
+  emitted on a server that starts with the mode enabled or persisted.
+- Lookups keyed by a name already loaded from a stored record stay exact. They
+  operate on the stored spelling and are not command-supplied names.
