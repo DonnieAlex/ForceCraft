@@ -3540,7 +3540,6 @@ Residual: fstat still clones the client's opened, have, attribute and
 client-spec maps for field construction, and qualified exact/prefix lookups
 keep their bounded result list. fstat has no result-count limit in this server;
 the client refuses `fstat -m`. The flag-off path keeps the whole-map snapshot.
-With both lanes present the evidence index is contiguous through 1256.
 
 ## Case-insensitive lookup coverage (issue #560, 2026-12-09)
 
@@ -3565,3 +3564,30 @@ recorded 1257-1266; no earlier record was renumbered.
 Residual: ASCII folding only, the GUI "test a path" mirror is still exact,
 authentication and protection names stay exact by design, and lookups keyed by
 a name already read from a stored record remain exact.
+## Replication snapshot replay and stamp commit (issue #559, 2026-12-09)
+
+Signed snapshots now carry a replay identity of timestamp plus the digest of
+the exact signed payload. An equal timestamp with different bytes is refused;
+the identical frame stays idempotent. The accepted stamp is committed with the
+state in one metadata transaction, and a failed commit restores the previous
+in-memory state. This lane adds 1257-1266 after lane #558 recorded 1247-1256; no earlier
+record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1257-replay-rule.txt`](1257-replay-rule.txt) | #559 | Timestamp-plus-digest decision table; equal-timestamp last-write-wins is gone. |
+| [`1258-stamp-transaction.txt`](1258-stamp-transaction.txt) | #559 | Stamp row shares the state transaction; the file mirror is written afterwards. |
+| [`1259-idempotency.txt`](1259-idempotency.txt) | #559 | Signed window, duplicate handling, blob fetch and forwarding counter tests retained. |
+| [`1260-two-server-replay.txt`](1260-two-server-replay.txt) | #559 | Two live servers: capture, older replay, equal-second replacement, exact re-send. |
+| [`1261-equal-timestamp-test.txt`](1261-equal-timestamp-test.txt) | #559 | In-window equal-timestamp replacement refused; state, reload and stamp unchanged. |
+| [`1262-crash-window-test.txt`](1262-crash-window-test.txt) | #559 | Deterministic pre-commit failure leaves old state and stamp, then retries cleanly. |
+| [`1263-test-runs.txt`](1263-test-runs.txt) | #559 | 18 replication unit tests, 7 replication integration tests, 436 bin tests. |
+| [`1264-checks.txt`](1264-checks.txt) | #559 | Check, prose and whitespace results; lane numbering boundary. |
+| [`1265-docs-and-boundary.txt`](1265-docs-and-boundary.txt) | #559 | Operator doc changes and unchanged wire/blob/forwarding behavior. |
+| [`1266-summary.txt`](1266-summary.txt) | #559 | Delivered behavior, numbering boundary and honest residual list. |
+
+Residual: no live interoperability matrix was re-run by this lane. Legacy
+unsigned mode still has no replay ordering; a legacy root with only a timestamp
+mirror refuses equal-timestamp retries until a strictly newer snapshot arrives.
+
+With both lanes present the evidence index is contiguous through 1276.

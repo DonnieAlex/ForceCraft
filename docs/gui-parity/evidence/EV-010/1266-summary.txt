@@ -1,0 +1,16 @@
+# Replication replay hardening summary (issue #559)
+
+Delivered: equal-timestamp snapshots with different signed payloads are
+refused; identical signed re-sends remain idempotent; the accepted stamp is
+committed with the state in one metadata transaction; a failed commit restores
+the previous in-memory state and leaves both the durable state and stamp
+untouched. A two-server test and a deterministic failure-point test cover the
+new rules.
+
+Evidence is recorded in 1257-1266. Those numbers follow lane #558's 1247-1256
+range; no earlier record was renumbered.
+
+Residual: the live-frame and interoperability matrix was not re-run by this
+lane. Legacy unsigned mode still has no replay ordering, as documented, and a
+legacy root with only a timestamp mirror refuses equal-timestamp retries until
+it accepts a strictly newer snapshot.

@@ -1,0 +1,18 @@
+# Deterministic crash-window test (issue #559)
+
+`a_crash_before_the_stamp_commit_keeps_the_old_state_and_stamp` applies a
+first snapshot, then arms a test-only flag in the metadata store that returns
+an error immediately before the next stamped transaction commits. This stops
+at the exact failure point that previously separated state commit from stamp
+file update; no process kill or timing race is involved.
+
+Assertions after the induced failure:
+
+- the peer receives an explicit replication failure;
+- the live state still matches the first snapshot and has no new file row;
+- a fresh metadata load also matches the first snapshot;
+- the durable stamp row is byte-for-byte the previously recorded row.
+
+With the flag cleared, the same newer frame is retried successfully. The live
+state and the reloaded state then match the second snapshot and the stamp
+advances to its timestamp.

@@ -1,0 +1,19 @@
+# Idempotency and window behavior retained (issue #559)
+
+Existing replication tests were re-run unchanged where their behavior is still
+required:
+
+- `reapplying_a_replica_snapshot_is_idempotent` — the same signed frame leaves
+  the same rows, counters and two CAS objects, and does not move the stamp.
+- `an_in_window_duplicate_signed_frame_is_applied_idempotently` — a retry
+  inside a 120-second configured window produces no error frame and does not
+  advance any counter.
+- `a_signed_frame_outside_the_configured_window_is_rejected` — expired and
+  future frames get the explicit clock-window error; the same body inside the
+  window still installs afterwards.
+- `a_push_without_a_reachable_master_keeps_the_last_good_state`,
+  `a_push_with_a_partial_blob_fetch_keeps_the_last_good_state` and
+  `a_push_without_an_advertised_address_does_not_fall_back_to_metadata_only` —
+  blob transport and content fail-closed behavior are unchanged.
+- Forwarded-frame counter tests in `replication_forward.rs` still pass; the
+  forwarding sequence remains a separate metadata row and was not touched.

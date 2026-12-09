@@ -1,0 +1,11 @@
+# Targeted checks (issue #559)
+
+- `CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo check -p forcecraft`: finished clean.
+- `./scripts/check-original-prose.sh`: `original-prose: ok`.
+- `git diff --check`: clean; no whitespace errors.
+- No new assets, binaries, screenshots or translations were added.
+- The failure hook is behind `#[cfg(test)]` and cannot be armed by a peer.
+
+`check-evidence-index.sh` is contiguous through 1266 after lane #558's
+1247-1256 records merge into this branch. Records 1257-1266 were numbered
+without renumbering or claiming that earlier range.

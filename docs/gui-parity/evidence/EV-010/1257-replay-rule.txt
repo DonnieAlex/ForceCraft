@@ -1,0 +1,22 @@
+# Replication snapshot replay rule (issue #559)
+
+A signed snapshot's replay identity is the pair (frame timestamp, digest of
+the exact signed payload bytes). The MAC already covers every payload byte, so
+rewriting any file, change, open, counter or have row changes the digest even
+when the timestamp is unchanged.
+
+Decision table at the receiver:
+
+| Incoming frame | Decision |
+|---|---|
+| timestamp newer than the durable stamp | install |
+| timestamp older than the durable stamp | refuse as a stale replay |
+| equal timestamp and equal payload digest | idempotent re-send; no state or stamp change |
+| equal timestamp and different payload digest | refuse as a replay attempt |
+
+This replaces the previous equal-timestamp last-write-wins rule. A body
+captured in the 300-second signed window can still be re-sent, but it becomes a
+no-op; it can no longer replace a different snapshot accepted at that second.
+
+No wire field, command name, field order or accepted value changed. The digest
+is computed locally over the payload the sender signed.

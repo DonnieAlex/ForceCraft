@@ -18,6 +18,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -2086,6 +2088,76 @@ pub struct SaveReport {
     pub sql_changes: usize,
 }
 
+/// Accepted replication stamp. The timestamp and the digest of the exact
+/// signed payload travel together so an equal timestamp cannot silently swap
+/// one snapshot for another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicationStamp {
+    pub timestamp: u64,
+    pub payload_digest: String,
+}
+
+impl ReplicationStamp {
+    fn encode(&self) -> String {
+        format!("{} {}", self.timestamp, self.payload_digest)
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let mut fields = text.split_whitespace();
+        let timestamp = fields.next()?.parse().ok()?;
+        let payload_digest = fields.next().unwrap_or_default().to_string();
+        Some(Self {
+            timestamp,
+            payload_digest,
+        })
+    }
+}
+
+/// Deterministic failure point for the replication crash-window test. When
+/// set, the next stamped save returns before its transaction commits, which is
+/// exactly the window in which a state commit and its stamp must stay together.
+#[cfg(test)]
+pub static FAIL_REPLICATION_COMMIT: AtomicBool = AtomicBool::new(false);
+
+const REPLICATION_STAMP_KEY: &str = "replication-stamp";
+
+/// Read the durable replication stamp. A root that has never applied a signed
+/// snapshot has none; the caller may then fall back to a legacy stamp file.
+pub fn replication_stamp(root: &str) -> io::Result<Option<ReplicationStamp>> {
+    if !exists(root) {
+        return Ok(None);
+    }
+    let conn = open(root)?;
+    let body: Option<String> = conn
+        .query_row(
+            "SELECT body FROM meta WHERE key = ?1",
+            params![REPLICATION_STAMP_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    body.map(|text| {
+        ReplicationStamp::decode(&text).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stored replication stamp is malformed",
+            )
+        })
+    })
+    .transpose()
+}
+
+/// Commit one replication stamp in the same transaction as the state it
+/// describes. No other save path may move the stamp, or a crash could pair a
+/// newer state with an older accepted replay guard.
+pub fn save_with_replication_stamp(
+    root: &str,
+    state: &mut State,
+    stamp: &ReplicationStamp,
+) -> io::Result<()> {
+    save_reporting_with_stamp(root, state, Some(stamp)).map(|_| ())
+}
+
 /// Persist one transaction: the meta row, every dirty file/change/opened/have
 /// entry, every dirty generic spec, and deletions for removed entities.
 /// Tracking is cleared only after the transaction commits.
@@ -2097,6 +2169,14 @@ pub fn save(root: &str, state: &mut State) -> io::Result<()> {
 /// tests can assert that a save is proportional to the dirty set rather than to
 /// the size of the store; production callers use [`save`].
 pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
+    save_reporting_with_stamp(root, state, None)
+}
+
+fn save_reporting_with_stamp(
+    root: &str,
+    state: &mut State,
+    stamp: Option<&ReplicationStamp>,
+) -> io::Result<SaveReport> {
     let file_dirty: Vec<String> = state.files.dirty_keys().iter().cloned().collect();
     let file_removed: Vec<String> = state.files.removed_keys().iter().cloned().collect();
     let change_dirty: Vec<u32> = state.changes.dirty_keys().iter().copied().collect();
@@ -2216,6 +2296,14 @@ pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
         params![meta_json],
     )
     .map_err(io_err)?;
+
+    if let Some(stamp) = stamp {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+            params![REPLICATION_STAMP_KEY, stamp.encode()],
+        )
+        .map_err(io_err)?;
+    }
 
     let mut report = SaveReport::default();
 
@@ -2434,6 +2522,14 @@ pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
     save_spec_map!(attributes, "attributes");
     save_spec_map!(undo_blobs, "undo_blobs");
     save_spec_set!(undo_delete, "undo_delete");
+
+    #[cfg(test)]
+    if stamp.is_some() && FAIL_REPLICATION_COMMIT.swap(false, Ordering::SeqCst) {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "simulated replication commit failure",
+        ));
+    }
 
     tx.commit().map_err(io_err)?;
     report.sql_changes = conn.total_changes() as usize;

@@ -1,0 +1,20 @@
+# Two-server signed replay test (issue #559)
+
+`replication_snapshot_replay_is_refused_between_two_servers` starts a source
+server and a second server on loopback. The source receives two submitted
+files. The receiver pulls the first snapshot, then receives signed bodies
+built from captured source snapshots at test-controlled timestamps.
+
+Observed through protocol reads on the receiver:
+
+- the first captured body installs and records its stamp;
+- the identical frame re-sends without an error and without moving the stamp;
+- a newer body from the second file installs and exposes both files;
+- replaying the first captured body reports `older than the state already
+  applied` and leaves both files and the stamp unchanged;
+- the first body re-signed at the newest second reports `already applied here`
+  and leaves both files and the stamp unchanged;
+- the exact newest body still re-sends without an error.
+
+The blob-fetch path is exercised because the pushed bodies reference content
+that the receiver does not yet hold; `masterAddr` points at the source server.
