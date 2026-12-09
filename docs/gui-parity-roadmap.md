@@ -40,9 +40,10 @@ Remaining partial or unsupported work:
   scope for 0.2.x
   ([decision 0008](decisions/0008-dvcs-transfer-boundary.md), #288/#303/#515).
 - P2-12: Open With, single-instance focus, local file drop, launch-path intake
-  and a per-user Linux `.desktop` registration work; the release tarball does
-  not yet install the association (#459,
-  [`os-integration.md`](os-integration.md)).
+  and the per-user Linux `.desktop` registration work. The release tarball now
+  ships the registration script as an opt-in post-install step for `text/plain`
+  (#459/#557, [`os-integration.md`](os-integration.md)). Windows and macOS
+  remain out of scope.
 - Smaller residuals: P1-3 video and compressed-audio external-open (WAV preview and syntax
   highlighting are delivered), P1-7 charset conversion (fixed UTF-8;
   [decision 0009](decisions/0009-charset-boundary.md)); P2-10 live update
