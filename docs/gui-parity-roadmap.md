@@ -9,12 +9,12 @@ reference desktop client against `Gui/src/main.rs`. It is a roadmap, not a
 specification of vendor internals: every row states what was observed, how
 confident that observation is, and what ForceCraft still needs.
 
-## Status as of 2026-12-07
+## Status as of 2026-12-08
 
 Completion: P0 19/19 and P1 17/17 rows have live acceptance records; named
 sub-items remain partial. P2 is 13/13 assessed: 4 full, 7 partial with named
 residuals, and 2 blocked with a supported subset. Evidence is the contiguous
-EV-010 set, 898 records numbered 1–898, indexed in
+EV-010 set, 1206 records numbered 1–1206, indexed in
 [`gui-parity/evidence/EV-010/README.md`](gui-parity/evidence/EV-010/README.md);
 row status and acceptance links are on the
 [parity board](gui-parity/README.md).
@@ -30,21 +30,23 @@ comparison; it is not a current gap list.
 
 Remaining partial or unsupported work:
 
-- P2-8: local Find File and `fcc grep` are supported; hosted search and code
-  review are not, and the controls are disabled with reasons
-  ([decision 0003](decisions/0003-search-review-boundary.md), #291/#304).
+- P2-8: local Find File, `fcc grep` and the desktop Find Text result view are
+  supported; hosted search and code review are not, and the controls are
+  disabled with reasons
+  ([decision 0003](decisions/0003-search-review-boundary.md), #291/#304/#475).
 - P2-5: the repo spec/list/read subset and explicit unsupported messages are
-  live-verified; clone, fetch and push remain unsupported because the core has
-  no DVCS transfer commands (#288/#303).
+  live-verified; transfer, remote records and offline packages stay out of
+  scope for 0.2.x
+  ([decision 0008](decisions/0008-dvcs-transfer-boundary.md), #288/#303/#515).
 - P2-12: Open With, single-instance focus, local file drop, launch-path intake
   and a per-user Linux `.desktop` registration work; the release tarball does
   not yet install the association (#459,
   [`os-integration.md`](os-integration.md)).
 - Smaller residuals: P0-14 Streams owner/date/options and P0-10 Copy/Clear;
-  P1-3 syntax highlighting and audio/video, P1-7 charset conversion (fixed
-  UTF-8; [decision 0009](decisions/0009-charset-boundary.md)), P1-17 MOTD;
-  P2-2 per-job-view columns, P2-3 cross-root content equality, P2-4
-  Maya/non-PNG thumbnails, and P2-10 live update check/analytics/MOTD.
+  P1-3 video and compressed-audio external-open (WAV preview and syntax
+  highlighting are delivered), P1-7 charset conversion (fixed UTF-8;
+  [decision 0009](decisions/0009-charset-boundary.md)); P2-10 live update
+  check and analytics (MOTD is delivered, #474).
 
 Platform scope: Linux x86_64 is supported. The Windows live service smoke
 remains open (#235), and macOS is unsupported. See

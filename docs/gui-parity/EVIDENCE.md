@@ -33,76 +33,23 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 | **EV-007** | Settings persistence inspection: only `server`, `user`, `client`, `cwd`, `insecure` are saved; layout/tabs/columns/filters are not | Implementation source | Available | `Gui/src/main.rs` anchors `settings_path`, `load_settings`, `save_settings`, `App::new`, `persist_settings` | Direct source |
 | **EV-008** | Command/menu coverage inspection: `Action::Noop` remains; 161 `Noop` references in menu definitions; many commands are shells | Implementation source | Available | `Gui/src/main.rs` anchors `Action`, `handle_action`, `menu_defs` | Direct source |
 | **EV-009** | Build/check of the GUI after the P0-0 safety gate | Build | Available | `cargo build -p forcecraft-gui` clean at commit `3c7fb86` | Direct build |
-| **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-08): disposable server/workspace, numbered records through 1178 after the ordered batch additions, across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary (re-verified), theme re-verification, the GUI accessibility audit (focus order, labels, disabled reasons and contrast), the live AT-SPI accessibility follow-up (window, menu, form, navigation, row, thumbnail, Find Text, job-view and MFA names plus a 50-step focus order), the GUI MFA login challenge and the fixed-UTF-8 charset limits, the GUI thumbnail cache eviction pass, the expanded thumbnail formats and stored scene previews, the HTML tab sanitizer tests, the image/folder diff edge cases (dimensions, unreadable and oversized images, cross-root caveat, classification, cap and folder revision refusal), the dashboard partial-refresh and reconnect recovery run, the theme surface, the client-boundary sync/submit cancel run, optional per-view columns, per-job-view column layouts, bounded Preview syntax highlighting, bounded PCM WAV media preview and codec blockers, GUI MFA management, administrative lock recovery, typemap canonicalisation, documented filetype semantics, bounded replica write/lock forwarding, the fixed-UTF-8 charset refusals, and the local help-topic surface | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
+| **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-08): disposable server/workspace, numbered records through 1206 after the ordered batch additions, across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary (re-verified), theme re-verification, the GUI accessibility audit (focus order, labels, disabled reasons and contrast), the live AT-SPI accessibility follow-up (window, menu, form, navigation, row, thumbnail, Find Text, job-view and MFA names plus a 50-step focus order), the GUI MFA login challenge and the fixed-UTF-8 charset limits, the GUI thumbnail cache eviction pass, the expanded thumbnail formats and stored scene previews, the HTML tab sanitizer tests, the image/folder diff edge cases (dimensions, unreadable and oversized images, cross-root caveat, classification, cap and folder revision refusal), the dashboard partial-refresh and reconnect recovery run, the theme surface, the client-boundary sync/submit cancel run, optional per-view columns, per-job-view column layouts, bounded Preview syntax highlighting, bounded PCM WAV media preview and codec blockers, GUI MFA management, administrative lock recovery, typemap canonicalisation, documented filetype semantics, bounded replica write/lock forwarding, the fixed-UTF-8 charset refusals, the local help-topic surface, the final-review admin/output/GUI fixes and the security hardening pass | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
 | **EV-011** | Companion source audit: per-action wiring matrix, view/dialog states, filter facade, persistence surface, destructive-action risks, ownership hotspots. Includes `action-inventory.csv` (338 action rows) and `dialog-view-inventory.csv` (82 rows). | Implementation source audit | Available | [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md), [`action-inventory.csv`](action-inventory.csv), [`dialog-view-inventory.csv`](dialog-view-inventory.csv) | High for source anchors; medium for "live" semantics (command fired, reply not asserted) |
 
-> Index refresh (2026-12-08): this change adds the charset records 1049-1058
-> (#473). Records 1029-1038 (#509) are already merged and 1039-1048 (#516)
-> merges before it, so the merged set is contiguous 1-1058, and every record is
-> named here or in `evidence/EV-010/README.md`. Issue #164 added the stream
-> workspace and
-> CLI/GUI stream parity records 598–607; issue #210 added the strict-WAL
-> SIGKILL/counter records 608–609; issue #162 added the stream populate/import
-> records 610–614; issue #303 added the repository/DVCS command-surface records
-> 615–620; issue #288 added the live desktop DVCS subset records 621–630;
-> issue #302 added the native administration panel records 631–640; issue #166
-> added the fresh-server stream acceptance records 641–650; issue #304 added
-> the local search and review-service boundary records 651–655; issue #289
-> added the administration re-verification records 656–665; issue #291 added
-> the search and review boundary re-verification records 666–675; issue #290
-> added the theme re-verification records 676–685; issue #192 added the GUI
-> accessibility records 686–695; issue #197 added the GUI MFA/charset records
-> 696–705; issue #201 added the GUI thumbnail cache eviction records 706–715;
-> issue #202 added the HTML tab sanitizer records 716–717; issue #199 added the
-> image/folder diff edge-case records 718–727; issue #200 added the dashboard
-> partial-refresh and reconnect recovery records 728–737; issue #450 added the
-> M8 parity rerun records 760–761; issue #458 added the theme-surface records
-> 762–766; issue #456 added the cancel build/live/test records 767–777.
-> The nested 738–759 records are the context-menu, localisation and screenshot
-> helper sets named in `evidence/EV-010/README.md`.
+> Index refresh (2026-12-08): the EV-010 numbered set is complete at 1206
+> records, contiguous 1-1206, and every record is named here or in
+> `evidence/EV-010/README.md`. Records 1-597 are the original live run;
+> 598-928 cover streams, repo/DVCS, administration, search boundaries, theme,
+> accessibility, MFA/charset, thumbnails, sanitizer, image/folder diff,
+> dashboard recovery, the 0.2.0 release work and the batch-1/2 reviews;
+> 929-1206 cover batches 3-4, the compatibility work and the final independent
+> reviews, including the server/client/GUI fix lanes.
 >
-> Issue #465 added the optional-column records 849–858; issue #463 added the
-> lock enforcement and admin recovery records 859–868; issue #467 added the
-> typemap canonicalisation and case records 869–878. Issue #464 adds the
-> bounded replica write/lock forwarding records 879–888 (design, supported
-> subset, unit tests, two-server acceptance run, per-case state checks, checks
-> and summary). Issue #465 added the optional per-view column records 849–858;
-> issue #463 added the lock enforcement and admin recovery records 859–868;
-> issue #467 added the typemap records 869–878; issue #464 added the bounded
-> replica forwarding records 879–888; issue #466 added the GUI MFA management
-> records 889–898. Issue #468 added the per-job-view column records 929–938
-> (design, save/apply, relaunch, malformed entry, removed id, reset, global
-> fallback, tests, checks and summary). See
-> [`evidence/EV-010/README.md`](evidence/EV-010/README.md#saved-job-view-columns-2026-12-08).
-> Issues #477, #469, #506 and #470 added records 939–978. Issue #507 added the
-> filetype keyword, mode-bit, auto-detection, alias, retention and check
-> records 979–988 (see
-> [`evidence/EV-010/README.md`](evidence/EV-010/README.md#documented-filetype-semantics-2026-12-08)).
-> Issue #471 adds the bounded Preview syntax-highlighting records 989–998
-> (Rust and raw live frames, design, formats, caps and fallback, tests, check,
-> repository checks, summary and residual). See
-> [`evidence/EV-010/README.md`](evidence/EV-010/README.md#bounded-preview-syntax-highlighting-2026-12-08).
-> Issue #508 added the machine-readable/global-output records 999–1008 and
-> issue #517 added the fail-closed randomness records 1009–1018. Issue #472 adds
-> the bounded media-preview records 1019–1028 (design, PCM WAV sample and
-> waveform, unsupported codec, time cap, over-cap refusal, missing local copy,
-> focused tests, check and summary). See
-> [`evidence/EV-010/README.md`](evidence/EV-010/README.md#bounded-media-preview-2026-12-08).
-> Issue #473 adds the fixed-UTF-8 decision records 1049-1058 (decision,
-> command-line and configured-value refusals, non-UTF-8 argument and preview
-> failures, focused tests, checks and summary). See
-> [`evidence/EV-010/README.md`](evidence/EV-010/README.md#charset-boundary-2026-12-08).
-> Issue #478 adds the live AT-SPI accessibility follow-up records 1159-1168
-> (method, baseline gaps, focus order, shell/menu labels, rows and thumbnails,
-> Find Text, MFA, MOTD, checks and summary). The reserved ranges 1139-1148
-> (#511) and 1149-1158 (#510) merge before this range, so the merged set is
-> contiguous 1-1168 and no record was renumbered.
-> At this change's head the GUI suite passes 406 tests; the earlier full
-> workspace total was 1076 (server 577 including the three replication
-> integration tests, client 129, GUI 370); `cargo check -p forcecraft-gui` is
-> clean, and the 42/42 command, 70/70 authorization, daemon and topology
-> harnesses plus 69/69 client and 81/81 server parity were green in the batch-2
-> gate.
+> At this head the GUI suite passes 431 tests; the full workspace total is
+> 1292 (server 651, client 210, GUI 431);
+> `cargo check -p forcecraft-gui` is clean, and the 42/42 command, 70/70
+> authorization, daemon and topology harnesses plus 69/69 client and 81/81
+> server parity were green in the final gate.
 
 > EV-006 is deliberately a directory link. The parallel RE effort owns its file
 > names; do not invent or create files under `docs/re/`. When a file lands, add

@@ -55,7 +55,7 @@ Those strings are isolated (for example `Server/src/spec_help.rs`) and marked co
 ### Status snapshot (last refreshed 2026-12-08, batch 2 close-out)
 
 Last refreshed 2026-12-08 against merged `origin/master`. The numbered EV-010
-set is complete at 1028 records, contiguous 1–1028 (issue #303 added 615–620, #195 added 750–759,
+set is complete at 1206 records, contiguous 1–1206 (issue #303 added 615–620, #195 added 750–759,
 issue #288 added 621–630, issue #302 added 631–640, issue #166 added 641–650,
 issue #304 added 651–655, issue #289 added 656–665, issue #291 added 666–675,
 issue #290 added 676–685, issue #192 added 686–695, issue #197 added
@@ -65,10 +65,8 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 767–777, #451 added 778, #459 added 779–798, #452 added 799–808, #453 added
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
-#466 added 889–898). Later records extend the same set to 1028: #471 added
-989–998, #508 added 999–1008, #517 added 1009–1018 and #472 added the bounded
-media-preview records 1019–1028. The last full workspace run recorded
-1076 tests (server 577, client 129, GUI 370); the GUI suite is 405 tests at
+#466 added 889–898). Later records extend the same set to 1206 through the merged batches and the final reviews. The last full workspace run recorded
+1292 tests (server 651, client 210, GUI 431); the GUI suite is 431 tests at
 this head across nine unit targets, one replication integration target and two
 doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
 client 69/69 and server 81/81 in both.
@@ -83,11 +81,11 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (1028 numbered
-evidence items, contiguous 1–1028). Client parity: 69/69. Server parity: 81/81
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (1206 numbered
+evidence items, contiguous 1–1206). Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
-and store+lazy modes. The last full workspace run recorded 1076 tests (server
-577, client 129, GUI 370); the GUI suite is 405 tests at this head, across nine
+and store+lazy modes. The last full workspace run recorded 1292 tests (server
+651, client 210, GUI 431); the GUI suite is 431 tests at this head, across nine
 unit targets, one replication integration target and two empty doc-test targets.
 
 ## 1. Purpose and rules of engagement
@@ -243,7 +241,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P2-7 | A | Theming parity: Light/Dark/system, icon scaling, app/content/log fonts, item counts | Done (fully verified live, 2026-12-07; palette contrast, icon scaling, three font pickers and the detail-tab count toggle; #290/#192/#458) | unassigned (A) | Switch theme and icon scale without unexpected restart surprises. | EV-001 §10 P2-7; EV-010 `588`–`597`, `676`–`685`, `763`–`766`, `live-gui-theme.txt`, `685-live-gui-theme.txt`, `766-live-gui-theme-surface.txt`; EV-002 `configure_style`, Display prefs | `theme.rs`, `workflows/preferences.rs`; now `main.rs:apply_theme`, `main.rs:apply_icon_prefs`, `main.rs:apply_font_prefs`, `main.rs:configure_style`, `main.rs:pref_display_page`, `main.rs:pref_fonts_page`, `main.rs:paint_focus_ring` | P0-1 |
 | P2-8 | C | reference search and code review service/Code Review: engine chooser, review actions, status links | Blocked for the hosted service (no index or review endpoint; #291, #304). Local Find File and Find Text run live core commands; hosted search, every review action and the service/review controls remain disabled, with decision 0003. The local content view landed under #475. | unassigned (C) | Hosted: search indexed content; open/add a changelist to a review from the UI. Local subset: Find File returns live rows; Find Text runs `user-grep`, shows bounded file/line matches with a cap/more-results state, handles no matches, errors and skipped bodies, and jumps to the matched file line and revision. Service/review controls are disabled with a reason and send nothing. | EV-001 §10 P2-8; EV-010 `651-gui-find-boundary.png`–`655-search-review-boundary.txt`, `666-gui-find-boundary.png`–`675-live-search-review-summary.txt`, `1129`–`1138` | `main.rs:search_dialog`, `main.rs:find_text_panel`, `main.rs:run_find_text`, `main.rs:apply_pending_grep_navigation`, `main.rs:menu_defs`; `Client/src/main.rs:command_func`; decision 0003 | P1-14 |
 | P2-9 | A | Localisation/encoding/date-time parity: language, charset handling, server/local time, date formats | Verified (live, 2026-12-06; language pending, charset fixed UTF-8 under [decision 0009](../decisions/0009-charset-boundary.md); #473) | unassigned (A) | Switch date format and time zone; dates render consistently in all views; non-ASCII server text stays readable; unsupported language/charset controls are explicit, and unsupported charset values are refused. | EV-010 `538-gui-display-preferences.png`–`547-live-localisation.txt`, `700`, `740`–`749`, `1049`–`1058`; EV-001 §10 P2-9; EV-002 `display_date`, Display prefs | `state/locale.rs`, `theme.rs`; now `main.rs:display_date`, `main.rs:install_fonts` | P0-1 |
-| P2-10 | A | Update check and analytics toggles with MOTD persistence | Verified (live, 2026-12-06 under decision 0002); MOTD implemented and focused-tested 2026-12-08 under decision 0011; update check/version cap and analytics `[PENDING]`; #293 | unassigned (A) | Controls are off by default and disabled with visible reasons; Check for Updates states that no service exists and contacts nothing; What's New stays local. | EV-010 578-587, 1069–1078; EV-001 §10 P2-10; decisions 0002, 0010 | `state/updates.rs`; now `main.rs:update_policy_rows`, `main.rs:pref_connections_page`, `main.rs:request_motd` | P1-17 |
+| P2-10 | A | Update check and analytics toggles with MOTD persistence | Verified (live, 2026-12-06 under decision 0002); MOTD implemented and focused-tested 2026-12-08 under decision 0011; update check/version cap and analytics `[PENDING]`; #293 | unassigned (A) | Controls are off by default and disabled with visible reasons; Check for Updates states that no service exists and contacts nothing; What's New stays local. | EV-010 578-587, 1069–1078; EV-001 §10 P2-10; decisions 0002, 0011 | `state/updates.rs`; now `main.rs:update_policy_rows`, `main.rs:pref_connections_page`, `main.rs:request_motd` | P1-17 |
 | P2-11 † | A | Help surface: System Info, Debugging Info, What's New, help links | Done (fully verified 2026-12-06) | unassigned (A) | Help menu opens System Info and Debugging Info with copyable diagnostics. | EV-001 §3.1 Help; EV-010 548-557 | `workflows/help.rs`; now `main.rs:8614` | P1-17 |
 | P2-12 † | A | OS integration: Open With, file associations, launch paths, single-instance window reuse | Verified (live 2026-12-06 for Open With and single-instance; launch-path intake and the per-user Linux desktop registration implemented 2026-12-07; tarball/package association hook [PENDING]) | unassigned (A) | Open With launches the chosen app; opening a registered file or starting a second Unix launch forwards the path and selects it in the running window; a path outside the workspace or a missing path is refused with a visible reason. | EV-001 §3.1 File; EV-002 `open_external`; EV-010 `558`–`567`, `789`–`798`; `docs/os-integration.md` | `shell/os_integration.rs`; now `main.rs:open_local_target`, `main.rs:openwith_target_from_menu`, `main.rs:main`, `main.rs:parse_launch_args`, `main.rs:InstanceMessage`, `main.rs:apply_launch_path`; `scripts/install-gui-desktop-linux.sh` | P1-8 |
 | P2-13 † | C | Context-menu, double-click and drag-drop preference pages that actually alter behaviour | Verified live (2026-12-06): menus/double-click + local OS file drop; internal file-on-file drag unsupported | unassigned (C) | Edit a context menu and a double-click action; persist and observe the changed behaviour. | EV-010 `568-gui-file-context.png`–`577-live-context-menus.txt`; EV-001 §3.3, §3.4, §6; EV-002 `context_entries` | `workflows/preferences.rs`; now `main.rs:7327` | P0-13 |
