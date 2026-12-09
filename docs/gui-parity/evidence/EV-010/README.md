@@ -3640,3 +3640,31 @@ earlier record was renumbered.
 Residual: the ordinary multi-frame content commands remain outside the subset,
 the replica needs a pull to see a forwarded write, and a failed state save after
 verification is reported as a failure without rolling back the in-memory change.
+The last two gaps are addressed by issue #577 in the records below.
+
+## Forwarded content-write state semantics (issue #577, 2026-12-09)
+
+A replica cannot install one row of a signed full-snapshot replacement without
+creating a divergent depot view, so the pull-only rule stays. The success reply
+now says so explicitly. A save failure after verification restores the one
+file, change, counter and archive state the command staged, and the client is
+never told a change succeeded unless it was durable. This lane adds 1327-1336
+after the 1297-1326 range owned by lanes #574, #575 and #576; no earlier record
+was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1327-pull-only-decision.txt`](1327-pull-only-decision.txt) | #577 | Why no immediate replica-local view; pull remains the only honest refresh. |
+| [`1328-cli-notice.txt`](1328-cli-notice.txt) | #577 | Exact client notice on success and its absence on a failed write. |
+| [`1329-rollback-design.txt`](1329-rollback-design.txt) | #577 | Bounded one-file capture and restore under one state write lock. |
+| [`1330-rollback-add.txt`](1330-rollback-add.txt) | #577 | Failed add leaves no file, change or archive; retry reuses change 1. |
+| [`1331-no-partial-edit.txt`](1331-no-partial-edit.txt) | #577 | Failed edit preserves the prior revision and mirror; retry uses change 2. |
+| [`1332-two-server-refresh.txt`](1332-two-server-refresh.txt) | #577 | Two-server notice, stale replica view and visibility after pull. |
+| [`1333-focused-tests.txt`](1333-focused-tests.txt) | #577 | Replication, integration and binary suite results with the new test names. |
+| [`1334-checks.txt`](1334-checks.txt) | #577 | Cargo check, original prose, whitespace and evidence-index checks. |
+| [`1335-docs-and-boundary.txt`](1335-docs-and-boundary.txt) | #577 | Operator doc changes and the 1297-1326 numbering boundary. |
+| [`1336-summary.txt`](1336-summary.txt) | #577 | Delivered behavior and the honest residual list. |
+
+Residual: the replica still needs a pull for read-your-writes, ordinary
+multi-frame content commands remain outside the subset, the fault is injected
+by a test-only hook, and the live interoperability matrix was not rerun.

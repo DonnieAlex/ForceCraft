@@ -1,0 +1,18 @@
+# Focused test runs (issue #577)
+
+Commands, with `CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target`:
+
+- `cargo test -p forcecraft --test replication_forward`: 14 passed, 0 failed,
+  including `replication_content_write_save_failure_rolls_back_without_partial_state`,
+  `replication_content_write_save_failure_restores_the_previous_revision` and
+  the extended `replication_forwards_one_content_write_and_refreshes_only_on_pull`.
+- `cargo test -p forcecraft replication`: unit filter 21 passed (431 filtered);
+  integration `replication_forward.rs` 12 passed, 0 failed. Other filtered
+  binaries reported 0 selected tests.
+- `cargo test -p forcecraft --bin forcecraft`: 451 passed, 0 failed.
+
+One earlier full replication run had a transient `Connection refused` in the
+pre-existing `replication_forward_replay_is_refused_without_state_change` test
+while other worktrees were building against the shared target directory. The
+single test and the full filter both passed on isolated reruns; no product
+change was made for it.

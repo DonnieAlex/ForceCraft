@@ -1,0 +1,11 @@
+# Build and hygiene checks (issue #577)
+
+With the same `CARGO_TARGET_DIR`:
+
+- `cargo check -p forcecraft`: finished cleanly.
+- `./scripts/check-original-prose.sh`: `original-prose: ok`.
+- `git diff --check`: no whitespace errors.
+- `./scripts/check-evidence-index.sh`: numbered EV-010 set complete and indexed
+  through this lane's 1336 record.
+
+No new asset, vendor prose or vendor binary was added.

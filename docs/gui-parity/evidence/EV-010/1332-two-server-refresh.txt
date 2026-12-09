@@ -1,0 +1,14 @@
+# Two-server refresh behavior (issue #577)
+
+`replication_forwards_one_content_write_and_refreshes_only_on_pull` ran a
+commit server and a read replica as separate processes. The replica pulled the
+empty snapshot, then received one `contentwrite add` for `//depot/fwd.txt`.
+
+The relayed success reply contained both `fwd.txt - added in change` and
+`refreshes only on its next pull`. The commit file listing and archive showed
+the exact body; the replica listed no file and had no archive entry. After a
+1100 ms wait past the snapshot second boundary, a second `p4 pull` installed
+the signed snapshot and the replica then served the file and its bytes.
+
+The failure tests on the same pair confirm that the notice is absent when the
+save fails. Test result: ok.

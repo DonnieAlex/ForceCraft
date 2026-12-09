@@ -1,0 +1,16 @@
+# Pull-only refresh decision (issue #577)
+
+A replica applies no depot row from a forwarded content write. Its state is a
+full signed snapshot replacement from the commit server; installing one row
+locally would leave a partial version of that snapshot with a depot row the
+commit server did not publish in the replica's store. It would also bypass the
+snapshot replay guard and the local have/open view.
+
+The only honest refresh path in this codebase is the next `p4 pull`, which
+installs a signed snapshot and fetches every referenced blob with digest and
+size verification. There is no journal transport to deliver a single change
+safely, so no immediate replica-local view was added. The limitation is stated
+in the client's success reply instead of being left implicit.
+
+`docs/server-replication.md` records the decision and the absence of
+read-your-writes on a replica.
