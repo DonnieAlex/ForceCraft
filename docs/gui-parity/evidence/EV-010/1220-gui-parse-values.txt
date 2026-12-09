@@ -1,0 +1,12 @@
+Streams reply parsing (issue #555, 2026-12-09)
+
+`split_stream_meta` strips the trailing owner/date/options suffix before the
+existing stream-line parser runs. A line from a server without the extension
+has no suffix and parses exactly as before: name, root, type, parent, quoted
+title and optional status stay in wire order.
+
+Focused test `streams_reply_metadata_fills_columns_and_missing_values_are_explicit`
+covers a plain line, a line with real owner (alice), update date and options,
+and a line whose three tokens are empty. The real values reach the three new
+column cells; both lines without values show an explicit unavailable marker
+in all three cells.

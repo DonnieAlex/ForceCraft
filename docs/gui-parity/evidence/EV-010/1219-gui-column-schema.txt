@@ -1,0 +1,18 @@
+Streams column schema (issue #555, 2026-12-09)
+
+`MainTab::Streams` now has three appended columns: `owner` (Owner, 120 px),
+`date` (Date, 110 px) and `options` (Options, 180 px). All three use the
+optional-column constructor, so they are hidden by default and an older
+saved layout keeps its visible columns and order.
+
+The table fills these cells from the parsed stream entry. An empty field
+renders the same explicit unavailable marker used by the other optional
+columns instead of a fabricated value. The stream details panel reads the
+same row cells, so it shows the reply's owner, date and options rather than
+the signed-in user or a fixed option list. The old hardcoded `ParentView:
+none` line is removed because the listing does not supply that field.
+
+Every Streams data load now asks for `user-streams --meta`, including the
+view refresh, the tab activation, the shared refresh and the stream-graph
+load, so the shared row model keeps the same metadata whichever view caused
+the read.

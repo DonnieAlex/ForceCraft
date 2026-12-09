@@ -1,0 +1,14 @@
+Streams layout persistence (issue #555, 2026-12-09)
+
+Two focused tests cover the layout contract for the new columns:
+
+- `streams_columns_are_default_off_and_persist_order_width_and_reset`:
+  all three columns start hidden; enabling owner/options, moving owner to the
+  front and setting widths survives a settings reload; reset restores every
+  schema column with the three new ones hidden again.
+- `streams_unknown_and_removed_saved_columns_are_reconciled`: an unknown
+  saved id is dropped, an unparsable width and a saved zero leave the column
+  hidden, and a layout saved before these columns were added is extended with
+  the three new hidden entries.
+
+`cargo test -p forcecraft-gui optional_column_tests`: 9 passed; 0 failed.

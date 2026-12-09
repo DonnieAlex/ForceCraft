@@ -1,0 +1,15 @@
+Streams metadata reply (issue #555, 2026-12-09)
+
+`user-streams` now accepts a ForceCraft-only `--meta` flag. Without it the
+server emits the same row format and the same wire fields as before, so the
+ordinary stream listing and its clients are unchanged.
+
+With `--meta` each row keeps its original format prefix and appends three
+stored values: owner=%owner%, date=%updateDate% and options=%options%. The
+values come from the stream record in server state: Owner, Update time and
+Options. A blank owner, a non-positive update time and empty options stay
+empty on the wire; the desktop renders each empty token as unavailable.
+
+The flag is ignored by the pattern lookup, so `user-streams --meta //depot/x`
+still filters to that depot path. The unloaded stream listing and the switch
+listing keep their own row formats and are untouched.

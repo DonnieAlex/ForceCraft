@@ -20837,6 +20837,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                // ForceCraft-only `--meta` appends the stored owner, update
+                // date and options to each row for the desktop column set.
+                // Without the flag the row is byte-for-byte the standard
+                // stream list line, so ordinary clients see no change.
+                let with_meta = args.iter().any(|a| *a == b"--meta".as_slice());
                 let pattern = last_nonflag_arg(&msg);
                 let streams = { state.read_ok().streams.clone() };
                 let mut list: Vec<StreamRecord> = streams
@@ -20864,18 +20869,31 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         s.description.clone()
                     };
                     let parent = if s.parent.is_empty() { "none".to_string() } else { s.parent.clone() };
-                    send_message_line(
-                        &mut stream,
-                        "352328178",
-                        "Stream %stream% %type% %parent% '%title%'[ %status%]",
-                        &[
-                            ("stream", &s.name),
-                            ("type", if s.kind.is_empty() { "mainline" } else { &s.kind }),
-                            ("parent", &parent),
-                            ("title", &title),
-                            ("status", ""),
-                        ],
-                    )?;
+                    // An empty owner, a zero timestamp or an empty option
+                    // string stays empty on the wire. The desktop renders an
+                    // empty token as unavailable rather than substituting a
+                    // user, a date or a default option set.
+                    let owner = s.owner.as_str();
+                    let options = s.options.as_str();
+                    let update = if s.time > 0 { fmt_date(s.time) } else { String::new() };
+                    let fmt = if with_meta {
+                        "Stream %stream% %type% %parent% '%title%'[ %status%] owner=%owner% date=%updateDate% options=%options%"
+                    } else {
+                        "Stream %stream% %type% %parent% '%title%'[ %status%]"
+                    };
+                    let mut subs: Vec<(&str, &str)> = vec![
+                        ("stream", &s.name),
+                        ("type", if s.kind.is_empty() { "mainline" } else { &s.kind }),
+                        ("parent", &parent),
+                        ("title", &title),
+                        ("status", ""),
+                    ];
+                    if with_meta {
+                        subs.push(("owner", owner));
+                        subs.push(("updateDate", &update));
+                        subs.push(("options", options));
+                    }
+                    send_message_line(&mut stream, "352328178", fmt, &subs)?;
                 }
                 send_release(&mut stream)?;
             }
@@ -32275,6 +32293,132 @@ mod stream_creation_tests {
         assert_eq!(mainline.parent, "none");
         assert_eq!(mainline.paths, "share ...");
         assert!(st.changes.contains_key(&mainline.change));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streams_reply_keeps_the_standard_row_without_the_metadata_flag() {
+        let root = scratch("streams-plain-reply");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+
+        let frames = run(&root, &state, &[with_args("user-streams", &[])]);
+        let rows: Vec<&Message> = frames
+            .iter()
+            .filter(|frame| {
+                frame.func() == Some("client-Message")
+                    && frame
+                        .get_str("fmt0")
+                        .map(|fmt| fmt.starts_with("Stream "))
+                        .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(rows.len(), 1, "{frames:#?}");
+        assert_eq!(
+            rows[0].get_str("fmt0"),
+            Some("Stream %stream% %type% %parent% '%title%'[ %status%]")
+        );
+        assert_eq!(rows[0].get_str("owner"), None);
+        assert_eq!(rows[0].get_str("updateDate"), None);
+        assert_eq!(rows[0].get_str("options"), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streams_metadata_flag_reports_the_stored_owner_date_and_options() {
+        let root = scratch("streams-meta-reply");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let (owner, time, options) = {
+            let st = state.read_ok();
+            let record = st.streams.get("//proj/main").expect("mainline record");
+            (record.owner.clone(), record.time, record.options.clone())
+        };
+        assert!(!owner.is_empty(), "the stored record supplies a real owner");
+        assert!(time > 0, "the stored record supplies a real update time");
+        assert!(!options.is_empty(), "the stored record supplies real options");
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["--meta"])],
+        );
+        let rows: Vec<&Message> = frames
+            .iter()
+            .filter(|frame| {
+                frame.func() == Some("client-Message")
+                    && frame
+                        .get_str("fmt0")
+                        .map(|fmt| fmt.starts_with("Stream "))
+                        .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(rows.len(), 1, "{frames:#?}");
+        let fmt = rows[0].get_str("fmt0").expect("row format");
+        assert!(fmt.contains("owner=%owner% date=%updateDate% options=%options%"), "{fmt}");
+        let date = fmt_date(time);
+        assert_eq!(rows[0].get_str("owner"), Some(owner.as_str()));
+        assert_eq!(rows[0].get_str("updateDate"), Some(date.as_str()));
+        assert_eq!(rows[0].get_str("options"), Some(options.as_str()));
+
+        // The flag is not a pattern, so a depot argument still selects one row.
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["--meta", "//proj/main"])],
+        );
+        let matched = frames
+            .iter()
+            .filter(|frame| {
+                frame.func() == Some("client-Message")
+                    && frame
+                        .get_str("fmt0")
+                        .map(|fmt| fmt.starts_with("Stream "))
+                        .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(matched, 1, "{frames:#?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streams_metadata_flag_leaves_missing_values_empty() {
+        let root = scratch("streams-meta-missing");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        {
+            let mut st = state.write_ok();
+            let record = st
+                .streams
+                .get_mut(&"//proj/main".to_string())
+                .expect("mainline record");
+            record.owner.clear();
+            record.time = 0;
+            record.options.clear();
+        }
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["--meta"])],
+        );
+        assert!(has_field(&frames, "owner", ""), "{frames:#?}");
+        let row = frames
+            .iter()
+            .find(|frame| {
+                frame.func() == Some("client-Message")
+                    && frame
+                        .get_str("fmt0")
+                        .map(|fmt| fmt.starts_with("Stream "))
+                        .unwrap_or(false)
+            })
+            .expect("stream row");
+        assert_eq!(row.get_str("owner"), Some(""));
+        assert_eq!(row.get_str("updateDate"), Some(""));
+        assert_eq!(row.get_str("options"), Some(""));
 
         let _ = std::fs::remove_dir_all(&root);
     }

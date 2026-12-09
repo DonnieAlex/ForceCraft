@@ -1,0 +1,16 @@
+Streams columns summary (issue #555, 2026-12-09)
+
+Delivered: `user-streams --meta` reports stored owner, update date and
+options; the Streams view has three hidden-by-default columns for those
+values, persisted with order and width and restored by reset. Unknown or
+removed saved columns are reconciled, and empty reply fields render as an
+explicit unavailable marker. The stream details panel now takes its owner,
+date and options from the reply instead of local guesses.
+
+Checks: server bin suite 427 passed; GUI suite 434 passed; GUI check clean;
+original-prose and whitespace checks clean. Evidence records 1217-1226 are
+the record for this lane.
+
+Residual: no live GUI frame for the new columns in this run; the protocol
+tests verify the reply and the unit tests verify parsing, layout and
+unavailable values. The standard listing stays unchanged for other clients.
