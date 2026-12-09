@@ -2301,8 +2301,9 @@ bare-basename shapes fell from about 1.33-1.35 GiB to 9.1-10.5 MiB.
 | [`817-read-stream-build.txt`](817-read-stream-build.txt) | #453 | Base and branch release builds, source commits and server/client binary hashes. |
 | [`818-read-stream-summary.txt`](818-read-stream-summary.txt) | #453 | Consolidated before/after table, test counts and residual limits. |
 
-Residual: `fstat` still collects its match set for wildcard and bare-basename
-inputs; print pays a second index scan when it must report denied paths before
+Residual at the time of #453: `fstat` still collects its match set for wildcard
+and bare-basename inputs, which #558 later replaced with the ordered cursor
+below; print pays a second index scan when it must report denied paths before
 content; labels keep their bounded resolver; store+lazy remains opt-in; the
 measurement is a synthetic single-host 1M-row store without per-row bodies.
 
@@ -3510,6 +3511,36 @@ lane adds 1237-1246 without renumbering any earlier record.
 
 Residual: no Copy/Clear residual remains. The separate P0-10 item about silently
 dropped queued commands is still open and is not claimed by this lane.
+## Bounded wildcard and bare-basename fstat memory (issue #558, 2026-12-09)
+
+Wildcard, bare-basename and root-filespec fstat requests now stream from the
+ordered store record cursor instead of collecting a match set and loading the
+deferred whole file map. Exact paths and `...` prefixes keep their indexed
+lookup and collection; the snapshot path remains only for a store that cannot
+answer. At 1,000,001 rows the server high-water mark fell from 2,518.3-2,518.6
+MiB to 10.5-10.7 MiB for the wildcard and bare shapes, while exact-path memory
+stayed at 8.6-8.8 MiB. All six before/after outputs were byte-identical with
+the exact argv flags listed in record 1255. This lane adds 1247-1256 after lane #556 recorded 1237-1246; no earlier
+record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1247-fstat-memory-design.txt`](1247-fstat-memory-design.txt) | #558 | Cursor scope, shared field writer, bounded duplicate check, fallback rule and the fstat `-m` note. |
+| [`1248-fstat-memory-before.txt`](1248-fstat-memory-before.txt) | #558 | 1M-row seed, exact flags and the before table at 2,518 MiB VmHWM for wildcard shapes. |
+| [`1249-fstat-memory-after.txt`](1249-fstat-memory-after.txt) | #558 | Same commands after the change at 10.5-10.7 MiB VmHWM with exact-path memory unchanged. |
+| [`1250-fstat-memory-parity.txt`](1250-fstat-memory-parity.txt) | #558 | Byte-identical output digests and the seven-shape encoded-frame parity test. |
+| [`1251-fstat-memory-tests.txt`](1251-fstat-memory-tests.txt) | #558 | Focused test names, 8 fstat tests, 434 binary tests and 214 library tests. |
+| [`1252-fstat-memory-checks.txt`](1252-fstat-memory-checks.txt) | #558 | cargo test/check, original prose, whitespace and evidence-index results. |
+| [`1253-fstat-memory-boundary.txt`](1253-fstat-memory-boundary.txt) | #558 | Changed paths, lane numbering boundary and measurement scope. |
+| [`1254-plan-followup.txt`](1254-plan-followup.txt) | #558 | The updated `Known follow-ups after M7` text and its documented residual. |
+| [`1255-fstat-memory-flags.txt`](1255-fstat-memory-flags.txt) | #558 | Exact server environment and client argv, including why no fstat `-m` was used. |
+| [`1256-fstat-memory-summary.txt`](1256-fstat-memory-summary.txt) | #558 | Consolidated before/after, parity, checks and residual list. |
+
+Residual: fstat still clones the client's opened, have, attribute and
+client-spec maps for field construction, and qualified exact/prefix lookups
+keep their bounded result list. fstat has no result-count limit in this server;
+the client refuses `fstat -m`. The flag-off path keeps the whole-map snapshot.
+With both lanes present the evidence index is contiguous through 1266.
 
 ## Replication snapshot replay and stamp commit (issue #559, 2026-12-09)
 
@@ -3517,8 +3548,8 @@ Signed snapshots now carry a replay identity of timestamp plus the digest of
 the exact signed payload. An equal timestamp with different bytes is refused;
 the identical frame stays idempotent. The accepted stamp is committed with the
 state in one metadata transaction, and a failed commit restores the previous
-in-memory state. This lane adds 1257-1266 without renumbering any earlier
-record; the reserved 1247-1256 range belongs to lane #558, which merges first.
+in-memory state. This lane adds 1257-1266 after lane #558 recorded 1247-1256; no earlier
+record was renumbered.
 
 | Artifact | Task | Observation |
 |---|---|---|
@@ -3528,12 +3559,11 @@ record; the reserved 1247-1256 range belongs to lane #558, which merges first.
 | [`1260-two-server-replay.txt`](1260-two-server-replay.txt) | #559 | Two live servers: capture, older replay, equal-second replacement, exact re-send. |
 | [`1261-equal-timestamp-test.txt`](1261-equal-timestamp-test.txt) | #559 | In-window equal-timestamp replacement refused; state, reload and stamp unchanged. |
 | [`1262-crash-window-test.txt`](1262-crash-window-test.txt) | #559 | Deterministic pre-commit failure leaves old state and stamp, then retries cleanly. |
-| [`1263-test-runs.txt`](1263-test-runs.txt) | #559 | 18 replication unit tests, 7 replication integration tests, 434 bin tests. |
-| [`1264-checks.txt`](1264-checks.txt) | #559 | Check, prose and whitespace results; reserved 1247-1256 gap explained. |
+| [`1263-test-runs.txt`](1263-test-runs.txt) | #559 | 18 replication unit tests, 7 replication integration tests, 436 bin tests. |
+| [`1264-checks.txt`](1264-checks.txt) | #559 | Check, prose and whitespace results; lane numbering boundary. |
 | [`1265-docs-and-boundary.txt`](1265-docs-and-boundary.txt) | #559 | Operator doc changes and unchanged wire/blob/forwarding behavior. |
 | [`1266-summary.txt`](1266-summary.txt) | #559 | Delivered behavior, numbering boundary and honest residual list. |
 
-Residual: no live interoperability matrix was re-run by this lane. The evidence
-index is contiguous only after the earlier 1247-1256 records merge. Legacy
+Residual: no live interoperability matrix was re-run by this lane. Legacy
 unsigned mode still has no replay ordering; a legacy root with only a timestamp
 mirror refuses equal-timestamp retries until a strictly newer snapshot arrives.

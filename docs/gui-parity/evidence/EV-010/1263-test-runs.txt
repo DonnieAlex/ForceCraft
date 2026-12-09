@@ -9,8 +9,8 @@ Command: `CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target 
 
 Command: `CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo test -p forcecraft --bin forcecraft`
 
-- 434 passed, 0 failed. This includes the new equal-timestamp rejection test
-  and the deterministic crash-window test.
+- 436 passed, 0 failed after merging `origin/master`. This includes the new
+  equal-timestamp rejection test and the deterministic crash-window test.
 
 The shared build directory was cleaned before the runs so the compiled library
 came from this branch's source.

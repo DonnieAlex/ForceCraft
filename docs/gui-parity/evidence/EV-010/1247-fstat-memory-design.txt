@@ -1,0 +1,35 @@
+Wildcard and bare-basename fstat memory design — issue #558
+2026-12-09, base 098e7f38453339be723179ff5d9844408104e43f
+
+Problem
+-------
+The fstat handler collected every matching FileRecord into a HashMap, moved the
+map into a sorted Vec, and only then wrote the first frame. For a wildcard or
+bare-basename filespec with the store flag on, the depot-path index could not
+answer the request, so the handler also loaded the deferred whole file map.
+At 1,000,001 rows that working set reached about 2,518 MiB of server VmHWM.
+
+Change
+------
+- Exact paths and `...` prefixes keep the indexed lookup, the record list and
+  the field writer they used before. Their output and memory are unchanged.
+- Wildcards, bare basenames and the root `//...` form use the existing ordered
+  store record cursor. SQLite walks the files(depot) index in path order; the
+  same depot/basename matcher and list-access filter run on one row at a time.
+  No match-set vector, whole-map snapshot or per-row history is built.
+- The field writer is shared by every selection path, so field order, `-T`
+  filtering, `-Oa` attribute rows, haveRev, locks, opened-file fields and
+  pending-add frames cannot diverge between cursor and snapshot responses.
+- Only the depot paths that also appear in the client's opened-file map are
+  retained while the cursor runs. That keeps the pending-add duplicate check
+  proportional to the opened working set, not to the number of matches.
+- If the store cannot answer before the first row, no frame has been written
+  and the handler falls back to the unchanged snapshot path. A later store
+  error is returned to the caller rather than restarting the response.
+
+`-m` note
+---------
+This server's fstat handler has never accepted a result-count limit; the
+clean-room client refuses `fstat -m` before a session opens. The change does
+not add one, so default output stays byte-identical. The shared cursor helper
+keeps its existing early-limit parameter and `files -m` behaviour untouched.

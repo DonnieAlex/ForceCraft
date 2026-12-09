@@ -1,0 +1,21 @@
+Metadata plan follow-up text — issue #558
+2026-12-09
+
+The `Known follow-ups after M7` section of `docs/plans/metadata-scale-plan.md`
+now reads, for its first item:
+
+- wildcard, bare-basename and `//...` listings are store-backed as of #452;
+  unbounded `print`, `grep` and `sizes` stream as of #453, and wildcard and
+  bare-basename `fstat` now uses the ordered store record cursor as of #558;
+  the exact-path lookup, its access filter and the snapshot fallback are
+  unchanged, and the remaining per-request working set is the client's opened,
+  have, attribute and client-spec maps rather than the repository match set.
+
+The bullet links to record 1256. No status table, issue graph or roadmap
+summary was edited by this lane; those stay with the orchestrator's batched
+refresh.
+
+The documented residual is now the client-scoped maps (opened files, have
+revisions, attributes and client specs) that fstat clones for field
+construction, plus the unchanged exact/prefix collection for qualified paths.
+Neither grows with the number of repository files matched by a wildcard.

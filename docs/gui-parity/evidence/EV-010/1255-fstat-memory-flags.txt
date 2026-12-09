@@ -1,0 +1,28 @@
+Exact flags used in the 1M fstat measurement — issue #558
+
+Server environment for every measured command:
+
+  FORCECRAFT_METADATA_STORE=1
+  FORCECRAFT_METADATA_LAZY_REVISIONS=1
+
+Client argv, in the order passed to the clean-room client (the workspace cwd is
+the acceptance harness workspace):
+
+  fstat '//depot/*.bin'
+  fstat -T depotFile,headRev,fileSize,digest '//depot/*.bin'
+  fstat '*.bin'
+  fstat -Oa '//depot/*.bin'
+  fstat dir0/file0.bin
+  fstat -T depotFile,headRev,fileSize,digest dir0/file0.bin
+
+The `-T` value is one argv element with comma-separated field names and no
+spaces. `fileSize` and `digest` are only sent when a `-T` selector asks for
+them, so the selected-field run has five output lines per row where the default
+has ten. `-Oa` requests attribute fields. `dir0/file0.bin` is a relative
+workspace path mapped through the client view to one exact depot path.
+
+The clean-room client refuses `fstat -m` before a session opens, and this
+server's fstat handler has no result-count limit; no `-m` flag was passed in
+this measurement and no fstat `-m` behaviour was added. The `files -m 1000`
+control in the acceptance harness still reported exactly 1,000 rows and was not
+touched by this change.
