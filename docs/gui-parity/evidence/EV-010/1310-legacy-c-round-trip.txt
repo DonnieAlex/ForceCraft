@@ -1,0 +1,19 @@
+Stored legacy +C row round-trip (issue #575, 2026-12-09)
+
+Input form:
+
+    # File Type Mapping Specifications.
+    TypeMap:
+    \ttext+C\t//depot/...
+    \ttext+w\t//depot/src/...
+
+parse_typemap_form reads both lines as Entry rows with filetypes "text+C" and
+"text+w". render_typemap_form writes them back with the same tab separators,
+including "\ttext+C\t//depot/...\n"; parsing the rendered form yields the same
+row vector. typemap_validate reports no errors for either row and a
+display-only warning for the first row only.
+
+A TypemapEditor whose rows and original are these parsed rows reports
+is_dirty() == false. Loading an existing table with a +C row therefore does not
+mark it changed, does not enable Save and does not rewrite the marker on an
+unrelated reload or round-trip.

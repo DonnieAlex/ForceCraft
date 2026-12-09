@@ -1348,13 +1348,34 @@ const TYPEMAP_BASE_TYPES: [&str; 13] = [
     "utf32be",
     "utf32le",
 ];
-/// Modifiers accepted by the server's filetype parser. Modifiers are
-/// case-sensitive; `+ko` is a single modifier, not `+k` followed by `+o`, and
-/// retention keeps the `+S1`..`+S3` spelling. `+E` and `+X` need an archive
-/// trigger that this server does not run, so they are rejected explicitly.
-const TYPEMAP_MODIFIERS: [&str; 13] = [
-    "l", "S", "S1", "S2", "S3", "C", "w", "x", "k", "ko", "m", "D", "F",
+/// Modifiers accepted in typemap rows. Modifiers are case-sensitive; `+ko` is
+/// a single modifier, not `+k` followed by `+o`, and retention keeps the
+/// `+S1`..`+S3` spelling. `+C` stays accepted only so a stored row can round
+/// trip: it is the server-assigned display marker, not a storage request.
+/// `+D` is refused before mutation, and `+E`/`+X` need an archive trigger this
+/// server does not run, so all three are rejected explicitly.
+const TYPEMAP_MODIFIERS: [&str; 12] = [
+    "l", "S", "S1", "S2", "S3", "C", "w", "x", "k", "ko", "m", "F",
 ];
+
+/// Help shown above the typemap table. It names the display-only role of `+C`
+/// and the refusal of `+D` instead of promising storage the server does not
+/// provide.
+const TYPEMAP_MODIFIER_HELP: &str = "First matching row wins. Base types: text, binary, symlink, \
+    apple, resource, unicode, utf8/16/32 variants. Modifiers: +l exclusive open (one client may \
+    edit/delete), +S head-only (or +S1..+S3 to retain that many revisions), +C display-only \
+    compatibility marker assigned when the server maps a type, +w writable, +x executable, \
+    +k/+ko keyword, +m modtime, +F full storage. +D is refused: delta storage is not implemented \
+    by this content-addressed store. +X needs an archive trigger, which this server does not run, \
+    so it is not accepted.";
+
+/// Refusal reasons shared by the client-side editors. They match the server's
+/// storage decision: a literal `+C`/`+D` asks for a form this store cannot
+/// provide, while a stored `+C` typemap marker is kept verbatim for display.
+const COMPRESSED_REQUEST_REFUSAL: &str =
+    "+C is refused: compressed storage is not implemented by this content-addressed store.";
+const DELTA_REQUEST_REFUSAL: &str =
+    "+D is refused: delta storage is not implemented by this content-addressed store.";
 const TYPEMAP_HEADER: &str = "# File Type Mapping Specifications.\n\
 #\n\
 #  TypeMap: a list of filetype mappings; one per line.\n\
@@ -1366,6 +1387,11 @@ const TYPEMAP_HEADER: &str = "# File Type Mapping Specifications.\n\
 \n\
 TypeMap:\n";
 
+/// The +C label stays in the picker so a type that already carries the
+/// server-assigned marker round-trips. It is display-only and cannot be
+/// requested in a `reopen -t`.
+const FILETYPE_COMPAT_MARKER_LABEL: &str = "display-only marker (+C; server-assigned)";
+
 /// Common p4 filetype modifiers offered by the change-filetype picker. The
 /// server stores the type string verbatim, so unknown modifiers already on a
 /// file are preserved when the dialog re-emits the type.
@@ -1374,7 +1400,7 @@ const FILETYPE_MODIFIERS: [(&str, &str); 8] = [
     ("w", "writable (+w)"),
     ("l", "exclusive open (+l)"),
     ("k", "keyword expansion (+k)"),
-    ("C", "compressed (+C)"),
+    ("C", FILETYPE_COMPAT_MARKER_LABEL),
     ("S", "only head revision (+S)"),
     ("m", "modtime (+m)"),
     ("F", "full content (+F)"),
@@ -16529,6 +16555,22 @@ fn render_filetype(base: &str, modifiers: &BTreeSet<String>) -> String {
     value
 }
 
+/// A literal storage request in the filetype picker is refused before a
+/// `reopen -t`. An existing `+C` marker is preserved in the rendered type, but
+/// it cannot be newly requested; `+D` is refused even when it was already on
+/// a file, because the server refuses it in any client type.
+fn filetype_storage_request_reason(modifiers: &BTreeSet<String>) -> Option<String> {
+    if modifiers.contains("D") {
+        return Some(DELTA_REQUEST_REFUSAL.to_string());
+    }
+    if modifiers.contains("C") {
+        return Some(format!(
+            "{COMPRESSED_REQUEST_REFUSAL} The server assigns its display-only marker when it maps a type."
+        ));
+    }
+    None
+}
+
 /// Split exactly two whitespace-separated tokens. The server stores and
 /// replays the whole line, but its matcher only reads the first two tokens.
 fn typemap_split_entry(text: &str) -> Option<(&str, &str)> {
@@ -16685,6 +16727,9 @@ fn typemap_example(pattern: &str) -> String {
     pattern.to_string()
 }
 
+/// A stored `+C` marker is accepted verbatim for the spec round-trip. It only
+/// labels the type the server reports; no body is stored under a different
+/// form because of it. A `+D` request is refused before a spec write.
 fn validate_typemap_filetype(filetype: &str, errors: &mut Vec<String>) {
     if filetype.trim().is_empty() {
         errors.push("File type is empty.".to_string());
@@ -16714,6 +16759,8 @@ fn validate_typemap_filetype(filetype: &str, errors: &mut Vec<String>) {
     for modifier in parts {
         if modifier.is_empty() {
             errors.push("Empty modifier after '+'.".to_string());
+        } else if modifier == "D" {
+            errors.push(DELTA_REQUEST_REFUSAL.to_string());
         } else if modifier == "E" || modifier == "X" {
             errors.push(format!(
                 "Modifier '+{modifier}' needs an archive trigger, which the server does not run."
@@ -16756,6 +16803,13 @@ fn typemap_validate(rows: &[TypemapLine]) -> TypemapValidation {
                          path containing ..., or *."
                             .to_string(),
                     );
+                }
+                if filetype.split('+').skip(1).any(|modifier| modifier == "C") {
+                    validation.warnings.push((
+                        index,
+                        "The +C marker is display-only; the row is kept as stored and the body stays whole."
+                            .to_string(),
+                    ));
                 }
                 for error in errors {
                     validation.errors.push((index, error));
@@ -35727,6 +35781,9 @@ impl App {
                         .to_string(),
                 ),
             );
+        }
+        if let Some(reason) = filetype_storage_request_reason(&dialog.modifiers) {
+            return (new_type, Some(reason));
         }
         let (current_base, current_modifiers) = split_filetype(&dialog.current_type);
         if new_type == render_filetype(&current_base, &current_modifiers) {
@@ -67939,16 +67996,9 @@ impl App {
                     });
                 });
                 ui.label(
-                    RichText::new(
-                        "First matching row wins. Base types: text, binary, symlink, apple, \
-                         resource, unicode, utf8/16/32 variants. Modifiers: +l exclusive open (one \
-                         client may edit/delete), +S head-only (or +S1..+S3 to retain that many \
-                         revisions), +C compressed, +w writable, +x executable, +k/+ko keyword, \
-                         +m modtime, +D delta storage, +F full storage. +X needs an archive \
-                         trigger, which this server does not run, so it is not accepted.",
-                    )
-                    .small()
-                    .color(theme_text_muted()),
+                    RichText::new(TYPEMAP_MODIFIER_HELP)
+                        .small()
+                        .color(theme_text_muted()),
                 );
                 ui.add_space(4.0);
                 if editor.loading {
@@ -68645,6 +68695,15 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     for (modifier, label) in FILETYPE_MODIFIERS {
                         let mut checked = dialog.modifiers.contains(modifier);
+                        if modifier == "C" {
+                            // A type already carrying the marker keeps it; the
+                            // store has no form to request with a checkbox.
+                            ui.add_enabled(false, egui::Checkbox::new(&mut checked, label))
+                                .on_hover_text(
+                                    "The server assigns this marker when it maps a type; a file request cannot set it.",
+                                );
+                            continue;
+                        }
                         if ui.checkbox(&mut checked, label).changed() {
                             if checked {
                                 dialog.modifiers.insert(modifier.to_string());
@@ -89736,6 +89795,101 @@ mod typemap_validation_tests {
                 .any(|error| error.contains("Unsupported modifier '+S4'")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn modifier_help_names_the_display_marker_and_the_refusal() {
+        let help = TYPEMAP_MODIFIER_HELP.to_ascii_lowercase();
+        assert!(help.contains("+c display-only"), "{help}");
+        assert!(help.contains("+d is refused"), "{help}");
+        assert!(!help.contains("+c compressed"), "{help}");
+        assert!(!help.contains("+d delta storage"), "{help}");
+
+        let (_, marker_label) = FILETYPE_MODIFIERS
+            .iter()
+            .find(|(modifier, _)| *modifier == "C")
+            .expect("the stored marker stays in the picker");
+        assert!(marker_label.contains("display-only"), "{marker_label}");
+        assert!(
+            !marker_label.to_ascii_lowercase().contains("compress"),
+            "{marker_label}"
+        );
+    }
+
+    #[test]
+    fn typemap_rows_refuse_delta_storage_before_a_write() {
+        let errors = errors_for("text+D");
+        assert!(
+            errors.iter().any(|error| error == DELTA_REQUEST_REFUSAL),
+            "text+D must be refused without a mutation: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn stored_legacy_c_row_round_trips_without_a_rewrite() {
+        let form = "# File Type Mapping Specifications.\n\
+                    TypeMap:\n\
+                    \ttext+C\t//depot/...\n\
+                    \ttext+w\t//depot/src/...\n";
+        let rows = parse_typemap_form(form);
+        assert_eq!(
+            rows,
+            vec![
+                TypemapLine::Entry {
+                    filetype: "text+C".to_string(),
+                    pattern: "//depot/...".to_string(),
+                },
+                TypemapLine::Entry {
+                    filetype: "text+w".to_string(),
+                    pattern: "//depot/src/...".to_string(),
+                },
+            ]
+        );
+
+        let rendered = render_typemap_form(&rows);
+        assert!(
+            rendered.contains("\ttext+C\t//depot/...\n"),
+            "the stored marker must survive the spec round-trip: {rendered:?}"
+        );
+        assert_eq!(parse_typemap_form(&rendered), rows);
+
+        let validation = typemap_validate(&rows);
+        assert!(!validation.has_errors(), "{:?}", validation.errors);
+        assert!(
+            validation
+                .row_warnings(0)
+                .iter()
+                .any(|warning| warning.contains("display-only")),
+            "the marker must be labelled as display-only: {:?}",
+            validation.warnings
+        );
+
+        let mut editor = TypemapEditor::new(false, String::new(), String::new());
+        editor.original = rows.clone();
+        editor.rows = rows;
+        assert!(
+            !editor.is_dirty(),
+            "an untouched legacy row must not trigger a rewrite"
+        );
+    }
+
+    #[test]
+    fn filetype_picker_refuses_storage_requests_but_keeps_a_stored_marker() {
+        let (base, modifiers) = split_filetype("text+C");
+        assert_eq!(base, "text");
+        assert_eq!(render_filetype(&base, &modifiers), "text+C");
+        let reason = filetype_storage_request_reason(&modifiers)
+            .expect("a literal +C is not a request the store can honour");
+        assert!(reason.contains("+C is refused"), "{reason}");
+        assert!(reason.contains("display-only"), "{reason}");
+
+        let (_, modifiers) = split_filetype("text+D");
+        let reason = filetype_storage_request_reason(&modifiers)
+            .expect("a literal +D is refused before a reopen");
+        assert!(reason.contains("+D is refused"), "{reason}");
+
+        let plain = BTreeSet::from(["w".to_string()]);
+        assert!(filetype_storage_request_reason(&plain).is_none());
     }
 }
 
