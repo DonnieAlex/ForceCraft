@@ -1,0 +1,28 @@
+Focused GUI tests (2026-12-09, issue #556)
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui
+
+New tests in the error_window_tests module:
+
+- copy_payload_is_the_exact_recorded_message: the copied String equals a
+  message containing a newline and trailing spaces; no "Command:", "Seen:" or
+  "Occurred:" prefix appears.
+- clipboard_unavailable_reports_a_fallback_and_keeps_the_error: the fallback
+  text says the clipboard is unavailable and offers manual copying; the notice
+  is marked as a warning, the status bar carries the same text, the entry is
+  retained and a stale selection index is clamped; the available status is a
+  plain success notice.
+- clipboard_capability_requires_a_display_server: no display means no copy is
+  attempted; DISPLAY or WAYLAND_DISPLAY each enable the copy path.
+- clear_asks_for_confirmation_and_cancel_keeps_every_entry: the first click only
+  opens the prompt; Cancel leaves three entries, the selected row and the unread
+  count untouched.
+- confirmed_clear_resets_navigation_and_unread_then_new_errors_work: confirmation
+  removes all entries and returns the removed count; selection and unread reset;
+  navigation on an empty list is inert; a new entry is selected at the end and
+  Previous/Next wrap afterwards.
+- error_window_controls_keep_distinct_accessible_labels: every control has a
+  non-empty painted name and tooltip, all names are unique, and the confirmation
+  name differs from the Clear button that opens it.

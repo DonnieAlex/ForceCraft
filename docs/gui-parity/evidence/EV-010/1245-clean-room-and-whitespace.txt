@@ -1,0 +1,17 @@
+Clean-room, whitespace and evidence index (2026-12-09, issue #556)
+
+Commands and results:
+
+  ./scripts/check-original-prose.sh
+  original-prose: ok
+
+  git diff --check
+  (no output; exit 0)
+
+  ./scripts/check-evidence-index.sh
+  evidence-index: ok: 1246 numbered files, contiguous 1..1246, all indexed
+
+All new sentences are original ForceCraft prose. The only literal strings added
+to the desktop are short functional button and status labels for this window;
+no external help, dialog, manual or translation text was copied. The live frames
+were captured from a locally built binary against a disposable loopback server.

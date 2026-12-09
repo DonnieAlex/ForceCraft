@@ -4091,6 +4091,86 @@ struct ErrorState {
     selected: usize,
     unread: usize,
     geometry: Option<Rect>,
+    confirm_clear: bool,
+    notice: Option<ErrorNotice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ErrorNotice {
+    text: String,
+    warning: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorAction {
+    Copy,
+    Clear,
+    ConfirmClear,
+    CancelClear,
+    Previous,
+    Next,
+}
+
+impl ErrorAction {
+    /// egui derives an assistive-technology name from the painted button text.
+    /// Keep the names here so every error-window control stays labelled and the
+    /// confirmation choice cannot be confused with the button that opens it.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy",
+            Self::Clear => "Clear",
+            Self::ConfirmClear => "Clear all",
+            Self::CancelClear => "Cancel",
+            Self::Previous => "Previous",
+            Self::Next => "Next",
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy the selected error text to the clipboard",
+            Self::Clear => "Ask before removing every recorded error and warning",
+            Self::ConfirmClear => "Remove every recorded error and warning. This cannot be undone.",
+            Self::CancelClear => "Keep every recorded error and warning",
+            Self::Previous => "Show the previous older error",
+            Self::Next => "Show the next newer error",
+        }
+    }
+}
+
+/// The copied payload is the message exactly as recorded and shown. Command,
+/// age and repeat count are display metadata, never part of the clipboard text.
+fn error_copy_text(entry: &ErrorEntry) -> String {
+    entry.message.clone()
+}
+
+fn error_copy_status(available: bool) -> &'static str {
+    if available {
+        "Copied the selected error to the clipboard"
+    } else {
+        "Clipboard unavailable; select the message text and copy it manually"
+    }
+}
+
+/// A display server is required for the desktop clipboard writer. Headless
+/// runs keep the message selectable and report the failure instead of claiming
+/// a copy succeeded.
+fn clipboard_available_from(display: Option<&std::ffi::OsStr>, wayland: Option<&std::ffi::OsStr>) -> bool {
+    display.is_some() || wayland.is_some()
+}
+
+fn clipboard_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        clipboard_available_from(
+            std::env::var_os("DISPLAY").as_deref(),
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -28120,6 +28200,82 @@ impl App {
         if !self.errors.entries.is_empty() {
             self.errors.selected = self.errors.entries.len() - 1;
         }
+    }
+
+    /// Copy the current Message field verbatim. The clipboard flag comes from
+    /// the caller so the unavailable path is testable without a display server.
+    fn copy_selected_error(&mut self, clipboard: bool) {
+        let index = self
+            .errors
+            .selected
+            .min(self.errors.entries.len().saturating_sub(1));
+        let Some(entry) = self.errors.entries.get(index).cloned() else {
+            return;
+        };
+        self.errors.selected = index;
+        let text = error_copy_text(&entry);
+        if clipboard {
+            self.ctx.copy_text(text);
+        }
+        let status = error_copy_status(clipboard).to_string();
+        self.errors.notice = Some(ErrorNotice {
+            text: status.clone(),
+            warning: !clipboard,
+        });
+        self.status = status;
+        self.mark_ui_dirty();
+    }
+
+    fn request_error_clear(&mut self) {
+        if self.errors.entries.is_empty() {
+            return;
+        }
+        self.errors.confirm_clear = true;
+        self.errors.notice = None;
+    }
+
+    fn cancel_error_clear(&mut self) {
+        self.errors.confirm_clear = false;
+    }
+
+    /// Remove every reviewed entry and return the number removed.
+    fn clear_errors(&mut self) -> usize {
+        let count = self.errors.entries.len();
+        self.errors.entries.clear();
+        self.errors.selected = 0;
+        self.errors.unread = 0;
+        self.errors.confirm_clear = false;
+        let status = if count == 1 {
+            "Removed 1 recorded error".to_string()
+        } else {
+            format!("Removed {count} recorded errors")
+        };
+        self.errors.notice = Some(ErrorNotice {
+            text: status.clone(),
+            warning: false,
+        });
+        self.status = status;
+        self.mark_ui_dirty();
+        count
+    }
+
+    fn navigate_errors(&mut self, action: ErrorAction) {
+        let total = self.errors.entries.len();
+        if total == 0 {
+            return;
+        }
+        let selected = self.errors.selected.min(total - 1);
+        self.errors.selected = match action {
+            ErrorAction::Previous => {
+                if selected == 0 {
+                    total - 1
+                } else {
+                    selected - 1
+                }
+            }
+            ErrorAction::Next => (selected + 1) % total,
+            _ => selected,
+        };
     }
 
     // -----------------------------------------------------------------------
@@ -59325,6 +59481,11 @@ impl App {
         let mut previous = false;
         let mut next = false;
         let mut clear = false;
+        let mut copy = false;
+        let mut confirm_clear = false;
+        let mut cancel_clear = false;
+        let asking_clear = self.errors.confirm_clear && total > 0;
+        let notice = self.errors.notice.clone();
         let geometry = self.errors.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(ERROR_DEFAULT_POS.0, ERROR_DEFAULT_POS.1),
@@ -59359,49 +59520,82 @@ impl App {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add_enabled(total > 0, egui::Button::new("Clear"))
-                            .on_hover_text("Remove every recorded error and warning")
+                            .add_enabled(
+                                total > 0,
+                                egui::Button::new(ErrorAction::Clear.label()),
+                            )
+                            .on_hover_text(ErrorAction::Clear.tooltip())
                             .clicked()
                         {
                             clear = true;
                         }
-                        let copy = ui.add_enabled(
-                            entry.is_some(),
-                            egui::Button::new("Copy"),
-                        );
-                        if copy
-                            .on_hover_text("Copy the selected error to the clipboard")
+                        if ui
+                            .add_enabled(
+                                entry.is_some(),
+                                egui::Button::new(ErrorAction::Copy.label()),
+                            )
+                            .on_hover_text(ErrorAction::Copy.tooltip())
                             .clicked()
                         {
-                            if let Some(entry) = &entry {
-                                ui.ctx().copy_text(format!(
-                                    "{}\nCommand: {}\nOccurred: {}\nSeen: {} time(s)",
-                                    entry.message,
-                                    entry.command,
-                                    format_age(entry.at),
-                                    entry.count
-                                ));
-                            }
+                            copy = true;
                         }
                         if ui
                             .add_enabled(
                                 total > 1 && selected + 1 < total,
-                                egui::Button::new("Next"),
+                                egui::Button::new(ErrorAction::Next.label()),
                             )
-                            .on_hover_text("Show the next newer error")
+                            .on_hover_text(ErrorAction::Next.tooltip())
                             .clicked()
                         {
                             next = true;
                         }
                         if ui
-                            .add_enabled(total > 1, egui::Button::new("Previous"))
-                            .on_hover_text("Show the previous older error")
+                            .add_enabled(
+                                total > 1,
+                                egui::Button::new(ErrorAction::Previous.label()),
+                            )
+                            .on_hover_text(ErrorAction::Previous.tooltip())
                             .clicked()
                         {
                             previous = true;
                         }
                     });
                 });
+                if let Some(notice) = &notice {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&notice.text).color(if notice.warning {
+                            theme_warning()
+                        } else {
+                            theme_accent()
+                        }),
+                    );
+                }
+                if asking_clear {
+                    ui.add_space(6.0);
+                    ui.label(format!(
+                        "Remove {total} recorded error(s) and warning(s)? This cannot be undone."
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                total > 0,
+                                egui::Button::new(ErrorAction::ConfirmClear.label()),
+                            )
+                            .on_hover_text(ErrorAction::ConfirmClear.tooltip())
+                            .clicked()
+                        {
+                            confirm_clear = true;
+                        }
+                        if ui
+                            .button(ErrorAction::CancelClear.label())
+                            .on_hover_text(ErrorAction::CancelClear.tooltip())
+                            .clicked()
+                        {
+                            cancel_clear = true;
+                        }
+                    });
+                }
                 ui.separator();
                 if let Some(entry) = &entry {
                     ui.horizontal(|ui| {
@@ -59451,7 +59645,8 @@ impl App {
                                         .size(12.0)
                                         .color(theme_text()),
                                 )
-                                .wrap(),
+                                .wrap()
+                                .selectable(true),
                             );
                         });
                 } else {
@@ -59481,20 +59676,23 @@ impl App {
                 self.mark_ui_dirty();
             }
         }
-        if previous && total > 0 {
-            self.errors.selected = if selected == 0 {
-                total - 1
-            } else {
-                selected - 1
-            };
-        }
-        if next && total > 0 {
-            self.errors.selected = (selected + 1) % total;
-        }
         if clear {
-            self.errors.entries.clear();
-            self.errors.selected = 0;
-            self.errors.unread = 0;
+            self.request_error_clear();
+        }
+        if cancel_clear {
+            self.cancel_error_clear();
+        }
+        if confirm_clear {
+            self.clear_errors();
+        }
+        if copy {
+            self.copy_selected_error(clipboard_available());
+        }
+        if previous {
+            self.navigate_errors(ErrorAction::Previous);
+        }
+        if next {
+            self.navigate_errors(ErrorAction::Next);
         }
         self.errors.open = self.errors.open && open;
     }
@@ -76520,6 +76718,39 @@ impl eframe::App for App {
                 .unwrap_or(false)
             {
                 self.activity_open = true;
+            }
+            // Acceptance-only capture hook. Inert unless set. It seeds two
+            // distinct messages and exercises the real error-window methods,
+            // so a frame can show Copy feedback or the Clear confirmation.
+            if let Ok(stage) = std::env::var("FORCECRAFT_GUI_ERRORS") {
+                self.errors.open = true;
+                self.errors.entries = vec![
+                    ErrorEntry {
+                        message: "The server did not accept the submitted description."
+                            .to_string(),
+                        command: "fcc submit -d ...".to_string(),
+                        at: Instant::now(),
+                        warning: false,
+                        count: 2,
+                    },
+                    ErrorEntry {
+                        message: "The workspace view could not be read.".to_string(),
+                        command: "fcc files".to_string(),
+                        at: Instant::now(),
+                        warning: true,
+                        count: 1,
+                    },
+                ];
+                self.errors.selected = 0;
+                match stage.as_str() {
+                    "copy" => self.copy_selected_error(false),
+                    "copied" => self.copy_selected_error(true),
+                    "clear" => self.request_error_clear(),
+                    "cleared" => {
+                        self.clear_errors();
+                    }
+                    _ => {}
+                }
             }
             if let Ok(menu) = std::env::var("FORCECRAFT_GUI_MENU") {
                 let labels = [
@@ -94384,5 +94615,154 @@ mod get_revision_tests {
         assert!(app.get_revision_open);
         assert!(app.get_revision_path.is_empty());
         assert!(app.get_revision_target.is_none());
+    }
+}
+
+#[cfg(test)]
+mod error_window_tests {
+    use super::*;
+
+    fn test_app(name: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(name);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    fn repeated_entry(message: &str, count: usize) -> ErrorEntry {
+        ErrorEntry {
+            message: message.to_string(),
+            command: "fcc sync".to_string(),
+            at: Instant::now(),
+            warning: false,
+            count,
+        }
+    }
+
+    #[test]
+    fn copy_payload_is_the_exact_recorded_message() {
+        let message = "refused //depot/a.txt\nsecond line  \n";
+        let entry = repeated_entry(message, 3);
+        assert_eq!(error_copy_text(&entry), message);
+        assert!(!error_copy_text(&entry).contains("Command:"));
+        assert!(!error_copy_text(&entry).contains("Seen:"));
+        assert!(!error_copy_text(&entry).contains("Occurred:"));
+    }
+
+    #[test]
+    fn clipboard_unavailable_reports_a_fallback_and_keeps_the_error() {
+        let fallback = error_copy_status(false);
+        assert!(fallback.contains("Clipboard unavailable"));
+        assert!(fallback.contains("copy it manually"));
+        assert!(!fallback.starts_with("Copied"));
+        assert!(error_copy_status(true).starts_with("Copied"));
+
+        let (mut app, _settings) = test_app("error-copy-fallback");
+        app.record_error("refused //depot/a.txt", "fcc sync", false);
+        app.errors.open = true;
+        app.errors.selected = 99;
+        app.copy_selected_error(false);
+        assert_eq!(app.errors.selected, 0, "a stale selection is clamped");
+        let notice = app.errors.notice.as_ref().expect("visible copy notice");
+        assert_eq!(notice.text, fallback);
+        assert!(notice.warning, "a failed copy is not shown as a success");
+        assert_eq!(app.status, fallback, "the fallback is visible in the status bar");
+        assert_eq!(app.errors.entries.len(), 1, "the message stays reviewable");
+
+        app.copy_selected_error(true);
+        let notice = app.errors.notice.as_ref().expect("visible copy notice");
+        assert_eq!(notice.text, error_copy_status(true));
+        assert!(!notice.warning);
+    }
+
+    #[test]
+    fn clipboard_capability_requires_a_display_server() {
+        assert!(!clipboard_available_from(None, None));
+        assert!(clipboard_available_from(Some(std::ffi::OsStr::new(":0")), None));
+        assert!(clipboard_available_from(None, Some(std::ffi::OsStr::new("wayland-0"))));
+    }
+
+    #[test]
+    fn clear_asks_for_confirmation_and_cancel_keeps_every_entry() {
+        let (mut app, _settings) = test_app("error-clear-confirm");
+        for index in 0..3 {
+            app.record_error(&format!("failure {index}"), "fcc sync", false);
+        }
+        app.errors.open = true;
+        app.errors.selected = 2;
+        app.errors.unread = 3;
+
+        app.request_error_clear();
+        assert!(app.errors.confirm_clear);
+        assert_eq!(app.errors.entries.len(), 3, "the first click only asks");
+        assert_eq!(app.errors.unread, 3);
+        assert_eq!(app.errors.selected, 2);
+
+        app.cancel_error_clear();
+        assert!(!app.errors.confirm_clear);
+        assert_eq!(app.errors.entries.len(), 3);
+        assert_eq!(app.errors.unread, 3);
+        assert_eq!(app.errors.selected, 2, "cancel keeps the reviewed row");
+    }
+
+    #[test]
+    fn confirmed_clear_resets_navigation_and_unread_then_new_errors_work() {
+        let (mut app, _settings) = test_app("error-clear-navigation");
+        for index in 0..3 {
+            app.record_error(&format!("failure {index}"), "fcc sync", false);
+        }
+        app.errors.open = true;
+        app.errors.selected = 2;
+        app.errors.unread = 3;
+
+        assert_eq!(app.clear_errors(), 3);
+        assert!(app.errors.entries.is_empty());
+        assert_eq!(app.errors.selected, 0);
+        assert_eq!(app.errors.unread, 0);
+        assert!(!app.errors.confirm_clear);
+        let status = "Removed 3 recorded errors";
+        assert_eq!(app.status, status);
+        assert_eq!(app.errors.notice.as_ref().unwrap().text, status);
+
+        app.navigate_errors(ErrorAction::Previous);
+        app.navigate_errors(ErrorAction::Next);
+        assert_eq!(app.errors.selected, 0, "an empty list has nowhere to move");
+
+        app.record_error("later failure", "fcc sync", false);
+        assert_eq!(app.errors.selected, 0);
+        app.navigate_errors(ErrorAction::Next);
+        assert_eq!(app.errors.selected, 0, "one entry cannot move");
+
+        app.record_error("second failure", "fcc files", false);
+        assert_eq!(app.errors.selected, 1, "a new error at the end is selected");
+        app.navigate_errors(ErrorAction::Previous);
+        assert_eq!(app.errors.selected, 0);
+        app.navigate_errors(ErrorAction::Next);
+        assert_eq!(app.errors.selected, 1);
+        app.navigate_errors(ErrorAction::Next);
+        assert_eq!(app.errors.selected, 0, "navigation wraps after a clear");
+    }
+
+    #[test]
+    fn error_window_controls_keep_distinct_accessible_labels() {
+        let actions = [
+            ErrorAction::Copy,
+            ErrorAction::Clear,
+            ErrorAction::ConfirmClear,
+            ErrorAction::CancelClear,
+            ErrorAction::Previous,
+            ErrorAction::Next,
+        ];
+        let mut labels = BTreeSet::new();
+        for action in actions {
+            assert!(!action.label().is_empty(), "painted name is the accessible name");
+            assert!(!action.tooltip().is_empty());
+            assert!(labels.insert(action.label()), "duplicate error-window label");
+        }
+        assert_eq!(ErrorAction::Clear.label(), "Clear");
+        assert_eq!(ErrorAction::ConfirmClear.label(), "Clear all");
+        assert_eq!(ErrorAction::CancelClear.label(), "Cancel");
+        assert!(ErrorAction::ConfirmClear
+            .tooltip()
+            .contains("cannot be undone"));
     }
 }

@@ -1,0 +1,22 @@
+Live clipboard read-back (2026-12-09, issue #556)
+
+Build: debug forcecraft-gui from issue/556-error-window, source SHA-256
+55befd20590bb805676895535f29f9e6d7acee11226230f11e099f735147a63d.
+Display: DISPLAY=:0 with WINIT_UNIX_BACKEND=x11; the server was the disposable
+loopback instance started by scripts/gui-screenshot.sh. No hosted service was
+contacted and no credential or private file was used.
+
+The FORCECRAFT_GUI_ERRORS=copied hook called the real copy_selected_error(true)
+method on a seeded error. With the GUI still running, Tk read the X clipboard:
+
+  live clipboard read-back on DISPLAY=:0
+  GUI pid alive: yes
+  UTF8_STRING: 'The server did not accept the submitted description.'
+  exact_match: True
+  bytes: 52
+
+The clipboard text equals the Message body byte for byte; no command, age or
+repeat-count prefix is present. The corresponding live frame is
+`error-window-copied.png`: the window shows the success line above the selected
+error and its message. The earlier STRING request was refused on this display,
+so the read-back used UTF8_STRING, which is the format the desktop writer owns.

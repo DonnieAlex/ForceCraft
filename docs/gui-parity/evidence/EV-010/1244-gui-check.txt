@@ -1,0 +1,13 @@
+GUI build check (2026-12-09, issue #556)
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft-gui
+
+Output:
+    Checking forcecraft-client v0.2.0 (.../fc-wt-556/Client)
+    Checking forcecraft-gui v0.2.0 (.../fc-wt-556/Gui)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.63s
+
+No warnings or errors. A separate debug binary build for the live captures used
+an isolated target directory and did not replace a shared build artifact.
