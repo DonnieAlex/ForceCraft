@@ -33,34 +33,56 @@ deliberate boundary: a running application should not edit the user's MIME
 database behind their back, and the server installer is server-only. Linux has
 a separate, explicit per-user registration path.
 
-### Linux desktop registration (implemented)
+### Linux desktop registration (implemented; opt-in from the tarball)
 
 [`scripts/install-gui-desktop-linux.sh`](../scripts/install-gui-desktop-linux.sh)
-writes one `.desktop` entry for the current user:
+is shipped beside `forcecraft-gui` in the release tarball. It writes one
+`.desktop` entry for the current user:
 
 - default directory:
   `$XDG_DATA_HOME/applications`, or `~/.local/share/applications`;
-- `Exec` names the `forcecraft-gui` binary and appends `%f`, so the desktop
-  passes exactly one selected file;
+- with no `--bin`, it registers the binary beside the script, so an unpacked
+  tarball registers the GUI that came with it; `--bin PATH` still overrides the
+  choice;
+- `Exec` names that binary and appends `%f`, so the desktop passes exactly one
+  selected file;
 - default `MimeType=text/plain;` advertises ForceCraft as an **Open With**
-  handler without changing the default;
-- `--mime "text/plain;text/x-rust;"` widens or narrows the advertised types;
-- `--default` additionally runs `xdg-mime default` for those types;
-- `--dry-run` prints the entry and every command without writing anything;
-- `--uninstall` removes the entry this script owns.
+  handler without changing the default. The client accepts local file paths;
+  it does not parse type-specific content, so other types are only advertised
+  when the user asks for them with `--mime "text/plain;text/x-rust;"`;
+- `--default` runs `xdg-mime default` only for a type whose current default is
+  empty or already this entry. An existing default is kept with an explicit
+  message; an unreadable default is treated as owned by another handler;
+- `--dry-run` prints the entry and every planned command without writing
+  anything, changing a default or querying one;
+- `--uninstall` removes the entry this script owns and leaves defaults alone.
+  A default this script set for a previously unset type is not rewritten; with
+  the entry gone, the desktop resolves that type from its remaining handlers.
 
 The script does not copy the binary and does not require root. It validates the
 binary path and every MIME type, quotes the `Exec` token, refreshes the desktop
 database when the tool exists, and fails closed on a missing binary or a bad
-MIME value. The check
-[`scripts/tests/test-install-gui-desktop.sh`](../scripts/tests/test-install-gui-desktop.sh)
-covers the dry run, the generated entry, invalid MIME, a missing binary and
-uninstall.
+MIME value. No display, session manager or `xdg-mime` is needed for the plain
+install, so the step is safe in a headless install.
 
-The release tarball currently carries the binaries and the server installer
-only. Run the registration script from a checkout, or copy the script next to
-the unpacked binary. Adding the script to the tarball is a packaging step, not
-a client capability, and remains `[PENDING]` (section 4).
+After unpacking the tarball, registration is a separate, user-run step:
+
+```sh
+mkdir forcecraft-package
+tar -xzf forcecraft-linux-x86_64.tar.gz -C forcecraft-package
+cd forcecraft-package               # the archive is flat, not versioned
+./install-gui-desktop-linux.sh      # advertise text/plain
+# ./install-gui-desktop-linux.sh --dry-run
+# ./install-gui-desktop-linux.sh --uninstall
+```
+
+Unpacking alone writes no association; the server installer remains
+server-only and never acts as a desktop hook. The
+[`scripts/tests/test-install-gui-desktop.sh`](../scripts/tests/test-install-gui-desktop.sh)
+check covers the dry run, the generated entry, invalid MIME, a missing binary,
+uninstall, a headless install and an existing default left in place. The
+packaged path is covered by
+[`scripts/tests/test-release-tarball-desktop.sh`](../scripts/tests/test-release-tarball-desktop.sh).
 
 ### In-app association map
 
@@ -181,18 +203,20 @@ session sets it.
 
 ## 4. Packaging contents
 
-The Linux tarball carries the binaries and the server installer only. It does
-not carry a `.desktop` file, icon theme entry, MIME XML or a copy of the
-registration script. The server installer stays server-only and creates no
-association. The registration script in this repository is the supported
-manual path for a checkout; shipping it in the archive and running it from a
-package hook remain `[PENDING]`.
+The Linux tarball carries the binaries, the server installer, the notice set,
+the SBOM and `install-gui-desktop-linux.sh`. It carries no prebuilt `.desktop`
+file, icon theme entry or MIME XML, and no package hook runs on unpack. The
+shipped script is the documented, opt-in post-install step for the per-user
+entry; the server installer stays server-only and creates no association.
 
 The packaging check
 [`scripts/check-release-tarball.sh`](../scripts/check-release-tarball.sh)
-verifies the archive layout and notice set, not desktop integration. The
-desktop registration check is
-[`scripts/tests/test-install-gui-desktop.sh`](../scripts/tests/test-install-gui-desktop.sh).
+verifies the archive layout, the notice set and the presence of the desktop
+registration script with its advertised type and uninstall option. It does not
+claim that anyone ran the script. The behaviour checks are
+[`scripts/tests/test-install-gui-desktop.sh`](../scripts/tests/test-install-gui-desktop.sh)
+and
+[`scripts/tests/test-release-tarball-desktop.sh`](../scripts/tests/test-release-tarball-desktop.sh).
 
 ## 5. What remains for association packaging
 
@@ -204,19 +228,21 @@ The client and script now cover the runtime path:
    protocol — done;
 3. select the path after the workspace mapping resolves it, with a visible error
    when it is outside the workspace or missing — done;
-4. add the `.desktop` `MimeType=` line and `%f` — done in the per-user script.
+4. add the `.desktop` `MimeType=` line and `%f` — done in the per-user script;
+5. ship that script in the tarball and document the opt-in post-install step —
+   done, with the packaged path verified by the tarball test.
 
 Still open:
 
-- carry the registration script and a desktop entry in the release tarball or a
-  package post-install hook;
+- automatic registration on unpack, which is deliberately not done: a desktop
+  database change stays an explicit per-user action;
 - provide a Windows registry/installer association fragment, which would need
   a supported Windows artifact first;
 - provide a macOS document type or UTI, which is out of scope because macOS is
   unsupported.
 
-Until the packaging step lands, the tarball is honest about shipping the binary
-without a menu entry.
+The tarball is honest about shipping the binary and an opt-in registration
+script: no menu entry exists until the user runs it.
 
 ## 6. Test coverage
 
@@ -235,5 +261,10 @@ under `instance_socket_tests` and `os_integration_tests` in `Gui/src/main.rs`:
 
 Windows and macOS single-instance behaviour is not tested because those targets
 are not supported. The desktop entry generator has its own shell check,
-`scripts/tests/test-install-gui-desktop.sh`; no test claims a Windows or macOS
-association.
+`scripts/tests/test-install-gui-desktop.sh`: dry run, install, uninstall,
+invalid MIME, a missing binary, a headless install and an existing default kept
+in place. The packaged path has a second shell check,
+`scripts/tests/test-release-tarball-desktop.sh`: a throwaway archive with the
+required entries, a missing-script failure, and the unpacked helper registering
+and removing an entry that points at the shipped binary. No test claims a
+Windows or macOS association.

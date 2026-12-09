@@ -91,6 +91,7 @@ later.
       ├── fcc                        command-line client
       ├── forcecraft-gui             desktop client
       ├── install-server-linux.sh
+      ├── install-gui-desktop-linux.sh  opt-in per-user desktop step
       ├── INSTALLATION_INSTRUCTIONS.md
       ├── forcecraft-sbom.cdx.json   CycloneDX SBOM (also published beside)
       ├── NOTICE
@@ -102,9 +103,11 @@ later.
       ```
 
       `scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz` verifies
-      every required entry, the key notice content and the absence of
-      non-release paths. The packaging job runs it before the archive is
-      uploaded.
+      every required entry, the key notice content, the desktop registration
+      script and the absence of non-release paths. The packaging job runs it
+      before the archive is uploaded. The archive is flat: the helper is run
+      from the directory the user unpacks, as described in
+      [`os-integration.md`](os-integration.md).
 - [ ] The matching source drop is built from the same commit with
       `git archive --format=tar.gz --prefix=forcecraft-<version>/ HEAD` and is
       published beside the binary tarball. It contains the tracked tree —
@@ -112,12 +115,16 @@ later.
       `Gui/` and `docs/` — and no `target/`, `.git/` or untracked local file.
       `scripts/check-source-archive.sh forcecraft-<version>-source.tar.gz`
       verifies the layout, and the packaging job runs it before upload.
-- [ ] The archive contains no `.desktop` file, MIME definition, icon theme
-      entry, registry fragment or association hook. The desktop client accepts
-      launch paths, and the source tree carries
-      `scripts/install-gui-desktop-linux.sh` for an explicit per-user entry;
-      unpacking the tarball still registers no OS association. See
+- [ ] The archive contains no prebuilt `.desktop` file, MIME definition, icon
+      theme entry, registry fragment or automatic association hook. It does
+      carry `install-gui-desktop-linux.sh` as an opt-in, per-user post-install
+      step: the user runs it from the unpacked directory to advertise
+      `text/plain`. Unpacking alone still registers no OS association, and the
+      helper leaves existing defaults alone. See
       [`os-integration.md`](os-integration.md).
+- [ ] The desktop helper syntax, behaviour and packaged path checks pass
+      (`scripts/tests/test-install-gui-desktop.sh` and
+      `scripts/tests/test-release-tarball-desktop.sh`).
 - [ ] The tarball contains no `target/`, cache, editor backup, local settings,
       test certificate, private key or vendor binary.
 - [ ] `forcecraft-sbom.cdx.json` was generated from the frozen lockfile with
@@ -280,11 +287,13 @@ Record the release version, commit, reviewer, date and any accepted exception:
 | Signature (optional) | None: checksum-only release |
 | Signing key fingerprint | Not applicable: no release key is configured |
 
-The counts above record the 0.2.0 sign-off. The notice generator now includes
-canonical fallback texts for crates that ship no licence file: as of 2026-12-08
-it reports 477 registry packages, 250 unique texts and 838,050 bytes.
-Regenerate the artifact for the next release and record the then-current counts
-in that sign-off.
+The counts above record the 0.2.0 sign-off, when the tarball had 14 entries. The
+next release stages `install-gui-desktop-linux.sh` as well (15 entries); the
+sign-off row must record the count from the artifact built for that release.
+The notice generator now includes canonical fallback texts for crates that ship
+no licence file: as of 2026-12-08 it reports 477 registry packages, 250 unique
+texts and 838,050 bytes. Regenerate the artifact for the next release and
+record the then-current counts in that sign-off.
 
 ## 9. Where the policy lives
 
@@ -298,8 +307,10 @@ in that sign-off.
 - `scripts/check-original-prose.sh` — source prose gate.
 - `scripts/check-evidence-index.sh` — numbered GUI evidence index gate.
 - `scripts/audit-third-party.sh` — locked dependency licence audit.
-- `scripts/check-release-tarball.sh` — required file, notice and path inspection
-  for a packaged release tarball.
+- `scripts/check-release-tarball.sh` — required file, notice, desktop helper and
+  path inspection for a packaged release tarball.
+- `scripts/tests/test-release-tarball-desktop.sh` — throwaway-archive check for
+  the packaged registration path.
 - `scripts/check-source-archive.sh` — required tree and forbidden-path
   inspection for the AGPL source archive.
 - `scripts/generate-third-party-notices.py` — deterministic dependency index and

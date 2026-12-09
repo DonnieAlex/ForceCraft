@@ -1,0 +1,73 @@
+# Packaged desktop registration design
+
+## Release workflow staging
+215:          cp scripts/install-server-linux.sh scripts/install-gui-desktop-linux.sh dist/
+223:            install-server-linux.sh install-gui-desktop-linux.sh \
+
+## Tarball checker requirement
+83:    install-gui-desktop-linux.sh
+128:check_content install-gui-desktop-linux.sh 'Register the ForceCraft desktop client'
+129:check_content install-gui-desktop-linux.sh 'MIME_LIST=text/plain'
+130:check_content install-gui-desktop-linux.sh '--uninstall'
+
+## Opt-in step in docs/os-integration.md
+After unpacking the tarball, registration is a separate, user-run step:
+
+```sh
+mkdir forcecraft-package
+tar -xzf forcecraft-linux-x86_64.tar.gz -C forcecraft-package
+cd forcecraft-package               # the archive is flat, not versioned
+./install-gui-desktop-linux.sh      # advertise text/plain
+# ./install-gui-desktop-linux.sh --dry-run
+# ./install-gui-desktop-linux.sh --uninstall
+```
+
+Unpacking alone writes no association; the server installer remains
+server-only and never acts as a desktop hook. The
+[`scripts/tests/test-install-gui-desktop.sh`](../scripts/tests/test-install-gui-desktop.sh)
+check covers the dry run, the generated entry, invalid MIME, a missing binary,
+uninstall, a headless install and an existing default left in place. The
+packaged path is covered by
+[`scripts/tests/test-release-tarball-desktop.sh`](../scripts/tests/test-release-tarball-desktop.sh).
+
+### In-app association map
+
+What always exists inside the client is a private map:
+
+- **Open With…** runs a chosen program with an explicit argument vector for the
+  selected local file or folder. `%f` is replaced by the file and `%d` by its
+  folder; the program is never passed through a shell.
+- **Remember this program for .\<ext>** and **Set as default for .\<ext>**
+  store a program and argument template per extension in the UI settings
+  (`ui.openwith.v1.<ext>`). **Open** and double-click use the default when the
+  default-on-open preference is enabled.
+- **Manage Associations…** lists, edits and removes those remembered entries.
+- **Show In > Depot / Workspace** selects the corresponding tree location;
+  **Show In > File Browser** reveals the local file or its folder in the
+  desktop file manager. These use the workspace mapping and do not depend on an
+  OS association.
+
+These entries are private to ForceCraft. They do not affect other applications,
+and the disabled **Register File Associations with the OS…** menu item points
+at the per-user script instead of pretending the running app can change the
+desktop database.
+
+### Manual menu launcher (optional)
+
+A user can write the same entry by hand. The client now consumes launch paths,
+so a manual launcher may claim a file type:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=ForceCraft
+Comment=Version control client
+Exec=/usr/local/bin/forcecraft-gui %f
+Terminal=false
+Categories=Development;
+MimeType=text/plain;
+```
+
+Only text/plain is advertised by default. The client accepts local file
+paths rather than parsing type-specific content, so other types need an
+explicit --mime request. No hook runs when the archive is unpacked.

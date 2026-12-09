@@ -3415,3 +3415,28 @@ The converter command is tested without requiring ImageMagick on the host. The
 Find Text caps bound retained view text, not the bytes the core sends over the
 wire, and the reserved 1169-1188 evidence gap remains until the earlier review
 ranges merge.
+
+## Packaged desktop association from the release tarball (issue #557)
+
+The registration helper now ships in the binary tarball as an opt-in post-install
+step. Records 1227-1236 follow the reserved 1207-1216 (#554) and 1217-1226 (#555)
+ranges; those lanes merge first and no record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1227-packaged-registration-design.txt`](1227-packaged-registration-design.txt) | #557 | Workflow staging, checker requirement, documented opt-in step and the default MIME type. |
+| [`1228-packaged-dry-run.txt`](1228-packaged-dry-run.txt) | #557 | Dry run from the unpacked artifact names the shipped binary and writes no entry. |
+| [`1229-packaged-install.txt`](1229-packaged-install.txt) | #557 | Install with no `--bin` registers the shipped binary for `text/plain`. |
+| [`1230-packaged-uninstall.txt`](1230-packaged-uninstall.txt) | #557 | Uninstall removes the entry and leaves defaults unchanged. |
+| [`1231-existing-default-preserved.txt`](1231-existing-default-preserved.txt) | #557 | `--default` keeps another handler's default and makes no `xdg-mime default` call. |
+| [`1232-headless-packaged-install.txt`](1232-headless-packaged-install.txt) | #557 | Install succeeds with no display and no default change. |
+| [`1233-release-tarball-contents.txt`](1233-release-tarball-contents.txt) | #557 | Tarball layout and checker result with the registration script. |
+| [`1234-desktop-registration-tests.txt`](1234-desktop-registration-tests.txt) | #557 | Script behavior and packaged-path shell tests. |
+| [`1235-release-clean-room-check.txt`](1235-release-clean-room-check.txt) | #557 | Prose, syntax, tarball, whitespace and evidence-index results. |
+| [`1236-packaging-summary.txt`](1236-packaging-summary.txt) | #557 | Delivered step, verification and honest residual list. |
+
+Residual: registration is a user-run step, not an unpack hook; no prebuilt
+`.desktop` file or icon is shipped. Only `text/plain` is advertised by default
+because the client accepts local paths rather than parsing type-specific
+content. The evidence-index check still reports the reserved 1207-1226 gap until
+the earlier lanes merge.

@@ -1,0 +1,44 @@
+# Packaged desktop association summary (issue #557)
+
+## Delivered
+
+- The release workflow stages `install-gui-desktop-linux.sh` beside the flat
+  tarball binaries. The packaging gate requires the script and checks its
+  default `text/plain` value and `--uninstall` option.
+- With no `--bin`, the script uses the `forcecraft-gui` beside it, so the
+  unpacked artifact registers the binary that shipped with it. An explicit
+  `--bin` still wins.
+- Registration is an opt-in post-install command, not an unpack hook. The entry
+  only advertises `text/plain` by default; other MIME types need an explicit
+  `--mime` request because the client accepts local paths rather than parsing
+  type-specific content.
+- Plain install and uninstall never call `xdg-mime default`. With `--default`,
+  the script queries the current handler and keeps an existing default, and an
+  unreadable default is treated as owned by another handler. Uninstall removes
+  only the entry it wrote and states that defaults were not changed.
+- No display, root or downloaded tool is required for registration; a missing
+  binary or a bad MIME value still fails closed.
+
+## Verification
+
+- `1228` dry run, `1229` install, `1230` uninstall, `1231` existing default and
+  `1232` headless install all use the unpacked artifact.
+- `1233` checks the 15-entry tarball layout; `1234` records 20 behavior checks
+  and 9 packaged-path checks; `1235` records syntax, prose, tarball, whitespace
+  and evidence-index results.
+- P2-12 can move to done on the packaged path: the script ships, the unpacked
+  helper registers the shipped binary and uninstall removes the entry. Status
+  documents stay with the orchestrator's batch refresh.
+
+## Residual
+
+- Unpacking alone creates no menu entry; the user must run the script. No
+  prebuilt `.desktop` file, MIME XML or icon is shipped. A default assigned for
+  a previously unset type is not rewritten on uninstall; removing the entry
+  leaves the desktop to resolve that type from its remaining handlers.
+- Only `text/plain` is advertised by default. Desktop-specific formats beyond
+  local file paths are not claimed.
+- The evidence-index check reports the reserved 1207-1226 gap until the #554 and
+  #555 ranges merge. Those records were not renumbered.
+- Windows and macOS associations remain out of scope: there is no supported
+  artifact for either target.

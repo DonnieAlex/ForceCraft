@@ -1,0 +1,24 @@
+# Packaged desktop registration dry run
+
+## env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_CURRENT_DESKTOP ./install-gui-desktop-linux.sh --dry-run --desktop-dir /tmp/opencode/ev557/applications
+install-gui-desktop-linux: binary=/tmp/opencode/ev557/unpacked/forcecraft-gui
+install-gui-desktop-linux: desktop=/tmp/opencode/ev557/applications/forcecraft-gui.desktop
+install-gui-desktop-linux: mime=text/plain; default=0
++ mkdir -p /tmp/opencode/ev557/applications
++ write /tmp/opencode/ev557/applications/forcecraft-gui.desktop <<EOF
+    [Desktop Entry]
+    Type=Application
+    Version=1.0
+    Name=ForceCraft
+    GenericName=Version control client
+    Comment=Open a local file in the ForceCraft desktop client
+    Exec="/tmp/opencode/ev557/unpacked/forcecraft-gui" %f
+    Terminal=false
+    Categories=Development;
+    MimeType=text/plain;
+    StartupNotify=true
+EOF
++ update-desktop-database /tmp/opencode/ev557/applications
+
+desktop entry present after dry run:
+no
