@@ -1,0 +1,15 @@
+Default exact mode: case audit regression (issue #560)
+
+A server without `-C1` and without a stored insensitive setting loaded the
+same snapshot with `//depot/Mix.TXT`, `//depot/mix.txt`, label specs
+`Release`/`release` and the two typemap patterns.
+
+  fcc info                  -> `Case Handling: sensitive`
+  fcc files //depot/case.txt -> no row for `//depot/Case.txt`
+  fcc files //depot/MIX.TXT  -> no case-folded row and no ambiguity refusal
+
+The enable-time inventory is not printed in exact mode. The exact lookups
+retained their original byte-for-byte behavior: a differently-cased argument
+does not resolve to a stored name, and the case-only collision checks stay
+inactive because the names are distinct in exact mode. The stored-key helpers
+only perform a case-insensitive scan when the mode is enabled.

@@ -1,0 +1,17 @@
+Case-insensitive mode: depot path lookup fixtures (issue #560)
+
+Fixture mode: insensitive. Stored paths `//depot/Mixed.TXT` and
+`//depot/Other.TXT`, each with one revision; the first has a client file in
+the workspace.
+
+  fcc flush //depot/mixed.txt  -> accepted; have row stored under
+                                  `//depot/Mixed.TXT`
+  fcc diff2 //depot/mixed.txt //depot/other.txt
+                               -> both heads resolved to their stored paths
+
+The path arguments did not match the stored spelling exactly, but the have key
+and the returned records use the stored spelling. Deferred-map priming and
+history hydration go through the same resolution, so a write that touches a
+mixed-case path reads the stored row instead of treating it as a new file.
+Merge target and populate conflict checks use the same stored-key lookup and
+do not create a second path for a case-only spelling.

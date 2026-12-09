@@ -1,0 +1,14 @@
+Case-insensitive mode: label lookup fixtures (issue #560)
+
+Fixture mode: insensitive. Stored label spec `Rel-One`; depot path
+`//depot/Mix.txt` has one revision.
+
+  label save Rel-One                  -> `Label Rel-One saved.`
+  fcc labelsync -l rel-ONE Mix.txt    -> accepted; label_revs key `Rel-One`
+  fcc tag -l REL-ONE Mix.txt          -> accepted; same stored label key
+  fcc labelsync -d rEL-one Mix.txt    -> removed the path from Rel-One
+
+After the delete the label spec still exists once under `Rel-One`; no second
+label entry was created for the mixed-case arguments. The existence and owner
+checks, the revision map mutation and the tag list mutation all resolved the
+same stored key.
