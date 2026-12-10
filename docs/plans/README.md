@@ -15,6 +15,57 @@ streams plan is `[FIXED]` through S8.
   GUI and acceptance (S1–S8; evidence EV-010 641–650; runbook
   [`../streams-runbook.md`](../streams-runbook.md)).
 
+## Compatibility gap inventory — shipped-artifact pass (2026-12-10)
+
+Two read-only inspections of the shipped server and desktop-client artifacts
+produced the inventory below. An “observed” fact is a literal, symbol, header or
+embedded setting present in the artifact; it does not prove handler-level
+behaviour, runtime ordering or reachability. ForceCraft status is taken from the
+current source, tests and status documents. Work items are grouped by severity
+and area; every item must be verified against a running instance before it is
+marked complete.
+
+### Severe gaps and divergences (P0)
+
+| Area | Observed surface | Current status | Work item |
+|---|---|---|---|
+| Replication and topology | Journal-copy, standby, replica journal transfer and topology registration literals across the four server artifacts | Bounded metadata/lock relay and CAS pull/push exist; journal transport, multi-commit failover and lock transfer do not | Add journal-backed depot-content forwarding and a failover/topology model, or record a dated non-goal |
+| Broker identity and policy | `service-user`, `checkauth`, `ticket-file`, external `trapProg` handlers and trigger-timeout strings in the broker configuration surface | Rule engine, filters and pass/reject/redirect actions exist; these identity and trigger paths are absent | Implement broker-side identity enforcement and trigger handling with negative tests |
+| Proxy content cache | `Cache-on-submit`, gzip upstream handling and cache-scan settings | Digest-addressed cache and single-flight faults exist; gzip cache-on-submit and size-based eviction are missing | Close the gzip cache-on-submit gap and add bounded cache eviction |
+| Shelf workflow | Shelf file actions, pending-shelved stream types and refusal text for checked-out stream unshelve | Shelve/unshelve/subset/stream-spec paths are live; revision-conflict preview remains unsupported | Add a bounded shelf-revision conflict preview and keep other refusals explicit |
+| GUI topology surface | Embedded web markup, CSS, bridge shape and a server-topology node model in the desktop artifact | Native read-only administration panel exists; no topology view | Decide and record topology-view scope; implement if in scope |
+
+### Correctness and fidelity items (P1/P2)
+
+| Area | Observed surface | Current status | Work item |
+|---|---|---|---|
+| CLI defaults | `-b` batch size default 128 in the command-line artifact | Local client uses 1 | Align the default or document the deliberate difference |
+| Startup help | Only narrow startup-help fragments were recovered | Full option-level parity is unknown | Capture the full startup-help text and build a differential flag matrix |
+| Proxy/broker flags | `-u`, `-e`, `-xD`, `-l/-m`, `P4BROKEROPTIONS`, TLS 1.3 strings | Core flags and TLS exist; these specific paths are unverified or absent | Run flag smoke matrices and add option parsing where absent |
+| Error wording | Quota, oversized-frame and limit literals | Functional caps exist; exact wording parity is unverified | Add focused error-text comparisons; exclude library-origin strings |
+| Shortcuts and refusals | Shortcut collision warning and 54 explicit “not supported” strings | Shortcuts and refusal states are implemented | Add a local collision check and a refusal-text coverage matrix |
+| Charset/init decisions | `init -C0/-C1`, wide-charset settings and charset failure text | Fixed UTF-8 with explicit refusals; no init surface | Decide a bounded `init` surface and keep negative charset tests |
+| Security extensions | SASL, directory MFA and OCSP vocabulary | LDAP simple bind, local TOTP and fail-closed CRL checks exist | Record SASL/OCSP scope with a revocation-policy decision |
+
+### Capture and documentation items (P3)
+
+Tab-strip and menu-tree captures, per-view column map, saved-filter naming, UI
+state key mapping, system-theme change check, font/icon preference labels,
+notification wording, saved job-query check, sparse-stream refusal, preview
+over-limit wording, association-boundary help, cap-semantics table and a narrow
+language/encoding label pass. These are evidence/documentation tasks; none
+changes product behaviour unless a verified defect is found.
+
+### Work batches from this inventory
+
+- **#594 (P0, batch 9)** — journal-backed replication, failover and topology.
+- **#595 (P1, batch 10)** — broker/proxy trust, cache and flag parity.
+- **#596 (P1, batch 11)** — client shortcuts, shelf conflict preview and refusal coverage.
+- **#597 (P2, batch 12)** — CLI defaults, help, error text and startup banners.
+- **#598 (P3, batch 13)** — capture and documentation parity set.
+
+No work in these batches has started; each is a separate epic issue with its own acceptance criteria.
+
 ## Roadmap refresh cadence
 
 Roadmap and status documents are refreshed by the main orchestrator in batches,
