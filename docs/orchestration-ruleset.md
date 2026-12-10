@@ -92,8 +92,8 @@ skip is not restore evidence.
 
 Baseline at 2026-11-29 (`668dfd4`): 10 suites, 189 server tests, 14 GUI tests,
 client parity 69/69, server parity 81/81. This is retained as a historical
-gate baseline. Current release baseline (0.2.0): 1357 workspace tests (server
-698, client 210, GUI 449), client parity 69/69, server parity 81/81. Counts and
+gate baseline. Current release baseline (0.2.0): 1365 workspace tests (server
+703, client 211, GUI 451), client parity 69/69, server parity 81/81. Counts and
 case totals are updated in the docs whenever tests or parity cases are added.
 
 Before reporting or committing:
