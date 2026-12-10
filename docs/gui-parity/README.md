@@ -68,7 +68,7 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
 #466 added 889–898). Later records extend the same set to 1226 through the merged batches, the final reviews and the two outstanding lanes. The last full workspace run recorded
-1333 tests (server 683, client 210, GUI 440); the GUI suite is 440 tests at
+1357 tests (server 698, client 210, GUI 449); the GUI suite is 449 tests at
 this head across nine unit targets, one replication integration target and two
 doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
 client 69/69 and server 81/81 in both.
@@ -87,8 +87,8 @@ Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (1226 numbered
 evidence items, contiguous 1–1226 once records 1207–1216 from the
 store-performance lane are merged). Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
-and store+lazy modes. The last full workspace run recorded 1333 tests (server
-683, client 210, GUI 440); the GUI suite is 440 tests at this head, across nine
+and store+lazy modes. The last full workspace run recorded 1357 tests (server
+698, client 210, GUI 449); the GUI suite is 449 tests at this head, across nine
 unit targets, one replication integration target and two empty doc-test targets.
 
 Storage-modifier semantics are documented in
