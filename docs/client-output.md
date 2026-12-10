@@ -28,7 +28,7 @@ fcc -x arguments.txt -b 50 print
 | `-s` | `--message-tags` | Prefix human output lines with `info`, `warning`, `error`, `data` or `spec`. |
 | `-I` | `--progress` | Write transfer progress to stderr. |
 | `-x FILE` | `--xargs FILE` | Read command arguments from `FILE`, one non-empty trimmed line per argument. |
-| `-b N` | `--batch-size N` | Run at most `N` file arguments per command when `-x` is used; default `1`. |
+| `-b N` | `--batch-size N` | Run at most `N` file arguments per command when `-x` is used; default `128`. |
 
 Only one of `-Mj`, `-z` and `-G` may be selected. `-s` is a human-output
 presentation option and cannot be combined with a machine representation.
@@ -154,10 +154,12 @@ records.
 ## 7. Argument batches (`-x` and `-b`)
 
 `-x FILE` reads arguments from `FILE`, one per line. Leading and trailing
-whitespace is trimmed and empty lines are skipped. Without `-b` each argument is
-run in its own command. With `-b N`, `N` successive arguments are appended to
+whitespace is trimmed and empty lines are skipped. Without `-b`, arguments are
+grouped into runs of 128, matching the observed default of the shipped
+compatibility surface. With `-b N`, `N` successive arguments are appended to
 one command invocation. The command and its own options come from the normal
-command line; file arguments follow them.
+command line; file arguments follow them. Changing the default does not change
+the option order, the per-batch command shape or the explicit `-b N` behavior.
 
 The client stops with the first nonzero command status only after finishing the
 batch loop, and reports the last nonzero status. `-x` cannot be combined with a

@@ -83,9 +83,7 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (records 1–1406 plus
-this capture/documentation lane's 1417–1426; the parallel client-fidelity lane
-owns 1407–1416, so the index is contiguous only after that lane lands). The
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (records 1–1426, contiguous). The
 1418 tab strip, 1419 menu tree, 1420 notification wording, 1421 saved job
 query, 1422 preview over-limit wording and 1423 task-stream boundary frames
 were captured on a disposable loopback server with the existing screenshot
@@ -116,6 +114,13 @@ Client-side refusal and bound coverage is collected in
 The matrix records the visible reason for each disabled family; the cap table
 gives one authoritative value and overflow behavior per user-visible bound.
 Both were compiled under #596 and are linked from EV-010 1403 and 1405.
+
+Command-line startup flags and error text are tracked in
+[`../cli-flag-matrix.md`](../cli-flag-matrix.md). The client argument-batch
+default is 128 with explicit `-b N` unchanged; server startup tokens outside
+the implemented set are refused by name. These are parse-level and focused
+text comparisons under #597 (EV-010 1407–1416), `[PENDING]` until gated; the
+desktop board does not claim CLI acceptance.
 
 ## 1. Purpose and rules of engagement
 

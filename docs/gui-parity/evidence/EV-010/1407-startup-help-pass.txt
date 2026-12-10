@@ -1,0 +1,31 @@
+Evidence 1407 — narrow startup-help pass (issue #597)
+
+Recorded: 2026-12-10
+
+Observed surface
+- The startup-help paths of the server, proxy and broker were compared at the
+  level of option tokens. Only short compatibility tokens were retained; no help
+  paragraph, explanatory sentence or long diagnostic was copied.
+- Server tokens recovered: -d, --daemonsafe, -f, -i, -n, -q, -h, -V, -A, -Id,
+  -J, -L, -p, -r, -v, -C1, --pid-file, -N, -a, -g, -t, -u, -c, -cshow, -jc,
+  -jcp, -jcpm, -jd, -jdp, -jdpm, -jj, -jr, -jrc, -jro, -jrp, -jrF, -jv, -jvp,
+  -jvv, -jvvp, -z, -Z, -b, -m, -s, -S, -xi, -xj, -xu, -xv, -xvU, -xx,
+  --limit, --jfield, --fieldname, --show-realtime.
+- Proxy tokens recovered: -d, -f, -i, -q, -c, -R, -h, -?, -V, -r, -p, -t, -e,
+  -u, -v, -L, -Gc, -Gf, -l, -s, -m1..-m3, -xD, --cache-purge, and the -v
+  tunables lbr.stat.interval, proxy.monitor.level, proxy.monitor.interval,
+  net.maxfaultpub, lbr.proxy.case and proxy.clearcachethresh.
+- Broker tokens recovered: -C, -c, -d, -f, -h, -q, -V, -v, -Gc, -Gf.
+
+Implementation anchors
+- Server/src/main.rs: SERVER_HELP, parse_server_cli, REFUSED_STARTUP_OPTIONS.
+- Server/src/proxy.rs: ProxyConfig::apply, print_usage, startup_banner.
+- Server/src/broker.rs: BrokerCli::parse_with_options, print_usage,
+  startup_banner.
+- docs/cli-flag-matrix.md is the differential matrix built from this pass.
+
+Limits
+- A token in the observed surface establishes a compatibility name only. It
+  does not prove handler-level behavior, precedence or reachability.
+- The `-b` token in the server pass is the journal-replay batch switch; the
+  client `-b` token is the argument batch size. They are separate surfaces.

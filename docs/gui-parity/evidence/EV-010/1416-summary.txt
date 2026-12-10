@@ -1,0 +1,41 @@
+Evidence 1416 — CLI fidelity summary and residual (issue #597)
+
+Recorded: 2026-12-10
+
+Delivered
+- Client `-b` default aligned with the observed 128; explicit `-b N`, option
+  order, command shape and the `-i`/`-x` refusal are unchanged (1408).
+- Full startup-help flag tokens captured in a narrow pass and recorded as a
+  differential matrix for server, proxy and broker (1407, 1409, 1410).
+- Server startup tokens outside the implemented set are now refused by name
+  with original reasons and listed in help (1409).
+- Focused quota, frame-cap and bound error-text comparisons keep the shared
+  functional tokens and exclude embedded-library diagnostics (1411-1413).
+- Proxy and broker startup banners compared as one-line notices with endpoint
+  attribution (1414); language and encoding labels compared at token level
+  (1415).
+
+Documentation
+- docs/cli-flag-matrix.md is the durable matrix.
+- docs/client-output.md records the new batch default.
+- docs/plans/README.md, docs/server-usability-roadmap.md and
+  docs/gui-parity/README.md record the closure and its residual.
+
+Checks (taskset -c 0-2, CARGO_TARGET_DIR as configured)
+- cargo test -p forcecraft-client -- --test-threads=3: 134 lib, 71 CLI and
+  9 golden tests passed, 0 failed.
+- cargo test -p forcecraft --bin forcecraft -- --test-threads=3: 471 passed,
+  1 large-fixture test ignored, 0 failed.
+- cargo test -p forcecraft --lib -- --test-threads=3: 235 passed, 0 failed,
+  including both new banner tests and the frame-limit assertion.
+- cargo check -p forcecraft: clean.
+- scripts/check-original-prose.sh: ok.
+- scripts/check-evidence-index.sh: 1416 numbered files, contiguous 1..1416.
+- git diff --check: clean.
+
+Residual
+- Refused server flags are documented divergences, not implementations.
+- The flag matrices are parse-level; no external peer was driven through every
+  accepted flag in this batch.
+- Library-origin diagnostics remain outside the comparison by design.
+- Evidence numbers stop at 1416; later batches own 1417 and above.

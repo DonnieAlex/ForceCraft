@@ -5,12 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-10): 1426 numbered records; this lane adds 1417-1426 in
-order and does not renumber an earlier record. The ranges 1357-1366 (#588),
-1367-1376 (#589), 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596) and
-1417-1426 (#598) were added in order. Numbers 1407-1416 belong to the parallel
-client-fidelity lane, so the index is contiguous only after that lane lands.
-The earlier 1-597 records are unchanged. The batch 2sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
+Index status (2026-12-10): 1426 numbered records, contiguous 1-1426, and every
+record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
+1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597) and
+1417-1426 (#598) were added in order.The earlier 1-597 records are unchanged. The batch 2sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -3950,7 +3948,35 @@ number was renumbered.
 Residual: no live pointer capture of the Shortcuts page or the Unshelve preview
 was taken, and no second-user shelf conflict run was performed. The intervening
 numbered records belong to parallel batches; the index check is contiguous only
-after they land. Later batches own 1407 onward.
+after they land.
+
+## CLI defaults, help and error text (issue #597, 2026-12-10)
+
+The local client's argument-batch default now matches the observed 128, with
+explicit `-b N` unchanged. A narrow startup-help pass produced a differential
+flag matrix for the server, proxy and broker; server tokens outside the
+implemented set are refused by name. Quota, frame-cap and bound errors keep
+their shared functional tokens, embedded-library diagnostics are excluded, and
+the companion-service startup banners plus language/encoding labels are
+compared at token level. This lane adds 1407-1416 and does not renumber earlier
+records.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1407-startup-help-pass.txt`](1407-startup-help-pass.txt) | #597 | Narrow token capture for the three startup-help paths; no help prose retained. |
+| [`1408-client-batch-default.txt`](1408-client-batch-default.txt) | #597 | Default 128, explicit `-b N` preserved, help and docs updated, batching tests. |
+| [`1409-server-flag-matrix.txt`](1409-server-flag-matrix.txt) | #597 | Accepted server tokens, named refusals for the rest, help list and tests. |
+| [`1410-proxy-broker-flag-matrix.txt`](1410-proxy-broker-flag-matrix.txt) | #597 | Every observed proxy and broker token accepted; extensions marked separately. |
+| [`1411-quota-error-text.txt`](1411-quota-error-text.txt) | #597 | Shared file-size and quota tokens, original ForceCraft sentences, focused test. |
+| [`1412-frame-and-limit-text.txt`](1412-frame-and-limit-text.txt) | #597 | 64 KiB frame-limit wording, monitor/retry/batch bounds and focused test. |
+| [`1413-excluded-library-strings.txt`](1413-excluded-library-strings.txt) | #597 | Library-origin diagnostics excluded from CLI comparison and asserted absent. |
+| [`1414-startup-banner-comparison.txt`](1414-startup-banner-comparison.txt) | #597 | One-line proxy/broker notices with endpoint attribution and quiet suppression. |
+| [`1415-language-encoding-labels.txt`](1415-language-encoding-labels.txt) | #597 | `-L`/`-C`/`-Q` labels, en/C/POSIX and UTF-8 tokens, original refusal prose. |
+| [`1416-summary.txt`](1416-summary.txt) | #597 | Delivered items, checks, documentation links and residual scope. |
+
+Residual: refused server flags are documented divergences rather than
+implementations; the matrices are parse-level; library-origin diagnostics stay
+outside the comparison. Later batches own 1417 and above.
 
 ## Capture and documentation parity set (issue #598, 2026-12-10)
 

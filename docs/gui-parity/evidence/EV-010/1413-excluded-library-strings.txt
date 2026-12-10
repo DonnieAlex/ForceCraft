@@ -1,0 +1,30 @@
+Evidence 1413 — embedded-library strings excluded from CLI comparison (issue #597)
+
+Recorded: 2026-12-10
+
+Boundary
+- The shipped server, proxy and broker artifacts carry diagnostics from code
+  embedded inside them. Those strings are not command-line behavior and were
+  excluded from the differential flag and error-text passes.
+
+Excluded categories
+- regular-expression syntax and automaton diagnostics;
+- protobuf size and parse diagnostics;
+- debug-information reader diagnostics;
+- allocator, buffer and collection-capacity messages from embedded runtimes;
+- TLS library error text carried inside those libraries;
+- operating-system error strings wrapped by the above.
+
+Some of those strings contain words such as `too large` or `limit`, so a naive
+text comparison would produce false matches. No ForceCraft error text is
+derived from them and no test depends on their exact wording.
+
+Test
+- `cli_limit_errors_keep_the_shared_functional_tokens` asserts that quota,
+  frame-bound and option-refusal messages contain none of the representative
+  excluded phrases.
+
+Residual
+- This is a scope decision, not a claim that the embedded libraries are absent
+  from the artifacts. Library-origin failures still surface through their own
+  channels when a dependency actually fails.

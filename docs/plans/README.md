@@ -39,12 +39,12 @@ marked complete.
 
 | Area | Observed surface | Current status | Work item |
 |---|---|---|---|
-| CLI defaults | `-b` batch size default 128 in the command-line artifact | Local client uses 1 | Align the default or document the deliberate difference |
-| Startup help | Only narrow startup-help fragments were recovered | Full option-level parity is unknown | Capture the full startup-help text and build a differential flag matrix |
-| Proxy/broker flags | `-u`, `-e`, `-xD`, `-l/-m`, `P4BROKEROPTIONS`, TLS 1.3 strings | Core flags and TLS exist; these specific paths are unverified or absent | Run flag smoke matrices and add option parsing where absent |
-| Error wording | Quota, oversized-frame and limit literals | Functional caps exist; exact wording parity is unverified | Add focused error-text comparisons; exclude library-origin strings |
+| CLI defaults | `-b` batch size default 128 in the command-line artifact | Local client defaults to 128 and keeps explicit `-b N` | #597 aligns the default with the observed value and adds batching/help tests (EV-010 1408), `[PENDING]` until gated |
+| Startup help | Only narrow startup-help fragments were recovered | Full startup-help token pass recorded; ForceCraft prose stays original | #597 captures the option tokens and publishes the differential matrix in [`../cli-flag-matrix.md`](../cli-flag-matrix.md) (EV-010 1407, 1409-1410), `[PENDING]` until gated |
+| Proxy/broker flags | `-u`, `-e`, `-xD`, `-l/-m`, `P4BROKEROPTIONS`, TLS 1.3 strings | Observed startup tokens are accepted; option precedence, bounds and TLS scope are recorded | #595 delivered the parse matrices and TLS scope; #597 records the startup-help comparison (EV-010 1410), `[PENDING]` until gated |
+| Error wording | Quota, oversized-frame and limit literals | Shared functional tokens kept; ForceCraft sentences remain original | #597 adds focused comparisons and excludes embedded-library diagnostics (EV-010 1411-1413), `[PENDING]` until gated |
 | Shortcuts and refusals | Shortcut collision warning and 54 explicit “not supported” strings | Shortcuts and refusal states are implemented | Add a local collision check and a refusal-text coverage matrix |
-| Charset/init decisions | `init -C0/-C1`, wide-charset settings and charset failure text | Fixed UTF-8 with explicit refusals; no init surface | Decide a bounded `init` surface and keep negative charset tests |
+| Charset/init decisions | `init -C0/-C1`, wide-charset settings and charset failure text | Fixed UTF-8 with explicit refusals; no `init` surface | #597 records the language/encoding label pass (EV-010 1415); a bounded `init` surface is still undecided |
 | Security extensions | SASL, directory MFA and OCSP vocabulary | LDAP simple bind, local TOTP and fail-closed CRL checks exist | Record SASL/OCSP scope with a revocation-policy decision |
 
 ### Capture and documentation items (P3)
@@ -52,9 +52,10 @@ marked complete.
 Tab-strip and menu-tree captures, per-view column map, saved-filter naming, UI
 state key mapping, system-theme change check, font/icon preference labels,
 notification wording, saved job-query check, sparse-stream refusal, preview
-over-limit wording, association-boundary help, cap-semantics table and a narrow
-language/encoding label pass. These are evidence/documentation tasks; none
-changes product behaviour unless a verified defect is found.
+over-limit wording, association-boundary help and cap-semantics table. The
+narrow language/encoding label pass is covered by #597 (EV-010 1415). These
+are evidence/documentation tasks; none changes product behaviour unless a
+verified defect is found.
 
 ### Work batches from this inventory
 
@@ -65,6 +66,12 @@ changes product behaviour unless a verified defect is found.
 - **#595 (P1, batch 10)** — broker/proxy trust, cache and flag parity.
 - **#596 (P1, batch 11)** — client shortcuts, shelf conflict preview and refusal coverage.
 - **#597 (P2, batch 12)** — CLI defaults, help, error text and startup banners.
+  `[PENDING]` until gated: the `-b` default is 128 with explicit `-b N`
+  preserved, the startup-help token matrix lives in
+  [`../cli-flag-matrix.md`](../cli-flag-matrix.md), unimplemented server tokens
+  have named refusals, and focused error-text and banner/label comparisons are
+  recorded in EV-010 1407–1416. Later batches own 1417 and above.
+- **#598 (P3, batch 13)** — capture and documentation parity set.
 - **#598 (P3, batch 13)** — capture and documentation parity set; documented
   in this tree with EV-010 1417-1426 (live tab strip, menu tree, notification,
   saved job query, task-stream boundary and preview over-limit frames, plus the
@@ -77,10 +84,9 @@ proxy gzip cache-on-submit and size-based eviction metrics, the documented
 flag matrix, and a TLS 1.2 scope decision under
 [`../decisions/0012-tls13-scope.md`](../decisions/0012-tls13-scope.md). Direct
 listeners keep TLS 1.2; TLS 1.3-only peers use an external terminator. Credential
-handling stays pass-through. Batch 11 (#596) is recorded in EV-010 1397-1406
-and batch 13 (#598) in EV-010 1417-1426; batch 9 (#594) and batch 12 (#597)
-stay with their owners.
-
+handling stays pass-through. Batch 9 (#594) is recorded in EV-010 1377-1386,
+batch 10 (#595) in 1387-1396, batch 11 (#596) in 1397-1406, batch 12 (#597) in
+1407-1416 and batch 13 (#598) in 1417-1426; all are `[PENDING]` until gated.
 ## Roadmap refresh cadence
 
 Roadmap and status documents are refreshed by the main orchestrator in batches,

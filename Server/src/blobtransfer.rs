@@ -964,7 +964,9 @@ mod tests {
         wire.extend(chunk_frame(&data, data.len() as u64));
         let dest = TempRoot::new("large-chunk");
         let error = receive(&wire, dest.root(), &id).unwrap_err();
-        assert!(error.to_string().contains("64 KiB"), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("64 KiB"), "{text}");
+        assert!(text.contains("frame limit"), "{text}");
         assert_no_temp_files(dest.root(), &id);
     }
 
