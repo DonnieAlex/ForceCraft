@@ -1,0 +1,56 @@
+Streams owner/date/options live frame (issue #589)
+Date: 2026-12-10
+Command: see record 1367, capture 1.
+Port 39303; sandbox /tmp/opencode/gui-screenshot.UTVYnl; GUI flags
+--view streams --no-ready --delay 900 --timeout 120 --format png.
+Frame: 1368-streams-optional-columns.png (1600x1000 PNG from the validated PPM).
+
+Disposable seed script (/tmp/opencode/fc589-test/seed-streams.sh):
+    "$FCC" depot -i <<'EOF'
+    Depot:	streams
+    Description:	Live capture stream depot
+    Type:	stream
+    StreamDepth:	//streams/1
+    Map:	streams/...
+    EOF
+    "$FCC" stream -i <<'EOF'
+    Stream:	//streams/dev
+    Parent:	//streams/main
+    Type:	development
+    Owner:	accept
+    Description:	Live capture child stream
+    Options:	allsubmit unlocked notoparent nofromparent mergedown
+    Paths:
+    share ...
+    EOF
+    "$FCC" streams
+    "$FCC" stream -o //streams/dev
+
+Extra settings file (/tmp/opencode/fc589-test/settings-streams.conf):
+    ui.refresh.interval=1
+    ui.tabs=streams
+    ui.current_tab=streams
+    ui.view.streams.columns=stream:170.0:1;stream_root:90.0:1;parent:90.0:1;type:80.0:1;description:200.0:1;owner:80.0:1;date:120.0:1;options:220.0:1
+
+Server output captured during the seed:
+    Stream //streams/main mainline none 'main' owner=accept date=2026/12/10 options=allsubmit unlocked notoparent nofromparent mergedown
+    Stream //streams/dev development //streams/main 'dev' owner=accept date=2026/12/10 options=allsubmit unlocked notoparent nofromparent mergedown
+
+Observed in the frame
+---------------------
+- Streams is the active tab; "2 matches" and two rows, dev and main.
+- Headers are Stream, Stream Root, Parent, Type, Description, Owner, Date and
+  Options. Owner, Date and Options are enabled from the saved layout.
+- Both rows show Owner "accept", Date "2026/12/10" and an Options value from
+  the reply; the Log pane shows the full
+  options=allsubmit unlocked notoparent nofromparent mergedown text. The
+  Options cell is clipped at 220 px by the visible pane width.
+- The details pane and filter bar remain on live Streams data. No placeholder
+  value is invented for an empty reply field in this seed.
+
+Limits
+------
+Only the list mode was exercised; tree mode was not. One depot with two streams
+and one option set was used. The cell text is clipped at the chosen width, so
+the full option list is quoted from the server output and Log pane. A server
+that does not recognise --meta is still covered only by record 1225.

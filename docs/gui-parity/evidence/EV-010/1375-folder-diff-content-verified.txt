@@ -1,0 +1,51 @@
+Folder diff with a content-verified row live frame (issue #589)
+Date: 2026-12-10
+Command: see record 1367, capture 4.
+Port 37068; sandbox /tmp/opencode/gui-screenshot.nWWr5Y; GUI flags
+--view files --env FORCECRAFT_GUI_FOLDERDIFF_LEFT='//depot/src/...@LDEP'
+--env FORCECRAFT_GUI_FOLDERDIFF_RIGHT='//depot/mirror/src/...@LMIR' --keep.
+Frame: 1374-folder-diff-content-verified.png (1600x1000 PNG from the
+validated PPM).
+
+Disposable seed script (/tmp/opencode/fc589-test/seed-mirror.sh):
+    mkdir -p "$WS/mirror/src" "$WS/mirror/docs"
+    printf 'hello from the second revision\n' > "$WS/mirror/src/hello.txt"
+    printf 'fn main() {\n    println!("seed");\n}\n' > "$WS/mirror/src/main.rs"
+    printf 'Seed notes for the capture workspace.\n' > "$WS/mirror/docs/readme.md"
+    "$FCC" add mirror/src/hello.txt mirror/src/main.rs mirror/docs/readme.md
+    "$FCC" submit -d "Seed cross-root mirror revision"
+    "$FCC" label -i  (Label LDEP, View //depot/...)
+    mapfile -t left_files < <("$FCC" files //depot/src/... | sed -E 's/#[0-9]+.*$//')
+    "$FCC" labelsync -l LDEP "${left_files[@]}"
+    "$FCC" label -i  (Label LMIR, View //depot/...)
+    mapfile -t right_files < <("$FCC" files //depot/mirror/src/... | sed -E 's/#[0-9]+.*$//')
+    "$FCC" labelsync -l LMIR "${right_files[@]}"
+    "$FCC" files @LDEP; "$FCC" files @LMIR
+
+Why labels: an earlier trial with a second depot and direct folder paths made
+the GUI's `user-files //mirror/... -m 2000` reply `must refer to client
+'accept-ws' or a depot.` The label path is the supported folder-diff selector
+for roots outside the active client view; it is recorded as a residual.
+
+Observed in the frame
+---------------------
+- Folder Diff inputs are //depot/src/...@LDEP and //depot/mirror/src/...@LMIR.
+- Notice: "All 1 cross-root same-revision pair(s) were probed and their
+  printed payloads match."
+- Counts: Total 2 · Identical 1 · Changed 1 · Unique 0 (left 0 / right 0) ·
+  Moved 0. No error banner.
+- main.rs: left #1 add, right #1 add, Classification "Identical (conten..."
+  (clipped in the cell; the notice and the row's proof state carry the full
+  "Identical (content verified)" label). The Log pane records both
+  `user-print -q` probes for //depot/src/main.rs#1 and
+  //depot/mirror/src/main.rs#1.
+- hello.txt: left #3 edit against right #1 add is classed Changed, so the
+  probe did not overstate equality for a different revision pair.
+
+Limits
+------
+The proof compares the server's printed UTF-8 text, not a content digest;
+binary rows use the raw payload. Only the first 32 cross-root pairs and 1 MiB
+per side are queued, and one pair was exercised here. The 2,000-entry cap,
+folder #revision refusal and the wider filter set stay as in 949-958. Direct
+cross-depot folder paths remain unavailable to this client view.

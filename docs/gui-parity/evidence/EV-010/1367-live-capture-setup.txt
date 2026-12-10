@@ -1,0 +1,109 @@
+Live GUI frame capture setup (issue #589)
+Date: 2026-12-10
+
+Environment
+-----------
+Branch: issue/589-live-captures at base 1a20a9e9b841aef60c119531f43c680a24d5a429.
+GUI: target/debug/forcecraft-gui, SHA-256
+02718d80a221bfb0229fb89a2c0ad535fe6027c8f502952f99ea21cb0f0479b5.
+Server: target/release/forcecraft, SHA-256
+8629f056b38e485db1485f90a2fb8dba8ce1febfa95be084957216b209f6fdc1.
+Client: target/release/fcc, SHA-256
+01cc444e7cef8f90e7f7b5c7e597cea93e5003d82b3cfe1a9f1e53bca2162c24.
+All three were built locally with
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target;
+no downloaded or vendor binary was used. OS: Linux, private Xwayland output
+DISPLAY=:0. Every run used a fresh mktemp sandbox under /tmp/opencode with its
+own server root, workspace, tickets, enviro, GUI settings and instance socket;
+the server bound only 127.0.0.1 on an ephemeral port and was stopped by the
+driver after each capture.
+
+Driver additions (scripts/gui-screenshot.sh)
+---------------------------------------------
+The existing screenshot driver had no way to pass a Find Text, folder-diff or
+MOTD hook, no way to add saved-view/column settings and no way to seed extra
+server data. Four options were added, all inert unless passed:
+  --env FORCECRAFT_GUI_NAME=VALUE   repeatable, GUI-hook only
+  --settings-extra FILE            extra key=value lines appended to the
+                                   isolated settings, with @SERVER@, @PORT@,
+                                   @USER@, @CLIENT@ and @WS@ expanded at launch
+  --seed-script FILE               shell script run with the seeded fcc env
+                                   ($FCC, $WS, $PORT, $SERVER_ROOT)
+  --no-ready                       capture after --delay frames instead of the
+                                   readiness hook, for views that need the
+                                   timed refresh after the initial load
+Two acceptance-only hooks were added to the GUI: FORCECRAFT_GUI_DIALOG=motd
+opens the full-text window and FORCECRAFT_GUI_MOTD_DISMISS removes the
+session-scoped notice. Both are inert in normal use and do not change any
+command, dialog or persistence behaviour outside a capture.
+
+scripts/tests/test-gui-screenshot.sh: 44 passed, 0 failed after the change.
+
+Shared base seed performed by the driver
+----------------------------------------
+fcc user -i, client -i (accept / accept-ws), add + submit src/hello.txt,
+src/main.rs and docs/readme.md as change 1, edit + submit hello.txt as change
+2, edit hello.txt as a pending local change, and the optional label LAB-1,
+branch BR-1, job JOB-001 and group accept-group. The exact commands are in
+scripts/gui-screenshot.sh's seed() function.
+
+Capture commands
+----------------
+All commands below were run from the repository root. "$D" denotes
+docs/gui-parity/evidence/EV-010.
+
+1. Streams columns (record 1369):
+./scripts/gui-screenshot.sh --view streams --out /tmp/opencode/fc589-test/streams.png --format png \
+  --gui /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/forcecraft-gui \
+  --server /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft \
+  --fcc /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc \
+  --seed-script /tmp/opencode/fc589-test/seed-streams.sh \
+  --settings-extra /tmp/opencode/fc589-test/settings-streams.conf \
+  --no-ready --delay 900 --timeout 120 --keep
+Port 39303, sandbox /tmp/opencode/gui-screenshot.UTVYnl.
+
+2. Find Text (record 1371):
+./scripts/gui-screenshot.sh --view files --out /tmp/opencode/fc589-test/find-text.png --format png \
+  --gui ... --server ... --fcc ... \
+  --env FORCECRAFT_GUI_FIND_TEXT=seed
+Port 59682, sandbox /tmp/opencode/gui-screenshot.2p92rj.
+
+3. Job view columns (record 1373):
+./scripts/gui-screenshot.sh --view jobs --out /tmp/opencode/fc589-test/jobview.png --format png \
+  --gui ... --server ... --fcc ... \
+  --settings-extra /tmp/opencode/fc589-test/settings-jobview.conf \
+  --no-ready --delay 900 --timeout 120 --keep
+Port 52944, sandbox /tmp/opencode/gui-screenshot.GQJpxa.
+
+4. Folder diff content probe (record 1375):
+./scripts/gui-screenshot.sh --view files --out /tmp/opencode/fc589-test/folder-diff.png --format png \
+  --gui ... --server ... --fcc ... \
+  --seed-script /tmp/opencode/fc589-test/seed-mirror.sh \
+  --env FORCECRAFT_GUI_FOLDERDIFF_LEFT='//depot/src/...@LDEP' \
+  --env FORCECRAFT_GUI_FOLDERDIFF_RIGHT='//depot/mirror/src/...@LMIR' --keep
+Port 37068, sandbox /tmp/opencode/gui-screenshot.nWWr5Y.
+
+5. MOTD shown, notice and dismissed (support live-motd-frames.txt):
+./scripts/gui-screenshot.sh --view files --out /tmp/opencode/fc589-test/motd.png --format png \
+  --gui ... --server ... --fcc ... \
+  --seed-script /tmp/opencode/fc589-test/seed-motd.sh \
+  --env FORCECRAFT_GUI_DIALOG=motd
+Port 59055, sandbox /tmp/opencode/gui-screenshot.GY34K3. The notice frame used
+FORCECRAFT_GUI_DIALOG=notifications (port 49901) and the dismissed frame added
+FORCECRAFT_GUI_MOTD_DISMISS=1 (port 53195).
+
+Seed and settings files were disposable /tmp/opencode files, not repository
+assets; their exact bodies are quoted in the per-surface records.
+
+Observation carried across all five runs
+----------------------------------------
+At this head a successful connection starts the one session MOTD read in the
+same finish chain that would start user-info and the first Files refresh. The
+single-worker start drops that chain, so the Files view stays empty until a
+timed refresh runs. The streams and job-view captures therefore set
+ui.refresh.interval=1 and used --no-ready --delay 900; the other three hooks
+run independently of that initial chain. This is recorded as an observation,
+not fixed here: the task forbids product-behaviour changes.
+
+Numbering: lane #588 owns 1357-1366 and merges first. This lane owns
+1367-1376 and does not renumber or reuse any earlier record.

@@ -32150,6 +32150,18 @@ impl App {
                 self.run_folder_diff();
             }
         }
+        // Acceptance hook: dismiss the session-scoped MOTD notice without a
+        // pointer click. Inert unless FORCECRAFT_GUI_MOTD_DISMISS is set. The
+        // full text stays available through Help > Show Message of the Day.
+        static MOTD_DISMISS_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if std::env::var_os("FORCECRAFT_GUI_MOTD_DISMISS").is_some()
+            && self.motd.checked
+            && !MOTD_DISMISS_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            MOTD_DISMISS_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.dismiss_notification(MOTD_NOTIFICATION_ID);
+        }
         static FIND_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if let Ok(pattern) = std::env::var("FORCECRAFT_GUI_FIND") {
@@ -77193,6 +77205,9 @@ impl eframe::App for App {
                     "notifications" | "notification-center" | "notifications-center" => {
                         self.notification_open = true
                     }
+                    // Acceptance hook: open the full-text window without a
+                    // pointer click. Inert unless FORCECRAFT_GUI_DIALOG=motd.
+                    "motd" | "message-of-the-day" => self.open_motd(),
                     "find" | "findfile" | "find-file" => self.open_find(FindMode::File),
                     "jobview" | "job-view" | "jobviews" => {
                         self.open_job_view_dialog(JobViewDialogMode::New)

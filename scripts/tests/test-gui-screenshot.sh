@@ -79,6 +79,15 @@ head -c 36 /dev/zero >>"$out"
 if [ -n "${FORCECRAFT_GUI_READY_FILE:-}" ]; then
     printf 'ready\n' >"$FORCECRAFT_GUI_READY_FILE"
 fi
+if [ -n "${FORCECRAFT_GUI_ENV_LOG:-}" ]; then
+    printf 'FIND_TEXT=%s\nDIALOG=%s\nDISMISS=%s\nREADY=%s\n' \
+        "${FORCECRAFT_GUI_FIND_TEXT:-}" "${FORCECRAFT_GUI_DIALOG:-}" \
+        "${FORCECRAFT_GUI_MOTD_DISMISS:-}" \
+        "${FORCECRAFT_GUI_SCREENSHOT_READY:-}" >"$FORCECRAFT_GUI_ENV_LOG"
+fi
+if [ -n "${FORCECRAFT_GUI_SETTINGS_OUT:-}" ]; then
+    cp "$FORCECRAFT_GUI_SETTINGS" "$FORCECRAFT_GUI_SETTINGS_OUT"
+fi
 exit 0
 EOF
 
@@ -109,6 +118,10 @@ bash -n "$HELPER" 2>"$OUT" && ok "helper passes bash -n" || not_ok "helper passe
 expect_exit "help exits 0" 0 "$OUT" "$HELPER" --help
 expect_contains "help documents the disposable server" "disposable loopback server" "$OUT"
 expect_contains "help names the readiness hook" "FORCECRAFT_GUI_SCREENSHOT_READY" "$OUT"
+expect_contains "help documents --env" "--env NAME=VALUE" "$OUT"
+expect_contains "help documents --settings-extra" "--settings-extra F" "$OUT"
+expect_contains "help documents --seed-script" "--seed-script F" "$OUT"
+expect_contains "help documents --no-ready" "--no-ready" "$OUT"
 
 expect_exit "unknown view is a usage error" 2 "$OUT" run_helper "$OUT" --view nope --out "$SANDBOX/x.ppm"
 expect_contains "unknown view is named" "unknown view 'nope'" "$OUT"
@@ -152,6 +165,63 @@ expect_exit "no display is refused" 2 "$OUT" \
     SERVER_BIN="$SANDBOX/bin/forcecraft" FCC="$SANDBOX/bin/fcc" \
     GUI_BIN="$SANDBOX/bin/forcecraft-gui" "$HELPER" --check --view files
 expect_contains "no display explains the fix" "install Xvfb" "$OUT"
+
+expect_exit "non-GUI env name is refused" 2 "$OUT" \
+    run_helper "$OUT" --env HOME=/tmp --check --view files
+expect_contains "env name restriction is named" "FORCECRAFT_GUI_" "$OUT"
+
+expect_exit "env reaches the GUI" 0 "$OUT" \
+    run_helper "$OUT" --view files --out "$SANDBOX/env.ppm" \
+    --env FORCECRAFT_GUI_ENV_LOG="$SANDBOX/gui-env.log" \
+    --env FORCECRAFT_GUI_FIND_TEXT=seed \
+    --env FORCECRAFT_GUI_DIALOG=notifications \
+    --env FORCECRAFT_GUI_MOTD_DISMISS=1
+expect_contains "extra GUI env is passed through" "FIND_TEXT=seed" "$SANDBOX/gui-env.log"
+expect_contains "dialog hook is passed through" "DIALOG=notifications" "$SANDBOX/gui-env.log"
+expect_contains "dismiss hook is passed through" "DISMISS=1" "$SANDBOX/gui-env.log"
+expect_contains "ready mode is on by default" "READY=1" "$SANDBOX/gui-env.log"
+
+expect_exit "no-ready capture succeeds" 0 "$OUT" \
+    run_helper "$OUT" --view files --out "$SANDBOX/no-ready.ppm" --no-ready \
+    --delay 3 --env FORCECRAFT_GUI_ENV_LOG="$SANDBOX/no-ready-env.log"
+if grep -Fq "READY=1" "$SANDBOX/no-ready-env.log"; then
+    not_ok "no-ready omits the readiness hook"
+else
+    ok "no-ready omits the readiness hook"
+fi
+
+cat >"$SANDBOX/extra.conf" <<'EOF'
+# optional capture settings
+ui.view.streams.columns=stream:200:1;owner:120:1;date:110:1;options:180:1
+ui.jobviews.v1.@SERVER@|@USER@|@CLIENT@.last=Column View
+EOF
+expect_exit "settings-extra capture succeeds" 0 "$OUT" \
+    run_helper "$OUT" --view streams --out "$SANDBOX/settings.ppm" --port 18417 \
+    --settings-extra "$SANDBOX/extra.conf" \
+    --env FORCECRAFT_GUI_SETTINGS_OUT="$SANDBOX/settings-copy"
+expect_contains "extra settings are appended" \
+    "ui.view.streams.columns=stream:200:1;owner:120:1;date:110:1;options:180:1" \
+    "$SANDBOX/settings-copy"
+expect_contains "settings placeholders are expanded" \
+    "ui.jobviews.v1.127.0.0.1:18417|accept|accept-ws.last=Column View" \
+    "$SANDBOX/settings-copy"
+
+cat >"$SANDBOX/seed-extra.sh" <<EOF
+#!/bin/sh
+printf '%s\n' "\$FCC" >"$SANDBOX/seed-script-log"
+printf '%s\n' "\$WS" >>"$SANDBOX/seed-script-log"
+EOF
+chmod +x "$SANDBOX/seed-extra.sh"
+expect_exit "seed-script capture succeeds" 0 "$OUT" \
+    run_helper "$OUT" --view files --out "$SANDBOX/seed.ppm" \
+    --seed-script "$SANDBOX/seed-extra.sh"
+[[ -s $SANDBOX/seed-script-log ]] && ok "extra seed script ran" ||
+    not_ok "extra seed script ran"
+expect_contains "seed script receives the client binary" "$SANDBOX/bin/fcc" \
+    "$SANDBOX/seed-script-log"
+
+expect_exit "unreadable seed script is refused" 2 "$OUT" \
+    run_helper "$OUT" --seed-script "$SANDBOX/absent.sh" --check --view files
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

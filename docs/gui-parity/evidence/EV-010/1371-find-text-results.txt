@@ -1,0 +1,37 @@
+Desktop Find Text results live frame (issue #589)
+Date: 2026-12-10
+Command: see record 1367, capture 2.
+Port 59682; sandbox /tmp/opencode/gui-screenshot.2p92rj; GUI flags
+--view files --env FORCECRAFT_GUI_FIND_TEXT=seed. No extra seed or settings.
+Frame: 1370-find-text-results.png (1600x1000 PNG from the validated PPM).
+
+Seed content searched
+---------------------
+The driver's base seed wrote src/main.rs in change 1:
+    fn main() {
+        println!("seed");
+    }
+The GUI hook opened the Find dialog in Find Text mode, set the text to "seed"
+and ran the same user-grep path as the Text field.
+
+Observed in the frame
+---------------------
+- Find Text is the selected tab; Find File and Search Service are present,
+  with Search Service still disabled.
+- Text field: seed. Max lines: 500, clamped to 1..5000. Ignore case is off.
+- "Showing 1 of at most 500 matching lines."
+- Result table headers File, Rev, Line, Text; one row:
+  //depot/src/main.rs | #1 | 2 | println!("seed");
+- The Log pane records `//depot/src/main.rs#1:2:  println!("seed");`, and the
+  selected result is highlighted.
+- No local error banner or fabricated row: the only earlier error observed in
+  a trial run came from also using the Find File driver view, so the final
+  capture used --view files and the Find Text hook only.
+
+Limits
+------
+One case-sensitive match from one seeded file; the scope field shows its empty
+placeholder rather than an explicit depot path. Navigation to the matched
+line, the cap/more-results state, no-match, core-error and skipped-body paths
+are covered by records 1130-1137 and were not re-driven live here. Hosted
+search and review services stay disabled with decision 0003.
