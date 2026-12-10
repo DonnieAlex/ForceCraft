@@ -1,0 +1,15 @@
+Residual and compatibility boundary (issue #575, 2026-12-09)
+
+- No live GUI frame was captured by this lane. The label, validation and
+  round-trip claims are direct source and test observations, not a live
+  acceptance run.
+- A stored +C typemap marker is still echoed verbatim and can still be shown
+  as the type the server assigns. It never selects a different storage form;
+  the body remains one whole deduplicated blob.
+- The server still refuses +D in typemap rows and client types, and refuses a
+  literal +C in -t or reopen -t. The GUI help now says so.
+- +F and +S1..+S3 keep their accepted behavior; +E/+X keep their
+  archive-trigger refusal. No wire command, field name or accepted value was
+  changed.
+- The GUI "test a path" mirror still applies exact-case matching; that is the
+  residual recorded by #560 and is outside this lane.

@@ -96,8 +96,11 @@ Storage-modifier semantics are documented in
 `+F` and `+S1`–`+S3` are accepted with full CAS bodies and real retention,
 literal `+C`/`+D` requests are refused before mutation, and the typemap keeps
 its verified display marker while `fcc help filetypes` describes the store
-honestly. Live and focused records are EV-010 1277–1286; lane #560 owns
-1267–1276 and merges first, so this lane does not renumber earlier records.
+honestly. The GUI typemap editor and change-filetype picker use the same
+wording: `+C` is a display-only compatibility marker, `+D` is refused, and a
+stored `+C` row round-trips unchanged (EV-010 1307–1316). Live and focused
+records are EV-010 1277–1286 and 1307–1316; lane #574 owns 1297–1306 and merges
+first, so this lane does not renumber earlier records.
 
 ## 1. Purpose and rules of engagement
 

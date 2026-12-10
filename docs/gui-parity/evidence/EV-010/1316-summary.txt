@@ -1,0 +1,15 @@
+Summary (issue #575, 2026-12-09)
+
+The GUI typemap editor no longer presents +C as compression or +D as delta
+storage. The typemap help calls +C a display-only compatibility marker and
+says +D is refused; the change-filetype picker uses the same wording, disables
+the marker checkbox and refuses a literal +C/+D request in validation.
+
+Stored typemap text, including a legacy +C row, still parses, renders and
+round-trips unchanged, and an untouched row does not make the editor dirty.
+Four focused tests cover the labels, the +D refusal and the legacy row
+round-trip. The GUI suite is 444 passed and cargo check is clean; original
+prose and whitespace checks pass.
+
+Evidence 1307-1316 is appended after the 1297-1306 range owned by lane #574,
+which merges first. No record was renumbered.

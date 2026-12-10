@@ -1,0 +1,17 @@
+Documentation and numbering boundary (issue #575, 2026-12-09)
+
+Changed docs:
+
+- docs/gui-parity/evidence/EV-010/README.md: new "Honest filetype storage
+  labels in the GUI" section listing 1307-1316 and an updated lane note for
+  #561 whose GUI residual this lane closes.
+- docs/gui-parity/EVIDENCE.md: EV-010 summary and index note extended for the
+  GUI label lane and the 1297-1316 pending-merge range.
+- docs/gui-parity/README.md: the storage-modifier paragraph now records that
+  the GUI help and validation match the server decision.
+
+No other GUI status row was changed. P1-3 remains the preview-pane row: this
+lane does not claim a preview change.
+
+Numbering: lane #574 owns 1297-1306 and merges first. This lane uses 1307-1316
+and leaves every earlier record untouched.

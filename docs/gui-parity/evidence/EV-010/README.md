@@ -5,8 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-09): 1286 numbered records, contiguous 1-1286, and every
-record stays named below. The ranges 989-998 (#471), 999-1008 (#508),unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
+Index status (2026-12-09): 1316 numbered records, contiguous 1-1316, and every
+record stays named below. The earlier 1-597 records are unchanged. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
@@ -3609,10 +3609,10 @@ record was renumbered.
 | [`1285-checks-and-boundary.txt`](1285-checks-and-boundary.txt) | #561 | Cargo checks, prose/whitespace checks and lane numbering boundary. |
 | [`1286-summary.txt`](1286-summary.txt) | #561 | Delivered behavior and the honest residual list. |
 
-Residual: the GUI typemap editor still labels +C/+D with their storage names;
-legacy tables can still display a +C label with no storage effect; ctext and
-cxtext stay accepted as compatibility spellings. No separate-host parity matrix
-was rerun by this lane.
+Residual: legacy tables can still display a +C label with no storage effect;
+ctext and cxtext stay accepted as compatibility spellings. No separate-host
+parity matrix was rerun by this lane. The GUI label residual was closed by
+#575 in records 1307-1316; the display marker remains a compatibility label.
 
 ## Bounded depot-content forwarding (issue #562, 2026-12-09)
 
@@ -3667,3 +3667,29 @@ Residual: the mixed store+lazy latency gap is not closed. p50 is 46.07 ms after
 the change against 42.34 ms before in the interleaved set, inside this host's
 run spread; the measured listing and commit-wait cost is documented in 1303
 instead of being presented as parity.
+## Honest filetype storage labels in the GUI (issue #575, 2026-12-09)
+
+The typemap editor and the change-filetype picker no longer describe +C as
+compressed storage or +D as delta storage. +C is labelled as a display-only
+compatibility marker, the checkbox that would request it is disabled, and +D
+is refused in typemap validation and in a filetype request. Stored spec text,
+including a legacy +C row, still round-trips verbatim and does not mark the
+editor dirty. This lane adds 1307-1316.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1307-modifier-help-prose.txt`](1307-modifier-help-prose.txt) | #575 | Original help and label wording for the display marker and the refusal. |
+| [`1308-typemap-validation.txt`](1308-typemap-validation.txt) | #575 | +D refused before a write; +C kept verbatim with a display-only warning; other tokens unchanged. |
+| [`1309-filetype-picker-refusal.txt`](1309-filetype-picker-refusal.txt) | #575 | Disabled marker checkbox and refusal before a reopen request. |
+| [`1310-legacy-c-round-trip.txt`](1310-legacy-c-round-trip.txt) | #575 | Stored +C row parses, renders and leaves the editor clean. |
+| [`1311-focused-tests.txt`](1311-focused-tests.txt) | #575 | Six focused tests, including the four added here; labels checked for the old claims. |
+| [`1312-gui-suite-and-check.txt`](1312-gui-suite-and-check.txt) | #575 | GUI suite 444 passed; cargo check clean. |
+| [`1313-prose-and-diff-checks.txt`](1313-prose-and-diff-checks.txt) | #575 | Original prose and whitespace pass; index gap 1297-1306 belongs to #574. |
+| [`1314-docs-and-numbering.txt`](1314-docs-and-numbering.txt) | #575 | GUI docs touched and the lane numbering boundary. |
+| [`1315-residual-and-boundary.txt`](1315-residual-and-boundary.txt) | #575 | No live frame; display marker preserved; compatibility and storage boundary unchanged. |
+| [`1316-summary.txt`](1316-summary.txt) | #575 | Delivered behavior, checks and residual list. |
+
+Residual: no live GUI frame was captured by this lane; a stored +C remains a
+display marker with no storage effect, and the exact-case "test a path" mirror
+gap from #560 is unchanged. The evidence index check must be rerun after #574
+lands with 1297-1306.
