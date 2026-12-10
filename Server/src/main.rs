@@ -87,6 +87,10 @@ impl<T> DerefMut for StateWriteGuard<'_, T> {
 
 impl<T> Drop for StateWriteGuard<'_, T> {
     fn drop(&mut self) {
+        // Releasing a write guard is the single explicit invalidation point
+        // for the folded-name cache. A guard may have added, renamed or
+        // removed a name, so no index built before this point is reusable.
+        invalidate_case_index();
         if let Some(started) = self.held_since {
             lockstat::write_held(started.elapsed());
         }
@@ -1323,7 +1327,17 @@ fn set_case_insensitive_mode(enabled: bool) {
     CASE_INSENSITIVE.with(|mode| mode.set(enabled));
 }
 
-/// Compare two names using the active case rule.
+/// Fold a name for the case-insensitive rule. Only ASCII `A-Z` is folded;
+/// every non-ASCII code point keeps its exact value and no locale table is
+/// consulted. The same boundary is used by the GUI preview. Names that differ
+/// only outside ASCII therefore remain distinct, and an exact spelling still
+/// addresses its own entry.
+fn fold_case_name(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+/// Compare two names using the active case rule. The comparison itself is
+/// ASCII-only; see [`fold_case_name`] for the documented boundary.
 fn names_equal(left: &str, right: &str) -> bool {
     if case_insensitive() {
         left.eq_ignore_ascii_case(right)
@@ -1387,7 +1401,7 @@ fn collect_case_variant_groups(
     let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for name in names {
         folded
-            .entry(name.to_ascii_lowercase())
+            .entry(fold_case_name(&name))
             .or_default()
             .push(name);
     }
@@ -1473,8 +1487,10 @@ fn log_case_variant_report(st: &State) {
 
 /// True when a name has two stored spellings in one namespace and does not
 /// itself name an exact entry. The exact spelling always wins, so it is never
-/// treated as ambiguous. No allocation is needed: the scan stops once a second
-/// spelling has been found.
+/// treated as ambiguous. The linear form is kept as the reference definition
+/// of the rule for tests and for the large-fixture comparison; the command
+/// path answers the same question from the cached index.
+#[cfg(test)]
 fn map_has_ambiguous_variant<V>(map: &HashMap<String, V>, name: &str) -> bool {
     if map.contains_key(name) {
         return false;
@@ -1495,25 +1511,148 @@ fn map_has_ambiguous_variant<V>(map: &HashMap<String, V>, name: &str) -> bool {
     false
 }
 
+/// Folded name spellings for one namespace. The key is the folded name and
+/// the value is the set of distinct stored spellings that produce it.
+#[derive(Clone, Default)]
+struct FoldedNamespace {
+    spellings: HashMap<String, BTreeSet<String>>,
+}
+
+impl FoldedNamespace {
+    fn insert(&mut self, name: &str) {
+        self.spellings
+            .entry(fold_case_name(name))
+            .or_default()
+            .insert(name.to_string());
+    }
+
+    /// The rule is unchanged from the linear scan: an exact spelling wins,
+    /// and a name that is not stored exactly is refused when its folded bucket
+    /// holds more than one spelling.
+    fn is_ambiguous(&self, name: &str) -> bool {
+        self.spellings
+            .get(&fold_case_name(name))
+            .is_some_and(|variants| variants.len() > 1 && !variants.contains(name))
+    }
+}
+
+/// Per-command preflight index. Each namespace is a separate bucket so an
+/// ambiguity in one namespace cannot be cleared by an exact name in another.
+#[derive(Clone, Default)]
+struct CaseNameIndex {
+    namespaces: Vec<FoldedNamespace>,
+}
+
+impl CaseNameIndex {
+    fn from_state(st: &State) -> Self {
+        let mut index = Self::default();
+        index.namespaces.push(folded_namespace(st.files.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.clients.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.archived_clients.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.depots.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.streams.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.archived_streams.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.branches.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.label_specs.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.labels.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.archived_labels.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.jobs.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.repos.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.servers.keys().map(String::as_str)));
+        index
+    }
+
+    fn is_ambiguous(&self, name: &str) -> bool {
+        self.namespaces.iter().any(|namespace| namespace.is_ambiguous(name))
+    }
+}
+
+fn folded_namespace<'a>(names: impl Iterator<Item = &'a str>) -> FoldedNamespace {
+    let mut namespace = FoldedNamespace::default();
+    for name in names {
+        namespace.insert(name);
+    }
+    namespace
+}
+
+/// The cached index is keyed by the state identity and a generation. A write
+/// guard release bumps the generation and drops older entries, so a changed
+/// name can never be answered from an index built before the change.
+static CASE_INDEX_CACHE: OnceLock<RwLock<HashMap<(u64, u64), Arc<CaseNameIndex>>>> =
+    OnceLock::new();
+static CASE_INDEX_GENERATION: AtomicU64 = AtomicU64::new(0);
+static CASE_STATE_IDS: AtomicU64 = AtomicU64::new(1);
+
+fn next_case_state_id() -> u64 {
+    CASE_STATE_IDS.fetch_add(1, Ordering::Relaxed)
+}
+
+fn invalidate_case_index() {
+    let generation = CASE_INDEX_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(cache) = CASE_INDEX_CACHE.get() {
+        if let Ok(mut cache) = cache.write() {
+            cache.retain(|(_, built_at), _| *built_at == generation);
+        }
+    }
+}
+
+#[cfg(test)]
+fn clear_case_index_cache() {
+    if let Some(cache) = CASE_INDEX_CACHE.get() {
+        if let Ok(mut cache) = cache.write() {
+            cache.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+fn case_index_cache_len() -> usize {
+    CASE_INDEX_CACHE
+        .get()
+        .and_then(|cache| cache.read().ok().map(|cache| cache.len()))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn case_index_generation() -> u64 {
+    CASE_INDEX_GENERATION.load(Ordering::Acquire)
+}
+
+/// Answer the preflight from the cached folded-name index. The first call
+/// after a state change builds the index; later calls do a bounded number of
+/// hash lookups, one per namespace, independent of the number of stored rows.
+fn current_case_name_index(st: &State) -> Arc<CaseNameIndex> {
+    let generation = CASE_INDEX_GENERATION.load(Ordering::Acquire);
+    let cache = CASE_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (st.case_state_id, generation);
+    if let Ok(cache) = cache.read() {
+        if let Some(index) = cache.get(&key) {
+            return index.clone();
+        }
+    }
+    let index = Arc::new(CaseNameIndex::from_state(st));
+    if let Ok(mut cache) = cache.write() {
+        // A write during the build changed the generation. Publish only when
+        // this snapshot is still current; otherwise the next call rebuilds.
+        if CASE_INDEX_GENERATION.load(Ordering::Acquire) == generation {
+            cache.retain(|(_, built_at), _| *built_at == generation);
+            cache.insert(key, index.clone());
+        }
+    }
+    index
+}
+
 /// Refuse a command argument that names an ambiguous stored path or spec
 /// without using one of its exact spellings. Typemap patterns are reported at
 /// enable time but are not command operands, so they are not checked here.
 fn ambiguous_command_argument<'a>(msg: &'a Message, st: &State) -> Option<&'a [u8]> {
+    if !case_insensitive() {
+        return None;
+    }
+    let index = current_case_name_index(st);
     msg.args().iter().find(|arg| {
         let Ok(name) = std::str::from_utf8(arg) else { return false };
-        map_has_ambiguous_variant(&st.files, name)
-            || map_has_ambiguous_variant(&st.clients, name)
-            || map_has_ambiguous_variant(&st.archived_clients, name)
-            || map_has_ambiguous_variant(&st.depots, name)
-            || map_has_ambiguous_variant(&st.streams, name)
-            || map_has_ambiguous_variant(&st.archived_streams, name)
-            || map_has_ambiguous_variant(&st.branches, name)
-            || map_has_ambiguous_variant(&st.label_specs, name)
-            || map_has_ambiguous_variant(&st.labels, name)
-            || map_has_ambiguous_variant(&st.archived_labels, name)
-            || map_has_ambiguous_variant(&st.jobs, name)
-            || map_has_ambiguous_variant(&st.repos, name)
-            || map_has_ambiguous_variant(&st.servers, name)
+        index.is_ambiguous(name)
     }).copied()
 }
 
@@ -3232,6 +3371,10 @@ struct State {
     #[serde(default)]
     case_insensitive: bool,
     next_change: u32,
+    /// Process-local identity for the folded-name cache. It is never stored,
+    /// so a reloaded snapshot cannot inherit another state's cached names.
+    #[serde(skip, default = "next_case_state_id")]
+    case_state_id: u64,
 }
 
 /// In-flight submit on a single connection.
@@ -6592,6 +6735,7 @@ fn default_state() -> State {
         archives: Vec::new(),
         case_insensitive: false,
         next_change: 1,
+        case_state_id: next_case_state_id(),
     }
 }
 
@@ -7979,7 +8123,7 @@ fn save_state(root: &str, state: &Arc<RwLock<State>>) {
 /// Persist state durably. The primary name routes to SQLite metadata; named
 /// checkpoints/journals remain JSON snapshots (including files) for now.
 fn persist_locked(root: &str, name: &str, state: &mut State) -> std::io::Result<()> {
-    persist_locked_with_stamp(root, name, state, None)
+    persist_locked_impl(root, name, state, None, None)
 }
 
 /// Same as [`persist_locked`], with an optional replication stamp committed in
@@ -7990,6 +8134,28 @@ fn persist_locked_with_stamp(
     state: &mut State,
     stamp: Option<&metadata::ReplicationStamp>,
 ) -> std::io::Result<()> {
+    persist_locked_impl(root, name, state, stamp, None)
+}
+
+/// Commit through the writer's reusable connection. The group-commit writer is
+/// the only thread that uses this connection; strict mode and one-shot saves
+/// keep the original per-save open.
+fn persist_locked_with_writer(
+    root: &str,
+    name: &str,
+    state: &mut State,
+    writer: &mut metadata::WriterConnection,
+) -> std::io::Result<()> {
+    persist_locked_impl(root, name, state, None, Some(writer))
+}
+
+fn persist_locked_impl(
+    root: &str,
+    name: &str,
+    state: &mut State,
+    stamp: Option<&metadata::ReplicationStamp>,
+    writer: Option<&mut metadata::WriterConnection>,
+) -> std::io::Result<()> {
     // Saving rewrites bookkeeping (blob ids, trimmed inline bodies) without
     // changing logical state; keep it out of the request's audit result.
     let _epoch = MutationEpochGuard(state_mutation_epoch());
@@ -7997,9 +8163,12 @@ fn persist_locked_with_stamp(
     trim_large_content_dirty(state);
     let dir = std::path::Path::new(root);
     if name == "state.json" {
-        match stamp {
-            Some(stamp) => metadata::save_with_replication_stamp(root, state, stamp)?,
-            None => metadata::save(root, state)?,
+        match writer {
+            Some(writer) => writer.save(state)?,
+            None => match stamp {
+                Some(stamp) => metadata::save_with_replication_stamp(root, state, stamp)?,
+                None => metadata::save(root, state)?,
+            },
         }
         // The manifest is generated on checkpoint/verify/backup, not on every
         // save: scanning a million revisions per command is not viable.
@@ -8112,9 +8281,15 @@ fn spawn_persist_writer_with_window(
     let (persist_tx, persist_rx) = std::sync::mpsc::channel::<PersistRequest>();
     let batches = Arc::new(AtomicUsize::new(0));
     let batch_counter = Arc::clone(&batches);
+    // The writer owns its connection: WAL mode, sync pragma and schema setup
+    // happen once instead of once per commit. A failed open keeps the original
+    // per-save path, so a broken store cannot take the writer down at startup.
+    let writer = metadata::WriterConnection::open(&root).ok();
     let _ = std::thread::Builder::new()
         .name("forcecraft-persist".to_string())
-        .spawn(move || persist_writer_loop(root, state, persist_rx, window, batch_counter));
+        .spawn(move || {
+            persist_writer_loop(root, state, persist_rx, window, batch_counter, writer)
+        });
     (persist_tx, batches)
 }
 
@@ -8124,6 +8299,7 @@ fn persist_writer_loop(
     persist_rx: std::sync::mpsc::Receiver<PersistRequest>,
     window: Duration,
     batches: Arc<AtomicUsize>,
+    mut writer: Option<metadata::WriterConnection>,
 ) {
     use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     // Set when a batch was answered `Deferred`; the writer owes that save and
@@ -8167,7 +8343,12 @@ fn persist_writer_loop(
                 }
             }
         }
-        let outcome = try_save_state_durable(&root, &state, PERSIST_LOCK_WAIT);
+        let outcome = match writer.as_mut() {
+            Some(writer) => {
+                try_save_state_durable_with_writer(&root, &state, PERSIST_LOCK_WAIT, writer)
+            }
+            None => try_save_state_durable(&root, &state, PERSIST_LOCK_WAIT),
+        };
         match &outcome {
             Some(Ok(())) => {
                 batches.fetch_add(1, Ordering::Relaxed);
@@ -8204,15 +8385,34 @@ fn try_save_state_durable(
     state: &Arc<RwLock<State>>,
     wait: Duration,
 ) -> Option<Result<(), String>> {
+    try_save_state_impl(state, wait, |guard| {
+        persist_locked(root, "state.json", guard).map_err(|error| error.to_string())
+    })
+}
+
+/// Same lock probe as [`try_save_state_durable`], but the save reuses the
+/// writer's already-open metadata connection instead of opening one per commit.
+fn try_save_state_durable_with_writer(
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    wait: Duration,
+    writer: &mut metadata::WriterConnection,
+) -> Option<Result<(), String>> {
+    try_save_state_impl(state, wait, |guard| {
+        persist_locked_with_writer(root, "state.json", guard, writer)
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn try_save_state_impl(
+    state: &Arc<RwLock<State>>,
+    wait: Duration,
+    mut save: impl FnMut(&mut State) -> Result<(), String>,
+) -> Option<Result<(), String>> {
     let deadline = Instant::now() + wait;
     loop {
         match state.try_write() {
-            Ok(mut guard) => {
-                return Some(
-                    persist_locked(root, "state.json", &mut guard)
-                        .map_err(|error| error.to_string()),
-                )
-            }
+            Ok(mut guard) => return Some(save(&mut guard)),
             Err(std::sync::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     return None;
@@ -8221,10 +8421,7 @@ fn try_save_state_durable(
             }
             Err(std::sync::TryLockError::Poisoned(error)) => {
                 let mut guard = error.into_inner();
-                return Some(
-                    persist_locked(root, "state.json", &mut guard)
-                        .map_err(|error| error.to_string()),
-                );
+                return Some(save(&mut guard));
             }
         }
     }
@@ -9800,13 +9997,167 @@ fn decode_forward_request(msg: &Message, tls: bool, root: &str) -> Result<Messag
     Ok(inner)
 }
 
+/// One tracked row saved so a failed content write can be undone exactly.
+///
+/// `State` is not `Clone`, and copying the whole file map would scale with the
+/// depot rather than with this one-file command. The dirty/removed flags are
+/// captured with the value: a failed write must not leave a row queued for a
+/// later save either.
+#[derive(Clone)]
+struct TrackedEntry<V> {
+    value: Option<V>,
+    dirty: bool,
+    removed: bool,
+}
+
+fn capture_tracked_entry<K, V>(map: &DirtyMap<K, V>, key: &K) -> TrackedEntry<V>
+where
+    K: Eq + std::hash::Hash + Clone,
+    V: Clone,
+{
+    TrackedEntry {
+        value: map.inner.get(key).cloned(),
+        dirty: map.dirty.contains(key),
+        removed: map.removed.contains(key),
+    }
+}
+
+/// Put one tracked row back without recording a new mutation.
+fn restore_tracked_entry<K, V>(map: &mut DirtyMap<K, V>, key: K, entry: TrackedEntry<V>)
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    match entry.value {
+        Some(value) => {
+            map.inner.insert(key.clone(), value);
+        }
+        None => {
+            map.inner.remove(&key);
+        }
+    }
+    if entry.dirty {
+        map.dirty.insert(key.clone());
+    } else {
+        map.dirty.remove(&key);
+    }
+    if entry.removed {
+        map.removed.insert(key);
+    } else {
+        map.removed.remove(&key);
+    }
+}
+
+fn archive_publish_path(root: &str, depot: &str) -> Option<PathBuf> {
+    Some(Path::new(root).join("archive").join(safe_rel_path(depot)?))
+}
+
+/// Everything a single forwarded content write can change in memory.
+///
+/// Only one file row, one change row and the two change counters are logical
+/// state. The save path also migrates undo bodies and trims inline bodies, so
+/// those bookkeeping maps are captured as well. The pre-write archive bytes are
+/// kept to undo the mirror publish when the durable save fails.
+struct ForwardContentUndo {
+    epoch: u64,
+    files: Vec<(String, TrackedEntry<FileRecord>)>,
+    change: u32,
+    change_row: TrackedEntry<ChangeRecord>,
+    counters: Vec<(String, TrackedEntry<String>)>,
+    next_change: u32,
+    undo_content: HashMap<String, Vec<u8>>,
+    undo_blobs_inner: HashMap<String, BlobRef>,
+    undo_blobs_dirty: HashSet<String>,
+    undo_blobs_removed: HashSet<String>,
+    archive: Option<Vec<u8>>,
+}
+
+impl ForwardContentUndo {
+    fn capture(state: &State, root: &str, depot: &str) -> Self {
+        let mut keys = vec![depot.to_string()];
+        let stored = stored_key(&state.files, depot).unwrap_or_else(|| depot.to_string());
+        if stored != depot {
+            keys.push(stored);
+        }
+        let files = keys
+            .iter()
+            .map(|key| (key.clone(), capture_tracked_entry(&state.files, key)))
+            .collect();
+        let change = state.next_change;
+        let change_row = capture_tracked_entry(&state.changes, &change);
+        let counters = ["change", "maxCommitChange"]
+            .iter()
+            .map(|key| {
+                let owned = (*key).to_string();
+                (owned.clone(), capture_tracked_entry(&state.counters, &owned))
+            })
+            .collect();
+        Self {
+            epoch: state_mutation_epoch(),
+            files,
+            change,
+            change_row,
+            counters,
+            next_change: state.next_change,
+            undo_content: state.undo_content.clone(),
+            undo_blobs_inner: state.undo_blobs.inner.clone(),
+            undo_blobs_dirty: state.undo_blobs.dirty.clone(),
+            undo_blobs_removed: state.undo_blobs.removed.clone(),
+            archive: archive_publish_path(root, depot).and_then(|path| std::fs::read(path).ok()),
+        }
+    }
+
+    /// Restore the pre-command state after a save failure. The caller holds
+    /// the same write lock from capture through save, so a concurrent command
+    /// cannot have its rows replaced by this rollback. The command is fail-stop
+    /// for this request: the client gets the error, no row it wrote can be
+    /// served, and no later save can commit it by accident.
+    fn restore_locked(self, st: &mut State, root: &str, depot: &str) {
+        for (key, entry) in self.files {
+            restore_tracked_entry(&mut st.files, key, entry);
+        }
+        restore_tracked_entry(&mut st.changes, self.change, self.change_row);
+        for (key, entry) in self.counters {
+            restore_tracked_entry(&mut st.counters, key, entry);
+        }
+        st.next_change = self.next_change;
+        st.undo_content = self.undo_content;
+        st.undo_blobs.inner = self.undo_blobs_inner;
+        st.undo_blobs.dirty = self.undo_blobs_dirty;
+        st.undo_blobs.removed = self.undo_blobs_removed;
+        match self.archive {
+            Some(bytes) => {
+                if let Err(error) = write_archive(root, depot, &bytes) {
+                    eprintln!("forcecraft: could not restore the pre-write archive: {error}");
+                }
+            }
+            None => remove_archive_snapshot(root, depot),
+        }
+        restore_state_mutation_epoch(self.epoch);
+        clear_persist_dirty();
+    }
+}
+
+/// Test-only fault at the post-verification save boundary.
+///
+/// When the named file exists, this content write reports a save failure after
+/// the body was verified and its rows were staged in memory. It exists so the
+/// rollback can be exercised in a two-server test without racing a filesystem
+/// failure; no production configuration sets the variable.
+fn content_save_failure_injected() -> bool {
+    std::env::var("FORCECRAFT_TEST_FAIL_CONTENT_SAVE")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .is_some_and(|path| Path::new(&path).exists())
+}
+
 /// Install one verified content write as a single submitted change.
 ///
 /// The archive mirror and the file, revision and change rows are installed
 /// under one write lock and the state is saved before success is reported. A
-/// publish failure happens before any row is installed. If the save itself
-/// fails, the error is reported after the in-memory change was installed; that
-/// matches the existing submit path.
+/// publish failure happens before any row is installed. If the save fails, the
+/// captured rows, counters and archive mirror are restored before the error is
+/// reported; the client can never be told a change succeeded that was not
+/// durable.
 fn commit_forwarded_content(
     root: &str,
     state: &Arc<RwLock<State>>,
@@ -9822,100 +10173,116 @@ fn commit_forwarded_content(
         body.len() as u64,
         md5_hex(body),
     );
-    let change = {
-        let mut st = state.write_ok();
-        if !ensure_history_for_write(&mut st, root, &write.depot) {
-            return Err(format!(
-                "the history for {} is unavailable; no change was committed",
-                write.depot
-            ));
-        }
-        write_archive_snapshot(root, &write.depot, &snapshot)
-            .map_err(|error| format!("could not publish the file body: {error}"))?;
-        note_state_mutation();
-        let change = st.next_change;
-        st.next_change += 1;
-        let next_rev = st
-            .files
-            .get(&write.depot)
-            .map(|record| record.head_rev + 1)
-            .unwrap_or(1);
-        let action = write.action.clone();
-        if let Some(record) = st.files.get_mut(&write.depot) {
-            record.head_rev = next_rev;
-            record.head_action = action.clone();
-            if record.head_type.is_empty() {
-                record.head_type = "text".to_string();
+    // One write lock covers capture, publish, save and rollback. A concurrent
+    // command cannot change these rows in the window where a failed save would
+    // be undone.
+    let mut st = state.write_ok();
+    let undo = ForwardContentUndo::capture(&st, root, &write.depot);
+    let outcome = (|| {
+        let change = {
+            if !ensure_history_for_write(&mut st, root, &write.depot) {
+                return Err(format!(
+                    "the history for {} is unavailable; no change was committed",
+                    write.depot
+                ));
             }
-            record.head_time = now;
-            record.head_mod_time = now;
-            record.head_change = change;
-            record.content = snapshot.content.clone();
-            record.content_id = snapshot.content_id.clone();
-            record.content_size = snapshot.content_size;
-            record.content_digest = snapshot.content_digest.clone();
-            record.revisions.push(Revision {
-                rev: next_rev,
-                action,
-                change,
-                time: now,
-                content: snapshot.content.clone(),
-                content_id: snapshot.content_id.clone(),
-                content_size: snapshot.content_size,
-                content_digest: snapshot.content_digest.clone(),
-            });
-        } else {
-            st.files.insert(
-                write.depot.clone(),
-                FileRecord {
-                    head_rev: 1,
-                    head_action: action.clone(),
-                    head_type: "text".to_string(),
-                    head_time: now,
-                    head_change: change,
-                    head_mod_time: now,
-                    client_file: write.depot.clone(),
+            write_archive_snapshot(root, &write.depot, &snapshot)
+                .map_err(|error| format!("could not publish the file body: {error}"))?;
+            note_state_mutation();
+            let change = st.next_change;
+            st.next_change += 1;
+            let next_rev = st
+                .files
+                .get(&write.depot)
+                .map(|record| record.head_rev + 1)
+                .unwrap_or(1);
+            let action = write.action.clone();
+            if let Some(record) = st.files.get_mut(&write.depot) {
+                record.head_rev = next_rev;
+                record.head_action = action.clone();
+                if record.head_type.is_empty() {
+                    record.head_type = "text".to_string();
+                }
+                record.head_time = now;
+                record.head_mod_time = now;
+                record.head_change = change;
+                record.content = snapshot.content.clone();
+                record.content_id = snapshot.content_id.clone();
+                record.content_size = snapshot.content_size;
+                record.content_digest = snapshot.content_digest.clone();
+                record.revisions.push(Revision {
+                    rev: next_rev,
+                    action,
+                    change,
+                    time: now,
                     content: snapshot.content.clone(),
                     content_id: snapshot.content_id.clone(),
                     content_size: snapshot.content_size,
                     content_digest: snapshot.content_digest.clone(),
-                    revisions: vec![Revision {
-                        rev: 1,
-                        action,
-                        change,
-                        time: now,
+                });
+            } else {
+                st.files.insert(
+                    write.depot.clone(),
+                    FileRecord {
+                        head_rev: 1,
+                        head_action: action.clone(),
+                        head_type: "text".to_string(),
+                        head_time: now,
+                        head_change: change,
+                        head_mod_time: now,
+                        client_file: write.depot.clone(),
                         content: snapshot.content.clone(),
                         content_id: snapshot.content_id.clone(),
                         content_size: snapshot.content_size,
                         content_digest: snapshot.content_digest.clone(),
-                    }],
-                    history_lazy: false,
+                        revisions: vec![Revision {
+                            rev: 1,
+                            action,
+                            change,
+                            time: now,
+                            content: snapshot.content.clone(),
+                            content_id: snapshot.content_id.clone(),
+                            content_size: snapshot.content_size,
+                            content_digest: snapshot.content_digest.clone(),
+                        }],
+                        history_lazy: false,
+                    },
+                );
+            }
+            st.changes.insert(
+                change,
+                ChangeRecord {
+                    number: change,
+                    user: user.to_string(),
+                    client: client.to_string(),
+                    time: now,
+                    description: write.description.clone(),
+                    files: vec![write.depot.clone()],
+                    status: "submitted".to_string(),
+                    shelved: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
                 },
             );
+            st.counters.insert("change".to_string(), change.to_string());
+            st.counters
+                .insert("maxCommitChange".to_string(), change.to_string());
+            change
+        };
+        if content_save_failure_injected() {
+            return Err("could not persist the change: injected save failure".to_string());
         }
-        st.changes.insert(
-            change,
-            ChangeRecord {
-                number: change,
-                user: user.to_string(),
-                client: client.to_string(),
-                time: now,
-                description: write.description.clone(),
-                files: vec![write.depot.clone()],
-                status: "submitted".to_string(),
-                shelved: Vec::new(),
-                global: false,
-                unsubmitted: false,
-            },
-        );
-        st.counters.insert("change".to_string(), change.to_string());
-        st.counters
-            .insert("maxCommitChange".to_string(), change.to_string());
-        change
-    };
-    save_state_to(root, "state.json", state)
-        .map_err(|error| format!("could not persist the change: {error}"))?;
-    Ok(change)
+        persist_locked(root, "state.json", &mut st)
+            .map_err(|error| format!("could not persist the change: {error}"))?;
+        Ok(change)
+    })();
+    match outcome {
+        Ok(change) => Ok(change),
+        Err(error) => {
+            undo.restore_locked(&mut st, root, &write.depot);
+            Err(error)
+        }
+    }
 }
 
 /// Apply one signed content write on the commit server.
@@ -9997,6 +10364,15 @@ fn handle_forwarded_content_write(
                     ("verb", verb),
                     ("change", &change.to_string()),
                 ],
+            )?;
+            // The commit server may only be reached through a replica. Say
+            // plainly that the replica's snapshot is not updated by this write,
+            // so a client is not surprised when its next local read is stale.
+            send_message_line(
+                stream,
+                "819997154",
+                "This change is committed here; a replica's local view refreshes only on its next pull.",
+                &[],
             )?;
         }
         Err(error) => return reject(error),
@@ -31776,10 +32152,7 @@ fn typemap_pattern_matches(pattern: &str, depot: &str) -> bool {
     if !case_insensitive() {
         return typemap_pattern_matches_exact(pattern, depot);
     }
-    typemap_pattern_matches_exact(
-        &pattern.to_ascii_lowercase(),
-        &depot.to_ascii_lowercase(),
-    )
+    typemap_pattern_matches_exact(&fold_case_name(pattern), &fold_case_name(depot))
 }
 
 fn typemap_pattern_matches_exact(pattern: &str, depot: &str) -> bool {
@@ -31806,10 +32179,7 @@ fn depot_matches_strict(pattern: &str, path: &str) -> bool {
     if !case_insensitive() {
         return depot_matches_strict_exact(pattern, path);
     }
-    depot_matches_strict_exact(
-        &pattern.to_ascii_lowercase(),
-        &path.to_ascii_lowercase(),
-    )
+    depot_matches_strict_exact(&fold_case_name(pattern), &fold_case_name(path))
 }
 
 fn depot_matches_strict_exact(pattern: &str, path: &str) -> bool {
@@ -31866,7 +32236,7 @@ fn depot_matches(pattern: &str, path: &str) -> bool {
     if !case_insensitive() {
         return depot_matches_exact(pattern, path);
     }
-    depot_matches_exact(&pattern.to_ascii_lowercase(), &path.to_ascii_lowercase())
+    depot_matches_exact(&fold_case_name(pattern), &fold_case_name(path))
 }
 
 fn depot_matches_exact(pattern: &str, path: &str) -> bool {
@@ -37217,6 +37587,206 @@ mod typemap_tests {
     fn duplicate_typemap_patterns_differing_only_by_case_are_refused() {
         let table = "text //depot/....txt\nbinary //depot/....TXT";
         assert!(validate_typemap_table(table).is_err());
+    }
+}
+
+#[cfg(test)]
+mod case_folding_tests {
+    use super::*;
+
+    // The folded-name cache and the connection case mode are process/thread
+    // wide state. Serialize these tests so one fixture cannot invalidate
+    // another fixture's cached index mid-assertion.
+    static CASE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn locked() -> MutexGuard<'static, ()> {
+        CASE_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn message(arg: &str) -> Message {
+        let mut msg = Message::new();
+        msg.put("", arg.as_bytes());
+        msg
+    }
+
+    fn state_with_variants() -> Arc<RwLock<State>> {
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.clients.insert("Alpha".to_string(), "spec".to_string());
+            st.clients.insert("alpha".to_string(), "spec".to_string());
+            st.depots.insert("Depot".to_string(), DepotRecord::default());
+        }
+        state
+    }
+
+    #[test]
+    fn ascii_folding_boundary_is_explicit() {
+        let _guard = locked();
+        set_case_insensitive_mode(true);
+        assert!(names_equal("ALPHA", "alpha"));
+        assert_eq!(fold_case_name("AaBb9"), "aabb9");
+        // Only the ASCII letters fold; the accented letter keeps its value.
+        assert_eq!(fold_case_name("CAFÉ"), "cafÉ");
+        assert!(!names_equal("CAFÉ", "café"));
+        assert!(!names_equal("Ångström", "ångström"));
+        set_case_insensitive_mode(false);
+        assert!(!names_equal("ALPHA", "alpha"));
+    }
+
+    #[test]
+    fn typemap_matching_uses_the_same_folding_boundary() {
+        let _guard = locked();
+        let table = "binary+l //depot/....TXT";
+        set_case_insensitive_mode(false);
+        assert_eq!(typemap_lookup(table, "//depot/a.txt"), None);
+        set_case_insensitive_mode(true);
+        assert_eq!(
+            typemap_lookup(table, "//depot/a.txt").as_deref(),
+            Some("binary+l")
+        );
+        assert_eq!(typemap_lookup("binary //depot/....CAFÉ", "//depot/a.café"), None);
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn exact_spelling_wins_and_non_exact_variant_is_refused() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(true);
+        let state = state_with_variants();
+        let st = state.read_ok();
+        assert!(ambiguous_command_argument(&message("ALPHA"), &st).is_some());
+        assert!(ambiguous_command_argument(&message("alpha"), &st).is_none());
+        assert!(ambiguous_command_argument(&message("Alpha"), &st).is_none());
+        assert!(ambiguous_command_argument(&message("depot"), &st).is_none());
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn ambiguity_is_scoped_to_each_namespace() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(true);
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.clients.insert("CLIENT".to_string(), "spec".to_string());
+            st.clients.insert("client".to_string(), "spec".to_string());
+            // An exact name in this namespace does not clear the ambiguity in
+            // the client namespace.
+            st.depots.insert("Client".to_string(), DepotRecord::default());
+        }
+        let st = state.read_ok();
+        assert!(ambiguous_command_argument(&message("Client"), &st).is_some());
+        assert!(ambiguous_command_argument(&message("client"), &st).is_none());
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn cached_index_is_reused_without_a_state_change() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(true);
+        let state = state_with_variants();
+        let st = state.read_ok();
+        let first = current_case_name_index(&st);
+        let second = current_case_name_index(&st);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(case_index_cache_len(), 1);
+        assert!(ambiguous_command_argument(&message("ALPHA"), &st).is_some());
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn cached_index_invalidates_on_state_change() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(true);
+        let state = state_with_variants();
+        let generation = case_index_generation();
+        {
+            let st = state.read_ok();
+            assert!(ambiguous_command_argument(&message("ALPHA"), &st).is_some());
+        }
+        assert_eq!(case_index_cache_len(), 1);
+        {
+            let mut st = state.write_ok();
+            st.clients.remove("alpha");
+        }
+        assert!(case_index_generation() > generation);
+        assert_eq!(case_index_cache_len(), 0);
+        {
+            let st = state.read_ok();
+            assert!(ambiguous_command_argument(&message("ALPHA"), &st).is_none());
+        }
+        assert_eq!(case_index_cache_len(), 1);
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn exact_mode_keeps_the_default_lookup_and_preflight_rules() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(false);
+        let state = state_with_variants();
+        let st = state.read_ok();
+        assert!(ambiguous_command_argument(&message("ALPHA"), &st).is_none());
+        assert!(stored_key(&st.clients, "Alpha").is_some());
+        assert!(stored_key(&st.clients, "ALPHA").is_none());
+    }
+
+    /// Large fixture for the bounded preflight. Run explicitly with:
+    /// `cargo test -p forcecraft --bin forcecraft \
+    ///   case_folding_tests::one_million_row_preflight_is_bounded -- --ignored --nocapture`
+    #[test]
+    #[ignore = "large fixture: run explicitly to measure the 1M-row preflight"]
+    fn one_million_row_preflight_is_bounded() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(true);
+        let mut st = default_state();
+        for index in 0..1_000_000 {
+            st.files.insert(
+                format!("//depot/data/f{index:07}.txt"),
+                FileRecord::default(),
+            );
+        }
+        st.files
+            .insert("//depot/data/Ambiguous.txt".to_string(), FileRecord::default());
+        st.files
+            .insert("//depot/data/ambiguous.txt".to_string(), FileRecord::default());
+
+        let msg = message("//depot/data/AMBIGUOUS.txt");
+        let started = Instant::now();
+        let linear = msg
+            .args()
+            .iter()
+            .any(|arg| map_has_ambiguous_variant(&st.files, std::str::from_utf8(arg).unwrap()));
+        let linear_elapsed = started.elapsed();
+
+        let started = Instant::now();
+        let first = ambiguous_command_argument(&msg, &st);
+        let build_elapsed = started.elapsed();
+
+        let mut warm = Vec::with_capacity(1_000);
+        for _ in 0..1_000 {
+            let started = Instant::now();
+            let _ = ambiguous_command_argument(&msg, &st);
+            warm.push(started.elapsed());
+        }
+        warm.sort();
+        let median = warm[warm.len() / 2];
+        eprintln!(
+            "1M-row preflight: linear scan {:?}, first cached preflight {:?}, warm median {:?}",
+            linear_elapsed, build_elapsed, median
+        );
+
+        assert!(linear);
+        assert!(first.is_some());
+        assert!(median < Duration::from_millis(10));
+        assert!(linear_elapsed > median);
+        set_case_insensitive_mode(false);
     }
 }
 
@@ -46636,6 +47206,110 @@ mod persistence_commit_tests {
             "eight concurrent tickets must coalesce into one durable save"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Repeated mutations through the writer's reused connection must land the
+    /// same exact rows a fresh connection would. Dropping the in-memory state
+    /// and loading from metadata.db is the restart check.
+    #[test]
+    fn reused_write_connection_commits_repeated_writes_exactly() {
+        let root = temp_root("writer-reuse");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        store_typemap(&state, "text //depot/...");
+        let (persist, _batches) =
+            spawn_persist_writer_with_window(root_s.clone(), Arc::clone(&state), Duration::ZERO);
+        PERSIST_REQUESTS.with(|slot| *slot.borrow_mut() = Some(persist));
+
+        for index in 0..6u32 {
+            let depot = format!("//depot/writer{index}.txt");
+            let body = format!("writer body {index}\n").into_bytes();
+            let digest = md5_hex(&body);
+            let size = body.len() as u64;
+            let revision = Revision {
+                rev: 1,
+                action: "add".to_string(),
+                change: index + 1,
+                time: 100 + index as i64,
+                content: body.clone(),
+                content_size: size,
+                content_digest: digest.clone(),
+                ..Default::default()
+            };
+            {
+                let mut st = state.write_ok();
+                st.changes.insert(
+                    index + 1,
+                    ChangeRecord {
+                        number: index + 1,
+                        user: "alice".to_string(),
+                        client: "ws".to_string(),
+                        time: 100 + index as i64,
+                        description: format!("writer change {index}"),
+                        files: vec![depot.clone()],
+                        status: "submitted".to_string(),
+                        shelved: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+                st.files.insert(
+                    depot.clone(),
+                    FileRecord {
+                        head_rev: 1,
+                        head_action: "add".to_string(),
+                        head_type: "text".to_string(),
+                        head_time: 100 + index as i64,
+                        head_change: index + 1,
+                        head_mod_time: 100 + index as i64,
+                        content: body,
+                        content_size: size,
+                        content_digest: digest,
+                        revisions: vec![revision],
+                        ..Default::default()
+                    },
+                );
+            }
+            PERSIST_DIRTY.with(|dirty| dirty.set(true));
+            let mut release = Vec::new();
+            send_release(&mut release).unwrap();
+        }
+
+        {
+            let st = state.read_ok();
+            assert!(st.files.dirty_keys().is_empty(), "commits must clear dirty files");
+            assert!(
+                st.changes.dirty_keys().is_empty(),
+                "commits must clear dirty changes"
+            );
+        }
+
+        let loaded = metadata::load(&root_s).expect("writer commits survive a restart");
+        assert_eq!(loaded.typemap, "text //depot/...");
+        assert_eq!(loaded.files.len(), 6);
+        assert_eq!(loaded.changes.len(), 6);
+        for index in 0..6u32 {
+            let depot = format!("//depot/writer{index}.txt");
+            let body = format!("writer body {index}\n").into_bytes();
+            let record = loaded.files.get(&depot).expect("every write is durable");
+            assert_eq!(record.head_rev, 1);
+            assert_eq!(record.head_change, index + 1);
+            assert_eq!(record.head_action, "add");
+            assert_eq!(record.content_size, body.len() as u64);
+            assert_eq!(record.content_digest, md5_hex(&body));
+            let blob = blob_path(&root_s, &record.content_id).expect("content id is stored");
+            assert_eq!(std::fs::read(blob).unwrap(), body, "blob bytes survive the restart");
+            assert_eq!(record.revisions.len(), 1);
+            assert_eq!(record.revisions[0].change, index + 1);
+            assert_eq!(record.revisions[0].content_digest, md5_hex(&body));
+            let change = loaded.changes.get(&(index + 1)).expect("change is durable");
+            assert_eq!(change.description, format!("writer change {index}"));
+            assert_eq!(change.files, vec![depot]);
+        }
+
+        PERSIST_REQUESTS.with(|slot| *slot.borrow_mut() = None);
+        drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
 

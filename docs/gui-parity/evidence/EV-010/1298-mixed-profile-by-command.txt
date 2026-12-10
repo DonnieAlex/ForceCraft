@@ -1,0 +1,53 @@
+Mixed profile by command, before the write-side change (2026-12-09/10)
+Issue #574. Method and binaries are in record 1297.
+
+Counters are cumulative wall milliseconds summed over worker threads, so they
+exceed process wall time; they attribute work, they do not add to latency.
+Values are from the last shutdown print of each 300-session run.
+
+  Counter                    default mixed   store+lazy mixed
+  user-add commands                    151                151
+  user-files commands                  150                150
+  prepare_write_files calls            156                156
+  deferred/targeted primes               0                  0
+  write-side store opens               164                165
+  commits                              161                162
+  Connection::open                   11 ms               14 ms
+  WAL + sync pragma                  42 ms               47 ms
+  schema batch                       16 ms                8 ms
+  save (open through commit)         93 ms               83 ms
+  commit ack wait                 2,387 ms            3,943 ms
+  store listings                         0                150
+  listing total                      n/a            5,284 ms
+  pool checkout                      n/a              574 ms
+  statement prepare                  n/a            1,957 ms
+  query start                        n/a             <1 ms
+  rows.next()                        n/a                8 ms
+  row decode/access/visit            n/a            2,688 ms
+  command p50                     7.25 ms            44.56 ms
+
+Hold points in the same runs (read blocked 0%, write blocked 0% on the
+instrumented path): 1,589 read acquisitions and 19 write acquisitions on
+default, 1,559 and 19 on store+lazy; read guard hold 0.57 / 1.13 ms total,
+write guard hold 2.24 / 3.37 ms total.
+
+Finding
+  The small-root storm never primes the deferred map: every prepare call sees a
+  loaded map, so the write-side prime from #454 is not on this path. Both modes
+  open a store once per commit (164 vs 165) and spend well under one
+  millisecond per command on connection open, WAL pragma and schema. The extra
+  store+lazy cost is in the read half: 150 store listings cost 5.3 s of
+  cumulative wall time, split across pooled-connection checkout, per-command
+  statement prepare and per-row decode/access/visit. Commits also wait about
+  1.6 s longer in cumulative wall time while those reads run.
+
+  The all-files control (300 user-files, store+lazy) reported 300 listings,
+  76.7 ms p50 and 69 MiB peak RSS; a default all-files control has no store
+  listing. The earlier diagnostic in record 1214 that moved write priming to a
+  read-only connection made the mixed p50 worse and was reverted; this profile
+  explains why: it is not the priming open that dominates.
+
+Limits
+  The counters ran only in the temporary build; the published before/after
+  numbers below use clean binaries. Cumulative thread milliseconds are not
+  additive with wall time, and the host was shared at 10-15 one-minute load.

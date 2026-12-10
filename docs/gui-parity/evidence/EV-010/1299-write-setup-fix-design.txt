@@ -1,0 +1,36 @@
+Write-side setup reduction (2026-12-09)
+Issue #574. Branch issue/574-mixed-perf.
+
+Change
+  The coalescing persistence writer now owns one metadata write connection for
+  its lifetime. `metadata::WriterConnection::open` applies WAL mode, the
+  configured sync pragma and the idempotent schema batch once. Each batched
+  commit calls `save_on` on that connection, which runs the same transaction,
+  the same dirty-key selection, the same tracking clear and the same post-commit
+  file-permission call as the per-save path. The change is confined to
+  Server/src/main.rs and Server/src/metadata.rs.
+
+Unchanged by construction
+  - Durability: every release still waits for the SQLite commit result before
+    the release frame is sent; a failed save still fails the command; a busy
+    state lock still returns Deferred and is retried by the writer.
+  - Dirty rows: `save_on` is the extracted body of the old save, so the same
+    dirty/removed keys are written and cleared. `sql_changes` is now a per-call
+    delta from `total_changes`, which keeps a reused connection honest.
+  - Strict WAL: `strict_wal_enabled` still routes the release to
+    `strict_commit_before_release` and the per-save open; only the coalescing
+    writer uses the reusable connection.
+  - Read-only connections: the #554 pool, its 16-connection-per-root bound and
+    its checkout/drop behavior are untouched. No read handler was changed.
+  - Wire messages, field names, output strings and compatibility tokens are
+    untouched; no new user-visible prose was added.
+
+Fallback
+  If the writer cannot open the store at startup, it keeps the original
+  per-save path instead of dropping saves. A save error rolls the transaction
+  back on the same connection; dirty tracking stays set until a later commit.
+
+  A second experiment compiled statement reuse (`prepare_cached`) into the two
+  read streaming loops. Interleaved mixed runs showed no improvement
+  (p50 36.54 ms without, 42.88 ms with, median of three each) and the change
+  was reverted; it is not part of the fix.

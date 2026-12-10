@@ -1,0 +1,14 @@
+# Explicit client notice (issue #577)
+
+After a forwarded content write is durably committed, the commit handler emits
+one extra `client-Message` frame (code `819997154`) with this exact text:
+
+    This change is committed here; a replica's local view refreshes only on its next pull.
+
+The replica relays every commit reply frame unchanged, so the client sees the
+notice on the forwarded command's own connection. The notice is not sent for a
+refusal or a failed save; `replication_content_write_save_failure_rolls_back_without_partial_state`
+asserts its absence on the failure reply and its presence on the later success.
+
+The wording is original ForceCraft prose. No compatibility field, command name
+or short functional token was changed.

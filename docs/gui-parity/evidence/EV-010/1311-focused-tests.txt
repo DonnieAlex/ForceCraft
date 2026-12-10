@@ -1,0 +1,18 @@
+Focused GUI tests (issue #575, 2026-12-09)
+
+Command: CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+cargo test -p forcecraft-gui typemap_validation_tests
+
+Result: 6 passed, 0 failed. The four tests added by this lane are:
+
+- modifier_help_names_the_display_marker_and_the_refusal
+- typemap_rows_refuse_delta_storage_before_a_write
+- stored_legacy_c_row_round_trips_without_a_rewrite
+- filetype_picker_refuses_storage_requests_but_keeps_a_stored_marker
+
+The two pre-existing tests in the module (archive_storage_modifiers_are_rejected
+_like_the_server and retention_modifiers_accept_the_server_range) still pass,
+so the accepted retention range and the archive-trigger refusal are unchanged.
+
+The label test also checks that neither the typemap help nor the picker label
+contains the old "compressed (+C)" or "+D delta storage" claims.

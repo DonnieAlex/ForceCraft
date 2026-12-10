@@ -2,7 +2,8 @@
 
 Status: read-only replica mode · bounded in-server write/lock forwarding
 implemented · bounded single-file depot-content forwarding implemented ·
-multi-frame content commands blocked
+pull-only refresh announced in the success reply · post-verification save
+failures roll back · multi-frame content commands blocked
 
 ForceCraft has a single authoritative server process. That process owns depot
 content, changelists, opens and **all lock decisions**. There is no journal
@@ -119,9 +120,22 @@ under one state write lock and saved. The commit server never accepts
 `contentwrite` outside the signed forwarding envelope; a direct request is
 refused.
 
-A successful content write changes the commit server only. The replica keeps its
-previous snapshot until the next `p4 pull`; there is no read-your-writes
-guarantee on the replica and no local write is applied on a failed forward.
+A successful content write changes the commit server only. The success reply
+states explicitly that a replica's local view refreshes only on its next
+`p4 pull`, so a client is not surprised when an immediate local read is stale.
+There is no read-your-writes guarantee on the replica and no local write is
+applied on a failed forward. Applying the write locally would leave the replica
+with a partial version of the signed snapshot and a depot row the commit server
+does not own; pulling the signed snapshot is the only honest refresh path in
+this codebase.
+
+The commit handler captures the one file row, change row, two change counters
+and the archive bytes before installing them. If the durable save fails after
+verification, those rows, counters and the archive mirror are restored under
+the same write lock and the client receives an error rather than a success. The
+command is fail-stop for that request: no later save can commit a change that
+was reported as failed. The signed envelope, replay counter, allowlist and size
+cap are unchanged by the rollback.
 
 ### Topology and configuration
 
@@ -434,7 +448,8 @@ and open decision on the commit server.
   carry. Use the broker or the commit server directly.
 - Applying a successful forwarded decision to the replica snapshot, including a
   content write. The replica keeps its previous snapshot until the next
-  `p4 pull`; there are no read-your-writes guarantees on the replica.
+  `p4 pull`; there are no read-your-writes guarantees on the replica. The
+  success reply says so explicitly.
 - Replica consistency checks, multi-commit-server failover or lock transfer.
 
 Those require a replication protocol and conflict model that do not exist in

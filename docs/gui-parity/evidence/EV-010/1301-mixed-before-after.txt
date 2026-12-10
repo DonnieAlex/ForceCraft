@@ -1,0 +1,30 @@
+Mixed 300-session profile, before and after the write setup change
+(2026-12-09/10)
+Issue #574. Exact flags and binaries are in record 1297. All rows are medians
+of three fresh-root runs, zero errors, and the two binaries were run in an
+A/B/A/B/A/B sequence to share the same host conditions.
+
+  Path      Build   p50 ms  p95 ms  p99 ms  Max ms
+  default   before    2.96   20.02   20.16   20.68
+  default   after     3.10   30.74   31.15   31.27
+  store     before   42.34   81.87   83.70   87.84
+  store     after    46.07   68.62   68.77   69.03
+
+A separate three-run set taken earlier the same day gives default
+3.95/38.20 -> 3.31/21.69 ms and store 41.42/71.05 -> 50.69/68.76 ms
+(p50/p99). Both sets agree that the mixed store+lazy p50 does not improve; the
+p99 spread (83.70 -> 68.77 ms in the interleaved set) is within the
+run-to-run spread of this shared host, including a 5.88-54.68 ms default p99
+range across individual runs.
+
+Change against record 1214
+  The historical #554 row was default 3.63/21.71 ms and store+lazy
+  30.43/62.47 ms on different binaries and a different host. Those values are
+  not comparable to this session's medians without the before/after pairs
+  above; the local before binary is the correct control.
+
+Interpretation
+  The write-side setup reduction is real in the counter profile (one store open
+  and one WAL/schema setup per writer batch instead of per commit) but it is
+  below the noise floor of the mixed latency. The gap is not closed. Record 1303
+  gives the measured reason and record 1306 states the accepted residual.

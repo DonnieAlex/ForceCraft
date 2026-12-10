@@ -1,0 +1,20 @@
+Checks run in the worktree (2026-12-09/10)
+Issue #574. Working directory ../fc-wt-574, branch issue/574-mixed-perf.
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft
+    -> 456 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft
+    -> Finished `dev` profile
+
+  ./scripts/check-original-prose.sh
+    -> original-prose: ok
+  ./scripts/check-evidence-index.sh
+    -> evidence-index: ok: 1306 numbered files, contiguous 1..1306, all indexed
+  git diff --check
+    -> no output, exit 0
+
+The evidence index is extended by records 1297-1306 in this lane; no earlier
+number was moved or renumbered. Later lanes own 1307 and above.

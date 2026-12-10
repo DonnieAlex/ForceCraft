@@ -1,0 +1,23 @@
+Cache invalidation tests (issue #576, 2026-12-09)
+
+case_folding_tests::cached_index_is_reused_without_a_state_change builds the
+index once, confirms a second lookup returns the same cached index object and
+that only one entry is cached, then confirms the ambiguity refusal still works.
+
+case_folding_tests::cached_index_invalidates_on_state_change reads an
+ambiguous name, mutates the state through a write guard, and confirms the
+generation advanced, the cached entry was dropped, and the same argument is no
+longer refused after the rebuild.
+
+case_folding_tests::exact_spelling_wins_and_non_exact_variant_is_refused
+checks all three outcomes on one state: an unlisted case variant is refused,
+each stored spelling is accepted, and a name with only one case variant is not
+refused.
+
+case_folding_tests::ambiguity_is_scoped_to_each_namespace checks that an
+exact name in one namespace does not clear an ambiguity in another, while an
+exact spelling in the ambiguous namespace still wins.
+
+These tests share a mutex because the cache and the connection case mode are
+process-wide; each test resets the mode at the end. All four passed together
+with the other case tests in the same run.

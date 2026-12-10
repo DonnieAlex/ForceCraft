@@ -1,0 +1,11 @@
+# Documentation and numbering boundary (issue #577)
+
+`docs/server-replication.md` now states in its status line that the pull-only
+refresh is announced in the success reply and that post-verification save
+failures roll back. The bounded content section explains why no local view is
+installed, quotes the client notice, and describes the one-file rollback under
+one state write lock. The unsupported section repeats that the replica waits
+for a pull and that the reply says so.
+
+This lane appends 1327-1336 after the 1297-1326 range owned by lanes #574,
+#575 and #576 on the mainline. No earlier EV-010 record was renumbered.

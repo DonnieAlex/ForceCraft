@@ -1,0 +1,23 @@
+Default-mode regression (issue #576, 2026-12-09)
+
+The default server mode remains exact. With case mode off, a name that differs
+only by case from a stored spelling does not resolve, and the preflight returns
+no ambiguity because the case rule is not active. The server does not build a
+folded-name index for commands in this mode.
+
+case_folding_tests::exact_mode_keeps_the_default_lookup_and_preflight_rules
+checks that an upper-case spelling of a stored client name resolves to nothing,
+that the exact spelling still resolves, and that the preflight does not refuse
+a variant name.
+
+case_folding_tests::typemap_matching_uses_the_same_folding_boundary checks
+that a lowercase path does not match an uppercase typemap pattern in the
+default mode, matches it when the mode is enabled, and that non-ASCII case
+never matches even when the mode is enabled.
+
+case_folding_tests::ascii_folding_boundary_is_explicit checks that names_equal
+folds ASCII in the mode and compares exactly in the default mode, and that
+non-ASCII letters keep their value.
+
+Full binary suite at this head: 451 passed, 0 failed, 1 ignored (the large
+fixture above).

@@ -1,0 +1,15 @@
+Targeted checks (issue #576, 2026-12-09)
+
+All commands ran with
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target.
+
+- cargo test -p forcecraft --bin forcecraft: 451 passed, 0 failed, 1 ignored.
+- cargo test -p forcecraft-gui: 445 passed, 0 failed.
+- cargo check -p forcecraft: finished with no errors.
+- ./scripts/check-original-prose.sh: original-prose: ok.
+- git diff --check: clean.
+- ./scripts/check-evidence-index.sh before this lane: 1296 numbered files,
+  contiguous 1..1296, all indexed.
+
+After this lane the local index check reports the 1297-1316 gap owned by the
+two earlier lanes. This record set does not renumber or claim their numbers.

@@ -1,0 +1,15 @@
+# Failed edit preserves the previous revision (issue #577)
+
+`replication_content_write_save_failure_restores_the_previous_revision` seeded
+`//depot/keep.txt` through one successful forwarded add (change 1, archive
+bytes `first body`), then armed the save fault and sent an edit with
+`second body`.
+
+The reply contained `could not persist the change`. `user-changes` returned
+exactly the pre-command text, and the archive still held `first body`, so no
+partial revision, change row or published mirror survived the failure.
+
+After disarming, the same edit succeeded as change 2 and the archive held
+`second body`. The replica still had no local file until a later pull, which
+was performed after crossing the snapshot second boundary and succeeded.
+Test result: ok.
