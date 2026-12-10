@@ -1,0 +1,32 @@
+EV-010 1421 — saved job query with a status filter (issue #598, 2026-12-10)
+
+Command: record 1417, capture 1421. Frame: 1421-job-query-status.png. Port
+21620 in this run. The extra seed added JOB-002 (closed) and JOB-003 (open)
+beside the driver's JOB-001 (open).
+
+Settings fixture (excerpt):
+    ui.jobviews.version=1
+    ui.jobviews.v1.@SERVER@|@USER@|@CLIENT@.view.Open%20Jobs=status|is|open
+    ui.jobviews.v1.@SERVER@|@USER@|@CLIENT@.last=Open%20Jobs
+The driver expanded @SERVER@ to the loopback endpoint. The row encoding is
+field|operator|value, and the name is percent-encoded in the settings key.
+
+Observed in the frame
+---------------------
+Filter line: `job view "Open Jobs"` with "2 matches". The selector reads
+"Open Jobs"; Apply, New..., Save As..., Edit..., Rename... and Delete are
+visible, with Use in Pending and Clear Pending on the bridge row. The query
+line reads `user-jobs -m 2000 -e status=open` with a Copy action. The table
+headers are Job, Status, Date, User and Description; the two live rows are
+JOB-001 | open | accept | Screenshot seed job and JOB-003 | open | accept |
+Third capture job. JOB-002 is absent because its status is closed. Explanatory
+text in the view states that AND combines the quick filter with the job view,
+that multiple -e filters are ORed and that -m 2000 bounds the result.
+
+The saved view was loaded from a settings fixture, not created by pointer
+clicks in this run; creation, rename, delete, relaunch and the Pending bridge
+are covered by 508-517, 929-938 and 1372-1373. Sort order remains per tab,
+not per saved view. No file-path or empty-field job filter was exercised here.
+The connection-scoped key means a view saved on one endpoint is not read on
+another; the naming and association rules are documented in
+`docs/gui-parity/ui-state-keys.md`.

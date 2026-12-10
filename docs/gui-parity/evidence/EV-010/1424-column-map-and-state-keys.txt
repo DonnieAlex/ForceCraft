@@ -1,0 +1,64 @@
+EV-010 1424 — per-view column map and UI state-key map (issue #598, 2026-12-10)
+
+Published documents:
+  docs/gui-parity/column-map.md
+  docs/gui-parity/ui-state-keys.md
+  docs/gui-parity/saved-filters-and-associations.md
+
+Supporting live frames: column-map-primary.png (twelve primary views) and
+column-map-optional.png (Pending, Submitted, Workspaces and Streams with
+optional columns enabled). Both are contact sheets of full-size driver frames
+captured as described in 1417. The full-size temporary frames were read during
+compilation; the sheets are the shipped record.
+
+How the map was derived
+-----------------------
+Each primary view was opened against the seeded loopback workspace with a
+one-second refresh and the frame-delay mode. The observed headers and one live
+row per view were read from the frames, then matched to the stable column ids
+and their value sources:
+  Files: File, Revision, Date Modified, Size, Ext. with hello.txt #2/2,
+  52 bytes, TXT and main.rs/readme.md #1/1.
+  Pending: Change, User, Description, Files with the default change, accept,
+  one file; the optional run added Client, Stream, Jobs and Shelved and the
+  row showed accept-ws and "no".
+  Submitted: Change, Date Submitted, Submitted By, Description, Client with
+  changes 2 and 1, both 10/12/2026, submitted by accept; the optional run
+  added Stream and Jobs. Shelved stays unavailable because the changes reply
+  carries no shelf state.
+  History: Revision, Changelist, Date Submitted, Submitted By, FileType,
+  Action and Description in the per-file layout; the list layout is Change,
+  Date, User, Client, Description, Files. The frame's Log held the #2/#1
+  filelog rows for //depot/src/hello.txt.
+  Workspaces: Workspace, Date accessed, Owner, Host, Root with accept-ws;
+  optional Stream and Options enabled in the second run.
+  Streams: Stream, Stream Root, Parent, Type, Description with mainline and
+  task rows; optional Owner, Date and Options enabled in the second run,
+  matching 1368-1369.
+  Branch Mappings: Branch Mapping (clipped to "Branch Ma..."), Date accessed,
+  Owner with BR-1.
+  Labels: Label, Date accessed, Owner with LAB-1.
+  Jobs: Job, Status, Date, User, Description with JOB-001; the saved-view
+  column override is shown in 1421.
+  Groups: Group, Owners, Users, Subgroups, Description with accept-group.
+  Stream Graph and Dashboard have no table columns; Remotes, Repos, Git
+  References and HTML keep their documented unsupported states.
+
+State-key result
+----------------
+`ui-state-keys.md` maps shell/tab state, per-view columns/sort/filter, named
+filters, job views, preferences, dialog geometry and tool state to their flat
+settings keys and fallback rules. `saved-filters-and-associations.md` records
+the name rules (80 characters, no surrounding whitespace or control bytes,
+case-insensitive duplicates, 50 per view), the `%XX` escaping including the
+escaped `last` name, the per-view filter scope, the opaque connection key for
+job views, and the per-user/opt-in association boundary. The 1421 frame is the
+live demonstration of a connection-scoped saved query with a status filter.
+
+Limits: the column map covers the primary set at this head. Optional values
+that the underlying reply does not supply stay blank with the reason in the
+map; no value is invented. A hand-edited settings file, not pointer clicks,
+created the optional-column and saved-view fixtures; the click paths remain
+covered by 318-327, 849-858, 929-938 and 1217-1226. No cross-connection
+relaunch of a saved job view was performed; isolation is stated from the
+opaque key and its focused tests.

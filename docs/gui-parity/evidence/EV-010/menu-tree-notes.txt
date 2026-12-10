@@ -1,0 +1,24 @@
+EV-010 1419 — live menu tree (issue #598, 2026-12-10)
+
+Command: record 1417, capture 1419. Frame: 1419-menu-tree.png. The hook
+FORCECRAFT_GUI_MENU=File opens the top-level File menu through the shell's own
+open-menu path; it is inert unless set.
+
+Observed in the frame
+---------------------
+The menu bar lists File, Edit, Search, View, Actions, Connection, Tools,
+Window and Help. The open File menu shows the hierarchy and spacing of its
+items: New and Open Spec have submenu arrows; Open HTML File... and Open are
+enabled; Open With... and Manage Associations... are enabled; Register File
+Associations With th... is greyed and clipped at the driver's default width;
+Show In has a submenu arrow; Export to..., Print Preview... and Print... are
+greyed (Print... keeps its Ctrl+P accelerator); Cancel Operation is greyed and
+Exit is enabled. A clipped or greyed item keeps its reason in the refusal
+matrix (`docs/gui-parity/refusal-matrix.md`) rather than dispatching a
+command. This frame is the live capture for the menu-tree part of the inventory.
+
+The hook opens a single top-level menu and does not expand submenus or hover a
+disabled item. Nested submenu contents and tooltip timing were not exercised
+live here; the menu definitions and disabled-reason tests remain the source of
+those states. No pointer click was synthesized by the driver, so the click
+path itself is not claimed by this record.

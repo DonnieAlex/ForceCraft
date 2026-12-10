@@ -1,0 +1,26 @@
+EV-010 1422 — preview over-limit message (issue #598, 2026-12-10)
+
+Command: record 1417, capture 1422. Frame: 1422-preview-over-limit.png. The
+seed wrote a 1,572,865-byte text file and submitted it as change 3; the driver
+selected //depot/src/large.txt with the preview detail tab open and
+FORCECRAFT_GUI_PREVIEW_MAX_MB=1 in the GUI environment. The one-second refresh
+setting and frame-delay mode were needed so the Files rows existed before the
+selection hook ran.
+
+Observed in the frame
+---------------------
+Files lists large.txt at #1/1 with a size shown as "1572865 by..." and type
+TXT; the tree shows its selected row and the address bar shows
+//depot/src/large.txt. The Preview detail tab is active. Its message reads:
+    Text preview is 1.5 MiB; the preview/diff limit is 1.0 MiB. The content
+    was not loaded.
+The message is shown in the preview pane rather than as an error window; the
+Log pane holds the listing commands and no preview body was rendered.
+
+The literal comes from the workspace-file preview branch. The depot-fetch
+branch has its own boundary message, "The depot content is larger than N MiB;
+the preview was not loaded.", covered by the 348-357 and 1019-1028 records.
+The cap is read from the capture-only environment override for this run; the
+shipped default and an invalid value are covered by 348-357. No binary, audio
+or video over-limit path was rerun here, and the Over Preview tab was not
+driven by a pointer.

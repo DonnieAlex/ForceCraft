@@ -1,0 +1,52 @@
+EV-010 1426 — batch 13 summary and residual (issue #598, 2026-12-10)
+
+Delivered in this lane
+----------------------
+  - live frames of the eleven-tab strip, the File menu tree, notification
+    wording with an unread server notice, a saved job query filtered by
+    status, the preview over-limit message and a live task-stream row with a
+    paired server refusal transcript;
+  - a per-view column map compiled from live rows and optional-column frames;
+  - a UI state-key map, a saved-filter naming and association-boundary note,
+    and a preference-label check covering the System palette, icon and font
+    labels, and language/encoding labels;
+  - status updates on the GUI parity board that cite the new frames, plus one
+    verified documentation defect fix: a decision link in this index resolved
+    one directory too shallow and now points at the existing file;
+  - no numbered record was renumbered and no `[PENDING]` marker was removed:
+    every remaining marker names a genuine unimplemented or unexercised gap.
+    The stale "language pending" phrasing was changed to the verified
+    "language unavailable with a visible reason" boundary.
+
+Checks run in this worktree
+---------------------------
+  - CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+    cargo test -p forcecraft-gui -- --test-threads=3: 458 passed, 0 failed;
+  - scripts/tests/test-gui-screenshot.sh: 44 passed, 0 failed;
+  - ./scripts/check-original-prose.sh: ok;
+  - scripts/check-evidence-index.sh: reports only the missing 1407-1416 range
+    owned by the parallel client-fidelity lane. All 1417-1426 files are named
+    by the EV-010 index and have unique numbers; no earlier record was moved;
+  - git diff --check: clean;
+  - no product source, workflow, Cargo.lock, icon, font, stylesheet or
+    translation was changed in this lane.
+
+Evidence map
+------------
+  1417 setup; 1418 tab strip; 1419 menu tree; 1420 notification wording;
+  1421 saved job query; 1422 preview over-limit; 1423 task-stream boundary;
+  1424 column/state-key documents; 1425 preference labels; 1426 this summary.
+  Per-surface notes are unnumbered support files beside the numbered frames.
+
+Residual and explicit limits
+----------------------------
+No pointer-driven child-stream refusal, submenu expansion or association
+dialog was captured; the driver has no input synthesis and no product hook was
+added for this lane. Language selection, per-connection charset conversion,
+update/analytics services, hosted search/review, internal file-on-file drag,
+DVCS transfer and the other existing `[PENDING]` rows stay unchanged. The
+System palette was sampled at launch from an isolated platform signal, not
+changed while the window was open; native macOS/Windows detection and Wayland
+were not exercised. Saved views and optional-column fixtures were loaded from
+settings rather than created by clicks in this lane. Numbers 1407-1416 belong
+to the parallel lane; this lane deliberately did not fill or renumber them.

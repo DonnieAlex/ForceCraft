@@ -1,0 +1,34 @@
+EV-010 1420 — live notification wording (issue #598, 2026-12-10)
+
+Command: record 1417, capture 1420. Frame: 1420-notification-wording.png. The
+seed script wrote the two-line notice on the disposable server and read it
+back before launch; the acceptance hook FORCECRAFT_GUI_DIALOG=notifications
+opened the Notification Center through the same method as the status control.
+
+Observed literal wording in the frame
+-------------------------------------
+Header: "Notification Center".
+Summary: "2 notification(s) · 1 unread" with the connection profile beneath.
+Filter tabs: "All (2)", "Info (2)", "Warning (0)", "Error (0)".
+Actions: "Copy Details", "Dismiss All", "Open update notice", "Dismiss",
+"Open Message of the Day".
+First row (read): "Update check is a local placeholder" with body "No update
+service is configured. This notice is generated locally; no server was
+contacted and no version information is authoritative. Use the action to
+open the dashboard notice." and detail "Opens the dashboard's local update
+placeholder; no update server exists."
+Second row (unread): "Message of the Day" with body "Capture notice for the
+parity lane. Second line shown in the full-text window." and detail "Opens
+the server-stored Message of the Day without fetching again."
+Footer: "Other sources" with "Nothing here is fabricated as a server message;
+What's New is local; Message of the Day is stored on the server and read once
+per session." and buttons "What's New (local)" and "Open the dashboard".
+
+The wording above was read from the captured frame; it is original ForceCraft
+prose. The local placeholder says no service was contacted, and the update and
+analytics decisions stay out of scope under decision 0002. The Message of the
+Day row proves the server notice reached the notification surface in this
+session. Dismissal, stacking order under three severities and a relaunch after
+dismissal were already covered by 488-497 and 1376; they were not repeated
+here. Opening the dialog through a hook rather than a pointer click is a
+capture limit, not a claim about the button path.

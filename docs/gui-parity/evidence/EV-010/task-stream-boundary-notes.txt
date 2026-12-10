@@ -1,0 +1,37 @@
+EV-010 1423 — sparse/task stream boundary (issue #598, 2026-12-10)
+
+Live frame: 1423-task-stream-boundary.png, from the record 1417 streams
+capture with the task-stream seed. The Streams view shows two live rows:
+main | //streams/main | mainline | main, and tasklet | //streams/tasklet |
+parent //streams/m... | task | tasklet. The Parent cell clips at its default
+width; the Log pane carries the unclipped spec line:
+    Stream //streams/tasklet task //streams/main 'tasklet' owner=accept
+    date=2026/12/10 options=allsubmit unlocked notoparent nofromparent
+    mergedown
+
+Paired server-side refusal transcript (seed-task-refusal.sh, disposable
+sandbox /tmp/opencode/gui-screenshot.9PZKZm, kept only for this transcript):
+    Depot streams saved.
+    Stream //streams/tasklet saved.
+    -- child of a task stream --
+    exit=1
+    Stream not saved: Task stream '//streams/tasklet' cannot have child
+    streams.
+    Stream //streams/main mainline none 'main'
+    Stream //streams/tasklet task //streams/main 'tasklet'
+No child stream, depot row or change record was created by the refusal.
+
+The ForceCraft shell uses the parallel literal "Task streams cannot have
+child streams" when its New Child Stream action is invoked on a task row; a
+second literal, "Task streams cannot be used as a merge parent", guards the
+merge-parent path. Both are source-verified boundaries, not implemented
+sparse/task child workflows. The shipped stream types include the sparse
+variants, but this lane did not create a sparse child or a sparse copy/merge
+dialog.
+
+Explicit limit: no live frame of the GUI refusal was captured. The capture
+driver has no input synthesis hook for the New Child Stream action, and this
+documentation lane does not add one or change product behavior. The live
+frame proves the task row reaches the Streams table; the refusal is verified
+by the server read-back above and the shell literal. Sparse copy/merge dialogs
+and cross-stream sparse deny/import behavior remain outside this lane.

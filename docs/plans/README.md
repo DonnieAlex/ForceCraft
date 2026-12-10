@@ -72,6 +72,10 @@ verified defect is found.
   have named refusals, and focused error-text and banner/label comparisons are
   recorded in EV-010 1407–1416. Later batches own 1417 and above.
 - **#598 (P3, batch 13)** — capture and documentation parity set.
+- **#598 (P3, batch 13)** — capture and documentation parity set; documented
+  in this tree with EV-010 1417-1426 (live tab strip, menu tree, notification,
+  saved job query, task-stream boundary and preview over-limit frames, plus the
+  column map, state-key map and label checks).
 
 Each item is a separate epic issue with its own acceptance criteria. Batch 10
 (#595) is implemented in this tree and recorded in EV-010 1387-1396: broker
@@ -80,11 +84,9 @@ proxy gzip cache-on-submit and size-based eviction metrics, the documented
 flag matrix, and a TLS 1.2 scope decision under
 [`../decisions/0012-tls13-scope.md`](../decisions/0012-tls13-scope.md). Direct
 listeners keep TLS 1.2; TLS 1.3-only peers use an external terminator. Credential
-handling stays pass-through. Batch 9 (#594) is implemented and recorded in
-EV-010 1377–1386, batch 11 (#596) in EV-010 1397–1406 and batch 12 (#597) in
-EV-010 1407–1416; all are `[PENDING]` until gated. Batch 13 (#598) has not
-started in this tree.
-
+handling stays pass-through. Batch 9 (#594) is recorded in EV-010 1377-1386,
+batch 10 (#595) in 1387-1396, batch 11 (#596) in 1397-1406, batch 12 (#597) in
+1407-1416 and batch 13 (#598) in 1417-1426; all are `[PENDING]` until gated.
 ## Roadmap refresh cadence
 
 Roadmap and status documents are refreshed by the main orchestrator in batches,

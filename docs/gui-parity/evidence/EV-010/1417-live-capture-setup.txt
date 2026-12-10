@@ -1,0 +1,117 @@
+EV-010 1417 — capture setup and shared environment (issue #598, 2026-12-10)
+
+This lane closes the capture/documentation part of the shipped compatibility
+surface inventory. It adds live frames for the tab strip, the menu tree,
+notification wording, a saved job query with a status filter, a task/sparse
+stream boundary and the preview over-limit message, then publishes the per-view
+column map, the UI state-key map and the preference-label checks. No product
+command, dialog flow, persistence rule or refusal state was changed in this
+lane. Nothing in the numbered set was renumbered; this lane owns 1417-1426.
+
+Environment
+-----------
+Branch: issue/598-capture-docs at base
+9eb6e01217c38979a6b727cd03fb9f4a86cf7cac (origin/master).
+GUI: target/debug/forcecraft-gui, SHA-256
+7d8bea37559909748cb9133f3d1d148310f10b60a08c0e2a7cb04d1d3a0e41a8,
+built locally from this worktree with
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target and
+CARGO_BUILD_JOBS=3.
+Server: target/release/forcecraft, SHA-256
+8629f056b38e485db1485f90a2fb8dba8ce1febfa95be084957216b209f6fdc1.
+Client: target/release/fcc, SHA-256
+01cc444e7cef8f90e7f7b5c7e597cea93e5003d82b3cfe1a9f1e53bca2162c24.
+Host: Linux, X11 output DISPLAY=:0 at 5120x2520. Every capture used
+scripts/gui-screenshot.sh with a fresh mktemp sandbox under /tmp/opencode: a
+private server root and workspace, isolated settings and instance socket,
+loopback-only bind, ephemeral port and a client seed. The driver stopped the
+server and GUI it started after each frame. Frame sources were validated PPMs
+converted to PNG with ImageMagick; no third-party image, stylesheet, icon,
+font or translation was added. The generated PNGs are ForceCraft GUI frames and are
+covered by the existing `docs/gui-parity/evidence/**/*.png` provenance row.
+
+Driver options used here (all already present in the shipped driver):
+  --view NAME / --view all / --out PATH / --out-dir DIR / --format png
+  --size WxH, --select PATH, --env FORCECRAFT_GUI_NAME=VALUE
+  --settings-extra FILE, --seed-script FILE, --no-ready, --delay N, --timeout S
+The extra environment hook names are capture-only and inert in normal use.
+scripts/tests/test-gui-screenshot.sh passed 44/44 before the captures.
+
+Shared base seed performed by the driver
+----------------------------------------
+fcc user -i and client -i (accept / accept-ws), add + submit src/hello.txt,
+src/main.rs and docs/readme.md as change 1, edit + submit hello.txt as change
+2, leave a pending local edit on hello.txt, and create the optional label
+LAB-1, branch BR-1, job JOB-001 and group accept-group. The exact commands are
+in scripts/gui-screenshot.sh's seed() function.
+
+Disposable extra seeds
+----------------------
+/tmp/opencode/fc598/seed-motd.sh: writes a two-line server notice, then reads
+it back with `fcc motd -o`.
+/tmp/opencode/fc598/seed-jobs.sh: adds JOB-002 (closed) and JOB-003 (open).
+/tmp/opencode/fc598/seed-large.sh: writes 1,572,865 bytes to
+src/large.txt, adds and submits it (change 3), then lists the depot file.
+/tmp/opencode/fc598/seed-streams.sh: creates the `streams` stream depot, then a
+task stream //streams/tasklet with parent //streams/main.
+/tmp/opencode/fc598/seed-task-refusal.sh: the same stream seed plus a child
+spec naming the task stream as parent, with the client exit code and output.
+/tmp/opencode/fc598/settings-tabs.conf: eleven open tabs, current tab Pending,
+narrow left pane and a 2400x1200 window.
+/tmp/opencode/fc598/settings-job.conf: saved view "Open Jobs" with the single
+condition `status|is|open` and its last-view marker.
+/tmp/opencode/fc598/settings-system.conf: ui.display.theme=system.
+/tmp/opencode/fc598/settings-refresh.conf: ui.refresh.interval=1.
+/tmp/opencode/fc598/settings-optional.conf: explicit column layouts for
+Pending, Submitted, Workspaces and Streams, including their optional columns.
+These files lived outside the repository; their exact contents are quoted in
+the per-surface records and are not shipped assets.
+
+Capture commands
+----------------
+All commands were run from the worktree root. "$G" denotes the debug GUI
+binary and "$S"/"$C" the release server/client paths above.
+
+1418: ./scripts/gui-screenshot.sh --view files --out
+  /tmp/opencode/fc598/1418-tab-strip.png --format png --size 2400x1200 \
+  --gui "$G" --server "$S" --fcc "$C" \
+  --settings-extra /tmp/opencode/fc598/settings-tabs.conf \
+  --no-ready --delay 400 --timeout 120
+1419: same without --size or settings, plus --env FORCECRAFT_GUI_MENU=File.
+1420: --view files --env FORCECRAFT_GUI_DIALOG=notifications plus
+  --seed-script /tmp/opencode/fc598/seed-motd.sh.
+1421: --view jobs plus --seed-script /tmp/opencode/fc598/seed-jobs.sh,
+  --settings-extra /tmp/opencode/fc598/settings-job.conf,
+  --no-ready --delay 400 --timeout 120.
+1422: --view preview --select //depot/src/large.txt plus
+  --seed-script /tmp/opencode/fc598/seed-large.sh,
+  --env FORCECRAFT_GUI_PREVIEW_MAX_MB=1,
+  --settings-extra /tmp/opencode/fc598/settings-refresh.conf,
+  --no-ready --delay 900 --timeout 120.
+1423: --view streams plus --seed-script /tmp/opencode/fc598/seed-streams.sh,
+  --settings-extra /tmp/opencode/fc598/settings-refresh.conf,
+  --no-ready --delay 900 --timeout 120. The paired refusal transcript used
+  seed-task-refusal.sh and --keep.
+Preference frames: --view files, --env FORCECRAFT_GUI_DIALOG=preferences and
+  --env FORCECRAFT_GUI_PREF_PAGE=12 (Display) or 14 (Fonts).
+System-theme frames: --view files, --settings-extra settings-system.conf,
+  --no-ready --delay 400 --timeout 120, launched once with
+  GTK_THEME=Adwaita:light in the caller environment and once with
+  GTK_THEME=Adwaita:dark.
+Column map: one `--view all --out-dir /tmp/opencode/fc598/columns` run with
+  settings-refresh.conf and --no-ready --delay 300, plus a four-view run for
+  Pending, Submitted, Workspaces and Streams with settings-optional.conf and
+  --no-ready --delay 400. The twelve primary and four optional frames were
+  inspected at full size and are published as two contact sheets in the
+  1424 record.
+
+Shared observation
+------------------
+At this head the session notice read joins the finish chain that starts the
+first listing, so a readiness-gated capture can show a view before its first
+rows arrive. Frames whose subject needed populated rows therefore used the
+frame-delay mode with a one-second refresh setting. This is an observation
+about the capture path, not a product defect fixed here. No multi-window,
+pointer-click or submenu expansion was driven: the driver has no input
+synthesis, so acceptance-only hooks and settings fixtures stand in for those
+gestures and the limits are recorded in the per-surface records.

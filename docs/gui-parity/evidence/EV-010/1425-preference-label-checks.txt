@@ -1,0 +1,41 @@
+EV-010 1425 — preference and label checks (issue #598, 2026-12-10)
+
+Published document: docs/gui-parity/preference-label-checks.md.
+Supporting frames (unnumbered): preferences-display.png, preferences-fonts.png,
+theme-system-light.png and theme-system-dark.png. Commands and binary hashes
+are in 1417.
+
+System theme check
+------------------
+With ui.display.theme=system in the isolated settings, a launch carrying
+GTK_THEME=Adwaita:light painted the light palette and a second launch carrying
+GTK_THEME=Adwaita:dark painted the dark palette. The frames are distinct
+(SHA-256 000a442e... and 1b8bb1fd...; ImageMagick AE about 1.16e6 of 1.6e6
+pixels). The Display page's own text states the detection sources and the Dark
+fallback. The signal was set before launch, so this checks the startup sample;
+the one-process switch and the GNOME signal stay with 588-597 and 676-685.
+
+Font and icon labels
+--------------------
+The Display frame shows "Show item count on tabs for the detail sections",
+"Application icon size" with Match the display scale / Custom size / Custom
+factor 1.00, the vector-icon note, and "Application color scheme". The Fonts
+frame shows Application font (Noto Sans, Regular, 13), File content font
+(DejaVu Sans Mono, Regular, 12) and Log font (DejaVu Sans Mono, Regular, 12),
+with their explanatory sentences, "Show fixed sized fonts only" and "Restore
+Defaults". These are the labels at this head; the functional verification of
+the pickers and the count toggle is already recorded in 763-766 and 676-685.
+
+Language and encoding labels
+----------------------------
+The Display frame shows the disabled English-only language combo, the message
+that only English is bundled and no translation catalogue is shipped, and the
+disabled Unicode (UTF-8) encoding combo with the fixed-UTF-8 explanation
+including the `-C0`/`-C1` and charset-name behavior. These labels match the
+decision 0009 boundary and the refusal-matrix row; non-ASCII rendering and
+date-format consistency were checked in 538-547.
+
+No product fix was made: the language selector and per-connection charset
+conversion remain explicit unavailable states, and no preference value was
+changed by a pointer in this lane. Native Wayland, macOS and Windows detection
+and a live platform-signal change while the window was open were not exercised.
