@@ -1,0 +1,29 @@
+Regression test for the reusable write connection (2026-12-09)
+Issue #574. Targeted test command:
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft
+
+New test in Server/src/main.rs, module persistence_commit_tests:
+  reused_write_connection_commits_repeated_writes_exactly
+
+It starts the real coalescing writer with a zero window, then performs six
+sequential dirty mutations through commit tickets and `send_release`. Each
+mutation inserts one change and one file with a body, a digest and a revision.
+The test asserts that dirty tracking is empty after the commits, then simulates
+a restart by loading a fresh State from metadata.db and checking the exact
+change numbers, descriptions and file lists, head fields, content sizes,
+digests, revision counts and the blob bytes behind every content id. Result:
+
+  test persistence_commit_tests::reused_write_connection_commits_repeated_writes_exactly ... ok
+
+Full binary suite at this HEAD: 456 passed, 0 failed, 0 ignored.
+Existing durability tests also pass unchanged, including
+  strict_wal_commits_dirty_state_before_release_and_counts_it,
+  strict_wal_commit_failure_is_surfaced_and_fails_the_command,
+  strict_wal_off_keeps_the_batched_commit_path,
+  send_release_commits_before_writing_the_release_frame,
+  group_commit_coalesces_concurrent_tickets_into_one_save,
+  busy_state_lock_defers_the_ticket_then_saves_in_the_background,
+  store_read_connections_are_reused_and_bounded and
+  read_only_open_does_not_create_or_change_a_database.

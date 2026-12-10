@@ -1,0 +1,38 @@
+Why the mixed store+lazy gap remains (2026-12-09/10)
+Issue #574. Profile data is in record 1298; latencies in record 1301.
+
+For one 300-session mixed run in store+lazy mode, the diagnostic counters saw
+151 writes and 150 listings. The per-command store setup that this issue set
+out to reduce accounts for a small part of the work:
+
+  write-side Connection::open   14 ms total   (~0.09 ms per command)
+  WAL + sync pragma             47 ms total   (~0.29 ms per command)
+  schema batch                   8 ms total   (~0.05 ms per command)
+  whole open-to-commit save      83 ms total   (~0.51 ms per command)
+
+The rest of the command time is elsewhere:
+
+  store listing total         5,284 ms total  (~35 ms per listing)
+    pool checkout                574 ms
+    statement prepare          1,957 ms
+    query start               <1 ms
+    rows.next()                  8 ms
+    decode/access/visit        2,688 ms
+  commit ack wait              3,943 ms total (~26 ms per write)
+    default control            2,387 ms total (~16 ms per write)
+
+Even after the write setup is reduced, 150 concurrent cold store-backed
+listings must check out read-only connections (at most 16 idle per root, by the
+#554 pool bound), prepare a statement and decode rows, while the writer commits
+on the same database. The all-files control reaches 76.7 ms p50 with 300 such
+listings and 69 MiB peak RSS, which puts the listing cost above the mixed
+figure. The default path answers the same `files //depot/...` command from the
+loaded map and reports no listing counter at all.
+
+A statement-reuse experiment on the pooled read connections did not move the
+mixed p50 (record 1299), and moving write priming to a read-only connection made
+it worse in #554 (record 1214). The remaining difference is therefore attributed
+to the one-command-per-connection storm shape with a cold bounded read pool and
+to commit waits that overlap those reads, not to the write-side open. These
+measurements are loopback and tmpfs with no TLS, no remote disk and no multi-host
+network; the small-root store is not a 1M-row claim.

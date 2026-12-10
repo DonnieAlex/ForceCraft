@@ -1,0 +1,52 @@
+Mixed 300-session profile: method and exact flags (2026-12-09/10)
+Issue #574. Branch issue/574-mixed-perf. Worktree ../fc-wt-574.
+
+Question
+  After #554 the mixed 300-session store+lazy row (p50 30.43 ms, p99 62.47 ms)
+  was still far from the default row (3.63 / 21.71 ms). The accepted residual in
+  record 1214 attributed it to writes that open the write-side store and commit
+  on every command. This lane measured which half actually pays that cost before
+  changing anything.
+
+Host and binaries
+  Linux x86_64, 32 logical CPUs, loopback, tmpfs server root, release build.
+  Base commit 11f4c0439e13ee12162a8d5ba9245888f7825901, server SHA-256
+  945579cafc9829768e4da16d443e6d6c55b175b7a8b6ecebce31a508c1aac70d.
+  Fixed binary server SHA-256
+  81a468bb34797f995c0c4daa6b119ea5876c6e91df5e84a625febed187886bc7.
+  Clean-room client and load driver are unchanged: fcc SHA-256
+  01cc444e7cef8f90e7f7b5c7e597cea93e5003d82b3cfe1a9f1e53bca2162c24 and fccload
+  SHA-256 7c6985e5fd4026761d914eacb0d2860efde094a12c3cad73731be9478de78afe.
+
+Exact public flags
+  PARITY_TMPDIR=/tmp/opencode SERVER_BIN=<server> FCCLOAD=<fccload> \
+    scripts/session-storm.sh --sessions 300 --mixed
+  PARITY_TMPDIR=/tmp/opencode SERVER_BIN=<server> FCCLOAD=<fccload> \
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+    scripts/session-storm.sh --sessions 300 --mixed
+  default leaves both flags unset. FORCECRAFT_GROUP_COMMIT_MS stays at its 2 ms
+  default. The harness disables the per-address admission cap on its disposable
+  server (FORCECRAFT_MAX_CONNECTIONS_PER_IP=0); a stock server keeps 256. The
+  connection barrier keeps all sockets open before the first command.
+
+  The 64-client rows use
+    scripts/load-server.py --profile full --client p4 --server <server>
+  with 64 clients, 8 users, 128 seed files of exactly 1,048,576 bytes, 2,000
+  reads at 128-way concurrency, 64 submits and 128 syncs. The read rotation is
+  files, fstat, print -q, changes -m 20 and filelog. Store+lazy sets both flags
+  to 1; default leaves them unset. Every value is the median of three fresh-root
+  runs; all phases had zero errors.
+
+Per-command profiling
+  A temporary copy of the server added cumulative atomic counters and printed
+  them every 200 ms and at shutdown when FORCECRAFT_PROFILE_STORE=1. It adds no
+  source to the commit; its SHA-256 was
+  5ece333a51d7a7cda3ad84a21c6b2c547c4c0a01f7f7760f8e2a181e8ee097ef. The same
+  binaries and flags above were used with
+    scripts/session-storm.sh --sessions 300 --mixed
+    scripts/session-storm.sh --sessions 300 --command user-files
+    scripts/session-storm.sh --sessions 300 --command user-add
+  and with FORCECRAFT_LOCK_STATS_SECS=1. The all-add control with one shared
+  path argument refused every command, so it is not used as a latency row; the
+  mixed split (odd sessions add a distinct file, even sessions list) is the
+  valid write profile. Record 1298 holds the counter values.
