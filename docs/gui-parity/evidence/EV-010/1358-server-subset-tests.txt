@@ -1,0 +1,24 @@
+Server tests: file subsets, bytes and restart
+Recorded: 2026-12-10
+Branch: issue/588-shelf-subsets
+
+Focused run:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft lazy_write_tests::a_subset
+  test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+
+a_subset_shelve_replaces_only_the_named_file_and_survives_restart
+- Change 7 was seeded with two shelved files (a and b) and both files open.
+- `user-shelve -c 7 //depot/a.txt` opened only a for transfer; the reply
+  carried no transfer frame for b.
+- After `dm-SubmitFile`, metadata::load showed a with the new digest, b with
+  its original digest, and exactly two shelved rows.
+
+a_subset_unshelve_restores_only_the_named_file_and_keeps_the_shelf
+- A shelf with a and b was read with the operand //depot/a.txt.
+- The only client-OpenFile path was /ws/a.txt; /ws/b.txt was not opened.
+- The persisted state kept the opened record for a only, and the source shelf
+  still held both rows.
+
+Existing full-shelf tests (shelve persistence, global promotion, visibility
+and reshelve) were kept and are included in the full suite count in 1365.

@@ -1500,6 +1500,7 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
                     files: Vec::new(),
                     status: String::new(),
                     shelved: Vec::new(),
+                    shelf_specs: Vec::new(),
                     unsubmitted: false,
                     global: false,
                 }
@@ -2801,6 +2802,7 @@ mod tests {
                 content_size: 19,
                 content_digest: "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE".to_string(),
             }],
+            shelf_specs: Vec::new(),
             unsubmitted: false,
             global: false,
         }

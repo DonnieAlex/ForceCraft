@@ -1,0 +1,64 @@
+Live subset shelve / unshelve on a loopback server
+Recorded: 2026-12-10
+Server: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/forcecraft,
+        127.0.0.1:17688, disposable root /tmp/opencode/fc588/root
+Client: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/fcc
+Workspace: /tmp/opencode/fc588/ws, user alice, client ws1
+
+Seed:
+$ printf 'one\n' > a.txt; printf 'one\n' > b.txt
+$ fcc -p 127.0.0.1:17688 -u alice -c ws1 add a.txt b.txt
+//depot/a.txt#1 - opened for add
+//depot/b.txt#1 - opened for add
+$ fcc ... submit -d 'live base'
+Change 1 submitted.
+
+$ printf 'two\n' > a.txt; printf 'two\n' > b.txt
+$ fcc ... edit a.txt b.txt
+$ printf 'Change:\tnew\n\nDescription:\n\tlive shelf subsets\n' | fcc ... change -i
+Change 2 created.
+$ fcc ... reopen -c 2 b.txt; fcc ... reopen -c 2 a.txt
+$ fcc ... shelve -c 2
+Shelving files for change 2.
+edit //depot/a.txt#1
+edit //depot/b.txt#1
+Change 2 files shelved.
+
+Unshelve only a:
+$ fcc ... revert a.txt; chmod u+w a.txt; printf 'local edit\n' > a.txt
+$ fcc ... unshelve -s 2 -c 0 a.txt
+//depot/a.txt#1 - unshelved, opened for edit
+$ cat a.txt
+two
+$ fcc ... opened
+//depot/a.txt#1 - edit default change (text)
+//depot/b.txt#1 - edit change 2 (text)
+
+The other shelf row is still present:
+$ chmod u+w b.txt; printf 'local b\n' > b.txt
+$ fcc ... unshelve -s 2 -c 0 b.txt
+//depot/b.txt#1 - unshelved, opened for edit
+$ cat b.txt
+two
+
+Shelve only a after changing it:
+$ fcc ... reopen -c 2 a.txt; chmod u+w a.txt; printf 'four\n' > a.txt
+$ fcc ... shelve -c 2 a.txt
+Shelving files for change 2.
+edit //depot/a.txt#1
+Change 2 files shelved.
+$ fcc ... revert a.txt; chmod u+w a.txt; printf 'stale\n' > a.txt
+$ fcc ... unshelve -s 2 -c 0 a.txt
+//depot/a.txt#1 - unshelved, opened for edit
+$ cat a.txt
+four
+
+b is unchanged on the same shelf:
+$ chmod u+w b.txt; printf 'stale b\n' > b.txt
+$ fcc ... unshelve -s 2 -c 0 b.txt
+//depot/b.txt#1 - unshelved, opened for edit
+$ cat b.txt
+two
+
+Result: a chosen subset was shelved and restored, and the unchosen file kept
+its earlier shelf content. No permission or other shelf row was changed.

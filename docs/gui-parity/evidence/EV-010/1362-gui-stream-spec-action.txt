@@ -1,0 +1,23 @@
+GUI test: confirmed stream-spec shelving
+Recorded: 2026-12-10
+Branch: issue/588-shelf-subsets
+
+The Streams context menu now offers "Shelve Stream Spec '<name>'…" with a
+reason when another shelf operation is running, no spec is selected, or no
+numbered changelist exists. Selecting it opens a confirmation that names the
+stream and target changelist and states that nothing is written before the
+spec is explicitly restored.
+
+stream_spec_shelve_is_confirmed_and_sends_one_named_spec
+- Opening the dialog sends no command and leaves the stage idle.
+- Confirming queued `fcc user-shelve -c 7 -S //streams/dev` with the selected
+  stream as the only spec operand.
+
+stream_spec_shelve_only_reports_a_server_success_record
+- A refusal record keeps the dialog open and does not set a success status.
+- The server's "1 stream spec(s) shelved on change 7" record closes the dialog
+  and sets the status to "Stream //streams/dev shelved on change 7".
+
+Both tests pass in the 451-test GUI suite. No screenshot was captured in this
+lane; the confirmation and success paths are covered by deterministic tests
+and by the live server run in 1364.
