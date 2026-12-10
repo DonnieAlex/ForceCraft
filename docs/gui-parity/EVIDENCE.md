@@ -49,7 +49,7 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > cover storage-modifier, forwarding and GUI label work.
 >
 > At this head the GUI suite passes 431 tests; the full workspace total is
-> 1333 (server 683, client 210, GUI 440);
+> 1357 (server 698, client 210, GUI 449);
 > `cargo check -p forcecraft-gui` is clean, and the 42/42 command, 70/70
 > authorization, daemon and topology harnesses plus 69/69 client and 81/81
 > server parity were green in the final gate.
