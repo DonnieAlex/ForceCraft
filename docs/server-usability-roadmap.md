@@ -592,11 +592,10 @@ remains opt-in; the default path keeps the whole-map snapshot.
       item-count toggle are delivered and live-verified (#458, P2-7).
 - [x] Native read-only administration panel (P2-6); writes stay CLI-only.
 - [x] Update-check/analytics policy surface with disabled controls and visible
-      reasons (P2-10); a live update service, analytics and MOTD remain
-      `[PENDING]`.
+      reasons (P2-10); a live update service and analytics are out of scope
+      under decision 0002, and MOTD is delivered under decision 0011.
 - [ ] Language/charset localisation (the language picker and per-connection
-      charset remain explicit limits), release-tarball file-association
-      packaging (the per-user Linux registration script exists), internal
+      charset remain explicit limits under decision 0009), internal
       file-on-file drag, DVCS clone/fetch/push, hosted search/review and
       external update services. These are parked product scope, not
       correctness gaps.
