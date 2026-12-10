@@ -1,0 +1,12 @@
+GUI suite and compile check (issue #575, 2026-12-09)
+
+Command: CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+cargo test -p forcecraft-gui
+
+Result: 444 passed, 0 failed, 0 ignored (four new tests over the 440-test
+baseline at this head).
+
+Command: CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target
+cargo check -p forcecraft-gui
+
+Result: Finished dev profile with no warnings or errors.

@@ -1,0 +1,24 @@
+Durability and scope boundary for the write connection change
+(2026-12-09)
+Issue #574. Branch issue/574-mixed-perf.
+
+  - Every commit ticket still produces a SQLite commit before the release
+    frame; `CommitOutcome::Committed` still means the transaction committed.
+  - `FORCECRAFT_STRICT_WAL=1` still commits on the command thread through
+    `strict_commit_before_release`, with a full sync pragma and a failure
+    returned to the client. The reusable connection is only used by the
+    coalescing writer when strict mode is off.
+  - `FORCECRAFT_SYNC` still selects full, normal or off at store open; strict
+    mode still forces full.
+  - The dirty-key lists, removed rows, spec maps and tracking clear are the
+    extracted body of the previous save, not a new save algorithm.
+  - `sql_changes` is measured as the difference in `total_changes` across the
+    transaction, so a reused connection reports one save's work.
+  - The #554 read-only pool, its bounds and its checkout/drop wrapper are
+    unchanged. No read handler, output byte, field name or accepted value
+    changed.
+  - Changed files: Server/src/main.rs, Server/src/metadata.rs and documentation
+    only. No asset, generated file, binary or vendor text was added.
+
+Verification is in record 1300: the new repeated-write restart test, the full
+456-test binary suite and the untouched strict/commit/pool tests all pass.

@@ -8048,7 +8048,7 @@ fn save_state(root: &str, state: &Arc<RwLock<State>>) {
 /// Persist state durably. The primary name routes to SQLite metadata; named
 /// checkpoints/journals remain JSON snapshots (including files) for now.
 fn persist_locked(root: &str, name: &str, state: &mut State) -> std::io::Result<()> {
-    persist_locked_with_stamp(root, name, state, None)
+    persist_locked_impl(root, name, state, None, None)
 }
 
 /// Same as [`persist_locked`], with an optional replication stamp committed in
@@ -8059,6 +8059,28 @@ fn persist_locked_with_stamp(
     state: &mut State,
     stamp: Option<&metadata::ReplicationStamp>,
 ) -> std::io::Result<()> {
+    persist_locked_impl(root, name, state, stamp, None)
+}
+
+/// Commit through the writer's reusable connection. The group-commit writer is
+/// the only thread that uses this connection; strict mode and one-shot saves
+/// keep the original per-save open.
+fn persist_locked_with_writer(
+    root: &str,
+    name: &str,
+    state: &mut State,
+    writer: &mut metadata::WriterConnection,
+) -> std::io::Result<()> {
+    persist_locked_impl(root, name, state, None, Some(writer))
+}
+
+fn persist_locked_impl(
+    root: &str,
+    name: &str,
+    state: &mut State,
+    stamp: Option<&metadata::ReplicationStamp>,
+    writer: Option<&mut metadata::WriterConnection>,
+) -> std::io::Result<()> {
     // Saving rewrites bookkeeping (blob ids, trimmed inline bodies) without
     // changing logical state; keep it out of the request's audit result.
     let _epoch = MutationEpochGuard(state_mutation_epoch());
@@ -8066,9 +8088,12 @@ fn persist_locked_with_stamp(
     trim_large_content_dirty(state);
     let dir = std::path::Path::new(root);
     if name == "state.json" {
-        match stamp {
-            Some(stamp) => metadata::save_with_replication_stamp(root, state, stamp)?,
-            None => metadata::save(root, state)?,
+        match writer {
+            Some(writer) => writer.save(state)?,
+            None => match stamp {
+                Some(stamp) => metadata::save_with_replication_stamp(root, state, stamp)?,
+                None => metadata::save(root, state)?,
+            },
         }
         // The manifest is generated on checkpoint/verify/backup, not on every
         // save: scanning a million revisions per command is not viable.
@@ -8181,9 +8206,15 @@ fn spawn_persist_writer_with_window(
     let (persist_tx, persist_rx) = std::sync::mpsc::channel::<PersistRequest>();
     let batches = Arc::new(AtomicUsize::new(0));
     let batch_counter = Arc::clone(&batches);
+    // The writer owns its connection: WAL mode, sync pragma and schema setup
+    // happen once instead of once per commit. A failed open keeps the original
+    // per-save path, so a broken store cannot take the writer down at startup.
+    let writer = metadata::WriterConnection::open(&root).ok();
     let _ = std::thread::Builder::new()
         .name("forcecraft-persist".to_string())
-        .spawn(move || persist_writer_loop(root, state, persist_rx, window, batch_counter));
+        .spawn(move || {
+            persist_writer_loop(root, state, persist_rx, window, batch_counter, writer)
+        });
     (persist_tx, batches)
 }
 
@@ -8193,6 +8224,7 @@ fn persist_writer_loop(
     persist_rx: std::sync::mpsc::Receiver<PersistRequest>,
     window: Duration,
     batches: Arc<AtomicUsize>,
+    mut writer: Option<metadata::WriterConnection>,
 ) {
     use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     // Set when a batch was answered `Deferred`; the writer owes that save and
@@ -8236,7 +8268,12 @@ fn persist_writer_loop(
                 }
             }
         }
-        let outcome = try_save_state_durable(&root, &state, PERSIST_LOCK_WAIT);
+        let outcome = match writer.as_mut() {
+            Some(writer) => {
+                try_save_state_durable_with_writer(&root, &state, PERSIST_LOCK_WAIT, writer)
+            }
+            None => try_save_state_durable(&root, &state, PERSIST_LOCK_WAIT),
+        };
         match &outcome {
             Some(Ok(())) => {
                 batches.fetch_add(1, Ordering::Relaxed);
@@ -8273,15 +8310,34 @@ fn try_save_state_durable(
     state: &Arc<RwLock<State>>,
     wait: Duration,
 ) -> Option<Result<(), String>> {
+    try_save_state_impl(state, wait, |guard| {
+        persist_locked(root, "state.json", guard).map_err(|error| error.to_string())
+    })
+}
+
+/// Same lock probe as [`try_save_state_durable`], but the save reuses the
+/// writer's already-open metadata connection instead of opening one per commit.
+fn try_save_state_durable_with_writer(
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    wait: Duration,
+    writer: &mut metadata::WriterConnection,
+) -> Option<Result<(), String>> {
+    try_save_state_impl(state, wait, |guard| {
+        persist_locked_with_writer(root, "state.json", guard, writer)
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn try_save_state_impl(
+    state: &Arc<RwLock<State>>,
+    wait: Duration,
+    mut save: impl FnMut(&mut State) -> Result<(), String>,
+) -> Option<Result<(), String>> {
     let deadline = Instant::now() + wait;
     loop {
         match state.try_write() {
-            Ok(mut guard) => {
-                return Some(
-                    persist_locked(root, "state.json", &mut guard)
-                        .map_err(|error| error.to_string()),
-                )
-            }
+            Ok(mut guard) => return Some(save(&mut guard)),
             Err(std::sync::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     return None;
@@ -8290,10 +8346,7 @@ fn try_save_state_durable(
             }
             Err(std::sync::TryLockError::Poisoned(error)) => {
                 let mut guard = error.into_inner();
-                return Some(
-                    persist_locked(root, "state.json", &mut guard)
-                        .map_err(|error| error.to_string()),
-                );
+                return Some(save(&mut guard));
             }
         }
     }
@@ -46576,6 +46629,110 @@ mod persistence_commit_tests {
             "eight concurrent tickets must coalesce into one durable save"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Repeated mutations through the writer's reused connection must land the
+    /// same exact rows a fresh connection would. Dropping the in-memory state
+    /// and loading from metadata.db is the restart check.
+    #[test]
+    fn reused_write_connection_commits_repeated_writes_exactly() {
+        let root = temp_root("writer-reuse");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        store_typemap(&state, "text //depot/...");
+        let (persist, _batches) =
+            spawn_persist_writer_with_window(root_s.clone(), Arc::clone(&state), Duration::ZERO);
+        PERSIST_REQUESTS.with(|slot| *slot.borrow_mut() = Some(persist));
+
+        for index in 0..6u32 {
+            let depot = format!("//depot/writer{index}.txt");
+            let body = format!("writer body {index}\n").into_bytes();
+            let digest = md5_hex(&body);
+            let size = body.len() as u64;
+            let revision = Revision {
+                rev: 1,
+                action: "add".to_string(),
+                change: index + 1,
+                time: 100 + index as i64,
+                content: body.clone(),
+                content_size: size,
+                content_digest: digest.clone(),
+                ..Default::default()
+            };
+            {
+                let mut st = state.write_ok();
+                st.changes.insert(
+                    index + 1,
+                    ChangeRecord {
+                        number: index + 1,
+                        user: "alice".to_string(),
+                        client: "ws".to_string(),
+                        time: 100 + index as i64,
+                        description: format!("writer change {index}"),
+                        files: vec![depot.clone()],
+                        status: "submitted".to_string(),
+                        shelved: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+                st.files.insert(
+                    depot.clone(),
+                    FileRecord {
+                        head_rev: 1,
+                        head_action: "add".to_string(),
+                        head_type: "text".to_string(),
+                        head_time: 100 + index as i64,
+                        head_change: index + 1,
+                        head_mod_time: 100 + index as i64,
+                        content: body,
+                        content_size: size,
+                        content_digest: digest,
+                        revisions: vec![revision],
+                        ..Default::default()
+                    },
+                );
+            }
+            PERSIST_DIRTY.with(|dirty| dirty.set(true));
+            let mut release = Vec::new();
+            send_release(&mut release).unwrap();
+        }
+
+        {
+            let st = state.read_ok();
+            assert!(st.files.dirty_keys().is_empty(), "commits must clear dirty files");
+            assert!(
+                st.changes.dirty_keys().is_empty(),
+                "commits must clear dirty changes"
+            );
+        }
+
+        let loaded = metadata::load(&root_s).expect("writer commits survive a restart");
+        assert_eq!(loaded.typemap, "text //depot/...");
+        assert_eq!(loaded.files.len(), 6);
+        assert_eq!(loaded.changes.len(), 6);
+        for index in 0..6u32 {
+            let depot = format!("//depot/writer{index}.txt");
+            let body = format!("writer body {index}\n").into_bytes();
+            let record = loaded.files.get(&depot).expect("every write is durable");
+            assert_eq!(record.head_rev, 1);
+            assert_eq!(record.head_change, index + 1);
+            assert_eq!(record.head_action, "add");
+            assert_eq!(record.content_size, body.len() as u64);
+            assert_eq!(record.content_digest, md5_hex(&body));
+            let blob = blob_path(&root_s, &record.content_id).expect("content id is stored");
+            assert_eq!(std::fs::read(blob).unwrap(), body, "blob bytes survive the restart");
+            assert_eq!(record.revisions.len(), 1);
+            assert_eq!(record.revisions[0].change, index + 1);
+            assert_eq!(record.revisions[0].content_digest, md5_hex(&body));
+            let change = loaded.changes.get(&(index + 1)).expect("change is durable");
+            assert_eq!(change.description, format!("writer change {index}"));
+            assert_eq!(change.files, vec![depot]);
+        }
+
+        PERSIST_REQUESTS.with(|slot| *slot.borrow_mut() = None);
+        drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
 
