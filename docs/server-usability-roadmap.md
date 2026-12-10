@@ -627,6 +627,11 @@ remains opt-in; the default path keeps the whole-map snapshot.
       The whole-map metadata cost remains on the default (store off) path.
 - [x] Per-IP connection caps in the server/proxy/broker and audit-log
       rotation/shipping (local rotation plus opt-in UDP/TCP/TLS shipping).
+- [x] Broker identity enforcement (`service-user`, `ticket-file`, `checkauth`)
+      and bounded external handlers with negative tests; proxy cache-on-submit
+      gzip handling, size-based eviction metrics and the documented option
+      matrix for `-u/-e/-xD/-l/-m` and `P4POPTIONS`/`P4BROKEROPTIONS` (#595,
+      EV-010 1387-1396). Direct listeners stay TLS 1.2 under decision 0012.
 - [ ] Windows live service smoke (#235) and macOS support; see
       [`windows-service-smoke.md`](windows-service-smoke.md) and
       [`os-integration.md`](os-integration.md).

@@ -1,0 +1,39 @@
+Evidence 1388 — bounded handler programs and probes (issue #595)
+
+Recorded: 2026-12-10
+
+Change
+- Added `handler-timeout = SECONDS` to the broker configuration with a default
+  of 10 and an accepted range of 1-60. The value is validated at load, and the
+  sample configuration and startup help name it.
+- External handler programs use this deadline in their existing wait loop. On
+  expiry the whole child process group is killed, the command is rejected, and
+  an operator-only trace records the timeout. A handler that produces a valid
+  response but exits non-zero is still honored, as before.
+- Broker-originated authentication probes use the same deadline. A stalled
+  upstream closes no client command: the probe returns an explicit timeout
+  error and the client gets the documented authentication rejection.
+
+Negative tests
+- `handler_timeout_is_configurable_and_bounded`: default, a custom 2-second
+  value, and refusal of 0, 61 and a non-numeric value.
+- `handler_timeout_kills_the_program_and_fails_closed`: a script sleeps past a
+  1-second deadline; the error names the configured timeout.
+- `missing_handler_program_is_an_explicit_error`: a nonexistent path returns a
+  named execution error rather than an empty acceptance.
+- `json_filter_rejects_invalid_output`: non-JSON output fails closed.
+- `checkauth_probe_times_out_when_the_target_never_releases`: an upstream that
+  never sends `release` is bounded by the configured deadline.
+- `trigger_program_continue_and_fail_closed` and
+  `checkauth_service_user_without_valid_ticket_fails_closed_without_leaking_hash`
+  still pass unchanged.
+
+Checks
+- `cargo test -p forcecraft broker`: 60 passed, 0 failed.
+- The timeout tests use a 1-second configured deadline so the suite does not
+  wait for the production default.
+
+Residual
+- The deadline applies per handler invocation and per probe; there is no
+  aggregate per-session budget. A script that spawns detached descendants
+  outside its process group is outside this bound.

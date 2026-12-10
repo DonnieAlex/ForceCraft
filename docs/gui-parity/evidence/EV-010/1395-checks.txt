@@ -1,0 +1,38 @@
+Evidence 1395 — targeted checks (issue #595)
+
+Recorded: 2026-12-10
+
+All commands were run from the #595 worktree with the supplied build target
+directory and restricted to three CPU threads.
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft proxy
+Result: 36 passed, 0 failed, 0 ignored for the library proxy module; the
+binary and integration-test targets reported zero matching tests.
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft broker
+Result: 60 passed, 0 failed, 0 ignored for the library broker module; the
+binary and integration-test targets reported zero matching tests.
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo check -p forcecraft
+Result: finished with no errors.
+
+Command:
+  ./scripts/check-original-prose.sh
+Result: `original-prose: ok`.
+
+Command:
+  git diff --check
+Result: no output, exit status 0.
+
+Compiler notes: two pre-existing warnings were present in unrelated files
+(`auditship.rs` unused test import and a redundant `mut` in `main.rs`). No
+warning was introduced by this lane.
+
+Scope of checks: these are the owner's targeted checks. The full workspace
+gate, parity matrices and build rounds belong to the orchestrator.

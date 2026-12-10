@@ -1,0 +1,37 @@
+Evidence 1396 — delivered behavior and residual (issue #595)
+
+Recorded: 2026-12-10
+
+Delivered
+- Broker identity settings are validated, ticket files are parsed and selected
+  with a deterministic precedence, and a `checkauth` handler runs a bounded
+  probe before forwarding a command. A service ticket is used only for a
+  broker-originated probe; client challenges stay pass-through.
+- Handler programs and probes share a `handler-timeout` setting (1-60 seconds,
+  default 10). On timeout the process group is killed and the command fails
+  closed. Missing programs and invalid output are explicit errors.
+- Proxy submit caching accepts a gzip representation under the advertised
+  digest, matching the upstream streaming writer, while non-gzip mismatches,
+  size-policy failures and empty bodies are still discarded.
+- The cache remains bounded by total size and now reports evicted files,
+  evicted bytes and cache errors in the monitor snapshot. `-l -s` adds an
+  eviction line only when such a counter is non-zero.
+- Proxy `-u/-e/-xD/-l/-m` and broker `P4BROKEROPTIONS` have parse matrices,
+  precedence tests and explicit refusals for invalid or unknown tokens.
+- TLS 1.2 remains the direct-listener protocol with documented compatibility
+  and credential pass-through; TLS 1.3-only clients use an external terminator.
+
+Evidence map
+- 1387 trust model; 1388 handler timeouts; 1389 broker flags;
+  1390 gzip submit cache; 1391 eviction metrics; 1392 proxy flags;
+  1393 TLS scope; 1394 documentation; 1395 checks; this record.
+
+Residual
+- TLS 1.3 was not negotiated against a real client; direct listeners keep
+  TLS 1.2 under decision 0012.
+- No live reference-client parity run or external-server compressed transfer
+  was captured in this lane. Coverage is unit and loopback frame tests.
+- Replication journal transport, topology/failover, shelf-revision preview,
+  CLI defaults and capture-only parity items stay with their own batches.
+- The whole-tree evidence index has reserved ranges 1377-1386 and 1397+
+  owned by other lanes; this lane did not fill or renumber them.

@@ -152,10 +152,17 @@ impl Default for ProxyConfig {
 
 impl ProxyConfig {
     pub fn parse(args: &[String]) -> Result<Self, String> {
+        Self::parse_with_options(args, relay::env_p4("P4POPTIONS").as_deref())
+    }
+
+    /// Parse a command line with an explicit `P4POPTIONS` value. The separate
+    /// entry point lets the option matrix be tested without mutating
+    /// process-wide environment in a parallel test run.
+    pub fn parse_with_options(args: &[String], proxy_options: Option<&str>) -> Result<Self, String> {
         let mut config = Self::default();
         let mut all = Vec::new();
-        if let Some(options) = relay::env_p4("P4POPTIONS") {
-            all.extend(split_options(&options));
+        if let Some(options) = proxy_options {
+            all.extend(split_options(options));
         }
         all.extend(args.iter().cloned());
         config.apply(&all)?;
@@ -545,6 +552,12 @@ struct MonitorFile {
     cache_bytes_on_disk: u64,
     #[serde(default)]
     cache_files_on_disk: u64,
+    #[serde(default)]
+    cache_files_evicted: u64,
+    #[serde(default)]
+    cache_bytes_evicted: u64,
+    #[serde(default)]
+    cache_errors: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -764,6 +777,9 @@ impl Monitor {
                 state.cache_bytes_stored = cache.bytes_stored;
                 state.cache_bytes_on_disk = cache.bytes_on_disk;
                 state.cache_files_on_disk = cache.files_on_disk;
+                state.cache_files_evicted = cache.files_evicted;
+                state.cache_bytes_evicted = cache.bytes_evicted;
+                state.cache_errors = cache.errors;
                 state.clone()
             }
             Err(_) => return,
@@ -924,6 +940,17 @@ fn format_monitor_transfers(state: &MonitorFile, summary: bool, now: u64) -> Str
             state.cache_bytes_on_disk,
             state.cache_files_on_disk
         ));
+        // The eviction line is additive: an empty cache keeps the exact
+        // two-line summary clients already parse.
+        if state.cache_files_evicted > 0
+            || state.cache_bytes_evicted > 0
+            || state.cache_errors > 0
+        {
+            output.push_str(&format!(
+                "Eviction: {} files/{} bytes removed, {} cache errors.\n",
+                state.cache_files_evicted, state.cache_bytes_evicted, state.cache_errors
+            ));
+        }
         return output;
     }
     for record in &state.transfers {
@@ -2417,7 +2444,7 @@ Usage: forcecraft-proxy [options]\n\n\
 \t-L log          error log (default $P4LOG)\n\
 \t-u service      reference software user used to authorize the proxy\n\n\
     Proxy monitoring options:\n\
-\t-l [-s]         list pending archive transfers (-s: summary) and quit\n\
+\t-l [-s]         list pending archive transfers (-s: summary incl. evictions) and quit\n\
 \t-mN             show active connections at detail level 1-3 and quit\n\
 \t-v lbr.stat.interval=N        file status interval (default 10)\n\
 \t-v proxy.monitor.level=N      0-3 (default 0)\n\
@@ -2472,6 +2499,72 @@ mod tests {
         assert_eq!(config.target, "localhost:1666");
         assert_eq!(config.monitor_detail, Some(2));
         assert_eq!(config.min_size, 1024 * 1024);
+    }
+
+    #[test]
+    fn parses_the_documented_admin_and_monitor_flags() {
+        let config = ProxyConfig::parse(&[
+            "-u".to_string(),
+            "svc-proxy".to_string(),
+            "-e".to_string(),
+            "1M".to_string(),
+            "-xD".to_string(),
+            "proxyID".to_string(),
+            "-l".to_string(),
+            "-s".to_string(),
+            "-m3".to_string(),
+            "-p1667".to_string(),
+            "-q".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(config.service_user.as_deref(), Some("svc-proxy"));
+        assert_eq!(config.min_size, 1024 * 1024);
+        assert_eq!(config.server_id, Some(Some("proxyID".to_string())));
+        assert!(config.monitor && config.monitor_summary);
+        assert_eq!(config.monitor_detail, Some(3));
+        assert_eq!(config.listen, "1667");
+        assert!(config.quiet);
+
+        let display_only = ProxyConfig::parse(&[
+            "-xD".to_string(),
+            "-m2".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(display_only.server_id, Some(None));
+        assert_eq!(display_only.monitor_detail, Some(2));
+
+        for bad in ["-m0", "-m4", "-Z"] {
+            assert!(
+                ProxyConfig::parse(&[bad.to_string()]).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_options_apply_before_the_command_line() {
+        let config = ProxyConfig::parse_with_options(
+            &["-p1668".to_string(), "-u".to_string(), "cli".to_string()],
+            Some("-p1667 -e2M -l -s -xD envID"),
+        )
+        .unwrap();
+        assert_eq!(config.listen, "1668", "the command line wins");
+        assert_eq!(config.service_user.as_deref(), Some("cli"));
+        assert_eq!(config.min_size, 2 * 1024 * 1024);
+        assert!(config.monitor && config.monitor_summary);
+        assert_eq!(config.server_id, Some(Some("envID".to_string())));
+        assert!(ProxyConfig::parse_with_options(&[], Some("-Z")).is_err());
+    }
+
+    #[test]
+    fn submit_cache_is_opt_in_and_tunables_are_validated() {
+        assert!(!ProxyConfig::parse(&[]).unwrap().submit_cache);
+        assert!(ProxyConfig::parse(&["-vproxy.submitcache=1".to_string()])
+            .unwrap()
+            .submit_cache);
+        assert!(!ProxyConfig::parse(&["-vproxy.submitcache=0".to_string()])
+            .unwrap()
+            .submit_cache);
     }
 
     #[test]
@@ -3170,6 +3263,37 @@ mod tests {
     }
 
     #[test]
+    fn gzip_submitted_body_is_cached_with_the_advertised_digest() {
+        let (root, cache) = submit_cache("submit-gzip", None);
+        let mut submit = SubmitBody::default();
+        let mut start = Message::new();
+        start.put("func", "user-submit");
+        observe_submit(&start, &mut submit, &cache, &cache.stats);
+
+        // A gzip representation has a digest of its own. The upstream path
+        // already accepts that representation, so the submit path does too.
+        let mut body = vec![0x1f, 0x8b];
+        body.extend_from_slice(b"compressed bytes");
+        let mut write = Message::new();
+        write
+            .put("func", "client-WriteFile")
+            .put("handle", "submit")
+            .put("data", body.as_slice());
+        observe_submit(&write, &mut submit, &cache, &cache.stats);
+
+        let digest = format!("{:X}", md5::compute(b"decompressed content"));
+        let mut close = Message::new();
+        close
+            .put("digest", digest.as_str())
+            .put("fileSize", body.len().to_string());
+        observe_submit(&close, &mut submit, &cache, &cache.stats);
+        assert_eq!(cache.get(&digest).unwrap().unwrap(), body);
+        assert!(submit.writer.is_none());
+        assert!(leftover_temps(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn rejects_a_submitted_body_that_does_not_match_its_digest() {
         let (root, cache) = submit_cache("submit-bad-digest", None);
         let mut submit = SubmitBody::default();
@@ -3376,6 +3500,9 @@ mod tests {
         stats.bytes_stored.store(600, Ordering::Relaxed);
         stats.bytes_on_disk.store(700, Ordering::Relaxed);
         stats.files_on_disk.store(2, Ordering::Relaxed);
+        stats.files_evicted.store(5, Ordering::Relaxed);
+        stats.bytes_evicted.store(6000, Ordering::Relaxed);
+        stats.errors.store(1, Ordering::Relaxed);
         monitor.write_snapshot(&stats);
 
         let bytes = fs::read(root.join("monitor.json")).unwrap();
@@ -3394,6 +3521,9 @@ mod tests {
             "cache_bytes_stored",
             "cache_bytes_on_disk",
             "cache_files_on_disk",
+            "cache_files_evicted",
+            "cache_bytes_evicted",
+            "cache_errors",
         ] {
             assert!(value.get(field).is_some(), "snapshot is missing {field}");
         }
@@ -3403,6 +3533,9 @@ mod tests {
         assert_eq!(value["cache_bytes_stored"].as_u64(), Some(600));
         assert_eq!(value["cache_bytes_on_disk"].as_u64(), Some(700));
         assert_eq!(value["cache_files_on_disk"].as_u64(), Some(2));
+        assert_eq!(value["cache_files_evicted"].as_u64(), Some(5));
+        assert_eq!(value["cache_bytes_evicted"].as_u64(), Some(6000));
+        assert_eq!(value["cache_errors"].as_u64(), Some(1));
         assert_eq!(value["connections"].as_array().unwrap().len(), 1);
         assert_eq!(value["connections"][0]["addr"], "192.0.2.10");
         assert_eq!(value["transfers"].as_array().unwrap().len(), 1);
@@ -3438,6 +3571,9 @@ mod tests {
         assert_eq!(state.cache_bytes_stored, 0);
         assert_eq!(state.cache_bytes_on_disk, 0);
         assert_eq!(state.cache_files_on_disk, 0);
+        assert_eq!(state.cache_files_evicted, 0);
+        assert_eq!(state.cache_bytes_evicted, 0);
+        assert_eq!(state.cache_errors, 0);
 
         // Unreadable snapshots still fall back to a clean default.
         fs::write(root.join("monitor.json"), b"not json").unwrap();
@@ -3507,6 +3643,57 @@ mod tests {
                 "700 bytes on disk in 2 files.\n"
             )
         );
+    }
+
+    #[test]
+    fn transfer_summary_reports_eviction_and_error_metrics() {
+        let mut state = MonitorFile {
+            cache_hits: 3,
+            cache_misses: 4,
+            cache_bytes_served: 500,
+            cache_bytes_stored: 600,
+            cache_bytes_on_disk: 700,
+            cache_files_on_disk: 2,
+            cache_files_evicted: 5,
+            cache_bytes_evicted: 6000,
+            cache_errors: 1,
+            ..MonitorFile::default()
+        };
+        let output = format_monitor_transfers(&state, true, 0);
+        assert!(output.contains(
+            "Eviction: 5 files/6000 bytes removed, 1 cache errors.\n"
+        ), "{output}");
+
+        // An empty eviction history leaves the established two-line summary
+        // byte-for-byte unchanged for scripts that already parse it.
+        state.cache_files_evicted = 0;
+        state.cache_bytes_evicted = 0;
+        state.cache_errors = 0;
+        let output = format_monitor_transfers(&state, true, 0);
+        assert_eq!(output.lines().count(), 2);
+        assert!(!output.contains("Eviction:"));
+    }
+
+    #[test]
+    fn eviction_counters_flow_from_the_cache_into_the_snapshot() {
+        let (root, monitor) = monitor_fixture("eviction-metrics", 1, 10);
+        let cache_root = root.join("cache");
+        let cache = Cache::open(&cache_root, 0, Some(8), Some(16)).unwrap();
+        for i in 0..8u8 {
+            let data = vec![i; 8];
+            let digest = format!("{:X}", md5::compute(&data));
+            cache.put(&digest, &data).unwrap();
+        }
+        let expected = cache.stats().snapshot();
+        assert!(expected.files_evicted > 0);
+
+        let stats = cache.stats();
+        monitor.write_snapshot(&stats);
+        let bytes = fs::read(root.join("monitor.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["cache_files_evicted"].as_u64(), Some(expected.files_evicted));
+        assert_eq!(value["cache_bytes_evicted"].as_u64(), Some(expected.bytes_evicted));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -1,0 +1,42 @@
+Evidence 1393 — TLS version scope and credential pass-through (issue #595)
+
+Recorded: 2026-12-10
+
+Observed surface
+- TLS 1.3 literals appear in the shipped compatibility surface. The
+  ForceCraft implementation builds its direct listeners and upstream clients
+  with TLS 1.2 only, and exposes no protocol-version setting.
+
+Decision
+- Direct ForceCraft listeners negotiate TLS 1.2 in this release line. A TLS
+  1.3-only peer fails the handshake; it is not silently downgraded and is not
+  reported as an authorization failure. A TLS 1.3-only listener setting is
+  refused because no such configuration exists.
+- Clients that require TLS 1.3 connect to an external terminator and reach a
+  loopback listener over a protected hop. The cookbook now states the trust and
+  firewall consequences of that layout.
+- The decision, rejected alternatives and conditions for reopening it are in
+  `docs/decisions/0012-tls13-scope.md`. This lane did not add a version flag and
+  did not change the rustls feature set, so existing TLS 1.2 deployments are
+  unaffected.
+
+Credential handling
+- Proxy and broker relay each client authentication challenge to the client that
+  sent it. A service ticket is used only for a broker-originated access probe
+  and only when the challenged user is the configured service user. No ticket
+  value is logged, cached in the monitor snapshot or copied into a rejection.
+- Certificate-based identity mapping, local CRL checks and fail-closed rules
+  are unchanged. Audit and policy decisions still come from the relayed command
+  frame, not from TLS metadata.
+
+Checks
+- `cargo test -p forcecraft proxy`: 36 passed, 0 failed.
+- `cargo test -p forcecraft broker`: 60 passed, 0 failed.
+- `cargo check -p forcecraft`, the original-prose check and `git diff --check`
+  are green.
+
+Residual
+- No TLS 1.3 handshake was run against a real client in this lane. Supporting a
+  TLS 1.3-only peer directly needs a client-version matrix, a negotiation-floor
+  setting with negative tests, and CRL/client-certificate evidence under both
+  protocol versions before the decision can be reopened.

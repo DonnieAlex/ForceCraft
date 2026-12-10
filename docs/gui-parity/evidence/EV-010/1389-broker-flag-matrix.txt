@@ -1,0 +1,35 @@
+Evidence 1389 — broker command-line and environment matrix (issue #595)
+
+Recorded: 2026-12-10
+
+Observed surface
+- The shipped compatibility surface contains the `P4BROKEROPTIONS` setting.
+  The observed literal establishes the name; it does not by itself establish
+  precedence or token handling.
+
+Implementation
+- `P4BROKEROPTIONS` is split into tokens and applied before the explicit
+  command line, so an explicit argument wins on a repeated option. This was
+  already the runtime path; this lane adds a deterministic parse seam
+  (`parse_with_options`) so the precedence can be tested without mutating
+  process-wide environment state in a parallel test run.
+- Accepted flags are `-C`, `-c FILE`, `-d`, `-f`, `-h`, `-q`, `-V`, `-v VALUE`
+  and the certificate, client-certificate, CRL and `--ssl-*` options. An
+  unrecognized option is refused with a named error and no listener is opened.
+
+Tests
+- `broker_options_apply_before_the_command_line`: environment `-c env.cfg` is
+  overridden by command-line `-c cli.cfg`; `-v`, `-q` and `-f` from the
+  environment still apply, `-C/-V` parse from the environment, and `-Z` is
+  refused.
+- `parses_upstream_crl_options`, `parses_inbound_client_certificate_options`,
+  `parses_debug_levels` and the config-parser tests cover the remaining
+  accepted forms and their validation.
+
+Checks
+- `cargo test -p forcecraft broker`: 60 passed, 0 failed.
+
+Residual
+- The matrix is a parse-level smoke test. No reference client binary was run
+  against a live broker in this lane; loopback command frames cover the
+  connection path.

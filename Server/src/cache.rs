@@ -572,9 +572,11 @@ impl AnonymousCacheWriter<'_> {
     /// Publish the body under `digest` when it is complete and valid.
     ///
     /// The P4 MD5 is compared case-insensitively and the observed size must
-    /// equal `expected_size` (`0` means "not advertised"). The object must also
-    /// still satisfy the cache's size policy. Any mismatch discards the
-    /// temporary file and returns `false`.
+    /// equal `expected_size` (`0` means "not advertised"). A gzip body is the
+    /// representation the upstream may transfer, so its digest need not match
+    /// the advertised content digest; this mirrors `CacheWriter::commit`. Any
+    /// other mismatch discards the temporary file and returns `false`. The
+    /// object must also still satisfy the cache's size policy.
     pub fn commit_as(mut self, digest: &str, expected_size: u64) -> io::Result<bool> {
         self.body.seal()?;
         let bytes = self.body.bytes;
@@ -582,9 +584,11 @@ impl AnonymousCacheWriter<'_> {
             self.body.abort();
             return Ok(false);
         };
+        let digest_ok = self.body.is_gzip()
+            || self.body.digest_hex().eq_ignore_ascii_case(digest);
         let valid = bytes > 0
             && (expected_size == 0 || bytes == expected_size)
-            && self.body.digest_hex().eq_ignore_ascii_case(digest)
+            && digest_ok
             && self.cache.should_cache_size(bytes);
         if !valid {
             self.body.abort();

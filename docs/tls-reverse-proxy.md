@@ -240,6 +240,29 @@ opt-in bounded client that never blocks the handshake, and local fixtures for
 valid, forged, stale and unreachable responses. Until then, treat "local CRL
 only" as the supported design.
 
+## 4.2 Protocol versions and client compatibility
+
+Direct ForceCraft listeners negotiate TLS 1.2 in this release line. The proxy
+and broker accept `ssl:` endpoints with a certificate and key, and reject a
+TLS 1.3-only peer during the handshake; there is no flag that selects a
+protocol version, and a TLS 1.3-only listener is refused rather than silently
+downgraded. The scope decision and the conditions for reopening it are recorded
+in [`decisions/0012-tls13-scope.md`](decisions/0012-tls13-scope.md).
+
+Clients that must offer TLS 1.3 should connect to an external TLS terminator
+that accepts TLS 1.3 and forwards plain TCP to a loopback listener (layout A in
+section 2). Keep the ForceCraft listener bound to loopback in that layout and
+restrict the terminator's port with the host firewall. A terminator that
+presents its own certificate also changes which fingerprint or CA the client
+must trust; update the client trust store accordingly.
+
+Protocol negotiation does not change identity handling. The proxy and broker
+relay each client authentication challenge to the client that sent it, and the
+broker uses a configured service ticket only for its own access probe. TLS
+1.2-only peers therefore keep the same ticket and certificate behavior as any
+other accepted connection. Local CRL checks, certificate rotation and the
+fail-closed overrides described above are unchanged.
+
 ## 5. Rotate the certificate and key
 
 ForceCraft reads the certificate and key once at startup. There is no live
