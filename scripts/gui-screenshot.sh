@@ -46,7 +46,11 @@ SELECT_PATH=""
 LAUNCH_PATH=""
 FIND_PATTERN=""
 FIND_SCOPE=""
+EXTRA_GUI_ENV=()
+SETTINGS_EXTRA=""
+SEED_SCRIPT=""
 DELAY=240
+READY_MODE=1
 RUN_TIMEOUT=60
 WINDOW_W=1600
 WINDOW_H=1000
@@ -102,9 +106,17 @@ Options:
   --launch PATH     pass a real argv launch path to the GUI (desktop-entry path)
   --find PATTERN    pattern for the find view
   --find-scope S    optional Find File scope
+  --env NAME=VALUE  extra FORCECRAFT_GUI_* hook for the GUI (repeatable)
+  --settings-extra F
+                    append key=value lines from F to the isolated settings;
+                    @SERVER@, @PORT@, @USER@, @CLIENT@ and @WS@ are expanded
+  --seed-script F   run F with the seeded client environment after the base
+                    seed; F can call "$FCC" and write extra server data
   --size WxH        GUI window size (default: 1600x1000)
   --delay N         frame delay for binaries without the readiness hook
                     (default: 240)
+  --no-ready        capture on --delay instead of the readiness hook; use it
+                    when a view needs a timed refresh after the initial load
   --timeout SECS    per-GUI launch timeout (default: 60)
   --port PORT       loopback server port (default: a free port)
   --gui PATH        forcecraft-gui binary (default: target/debug, then release)
@@ -171,10 +183,17 @@ while (( $# > 0 )); do
         --find=*) FIND_PATTERN=${1#*=}; shift ;;
         --find-scope) need_value "$1" "${2:-}"; FIND_SCOPE=$2; shift 2 ;;
         --find-scope=*) FIND_SCOPE=${1#*=}; shift ;;
+        --env) need_value "$1" "${2:-}"; EXTRA_GUI_ENV+=("$2"); shift 2 ;;
+        --env=*) EXTRA_GUI_ENV+=("${1#*=}"); shift ;;
+        --settings-extra) need_value "$1" "${2:-}"; SETTINGS_EXTRA=$2; shift 2 ;;
+        --settings-extra=*) SETTINGS_EXTRA=${1#*=}; shift ;;
+        --seed-script) need_value "$1" "${2:-}"; SEED_SCRIPT=$2; shift 2 ;;
+        --seed-script=*) SEED_SCRIPT=${1#*=}; shift ;;
         --size) need_value "$1" "${2:-}"; WINDOW_SIZE=$2; shift 2 ;;
         --size=*) WINDOW_SIZE=${1#*=}; shift ;;
         --delay) need_value "$1" "${2:-}"; DELAY=$2; shift 2 ;;
         --delay=*) DELAY=${1#*=}; shift ;;
+        --no-ready) READY_MODE=0; shift ;;
         --timeout) need_value "$1" "${2:-}"; RUN_TIMEOUT=$2; shift 2 ;;
         --timeout=*) RUN_TIMEOUT=${1#*=}; shift ;;
         --port) need_value "$1" "${2:-}"; PORT_OVERRIDE=$2; shift 2 ;;
@@ -216,6 +235,16 @@ if [[ -n $FORMAT ]]; then
     FORMAT=${FORMAT,,}
     [[ $FORMAT == ppm || $FORMAT == png ]] || die "--format must be ppm or png"
 fi
+for assignment in "${EXTRA_GUI_ENV[@]}"; do
+    [[ $assignment == *=* ]] || die "--env needs NAME=VALUE: $assignment"
+    local_name=${assignment%%=*}
+    [[ $local_name =~ ^FORCECRAFT_GUI_[A-Z0-9_]+$ ]] ||
+        die "--env only accepts FORCECRAFT_GUI_* names: $local_name"
+done
+[[ -z $SETTINGS_EXTRA || -r $SETTINGS_EXTRA ]] ||
+    die "--settings-extra is not readable: $SETTINGS_EXTRA"
+[[ -z $SEED_SCRIPT || -r $SEED_SCRIPT ]] ||
+    die "--seed-script is not readable: $SEED_SCRIPT"
 
 # ---------------------------------------------------------------------------
 # View mapping and output planning
@@ -341,6 +370,7 @@ need_cmd() {
 
 need_cmd mktemp
 need_cmd timeout
+need_cmd bash
 need_cmd grep
 need_cmd sed
 need_cmd tr
@@ -370,6 +400,8 @@ absolute_path() {
 GUI_BIN=$(absolute_path "$GUI_BIN")
 SERVER_BIN=$(absolute_path "$SERVER_BIN")
 FCC=$(absolute_path "$FCC")
+[[ -z $SETTINGS_EXTRA ]] || SETTINGS_EXTRA=$(absolute_path "$SETTINGS_EXTRA")
+[[ -z $SEED_SCRIPT ]] || SEED_SCRIPT=$(absolute_path "$SEED_SCRIPT")
 
 if [[ $FORMAT == png ]]; then
     if command -v magick >/dev/null 2>&1; then
@@ -475,7 +507,11 @@ if (( CHECK == 1 )); then
     log "format: $FORMAT"
     log "size:   ${WINDOW_W}x${WINDOW_H}"
     log "views:  ${VIEWS[*]}"
-    log "capture: readiness-gated PPM with --delay $DELAY as fallback"
+    if (( READY_MODE == 1 )); then
+        log "capture: readiness-gated PPM with --delay $DELAY as fallback"
+    else
+        log "capture: PPM after --delay $DELAY frames (no readiness gate)"
+    fi
     log "check: ready"
     exit 0
 fi
@@ -658,6 +694,17 @@ seed() {
 
 seed
 
+if [[ -n $SEED_SCRIPT ]]; then
+    log "running extra seed: $SEED_SCRIPT"
+    if ! (cd "$WS" && "${client_env[@]}" FCC="$FCC" WS="$WS" \
+        SERVER_ROOT="$SRV_ROOT" PORT="$PORT" \
+        timeout --kill-after=2 "$FCC_TIMEOUT" bash "$SEED_SCRIPT") \
+        >"$SANDBOX/seed-extra.out" 2>&1; then
+        sed 's/^/  seed: /' "$SANDBOX/seed-extra.out" >&2
+        fail "extra seed script failed"
+    fi
+fi
+
 # ---------------------------------------------------------------------------
 # Capture
 # ---------------------------------------------------------------------------
@@ -674,6 +721,20 @@ ui.version=1
 ui.window_w=$WINDOW_W
 ui.window_h=$WINDOW_H
 EOF
+    if [[ -n $SETTINGS_EXTRA ]]; then
+        local line
+        while IFS= read -r line || [[ -n $line ]]; do
+            line=${line%$'\r'}
+            [[ -z ${line//[[:space:]]/} || $line == \#* ]] && continue
+            [[ $line == *=* ]] || die "--settings-extra line has no '=': $line"
+            line=${line//@SERVER@/127.0.0.1:$PORT}
+            line=${line//@PORT@/$PORT}
+            line=${line//@USER@/$USER_NAME}
+            line=${line//@CLIENT@/$CLIENT_NAME}
+            line=${line//@WS@/$WS}
+            printf '%s\n' "$line" >>"$path"
+        done <"$SETTINGS_EXTRA"
+    fi
     chmod 600 "$path"
 }
 
@@ -710,10 +771,14 @@ capture_view() {
         FORCECRAFT_GUI_SOCKET="$socket"
         FORCECRAFT_GUI_SCREENSHOT="$out"
         FORCECRAFT_GUI_SCREENSHOT_EXIT=1
-        FORCECRAFT_GUI_SCREENSHOT_READY=1
         FORCECRAFT_GUI_SCREENSHOT_DELAY="$DELAY"
-        FORCECRAFT_GUI_READY_FILE="$ready"
     )
+    if (( READY_MODE == 1 )); then
+        env_vars+=(
+            FORCECRAFT_GUI_SCREENSHOT_READY=1
+            FORCECRAFT_GUI_READY_FILE="$ready"
+        )
+    fi
     if (( USE_XVFB == 1 )); then
         env_cmd+=(-u XAUTHORITY)
     fi
@@ -722,6 +787,9 @@ capture_view() {
     [[ -n $VIEW_OPEN ]] && env_vars+=(FORCECRAFT_GUI_OPEN="$VIEW_OPEN")
     [[ -n $VIEW_FIND ]] && env_vars+=(FORCECRAFT_GUI_FIND="$VIEW_FIND")
     [[ -n $VIEW_FIND_SCOPE ]] && env_vars+=(FORCECRAFT_GUI_FIND_SCOPE="$VIEW_FIND_SCOPE")
+    if (( ${#EXTRA_GUI_ENV[@]} > 0 )); then
+        env_vars+=("${EXTRA_GUI_ENV[@]}")
+    fi
 
     write_settings "$settings"
     : >"$log"

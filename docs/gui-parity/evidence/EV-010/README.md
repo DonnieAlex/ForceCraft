@@ -5,8 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-10): 1356 numbered records, contiguous 1-1356, and every
-record stays named below. The earlier 1-597 records are unchanged. The batch 2shelf metadata visibility, reshelve and unshelve target authorization, the
+Index status (2026-12-10): 1376 numbered records assigned, contiguous 1-1376
+once lane #588's reserved 1357-1366 merge; every assigned record stays named
+below. Issue #589 adds 1367-1376 for five live GUI frames and does not renumber
+earlier records. The earlier 1-597 records are unchanged. The batch 2shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
@@ -3797,3 +3799,43 @@ record was renumbered.
 Residual: the index is contiguous only after the five preceding lanes land;
 no live desktop double-click was captured, no real default handler was changed,
 and other image formats stay outside the advertised set.
+## Live GUI frames for the delivered row surface (issue #589, 2026-12-10)
+
+Five delivered surfaces were captured from a disposable loopback server and
+workspace with the existing screenshot driver. The driver gained four capture
+options (extra GUI hooks, extra settings lines, an extra seed script and a
+frame-delay mode); its targeted shell suite passes 44/44. Two inert
+acceptance-only GUI hooks open the Message of the Day window and dismiss the
+session notice for a capture. No product command, dialog flow or persistence
+rule changed. Record 1367 carries the binaries, hashes, full commands and the
+shared environment; the per-surface records carry the seeds, flags and exact
+observations. Frame sources were validated PPMs converted to PNG; no vendor
+asset was used. Lane #588 owns 1357-1366 and merges first, so this lane starts
+at 1367 and does not renumber any cited record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1367-live-capture-setup.txt`](1367-live-capture-setup.txt) | #589 | Environment, binary hashes, driver options, all five capture commands and the shared initial-load observation. |
+| [`1368-streams-optional-columns.png`](1368-streams-optional-columns.png) | P0-14 | Streams list with Owner, Date and Options enabled: dev and main rows, both owner `accept`, date `2026/12/10` and the `user-streams --meta` option text. |
+| [`1369-streams-optional-columns.txt`](1369-streams-optional-columns.txt) | P0-14 | Stream depot/child seed, saved column string, server output and the clipped-cell limit. |
+| [`1370-find-text-results.png`](1370-find-text-results.png) | P2-8 | Find Text with `seed`: one File/Rev/Line/Text row for `//depot/src/main.rs` #1 line 2, `println!("seed");`. |
+| [`1371-find-text-results.txt`](1371-find-text-results.txt) | P2-8 | Find Text hook flag, seeded file body, result count and the hosted-search residual. |
+| [`1372-job-view-columns.png`](1372-job-view-columns.png) | P2-2 | Saved view `Capture Columns`: one live JOB-001 row with User, Status, Job and Description in the view's order and Date hidden. |
+| [`1373-job-view-columns.txt`](1373-job-view-columns.txt) | P2-2 | Settings keys, query, column order and the difference from the global Jobs layout. |
+| [`1374-folder-diff-content-verified.png`](1374-folder-diff-content-verified.png) | P2-3 | Cross-root label pair with one probed, printed-payload-equal `main.rs` row and a separate Changed row. |
+| [`1375-folder-diff-content-verified.txt`](1375-folder-diff-content-verified.txt) | P2-3 | Mirror seed, labels, probe notice, counts and the label-scope/1 MiB/32-pair limits. |
+| [`1376-motd-shown.png`](1376-motd-shown.png) | P1-17 | Message of the Day full-text window with the seeded two-line notice and Dismiss for this session. |
+| [`live-motd-frames.txt`](live-motd-frames.txt) | P1-17 | MOTD seed, three hook sets, ports and the notice/dismissal transcript. |
+| [`motd-notice.png`](motd-notice.png) | P1-17 | Support frame: Notification Center before dismissal, 2 notices including the unread MOTD notice. |
+| [`motd-dismissed.png`](motd-dismissed.png) | P1-17 | Support frame: same center after dismissal, 1 notice and no MOTD row. |
+
+Residual: the numbered index is contiguous only once lane #588 carries
+1357-1366. The first Files/Info refresh is delayed by the session MOTD read at
+this head, so the Streams and Jobs captures use the timed refresh and the
+frame-delay mode; no product fix was made here. Options and classification
+cells clip at their pane widths, with the full text quoted from the Log pane.
+Find Text showed one match and did not re-drive navigation or cap states; the
+folder probe compares printed text rather than a content digest and used label
+scopes because a direct cross-depot folder path is refused from this client
+view. MOTD open and dismiss were invoked by acceptance hooks rather than
+pointer clicks; the button paths stay covered by the GUI tests.

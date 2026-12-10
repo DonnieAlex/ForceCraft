@@ -1,0 +1,40 @@
+Saved job view with its own columns live frame (issue #589)
+Date: 2026-12-10
+Command: see record 1367, capture 3.
+Port 52944; sandbox /tmp/opencode/gui-screenshot.GQJpxa; GUI flags
+--view jobs --no-ready --delay 900 --timeout 120 --format png.
+Frame: 1372-job-view-columns.png (1600x1000 PNG from the validated PPM).
+
+Extra settings file (/tmp/opencode/fc589-test/settings-jobview.conf), with
+@SERVER@ expanded by the driver to 127.0.0.1:52944:
+    ui.refresh.interval=1
+    ui.tabs=jobs
+    ui.current_tab=jobs
+    ui.view.jobs.columns=job:100.0:1;status:100.0:1;date:150.0:1;user:140.0:1;description:1559.0:1
+    ui.jobviews.version=1
+    ui.jobviews.v1.@SERVER@|@USER@|@CLIENT@.view.Capture%20Columns=status|is|open;user|is|accept
+    ui.jobviews.v1.@SERVER@|@USER@|@CLIENT@.cols.Capture%20Columns=user:180.0:1;status:120.0:1;job:120.0:1;description:600.0:1;date:80.0:0
+    ui.jobviews.v1.@SERVER@|@USER@|@CLIENT@.last=Capture%20Columns
+
+Seed: the driver's base job JOB-001 (status open, user accept, description
+"Screenshot seed job"); no extra seed script.
+
+Observed in the frame
+---------------------
+- Filter line: `job view "Capture Columns"` with "1 match".
+- The selector shows "Capture Columns"; the query line shows
+  `user-jobs -m 2000 -e status=open -e user=accept` and a Copy action.
+- Table headers are User, Status, Job, Description in the saved view's order;
+  Date is hidden by the saved view. This differs from the global Jobs layout
+  (Job, Status, Date, User, Description) written to ui.view.jobs.columns.
+- One live row: accept | open | JOB-001 | Screenshot seed job.
+- New/Save As/Edit/Rename/Delete and the Pending bridge are visible and no
+  applied-view error is shown.
+
+Limits
+------
+The view was loaded from a settings fixture rather than created by pointer
+clicks in this run; the builder, save and relaunch cycle remain covered by
+508-517 and 930-931. One view and one column layout were exercised. Sort order
+is still per tab, not per saved view. The timed refresh was needed because the
+first Files chain is delayed by the session MOTD read (record 1367).

@@ -1,0 +1,41 @@
+Live MOTD shown and dismissed frames (issue #589)
+Date: 2026-12-10
+Commands: see record 1367, capture 5. All runs used
+--view files --format png --seed-script /tmp/opencode/fc589-test/seed-motd.sh
+plus one of the three hook sets below.
+
+Disposable seed (/tmp/opencode/fc589-test/seed-motd.sh):
+    "$FCC" motd -i <<'EOF'
+    Live capture notice.
+    Second line for the full-text window.
+    EOF
+    "$FCC" motd -o
+The read-back printed both lines, so the server held the notice before each
+GUI launch. The server was disposable and the super user was accept.
+
+Hook sets and ports
+-------------------
+1. Shown, full text: FORCECRAFT_GUI_DIALOG=motd on port 59055. Frame
+   1376-motd-shown.png. The "Message of the Day" window shows Refresh,
+   "Dismiss for this session" and Close, with both notice lines in the body.
+2. Shown as a notice: FORCECRAFT_GUI_DIALOG=notifications on port 49901.
+   Support frame motd-notice.png. Notification Center shows "2 notification(s)
+   · 1 unread": the local update placeholder and an unread Info notice named
+   "Message of the Day" with both lines and "Open Message of the Day".
+3. Dismissed: the same notifications hook plus
+   FORCECRAFT_GUI_MOTD_DISMISS=1 on port 53195. Support frame
+   motd-dismissed.png. Notification Center shows "1 notification(s) · 0
+   unread" with only the local update placeholder; the MOTD notice is gone,
+   and the "Message of the Day" opener under Other sources still explains that
+   the server notice can be reopened without refetching.
+
+The two hooks are acceptance-only: they call the same open_motd and
+dismiss_notification methods as the Help menu and the notice's Dismiss button.
+They are inert unless the environment variables are set.
+
+Limits
+------
+No pointer click was used for the dialog open or the dismissal in these runs;
+the button paths are covered by the existing GUI unit tests and records
+1073-1074. Reappearance after a new connection session, per-user notices,
+expiry, history and replica write forwarding were not exercised.
