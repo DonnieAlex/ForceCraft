@@ -1,0 +1,41 @@
+Evidence 1390 — gzip bodies and cache-on-submit (issue #595)
+
+Recorded: 2026-12-10
+
+Observed surface
+- The shipped compatibility surface contains `Cache-on-submit` and gzip handling
+  literals. The ForceCraft implementation already had a digest-addressed cache
+  and single-flight fault coordination, but the submit path required the
+  advertised content digest to match the submitted bytes exactly.
+
+Change
+- `AnonymousCacheWriter::commit_as` now applies the same representation rule as
+  the upstream streaming writer: a body whose first two bytes are a gzip header
+  may be published under the advertised digest even when its own MD5 differs.
+  Every other body still needs a matching, case-insensitive MD5.
+- Size validation, minimum/maximum policy, total-size policy and the no-empty
+  body rule are unchanged. A rejected body removes its temporary file; no
+  partially written object is published.
+- Submit caching remains opt-in through `-v proxy.submitcache=1` (or the
+  equivalent environment form). The default stays off, so existing
+  representation behavior is preserved.
+
+Tests
+- `gzip_submitted_body_is_cached_with_the_advertised_digest`: a gzip body with
+  a different advertised digest is published under that digest and read back.
+- `rejects_a_submitted_body_that_does_not_match_its_digest`: a non-gzip
+  mismatch is still discarded.
+- `observes_a_submitted_file_body`, `submitted_body_over_the_limit_is_not_cached`,
+  `a_new_submit_discards_a_partial_body` and the streaming cache tests still
+  pass unchanged.
+- `submit_cache_is_opt_in_and_tunables_are_validated`: the flag is off by
+  default and the accepted enable values are checked.
+
+Checks
+- `cargo test -p forcecraft proxy`: 36 passed, 0 failed.
+
+Residual
+- No gzip decompression is performed in the proxy. A cached gzip body is
+  served with the same representation it was stored with; correctness of the
+  file type is the client's responsibility. No live compressed transfer from a
+  separate server process was captured in this lane.

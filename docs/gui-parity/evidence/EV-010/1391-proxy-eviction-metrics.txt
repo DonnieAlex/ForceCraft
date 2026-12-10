@@ -1,0 +1,39 @@
+Evidence 1391 — bounded proxy cache and eviction metrics (issue #595)
+
+Recorded: 2026-12-10
+
+Observed surface
+- The shipped compatibility surface contains cache-size and cache-scan
+  literals. The ForceCraft implementation already had a digest tree with
+  oldest-first eviction under `proxy.maxcachesize` / `P4PCACHEMAX`; the missing
+  piece was reporting eviction and error counters to operators.
+
+Change
+- `MonitorFile` gains `cache_files_evicted`, `cache_bytes_evicted` and
+  `cache_errors`. All three use `#[serde(default)]`, so an older snapshot file
+  loads without a schema migration.
+- The periodic monitor writer copies the live cache counters into `monitor.json`.
+- `-l -s` appends one additive `Eviction:` line only when an eviction or an
+  error counter is non-zero. A cache with no history keeps the existing
+  two-line summary byte-for-byte, preserving output that scripts already parse.
+
+Tests
+- `eviction_counters_flow_from_the_cache_into_the_snapshot`: eight 8-byte
+  objects in a 16-byte cache produce evictions; the monitor snapshot matches
+  the live counters.
+- `transfer_summary_reports_eviction_and_error_metrics`: the additive line is
+  present with non-zero counters and absent with zero counters.
+- `monitor_snapshot_carries_transfer_and_cache_fields` and
+  `older_monitor_snapshots_load_with_defaults` cover the new fields and the
+  backwards-compatible defaults.
+- `proxy_cache_soak_stays_bounded_and_counts_hits` still drives 320 objects
+  through the frame handler against a 2 KiB ceiling and checks that stored
+  bytes equal resident plus evicted bytes.
+
+Checks
+- `cargo test -p forcecraft proxy`: 36 passed, 0 failed.
+
+Residual
+- Eviction is oldest-access-first, not a true LRU on every hit: a cache hit does
+  not rewrite access times. The ceiling is a disk bound, not a memory bound;
+  bodies are streamed from disk on a hit.

@@ -280,6 +280,19 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   to its user and cannot claim another account. An unmapped certificate keeps
   the normal relayed ticket path. The broker still relays target challenges, so
   target and broker identities must agree.
+- Direct ForceCraft TLS listeners negotiate TLS 1.2 in this release line; there
+  is no version-selection flag and a TLS 1.3-only peer fails the handshake.
+  Clients that require TLS 1.3 use an external terminator and a protected
+  loopback hop. Protocol negotiation does not alter credential handling: the
+  proxy and broker relay client challenges to the client that sent them, and
+  the broker's configured service ticket is used only for broker-originated
+  access probes. See [`decisions/0012-tls13-scope.md`](decisions/0012-tls13-scope.md).
+- The broker's `service-user` and `ticket-file` settings are validated at
+  configuration load, including empty-value refusals. A `checkauth = true`
+  handler runs a bounded access probe before the command is forwarded; a
+  missing or invalid ticket, a stalled probe and an invalid handler response
+  reject the command without leaking a ticket hash. Handler programs and probes
+  share a configurable `handler-timeout` (1-60 seconds, default 10).
 - `FORCECRAFT_TLS_CLIENT_CRL=<crl.pem>` adds a local CRL check after the client
   CA chain is accepted. The CRL issuer must match the leaf issuer and its
   `thisUpdate`/`nextUpdate` window must cover the handshake time; a listed serial

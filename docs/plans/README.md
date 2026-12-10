@@ -29,7 +29,7 @@ marked complete.
 
 | Area | Observed surface | Current status | Work item |
 |---|---|---|---|
-| Replication and topology | Journal-copy, standby, replica journal transfer and topology registration literals across the four server artifacts | Bounded metadata/lock relay and CAS pull/push exist; journal transport, multi-commit failover and lock transfer do not | Add journal-backed depot-content forwarding and a failover/topology model, or record a dated non-goal |
+| Replication and topology | Journal-copy, standby, replica journal transfer and topology registration literals across the four server artifacts | Bounded metadata/lock relay and CAS pull/push exist; a signed ordered journal now follows compact content commits; failover, lock transfer and topology registration remain unimplemented | #594 implements one bounded journal-follow flow with a rollback case and dated non-goals (EV-010 1377–1386), `[PENDING]` until gated; multi-commit-server failover is not implemented |
 | Broker identity and policy | `service-user`, `checkauth`, `ticket-file`, external `trapProg` handlers and trigger-timeout strings in the broker configuration surface | Rule engine, filters and pass/reject/redirect actions exist; these identity and trigger paths are absent | Implement broker-side identity enforcement and trigger handling with negative tests |
 | Proxy content cache | `Cache-on-submit`, gzip upstream handling and cache-scan settings | Digest-addressed cache and single-flight faults exist; gzip cache-on-submit and size-based eviction are missing | Close the gzip cache-on-submit gap and add bounded cache eviction |
 | Shelf workflow | Shelf file actions, pending-shelved stream types and refusal text for checked-out stream unshelve | Shelve/unshelve/subset/stream-spec paths are live; revision-conflict preview remains unsupported | Add a bounded shelf-revision conflict preview and keep other refusals explicit |
@@ -59,12 +59,23 @@ changes product behaviour unless a verified defect is found.
 ### Work batches from this inventory
 
 - **#594 (P0, batch 9)** — journal-backed replication, failover and topology.
+  `[PENDING]`: a signed ordered journal for compact content commits, a two-server
+  follow test and a deterministic rollback case are implemented; automatic
+  failover, lock transfer and topology registration are recorded non-goals.
 - **#595 (P1, batch 10)** — broker/proxy trust, cache and flag parity.
 - **#596 (P1, batch 11)** — client shortcuts, shelf conflict preview and refusal coverage.
 - **#597 (P2, batch 12)** — CLI defaults, help, error text and startup banners.
 - **#598 (P3, batch 13)** — capture and documentation parity set.
 
-No work in these batches has started; each is a separate epic issue with its own acceptance criteria.
+Each item is a separate epic issue with its own acceptance criteria. Batch 10
+(#595) is implemented in this tree and recorded in EV-010 1387-1396: broker
+identity and handler enforcement with bounded timeouts and negative tests,
+proxy gzip cache-on-submit and size-based eviction metrics, the documented
+flag matrix, and a TLS 1.2 scope decision under
+[`../decisions/0012-tls13-scope.md`](../decisions/0012-tls13-scope.md). Direct
+listeners keep TLS 1.2; TLS 1.3-only peers use an external terminator. Credential
+handling stays pass-through. Batches 9 and 11-13 (#594, #596-#598) have not
+started in this tree.
 
 ## Roadmap refresh cadence
 

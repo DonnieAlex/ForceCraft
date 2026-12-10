@@ -47,9 +47,12 @@ Delivered:
   [`server-quotas.md`](server-quotas.md).
 - Replication, 4/4 scoped items plus bounded forwarding: read-only replica mode,
   signed replay-window and idempotent snapshots, replica blob pull/push,
-  multi-GiB replica transfers, and an authenticated in-server relay for a small
-  metadata write/lock subset. Depot-content forwarding and a journal transport
-  remain unimplemented. See [`server-replication.md`](server-replication.md).
+  multi-GiB replica transfers, an authenticated in-server relay for a small
+  metadata write/lock subset, and bounded single-file depot-content forwarding.
+  A signed ordered journal follows those compact commits on an explicit
+  follower; multi-frame journaling, failover and lock transfer remain out of
+  scope. See [`server-replication.md`](server-replication.md) and EV-010
+  1377–1386.
 - Security/auth/TLS, 27/27 scoped items: LDAP simple bind, TOTP MFA, audit
   shipping over TLS, quota edge cases, client-certificate map reload and
   revocation, SIGTERM drain, login-backoff/admission diagnostics, mutual TLS
@@ -58,8 +61,10 @@ Delivered:
   [`server-mfa.md`](server-mfa.md) and
   [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
 
-Remaining: journal-backed forwarding of depot-content writes (the bounded
-in-server metadata/lock relay is implemented); the store+lazy read-path CPU and
+Remaining: journaling the ordinary multi-frame write family and automatic
+failover or lock transfer (the bounded metadata/lock relay, single-file content
+forwarding and the signed compact-commit journal are implemented, #594
+`[PENDING]` until gated); the store+lazy read-path CPU and
 peak-RSS regression recorded in the 2026-12-08 baseline; `fstat` match-set
 materialization for wildcard and bare-basename inputs; hosted search/review and
 OS association packaging in the GUI; Windows live service smoke (#235). The
@@ -160,9 +165,12 @@ snapshot as historical.
   and serves reads; replica pull/push verifies signed snapshots, a replay
   window, idempotency and CAS blob transport. One bounded in-server relay
   forwards locks, property writes and changelist deletes over that signed
-  channel and relays the commit server's reply. Depot-content forwarding is
-  still blocked on a journal transport. See
-  [`server-replication.md`](server-replication.md).
+  channel and relays the commit server's reply; a compact single-file content
+  write is committed on the server that owns the depot. A signed ordered
+  journal now lets an explicit follower apply those commits in sequence with a
+  durable cursor and a rollback on save failure. Promoting a follower, taking
+  over locks or registering a multi-server topology is not implemented.
+  See [`server-replication.md`](server-replication.md).
 - The scoped security/auth/TLS backlog is 27/27 delivered: LDAP simple bind,
   TOTP MFA, audit shipping over TLS, quota edge cases, client-certificate map
   reload and revocation, SIGTERM drain, backoff/admission diagnostics and the
@@ -192,6 +200,8 @@ snapshot as historical.
   validation, effective-type preview and import/export.
 - Remaining gaps: takeover of a live lock (orphaned-lock recovery is delivered
   and audited), replica lock semantics and full type/modifier validation. The
+  journal follow path transfers submitted changes only, never opens or locks;
+  a local open on a journaled path blocks its record (#594). The
   typemap `text` vs `text+C` canonicalisation and the case-matching rule are
   resolved in §6.5. Per-file Change Filetype exists in the GUI and feeds
   `reopen -t`.
@@ -539,7 +549,9 @@ lists `+C` and `+D` as refused and describes the full-blob store.
 - [x] Server `TCP_NODELAY` removes a ~40 ms per-command delayed-ACK penalty for `fcc`.
 - [x] Read-only replica mode (`FORCECRAFT_REPLICA=1`): reads only, writes/locks rejected, no local open/lock records; broker routes write commands to the commit server. See [`server-replication.md`](server-replication.md).
 - [x] Bounded in-server forwarding for locks, property writes and changelist deletes over the signed replication channel, with a commit-server user allowlist and fail-closed transport errors (#464, EV-010 879–888).
-- [ ] Depot-content and multi-frame write forwarding (blocked on a journal/workspace transport; not implemented).
+- [x] Bounded single-file depot-content forwarding with signed digest/size verification and save rollback.
+- [x] Signed ordered journal following for those commits: digest chain, durable cursor, two-server follow test and deterministic rollback (#594, EV-010 1377–1386; `[PENDING]` until gated).
+- [ ] Multi-frame write forwarding, automatic failover, lock transfer and topology registration (no workspace exchange or conflict model; recorded non-goals in #594).
 
 ### M8 — acceptance status (2026-12-07)
 
@@ -602,8 +614,10 @@ remains opt-in; the default path keeps the whole-map snapshot.
 - [x] M8 parity rerun: 1M/10M runs and load profiles are recorded, and the
       client/server matrices are green in both metadata modes (#450, EV-010
       760–761).
-- [ ] Depot-content and multi-frame write forwarding through the in-server
-      relay (blocked on a journal/workspace transport).
+- [x] Bounded depot-content forwarding through the in-server relay and signed
+      journal following of those commits (EV-010 1377–1386).
+- [ ] Multi-frame write forwarding through the in-server relay, failover, lock
+      transfer and topology registration (recorded non-goals in #594).
 - [ ] Further striped/row locking only if a persistent-session harness shows
       server saturation; current benchmarks are client-process-bound.
 - [x] Lazy bodies and a bounded LRU: revision, shelf and archive bodies are
@@ -613,6 +627,11 @@ remains opt-in; the default path keeps the whole-map snapshot.
       The whole-map metadata cost remains on the default (store off) path.
 - [x] Per-IP connection caps in the server/proxy/broker and audit-log
       rotation/shipping (local rotation plus opt-in UDP/TCP/TLS shipping).
+- [x] Broker identity enforcement (`service-user`, `ticket-file`, `checkauth`)
+      and bounded external handlers with negative tests; proxy cache-on-submit
+      gzip handling, size-based eviction metrics and the documented option
+      matrix for `-u/-e/-xD/-l/-m` and `P4POPTIONS`/`P4BROKEROPTIONS` (#595,
+      EV-010 1387-1396). Direct listeners stay TLS 1.2 under decision 0012.
 - [ ] Windows live service smoke (#235) and macOS support; see
       [`windows-service-smoke.md`](windows-service-smoke.md) and
       [`os-integration.md`](os-integration.md).

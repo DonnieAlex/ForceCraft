@@ -2,13 +2,16 @@
 
 Status: read-only replica mode · bounded in-server write/lock forwarding
 implemented · bounded single-file depot-content forwarding implemented ·
+signed ordered journal following for those compact commits implemented ·
 pull-only refresh announced in the success reply · post-verification save
-failures roll back · multi-frame content commands blocked
+failures roll back · multi-frame content commands, failover and lock transfer
+out of scope
 
 ForceCraft has a single authoritative server process. That process owns depot
-content, changelists, opens and **all lock decisions**. There is no journal
-shipping or multi-master replication transport in this codebase, so a replica
-must not pretend to own locks or accept writes locally.
+content, changelists, opens and **all lock decisions**. The journal described
+below is a one-way change feed from that process to an explicit follower; it is
+not a multi-master transport. A replica must not pretend to own locks or accept
+writes locally.
 
 A replica can forward a small, explicitly bounded metadata/lock subset and one
 bounded single-file content write to the commit server over the authenticated
@@ -270,6 +273,102 @@ only transport confidentiality. The HMAC, replica counter and timestamp window
 are still enforced, and a missing secret or an unwritable counter store fails
 closed instead of falling back to unsigned forwarding.
 
+## Signed journal following
+
+The commit server publishes a bounded, ordered change feed for the compact
+single-file writes accepted by `contentwrite`. A follower is an ordinary server
+(not a read-only replica) whose `FORCECRAFT_MASTER` names the source. It asks for
+new records explicitly with `user-journalfollow`; nothing is pushed and nothing
+is polled in the background. Only super users may run the command.
+
+One journal record is one submitted change: depot path, action, SHA-256 content
+id, size, change number, description, asserting user and client, and a strictly
+increasing source stamp. The source appends a record to
+`<root>/replication-journal.jsonl` (mode 0600) only after the change was saved.
+It retains at most 64 records and 1 MiB. Older records are dropped; a follower
+whose cursor predates the retained window gets an explicit reseed error instead
+of a silent skip. The source id is generated once into
+`replication-journal.id`, or pinned with `FORCECRAFT_JOURNAL_ID`.
+
+The follower's request carries `journal`, `replica`, `cursor`, the digest of the
+entry at that cursor, a timestamp and an HMAC. The reply carries
+`fc-journal-entry` frames, one per record, each with the chain's previous
+digest, the source stamp, the digest of the exact record bytes, and an HMAC:
+
+```text
+request_input = "fc-journal-request:" || journal || ":" || replica || ":" || cursor
+                || ":" || head || ":" || timestamp
+entry_input   = "fc-journal-entry:"  || journal || ":" || replica || ":" || seq
+                || ":" || prev || ":" || timestamp || ":" || digest
+mac           = HMAC-SHA256(key = FORCECRAFT_REPL_SECRET, signed_input)
+```
+
+The receiver requires the sequence to be the cursor plus one, the previous
+digest to equal its stored chain head, the payload digest to match the exact
+body bytes, the MAC to verify in constant time and the timestamp to sit inside
+`FORCECRAFT_REPL_WINDOW_SECONDS`. The record body is parsed only after those
+checks and must itself agree with the signed envelope. A missing secret, a
+malformed cursor, a partial signature, a plaintext connection without
+`FORCECRAFT_ALLOW_PLAIN_REPLICATION=1`, or a broken chain fails closed. There is
+no unsigned or legacy journal mode. The existing forwarding counter, snapshot
+stamp and legacy snapshot opt-in are not changed by this path.
+
+Each verified record is installed through the same stamped state path a pull
+uses: the source's submitted file and change rows are copied into a follower
+state copy and saved in one metadata transaction with the journal stamp
+(source stamp plus payload digest). The referenced body is fetched over the
+signed `fc-fetchblob` transport and checked for size and SHA-256 first. The
+cursor file `<root>/replication-journal.cursor` (mode 0600) advances only after
+that save commits. A retry of an identical record advances the cursor without a
+second install; a different body at the same stamp is refused by the unchanged
+snapshot guard.
+
+Configuration:
+
+- Source: `FORCECRAFT_REPL_SECRET` (required), `FORCECRAFT_FORWARD_USERS` to
+  admit the compact writes, and optional `FORCECRAFT_JOURNAL_ID`. TLS is the
+  default; use `FORCECRAFT_SSL_CA` on the follower for `ssl:` peers.
+- Follower: `FORCECRAFT_MASTER` (the source), `FORCECRAFT_REPL_SECRET`, and
+  optional `FORCECRAFT_JOURNAL_FOLLOWER_ID` for a readable follower id. The
+  replay guard and cursor are local files, never part of replicated state.
+
+### Lock-transfer semantics
+
+Journal records carry submitted changes only. They never carry an open, a
+pending changelist, a lock decision or workspace state, and the follower never
+creates one from a journal entry. A local open on a depot path blocks that
+path's journal record until it is resolved or reverted; applying a submitted
+change underneath a local open would leave an open row the source does not
+own. Opens on unrelated paths are left untouched and are never transferred.
+
+There is no promotion or failover election. If the source stops, a follower
+continues to serve the last applied snapshot for reads, but it does not become
+a commit server and its own protections still decide any local write. Locks
+remain owned by the commit server and are taken through the signed forwarding
+subset or the broker redirect described above. Following a journal therefore
+never creates a second lock authority and never creates a divergent local lock.
+
+### Failure and rollback
+
+Verification, blob fetch and digest checks happen before any state row is
+touched. A failure stops the batch and leaves the last durable cursor in place,
+so the same record can be fetched again. If the stamped save fails, the
+follower restores the previous durable state under the state lock — an empty
+state on a root that has never saved — and writes neither a file row, a change
+row, an archive mirror nor a cursor. A cursor write that fails after the state
+committed is recovered by the identical-body retry, which does not duplicate
+rows. Mixing a journal with a later full pull is supported only while the
+snapshot is strictly newer than the last journal stamp; an older or equal
+snapshot is refused by the existing guard. To move a root to a different
+journal source, stop the follower and restore the whole root from a verified
+backup.
+
+Out of scope here: journaling ordinary multi-frame commands, transferring
+open/lock state, automatic failover or lock takeover, and topology
+registration. Those need a workspace exchange and a conflict model that do not
+exist in this codebase; recording an unsupported literal as if it were a live
+path would create two authorities for the same lock.
+
 ## Populating a replica
 
 Because there is no replication transport, populate the replica root from a
@@ -281,7 +380,9 @@ scripts/backup-server.sh --root /srv/forcecraft --dest /srv/bundle
 ```
 
 The replica reads `metadata.db` and CAS blobs exactly like the commit server.
-It must be refreshed by an external process; it does not poll or tail a journal.
+A read-only replica is refreshed by an external process; it does not poll or
+tail a journal. An ordinary follower can request signed journal records
+explicitly with `user-journalfollow`, as described above.
 
 ### Content transport
 
@@ -440,18 +541,26 @@ and open decision on the commit server.
 
 ## What is not implemented
 
-- Journal/replication transport from commit to replicas.
-- Forwarding the ordinary multi-frame content commands (`add`, `edit`, `delete`,
-  `submit`, `shelve`, `resolve`, `integrate`, and the rest of the write family).
-  Only the compact single-file `contentwrite` row above is supported; the
-  ordinary commands still need a workspace exchange that this relay does not
-  carry. Use the broker or the commit server directly.
-- Applying a successful forwarded decision to the replica snapshot, including a
-  content write. The replica keeps its previous snapshot until the next
-  `p4 pull`; there are no read-your-writes guarantees on the replica. The
-  success reply says so explicitly.
-- Replica consistency checks, multi-commit-server failover or lock transfer.
+- Journal records for the ordinary multi-frame content commands (`add`, `edit`,
+  `delete`, `submit`, `shelve`, `resolve`, `integrate`, and the rest of the write
+  family). The signed journal carries the compact single-file `contentwrite`
+  commits only; the ordinary commands need a workspace exchange that neither
+  this relay nor the journal carries. Use the broker or the commit server
+  directly.
+- Applying a successful forwarded decision to the read-only replica snapshot,
+  including a content write. The replica keeps its previous snapshot until the
+  next `p4 pull`; there are no read-your-writes guarantees on the replica. The
+  success reply says so explicitly. A non-replica follower applies journal
+  records, not forwarded decisions, through its own stamped path.
+- Automatic failover, promotion, lock takeover or multi-commit-server topology
+  registration. The observed topology, standby and journal-copy literals do not
+  prove a runtime path here; implementing them would need a leader election and
+  a lock-ownership conflict model. Without one, promotion could create two
+  authorities for the same lock. The supported boundary is an explicit follower
+  that never decides a lock and a commit server that remains the single writer.
+- Replica consistency checks beyond the signed ordering, digest, cursor and
+  snapshot guards described above.
 
-Those require a replication protocol and conflict model that do not exist in
-this codebase. Replica mode is deliberately fail-closed: a replica cannot
-silently create divergent opens or locks.
+Replica mode is deliberately fail-closed: a replica cannot silently create
+divergent opens or locks. The journal path keeps that property by carrying only
+submitted changes and by refusing a record whose path is open locally.

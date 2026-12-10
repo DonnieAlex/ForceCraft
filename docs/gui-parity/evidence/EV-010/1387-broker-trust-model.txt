@@ -1,0 +1,41 @@
+Evidence 1387 — broker identity and trust model (issue #595)
+
+Recorded: 2026-12-10
+
+Observed surface
+- The shipped compatibility surface contains the literals `service-user`,
+  `checkauth`, `ticket-file` and the external handler keywords. These are
+  configuration names, not proof of handler behavior on their own.
+- The ForceCraft implementation already carried rule matching, redirection and
+  pass/reject/respond actions before this lane. This record states the identity
+  boundary that is now enforced around them.
+
+Implemented boundary
+- `service-user` and `ticket-file` are read at configuration load. Empty values
+  are refused with a named error; a path is resolved relative to `directory`,
+  with `P4TICKETS` as the fallback when no explicit file is configured.
+- Ticket parsing accepts both observed file layouts, ignores malformed and
+  unrelated lines, and never keeps an entry without an identified user. A
+  lookup prefers an exact address match, then a same-host match, then any
+  ticket belonging to the requested user.
+- A mapped inbound certificate is authoritative for the whole connection: a
+  later command naming another user is rejected before policy matching.
+- `checkauth = true` is accepted only inside a command handler and runs an
+  access probe before the handler or upstream request for that command.
+- A broker-originated probe may use the service ticket only when the challenged
+  user is the configured service user. A client challenge is always relayed to
+  the client that sent it; a client claiming the service user still supplies its
+  own ticket. No ticket hash is logged or placed in a rejection message.
+
+Negative coverage
+- `identity_settings_reject_empty_values`, `selects_best_service_ticket_for_user`,
+  `ticket_file_parser_skips_malformed_and_unrelated_entries`,
+  `checkauth_uses_service_ticket_only_for_service_user_probe`,
+  `checkauth_with_a_missing_ticket_file_fails_closed`,
+  `a_client_claiming_the_service_user_supplies_its_own_ticket`,
+  `broker_mtls_mapped_certificate_cannot_claim_another_user` and
+  `rejects_conflicting_identity_fields`.
+
+Residual
+- No SASL or directory MFA path exists; those literals stay outside scope.
+- Multi-server failover and topology registration belong to a separate lane.

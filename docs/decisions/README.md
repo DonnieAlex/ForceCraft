@@ -46,3 +46,6 @@ unimplemented.
   ForceCraft-specific `motd` command stores one bounded plain-text notice,
   readable by any authenticated session and writable only by a super user; the
   desktop reads it once per session as a dismissible, non-blocking notice.
+- [0012 — TLS 1.3 stays out of scope for this batch](0012-tls13-scope.md) —
+  direct listeners negotiate TLS 1.2; TLS 1.3-only peers use an external
+  terminator, and credential handling stays pass-through.

@@ -1,0 +1,28 @@
+Two-server multi-commit follow (issue #594, 2026-12-10)
+
+`Server/tests/replication_forward.rs` adds
+`replication_journal_follows_two_commits_in_order_without_local_locks`.
+
+Setup: one source server with a pinned journal id and the compact-write
+allowlist, and one ordinary follower server with `FORCECRAFT_MASTER` pointing
+at it. No third staging process is used. Two files are seeded through the
+normal submit exchange so their bodies exist in the source store; two signed
+content descriptors then commit one bounded edit each on the source. Those two
+commits append journal records 1 and 2.
+
+Observed assertions:
+
+- Before the follow, neither depot path exists on the follower.
+- `user-journalfollow` reports `Followed 2 journal change(s); cursor is 2`.
+- Both depot rows exist locally and both archive bodies match the exact seeded
+  bytes.
+- The cursor file names the pinned source, sequence 2 and the digest of the
+  second journal line.
+- `opened` on the follower contains no locked row; journal records carry
+  submitted changes only.
+- A second follow reports `Followed 0 journal change(s); cursor is 2` and
+  leaves state unchanged.
+
+The test passed in the targeted run recorded in record 1384. It exercises the
+supported flow end to end through protocol frames on both servers; it does not
+claim a live interoperability matrix with other software.

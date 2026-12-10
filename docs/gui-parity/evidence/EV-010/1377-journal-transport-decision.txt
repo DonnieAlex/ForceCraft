@@ -1,0 +1,34 @@
+Journal transport decision (issue #594, 2026-12-10)
+
+The shipped compatibility surface exposes journal-copy, standby, replica
+journal transfer and topology registration literals across the four server
+artifacts. Those observations name a surface; they do not prove a handler,
+an ordering rule or a reachable runtime path. The ForceCraft implementation
+therefore defines one supported flow rather than treating the literals as live
+behavior.
+
+Supported flow: a commit server records bounded, single-file submitted writes
+as an ordered change feed. An ordinary follower server, configured with
+FORCECRAFT_MASTER pointing at that source, explicitly requests new records
+with user-journalfollow. The source never pushes, and the follower never
+polls in the background.
+
+Transport rules:
+
+- A signed request binds source id, follower id, durable cursor, chain head
+  and timestamp. A signed entry binds source id, follower id, sequence,
+  previous-entry digest, timestamp and the digest of the exact record bytes.
+- The record body is a compact submitted-change descriptor: depot path,
+  action, content id, size, change number, description, user and client. The
+  file body stays in the content-addressed store and is fetched only after
+  signature, chain and digest checks pass.
+- Sequence must be cursor + 1 and the previous digest must equal the
+  follower's stored chain head. A different body at the same stamp is refused
+  by the unchanged snapshot guard.
+- A missing secret, a malformed cursor, a partial signature, a plaintext
+  connection without the explicit opt-in or a broken chain refuses the
+  exchange. There is no unsigned journal mode and no silent skip.
+
+The feed is retained for at most 64 records and 1 MiB. A cursor older than the
+retained window is an explicit reseed error. Automatic failover, lock takeover
+and topology registration are recorded non-goals with reasons in record 1386.
