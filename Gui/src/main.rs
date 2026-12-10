@@ -2316,6 +2316,7 @@ enum Job {
     SubmitJobs,
     Shelves,
     Shelve,
+    ShelveStreamSpec,
     Unshelve,
     DeleteShelf,
     PromoteShelf,
@@ -3412,6 +3413,7 @@ enum Action {
     AdminPanel(AdminSection),
     FileProperties,
     ShelveFiles,
+    ShelveStreamSpec,
     Unshelve,
     DeleteShelved,
     MakeShelfGlobal,
@@ -6219,6 +6221,7 @@ enum ShelfStage {
     /// before shelving them (the server no longer auto-joins).
     Moving,
     Shelving,
+    ShelvingSpec,
     Reverting,
     Unshelving,
     DeletingShelf,
@@ -6270,9 +6273,18 @@ struct GlobalShelfConfirm {
     error: Option<String>,
 }
 
-/// Why the Shelve dialog cannot submit, or `None` when it can. The client core
-/// replaces a shelf wholesale and shelves every open file in a changelist, so
-/// the draw and apply paths share one rule.
+/// A stream-spec shelf changes another user's view of the spec, so the
+/// stream, target changelist and the stream owner's permission are confirmed.
+#[derive(Clone)]
+struct ShelveStreamSpecConfirm {
+    stream: String,
+    change: u32,
+    error: Option<String>,
+}
+
+/// Why the Shelve dialog cannot submit, or `None` when it can. A subset is
+/// supported: only the included files are written, and the rest of the shelf
+/// is left as it was.
 fn shelf_apply_error(
     included: &BTreeSet<String>,
     all: &BTreeSet<String>,
@@ -6282,20 +6294,20 @@ fn shelf_apply_error(
     if all.is_empty() {
         return Some("No open files remain in this changelist.");
     }
-    if included != all {
-        return Some(
-            "The client core shelves every open file in a changelist. Include all files or move the others first.",
-        );
+    if included.is_empty() {
+        return Some("Select at least one open file to shelve.");
     }
-    if shelf_exists && !overwrite {
+    if shelf_exists && !overwrite && included == all {
         return Some(
-            "An existing shelf can only be replaced; the client core has no keep-existing option.",
+            "An existing shelf can only be replaced when every file is included; the keep-existing path has no server operation.",
         );
     }
     None
 }
 
-/// Why the Unshelve dialog cannot submit, or `None` when it can.
+/// Why the Unshelve dialog cannot submit, or `None` when it can. A subset is
+/// supported: only the included files are restored and the shelf keeps the
+/// other entries.
 fn unshelve_apply_error(
     shelf_loaded: bool,
     included: &BTreeSet<String>,
@@ -6304,10 +6316,8 @@ fn unshelve_apply_error(
     if !shelf_loaded {
         return Some("The shelf is no longer loaded; refresh Pending and retry.");
     }
-    if !all.is_empty() && included != all {
-        return Some(
-            "The client core unshelves every file in a shelf. Include all files or split the shelf first.",
-        );
+    if !all.is_empty() && included.is_empty() {
+        return Some("Select at least one shelved file to restore.");
     }
     None
 }
@@ -21311,14 +21321,20 @@ struct App {
     /// informational records, so the completion path inspects this text instead
     /// of assuming every non-error reply promoted the shelf.
     promote_ack: Vec<String>,
+    /// The server's own record for a stream-spec shelve. A refusal is also a
+    /// normal record, so the acknowledgement text decides what actually landed.
+    shelf_spec_ack: Vec<String>,
     /// Previous shelf contents before a replacement shelve clears the row, so
     /// a failed attempt can restore the state the user last saw.
     shelf_files_before_replace: Option<(u32, Option<Vec<String>>)>,
+    /// True while the current shelve writes only the dialog's included paths.
+    shelve_subset: bool,
     shelf_stage: ShelfStage,
     shelve: Option<ShelveDialog>,
     unshelve: Option<UnshelveDialog>,
     delete_shelf_confirm: Option<DeleteShelfConfirm>,
     global_shelf_confirm: Option<GlobalShelfConfirm>,
+    shelf_stream_spec_confirm: Option<ShelveStreamSpecConfirm>,
     refresh_workspace_after_shelf: bool,
     refresh_workspace_after_resolve: bool,
     shelve_geometry: Option<Rect>,
@@ -23479,12 +23495,15 @@ impl App {
             shelf_scan: BTreeSet::new(),
             shelf_errors: Vec::new(),
             promote_ack: Vec::new(),
+            shelf_spec_ack: Vec::new(),
             shelf_files_before_replace: None,
+            shelve_subset: false,
             shelf_stage: ShelfStage::Idle,
             shelve: None,
             unshelve: None,
             delete_shelf_confirm: None,
             global_shelf_confirm: None,
+            shelf_stream_spec_confirm: None,
             refresh_workspace_after_shelf: false,
             refresh_workspace_after_resolve: false,
             shelve_geometry: None,
@@ -27619,6 +27638,7 @@ impl App {
             Job::SubmitJobs => "Loading changelist jobs…",
             Job::Shelves => "Listing shelved changelists…",
             Job::Shelve => "Shelving files…",
+            Job::ShelveStreamSpec => "Shelving the stream spec…",
             Job::Unshelve => "Unshelving files…",
             Job::DeleteShelf => "Deleting shelved files…",
             Job::PromoteShelf => "Promoting the shelf…",
@@ -29152,6 +29172,9 @@ impl App {
                     if self.busy == Some(Job::PromoteShelf) && self.promote_ack.len() < 8 {
                         self.promote_ack.push(text.clone());
                     }
+                    if self.busy == Some(Job::ShelveStreamSpec) && self.shelf_spec_ack.len() < 8 {
+                        self.shelf_spec_ack.push(text.clone());
+                    }
                     if error && self.busy == Some(Job::FindFiles) {
                         self.find.error = Some(text.clone());
                     }
@@ -30121,8 +30144,15 @@ impl App {
                     }
                 } else {
                     let number = self.shelve.as_ref().map(|dialog| dialog.target).unwrap_or(0);
+                    let included = self
+                        .shelve
+                        .as_ref()
+                        .map(|dialog| dialog.included.clone())
+                        .unwrap_or_default();
                     for file in &mut self.pending {
-                        if file.change == 0 {
+                        if file.change == 0
+                            && (included.is_empty() || included.contains(&file.depot))
+                        {
                             file.change = number;
                         }
                     }
@@ -30131,6 +30161,10 @@ impl App {
             }
             if job == Job::Shelve && self.shelf_stage == ShelfStage::Shelving {
                 self.finish_shelve(error);
+                shelf_handled = true;
+            }
+            if job == Job::ShelveStreamSpec && self.shelf_stage == ShelfStage::ShelvingSpec {
+                self.finish_shelve_stream_spec(error);
                 shelf_handled = true;
             }
             if job == Job::Revert && self.shelf_stage == ShelfStage::Reverting {
@@ -31275,6 +31309,19 @@ impl App {
         }
         if self.stream_by_path(path).is_none() {
             return Some("The selected stream is no longer in the stream list.".to_string());
+        }
+        None
+    }
+
+    fn stream_spec_shelve_blocker(&self, path: &str) -> Option<String> {
+        if let Some(reason) = self.stream_action_blocker_for(path) {
+            return Some(reason);
+        }
+        if self.busy.is_some() || self.shelf_stage != ShelfStage::Idle {
+            return Some("Another shelf operation is running.".to_string());
+        }
+        if self.pending_change_numbers().into_iter().all(|number| number == 0) {
+            return Some("Create a numbered changelist before shelving a stream spec.".to_string());
         }
         None
     }
@@ -33573,7 +33620,8 @@ impl App {
             }
             return;
         }
-        let paths: Vec<String> = all.iter().cloned().collect();
+        let paths: Vec<String> = dialog.included.iter().cloned().collect();
+        self.shelve_subset = dialog.included != all;
         let revert_after = dialog.revert_after;
         self.shelve_revert_after = revert_after;
         if target == 0 {
@@ -33640,13 +33688,28 @@ impl App {
             return;
         }
         self.shelf_errors.clear();
-        self.begin_shelf_replacement(change);
+        let all: BTreeSet<String> = self
+            .pending
+            .iter()
+            .filter(|file| file.change == change)
+            .map(|file| file.depot.clone())
+            .collect();
+        let included: Vec<String> = self
+            .shelve
+            .as_ref()
+            .map(|dialog| dialog.included.iter().cloned().collect())
+            .unwrap_or_else(|| all.iter().cloned().collect());
+        self.shelve_subset = !included.is_empty()
+            && included.iter().cloned().collect::<BTreeSet<String>>() != all;
+        if !self.shelve_subset {
+            self.begin_shelf_replacement(change);
+        }
         self.shelf_stage = ShelfStage::Shelving;
-        self.start(
-            Job::Shelve,
-            "user-shelve",
-            vec!["-c".to_string(), change.to_string()],
-        );
+        let mut args = vec!["-c".to_string(), change.to_string()];
+        if self.shelve_subset {
+            args.extend(included);
+        }
+        self.start(Job::Shelve, "user-shelve", args);
         if self.busy.is_none() {
             self.shelf_stage = ShelfStage::Idle;
             self.restore_shelf_after_failed_shelve(change);
@@ -33687,10 +33750,15 @@ impl App {
         }
         // The server no longer moves default opens into a new changelist.
         // Reopen them explicitly, then shelve the numbered change.
+        let included = self
+            .shelve
+            .as_ref()
+            .map(|dialog| dialog.included.clone())
+            .unwrap_or_default();
         let paths: Vec<String> = self
             .pending
             .iter()
-            .filter(|file| file.change == 0)
+            .filter(|file| file.change == 0 && (included.is_empty() || included.contains(&file.depot)))
             .map(|file| file.depot.clone())
             .collect();
         if paths.is_empty() {
@@ -33738,7 +33806,10 @@ impl App {
         };
         if let Some(shelf) = self.shelves.get_mut(&target) {
             shelf.change = target;
-            if shelf.files.is_empty() {
+            if self.shelve_subset {
+                shelf.files.retain(|file| !paths.contains(file));
+                shelf.files.extend(paths.iter().cloned());
+            } else if shelf.files.is_empty() {
                 shelf.files = paths.clone();
             }
         } else {
@@ -33842,16 +33913,16 @@ impl App {
         }
         self.shelf_errors.clear();
         self.shelf_stage = ShelfStage::Unshelving;
-        self.start(
-            Job::Unshelve,
-            "user-unshelve",
-            vec![
-                "-s".to_string(),
-                source.to_string(),
-                "-c".to_string(),
-                target.to_string(),
-            ],
-        );
+        let mut args = vec![
+            "-s".to_string(),
+            source.to_string(),
+            "-c".to_string(),
+            target.to_string(),
+        ];
+        if !all.is_empty() && dialog.included != all {
+            args.extend(dialog.included.iter().cloned());
+        }
+        self.start(Job::Unshelve, "user-unshelve", args);
         if self.busy.is_none() {
             self.shelf_stage = ShelfStage::Idle;
             if let Some(dialog) = self.unshelve.as_mut() {
@@ -34047,6 +34118,94 @@ impl App {
                 confirm.error = Some(message);
             }
         }
+    }
+
+    fn open_shelve_stream_spec_dialog(&mut self, stream: String) {
+        if self.busy.is_some() || self.shelf_stage != ShelfStage::Idle {
+            self.status = "Another shelf operation is running".to_string();
+            return;
+        }
+        if stream.trim().is_empty() {
+            self.status = "Select a stream spec first".to_string();
+            return;
+        }
+        let Some(change) = self
+            .selected_change
+            .filter(|number| *number > 0)
+            .or_else(|| self.pending_change_numbers().into_iter().find(|number| *number > 0))
+        else {
+            self.status = "Create a numbered changelist before shelving a stream spec".to_string();
+            return;
+        };
+        self.shelf_stream_spec_confirm = Some(ShelveStreamSpecConfirm {
+            stream,
+            change,
+            error: None,
+        });
+    }
+
+    fn start_shelve_stream_spec(&mut self, stream: &str, change: u32) -> bool {
+        if self.busy.is_some() {
+            return false;
+        }
+        self.shelf_errors.clear();
+        self.shelf_spec_ack.clear();
+        self.shelf_stage = ShelfStage::ShelvingSpec;
+        self.start(
+            Job::ShelveStreamSpec,
+            "user-shelve",
+            vec![
+                "-c".to_string(),
+                change.to_string(),
+                "-S".to_string(),
+                stream.to_string(),
+            ],
+        );
+        if self.busy.is_none() {
+            self.shelf_stage = ShelfStage::Idle;
+            return false;
+        }
+        true
+    }
+
+    fn finish_shelve_stream_spec(&mut self, error: bool) {
+        self.shelf_stage = ShelfStage::Idle;
+        let Some(confirm) = self.shelf_stream_spec_confirm.as_ref() else {
+            return;
+        };
+        let (stream, change) = (confirm.stream.clone(), confirm.change);
+        if error {
+            let message = self.take_shelf_errors("The server refused the stream-spec shelve.");
+            if let Some(confirm) = self.shelf_stream_spec_confirm.as_mut() {
+                confirm.error = Some(message);
+            }
+            return;
+        }
+        let ack = std::mem::take(&mut self.shelf_spec_ack)
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !Self::is_shelve_stream_spec_success(&ack) {
+            let message = if ack.is_empty() {
+                "The server did not confirm the stream-spec shelve.".to_string()
+            } else {
+                ack
+            };
+            if let Some(confirm) = self.shelf_stream_spec_confirm.as_mut() {
+                confirm.error = Some(message);
+            }
+            return;
+        }
+        self.shelf_errors.clear();
+        self.shelf_stream_spec_confirm = None;
+        self.status = format!("Stream {stream} shelved on change {change}");
+        self.refresh_after_shelf(Some(change));
+    }
+
+    fn is_shelve_stream_spec_success(text: &str) -> bool {
+        text.contains("stream spec(s) shelved on change")
     }
 
     /// The server's success record is the only acknowledgement that proves the
@@ -39758,6 +39917,7 @@ impl App {
             || self.unshelve.is_some()
             || self.delete_shelf_confirm.is_some()
             || self.global_shelf_confirm.is_some()
+            || self.shelf_stream_spec_confirm.is_some()
             || self.resolve.open
             || self.resolve.confirm.is_some()
             || self.confirm_delete_change.is_some()
@@ -40256,6 +40416,14 @@ impl App {
             Action::ShelveFiles => {
                 let paths = self.selection_paths(self.active_tab);
                 self.open_shelve_dialog(paths, None);
+            }
+            Action::ShelveStreamSpec => {
+                let name = self
+                    .selection_paths(MainTab::Streams)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                self.open_shelve_stream_spec_dialog(name);
             }
             Action::Unshelve => self.open_unshelve_dialog(None),
             Action::DeleteShelved => self.open_delete_shelf_dialog(None),
@@ -61352,6 +61520,12 @@ impl App {
                         edit_reason,
                     ),
                     item_sc_reason(
+                        format!("Shelve Stream Spec '{}'…", menu.name),
+                        "",
+                        Action::ShelveStreamSpec,
+                        self.stream_spec_shelve_blocker(&path),
+                    ),
+                    item_sc_reason(
                         format!("Delete Stream '{}'…", menu.name),
                         "",
                         Action::DeleteSpec(SpecType::Stream),
@@ -61837,6 +62011,14 @@ impl App {
                     paths.push(menu.depot_path.clone());
                 }
                 self.open_shelve_dialog(paths, menu.change);
+            }
+            Action::ShelveStreamSpec => {
+                let stream = if menu.name.trim().is_empty() {
+                    menu.depot_path.clone()
+                } else {
+                    menu.name.clone()
+                };
+                self.open_shelve_stream_spec_dialog(stream);
             }
             Action::Unshelve => {
                 self.open_unshelve_dialog(menu.change);
@@ -69209,26 +69391,28 @@ impl App {
                 if shelf_exists {
                     ui.checkbox(
                         &mut dialog.overwrite,
-                        "Replace the existing shelf (required by the client core)",
+                        "Replace the included files on the existing shelf",
                     );
                 }
                 ui.label(
                     RichText::new(
-                        "The client core shelves every open file in the selected changelist; a per-file subset cannot be honoured. Skip-unchanged and revert+delete options are not exposed by this core.",
+                        "Checked files are shelved as a subset; other files and shelf content keep their current state. Skip-unchanged is not exposed by this client.",
                     )
                     .color(theme_text_dim()),
                 );
                 if !all.is_empty() && dialog.included != all {
                     ui.label(
-                        RichText::new(
-                            "Include all files in the changelist to enable Shelve, or move the others first.",
-                        )
-                        .color(theme_warning()),
+                        RichText::new(format!(
+                            "{} of {} open file(s) will be shelved.",
+                            dialog.included.len(),
+                            all.len()
+                        ))
+                        .color(theme_text_dim()),
                     );
                 }
-                if shelf_exists && !dialog.overwrite {
+                if shelf_exists && !dialog.overwrite && dialog.included == all {
                     ui.label(
-                        RichText::new("The existing shelf would be kept, which this core cannot do.")
+                        RichText::new("A whole-shelf replacement needs the replace checkbox.")
                             .color(theme_warning()),
                     );
                 }
@@ -69276,7 +69460,7 @@ impl App {
                         if ui
                             .add_enabled(can_shelve, egui::Button::new("Shelve"))
                             .on_disabled_hover_text(
-                                "Include the whole changelist and resolve any option error first.",
+                                "Select at least one open file and resolve any option error first.",
                             )
                             .clicked()
                         {
@@ -69552,16 +69736,18 @@ impl App {
                 }
                 ui.label(
                     RichText::new(
-                        "Per-file subsets and revert-before-unshelve are not supported by this client core.",
+                        "Checked files are restored from the shelf; files left unchecked stay shelved. Revert-before-unshelve is not offered here.",
                     )
                     .color(theme_text_dim()),
                 );
                 if !all.is_empty() && dialog.included != all {
                     ui.label(
-                        RichText::new(
-                            "Include all shelved files to enable Unshelve, or split the shelf first.",
-                        )
-                        .color(theme_warning()),
+                        RichText::new(format!(
+                            "{} of {} shelved file(s) will be restored.",
+                            dialog.included.len(),
+                            all.len()
+                        ))
+                        .color(theme_text_dim()),
                     );
                 }
                 if dialog.completed {
@@ -69602,7 +69788,7 @@ impl App {
                         if ui
                             .add_enabled(can_unshelve, egui::Button::new("Unshelve"))
                             .on_disabled_hover_text(
-                                "Choose a loaded shelf and include every file it reports.",
+                                "Choose a loaded shelf and select at least one file to restore.",
                             )
                             .clicked()
                         {
@@ -69840,6 +70026,85 @@ impl App {
             return;
         }
         self.global_shelf_confirm = Some(confirm);
+    }
+
+    fn shelve_stream_spec_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut confirm) = self.shelf_stream_spec_confirm.take() else {
+            return;
+        };
+        let idle = self.busy.is_none() && self.shelf_stage == ShelfStage::Idle;
+        let mut targets = self.pending_change_numbers();
+        if targets.is_empty() || !targets.contains(&confirm.change) {
+            targets.push(confirm.change);
+            targets.sort_unstable();
+        }
+        let mut open = true;
+        let mut shelve = false;
+        let mut cancel = false;
+        egui::Window::new("Shelve Stream Spec")
+            .open(&mut open)
+            .fixed_size([520.0, 290.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(format!("Shelve the spec for stream {}?", confirm.stream));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "The current spec text is stored on the chosen changelist. No stream is changed until the spec is explicitly restored, and the server refuses a stream the user may not write.",
+                    )
+                    .color(theme_text_dim()),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Target changelist:");
+                    egui::ComboBox::from_id_salt("shelve-stream-spec-target")
+                        .selected_text(confirm.change.to_string())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for target in &targets {
+                                ui.selectable_value(&mut confirm.change, *target, target.to_string());
+                            }
+                        });
+                });
+                ui.label(
+                    RichText::new(
+                        "The shelf keeps its files and other specs. Shelving the same stream again replaces only that spec.",
+                    )
+                    .color(theme_text_dim()),
+                );
+                if let Some(error) = confirm.error.as_ref() {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("shelve-stream-spec-error")
+                        .max_height(80.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error).color(theme_error()));
+                        });
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(idle, egui::Button::new("Shelve Spec")).clicked() {
+                        shelve = true;
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("Cancel")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if shelve {
+            let stream = confirm.stream.clone();
+            if !self.start_shelve_stream_spec(&stream, confirm.change) {
+                confirm.error = Some("Could not start the stream-spec shelve.".to_string());
+            }
+            self.shelf_stream_spec_confirm = Some(confirm);
+            return;
+        }
+        if cancel || !open {
+            self.shelf_stream_spec_confirm = None;
+            return;
+        }
+        self.shelf_stream_spec_confirm = Some(confirm);
     }
 
     fn delete_change_confirm_dialog(&mut self, ctx: &egui::Context) {
@@ -77116,6 +77381,7 @@ impl eframe::App for App {
         self.unshelve_dialog(ctx);
         self.delete_shelf_confirm_dialog(ctx);
         self.global_shelf_confirm_dialog(ctx);
+        self.shelve_stream_spec_confirm_dialog(ctx);
         self.delete_change_confirm_dialog(ctx);
         self.delete_confirm_dialog(ctx);
         self.add_files_dialog(ctx);
@@ -81799,18 +82065,20 @@ mod shelf_workflow_tests {
     }
 
     #[test]
-    fn shelve_rule_requires_the_whole_changelist_and_an_overwrite_choice() {
+    fn shelve_rule_accepts_a_subset_and_an_overwrite_choice() {
         let all = path_set(&["//depot/a.txt", "//depot/b.txt"]);
         let subset = path_set(&["//depot/a.txt"]);
 
         assert_eq!(shelf_apply_error(&all, &all, false, true), None);
+        assert_eq!(shelf_apply_error(&subset, &all, false, true), None);
         assert_eq!(
             shelf_apply_error(&BTreeSet::new(), &BTreeSet::new(), false, true),
             Some("No open files remain in this changelist.")
         );
-        assert!(shelf_apply_error(&subset, &all, false, true)
-            .unwrap()
-            .contains("every open file"));
+        assert_eq!(
+            shelf_apply_error(&BTreeSet::new(), &all, false, true),
+            Some("Select at least one open file to shelve.")
+        );
         assert!(shelf_apply_error(&all, &all, true, false)
             .unwrap()
             .contains("keep-existing"));
@@ -81828,6 +82096,7 @@ mod shelf_workflow_tests {
             file_entry("//depot/b.txt", 7),
             file_entry("//depot/c.txt", 9),
         ];
+        app.server = "localhost:1666".to_string();
         app.expanded_changes.insert(7);
 
         app.open_shelve_dialog(vec!["//depot/a.txt".to_string()], Some(7));
@@ -81835,25 +82104,34 @@ mod shelf_workflow_tests {
         assert_eq!(dialog.target, 7);
         assert_eq!(dialog.included, path_set(&["//depot/a.txt"]));
 
-        // The core cannot shelve a subset of an open changelist.
+        // A subset is a real command with the included files as operands.
         app.apply_shelve();
-        assert!(app.shelve.as_ref().unwrap().error.as_deref().unwrap().contains(
-            "every open file"
-        ));
-        assert!(app.shelves.is_empty());
+        let command = app
+            .activity
+            .back()
+            .expect("the subset shelve started")
+            .command
+            .clone();
+        assert_eq!(command, "fcc user-shelve -c 7 //depot/a.txt");
 
-        // Simulate the worker accepting the whole changelist.
-        app.shelve.as_mut().unwrap().included =
-            path_set(&["//depot/a.txt", "//depot/b.txt"]);
-        app.busy = Some(Job::Sync);
+        // Completing the subset shelve merges into the existing shelf row.
+        app.busy = Some(Job::Shelve);
+        app.queued.clear();
+        app.shelves.insert(7, shelf(7, &["//depot/b.txt"]));
+        app.shelve_subset = true;
         app.shelf_stage = ShelfStage::Shelving;
         app.finish_shelve(false);
 
         assert!(app.shelve.is_none());
-        assert_eq!(
-            app.shelves.get(&7).unwrap().files,
-            strings(&["//depot/a.txt", "//depot/b.txt"])
-        );
+        let files: BTreeSet<String> = app
+            .shelves
+            .get(&7)
+            .unwrap()
+            .files
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(files, path_set(&["//depot/a.txt", "//depot/b.txt"]));
         assert_eq!(app.status, "Shelved files in change 7");
 
         // A shelf-only changelist still gets a row without open files.
@@ -82029,14 +82307,12 @@ mod shelf_workflow_tests {
             unshelve_apply_error(false, &all, &all),
             Some("The shelf is no longer loaded; refresh Pending and retry.")
         );
-        assert!(unshelve_apply_error(true, &subset, &all)
-            .unwrap()
-            .contains("every file"));
+        assert_eq!(unshelve_apply_error(true, &subset, &all), None);
 
         let (mut app, _settings) = test_app("shelf-unshelve");
         app.shelves
             .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
-        app.busy = Some(Job::Sync);
+        app.server = "localhost:1666".to_string();
         app.open_unshelve_dialog(Some(7));
 
         let dialog = app.unshelve.as_ref().expect("unshelve dialog is open");
@@ -82045,17 +82321,18 @@ mod shelf_workflow_tests {
         assert_eq!(dialog.included, all);
         assert!(!dialog.delete_after);
 
-        // Per-file subsets are rejected before anything is sent.
-        app.unshelve.as_mut().unwrap().included = subset;
+        // A per-file subset is sent as a real operand and leaves the shelf as
+        // it was; no error is raised for a partial restore.
+        app.unshelve.as_mut().unwrap().included = subset.clone();
         app.apply_unshelve();
-        assert!(app
-            .unshelve
-            .as_ref()
-            .unwrap()
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("every file"));
+        let command = app
+            .activity
+            .back()
+            .expect("the subset unshelve started")
+            .command
+            .clone();
+        assert_eq!(command, "fcc user-unshelve -s 7 -c 0 //depot/a.txt");
+        assert!(app.unshelve.as_ref().unwrap().error.is_none());
         assert_eq!(
             app.shelves.get(&7).unwrap().files,
             strings(&["//depot/a.txt", "//depot/b.txt"])
@@ -82304,6 +82581,71 @@ mod shelf_workflow_tests {
     fn shelf_query_no_longer_pins_the_listing_to_one_user_or_client() {
         let (app, _settings) = test_app("shelf-global-query");
         assert_eq!(app.shelf_change_args(), vec!["-s".to_string(), "shelved".to_string()]);
+    }
+
+    #[test]
+    fn stream_spec_shelve_is_confirmed_and_sends_one_named_spec() {
+        let (mut app, _settings) = test_app("shelf-stream-spec");
+        app.server = "localhost:1666".to_string();
+        app.pending_changes = vec![ChangeEntry {
+            number: 7,
+            date: String::new(),
+            user: "alice".to_string(),
+            client: "ws".to_string(),
+            description: "work".to_string(),
+        }];
+        let stream = "//streams/dev".to_string();
+
+        app.open_shelve_stream_spec_dialog(stream.clone());
+        let confirm = app
+            .shelf_stream_spec_confirm
+            .as_ref()
+            .expect("the confirmation dialog is open");
+        assert_eq!(confirm.stream, stream);
+        assert_eq!(confirm.change, 7);
+        assert!(app.busy.is_none(), "opening the dialog sends no command");
+
+        app.queued.clear();
+        assert!(app.start_shelve_stream_spec(&stream, 7));
+        let command = app
+            .activity
+            .back()
+            .expect("the spec shelve started")
+            .command
+            .clone();
+        assert_eq!(command, "fcc user-shelve -c 7 -S //streams/dev");
+    }
+
+    #[test]
+    fn stream_spec_shelve_only_reports_a_server_success_record() {
+        let (mut app, _settings) = test_app("shelf-stream-spec-ack");
+        app.pending_changes = vec![ChangeEntry {
+            number: 7,
+            date: String::new(),
+            user: "alice".to_string(),
+            client: "ws".to_string(),
+            description: "work".to_string(),
+        }];
+        app.open_shelve_stream_spec_dialog("//streams/dev".to_string());
+
+        app.busy = Some(Job::ShelveStreamSpec);
+        app.shelf_stage = ShelfStage::ShelvingSpec;
+        app.shelf_spec_ack = vec!["Stream 'dev' doesn't exist.".to_string()];
+        app.finish_shelve_stream_spec(false);
+        let confirm = app
+            .shelf_stream_spec_confirm
+            .as_ref()
+            .expect("a refusal keeps the dialog open");
+        assert!(confirm.error.as_deref().unwrap().contains("doesn't exist"));
+        assert!(!app.status.contains("shelved"), "no success was reported");
+
+        app.busy = Some(Job::ShelveStreamSpec);
+        app.shelf_stage = ShelfStage::ShelvingSpec;
+        app.shelf_spec_ack = vec!["1 stream spec(s) shelved on change 7.".to_string()];
+        app.finish_shelve_stream_spec(false);
+        assert!(app.shelf_stream_spec_confirm.is_none());
+        assert_eq!(app.status, "Stream //streams/dev shelved on change 7");
+        assert!(matches!(app.shelf_stage, ShelfStage::Idle));
     }
 }
 

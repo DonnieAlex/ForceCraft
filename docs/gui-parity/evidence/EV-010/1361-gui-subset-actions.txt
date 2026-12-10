@@ -1,0 +1,28 @@
+GUI tests: shelve and unshelve a selected subset
+Recorded: 2026-12-10
+Branch: issue/588-shelf-subsets
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-gui
+  test result: ok. 451 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+
+shelve_rule_accepts_a_subset_and_an_overwrite_choice
+- An included subset is now valid. An empty selection and a missing
+  whole-shelf overwrite choice are still refused with explicit reasons.
+
+shelve_records_the_reported_files_as_a_shelf_row
+- Selecting one of two open files produced the Activity command
+  `fcc user-shelve -c 7 //depot/a.txt`.
+- Completing that command merged the file into the existing shelf row rather
+  than clearing the other file.
+
+unshelve_rule_and_failure_keep_the_shelf_contents
+- Selecting one of two shelf files produced
+  `fcc user-unshelve -s 7 -c 0 //depot/a.txt`.
+- No subset error is raised, and the shelf row is unchanged after success or
+  failure.
+
+The dialogs now show the included/total counts and describe the subset
+behavior. The whole-changelist replacement path, revert-after-shelve,
+delete-after-unshelve and global-promotion confirmation tests remain in the
+suite and pass unchanged.

@@ -1064,6 +1064,11 @@ fn ensure_history_for_write(state: &mut State, root: &str, depot: &str) -> bool 
     true
 }
 
+/// Upper bounds for the stream specifications kept on one shelf. The records
+/// live inside the changelist, so a shelf cannot grow without limit.
+const MAX_SHELF_SPECS: usize = 8;
+const MAX_SHELF_SPEC_BYTES: usize = 64 * 1024;
+
 /// A submitted changelist (what `changes`/`describe` report).
 #[derive(Clone, Serialize, Deserialize)]
 struct ChangeRecord {
@@ -1077,12 +1082,42 @@ struct ChangeRecord {
     status: String, // "pending" | "shelved" | "submitted" (empty = submitted)
     #[serde(default)]
     shelved: Vec<ShelvedFile>,
+    /// Stream specifications stored on the same shelf. Older records have none.
+    #[serde(default)]
+    shelf_specs: Vec<ShelvedSpec>,
     /// ForceCraft extension: a global shelf is visible to other users who may
     /// read every shelved file. Older records deserialize as private shelves.
     #[serde(default)]
     global: bool,
     #[serde(default)]
     unsubmitted: bool,
+}
+
+/// A stream specification stored on a changelist's shelf. The text is the
+/// rendered spec, and the digest lets a reader tell two stored versions apart.
+#[derive(Clone, Serialize, Deserialize)]
+struct ShelvedSpec {
+    name: String,
+    text: String,
+    digest: String,
+}
+
+/// Interpret a submitted stream specification. The field names and order stay
+/// compatible; the sentences around them are ForceCraft's own.
+fn stream_record_from_spec(spec: &str, user: &str, client: &str) -> StreamRecord {
+    StreamRecord {
+        name: spec_field(spec, "Stream").unwrap_or_default(),
+        owner: spec_field(spec, "Owner").unwrap_or_else(|| user.to_string()),
+        time: unix_now(),
+        description: spec_field(spec, "Description").unwrap_or_default(),
+        kind: spec_field(spec, "Type").unwrap_or_else(|| "development".to_string()),
+        parent: spec_field(spec, "Parent").unwrap_or_else(|| "none".to_string()),
+        parent_view: spec_field(spec, "ParentView").unwrap_or_else(|| "inherit".to_string()),
+        options: spec_field(spec, "Options").unwrap_or_default(),
+        paths: spec_field(spec, "Paths").unwrap_or_default(),
+        change: 0,
+        client: client.to_string(),
+    }
 }
 
 /// A file version stored in a pending changelist's shelf.
@@ -3398,6 +3433,8 @@ struct ShelveState {
     current: Option<String>,
     spools: HashMap<String, Spool>,
     submitted: usize,
+    /// File operands were given: replace only those entries on the shelf.
+    subset: bool,
 }
 
 /// A finalized content body: bytes (only when small), blob id, size and p4 MD5.
@@ -10260,6 +10297,7 @@ fn commit_forwarded_content(
                     files: vec![write.depot.clone()],
                     status: "submitted".to_string(),
                     shelved: Vec::new(),
+                    shelf_specs: Vec::new(),
                     global: false,
                     unsubmitted: false,
                 },
@@ -12646,6 +12684,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     status: "submitted".to_string(),
                                     shelved: Vec::new(),
                                     unsubmitted: false,
+                                    shelf_specs: Vec::new(),
                                     global: false,
                                 },
                             );
@@ -16148,6 +16187,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let promote = args
                     .iter()
                     .any(|a| *a == b"-g".as_slice() || *a == b"--global".as_slice());
+                let mut spec_names = flag_values(&args, "-S");
+                spec_names.extend(flag_values(&args, "--stream"));
+                let operands = command_operands(&args, &["-c", "-S", "--stream"]);
                 let Some(n) = change else {
                     send_message_line(&mut stream, "805379471", "Usage: %'shelve [ -a option -p ] [ -i [ -f | -r ] | [ -a option -p ] -r -c changelist | -c changelist [ -d ] [ -f ] [ -As | [ -Af ] [ file ... ] ] ] [ -As | [ -Af ] [ files ] ]'%", &[])?;
                     send_release(&mut stream)?;
@@ -16187,7 +16229,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     }
                     let outcome = match st.changes.get_mut(&n) {
-                        Some(rec) if rec.shelved.is_empty() => 1,
+                        Some(rec) if rec.shelved.is_empty() && rec.shelf_specs.is_empty() => 1,
                         Some(rec) if rec.global => 2,
                         Some(rec) => {
                             rec.global = true;
@@ -16230,8 +16272,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     let mut st = state.write_ok();
                     let removed = if let Some(rec) = st.changes.get_mut(&n) {
-                        let had = !rec.shelved.is_empty();
+                        let had = !rec.shelved.is_empty() || !rec.shelf_specs.is_empty();
                         rec.shelved.clear();
+                        rec.shelf_specs.clear();
                         // A deleted shelf is gone; a later private shelf on the
                         // same changelist must not inherit global visibility.
                         rec.global = false;
@@ -16261,6 +16304,124 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                if !spec_names.is_empty() {
+                    if delete || promote || !operands.is_empty() {
+                        send_message_line(
+                            &mut stream,
+                            "285220261",
+                            "Use -S alone with -c to shelve stream specs; file operands, -d and -g apply to file shelves only.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let check = {
+                        let st = state.read_ok();
+                        let change_ok = st.changes.get(&n).map_or(false, |rec| {
+                            (rec.user == user || is_super_user(&st, &user))
+                                && (rec.status.is_empty()
+                                    || rec.status == "pending"
+                                    || rec.status == "shelved")
+                        });
+                        if !change_ok {
+                            None
+                        } else {
+                            let write_ok = spec_names.iter().all(|name| {
+                                stored_get(&st.streams, name)
+                                    .map_or(false, |record| may_write_stream(&st, &user, record))
+                            });
+                            let entries = spec_names
+                                .iter()
+                                .map(|name| shelved_spec_from_stream(&st, name))
+                                .collect::<Result<Vec<_>, String>>();
+                            Some((write_ok, entries))
+                        }
+                    };
+                    if check.is_none() {
+                        send_message_line(
+                            &mut stream,
+                            "805379467",
+                            "Change %change% does not exist or is not owned by %user%.",
+                            &[("change", &n.to_string()), ("user", &user)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let (write_ok, entries) = check.unwrap();
+                    if !write_ok {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let entries = match entries {
+                        Ok(entries) => entries,
+                        Err(reason) => {
+                            send_message_line(
+                                &mut stream,
+                                "285220262",
+                                "Stream spec not shelved: %reason%",
+                                &[("reason", &reason)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                    };
+                    let mut st = state.write_ok();
+                    let Some(rec) = st.changes.get_mut(&n) else {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "805379467",
+                            "Change %change% does not exist or is not owned by %user%.",
+                            &[("change", &n.to_string()), ("user", &user)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    };
+                    let replaced = rec
+                        .shelf_specs
+                        .iter()
+                        .filter(|stored| {
+                            spec_names
+                                .iter()
+                                .any(|name| shelf_spec_matches(name, &stored.name))
+                        })
+                        .count();
+                    if rec.shelf_specs.len() - replaced + entries.len() > MAX_SHELF_SPECS {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "285220263",
+                            "A shelf keeps at most %limit% stream specs.",
+                            &[("limit", &MAX_SHELF_SPECS.to_string())],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    for entry in entries {
+                        if let Some(stored) = rec
+                            .shelf_specs
+                            .iter_mut()
+                            .find(|stored| shelf_spec_matches(&entry.name, &stored.name))
+                        {
+                            *stored = entry;
+                        } else {
+                            rec.shelf_specs.push(entry);
+                        }
+                    }
+                    rec.status = "shelved".to_string();
+                    let count = rec.shelf_specs.len();
+                    drop(st);
+                    send_message_line(
+                        &mut stream,
+                        "285220260",
+                        "%count% stream spec(s) shelved on change %change%.",
+                        &[("count", &count.to_string()), ("change", &n.to_string())],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let subset = !operands.is_empty();
                 let (opened, change_ok) = {
                     let st = state.write_ok();
                     let opened: Vec<OpenedFile> = st
@@ -16283,6 +16444,26 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         "805379467",
                         "Change %change% does not exist or is not owned by %user%.",
                         &[("change", &n.to_string()), ("user", &user)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let opened: Vec<OpenedFile> = opened
+                    .into_iter()
+                    .filter(|of| {
+                        !subset
+                            || operands.iter().any(|pattern| {
+                                depot_matches(pattern, &of.depot_file)
+                                    || basename_eq(pattern, &of.depot_file)
+                            })
+                    })
+                    .collect();
+                if subset && opened.is_empty() {
+                    send_message_line(
+                        &mut stream,
+                        "285220264",
+                        "No open file in change %change% matches the selected paths.",
+                        &[("change", &n.to_string())],
                     )?;
                     send_release(&mut stream)?;
                     continue;
@@ -16331,11 +16512,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     current: None,
                     spools: HashMap::new(),
                     submitted: 0,
+                    subset,
                 });
             }
 
             "user-unshelve" => {
                 let args = msg.args();
+                let mut spec_names = flag_values(&args, "-S");
+                spec_names.extend(flag_values(&args, "--stream"));
+                let operands = command_operands(&args, &["-s", "-c", "-S", "--stream"]);
                 let target_change = flag_value(&args, "-c")
                     .and_then(|v| v.parse::<u32>().ok())
                     .unwrap_or(0);
@@ -16347,6 +16532,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 };
+                if !spec_names.is_empty() && !operands.is_empty() {
+                    send_message_line(
+                        &mut stream,
+                        "285220265",
+                        "Use -S alone with -s to restore stream specs; file operands select file shelves only.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 // `-c` selects the changelist that receives the opened files.
                 // Refuse another user's private change before adding opens to
                 // it; a global shelf follows the normal read-visibility rule.
@@ -16384,9 +16579,122 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                if !spec_names.is_empty() {
+                    let allowed = {
+                        let st = state.read_ok();
+                        is_super_user(&st, &user) || has_level_somewhere(&st, &user, 3)
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let Some(rec) = rec else {
+                        send_message_line(
+                            &mut stream,
+                            "822286363",
+                            "%change% is already committed.",
+                            &[("change", &format!("Change {}", n))],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    };
+                    let mut restore: Vec<StreamRecord> = Vec::new();
+                    for name in &spec_names {
+                        let Some(stored) = rec
+                            .shelf_specs
+                            .iter()
+                            .find(|spec| shelf_spec_matches(name, &spec.name))
+                        else {
+                            send_message_line(
+                                &mut stream,
+                                "285220266",
+                                "Change %change% has no shelved stream spec named '%name%'.",
+                                &[("change", &n.to_string()), ("name", name)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        };
+                        restore.push(stream_record_from_spec(&stored.text, &user, &client));
+                    }
+                    let invalid = {
+                        let st = state.read_ok();
+                        restore
+                            .iter()
+                            .find_map(|record| validate_stream_record(&st, record).err())
+                    };
+                    if let Some(reason) = invalid {
+                        send_message_line(
+                            &mut stream,
+                            "805379470",
+                            "Stream not saved: %reason%",
+                            &[("reason", &reason)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let mut restored_names = Vec::new();
+                    {
+                        let mut st = state.write_ok();
+                        for record in restore {
+                            restored_names.push(record.name.clone());
+                            st.streams.insert(record.name.clone(), record);
+                        }
+                        let change = st.next_change;
+                        st.next_change += 1;
+                        st.changes.insert(
+                            change,
+                            ChangeRecord {
+                                number: change,
+                                user: user.clone(),
+                                client: client.clone(),
+                                time: unix_now(),
+                                description: format!(
+                                    "Stream {} restored from change {}.",
+                                    restored_names.join(", "),
+                                    n
+                                ),
+                                files: Vec::new(),
+                                status: "submitted".to_string(),
+                                shelved: Vec::new(),
+                                shelf_specs: Vec::new(),
+                                unsubmitted: false,
+                                global: false,
+                            },
+                        );
+                    }
+                    send_message_line(
+                        &mut stream,
+                        "285220267",
+                        "Stream spec(s) restored from change %change%.",
+                        &[("change", &n.to_string())],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 match rec {
                     Some(rec) if !rec.shelved.is_empty() => {
-                        let files = rec.shelved.clone();
+                        let files: Vec<ShelvedFile> = rec
+                            .shelved
+                            .into_iter()
+                            .filter(|file| {
+                                operands.is_empty()
+                                    || operands.iter().any(|pattern| {
+                                        depot_matches(pattern, &file.depot_file)
+                                            || basename_eq(pattern, &file.depot_file)
+                                    })
+                            })
+                            .collect();
+                        if files.is_empty() {
+                            send_message_line(
+                                &mut stream,
+                                "285220268",
+                                "No shelved file in change %change% matches the selected paths.",
+                                &[("change", &n.to_string())],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
                         unshelve_pending = files.len();
                         for f in &files {
                             // Unshelve writes back through the workspace view, not a
@@ -18547,6 +18855,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 status: "submitted".to_string(),
                                 shelved: Vec::new(),
                                 unsubmitted: false,
+                                shelf_specs: Vec::new(),
                                 global: false,
                             },
                         );
@@ -18729,8 +19038,31 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     )?;
                     files.push(sf.depot_file.clone());
                 }
+                let mut copied_specs: Vec<ShelvedSpec> = src
+                    .shelf_specs
+                    .iter()
+                    .filter(|spec| {
+                        patterns.is_empty()
+                            || patterns
+                                .iter()
+                                .any(|pattern| shelf_spec_matches(pattern, &spec.name))
+                    })
+                    .cloned()
+                    .collect();
                 if let Some(rec) = st.changes.get_mut(&target) {
+                    if rec.shelf_specs.len() + copied_specs.len() > MAX_SHELF_SPECS {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "285220263",
+                            "A shelf keeps at most %limit% stream specs.",
+                            &[("limit", &MAX_SHELF_SPECS.to_string())],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     rec.shelved.append(&mut copied);
+                    rec.shelf_specs.append(&mut copied_specs);
                     rec.status = "shelved".to_string();
                     rec.unsubmitted = false;
                 } else {
@@ -18745,6 +19077,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             files,
                             status: "shelved".to_string(),
                             shelved: copied,
+                            shelf_specs: copied_specs,
                             unsubmitted: false,
                             global: false,
                         },
@@ -22335,6 +22668,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     status: "submitted".to_string(),
                                     shelved: Vec::new(),
                                     unsubmitted: false,
+                                    shelf_specs: Vec::new(),
                                     global: false,
                                 },
                             );
@@ -22452,27 +22786,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
-                    let name = spec_field(&spec, "Stream").unwrap_or_default();
-                    let owner = spec_field(&spec, "Owner").unwrap_or_else(|| user.clone());
-                    let desc = spec_field(&spec, "Description").unwrap_or_default();
-                    let kind = spec_field(&spec, "Type").unwrap_or_else(|| "development".to_string());
-                    let parent = spec_field(&spec, "Parent").unwrap_or_else(|| "none".to_string());
-                    let parent_view = spec_field(&spec, "ParentView").unwrap_or_else(|| "inherit".to_string());
-                    let options = spec_field(&spec, "Options").unwrap_or_default();
-                    let paths = spec_field(&spec, "Paths").unwrap_or_default();
-                    let record = StreamRecord {
-                        name: name.clone(),
-                        owner,
-                        time: unix_now(),
-                        description: desc,
-                        kind,
-                        parent,
-                        parent_view,
-                        options,
-                        paths,
-                        change: 0,
-                        client: client.clone(),
-                    };
+                    let record = stream_record_from_spec(&spec, &user, &client);
+                    let name = record.name.clone();
                     if let Err(reason) = {
                         let st = state.read_ok();
                         validate_stream_record(&st, &record)
@@ -22502,6 +22817,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 status: "submitted".to_string(),
                                 shelved: Vec::new(),
                                 unsubmitted: false,
+                                shelf_specs: Vec::new(),
                                 global: false,
                             },
                         );
@@ -23244,6 +23560,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     status: "pending".to_string(),
                                     shelved: Vec::new(),
                                     unsubmitted: false,
+                                    shelf_specs: Vec::new(),
                                     global: false,
                                 },
                             );
@@ -23337,6 +23654,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 status: "pending".to_string(),
                                 shelved: Vec::new(),
                                 unsubmitted: false,
+                                shelf_specs: Vec::new(),
                                 global: false,
                             },
                         );
@@ -23682,9 +24000,20 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         {
                             let mut st = state.write_ok();
                             if let Some(rec) = st.changes.get_mut(&s.change) {
-                                rec.shelved = shelved;
+                                if s.subset {
+                                    // Only the named paths change. Other shelved
+                                    // files and stream specs stay untouched.
+                                    let selected: Vec<String> =
+                                        s.files.iter().map(|(depot, _)| depot.clone()).collect();
+                                    rec.shelved.retain(|old| !selected.contains(&old.depot_file));
+                                    rec.shelved.extend(shelved);
+                                    rec.files.retain(|file| !selected.contains(file));
+                                    rec.files.extend(selected);
+                                } else {
+                                    rec.shelved = shelved;
+                                    rec.files = s.files.iter().map(|(d, _)| d.clone()).collect();
+                                }
                                 rec.status = "shelved".to_string();
-                                rec.files = s.files.iter().map(|(d, _)| d.clone()).collect();
                             }
                         }
                         // Shelved content is durable before the client is told
@@ -24066,6 +24395,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 status: "submitted".to_string(),
                                 shelved: Vec::new(),
                                 unsubmitted: false,
+                                shelf_specs: Vec::new(),
                                 global: false,
                             },
                         );
@@ -24447,6 +24777,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 status: "pending".to_string(),
                                 shelved: Vec::new(),
                                 unsubmitted: false,
+                                shelf_specs: Vec::new(),
                                 global: false,
                             },
                         );
@@ -26530,6 +26861,77 @@ fn flag_value(args: &[&[u8]], flag: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+/// Every value following a repeatable flag, in command order.
+fn flag_values(args: &[&[u8]], flag: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag.as_bytes() {
+            if let Some(value) = args.get(i + 1) {
+                values.push(String::from_utf8_lossy(value).into_owned());
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    values
+}
+
+/// Positional operands, with the values of the named flags skipped.
+fn command_operands(args: &[&[u8]], value_flags: &[&str]) -> Vec<String> {
+    let mut operands = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let text = String::from_utf8_lossy(args[i]).into_owned();
+        if value_flags.iter().any(|flag| text == *flag) {
+            i += 2;
+            continue;
+        }
+        if !text.starts_with('-') {
+            operands.push(text);
+        }
+        i += 1;
+    }
+    operands
+}
+
+/// A stored stream spec matches a name written as a full depot path or a short
+/// stream name under the active case rule.
+fn shelf_spec_matches(pattern: &str, name: &str) -> bool {
+    names_equal(pattern, name) || basename_eq(pattern, name)
+}
+
+/// Who may shelve or restore a stream spec. `stream -i` uses the same write
+/// level, and the stream owner is allowed to park their own spec.
+fn may_write_stream(st: &State, user: &str, record: &StreamRecord) -> bool {
+    record.owner == user || is_super_user(st, user) || has_level_somewhere(st, user, 3)
+}
+
+/// Render the live spec into a bounded shelf record without changing the
+/// active stream.
+fn shelved_spec_from_stream(st: &State, requested: &str) -> Result<ShelvedSpec, String> {
+    let Some(name) = stored_key(&st.streams, requested) else {
+        return Err(format!("Stream '{requested}' doesn't exist."));
+    };
+    let Some(record) = stored_get(&st.streams, &name) else {
+        return Err(format!("Stream '{requested}' doesn't exist."));
+    };
+    let text = stream_spec_text(record);
+    if text.len() > MAX_SHELF_SPEC_BYTES {
+        return Err(format!(
+            "Stream '{}' is too large to shelve; the limit is {} bytes.",
+            name, MAX_SHELF_SPEC_BYTES
+        ));
+    }
+    let digest = md5_hex(text.as_bytes());
+    Ok(ShelvedSpec {
+        name: record.name.clone(),
+        text,
+        digest,
+    })
 }
 
 /// First option in an administrative command line that the documented options
@@ -32011,17 +32413,22 @@ fn has_read_access(st: &State, user: &str, path: &str) -> bool {
 /// Private shelves stay owner-only. A global shelf is additionally visible to
 /// any user who may read every file it contains; a single unreadable file
 /// keeps the whole shelf hidden, so its contents cannot leak through an
-/// unshelve.
+/// unshelve. Shelved stream specs require stream write access instead, because
+/// restoring them changes a spec.
 fn shelf_visible_to(st: &State, user: &str, record: &ChangeRecord) -> bool {
     if record.user == user || is_super_user(st, user) {
         return true;
     }
     record.global
-        && !record.shelved.is_empty()
+        && (!record.shelved.is_empty() || !record.shelf_specs.is_empty())
         && record
             .shelved
             .iter()
             .all(|file| has_read_access(st, user, &file.depot_file))
+        && record.shelf_specs.iter().all(|spec| {
+            stored_get(&st.streams, &spec.name).is_some()
+                && has_level_somewhere(st, user, 3)
+        })
 }
 
 /// Validate a TypeMap table before it replaces the server policy.
@@ -37824,6 +38231,7 @@ mod quota_tests {
             status: "submitted".to_string(),
             shelved: Vec::new(),
             unsubmitted: false,
+            shelf_specs: Vec::new(),
             global: false,
         }
     }
@@ -39869,6 +40277,7 @@ mod cert_map_tests {
                     status: "submitted".to_string(),
                     shelved: Vec::new(),
                     unsubmitted: false,
+                    shelf_specs: Vec::new(),
                     global: false,
                 },
             );
@@ -41858,6 +42267,7 @@ mod replication_tests {
             status: "submitted".to_string(),
             shelved: Vec::new(),
             unsubmitted: false,
+            shelf_specs: Vec::new(),
             global: false,
         }
     }
@@ -43030,6 +43440,7 @@ mod large_blob_replication_tests {
                 status: "submitted".to_string(),
                 shelved: Vec::new(),
                 unsubmitted: false,
+                shelf_specs: Vec::new(),
                 global: false,
             },
         );
@@ -43975,6 +44386,7 @@ mod metadata_read_tests {
                 status: String::new(),
                 shelved: Vec::new(),
                 unsubmitted: false,
+                shelf_specs: Vec::new(),
                 global: false,
             },
         );
@@ -44132,6 +44544,7 @@ mod metadata_read_tests {
                 status: String::new(),
                 shelved: Vec::new(),
                 unsubmitted: false,
+                shelf_specs: Vec::new(),
                 global: false,
             },
         );
@@ -45546,6 +45959,7 @@ mod lazy_write_tests {
                 status: "pending".to_string(),
                 shelved: Vec::new(),
                 unsubmitted: false,
+                shelf_specs: Vec::new(),
                 global: false,
             },
         );
@@ -45758,6 +46172,7 @@ mod lazy_write_tests {
                         status: "pending".to_string(),
                         shelved: Vec::new(),
                         unsubmitted: false,
+                        shelf_specs: Vec::new(),
                         global: false,
                     },
                 );
@@ -45822,6 +46237,7 @@ mod lazy_write_tests {
                         content_digest: md5_hex(b"two"),
                     }],
                     unsubmitted: false,
+                    shelf_specs: Vec::new(),
                     global: false,
                 },
             );
@@ -45887,6 +46303,7 @@ mod lazy_write_tests {
                         content_digest: md5_hex(b"shelved"),
                     }],
                     unsubmitted: false,
+                    shelf_specs: Vec::new(),
                     global: false,
                 },
             );
@@ -45966,6 +46383,7 @@ mod lazy_write_tests {
                 content_size: 3,
                 content_digest: md5_hex(b"two"),
             }],
+            shelf_specs: Vec::new(),
             global,
             unsubmitted: false,
         }
@@ -46071,6 +46489,335 @@ mod lazy_write_tests {
         let opened = loaded.opened.get("/ws/a.txt").expect("opened by bob");
         assert_eq!(opened.client, "ws2");
         assert_eq!(opened.depot_file, "//depot/a.txt");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_subset_shelve_replaces_only_the_named_file_and_survives_restart() {
+        let root = scratch("shelf-subset-shelve");
+        let root_s = root.to_string_lossy().into_owned();
+        let a = "//depot/a.txt";
+        let b = "//depot/b.txt";
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.clients.insert(
+                "ws1".to_string(),
+                client_spec("ws1", "alice", "/ws"),
+            );
+            for depot in [a, b] {
+                state.files.insert(
+                    depot.to_string(),
+                    file_with_blob(&root_s, "one", "edit", 7),
+                );
+            }
+            state.opened.insert(
+                "/ws/a.txt".to_string(),
+                OpenedFile {
+                    depot_file: a.to_string(),
+                    action: "edit".to_string(),
+                    local_file: "/ws/a.txt".to_string(),
+                    change: 7,
+                    locked: false,
+                    client: "ws1".to_string(),
+                    file_type: "text".to_string(),
+                },
+            );
+            state.opened.insert(
+                "/ws/b.txt".to_string(),
+                OpenedFile {
+                    depot_file: b.to_string(),
+                    action: "edit".to_string(),
+                    local_file: "/ws/b.txt".to_string(),
+                    change: 7,
+                    locked: false,
+                    client: "ws1".to_string(),
+                    file_type: "text".to_string(),
+                },
+            );
+            let mut rec = shelf_change(&root_s, "alice", false);
+            rec.shelved.push(ShelvedFile {
+                depot_file: b.to_string(),
+                action: "edit".to_string(),
+                content: Vec::new(),
+                content_id: write_blob(&root_s, b"one").unwrap(),
+                content_size: 3,
+                content_digest: md5_hex(b"one"),
+            });
+            rec.files = vec![a.to_string(), b.to_string()];
+            state.changes.insert(7, rec);
+        });
+        let mut shelve = message("user-shelve", "alice", "ws1", "/ws");
+        shelve.put("", "-c").put("", "7").put("", a);
+        let mut open = Message::new();
+        open.put("func", "dm-ShelveOpen")
+            .put("path", "/ws/a.txt")
+            .put("user", "alice")
+            .put("client", "ws1");
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "shelve")
+            .put("data", "two");
+        let mut done = Message::new();
+        done.put("func", "dm-SubmitFile").put("handle", "shelve");
+
+        let frames = decode_all(&run(&root_s, &state, &[shelve, open, write, done]));
+        assert!(frames.iter().any(|frame| {
+            frame.get_str("depotFile") == Some(a)
+                && frame.get_str("action") == Some("edit")
+        }), "only the selected file is opened for transfer");
+        assert!(
+            !frames.iter().any(|frame| frame.get_str("depotFile") == Some(b)),
+            "the unselected file is not transferred"
+        );
+
+        let loaded = metadata::load(&root_s).expect("subset shelf persisted");
+        let change = loaded.changes.get(&7).expect("shelf change");
+        let a_entry = change
+            .shelved
+            .iter()
+            .find(|file| file.depot_file == a)
+            .expect("a was re-shelved");
+        assert_eq!(a_entry.content_digest, md5_hex(b"two"));
+        let b_entry = change
+            .shelved
+            .iter()
+            .find(|file| file.depot_file == b)
+            .expect("b was kept");
+        assert_eq!(b_entry.content_digest, md5_hex(b"one"));
+        assert_eq!(change.shelved.len(), 2, "no other shelf row changed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_subset_unshelve_restores_only_the_named_file_and_keeps_the_shelf() {
+        let root = scratch("shelf-subset-unshelve");
+        let root_s = root.to_string_lossy().into_owned();
+        let a = "//depot/a.txt";
+        let b = "//depot/b.txt";
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.clients.insert(
+                "ws1".to_string(),
+                client_spec("ws1", "alice", "/ws"),
+            );
+            for depot in [a, b] {
+                state.files.insert(
+                    depot.to_string(),
+                    file_with_blob(&root_s, "one", "edit", 7),
+                );
+            }
+            let mut rec = shelf_change(&root_s, "alice", false);
+            rec.shelved.push(ShelvedFile {
+                depot_file: b.to_string(),
+                action: "edit".to_string(),
+                content: Vec::new(),
+                content_id: write_blob(&root_s, b"one").unwrap(),
+                content_size: 3,
+                content_digest: md5_hex(b"one"),
+            });
+            rec.files = vec![a.to_string(), b.to_string()];
+            state.changes.insert(7, rec);
+        });
+        let mut unshelve = message("user-unshelve", "alice", "ws1", "/ws");
+        unshelve.put("", "-s").put("", "7").put("", a);
+
+        let frames = decode_all(&run(&root_s, &state, &[unshelve]));
+        let opened = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-OpenFile"))
+            .filter_map(|frame| frame.get_str("path"))
+            .collect::<Vec<_>>();
+        assert_eq!(opened, vec!["/ws/a.txt"], "only a is restored");
+
+        let loaded = metadata::load(&root_s).expect("state persisted");
+        assert!(loaded.opened.contains_key("/ws/a.txt"));
+        assert!(!loaded.opened.contains_key("/ws/b.txt"));
+        let change = loaded.changes.get(&7).expect("shelf is still there");
+        assert_eq!(change.shelved.len(), 2, "the rest of the shelf is untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stream_spec_shelving_is_bounded_persisted_and_owner_checked() {
+        let root = scratch("shelf-stream-spec");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.protects = "read user bob * //...\n".to_string();
+            state.streams.insert(
+                "//streams/dev".to_string(),
+                StreamRecord {
+                    name: "//streams/dev".to_string(),
+                    owner: "alice".to_string(),
+                    time: 1,
+                    description: "dev spec".to_string(),
+                    kind: "development".to_string(),
+                    parent: "//streams/main".to_string(),
+                    parent_view: "inherit".to_string(),
+                    options: "allsubmit unlocked".to_string(),
+                    paths: "share ...".to_string(),
+                    change: 0,
+                    client: "ws1".to_string(),
+                },
+            );
+            state.changes.insert(7, shelf_change(&root_s, "alice", false));
+            let mut bob_change = shelf_change(&root_s, "bob", false);
+            bob_change.number = 8;
+            state.changes.insert(8, bob_change);
+        });
+        let mut shelve = message("user-shelve", "alice", "ws1", "/ws");
+        shelve
+            .put("", "-c")
+            .put("", "7")
+            .put("", "-S")
+            .put("", "//streams/dev");
+        let frames = decode_all(&run(&root_s, &state, &[shelve]));
+        assert!(frames.iter().any(|frame| {
+            frame.get_str("fmt0") == Some("%count% stream spec(s) shelved on change %change%.")
+                && frame.get_str("count") == Some("1")
+                && frame.get_str("change") == Some("7")
+        }), "the server confirms the stored spec");
+
+        let loaded = metadata::load(&root_s).expect("stream shelf persisted");
+        let spec = loaded.changes.get(&7).unwrap().shelf_specs.first().unwrap();
+        assert_eq!(spec.name, "//streams/dev");
+        assert!(spec.text.contains("Stream:\t//streams/dev"));
+        assert_eq!(spec.digest, md5_hex(spec.text.as_bytes()));
+        assert_eq!(loaded.changes.get(&7).unwrap().shelved.len(), 1, "files kept");
+
+        // A user who cannot write the stream is refused and the shelf is not
+        // changed by the failed request.
+        let mut denied = message("user-shelve", "bob", "ws2", "/ws");
+        denied
+            .put("", "-c")
+            .put("", "8")
+            .put("", "-S")
+            .put("", "//streams/dev");
+        let frames = decode_all(&run(&root_s, &state, &[denied]));
+        assert!(frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .is_some_and(|text| text.contains("don't have permission"))
+        }));
+        let loaded = metadata::load(&root_s).expect("state persisted");
+        assert_eq!(loaded.changes.get(&7).unwrap().shelf_specs.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reshelve_refuses_to_exceed_the_stream_spec_bound() {
+        let root = scratch("reshelve-spec-bound");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            let mut source = shelf_change(&root_s, "alice", false);
+            source.shelved.clear();
+            source.files.clear();
+            for index in 0..MAX_SHELF_SPECS {
+                let name = format!("//streams/s{index}");
+                let text = format!("Stream:\t{name}\n");
+                source.shelf_specs.push(ShelvedSpec {
+                    name,
+                    digest: md5_hex(text.as_bytes()),
+                    text,
+                });
+            }
+            state.changes.insert(7, source);
+            let mut target = shelf_change(&root_s, "alice", false);
+            target.number = 8;
+            target.shelved.clear();
+            target.shelf_specs.push(ShelvedSpec {
+                name: "//streams/existing".to_string(),
+                text: "Stream:\t//streams/existing\n".to_string(),
+                digest: md5_hex(b"Stream:\t//streams/existing\n"),
+            });
+            state.changes.insert(8, target);
+        });
+        assert_eq!(state.read_ok().changes.get(&7).unwrap().shelf_specs.len(), MAX_SHELF_SPECS);
+        let mut reshelve = message("user-reshelve", "alice", "ws1", "/ws");
+        reshelve.put("", "-s").put("", "7").put("", "-c").put("", "8");
+        let frames = decode_all(&run(&root_s, &state, &[reshelve]));
+        assert!(frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .is_some_and(|text| text.contains("at most %limit% stream specs"))
+        }), "an over-bound copy is refused");
+        let loaded = metadata::load(&root_s).expect("state persisted");
+        assert_eq!(loaded.changes.get(&8).unwrap().shelf_specs.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_shelved_stream_spec_restores_only_with_write_access() {
+        let root = scratch("shelf-stream-restore");
+        let root_s = root.to_string_lossy().into_owned();
+        let spec_text = "# A ForceCraft Stream Specification.\n\nStream:\t//streams/dev\n\nOwner:\talice\n\nType:\tdevelopment\n\nParent:\t//streams/main\n\nPaths:\n\tshare ...\n";
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            state.bootstrap_super = Some("root".to_string());
+            state.depots.insert(
+                "streams".to_string(),
+                DepotRecord {
+                    name: "streams".to_string(),
+                    time: 1,
+                    description: String::new(),
+                    kind: "stream".to_string(),
+                    map: "streams/...".to_string(),
+                    stream_depth: String::new(),
+                },
+            );
+            state.streams.insert(
+                "//streams/main".to_string(),
+                StreamRecord {
+                    name: "//streams/main".to_string(),
+                    owner: "alice".to_string(),
+                    kind: "mainline".to_string(),
+                    ..StreamRecord::default()
+                },
+            );
+            let mut rec = shelf_change(&root_s, "alice", false);
+            rec.shelved.clear();
+            rec.files.clear();
+            rec.shelf_specs.push(ShelvedSpec {
+                name: "//streams/dev".to_string(),
+                text: spec_text.to_string(),
+                digest: md5_hex(spec_text.as_bytes()),
+            });
+            state.changes.insert(7, rec);
+        });
+        let mut restore = message("user-unshelve", "root", "ws1", "/ws");
+        restore
+            .put("", "-s")
+            .put("", "7")
+            .put("", "-S")
+            .put("", "//streams/dev");
+        let frames = decode_all(&run(&root_s, &state, &[restore]));
+        assert!(frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .is_some_and(|text| text.contains("Stream spec(s) restored"))
+        }));
+        let loaded = metadata::load(&root_s).expect("restored spec persisted");
+        let stream = loaded.streams.get("//streams/dev").expect("spec restored");
+        assert_eq!(stream.owner, "alice");
+        assert_eq!(stream.paths, "share ...");
+        let change = loaded.changes.get(&7).unwrap();
+        assert_eq!(change.shelf_specs.len(), 1, "the shelf remains");
+
+        // A user without stream write access cannot restore it.
+        let mut denied = message("user-unshelve", "bob", "ws2", "/ws");
+        denied
+            .put("", "-s")
+            .put("", "7")
+            .put("", "-S")
+            .put("", "//streams/dev");
+        let frames = decode_all(&run(&root_s, &state, &[denied]));
+        assert!(frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .is_some_and(|text| text.contains("don't have permission"))
+        }));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -46234,6 +46981,7 @@ mod lazy_write_tests {
                     status: "submitted".to_string(),
                     shelved: Vec::new(),
                     unsubmitted: false,
+                    shelf_specs: Vec::new(),
                     global: false,
                 },
             );
@@ -46554,6 +47302,7 @@ mod lazy_write_tests {
                             content_digest: md5_hex(b"two"),
                         }],
                         unsubmitted: true,
+                        shelf_specs: Vec::new(),
                         global: false,
                     },
                 );
@@ -46602,6 +47351,7 @@ mod lazy_write_tests {
                         status: "submitted".to_string(),
                         shelved: Vec::new(),
                         unsubmitted: false,
+                        shelf_specs: Vec::new(),
                         global: false,
                     },
                 );
@@ -47250,6 +48000,7 @@ mod persistence_commit_tests {
                         files: vec![depot.clone()],
                         status: "submitted".to_string(),
                         shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
                         global: false,
                         unsubmitted: false,
                     },
@@ -48212,10 +48963,13 @@ mod download_resume_tests {
     }
 
     fn run_sync(content: &[u8], resume_cap: bool, request: Option<Message>) -> Vec<Message> {
+        // Take the process-wide store lock before the audit lock. Other test
+        // modules hold the store lock while they call request helpers, so the
+        // reverse order would deadlock under parallel execution.
+        let _store = snapshot_mode();
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let _store = snapshot_mode();
         let root = temp_root("sync");
         let root_s = root.to_string_lossy().into_owned();
         // Store the body as a blob and keep the record lazy, matching the
@@ -48276,10 +49030,10 @@ mod download_resume_tests {
         target: Option<&str>,
         request: Option<Message>,
     ) -> Vec<Message> {
+        let _store = snapshot_mode();
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let _store = snapshot_mode();
         let root = temp_root("print");
         let root_s = root.to_string_lossy().into_owned();
         let mut body_content = content.to_vec();
@@ -48422,10 +49176,10 @@ mod download_resume_tests {
         opened: bool,
         lazy_history: bool,
     ) -> (Vec<Message>, Arc<RwLock<State>>) {
+        let _store = snapshot_mode();
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let _store = snapshot_mode();
         let root = temp_root("sync-rev");
         let root_s = root.to_string_lossy().into_owned();
         let mut revisions = Vec::new();
@@ -50062,6 +50816,7 @@ mod admin_surface_tests {
                     status: "pending".to_string(),
                     shelved: Vec::new(),
                     unsubmitted: false,
+                    shelf_specs: Vec::new(),
                     global: false,
                 },
             );

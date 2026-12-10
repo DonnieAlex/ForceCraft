@@ -1,0 +1,41 @@
+Per-file shelf subsets and stream-spec shelves: supported representation
+Recorded: 2026-12-10
+Branch: issue/588-shelf-subsets
+
+Server representation
+---------------------
+- A changelist keeps its existing `shelved: Vec<ShelvedFile>` rows. No second
+  shelf store was introduced.
+- A new `shelf_specs: Vec<ShelvedSpec>` field on the same change record holds
+  stream specifications. Each row carries the stream name, the rendered spec
+  text, and a digest of that text. Older records deserialize with an empty
+  list, so restart compatibility is unchanged.
+- Bounds: at most 8 shelved specs per changelist and 64 KiB of spec text each.
+  A request that would exceed either bound is refused before anything is
+  written.
+
+Command surface
+---------------
+- `user-shelve -c CHANGE [FILE ...]` treats non-flag operands as a subset of
+  the change's open files. The subset replaces only the named shelf rows;
+  other shelved files and specs stay untouched. With no operands the previous
+  whole-shelf replacement is unchanged.
+- `user-unshelve -s CHANGE [-c CHANGE] [FILE ...]` restores only the named
+  shelved files. Unmatched operands produce an explicit refusal; the shelf
+  itself is not modified by an unshelve.
+- `user-shelve -c CHANGE -S STREAM` (also `--stream`) stores the named stream
+  spec on the change. File operands, `-d` and `-g` are refused with `-S`.
+- `user-unshelve -s CHANGE -S STREAM` restores a stored spec. Restoring writes
+  a stream spec, so it requires stream write access; the stored record is
+  validated exactly as an ordinary stream save is validated.
+- `user-reshelve` copies shelved specs along with shelved files, filtered by
+  the same operands.
+- Owner/super checks for shelve, delete and global promotion are preserved.
+  A global shelf with specs is visible only to users who can write every
+  stored spec; a private shelf stays owner-only.
+
+Explicitly unchanged
+--------------------
+- Shelf-revision conflict preview, skip-unchanged shelving and
+  revert-before-unshelve remain unsupported. They keep their existing honest
+  messages instead of being reported as successful operations.
