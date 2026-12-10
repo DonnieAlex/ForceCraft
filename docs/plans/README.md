@@ -64,7 +64,15 @@ changes product behaviour unless a verified defect is found.
 - **#597 (P2, batch 12)** — CLI defaults, help, error text and startup banners.
 - **#598 (P3, batch 13)** — capture and documentation parity set.
 
-No work in these batches has started; each is a separate epic issue with its own acceptance criteria.
+Each item is a separate epic issue with its own acceptance criteria. Batch 10
+(#595) is implemented in this tree and recorded in EV-010 1387-1396: broker
+identity and handler enforcement with bounded timeouts and negative tests,
+proxy gzip cache-on-submit and size-based eviction metrics, the documented
+flag matrix, and a TLS 1.2 scope decision under
+[`../decisions/0012-tls13-scope.md`](../decisions/0012-tls13-scope.md). Direct
+listeners keep TLS 1.2; TLS 1.3-only peers use an external terminator. Credential
+handling stays pass-through. Batches 9 and 11-13 (#594, #596-#598) have not
+started in this tree.
 
 ## Roadmap refresh cadence
 

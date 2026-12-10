@@ -1,0 +1,40 @@
+Evidence 1392 — proxy command-line and environment matrix (issue #595)
+
+Recorded: 2026-12-10
+
+Observed surface
+- The shipped compatibility surface contains `-u`, `-e`, `-xD`, `-l`, `-m` and
+  proxy option-setting literals. Their presence establishes names only; the
+  ForceCraft implementation is the source of the behavior recorded here.
+
+Accepted forms
+- `-u USER` sets the proxy service user and is logged without a ticket.
+- `-e SIZE` and its attached form `-e1M` set the minimum cached file size;
+  `P4PFSIZE` supplies the default.
+- `-xD` with a value sets and prints the proxy server ID; `-xD` without a value
+  prints the stored one. Both return before opening a listener.
+- `-l` with optional `-s` prints transfer and cache state and exits; `-m1`,
+  `-m2` and `-m3` print connection detail levels and exit. Attached `-m2` is
+  accepted.
+- `-p`, `-t`, `-r`, `-R`, `-L`, `-v`, `-d`, `-f`, `-i`, `-q`, `-c` and `-S`
+  keep their existing meanings. `P4POPTIONS` is applied before the explicit
+  command line, which wins on a repeated option.
+- Bounds are enforced: `-m` accepts 1-3, `proxy.monitor.interval` accepts
+  1-999 seconds, and `lbr.stat.interval` must be at least 1. An unknown option
+  is refused with a named error.
+
+Tests
+- `parses_the_documented_admin_and_monitor_flags`,
+  `parses_attached_short_options`, `proxy_options_apply_before_the_command_line`,
+  `monitor_and_stat_intervals_are_bounded_and_default_to_ten`,
+  `rejects_invalid_case_and_monitor_levels`,
+  `parses_monitor_and_cache_tunables`, `parses_cache_purge_threshold_and_explicit_days`
+  and `parses_listen_forms`.
+
+Checks
+- `cargo test -p forcecraft proxy`: 36 passed, 0 failed.
+
+Residual
+- No live reference client was driven through each flag against an external
+  server. The matrix is parse-level plus loopback frame tests; TLS behavior is
+  recorded separately in 1393.

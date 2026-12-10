@@ -3863,3 +3863,31 @@ folder probe compares printed text rather than a content digest and used label
 scopes because a direct cross-depot folder path is refused from this client
 view. MOTD open and dismiss were invoked by acceptance hooks rather than
 pointer clicks; the button paths stay covered by the GUI tests.
+## Broker and proxy trust, cache and flag coverage (issue #595, 2026-12-10)
+
+This lane closes the broker/proxy rows of the shipped-artifact compatibility
+inventory. Broker identity settings, `checkauth` probes and external handlers
+now have bounded deadlines and negative tests; proxy submit caching accepts a
+gzip representation, the bounded cache reports eviction metrics, and the
+documented option matrix has parse tests. Direct listeners keep TLS 1.2 under
+decision 0012, with credentials still relayed pass-through. The ranges
+1377-1386 and 1397 onward belong to other lanes; this lane uses 1387-1396 and
+did not renumber an earlier record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1387-broker-trust-model.txt`](1387-broker-trust-model.txt) | #595 | Identity settings, ticket precedence, certificate authority and the pass-through boundary for client challenges. |
+| [`1388-broker-handler-timeouts.txt`](1388-broker-handler-timeouts.txt) | #595 | Configurable 1-60 second deadline, killed process groups, stalled probe and invalid-output refusals. |
+| [`1389-broker-flag-matrix.txt`](1389-broker-flag-matrix.txt) | #595 | `P4BROKEROPTIONS` precedence, accepted flags and explicit unknown-option refusal. |
+| [`1390-proxy-cache-submit-gzip.txt`](1390-proxy-cache-submit-gzip.txt) | #595 | Gzip representation accepted on submit, mismatches still discarded, opt-in default preserved. |
+| [`1391-proxy-eviction-metrics.txt`](1391-proxy-eviction-metrics.txt) | #595 | Evicted files/bytes and cache errors in the snapshot; additive `-l -s` line only when non-zero. |
+| [`1392-proxy-flag-matrix.txt`](1392-proxy-flag-matrix.txt) | #595 | `-u/-e/-xD/-l/-m` and the other proxy options, bounds, attached forms and `P4POPTIONS` precedence. |
+| [`1393-tls13-scope.txt`](1393-tls13-scope.txt) | #595 | TLS 1.2 direct-listener decision, external terminator route and unchanged credential handling. |
+| [`1394-docs-and-roadmap.txt`](1394-docs-and-roadmap.txt) | #595 | Documentation and roadmap status updates, original prose and the numbering boundary. |
+| [`1395-checks.txt`](1395-checks.txt) | #595 | Owner checks: 36 proxy and 60 broker tests, cargo check, prose check and whitespace check. |
+| [`1396-summary.txt`](1396-summary.txt) | #595 | Delivered behavior, evidence map and honest residual list. |
+
+Residual: TLS 1.3 was not negotiated against a real client, no live reference
+client was driven through the flag matrices, and replication, shelf-preview and
+capture-only parity items stay with their own batches. The numbered set is
+contiguous only after the reserved ranges from those lanes land.

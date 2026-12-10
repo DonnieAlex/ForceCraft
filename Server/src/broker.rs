@@ -27,6 +27,9 @@ use std::time::{Duration, Instant, SystemTime};
 const BROKER_VERSION: &str = concat!("ForceCraft-P4BROKER/LINUX26X86_64/", env!("CARGO_PKG_VERSION"));
 const BROKER_VERSION_DATE: &str = "2026/11/23";
 const IDLE_POLL: Duration = Duration::from_millis(5);
+const DEFAULT_HANDLER_TIMEOUT_SECS: u64 = 10;
+const MIN_HANDLER_TIMEOUT_SECS: u64 = 1;
+const MAX_HANDLER_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Redirection {
@@ -144,6 +147,10 @@ pub struct BrokerConfig {
     pub compress: bool,
     pub service_user: Option<String>,
     pub ticket_file: Option<String>,
+    /// Seconds allowed for one external handler program or broker-originated
+    /// authentication probe. Bounded so a stalled helper cannot hold a client
+    /// command open indefinitely.
+    pub handler_timeout_secs: u64,
     pub redirection: Redirection,
     pub altservers: HashMap<String, String>,
     pub rules: Vec<Rule>,
@@ -169,6 +176,7 @@ impl Default for BrokerConfig {
             compress: false,
             service_user: None,
             ticket_file: None,
+            handler_timeout_secs: DEFAULT_HANDLER_TIMEOUT_SECS,
             redirection: Redirection::Selective,
             altservers: HashMap::new(),
             rules: Vec::new(),
@@ -384,6 +392,11 @@ impl BrokerConfig {
                 }
                 "service-user" => config.service_user = Some(value),
                 "ticket-file" => config.ticket_file = Some(value),
+                "handler-timeout" => {
+                    config.handler_timeout_secs = value
+                        .parse::<u64>()
+                        .map_err(|e| format!("{origin}: handler-timeout {e}"))?;
+                }
                 "ssl-client-ca" => config.ssl_client_ca = Some(value),
                 "ssl-client-cert-map" => config.ssl_client_cert_map = Some(value),
                 "redirection" => {
@@ -468,6 +481,13 @@ impl BrokerConfig {
             if path.trim().is_empty() {
                 return Err(format!("{origin}: ticket-file must not be empty"));
             }
+        }
+        if !(MIN_HANDLER_TIMEOUT_SECS..=MAX_HANDLER_TIMEOUT_SECS)
+            .contains(&config.handler_timeout_secs)
+        {
+            return Err(format!(
+                "{origin}: handler-timeout must be between {MIN_HANDLER_TIMEOUT_SECS} and {MAX_HANDLER_TIMEOUT_SECS} seconds"
+            ));
         }
         if let Some(path) = &config.ssl_client_ca {
             if path.trim().is_empty() {
@@ -1034,10 +1054,17 @@ pub struct BrokerCli {
 
 impl BrokerCli {
     pub fn parse(args: &[String]) -> Result<Self, String> {
+        Self::parse_with_options(args, relay::env_p4("P4BROKEROPTIONS").as_deref())
+    }
+
+    /// Parse a command line with an explicit `P4BROKEROPTIONS` value. Kept as a
+    /// separate entry point so the option precedence can be tested without
+    /// mutating process-wide environment in a parallel test run.
+    pub fn parse_with_options(args: &[String], broker_options: Option<&str>) -> Result<Self, String> {
         let mut cli = Self::default();
         let mut all = Vec::new();
-        if let Some(options) = relay::env_p4("P4BROKEROPTIONS") {
-            all.extend(split_options(&options));
+        if let Some(options) = broker_options {
+            all.extend(split_options(options));
         }
         all.extend(args.iter().cloned());
         let mut index = 0usize;
@@ -2512,6 +2539,7 @@ fn run_checkauth(
     let mut max_perm: Option<String> = None;
     let mut protocol_sent = false;
     let mut protocol_handled = false;
+    let deadline = Instant::now() + Duration::from_secs(state.config.handler_timeout_secs);
 
     upstream
         .write(hello)
@@ -2521,6 +2549,13 @@ fn run_checkauth(
         .map_err(|e| format!("checkauth probe: {e}"))?;
 
     'probe: loop {
+        if Instant::now() >= deadline {
+            closer.close();
+            return Err(format!(
+                "authentication probe timed out after {} seconds",
+                state.config.handler_timeout_secs
+            ));
+        }
         match upstream.poll().map_err(|e| e.to_string())? {
             Poll::Frame(frame) => {
                 match frame.func() {
@@ -2629,6 +2664,13 @@ fn run_checkauth(
                 failure_detail = "authentication probe closed before release".to_string();
                 break 'probe;
             }
+        }
+        if Instant::now() >= deadline {
+            closer.close();
+            return Err(format!(
+                "authentication probe timed out after {} seconds",
+                state.config.handler_timeout_secs
+            ));
         }
         match client.poll().map_err(|e| e.to_string())? {
             Poll::Frame(frame) => {
@@ -2751,7 +2793,8 @@ fn run_program(
             data
         })
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let timeout_secs = state.config.handler_timeout_secs;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         match child
             .try_wait()
@@ -2765,8 +2808,11 @@ fn run_program(
                 }
                 let _ = child.kill();
                 let _ = child.wait();
+                state.trace(&format!(
+                    "trigger {execute}: killed after {timeout_secs} seconds"
+                ));
                 return Err(format!(
-                    "Broker error executing '{execute}': timeout after 10 seconds"
+                    "Broker error executing '{execute}': timeout after {timeout_secs} seconds"
                 ));
             }
             None => std::thread::sleep(Duration::from_millis(20)),
@@ -3398,6 +3444,7 @@ Usage: forcecraft-broker [options]\n\n\
 \t-q              suppress startup messages\n\
 \t-V              print version\n\
 \t-v level        debug modes\n\n\
+Configuration: handler-timeout=SECONDS bounds handler programs and probes.\n\n\
 TLS:\n\
 \t--ssl-cert FILE / --ssl-key FILE  serve TLS (and use TLS to the target)\n\
 \t--ssl-ca FILE                     CA for ssl: targets/altservers\n\
@@ -3429,8 +3476,9 @@ admin-phone = 999/911;
 admin-email = p4-admins@example.com;
 server.id   = brokerSvrID;
 compress    = false;
-# service-user = "svc-broker";
-# ticket-file  = ".p4tickets";
+# service-user    = "svc-broker";
+# ticket-file     = ".p4tickets";
+# handler-timeout = 10;
 redirection  = selective;
 
 # Require inbound client certificates signed by this CA and optionally map
@@ -3488,6 +3536,9 @@ redirection  = selective;
 #    action  = filter;
 #    execute = ./check_changes.sh;
 #}
+
+# Handler programs and broker-originated authentication probes are bounded by
+# handler-timeout (1-60 seconds, default 10). A timeout fails closed.
 
 # Use the clean-room JSON filter protocol instead (action = filter-json).
 # The program receives {command,args,flags,user,workspace,prog,version,target}
@@ -3798,6 +3849,52 @@ redirection = selective;
                 "missing {missing} produced: {error}"
             );
         }
+    }
+
+    #[test]
+    fn handler_timeout_is_configurable_and_bounded() {
+        let default = BrokerConfig::parse_str(&config_with_rules(""), "test").unwrap();
+        assert_eq!(default.handler_timeout_secs, DEFAULT_HANDLER_TIMEOUT_SECS);
+
+        let custom = BrokerConfig::parse_str(
+            &format!("{}handler-timeout = 2;\n", config_with_rules("")),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(custom.handler_timeout_secs, 2);
+
+        for value in ["0", "61", "many"] {
+            let text = format!("{}handler-timeout = {value};\n", config_with_rules(""));
+            let error = BrokerConfig::parse_str(&text, "test").unwrap_err();
+            assert!(error.contains("handler-timeout"), "{error}");
+        }
+    }
+
+    #[test]
+    fn identity_settings_reject_empty_values() {
+        for key in ["service-user", "ticket-file"] {
+            let text = format!("{}{key} = ;\n", config_with_rules(""));
+            let error = BrokerConfig::parse_str(&text, "test").unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
+    }
+
+    #[test]
+    fn broker_options_apply_before_the_command_line() {
+        let cli = BrokerCli::parse_with_options(
+            &["-c".to_string(), "cli.cfg".to_string(), "-d".to_string()],
+            Some("-c env.cfg -v server=1 -q -f"),
+        )
+        .unwrap();
+        assert_eq!(cli.config_path.as_deref(), Some("cli.cfg"));
+        assert_eq!(cli.debug, vec!["server=1".to_string()]);
+        assert!(cli.quiet);
+        assert!(cli.daemon);
+        assert!(cli.single_threaded);
+
+        let help = BrokerCli::parse_with_options(&[], Some("-C -V")).unwrap();
+        assert!(help.sample && help.version);
+        assert!(BrokerCli::parse_with_options(&[], Some("-Z")).is_err());
     }
 
     #[test]
@@ -4344,6 +4441,97 @@ redirection = selective;
     }
 
     #[test]
+    fn checkauth_with_a_missing_ticket_file_fails_closed() {
+        let (upstream, target) = bind_upstream();
+        let directory = TempDir::new("missing-ticket-file");
+        let mut config = BrokerConfig::default();
+        config.directory = directory.path.clone();
+        config.service_user = Some("svc".to_string());
+        config.ticket_file = Some("absent-tickets".to_string());
+        let state = broker_state_with_config(config, target);
+        let (client_stream, broker_stream) = connected_client_pair();
+        broker_stream
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+
+        let upstream_thread = std::thread::spawn(move || {
+            let mut probe = FrameStream::new(Connection::Plain(
+                upstream.accept().expect("accept probe").0,
+            ));
+            probe
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            read_frame_within(&mut probe, Duration::from_secs(2));
+            let command = read_command_frame(&mut probe, Duration::from_secs(2));
+            assert_eq!(command.get_str("user"), Some("svc"));
+            probe.write(&crypto_frame("svc", "challenge-token")).unwrap();
+            let response = read_frame_within(&mut probe, Duration::from_secs(2));
+            assert_eq!(response.get_str("token"), Some(""));
+            probe.write(&upstream_release()).unwrap();
+        });
+
+        let mut broker = FrameStream::new(Connection::Plain(broker_stream));
+        let error = run_checkauth(
+            &state,
+            &protocol_hello(),
+            &command_info_for("svc"),
+            &ClientContext::default(),
+            &mut broker,
+            false,
+        )
+        .expect_err("an absent ticket file must fail the probe");
+        upstream_thread.join().expect("upstream thread panicked");
+        assert_eq!(error, "no service-user ticket");
+        assert!(
+            matches!(
+                next_wire_event(&mut client, Duration::from_millis(30)),
+                WireEvent::Timeout | WireEvent::Closed
+            ),
+            "a failed identity probe must not relay the challenge"
+        );
+    }
+
+    #[test]
+    fn checkauth_probe_times_out_when_the_target_never_releases() {
+        let (upstream, target) = bind_upstream();
+        let mut config = BrokerConfig::default();
+        config.handler_timeout_secs = 1;
+        let state = broker_state_with_config(config, target);
+        let (client_stream, broker_stream) = connected_client_pair();
+        broker_stream
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+
+        let upstream_thread = std::thread::spawn(move || {
+            let mut probe = FrameStream::new(Connection::Plain(
+                upstream.accept().expect("accept probe").0,
+            ));
+            probe
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            read_frame_within(&mut probe, Duration::from_secs(2));
+            read_command_frame(&mut probe, Duration::from_secs(2));
+            // Never answer the probe and never send `release`.
+            std::thread::sleep(Duration::from_millis(1_200));
+        });
+
+        let mut broker = FrameStream::new(Connection::Plain(broker_stream));
+        let error = run_checkauth(
+            &state,
+            &protocol_hello(),
+            &command_info_for("alice"),
+            &ClientContext::default(),
+            &mut broker,
+            false,
+        )
+        .expect_err("a stalled probe must be bounded");
+        upstream_thread.join().expect("upstream thread panicked");
+        assert!(error.contains("timed out"), "{error}");
+        let _ = client_stream;
+    }
+
+    #[test]
     fn client_challenge_is_relayed_even_when_service_user_ticket_exists() {
         const REPLY: &str = "client challenge relayed";
         let (upstream, target) = bind_upstream();
@@ -4405,6 +4593,73 @@ redirection = selective;
                 .iter()
                 .any(|frame| frame.get_str("message") == Some(REPLY)),
             "the command did not complete: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        upstream_thread.join().expect("upstream thread panicked");
+    }
+
+    #[test]
+    fn a_client_claiming_the_service_user_supplies_its_own_ticket() {
+        const REPLY: &str = "service-user claim handled";
+        let (upstream, target) = bind_upstream();
+        let directory = TempDir::new("service-claim");
+        let authority = target.authority();
+        let state = service_ticket_state(&directory, &authority, SERVICE_HASH, target);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let upstream_thread = std::thread::spawn(move || {
+            let mut frames = FrameStream::new(Connection::Plain(
+                upstream.accept().expect("accept primed connection").0,
+            ));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            read_frame_within(&mut frames, Duration::from_secs(2));
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-changes"));
+            assert_eq!(command.get_str("user"), Some("svc"));
+
+            frames.write(&crypto_frame("svc", "challenge-token")).unwrap();
+            let response = read_frame_within(&mut frames, Duration::from_secs(2));
+            assert_eq!(
+                response.get_str("token"),
+                Some("client-ticket"),
+                "the broker ticket is never used to answer a client challenge"
+            );
+            frames.write(&upstream_output(REPLY)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        assert_eq!(
+            read_frame_within(&mut client, Duration::from_secs(2)).func(),
+            Some("protocol")
+        );
+        client.write(&command_frame_as("changes", "svc")).unwrap();
+        let challenge = read_frame_within(&mut client, Duration::from_secs(2));
+        assert_eq!(challenge.func(), Some("client-Crypto"));
+        assert_eq!(challenge.get_str("user"), Some("svc"));
+        client.write(&client_crypto("client-ticket")).unwrap();
+
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(REPLY)),
+            "the claimed identity did not complete: {frames:?}"
         );
         client.write(&client_release2()).unwrap();
 
@@ -4562,6 +4817,20 @@ redirection = selective;
 
     #[cfg(unix)]
     fn run_test_trigger(script: &str) -> Result<ProgramOutcome, String> {
+        run_test_handler(script, DEFAULT_HANDLER_TIMEOUT_SECS)
+    }
+
+    #[cfg(unix)]
+    fn run_test_handler(script: &str, timeout_secs: u64) -> Result<ProgramOutcome, String> {
+        run_test_program(script, timeout_secs, ProgramMode::Trigger)
+    }
+
+    #[cfg(unix)]
+    fn run_test_program(
+        script: &str,
+        timeout_secs: u64,
+        mode: ProgramMode,
+    ) -> Result<ProgramOutcome, String> {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-broker-trigger-{}-{}",
@@ -4573,7 +4842,10 @@ redirection = selective;
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let state = broker_state_for(Endpoint {
+        let mut config = BrokerConfig::default();
+        config.directory = dir.clone();
+        config.handler_timeout_secs = timeout_secs;
+        let state = broker_state_with_config(config, Endpoint {
             host: "127.0.0.1".to_string(),
             port: 1666,
             tls: false,
@@ -4595,7 +4867,7 @@ redirection = selective;
             let outcome = run_program(
                 &state,
                 path.to_str().unwrap(),
-                ProgramMode::Trigger,
+                mode,
                 &info,
                 &ClientContext::default(),
                 None,
@@ -4631,6 +4903,56 @@ echo not-a-trigger-response
 ")
             .expect_err("invalid output must fail closed");
         assert!(error.contains("Invalid response from broker trigger"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handler_timeout_kills_the_program_and_fails_closed() {
+        let error = run_test_handler(
+            "#!/bin/sh
+cat >/dev/null
+sleep 5
+printf 'action: PASS\\n'
+",
+            1,
+        )
+        .expect_err("a stalled handler must be killed");
+        assert!(error.contains("timeout after 1 seconds"), "{error}");
+        assert!(error.contains("Broker error executing"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_filter_rejects_invalid_output() {
+        let error = run_test_program(
+            "#!/bin/sh
+cat >/dev/null
+printf 'not json\\n'
+",
+            DEFAULT_HANDLER_TIMEOUT_SECS,
+            ProgramMode::Json,
+        )
+        .expect_err("invalid filter output must fail closed");
+        assert!(error.contains("invalid JSON"), "{error}");
+    }
+
+    #[test]
+    fn missing_handler_program_is_an_explicit_error() {
+        let state = broker_state_for(Endpoint {
+            host: "127.0.0.1".to_string(),
+            port: 1666,
+            tls: false,
+        });
+        let error = run_program(
+            &state,
+            "/definitely/not/a/handler",
+            ProgramMode::Trigger,
+            &CommandInfo::default(),
+            &ClientContext::default(),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("Broker error executing"), "{error}");
     }
 
     #[test]
@@ -4788,10 +5110,14 @@ echo not-a-trigger-response
     }
 
     fn command_frame(name: &str) -> Message {
+        command_frame_as(name, "alice")
+    }
+
+    fn command_frame_as(name: &str, user: &str) -> Message {
         let mut command = Message::new();
         command
             .put("", "-m1")
-            .put("user", "alice")
+            .put("user", user)
             .put("client", "ws")
             .put("prog", "p4")
             .put("version", "2026.1")

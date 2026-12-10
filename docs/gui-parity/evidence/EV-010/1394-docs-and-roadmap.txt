@@ -1,0 +1,36 @@
+Evidence 1394 — documentation and roadmap status (issue #595)
+
+Recorded: 2026-12-10
+
+Files updated
+- `docs/plans/README.md`: the compatibility-gap batch list now records batch 10
+  as implemented with this evidence range, while leaving batches 9 and 11-13
+  untouched and unclaimed in this tree.
+- `docs/server-usability-roadmap.md`: the hardening status lists broker identity
+  enforcement, bounded handlers, proxy cache coverage, the option matrix and
+  this evidence range. The TLS 1.2 boundary is linked to decision 0012.
+- `docs/server-security.md`: the mutual-TLS section states the TLS version
+  boundary, the credential pass-through rule, the broker identity settings and
+  the configurable handler/probe deadline.
+- `docs/tls-reverse-proxy.md`: a protocol-version section records what direct
+  listeners accept, how a TLS 1.3-only client is served by an external
+  terminator, and which trust changes that implies.
+- `docs/decisions/0012-tls13-scope.md` and `docs/decisions/README.md`: the new
+  scope decision and its index row.
+- The broker sample configuration and both startup help texts name the new
+  broker setting and the added `Eviction:` summary line.
+
+Numbering boundary
+- This lane uses EV-010 1387-1396. The ranges 1377-1386 and 1397 onward belong
+  to other lanes. No cited record was renamed, moved or renumbered, and no
+  placeholder was created for another lane's work.
+- Because those reserved ranges are not present at this branch head, the
+  whole-tree evidence index is contiguous only in the integration tree. The
+  per-file uniqueness and index-reference rules were checked by inspection of
+  this lane's names.
+
+Original prose
+- All added prose is ForceCraft-authored. Configuration names, observed option
+  tokens and file names are retained as compatibility literals; no help page,
+  manual text or interface prose was copied. `./scripts/check-original-prose.sh`
+  reports `ok`.
