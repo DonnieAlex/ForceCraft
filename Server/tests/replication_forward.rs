@@ -1600,3 +1600,198 @@ fn replication_content_write_save_failure_restores_the_previous_revision() {
     );
     assert!(depot_files(&replica).contains("keep.txt"));
 }
+
+/// Two servers only: the source commits two bounded writes from its own CAS,
+/// and a follower consumes the signed journal without a staging third server.
+fn journal_pair(tag: &str) -> (Server, Server) {
+    let source = Server::start(
+        &[
+            ("FORCECRAFT_JOURNAL_ID", "journal-source"),
+            ("FORCECRAFT_FORWARD_USERS", "alice"),
+        ],
+        tag,
+    );
+    let follower = Server::start(
+        &[("FORCECRAFT_MASTER", &source.addr)],
+        &format!("{tag}-follower"),
+    );
+    (source, follower)
+}
+
+/// Commit one bounded edit directly through the signed envelope. The body is
+/// already in the source CAS from the seed submit, so the source can fetch it
+/// from its own listener and publish a journal record for the new change.
+fn journal_commit(source: &Server, depot: &str, body: &[u8], seq: u64) -> String {
+    let descriptor = content_frame("edit", depot, body, Some(&source.addr), false);
+    let signed = signed_forward_frame("journal-writer", seq, &descriptor, SECRET);
+    let text = message_text(&request(source, &signed));
+    assert!(
+        text.contains("edited in change"),
+        "the journaled commit was refused: {text:?}"
+    );
+    assert!(
+        std::fs::read_to_string(source.root.join("replication-journal.jsonl"))
+            .expect("source journal")
+            .lines()
+            .count()
+            >= seq as usize,
+        "the source did not append journal record {seq}"
+    );
+    text
+}
+
+fn journal_follow(follower: &Server) -> String {
+    message_text(&request(follower, &command("user-journalfollow", &[])))
+}
+
+fn journal_cursor_path(server: &Server) -> PathBuf {
+    server.root.join("replication-journal.cursor")
+}
+
+/// A supported multi-commit flow: two signed journal records are applied in
+/// sequence, an identical retry is a no-op, and no open or lock is created on
+/// the follower. The source keeps authority for every change.
+#[test]
+fn replication_journal_follows_two_commits_in_order_without_local_locks() {
+    let (source, follower) = journal_pair("journal-order");
+    let first = b"first journal body".to_vec();
+    let second = b"second journal body".to_vec();
+    seed_submitted_file(&source, "//depot/j1.txt", &String::from_utf8_lossy(&first));
+    seed_submitted_file(&source, "//depot/j2.txt", &String::from_utf8_lossy(&second));
+
+    journal_commit(&source, "//depot/j1.txt", &first, 1);
+    journal_commit(&source, "//depot/j2.txt", &second, 2);
+    assert!(!depot_files(&follower).contains("j1.txt"));
+    assert!(!depot_files(&follower).contains("j2.txt"));
+
+    let followed = journal_follow(&follower);
+    assert!(
+        followed.contains("Followed 2 journal change(s); cursor is 2"),
+        "the follower did not apply both records in order: {followed:?}"
+    );
+    let files = depot_files(&follower);
+    assert!(
+        files.contains("j1.txt") && files.contains("j2.txt"),
+        "the journaled files are missing locally: {files:?}"
+    );
+    assert_eq!(
+        std::fs::read(archive_file(&follower, "//depot/j1.txt")).expect("first archive"),
+        first
+    );
+    assert_eq!(
+        std::fs::read(archive_file(&follower, "//depot/j2.txt")).expect("second archive"),
+        second
+    );
+    assert_eq!(
+        journal_cursor_path(&follower)
+            .exists()
+            .then(|| std::fs::read_to_string(journal_cursor_path(&follower)).unwrap()),
+        Some(format!("journal-source 2 {}\n", {
+            let text = std::fs::read_to_string(source.root.join("replication-journal.jsonl"))
+                .expect("source journal");
+            let line = text.lines().nth(1).expect("second journal record");
+            forcecraft::repl::payload_digest(line)
+        }))
+    );
+
+    // Journal records carry submitted changes only. The follower must not own
+    // an open or a lock for either path.
+    let opened = message_text(&request(&follower, &command("user-opened", &[])));
+    assert!(
+        !opened.contains("*locked*"),
+        "journal following created a local lock: {opened:?}"
+    );
+
+    // The durable cursor makes the same batch an explicit no-op retry.
+    let retry = journal_follow(&follower);
+    assert!(
+        retry.contains("Followed 0 journal change(s); cursor is 2"),
+        "an up-to-date follower changed state: {retry:?}"
+    );
+    assert!(depot_files(&follower).contains("j2.txt"));
+}
+
+/// A deterministic save fault at the follower's stamped save boundary must
+/// leave no partial file, change, archive or cursor. The disarmed retry then
+/// applies the same signed record, and a forged cursor head is refused without
+/// touching state.
+#[test]
+fn replication_journal_follow_rolls_back_a_failed_save_and_refuses_a_broken_chain() {
+    let source = Server::start(
+        &[
+            ("FORCECRAFT_JOURNAL_ID", "journal-source"),
+            ("FORCECRAFT_FORWARD_USERS", "alice"),
+        ],
+        "journal-rollback",
+    );
+    let follower_root = temp_root("journal-rollback-follower");
+    let flag = follower_root.join("fail-journal-save");
+    let flag_text = flag.to_string_lossy().into_owned();
+    let follower = Server::start_with_root(
+        follower_root,
+        &[
+            ("FORCECRAFT_MASTER", &source.addr),
+            ("FORCECRAFT_TEST_FAIL_JOURNAL_SAVE", &flag_text),
+        ],
+    );
+    let body = b"rollback journal body".to_vec();
+    seed_submitted_file(&source, "//depot/jrb.txt", &String::from_utf8_lossy(&body));
+    journal_commit(&source, "//depot/jrb.txt", &body, 1);
+
+    arm_content_fault(&flag);
+    let failed = journal_follow(&follower);
+    assert!(
+        failed.contains("journal state could not be saved")
+            && failed.contains("injected replication save failure"),
+        "the save fault was not reported: {failed:?}"
+    );
+    assert!(
+        !failed.contains("Followed"),
+        "a failed save was reported as success: {failed:?}"
+    );
+    assert!(!depot_files(&follower).contains("jrb.txt"));
+    assert!(!archive_file(&follower, "//depot/jrb.txt").exists());
+    assert!(!journal_cursor_path(&follower).exists());
+
+    disarm_content_fault(&flag);
+    let retried = journal_follow(&follower);
+    assert!(
+        retried.contains("Followed 1 journal change(s); cursor is 1"),
+        "the disarmed retry did not apply the record: {retried:?}"
+    );
+    assert_eq!(
+        std::fs::read(archive_file(&follower, "//depot/jrb.txt")).expect("retried archive"),
+        body
+    );
+
+    // A cursor pointing at a different chain head must be refused by the
+    // source before any entry is sent, leaving follower state untouched.
+    let forged = format!("journal-source 1 {}\n", "0".repeat(64));
+    std::fs::write(journal_cursor_path(&follower), forged).expect("forge the cursor head");
+    let refused = journal_follow(&follower);
+    assert!(
+        refused.contains("journal chain digest does not match"),
+        "a broken chain was not refused: {refused:?}"
+    );
+    assert_eq!(
+        std::fs::read(archive_file(&follower, "//depot/jrb.txt")).expect("preserved archive"),
+        body
+    );
+
+    // A request whose counter is stale is refused at the source as well. The
+    // follower's own replay counter and snapshot guard are unchanged.
+    let mut stale = Message::new();
+    stale
+        .put("func", "fc-journal")
+        .put("journal", "journal-source")
+        .put("replica", "journal-follower")
+        .put("cursor", "0")
+        .put("head", "")
+        .put("ts", forcecraft::repl::now_unix().to_string())
+        .put("mac", "00".repeat(32));
+    let text = message_text(&request(&source, &stale));
+    assert!(
+        text.contains("journal refused"),
+        "a forged journal request was not refused: {text:?}"
+    );
+}

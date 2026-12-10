@@ -1,0 +1,29 @@
+Lock-transfer decision (issue #594, 2026-12-10)
+
+The ForceCraft implementation keeps a single lock authority. A journal entry
+carries a submitted change: a file row, a change row and the content address of
+the body. It never carries an open record, a pending changelist, a lock flag,
+a workspace mapping or a have row. The follower builds a state copy with only
+those submitted rows and installs it through the existing stamped path.
+
+Consequences recorded in the two-server test and the operator document:
+
+- The follower never decides a lock and never creates a local lock from a
+  journal entry. Its `opened` view stays empty for the journaled paths.
+- A local open on the same depot path blocks that path's journal record with an
+  explicit error. Applying a submitted change underneath a local open would
+  leave a row the source does not own, which is the divergence this boundary
+  forbids.
+- Opens on unrelated paths are neither transferred nor deleted by the journal.
+  They remain subject to the follower's normal protections.
+- If the source stops, the follower keeps serving its last applied snapshot
+  for reads. It is not promoted, does not become a commit server and does not
+  take over locks. Locks continue to be decided on the commit server through
+  the signed forwarding subset or the broker redirect.
+
+Automatic failover, promotion and topology registration are not implemented.
+The observed literals in the shipped compatibility surface do not describe a
+reachable protocol here, and adding a second lock authority without a conflict
+model could grant the same lock twice. The dated non-goal is recorded in the
+operator document and in the roadmap inventory, not presented as a partial
+feature.

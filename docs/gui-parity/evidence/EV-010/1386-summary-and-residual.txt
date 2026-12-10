@@ -1,0 +1,33 @@
+Summary and residual (issue #594, 2026-12-10)
+
+Delivered in this lane:
+
+- A signed, ordered journal transport for the bounded single-file writes the
+  forwarding path already commits. Request and entry frames bind source id,
+  follower id, sequence, chain digest, timestamp and the exact body digest.
+- One supported multi-commit flow: two compact commits are followed in order
+  by a second server through `user-journalfollow`, with a durable cursor and an
+  idempotent retry.
+- A deterministic save-failure case that leaves no file, change, archive or
+  cursor row, followed by a successful retry of the same signed record.
+- A documented lock boundary: submitted changes only, never an open or a lock;
+  a local open on the journaled path blocks its record; no promotion.
+- Explicit non-goals with reasons: ordinary multi-frame command journaling
+  needs a workspace exchange; automatic failover, lock takeover and topology
+  registration need a leader election and a lock-ownership conflict model.
+  Without one, promotion could create two authorities for the same lock.
+
+Residual:
+
+- A journal append that fails after the change was saved leaves that change
+  out of the feed. The follower then lags until a full pull reseeds the root;
+  this is reported to stderr and is not silently retried.
+- A cursor older than the 64-record / 1 MiB retention window requires a full
+  reseed from a verified backup. There is no byte-offset resume.
+- Following a journal and pulling a full snapshot mix only while the snapshot
+  is strictly newer than the last journal stamp. An older or equal snapshot is
+  refused by the unchanged guard.
+- A long burst can advance source stamps beyond the shared clock window before
+  delivery; the follower refuses those frames and catches up later.
+- No live interoperability matrix was rerun for other software. The observed
+  literals remain a surface inventory, not a claim of runtime parity.

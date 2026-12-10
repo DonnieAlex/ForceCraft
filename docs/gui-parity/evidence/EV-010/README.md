@@ -5,9 +5,9 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-10): 1376 numbered records, contiguous 1-1376, and every
-record stays named below. The ranges 1357-1366 (#588) and 1367-1376 (#589) were
-added in order. The earlier 1-597 records are unchanged. The batch 2property read-only classifier, qualified sync matching, move source opens,
+Index status (2026-12-10): 1396 numbered records, contiguous 1-1396, and every
+record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
+1377-1386 (#594) and 1387-1396 (#595) were added in order. The earlier 1-597 records are unchanged. The batch 2property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
@@ -3863,6 +3863,39 @@ folder probe compares printed text rather than a content digest and used label
 scopes because a direct cross-depot folder path is refused from this client
 view. MOTD open and dismiss were invoked by acceptance hooks rather than
 pointer clicks; the button paths stay covered by the GUI tests.
+## Signed journal following and its boundary (issue #594, 2026-12-10)
+
+A commit server now publishes a bounded, ordered change feed for the compact
+single-file writes its forwarding path already commits. An ordinary follower
+requests records explicitly; each request and entry is signed, the entry
+carries the digest of the exact record bytes and the previous chain digest,
+and the stamped state install reuses the existing snapshot replay decision.
+The two-server follow test applies two commits in order; a test-only save fault
+rolls the first one back with no file, change, archive or cursor row, and the
+disarmed retry applies the same record. Locks are never transferred: journal
+records carry submitted changes only, a local open on the journaled path blocks
+its record, and there is no promotion. Failover, lock takeover, multi-frame
+journaling and topology registration are dated non-goals. This lane adds
+1377-1386 after #589 recorded up to 1376; no earlier number was renumbered and
+later batches own 1387 onward.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1377-journal-transport-decision.txt`](1377-journal-transport-decision.txt) | #594 | Supported one-way flow, signed request/entry policy, digest chain and retention bound. |
+| [`1378-signature-primitives.txt`](1378-signature-primitives.txt) | #594 | Four new signing primitives, constant-time tags and three unit tests. |
+| [`1379-journal-storage-and-chain.txt`](1379-journal-storage-and-chain.txt) | #594 | Source journal/id files, follower cursor, strict-chain validation and pruning anchor. |
+| [`1380-two-server-follow.txt`](1380-two-server-follow.txt) | #594 | Two commits applied in order, archives verified, no local lock, idempotent retry. |
+| [`1381-deterministic-rollback.txt`](1381-deterministic-rollback.txt) | #594 | Test-only save fault, empty rollback, successful retry and forged-head refusal. |
+| [`1382-lock-boundary.txt`](1382-lock-boundary.txt) | #594 | No lock transfer, local-open block, no promotion and reasons for the non-goals. |
+| [`1383-existing-guards.txt`](1383-existing-guards.txt) | #594 | Forwarding counter, snapshot stamp, legacy policy and blob checks left unchanged. |
+| [`1384-targeted-tests.txt`](1384-targeted-tests.txt) | #594 | Focused replication run: 3 library, 26 binary unit and 14 integration tests passed. |
+| [`1385-checks-and-boundary.txt`](1385-checks-and-boundary.txt) | #594 | Cargo check, prose, whitespace and evidence-index checks; docs and numbering boundary. |
+| [`1386-summary-and-residual.txt`](1386-summary-and-residual.txt) | #594 | Delivered behavior, append/cursor/timestamp residuals and the no-live-matrix note. |
+
+Residual: a failed source-side journal append leaves the change out of the feed
+until a full pull reseeds the follower; a cursor behind the retention window
+needs a verified backup; snapshot pulls mix with journal state only when
+strictly newer; and no live interoperability matrix was rerun.
 ## Broker and proxy trust, cache and flag coverage (issue #595, 2026-12-10)
 
 This lane closes the broker/proxy rows of the shipped-artifact compatibility
@@ -3870,9 +3903,7 @@ inventory. Broker identity settings, `checkauth` probes and external handlers
 now have bounded deadlines and negative tests; proxy submit caching accepts a
 gzip representation, the bounded cache reports eviction metrics, and the
 documented option matrix has parse tests. Direct listeners keep TLS 1.2 under
-decision 0012, with credentials still relayed pass-through. The ranges
-1377-1386 and 1397 onward belong to other lanes; this lane uses 1387-1396 and
-did not renumber an earlier record.
+decision 0012, with credentials still relayed pass-through. This lane adds 1387-1396.
 
 | Artifact | Task | Observation |
 |---|---|---|

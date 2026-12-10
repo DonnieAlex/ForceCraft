@@ -1,0 +1,22 @@
+Focused test run (issue #594, 2026-12-10)
+
+Command, executed at this branch head:
+
+    CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+      cargo test -p forcecraft replication
+
+Result: all replication-filtered suites passed, 0 failed.
+
+- Library signature tests: 3 passed, including the three new journal domain
+  tests.
+- Binary replication unit tests: 26 passed; the pre-existing signed replay,
+  clock-window, blob-fetch and forwarding tests are unchanged.
+- `replication_forward.rs`: 14 passed, including the two new journal tests:
+  `replication_journal_follows_two_commits_in_order_without_local_locks` and
+  `replication_journal_follow_rolls_back_a_failed_save_and_refuses_a_broken_chain`.
+- Other test binaries: 0 replication-filtered tests, 0 failures.
+
+The two new integration cases model two server processes each. They use loopback
+and test-only fault flags; no external service is required. Later lanes that
+merge other work may change the total counts; these numbers describe the state
+in which the new tests were run.

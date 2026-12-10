@@ -1,0 +1,28 @@
+Deterministic failure and rollback (issue #594, 2026-12-10)
+
+`Server/tests/replication_forward.rs` adds
+`replication_journal_follow_rolls_back_a_failed_save_and_refuses_a_broken_chain`.
+
+The follower is started against a private root with a test-only flag file at
+`FORCECRAFT_TEST_FAIL_JOURNAL_SAVE`. No production configuration sets that
+variable. The source publishes one journal record; the flag is armed before
+the follow so the stamped save returns before its metadata transaction.
+
+Observed assertions:
+
+- The reply contains `journal state could not be saved` and the injected
+  failure reason, and never contains a success line.
+- The follower has no file row, no change row, no archive mirror and no cursor
+  file after the failure. The rollback restores an empty state on a root that
+  has never saved, rather than leaving the uncommitted snapshot in memory.
+- Disarming the flag and retrying applies the same record with cursor 1; the
+  archive body matches the source body byte for byte.
+- Replacing the cursor head with a different 64-hex digest makes the source
+  refuse the request with `journal chain digest does not match`; the applied
+  archive stays unchanged.
+- A forged journal request with an all-zero MAC is refused as `journal
+  refused`; no entry is served.
+
+The save failure is deterministic and test-only; no real disk fault was
+injected. The existing content-write rollback test and snapshot crash-window
+test still pass unchanged in the same run.
