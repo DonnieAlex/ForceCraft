@@ -1,0 +1,29 @@
+Evidence 1412 — oversized-frame and limit error-text comparison (issue #597)
+
+Recorded: 2026-12-10
+
+Observed functional literals
+- Short literals naming `frame size`, `frame limit`, `internal length limit`
+  and the bounded monitor levels were selected from the shipped compatibility
+  surface. No long sentence was copied.
+
+ForceCraft anchors
+- `Server/src/blobtransfer.rs` refuses a chunk over the 64 KiB frame limit with
+  `blob chunk exceeds the 64 KiB frame limit`.
+- Forwarding and journal paths report a size cap or frame cap on oversized
+  requests and replies without echoing payload bytes.
+- Proxy `-m` accepts 1-3 and reports `invalid -m level '…' (expected 1, 2, or
+  3)`; client `-r` accepts 0-10 and client `-b` requires a positive size.
+
+Tests
+- `rejects_a_chunk_larger_than_the_frame_limit` now asserts both `64 KiB` and
+  `frame limit` in the error.
+- Existing proxy and client tests cover the monitor, retry and batch bounds.
+
+Decision
+- The numeric cap and the functional concept are shared. Sentences are
+  original and keep the value, unit and refusal boundary that callers need.
+
+Residual
+- Frame negotiation with an external peer was not run in this batch. The
+  comparison is against observed literals and local deterministic fixtures.

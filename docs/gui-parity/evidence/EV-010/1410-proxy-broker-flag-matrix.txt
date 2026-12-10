@@ -1,0 +1,33 @@
+Evidence 1410 — proxy and broker flag matrix (issue #597)
+
+Recorded: 2026-12-10
+
+Observed surface
+- Every startup-help token recovered for the proxy and broker in 1407 was
+  checked against the local parsers. No observed token needed a new refusal.
+
+Proxy
+- Accepted: -d, -f, -i, -q, -c, -R, -h/-?, -V, -r, -p, -t, -e, -u, -v, -L,
+  -Gc, -Gf, -l with optional -s, -m1/-m2/-m3, -xD with an optional id and
+  --cache-purge.
+- Accepted tunables: lbr.stat.interval, proxy.monitor.level,
+  proxy.monitor.interval, net.maxfaultpub, lbr.proxy.case and
+  proxy.clearcachethresh.
+- Attached short values (-e1M, -m2) and P4POPTIONS-before-command-line
+  precedence keep their existing behavior. TLS, cache-fault and eviction
+  switches remain documented extensions beyond the observed help tokens.
+
+Broker
+- Accepted: -C, -c FILE, -d, -f, -h, -q, -V, -v, -Gc, -Gf, plus the TLS
+  options from the earlier broker lane.
+- P4BROKEROPTIONS-before-command-line precedence and the sample configuration
+  round-trip keep their existing behavior.
+
+Tests
+- Existing focused tests already cover parse matrices, attached short forms,
+  option precedence, monitor bounds and TLS options; this batch records the
+  comparison and adds the two banner tests named in 1414.
+
+Residual
+- The matrix is parse-level. No external peer was driven through each flag;
+  loopback frame tests cover the runtime paths established in EV-010 1387-1396.

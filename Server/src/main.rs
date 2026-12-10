@@ -5201,6 +5201,12 @@ General:
 An explicit option overrides the matching environment variable, and the
 environment overrides the built-in default. Starting with no options uses the
 FORCECRAFT_* and P4* environment described in the server documentation.
+
+The startup flags of the shipped compatibility surface that this server does
+not model are refused with a named reason rather than accepted and ignored:
+  -a -b -c -cshow -Fm -Fs -g -Gc -Gf -Id -k -K -m -P -R -s -S -t -u -xD
+  -xi -xj -xu -xv -xvU -xx --fieldname --jfield --limit --show-realtime
+  -jcp -jcpm -jdp -jdpm -jr -jrc -jro -jrp -jvp -jvv -jvvp
 ";
 
 /// Pick the first recognized early-exit option. Help and version still win
@@ -5257,6 +5263,61 @@ fn take_optional_prefix(arguments: &[String], index: &mut usize) -> Option<Strin
     }
     *index += 1;
     Some(value.clone())
+}
+
+/// Startup flags observed in the shipped compatibility surface that this
+/// server deliberately does not implement. Each reason is original ForceCraft
+/// prose; only the flag token is kept for interoperability. Refusing them by
+/// name prevents a startup line from being accepted and silently ignored.
+const REFUSED_STARTUP_OPTIONS: &[(&str, &str)] = &[
+    ("-a", "a separate authentication-server route is not part of this identity model"),
+    ("-b", "journal replay batching is fixed by the reader and has no startup option"),
+    ("-c", "locking the store around an external command is not supported"),
+    ("-cshow", "there is no table-lock command viewer for the SQLite store"),
+    ("-Fm", "file-type display modes are reported by fstat and files instead"),
+    ("-Fs", "storage-record display modes are not part of this store"),
+    ("-g", "a separate change-number server is not part of this server"),
+    ("-Gc", "certificate generation belongs to the proxy and broker commands"),
+    ("-Gf", "certificate fingerprints are printed by the proxy and broker commands"),
+    ("-Id", "a server description is stored in the server specification, not at startup"),
+    ("-k", "direct database-key reads are not exposed by the SQLite store"),
+    ("-K", "database-key range reads are not exposed by the SQLite store"),
+    ("-m", "scheduling replica network transfer is an explicit follower operation"),
+    ("-P", "a server id is stored in the server specification, not at startup"),
+    ("-R", "the server type is selected by replica mode and configuration"),
+    ("-s", "recording replayed records in a second journal is not modeled"),
+    ("-S", "storage-record replay recalculation is not modeled"),
+    ("-t", "a replica target is configured through the replication surface"),
+    ("-u", "a remote service identity is configured through replication, not at startup"),
+    ("-xD", "server ids are read and written through the server specification"),
+    ("-xi", "the metadata store already uses Unicode paths"),
+    ("-xj", "checkpoint history is kept in the store, not in a raw journal table"),
+    ("-xu", "major-release upgrade preparation is a backup-and-restore operation"),
+    ("-xv", "store verification is available through admin verifymeta"),
+    ("-xvU", "partitioned table validation is not part of this store"),
+    ("-xx", "checkpoint replication tracking is not part of this store"),
+    ("--fieldname", "checkpoint-history field filters are not available"),
+    ("--jfield", "checkpoint-history field selection is not available"),
+    ("--limit", "checkpoint-history result limits are not available"),
+    ("--show-realtime", "there is no realtime database statistics display"),
+    ("-jcp", "parallel checkpoint modes are not implemented"),
+    ("-jcpm", "multi-file parallel checkpoints are not implemented"),
+    ("-jdp", "parallel checkpoint dumps are not implemented"),
+    ("-jdpm", "multi-file parallel checkpoint dumps are not implemented"),
+    ("-jr", "journal replay into a live store is not implemented"),
+    ("-jrc", "transaction-complete journal replay is not implemented"),
+    ("-jro", "journal replay cannot override a stored read-only directory"),
+    ("-jrp", "parallel journal replay is not implemented"),
+    ("-jvp", "parallel checkpoint verification is not implemented"),
+    ("-jvv", "checkpoint verification checks content digests directly"),
+    ("-jvvp", "parallel checkpoint verification is not implemented"),
+];
+
+fn refused_startup_reason(flag: &str) -> Option<&'static str> {
+    REFUSED_STARTUP_OPTIONS
+        .iter()
+        .find(|(name, _)| *name == flag)
+        .map(|(_, reason)| *reason)
 }
 
 fn set_cli_mode(cli: &mut ServerCli, mode: CliMode, option: &str) -> Result<(), String> {
@@ -5339,6 +5400,12 @@ fn parse_server_cli(arguments: &[String]) -> Result<ServerCli, String> {
                     return Err("option --pid-file= needs a file name".to_string());
                 }
                 cli.pid_file = Some(Some(name));
+            }
+            value if refused_startup_reason(value).is_some() => {
+                return Err(format!(
+                    "{value} is not supported: {} (try --help for the supported options)",
+                    refused_startup_reason(value).unwrap_or_default()
+                ));
             }
             value if value.starts_with('-') => {
                 return Err(format!("unknown option '{value}'"));
@@ -39069,6 +39136,63 @@ mod quota_tests {
     }
 
     #[test]
+    fn cli_limit_errors_keep_the_shared_functional_tokens() {
+        // Short observed literals from the shipped compatibility surface. Only
+        // the functional phrases are compared; the surrounding ForceCraft prose
+        // is authored here and is deliberately different.
+        let observed_file_size = "maximum file size";
+        let observed_quota = "quota";
+
+        let st = default_state();
+        let files = vec![("//depot/big.bin".to_string(), 20u64)];
+        let file_error = quota_violation(&st, "alice", &files, &limits(10, 100, 100)).unwrap();
+        assert!(
+            file_error.contains(observed_file_size) && file_error.contains("20 bytes"),
+            "{file_error}"
+        );
+
+        let mut st = default_state();
+        st.files.insert("//depot/a.bin".to_string(), head(80, 1));
+        st.changes.insert(1, change(1, "alice"));
+        let depot_error = quota_violation(
+            &st,
+            "alice",
+            &[("//depot/a.bin".to_string(), 130u64)],
+            &limits(0, 0, 100),
+        )
+        .unwrap();
+        let user_error = quota_violation(
+            &st,
+            "alice",
+            &[("//depot/a.bin".to_string(), 130u64)],
+            &limits(0, 100, 0),
+        )
+        .unwrap();
+        for message in [&depot_error, &user_error] {
+            assert!(
+                message.contains(observed_quota) && message.contains("bytes"),
+                "{message}"
+            );
+        }
+
+        let flag_error = refused_startup_reason("-jrp").unwrap();
+        let all = [file_error.as_str(), depot_error.as_str(), user_error.as_str(), flag_error];
+        // Embedded-library diagnostics are not CLI behavior and are excluded
+        // from this comparison even when they contain size or limit words.
+        for library_text in [
+            "regex-syntax",
+            "protobuf",
+            "DWARF",
+            "allocation request is too large",
+            "buffer too large",
+        ] {
+            for message in all {
+                assert!(!message.contains(library_text), "{library_text}: {message}");
+            }
+        }
+    }
+
+    #[test]
     fn quota_violation_rejects_user_total() {
         let mut st = default_state();
         st.files.insert("//depot/a.bin".to_string(), head(60, 1));
@@ -51073,6 +51197,25 @@ mod launch_action_tests {
         assert!(error.contains("unknown option"), "{error}");
         let error = parse_server_cli(&args(&["stray"])).unwrap_err();
         assert!(error.contains("unexpected argument"), "{error}");
+    }
+
+    #[test]
+    fn observed_startup_flags_are_accepted_or_refused_by_name() {
+        for (flag, reason) in REFUSED_STARTUP_OPTIONS {
+            let error = parse_server_cli(&args(&[flag])).unwrap_err();
+            assert!(
+                error.contains(flag) && error.contains("not supported") && error.contains(reason),
+                "{flag}: {error}"
+            );
+        }
+        for flag in ["-a", "-b", "-jrp", "-xv", "--fieldname"] {
+            assert!(
+                SERVER_HELP.contains(flag),
+                "{flag} missing from help: {SERVER_HELP}"
+            );
+        }
+        let unknown = parse_server_cli(&args(&["--not-an-option"])).unwrap_err();
+        assert!(unknown.contains("unknown option"), "{unknown}");
     }
 
     #[test]

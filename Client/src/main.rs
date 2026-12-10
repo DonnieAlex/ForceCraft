@@ -21,6 +21,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// CLI supplies the human-readable sentence locally.
 const MOTD_EMPTY_NOTE: &str = "No Message of the Day is set.";
 
+/// Observed default of the `-b` batch size in the shipped compatibility
+/// surface. An explicit `-b N` still wins; only `-x` without `-b` uses this
+/// value.
+const DEFAULT_BATCH_SIZE: usize = 128;
+
 /// Terminal implementation of the session output sink. The writers are
 /// injected so command-level tests can assert which stream received each kind
 /// of output instead of inspecting the process by eye.
@@ -418,8 +423,9 @@ fn real_main(
     validate_output_options(&opts, &command)?;
     validate_command_options(&command, &cmd_args)?;
 
-    // `-x` supplies arguments from a file. The default batch is one argument
-    // per command; `-b` groups successive arguments into larger batches.
+    // `-x` supplies arguments from a file. Without `-b`, the observed
+    // compatibility default groups arguments into batches of 128; an explicit
+    // `-b N` still sets the group size.
     let batches: Vec<Vec<String>> = if let Some(file) = &opts.xargs {
         let arguments = read_argument_file(file)?;
         if arguments.is_empty() {
@@ -430,8 +436,7 @@ fn real_main(
         {
             return Err("-x cannot be combined with a spec read from stdin (-i)".to_string());
         }
-        let size = opts.batch_size.unwrap_or(1);
-        batch_arguments(&arguments, size)
+        batch_arguments(&arguments, effective_batch_size(&opts))
     } else {
         vec![Vec::new()]
     };
@@ -1106,6 +1111,12 @@ fn read_argument_file(path: &str) -> Result<Vec<String>, String> {
 
 fn batch_arguments(arguments: &[String], size: usize) -> Vec<Vec<String>> {
     arguments.chunks(size).map(|chunk| chunk.to_vec()).collect()
+}
+
+/// One explicit `-b N` overrides the observed default. Keeping the choice in
+/// one helper makes the batching rule testable without a server connection.
+fn effective_batch_size(opts: &Options) -> usize {
+    opts.batch_size.unwrap_or(DEFAULT_BATCH_SIZE)
 }
 
 /// Print a Message of the Day read. The server payload has no trailing
@@ -4828,7 +4839,7 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "  -b, --batch-size N     arguments per command when -x is used (default 1)"
+        "  -b, --batch-size N     arguments per command when -x is used (default 128)"
     );
     let _ = writeln!(text, "  -h, --help            this help");
     let _ = writeln!(text, "  -V, --version         client version");
@@ -5795,6 +5806,37 @@ mod tests {
     }
 
     #[test]
+    fn observed_language_and_encoding_tokens_keep_original_labels() {
+        // The short tokens are compatibility values; the sentences around them
+        // are ForceCraft's own wording and are not copied from the observed
+        // startup-help or message catalog.
+        let help = help_text(None);
+        for label in [
+            "-L, --language NAME",
+            "-C, --charset NAME",
+            "-Q, --command-charset NAME",
+        ] {
+            assert!(help.contains(label), "{label}: {help}");
+        }
+        assert!(help.contains("English only"), "{help}");
+        assert!(help.contains("UTF-8"), "{help}");
+
+        for value in ["utf8", "UTF-8", "utf-8"] {
+            validate_charset_value("-C", value)
+                .unwrap_or_else(|error| panic!("{value}: {error}"));
+        }
+        let charset_error = unsupported_charset("-C", "shift_jis");
+        assert!(charset_error.contains("UTF-8"), "{charset_error}");
+        assert!(charset_error.contains("wire charset=1"), "{charset_error}");
+        assert!(charset_error.contains("does not convert other encodings"), "{charset_error}");
+
+        let language_error = unsupported_language("-L", "fr");
+        assert!(language_error.contains("English messages only"), "{language_error}");
+        assert!(language_error.contains("no translation catalog"), "{language_error}");
+        assert!(!language_error.contains("set message language"), "{language_error}");
+    }
+
+    #[test]
     fn language_and_script_refusals_are_explicit() {
         for accepted in ["en", "EN", "en_US", "en-US.UTF-8", "C", "POSIX"] {
             validate_language_value("-L", accepted)
@@ -6474,6 +6516,46 @@ mod tests {
         assert_eq!(opts.output.format, Format::Json);
         assert!(opts.output.message_tags);
         assert!(opts.output.progress);
+    }
+
+    #[test]
+    fn argument_batches_use_the_observed_default_unless_overridden() {
+        assert_eq!(DEFAULT_BATCH_SIZE, 128);
+
+        let (opts, _, _) = parse_args(&strings(&["-x", "list.txt", "files"])).unwrap();
+        assert_eq!(opts.xargs.as_deref(), Some("list.txt"));
+        assert_eq!(opts.batch_size, None);
+        assert_eq!(effective_batch_size(&opts), 128);
+
+        let values: Vec<String> = (0..300).map(|index| format!("path-{index}")).collect();
+        let batches = batch_arguments(&values, effective_batch_size(&opts));
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![128, 128, 44]
+        );
+        assert_eq!(batches[0][0], "path-0");
+        assert_eq!(batches[2].last().map(String::as_str), Some("path-299"));
+
+        let (opts, _, _) =
+            parse_args(&strings(&["--xargs", "list.txt", "--batch-size", "4", "files"]))
+                .unwrap();
+        assert_eq!(effective_batch_size(&opts), 4);
+        assert_eq!(
+            batch_arguments(&values, effective_batch_size(&opts))
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![4; 75]
+        );
+    }
+
+    #[test]
+    fn global_help_reports_the_batch_default() {
+        let help = help_text(None);
+        assert!(
+            help.contains("-b, --batch-size N") && help.contains("(default 128)"),
+            "{help}"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Status: M0–M8 delivered. SQLite/WAL/CAS, streaming listings, strict-WAL
 durability, replication and the scoped security work are delivered.
-Last updated 2026-12-08.
+Last updated 2026-12-10.
 Scope: ForceCraft server, client-facing behaviour, administration UI
 Non-goal: reproducing or linking vendor code or its on-disk database format.
 Compatibility target: `p4` wire protocol and command semantics only.
@@ -632,6 +632,13 @@ remains opt-in; the default path keeps the whole-map snapshot.
       gzip handling, size-based eviction metrics and the documented option
       matrix for `-u/-e/-xD/-l/-m` and `P4POPTIONS`/`P4BROKEROPTIONS` (#595,
       EV-010 1387-1396). Direct listeners stay TLS 1.2 under decision 0012.
+- [x] CLI startup-help and error-text fidelity: the client `-b` default is 128
+      with explicit `-b N` unchanged, the startup-help token matrix for server,
+      proxy and broker lives in [`cli-flag-matrix.md`](cli-flag-matrix.md),
+      unimplemented server flags have named refusals, and focused quota,
+      frame-cap, banner and label comparisons are recorded in EV-010 1407–1416
+      (#597, `[PENDING]` until gated). Embedded-library diagnostics are excluded
+      from CLI error comparison.
 - [ ] Windows live service smoke (#235) and macOS support; see
       [`windows-service-smoke.md`](windows-service-smoke.md) and
       [`os-integration.md`](os-integration.md).

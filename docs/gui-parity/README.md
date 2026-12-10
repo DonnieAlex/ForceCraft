@@ -83,9 +83,9 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (records 1–1376 plus
-the client-correctness lane's 1397–1406; the intervening 1377–1396 range is
-owned by parallel batches, so the index is contiguous only after they land).
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (records 1–1416; the
+ranges 1377–1396, 1397–1406 and 1407–1416 belong to separate batches and are
+named in that directory's `README.md`. No earlier record was renumbered).
 Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
 and store+lazy modes. The last full workspace run recorded 1365 tests (server
@@ -108,6 +108,13 @@ Client-side refusal and bound coverage is collected in
 The matrix records the visible reason for each disabled family; the cap table
 gives one authoritative value and overflow behavior per user-visible bound.
 Both were compiled under #596 and are linked from EV-010 1403 and 1405.
+
+Command-line startup flags and error text are tracked in
+[`../cli-flag-matrix.md`](../cli-flag-matrix.md). The client argument-batch
+default is 128 with explicit `-b N` unchanged; server startup tokens outside
+the implemented set are refused by name. These are parse-level and focused
+text comparisons under #597 (EV-010 1407–1416), `[PENDING]` until gated; the
+desktop board does not claim CLI acceptance.
 
 ## 1. Purpose and rules of engagement
 

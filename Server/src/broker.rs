@@ -1632,10 +1632,8 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
 
     if !cli.quiet {
         crate::safe_eprintln!(
-            "forcecraft-broker: listening on {} -> {} ({} rule(s))",
-            listen.display(),
-            state.target.display(),
-            state.config.rules.len()
+            "{}",
+            startup_banner(listen.display(), state.target.display(), state.config.rules.len())
         );
     }
     state.log(&format!(
@@ -3432,6 +3430,18 @@ fn unix_timestamp() -> u64 {
         .as_secs()
 }
 
+/// One-line startup notice. The shipped compatibility surface prints a name
+/// followed by a single `starting` notice; this implementation reports the
+/// bound endpoint, the upstream and the loaded rule count instead, keeping the
+/// notice on one stream and one line.
+fn startup_banner(
+    listen: impl std::fmt::Display,
+    target: impl std::fmt::Display,
+    rules: usize,
+) -> String {
+    format!("forcecraft-broker: listening on {listen} -> {target} ({rules} rule(s))")
+}
+
 fn print_usage() {
     println!(
         "forcecraft-broker {BROKER_VERSION_DATE}\n\n\
@@ -3585,6 +3595,16 @@ command: opened
     message = "no";
 }
 "#;
+
+    #[test]
+    fn startup_banner_names_the_bound_endpoint_and_rule_count() {
+        let banner = startup_banner("127.0.0.1:1667", "127.0.0.1:1666", 3);
+        assert_eq!(
+            banner,
+            "forcecraft-broker: listening on 127.0.0.1:1667 -> 127.0.0.1:1666 (3 rule(s))"
+        );
+        assert!(!banner.contains('\n'));
+    }
 
     #[test]
     fn parses_upstream_crl_options() {

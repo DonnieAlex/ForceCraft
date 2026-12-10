@@ -1,0 +1,30 @@
+Evidence 1415 — narrow language and encoding label pass (issue #597)
+
+Recorded: 2026-12-10
+
+Observed tokens
+- The startup-help pass recovered the short compatibility tokens `-L`, `-C`,
+  `-Q`, `en`, `C`, `POSIX`, `utf8` and `utf-8`. Only the tokens were compared;
+  no catalog prose or translated text was retained.
+
+ForceCraft surface
+- Help labels: `-L, --language NAME`, `-C, --charset NAME` and
+  `-Q, --command-charset NAME`.
+- Accepted language spellings: en, C, POSIX and their case variants. Other
+  values are refused before a connection with a sentence naming the
+  English-only catalog.
+- Accepted charset spellings: utf8, utf-8 and UTF-8. Other values are refused
+  with a sentence naming the single `charset=1` wire encoding and the absence
+  of conversion.
+
+Tests
+- `observed_language_and_encoding_tokens_keep_original_labels` pins the three
+  help labels, the accepted UTF-8 spellings and the original wording of both
+  refusal sentences. It also checks that the ForceCraft refusal does not spell
+  an observed help sentence.
+- Existing language, charset and configuration tests cover the negative paths.
+
+Residual
+- No translation catalog or encoding conversion was added; the fixed UTF-8
+  boundary remains under the earlier charset decision. This pass compares
+  labels and tokens only.

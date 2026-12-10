@@ -1,0 +1,33 @@
+Evidence 1409 — server startup flag matrix (issue #597)
+
+Recorded: 2026-12-10
+
+Observed surface
+- The startup-help pass (1407) named a wide set of server options. The local
+  server already accepted -r, -p, -L, -J, -A, -q, -d, --daemonsafe, -f, -i,
+  -n, -v, -N, -C1, --pid-file, -jc, -jj, -jd, -jv, -z, -Z, -h and -V.
+
+Implemented
+- Accepted options keep their tokens and precedence. -J off remains the
+  no-journal value; checkpoint and journal modes keep their existing checks.
+- Every other observed startup token is now refused by name with an original
+  reason instead of the generic unknown-option error. The table lives in
+  REFUSED_STARTUP_OPTIONS; the same list is summarized in SERVER_HELP.
+- Groups: separate service routes (-a, -g, -t, -u); checkpoint/replay variants
+  (-b, -jcp, -jcpm, -jdp, -jdpm, -jr, -jrc, -jro, -jrp, -jvp, -jvv, -jvvp);
+  raw store tools (-c, -cshow, -Fm, -Fs, -k, -K, -xj, -xv, -xvU, -xx,
+  --fieldname, --jfield, --limit, --show-realtime); identity, type and
+  certificate setup (-Id, -P, -R, -m, -s, -S, -xD, -Gc, -Gf, -xi, -xu).
+
+Tests
+- `observed_startup_flags_are_accepted_or_refused_by_name` walks every refused
+  entry, asserts the flag and reason appear in the error, checks representative
+  tokens in the help text and confirms genuinely unknown options still report
+  `unknown option`.
+- Existing server CLI tests cover accepted flags, missing values and mode
+  conflicts.
+
+Residual
+- Refusal is an explicit documented divergence, not an implementation of the
+  corresponding service, replay or database utility. No reference peer was
+  driven through those flags.

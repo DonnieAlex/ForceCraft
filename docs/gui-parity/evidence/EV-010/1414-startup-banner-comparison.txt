@@ -1,0 +1,31 @@
+Evidence 1414 — proxy and broker startup banner comparison (issue #597)
+
+Recorded: 2026-12-10
+
+Observed surface
+- The startup notice of each shipped companion service is one line containing a
+  name token followed by a `starting` marker. The proxy notice and the broker
+  notice share that shape; the remaining startup prose is expressive and was
+  not retained.
+
+ForceCraft surface
+- `Server/src/proxy.rs::startup_banner` prints
+  `forcecraft-proxy: listening on … -> … (cache …)`.
+- `Server/src/broker.rs::startup_banner` prints
+  `forcecraft-broker: listening on … -> … (N rule(s))`.
+- Both are one line on stderr, are suppressed by -q and name the bound
+  endpoint, the upstream and one local fact (cache root or rule count).
+
+Tests
+- `startup_banner_names_the_bound_endpoint_and_cache` and
+  `startup_banner_names_the_bound_endpoint_and_rule_count` pin the exact
+  ForceCraft strings and assert a single line.
+
+Comparison
+- Matched: one line, one stream, quiet suppression, endpoint attribution.
+- Divergent by design: the ForceCraft sentence reports the bound endpoint and
+  local state rather than a generic startup marker. No observed prose is copied.
+
+Residual
+- The server banner was not part of this narrow companion-service pass; it is
+  already covered by its own startup and help tests.
