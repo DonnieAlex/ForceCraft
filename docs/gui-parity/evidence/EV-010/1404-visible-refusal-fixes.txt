@@ -1,0 +1,23 @@
+EV-010 1404 — verified refusal fixes (issue #596, 2026-12-10)
+
+Three disabled surfaces were verified in source as lacking a reachable reason:
+  - Preferences → Connections: the IP-specific ticket checkbox carried its
+    explanation only in a tooltip, which a disabled widget never reports;
+  - Preferences → Drag and Drop: three permanently disabled checkboxes had no
+    per-control reason at all;
+  - Unshelve: the forced overwrite checkbox was disabled with no visible
+    explanation.
+
+`disabled_checkbox_with_reason` now renders the disabled control and its reason
+as ordinary text. The four stable preference rows and the Unshelve reason are
+named constants; the test
+`client_correctness_tests::disabled_controls_carry_a_visible_reason_and_cap_labels_match_constants`
+rejects an empty label or a reason that does not begin with the explicit
+"Unavailable:" / "Required:" prefix.
+
+The Unshelve dialog's old "Conflict detection is limited" sentence was also
+incorrect once revision rows were available; it now states the real boundary
+described in EV-010 1400.
+
+No command, refusal condition or enabled state was relaxed: the controls stay
+off, and only the reachable explanation changed.

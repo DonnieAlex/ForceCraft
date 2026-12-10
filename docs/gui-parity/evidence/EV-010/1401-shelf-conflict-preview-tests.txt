@@ -1,0 +1,24 @@
+EV-010 1401 — shelf preview tests (issue #596, 2026-12-10)
+
+`client_correctness_tests::shelf_preview_uses_open_have_and_head_revisions`
+builds three shelf paths from deterministic FileEntry rows and maps:
+  - `//depot/a.txt`, shelf base #2, head #2, open in target 7 — finding
+    "Already open in the target changelist";
+  - `//depot/b.txt`, shelf base #3, have #2, head #3, open in change 9 —
+    finding "Have revision differs from the shelved base";
+  - `//depot/c.txt`, no open row, head #5 — finding "No local open row for the
+    shelved base".
+The rendered row text is asserted to contain `shelf base #2` and `head #5`, so
+the numbers shown to the user come from the records rather than being invented.
+
+`client_correctness_tests::shelf_preview_reports_revision_mismatch_and_stays_bounded`
+checks:
+  - base #4 with have #2 reports the have/base mismatch;
+  - base #4, have #4, head #4 open in change 9 reports "Open in another
+    changelist";
+  - 38 shelf paths produce exactly 32 rows and an omitted count of 6;
+  - a duplicate head row keeps the first revision, matching list order.
+
+Existing `shelf_workflow_tests` were rerun unchanged: subset shelve and
+restore, failed shelve restoration, delete confirmation, global promotion and
+failure paths all still pass. No shelve or unshelve command argument changed.

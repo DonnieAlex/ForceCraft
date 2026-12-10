@@ -1,0 +1,22 @@
+EV-010 1402 — Unshelve dialog preview surface (issue #596, 2026-12-10)
+
+The Unshelve window's "Preview / status" section now shows a bounded table of
+revision rows above Options. Each row names the depot path, the shelf base
+revision, the workspace have revision, the head revision and the finding. A
+shelf with no cached data shows the explicit "No shelf path has cached open or
+revision data in this workspace" message. The over-bound notice names the 32
+row limit and the number of paths left out.
+
+The earlier text claiming that no conflict detection existed was replaced by
+the accurate boundary note: revisions come from the loaded open, have and
+Files rows, shelf bodies are not fetched, and the server decides the final
+result. The target-conflict and existing-local-file warnings remain above the
+new table, so their information is not lost.
+
+The forced "Overwrite workspace files" checkbox keeps its disabled state and
+gains a visible reason line; the Unshelve button keeps the same preconditions
+and disabled text. Selection, subset inclusion, target choice, delete-after
+and the post-unshelve error path are unchanged.
+
+Residual: no live screenshot of this dialog was captured in batch 11; the
+preview model and its bounded text are covered by deterministic tests.

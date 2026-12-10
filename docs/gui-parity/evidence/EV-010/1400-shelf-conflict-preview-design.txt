@@ -1,0 +1,26 @@
+EV-010 1400 — bounded shelf-revision conflict preview design (issue #596, 2026-12-10)
+
+The Unshelve dialog previously counted paths already open in the target and
+workspace files that exist locally, but its status text said conflict detection
+was limited with no revision information. The ForceCraft implementation now
+adds a read-only preview built only from data already loaded by the client:
+
+  - shelf paths: the existing shelf row list (`ShelfInfo.files`);
+  - shelf base revision: the `rev` on the matching `user-opened` row;
+  - workspace have revision: the existing have map;
+  - head revision: the `rev` on the matching loaded Files row.
+
+`ShelfConflictRow` records the depot path plus the three revision numbers and
+one finding: have revision differs from the shelved base; head revision is
+newer than the shelved base; already open in the target changelist; open in
+another changelist; no local open row for the shelved base; or no difference in
+the loaded rows. Revision priorities are documented in the pure
+`shelf_conflict_finding` helper.
+
+Bounds: 32 preview rows and 512 characters per path. Paths past the row bound
+are counted and reported, not dropped. The note states that no shelf body is
+fetched and that the server still decides the final unshelve result.
+
+Command effect: none. `apply_unshelve`, the worker stages, the subset rules,
+the delete-after choice and the owner/super safeguards are unchanged. The
+preview does not open files, revert anything or add a new command.

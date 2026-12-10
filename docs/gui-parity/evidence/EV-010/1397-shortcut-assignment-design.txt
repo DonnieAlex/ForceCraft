@@ -1,0 +1,35 @@
+EV-010 1397 — local shortcut assignment design (issue #596, 2026-12-10)
+
+Scope: the desktop artifact exposes a shortcut-collision warning and a
+shortcut preferences page; the ForceCraft shell had global key handlers and
+menu labels but no editable assignments, no collision check and no persistence.
+This record describes the model added in `Gui/src/main.rs`; no compatibility
+token, command name or wire behavior changed.
+
+Editable set (ten commands, each with a shipped default chord):
+  Rename / Move F2; Go To Ctrl+G; System Info Ctrl+I; Help Contents F1;
+  Find Ctrl+F; Find File Ctrl+Shift+F; Revision Graph Ctrl+Shift+R;
+  Time-lapse View Ctrl+Shift+T; Typemap Editor Ctrl+Shift+A; Print Ctrl+P.
+
+Chord parsing accepts a letter, digit or F1-F12 key with optional Ctrl, Shift
+and Alt. `control` is accepted as a synonym; `command` is the portable spelling
+of Ctrl at dispatch time. Each chord is canonicalised before comparison, so
+`shift+ctrl+g` and `Ctrl+Shift+G` identify one key. Unsupported keys (arrows,
+Enter, Escape, page keys) are refused rather than stored.
+
+Reserved chords are the remaining observed literals: view-tab digit chords,
+Alt+L, undo/redo, table selection, the menu labels for check out, submit,
+revert, lock, unlock, open connection, diff, new changelist, folder history,
+get latest, diff against, shelve and refresh. These cannot be assigned to an
+editable command; a menu label and a global handler never silently claim the
+same chord.
+
+Persistence uses `ui.shortcut.<command>` keys in the existing settings map.
+Loading validates every saved chord and rejects the whole editable set when a
+store is colliding or malformed, falling back to the shipped defaults. Dispatch
+also re-checks the saved set and returns no action on overlap, so a hand-edited
+settings file cannot dispatch a chord twice.
+
+Residual: menu shortcuts that have no global handler stay read-only labels; the
+collision check covers the editable set against them, not remapping of every
+menu row.

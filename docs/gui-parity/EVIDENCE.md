@@ -49,6 +49,11 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > reviews, including the server/client/GUI fix lanes; 1277-1296 and 1307-1316
 > cover storage-modifier, forwarding and GUI label work.
 >
+> Client-correctness lane (2026-12-10): records 1397-1406 are named in
+> `evidence/EV-010/README.md`. The intervening 1377-1396 range belongs to
+> parallel batches, so the index check stays gapped until those lanes land;
+> no earlier number was renumbered.
+>
 > At this head the GUI suite passes 431 tests; the full workspace total is
 > 1365 (server 703, client 211, GUI 451);
 > `cargo check -p forcecraft-gui` is clean, and the 42/42 command, 70/70

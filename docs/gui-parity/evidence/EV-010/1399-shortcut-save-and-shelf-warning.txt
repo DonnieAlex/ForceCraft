@@ -1,0 +1,26 @@
+EV-010 1399 — Shortcuts page save path and visible warning (issue #596, 2026-12-10)
+
+`preferences_dialog` now routes page 10 to `pref_shortcuts_page` instead of the
+earlier "settings are not available in this build" text. The page lists all ten
+editable commands with a chord editor, the shipped default, a Save button and
+Revert / Reset actions.
+
+Save path:
+  - the draft is validated on every frame; one warning line is drawn per
+    duplicate, unsupported or reserved chord;
+  - Save is disabled while warnings exist and carries a disabled hover hint;
+  - a successful save canonicalises each chord, writes the `ui.shortcut.*`
+    keys through the versioned UI snapshot and reports "Shortcut assignments
+    saved" in the status bar;
+  - Revert restores the last saved set; Reset stages the defaults and states
+    explicitly that Save is still required;
+  - if a hand-edited store is colliding, the first chord press raises the same
+    warning on the page and no action runs.
+
+Focus rules from the previous hardcoded handlers are preserved: Rename / Move
+and Help Contents yield to text focus, and Rename / Move also yields to the
+focused data table. Other chords keep their previous no-dialog gating.
+
+No live pointer capture was taken for this page in this batch; the save logic
+is covered by the focused tests recorded in EV-010 1398 and the page wiring is
+a direct match arm in `preferences_dialog`.
