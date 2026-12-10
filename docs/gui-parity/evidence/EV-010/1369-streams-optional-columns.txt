@@ -21,7 +21,7 @@ Disposable seed script (/tmp/opencode/fc589-test/seed-streams.sh):
     Description:	Live capture child stream
     Options:	allsubmit unlocked notoparent nofromparent mergedown
     Paths:
-    	share ...
+    share ...
     EOF
     "$FCC" streams
     "$FCC" stream -o //streams/dev
