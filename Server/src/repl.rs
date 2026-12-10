@@ -19,8 +19,10 @@
 //! of their own clock. **Signed frames never carry the shared secret.**
 //!
 //! Legacy unsigned frames (which do carry the plain secret) can be accepted
-//! temporarily with `FORCECRAFT_REPL_ALLOW_LEGACY=1`; that switches replay and
-//! tamper protection off and is intended only for a rolling upgrade.
+//! temporarily with `FORCECRAFT_REPL_ALLOW_LEGACY=1`. They cannot be
+//! authenticated, so receivers admit them only on a fresh root and permit only
+//! an identical body afterwards; a root that has already accepted a signed
+//! snapshot never accepts an unsigned one.
 
 use crate::protocol::Message;
 use sha2::{Digest, Sha256};

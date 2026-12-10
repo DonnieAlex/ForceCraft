@@ -1,0 +1,15 @@
+Change-filetype picker storage requests (issue #575, 2026-12-09)
+
+The picker still shows the +C checkbox for a file whose recorded type already
+carries the server-assigned marker, but the control is disabled with an
+explanatory hover reason; it is no longer offered as an option that asks the
+store to compress a body. render_filetype keeps that marker in its canonical
+position so an existing type is not reordered when other modifiers are
+edited.
+
+filetype_storage_request_reason is called from App::filetype_validation before
+a reopen -t is started. A modifier set containing D returns the +D refusal; a
+set containing C returns the +C refusal plus the display-only explanation; a
+set with only ordinary modifiers returns no reason. Applying a type that asks
+for either storage form is therefore refused in the dialog, with the reason
+shown inline, instead of being sent to the server to fail later.

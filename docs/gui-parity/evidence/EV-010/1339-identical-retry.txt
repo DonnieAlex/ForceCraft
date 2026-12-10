@@ -1,0 +1,16 @@
+# Repeated identical unsigned frames (issue #578, 2026-12-10)
+
+`an_identical_legacy_frame_is_a_no_op_retry` sends the same unsigned v1 frame
+three times on one connection with the legacy opt-in enabled.
+
+- No rejection or error frame is returned for any of the three sends.
+- State stays at v1 in memory and after reload; no duplicate file, change, open
+  or have row appears.
+- The durable stamp and its mirror file stay at the values written by the first
+  apply, including the legacy digest prefix. A retry cannot move the guard
+  backwards or forwards.
+
+On the push receiver the identical unsigned body exits before the install
+path and is audited as no state change, matching the signed identical retry.
+On the pull path the same body refreshes the local copy without moving the
+guard.

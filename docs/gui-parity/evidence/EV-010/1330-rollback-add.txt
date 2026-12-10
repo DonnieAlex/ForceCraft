@@ -1,0 +1,18 @@
+# Failed add rollback (issue #577)
+
+Two-server loopback: a commit server with the test-only save fault armed and a
+read replica that stages the body and forwards the signed descriptor.
+
+`replication_content_write_save_failure_rolls_back_without_partial_state`
+sent `contentwrite add //depot/rollback.txt` with an 11-byte body. The reply
+contained `could not persist the change`, did not contain `added in change`,
+and did not carry the refresh notice.
+
+With the commit process still serving, `user-files //depot/...` did not list
+`rollback.txt`, `user-changes` did not list `Change 1`, and the archive path
+did not exist. The replica did not list the file either.
+
+After the fault was disarmed, a retry with a new body reported
+`rollback.txt - added in change 1` and the archive held the retry body. The
+same change number proves `next_change` and the counters were rolled back.
+The replica still showed no file until a pull. Test result: ok.

@@ -2,7 +2,8 @@
 
 Status: read-only replica mode · bounded in-server write/lock forwarding
 implemented · bounded single-file depot-content forwarding implemented ·
-multi-frame content commands blocked
+pull-only refresh announced in the success reply · post-verification save
+failures roll back · multi-frame content commands blocked
 
 ForceCraft has a single authoritative server process. That process owns depot
 content, changelists, opens and **all lock decisions**. There is no journal
@@ -119,9 +120,22 @@ under one state write lock and saved. The commit server never accepts
 `contentwrite` outside the signed forwarding envelope; a direct request is
 refused.
 
-A successful content write changes the commit server only. The replica keeps its
-previous snapshot until the next `p4 pull`; there is no read-your-writes
-guarantee on the replica and no local write is applied on a failed forward.
+A successful content write changes the commit server only. The success reply
+states explicitly that a replica's local view refreshes only on its next
+`p4 pull`, so a client is not surprised when an immediate local read is stale.
+There is no read-your-writes guarantee on the replica and no local write is
+applied on a failed forward. Applying the write locally would leave the replica
+with a partial version of the signed snapshot and a depot row the commit server
+does not own; pulling the signed snapshot is the only honest refresh path in
+this codebase.
+
+The commit handler captures the one file row, change row, two change counters
+and the archive bytes before installing them. If the durable save fails after
+verification, those rows, counters and the archive mirror are restored under
+the same write lock and the client receives an error rather than a success. The
+command is fail-stop for that request: no later save can commit a change that
+was reported as failed. The signed envelope, replay counter, allowlist and size
+cap are unchanged by the rollback.
 
 ### Topology and configuration
 
@@ -343,8 +357,47 @@ Operator implications:
   timestamp-only mirror and no database row refuse equal-timestamp retries
   because no payload digest is available; the next strictly newer snapshot
   migrates them to the paired form.
-- Legacy unsigned mode (`FORCECRAFT_REPL_ALLOW_LEGACY=1`) carries no ordering or
-  replay protection and is for rolling upgrades only.
+
+### Legacy unsigned snapshots
+
+`FORCECRAFT_REPL_ALLOW_LEGACY=1` still admits frames with no `ts`/`mac`, but
+those frames now have an ordering guard. A legacy frame carries the plain
+secret, so the peer is known, but it makes no claim that can be checked for
+freshness. The first unsigned snapshot a root accepts stores the SHA-256 digest
+of the exact payload bytes along with the time the receiver accepted it. That
+guard is committed in the same transaction as the state; the operator mirror is
+written only after that commit. The digest carries a `legacy-unsigned:` prefix
+so it cannot be mistaken for a signed stamp.
+
+From then on the receiver compares payload digests instead of timestamps:
+
+- A byte-identical re-send is idempotent. It leaves the state and the guard
+  unchanged; a repeated push makes no state change at all, and a pull refreshes
+  the local copy from the same body.
+- Any different unsigned body is refused. With no signed timestamp there is no
+  way to show that it is newer than the body already installed, so accepting it
+  could roll the root back to a captured snapshot.
+- A root that has accepted a signed snapshot refuses every unsigned frame,
+  even one with a body it has seen before. This includes a root whose only
+  record is a timestamp-only mirror from an older build. Enabling the legacy
+  opt-in therefore cannot weaken signed mode or downgrade an existing root.
+- When a legacy root starts receiving signed frames, the signed timestamp must
+  be strictly newer than the time recorded with the unsigned guard. That
+  installs the snapshot and replaces the legacy guard with a normal signed
+  stamp. A signed frame from the same second as the last unsigned apply is
+  refused; repeat it after the next second rather than deleting the stamp.
+
+Operator implications:
+
+- Seed an unsigned root only once. Plan the move to signed peers before the
+  snapshot body changes; after the first apply, only the identical body may be
+  re-sent.
+- Do not leave the legacy opt-in enabled as a permanent mode. It limits replay
+  but cannot authenticate a different body or prove that it is newer. A source
+  that must keep sending changed snapshots needs signed `ts`/`mac` frames.
+- A signed root cannot be migrated back to unsigned mode by configuration. To
+  change the snapshot source, restore the whole root from a verified backup
+  with the receiver stopped.
 
 `p4 push` now reports a rejection from the receiving server instead of treating
 every release frame as success.
@@ -395,7 +448,8 @@ and open decision on the commit server.
   carry. Use the broker or the commit server directly.
 - Applying a successful forwarded decision to the replica snapshot, including a
   content write. The replica keeps its previous snapshot until the next
-  `p4 pull`; there are no read-your-writes guarantees on the replica.
+  `p4 pull`; there are no read-your-writes guarantees on the replica. The
+  success reply says so explicitly.
 - Replica consistency checks, multi-commit-server failover or lock transfer.
 
 Those require a replication protocol and conflict model that do not exist in

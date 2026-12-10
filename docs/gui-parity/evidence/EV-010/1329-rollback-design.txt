@@ -1,0 +1,25 @@
+# Post-verification rollback design (issue #577)
+
+`commit_forwarded_content` now holds one state write lock from capture through
+the durable save. Before installing any row it captures only what one bounded
+content write can change:
+
+- the file row under both the requested and the stored key,
+- the change row at `next_change`,
+- the `change` and `maxCommitChange` counters,
+- `next_change`, the undo-body maps and their dirty/removed flags,
+- the archive mirror bytes at the depot path.
+
+`State` is not clonable and a whole-map copy would scale with the depot, so
+only these one-file rows are captured. The tracked map flags are restored too,
+so a failed write cannot queue an uncommitted row for the next save.
+
+If verification passes but the save fails, the captured values are restored
+under the same lock, the archive mirror is restored to its previous bytes (or
+removed for a new add), the mutation epoch and per-connection persist flag are
+reverted, and the client receives an error instead of a success. No later save
+can turn that reported failure into a committed change.
+
+`FORCECRAFT_TEST_FAIL_CONTENT_SAVE=<path>` is a test-only hook: while the named
+file exists, the save boundary returns a failure after verification. No
+operator configuration sets it.

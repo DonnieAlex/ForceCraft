@@ -1,0 +1,13 @@
+# Targeted checks (issue #578, 2026-12-10)
+
+- `CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo check -p forcecraft`: finished clean.
+- `./scripts/check-original-prose.sh`: `original-prose: ok`.
+- `git diff --check`: clean; no whitespace errors.
+- No new assets, binaries, screenshots or translations were added.
+- No new wire field, command name or accepted value was introduced. The change
+  is entirely on the receiver side of an already supported unsigned frame.
+
+`check-evidence-index.sh` becomes contiguous through 1346 once lanes #574,
+#575, #576 and #577 add their 1297-1336 records ahead of this lane. This lane
+adds 1337-1346 without renumbering any earlier record and does not claim those
+merged files are present in its own branch.

@@ -1,0 +1,24 @@
+Issue #574 summary and numbering boundary (2026-12-09/10)
+
+Delivered
+  - Profiled the mixed 300-session path by command with exact flags and a
+    temporary counter build; recorded the numbers in 1297-1298.
+  - Removed the per-commit write-side store setup from the coalescing writer by
+    giving it one long-lived connection, with the original per-save path kept as
+    a fallback and strict WAL unchanged (1299, 1304).
+  - Added a repeated-write regression test that checks exact state after a
+    simulated restart; 456 binary tests pass (1300).
+  - Re-measured mixed 300-session and 64-client full profiles in both modes
+    with three fresh-root runs per row (1301-1302).
+
+Accepted residual
+  The mixed store+lazy p50 does not close to the default path. In the
+  interleaved set it is 46.07 ms after the change against 42.34 ms before, with
+  68.77 ms p99 against 83.70 ms; both are within this host's run spread. The
+  measured cause is 150 cold store listings at about 35 ms each and commit
+  waits that overlap them, while the write-side open/pragma/schema setup is
+  about 0.5 ms per command (1303). No parity is claimed. The statement-reuse
+  experiment was reverted because it showed no gain.
+
+  This lane records 1297-1306. The next lane owns 1307 and above; nothing was
+  renumbered.

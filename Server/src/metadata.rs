@@ -2121,6 +2121,34 @@ pub static FAIL_REPLICATION_COMMIT: AtomicBool = AtomicBool::new(false);
 
 const REPLICATION_STAMP_KEY: &str = "replication-stamp";
 
+/// One write connection held by the long-lived persistence writer.
+///
+/// Opening the store applies WAL mode, the configured sync pragma and the
+/// idempotent schema batch. A burst of dirty commands used to pay that setup at
+/// every commit. The writer sets it up once and reuses the same connection for
+/// each transaction; the SQL, dirty-row handling and commit point are shared
+/// with the per-save path.
+pub(crate) struct WriterConnection {
+    conn: Connection,
+    root: String,
+}
+
+impl WriterConnection {
+    pub(crate) fn open(root: &str) -> io::Result<Self> {
+        let conn = open(root)?;
+        Ok(Self {
+            conn,
+            root: root.to_string(),
+        })
+    }
+
+    /// Commit the dirty state on this connection. The caller holds the state
+    /// write lock, so no other save can interleave with the transaction.
+    pub(crate) fn save(&mut self, state: &mut State) -> io::Result<()> {
+        save_on(&mut self.conn, &self.root, state, None).map(|_| ())
+    }
+}
+
 /// Read the durable replication stamp. A root that has never applied a signed
 /// snapshot has none; the caller may then fall back to a legacy stamp file.
 pub fn replication_stamp(root: &str) -> io::Result<Option<ReplicationStamp>> {
@@ -2177,6 +2205,22 @@ fn save_reporting_with_stamp(
     state: &mut State,
     stamp: Option<&ReplicationStamp>,
 ) -> io::Result<SaveReport> {
+    let mut conn = open(root)?;
+    save_on(&mut conn, root, state, stamp)
+}
+
+/// Commit one save on an already-open write connection.
+///
+/// The long-lived persistence writer keeps one connection so a burst of dirty
+/// commands does not reopen the database, re-run the WAL pragma and re-apply the
+/// schema batch for every commit. The transaction, sync mode and dirty-row
+/// handling below are exactly the same as the per-save path.
+pub(crate) fn save_on(
+    conn: &mut Connection,
+    root: &str,
+    state: &mut State,
+    stamp: Option<&ReplicationStamp>,
+) -> io::Result<SaveReport> {
     let file_dirty: Vec<String> = state.files.dirty_keys().iter().cloned().collect();
     let file_removed: Vec<String> = state.files.removed_keys().iter().cloned().collect();
     let change_dirty: Vec<u32> = state.changes.dirty_keys().iter().copied().collect();
@@ -2200,7 +2244,7 @@ fn save_reporting_with_stamp(
         .cloned()
         .collect();
 
-    let mut conn = open(root)?;
+    let changes_before = conn.total_changes();
     let tx = conn.transaction().map_err(io_err)?;
 
     // Serialize the meta row without walking the (potentially large) entity
@@ -2532,7 +2576,7 @@ fn save_reporting_with_stamp(
     }
 
     tx.commit().map_err(io_err)?;
-    report.sql_changes = conn.total_changes() as usize;
+    report.sql_changes = (conn.total_changes() - changes_before) as usize;
     // Every committed mutation can change a file head or history row. Clear
     // the read cache as part of the same commit boundary; the next read rebuilds
     // only what it needs.

@@ -5,12 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-09): records 1-1296 are present in this lane's tree and
-named below. This lane reserves 1347-1356; the ranges 1297-1306 (#574),
-1307-1316 (#575), 1317-1326 (#576), 1327-1336 (#577) and 1337-1346 (#578)
-belong to lanes that merge before this one, so no earlier record is renumbered
-and no placeholder stands in for another lane's work. The ranges 989-998 (#471), 999-1008 (#508),unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
-shelf metadata visibility, reshelve and unshelve target authorization, the
+Index status (2026-12-10): 1356 numbered records, contiguous 1-1356, and every
+record stays named below. The earlier 1-597 records are unchanged. The batch 2shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
@@ -3612,10 +3608,10 @@ record was renumbered.
 | [`1285-checks-and-boundary.txt`](1285-checks-and-boundary.txt) | #561 | Cargo checks, prose/whitespace checks and lane numbering boundary. |
 | [`1286-summary.txt`](1286-summary.txt) | #561 | Delivered behavior and the honest residual list. |
 
-Residual: the GUI typemap editor still labels +C/+D with their storage names;
-legacy tables can still display a +C label with no storage effect; ctext and
-cxtext stay accepted as compatibility spellings. No separate-host parity matrix
-was rerun by this lane.
+Residual: legacy tables can still display a +C label with no storage effect;
+ctext and cxtext stay accepted as compatibility spellings. No separate-host
+parity matrix was rerun by this lane. The GUI label residual was closed by
+#575 in records 1307-1316; the display marker remains a compatibility label.
 
 ## Bounded depot-content forwarding (issue #562, 2026-12-09)
 
@@ -3644,6 +3640,136 @@ Residual: the ordinary multi-frame content commands remain outside the subset,
 the replica needs a pull to see a forwarded write, and a failed state save after
 verification is reported as a failure without rolling back the in-memory change.
 
+## Mixed-session write setup (issue #574, 2026-12-09/10)
+
+The persistence writer now keeps one metadata write connection so a burst of
+commits does not repeat the WAL pragma and schema setup. Durability, dirty-row
+handling, strict WAL and the #554 read-only pool are unchanged. This lane adds
+1297-1306 after lane #562 recorded 1287-1296; no earlier record was renumbered.
+The mixed store+lazy p50 remains far above default: the profile attributes it
+to cold store listings and overlapping commit waits, not to the write-side open.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1297-mixed-profile-design.txt`](1297-mixed-profile-design.txt) | #574 | Exact flags, binaries, harness and per-command profiling method. |
+| [`1298-mixed-profile-by-command.txt`](1298-mixed-profile-by-command.txt) | #574 | Write-side setup counters, listing breakdown and the loaded-map finding. |
+| [`1299-write-setup-fix-design.txt`](1299-write-setup-fix-design.txt) | #574 | Reusable writer connection, unchanged semantics and reverted experiment. |
+| [`1300-write-reuse-tests.txt`](1300-write-reuse-tests.txt) | #574 | Repeated-write restart test and the full 456-test binary suite. |
+| [`1301-mixed-before-after.txt`](1301-mixed-before-after.txt) | #574 | Mixed 300-session before/after medians in both modes. |
+| [`1302-64-client-before-after.txt`](1302-64-client-before-after.txt) | #574 | 64-client full profile before/after in both modes. |
+| [`1303-residual-attribution.txt`](1303-residual-attribution.txt) | #574 | Measured cause of the remaining gap and its limits. |
+| [`1304-durability-and-boundary.txt`](1304-durability-and-boundary.txt) | #574 | Durability, strict WAL, dirty rows, read pool and file boundary. |
+| [`1305-checks.txt`](1305-checks.txt) | #574 | Targeted checks and evidence index result. |
+| [`1306-summary.txt`](1306-summary.txt) | #574 | Delivered work, accepted residual and numbering boundary. |
+
+Residual: the mixed store+lazy latency gap is not closed. p50 is 46.07 ms after
+the change against 42.34 ms before in the interleaved set, inside this host's
+run spread; the measured listing and commit-wait cost is documented in 1303
+instead of being presented as parity.
+## Honest filetype storage labels in the GUI (issue #575, 2026-12-09)
+
+The typemap editor and the change-filetype picker no longer describe +C as
+compressed storage or +D as delta storage. +C is labelled as a display-only
+compatibility marker, the checkbox that would request it is disabled, and +D
+is refused in typemap validation and in a filetype request. Stored spec text,
+including a legacy +C row, still round-trips verbatim and does not mark the
+editor dirty. This lane adds 1307-1316.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1307-modifier-help-prose.txt`](1307-modifier-help-prose.txt) | #575 | Original help and label wording for the display marker and the refusal. |
+| [`1308-typemap-validation.txt`](1308-typemap-validation.txt) | #575 | +D refused before a write; +C kept verbatim with a display-only warning; other tokens unchanged. |
+| [`1309-filetype-picker-refusal.txt`](1309-filetype-picker-refusal.txt) | #575 | Disabled marker checkbox and refusal before a reopen request. |
+| [`1310-legacy-c-round-trip.txt`](1310-legacy-c-round-trip.txt) | #575 | Stored +C row parses, renders and leaves the editor clean. |
+| [`1311-focused-tests.txt`](1311-focused-tests.txt) | #575 | Six focused tests, including the four added here; labels checked for the old claims. |
+| [`1312-gui-suite-and-check.txt`](1312-gui-suite-and-check.txt) | #575 | GUI suite 444 passed; cargo check clean. |
+| [`1313-prose-and-diff-checks.txt`](1313-prose-and-diff-checks.txt) | #575 | Original prose and whitespace pass; index gap 1297-1306 belongs to #574. |
+| [`1314-docs-and-numbering.txt`](1314-docs-and-numbering.txt) | #575 | GUI docs touched and the lane numbering boundary. |
+| [`1315-residual-and-boundary.txt`](1315-residual-and-boundary.txt) | #575 | No live frame; display marker preserved; compatibility and storage boundary unchanged. |
+| [`1316-summary.txt`](1316-summary.txt) | #575 | Delivered behavior, checks and residual list. |
+
+Residual: no live GUI frame was captured by this lane; a stored +C remains a
+display marker with no storage effect, and the exact-case "test a path" mirror
+gap from #560 is unchanged. The evidence index check must be rerun after #574
+lands with 1297-1306.
+## Case-mode folding and bounded preflight (issue #576, 2026-12-09)
+
+The folding boundary is settled as ASCII only: ASCII `A-Z` folds in the server
+and the GUI preview, and non-ASCII code points keep their exact values. The
+GUI "test a path" preview follows the `Case Handling` field of the last server
+info reply, falls back to exact case with an explicit note when that reply is
+unavailable, and the per-command ambiguity preflight uses a cached folded-name
+index invalidated on state write guard release. Exact spelling still wins and
+an ambiguous name is refused without selecting a variant. This lane adds
+1317-1326 after lane #575 recorded 1307-1316 and lane #574 owns 1297-1306; no
+earlier record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1317-case-folding-boundary.txt`](1317-case-folding-boundary.txt) | #576 | ASCII-only decision, non-ASCII examples and the server/GUI consistency boundary. |
+| [`1318-gui-mirror-mode.txt`](1318-gui-mirror-mode.txt) | #576 | Reported mode parsing, preview wording and the offline exact-case note. |
+| [`1319-index-design.txt`](1319-index-design.txt) | #576 | Folded-name buckets, per-namespace rule, invalidation and race handling. |
+| [`1320-one-million-fixture.txt`](1320-one-million-fixture.txt) | #576 | 1M-row fixture: 28.5 ms linear scan, 1.10 s rebuild, 578 ns warm median. |
+| [`1321-default-mode-regression.txt`](1321-default-mode-regression.txt) | #576 | Default exact-mode lookups, preflight and typemap matching regression. |
+| [`1322-cache-invalidation-tests.txt`](1322-cache-invalidation-tests.txt) | #576 | Cache reuse, generation bump, rebuild and namespace-scoped refusal tests. |
+| [`1323-gui-mirror-tests.txt`](1323-gui-mirror-tests.txt) | #576 | Five focused mirror tests and the 445-test GUI suite. |
+| [`1324-targeted-checks.txt`](1324-targeted-checks.txt) | #576 | Server/GUI tests, cargo check, original prose, whitespace and index results. |
+| [`1325-docs-and-numbering.txt`](1325-docs-and-numbering.txt) | #576 | Final boundary in the operator roadmap and the lane numbering boundary. |
+| [`1326-summary.txt`](1326-summary.txt) | #576 | Delivered behavior, mechanism and honest residual list. |
+
+Residual: Unicode folding stays out of scope, a mutation-heavy workload pays
+one index rebuild per state change, no live GUI frame was captured in this
+lane, and the local index check remains gapped until 1297-1316 merge.
+## Forwarded content-write state semantics (issue #577, 2026-12-09)
+
+A replica cannot install one row of a signed full-snapshot replacement without
+creating a divergent depot view, so the pull-only rule stays. The success reply
+now says so explicitly. A save failure after verification restores the one
+file, change, counter and archive state the command staged, and the client is
+never told a change succeeded unless it was durable. This lane adds 1327-1336.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1327-pull-only-decision.txt`](1327-pull-only-decision.txt) | #577 | Why no immediate replica-local view; pull remains the only honest refresh. |
+| [`1328-cli-notice.txt`](1328-cli-notice.txt) | #577 | Exact client notice on success and its absence on a failed write. |
+| [`1329-rollback-design.txt`](1329-rollback-design.txt) | #577 | Bounded one-file capture and restore under one state write lock. |
+| [`1330-rollback-add.txt`](1330-rollback-add.txt) | #577 | Failed add leaves no file, change or archive; retry reuses change 1. |
+| [`1331-no-partial-edit.txt`](1331-no-partial-edit.txt) | #577 | Failed edit preserves the prior revision and mirror; retry uses change 2. |
+| [`1332-two-server-refresh.txt`](1332-two-server-refresh.txt) | #577 | Two-server notice, stale replica view and visibility after pull. |
+| [`1333-focused-tests.txt`](1333-focused-tests.txt) | #577 | Replication, integration and binary suite results with the new test names. |
+| [`1334-checks.txt`](1334-checks.txt) | #577 | Cargo check, original prose, whitespace and evidence-index checks. |
+| [`1335-docs-and-boundary.txt`](1335-docs-and-boundary.txt) | #577 | Operator doc changes and the 1297-1326 numbering boundary. |
+| [`1336-summary.txt`](1336-summary.txt) | #577 | Delivered behavior and the honest residual list. |
+
+Residual: the replica still needs a pull for read-your-writes, ordinary
+multi-frame content commands remain outside the subset, the fault is injected
+by a test-only hook, and the live interoperability matrix was not rerun.
+## Legacy unsigned replay ordering (issue #578, 2026-12-10)
+
+An unsigned snapshot is now admitted only on a fresh root and only once with a
+given body. The receiver commits a prefixed payload digest with the state,
+accepts an identical re-send as a no-op, refuses any different unsigned body,
+and refuses unsigned frames entirely once a signed stamp exists. A signed
+upgrade must be strictly newer than the unsigned receipt time. Signed mode,
+the clock window and the forwarding path are unchanged. This lane adds 1337-1346.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1337-unsigned-ordering-rule.txt`](1337-unsigned-ordering-rule.txt) | #578 | First-apply digest guard, identical retry, refusal cases and signed upgrade rule. |
+| [`1338-fresh-legacy-root.txt`](1338-fresh-legacy-root.txt) | #578 | Fresh root installs v1, records the guard, and refuses a different unsigned body. |
+| [`1339-identical-retry.txt`](1339-identical-retry.txt) | #578 | Three identical unsigned frames leave state, stamp and mirror unchanged. |
+| [`1340-signed-upgrade.txt`](1340-signed-upgrade.txt) | #578 | Equal receipt time refused; a newer signed frame migrates the root; old bodies stay out. |
+| [`1341-no-downgrade.txt`](1341-no-downgrade.txt) | #578 | A signed root refuses unsigned frames even with the legacy opt-in enabled. |
+| [`1342-equal-timestamps.txt`](1342-equal-timestamps.txt) | #578 | Timestamp-only mirror blocks unsigned and equal-timestamp frames until a newer one arrives. |
+| [`1343-tests.txt`](1343-tests.txt) | #578 | Five new tests, 26 replication unit tests, 10 integration tests and 456 binary tests. |
+| [`1344-checks.txt`](1344-checks.txt) | #578 | Cargo check, prose and whitespace checks; lane numbering boundary. |
+| [`1345-docs-and-boundary.txt`](1345-docs-and-boundary.txt) | #578 | Operator doc changes; forwarded content-write state left to its own lane. |
+| [`1346-summary.txt`](1346-summary.txt) | #578 | Delivered behavior and the honest residual list. |
+
+Residual: a root with no durable guard from an older unsigned build cannot
+identify a first captured frame; changed bodies need signed frames; a signed
+upgrade in the same second as the last unsigned apply must be retried later.
+No live multi-server interoperability matrix was rerun by this lane.
 ## Broadened packaged desktop association (issue #579, 2026-12-09)
 
 The opt-in tarball helper now advertises the ten types the client opens as

@@ -1,0 +1,17 @@
+# Operator documentation and change boundary (issue #578, 2026-12-10)
+
+`docs/server-replication.md` now has a `Legacy unsigned snapshots` subsection
+under snapshot ordering and replay. It states the first-apply digest guard, the
+identical-body retry, the refusal of any different unsigned body, the refusal
+of unsigned frames on signed roots, the strictly-newer requirement for a signed
+upgrade and the operational consequences: seed once, move changed bodies to
+signed peers, keep the opt-in out of permanent service, and restore a whole
+root to change sources.
+
+`Server/src/repl.rs` describes the opt-in as admitting unsigned frames only on
+a fresh root and for identical bodies afterwards.
+
+The forwarded content-write decision and its state are untouched. This lane
+changes only the unsigned acceptance decision in the state snapshot receivers,
+the shared replay helpers and their tests. Signed ordering, the clock window,
+the forwarding counter store and the blob transport are unchanged.
