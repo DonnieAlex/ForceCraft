@@ -1,6 +1,6 @@
 # Server load benchmarks
 
-Status: repeatable harness + current baseline · 2026-12-09
+Status: repeatable harness + current baseline · 2026-12-10
 
 The harness is [`scripts/load-server.py`](../scripts/load-server.py). It starts
 a fresh server, creates real client workspaces, seeds content, and runs
@@ -95,7 +95,53 @@ The mixed 300-session p50 is an accepted residual: 30.43 ms on store+lazy
 against 3.63 ms on the default path after the fix (before: 34.98 ms). Half of
 those sessions run `add`, whose write-side store open, group commit and
 persistence writer are unchanged. See
-[`1214`](gui-parity/evidence/EV-010/1214-store-perf-mixed-after.txt).
+[`1214`](gui-parity/evidence/EV-010/1214-store-perf-mixed-after.txt). Issue
+#574 re-profiled and re-measured this row on new binaries; see the next section.
+
+<a id="current-baseline-2026-12-09-574"></a>
+## Current baseline (2026-12-09/10, issue #574)
+
+The persistence writer now reuses one metadata write connection instead of
+opening the store, applying the WAL pragma and applying the schema batch on
+every commit. Durability, dirty-row handling, strict WAL and the #554 read-only
+pool are unchanged. The table replaces the mixed and 64-client comparisons
+above as the current before/after measurement; older rows remain as historical
+records. Both binaries and every exact flag are named in
+[`1297`](gui-parity/evidence/EV-010/1297-mixed-profile-design.txt). Every value
+is the median of three fresh-root runs with zero errors, taken in an A/B/A/B/
+A/B sequence on the same shared host.
+
+| Measurement | Client | Path | Before | After | Evidence |
+|---|---|---|---:|---:|---|
+| Mixed 300-session p50 | `fccload` | default | 2.96 ms | 3.10 ms | [`1301`](gui-parity/evidence/EV-010/1301-mixed-before-after.txt) |
+| Mixed 300-session p99 | `fccload` | default | 20.16 ms | 31.15 ms | [`1301`](gui-parity/evidence/EV-010/1301-mixed-before-after.txt) |
+| Mixed 300-session p50 | `fccload` | store+lazy | 42.34 ms | 46.07 ms | [`1301`](gui-parity/evidence/EV-010/1301-mixed-before-after.txt) |
+| Mixed 300-session p99 | `fccload` | store+lazy | 83.70 ms | 68.77 ms | [`1301`](gui-parity/evidence/EV-010/1301-mixed-before-after.txt) |
+| 64-client read p50 | `p4` | default | 21.70 ms | 22.38 ms | [`1302`](gui-parity/evidence/EV-010/1302-64-client-before-after.txt) |
+| 64-client read throughput | `p4` | default | 5,195 reads/s | 5,054 reads/s | [`1302`](gui-parity/evidence/EV-010/1302-64-client-before-after.txt) |
+| 64-client read p50 | `p4` | store+lazy | 23.06 ms | 23.49 ms | [`1302`](gui-parity/evidence/EV-010/1302-64-client-before-after.txt) |
+| 64-client read throughput | `p4` | store+lazy | 4,988 reads/s | 4,749 reads/s | [`1302`](gui-parity/evidence/EV-010/1302-64-client-before-after.txt) |
+| 64-client server CPU | `p4` | default | 2.14 s | 2.09 s | [`1302`](gui-parity/evidence/EV-010/1302-64-client-before-after.txt) |
+| 64-client server CPU | `p4` | store+lazy | 2.58 s | 2.50 s | [`1302`](gui-parity/evidence/EV-010/1302-64-client-before-after.txt) |
+
+The other 64-client medians after the change are default 543 submits/s, 1,793
+syncs/s and 47.84 MiB, and store+lazy 481 submits/s, 1,722 syncs/s and 38.27 MiB
+([`1302`](gui-parity/evidence/EV-010/1302-64-client-before-after.txt)).
+
+### What the profile found, and the accepted residual
+
+The mixed storm does not take the targeted write prime: every `prepare_write_files`
+call sees a loaded map. Both modes open the store about once per commit, and the
+whole write-side open, WAL pragma and schema batch cost about 0.5 ms per command.
+The 150 store listings in the same run cost about 35 ms each in cumulative wall
+time (pooled-connection checkout, statement prepare and row work), and commit
+ack waits overlap those reads. Removing the repeated write setup therefore does
+not move the mixed p50 outside this host's spread, and no parity is claimed:
+store+lazy is 46.07 ms against 3.10 ms on default after the change. The exact
+counters, the all-files control, the reverted statement-reuse experiment and the
+measurement limits are in
+[`1298`](gui-parity/evidence/EV-010/1298-mixed-profile-by-command.txt) and
+[`1303`](gui-parity/evidence/EV-010/1303-residual-attribution.txt).
 
 ## Baseline before the store read fix (2026-12-08, commit `c42937a`)
 

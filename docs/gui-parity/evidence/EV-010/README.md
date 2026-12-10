@@ -3640,3 +3640,30 @@ earlier record was renumbered.
 Residual: the ordinary multi-frame content commands remain outside the subset,
 the replica needs a pull to see a forwarded write, and a failed state save after
 verification is reported as a failure without rolling back the in-memory change.
+
+## Mixed-session write setup (issue #574, 2026-12-09/10)
+
+The persistence writer now keeps one metadata write connection so a burst of
+commits does not repeat the WAL pragma and schema setup. Durability, dirty-row
+handling, strict WAL and the #554 read-only pool are unchanged. This lane adds
+1297-1306 after lane #562 recorded 1287-1296; no earlier record was renumbered.
+The mixed store+lazy p50 remains far above default: the profile attributes it
+to cold store listings and overlapping commit waits, not to the write-side open.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1297-mixed-profile-design.txt`](1297-mixed-profile-design.txt) | #574 | Exact flags, binaries, harness and per-command profiling method. |
+| [`1298-mixed-profile-by-command.txt`](1298-mixed-profile-by-command.txt) | #574 | Write-side setup counters, listing breakdown and the loaded-map finding. |
+| [`1299-write-setup-fix-design.txt`](1299-write-setup-fix-design.txt) | #574 | Reusable writer connection, unchanged semantics and reverted experiment. |
+| [`1300-write-reuse-tests.txt`](1300-write-reuse-tests.txt) | #574 | Repeated-write restart test and the full 456-test binary suite. |
+| [`1301-mixed-before-after.txt`](1301-mixed-before-after.txt) | #574 | Mixed 300-session before/after medians in both modes. |
+| [`1302-64-client-before-after.txt`](1302-64-client-before-after.txt) | #574 | 64-client full profile before/after in both modes. |
+| [`1303-residual-attribution.txt`](1303-residual-attribution.txt) | #574 | Measured cause of the remaining gap and its limits. |
+| [`1304-durability-and-boundary.txt`](1304-durability-and-boundary.txt) | #574 | Durability, strict WAL, dirty rows, read pool and file boundary. |
+| [`1305-checks.txt`](1305-checks.txt) | #574 | Targeted checks and evidence index result. |
+| [`1306-summary.txt`](1306-summary.txt) | #574 | Delivered work, accepted residual and numbering boundary. |
+
+Residual: the mixed store+lazy latency gap is not closed. p50 is 46.07 ms after
+the change against 42.34 ms before in the interleaved set, inside this host's
+run spread; the measured listing and commit-wait cost is documented in 1303
+instead of being presented as parity.
