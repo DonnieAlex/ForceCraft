@@ -5,10 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-09): 1316 numbered records are assigned. Records 1-1296
-and the added 1307-1316 are named below; lane #574 owns 1297-1306 and merges
-first, so the local index check reports that gap until the round branch carries
-it. No record was renumbered. The ranges 989-998 (#471), 999-1008 (#508),unused-helper removal and their checks. The batch 2 server protocol review records 919–928 cover
+Index status (2026-12-09): 1316 numbered records, contiguous 1-1316, and every
+record stays named below. The earlier 1-597 records are unchanged. The batch 2 server protocol review records 919–928 cover
 shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
@@ -3643,6 +3641,32 @@ Residual: the ordinary multi-frame content commands remain outside the subset,
 the replica needs a pull to see a forwarded write, and a failed state save after
 verification is reported as a failure without rolling back the in-memory change.
 
+## Mixed-session write setup (issue #574, 2026-12-09/10)
+
+The persistence writer now keeps one metadata write connection so a burst of
+commits does not repeat the WAL pragma and schema setup. Durability, dirty-row
+handling, strict WAL and the #554 read-only pool are unchanged. This lane adds
+1297-1306 after lane #562 recorded 1287-1296; no earlier record was renumbered.
+The mixed store+lazy p50 remains far above default: the profile attributes it
+to cold store listings and overlapping commit waits, not to the write-side open.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1297-mixed-profile-design.txt`](1297-mixed-profile-design.txt) | #574 | Exact flags, binaries, harness and per-command profiling method. |
+| [`1298-mixed-profile-by-command.txt`](1298-mixed-profile-by-command.txt) | #574 | Write-side setup counters, listing breakdown and the loaded-map finding. |
+| [`1299-write-setup-fix-design.txt`](1299-write-setup-fix-design.txt) | #574 | Reusable writer connection, unchanged semantics and reverted experiment. |
+| [`1300-write-reuse-tests.txt`](1300-write-reuse-tests.txt) | #574 | Repeated-write restart test and the full 456-test binary suite. |
+| [`1301-mixed-before-after.txt`](1301-mixed-before-after.txt) | #574 | Mixed 300-session before/after medians in both modes. |
+| [`1302-64-client-before-after.txt`](1302-64-client-before-after.txt) | #574 | 64-client full profile before/after in both modes. |
+| [`1303-residual-attribution.txt`](1303-residual-attribution.txt) | #574 | Measured cause of the remaining gap and its limits. |
+| [`1304-durability-and-boundary.txt`](1304-durability-and-boundary.txt) | #574 | Durability, strict WAL, dirty rows, read pool and file boundary. |
+| [`1305-checks.txt`](1305-checks.txt) | #574 | Targeted checks and evidence index result. |
+| [`1306-summary.txt`](1306-summary.txt) | #574 | Delivered work, accepted residual and numbering boundary. |
+
+Residual: the mixed store+lazy latency gap is not closed. p50 is 46.07 ms after
+the change against 42.34 ms before in the interleaved set, inside this host's
+run spread; the measured listing and commit-wait cost is documented in 1303
+instead of being presented as parity.
 ## Honest filetype storage labels in the GUI (issue #575, 2026-12-09)
 
 The typemap editor and the change-filetype picker no longer describe +C as
@@ -3650,8 +3674,7 @@ compressed storage or +D as delta storage. +C is labelled as a display-only
 compatibility marker, the checkbox that would request it is disabled, and +D
 is refused in typemap validation and in a filetype request. Stored spec text,
 including a legacy +C row, still round-trips verbatim and does not mark the
-editor dirty. This lane adds 1307-1316 after the 1297-1306 range owned by lane
-#574; it does not renumber an earlier record.
+editor dirty. This lane adds 1307-1316.
 
 | Artifact | Task | Observation |
 |---|---|---|
