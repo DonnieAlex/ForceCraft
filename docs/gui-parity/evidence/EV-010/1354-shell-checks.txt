@@ -1,0 +1,20 @@
+Evidence 1354 — targeted checks (issue #579, 2026-12-09)
+
+Commands run in the issue worktree:
+
+  bash -n scripts/install-gui-desktop-linux.sh
+  bash -n scripts/tests/test-install-gui-desktop.sh
+  bash -n scripts/tests/test-release-tarball-desktop.sh
+  bash -n scripts/check-release-tarball.sh
+  scripts/tests/test-install-gui-desktop.sh
+  scripts/tests/test-release-tarball-desktop.sh
+  scripts/check-original-prose.sh
+  git diff --check
+
+Results: all syntax checks silent and successful; prose check printed
+"original-prose: ok"; diff check silent. The helper check printed
+"78 passed, 0 failed" and the packaged check printed "39 passed, 0 failed".
+No display, built GUI, root access or desktop database was required.
+
+Confidence: high for the local checks; the full workspace gate is the
+orchestrator's round job, not this lane.

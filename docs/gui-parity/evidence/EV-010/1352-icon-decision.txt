@@ -1,0 +1,25 @@
+Evidence 1352 — no icon ships (issue #579)
+
+Policy check: docs/clean-room.md requires provenance for images and forbids
+vendor assets. The project mark under assets/logo is original and already has
+an ASSETS.md row, so original artwork is permitted by policy. The decision not
+to ship one is about packaging, not permission.
+
+The release archive is flat and can be unpacked anywhere. An Icon= line in a
+per-user entry generated from that directory could only point at a temporary
+unpack location; an icon theme file would additionally need an install path and
+a theme-name convention that the helper does not own. The generated entry has
+no Icon= key and the user can add one after installing a mark into an icon
+theme.
+
+Gate: scripts/check-release-tarball.sh now rejects *.desktop, *.xml, *.png,
+*.svg, *.ico and hicolor/* entries. The packaged test builds a throwaway
+archive with an extra forcecraft.png and observes:
+
+  "association or icon entry must not ship: forcecraft.png"
+
+No icon, screenshot, theme or vendor asset was added by this lane; ASSETS.md
+needed no new row.
+
+Confidence: high for the gate result; the install-path reasoning is a design
+decision documented in docs/os-integration.md.

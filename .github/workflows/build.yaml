@@ -350,9 +350,12 @@ jobs:
 
             The archive also contains `install-gui-desktop-linux.sh`. Desktop
             registration is opt-in: run that script from the unpacked directory
-            to add a per-user handler for `text/plain`. It does not change an
-            existing default; `./install-gui-desktop-linux.sh --uninstall`
-            removes the entry. See `docs/os-integration.md`.
+            to add a per-user handler for the text, code, configuration and PNG
+            types the client opens. `--mime` narrows that set; unsupported types
+            are refused with the reason. No icon ships: the flat archive has no
+            stable install path for one. The script does not change an existing
+            default; `./install-gui-desktop-linux.sh --uninstall` removes the
+            entry. See `docs/os-integration.md`.
 
             `forcecraft-sbom.cdx.json` is the CycloneDX 1.5 SBOM generated from
             the locked Cargo graph.

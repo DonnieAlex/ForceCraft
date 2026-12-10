@@ -1,0 +1,21 @@
+Evidence 1355 — documentation and numbering boundary (issue #579)
+
+Changed docs and packaging text:
+
+  docs/os-integration.md        supported type table, refusal table, icon
+                                decision, expanded test coverage
+  docs/release-clean-room.md    tarball checklist now names the supported set,
+                                the no-icon reason and the per-type checks
+  .github/workflows/build.yaml  release note describes the supported types,
+                                --mime narrowing and the no-icon decision
+  EV-010 README.md              this section and index rows 1347-1356
+
+Evidence numbering: this lane uses 1347-1356. The ranges 1297-1306 (#574),
+1307-1316 (#575), 1317-1326 (#576), 1327-1336 (#577) and 1337-1346 (#578)
+belong to lanes that merge before this one. No earlier record was renamed,
+moved or renumbered, and no placeholder was created for another lane's work.
+The numbered set is contiguous only in the integration tree once those lanes
+land; scripts/check-evidence-index.sh was not run as an owner check here.
+
+Confidence: high for the boundary statement; the integration order is owned by
+the orchestrator.

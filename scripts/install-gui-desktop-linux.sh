@@ -14,6 +14,10 @@
 # package. Linux x86_64 is the supported target; the Windows and macOS paths are
 # not covered by this script.
 #
+# The list below is deliberately bounded to what the client can actually open:
+# text/code/config files it previews and diffs, and PNG images it decodes.
+# Other types are refused by --mime with a reason instead of being advertised.
+#
 # Usage: scripts/install-gui-desktop-linux.sh [options]
 #
 # Run it as the same user who will use the desktop session. No display or
@@ -28,7 +32,22 @@ APP_NAME=forcecraft-gui
 DISPLAY_NAME=ForceCraft
 BIN=
 DESKTOP_DIR=
-MIME_LIST=text/plain
+
+# Text files are previewed and diffed line by line; the installed image loader
+# decodes PNG only. Every type here is one the GUI can open by local path.
+SUPPORTED_MIME=(
+    text/plain
+    text/markdown
+    text/x-rust
+    text/x-python
+    text/x-shellscript
+    text/x-csrc
+    text/x-chdr
+    application/json
+    application/yaml
+    image/png
+)
+MIME_LIST=$(IFS=';'; printf '%s;' "${SUPPORTED_MIME[*]}")
 MAKE_DEFAULT=0
 DRY_RUN=0
 UNINSTALL=0
@@ -38,8 +57,10 @@ usage() {
 Usage: scripts/install-gui-desktop-linux.sh [options]
 
 Install a per-user .desktop entry that opens local files in forcecraft-gui.
-The entry advertises a handler. It becomes the default only with --default,
-and then only for types that have no other default.
+The entry advertises a handler for text, code, configuration and PNG files.
+It becomes the default only with --default, and then only for types that have
+no other default. Unsupported types are refused with the reason; see
+docs/os-integration.md.
 
 Options:
   --bin PATH         forcecraft-gui binary
@@ -48,7 +69,9 @@ Options:
   --desktop-dir DIR  application directory
                      (default: $XDG_DATA_HOME/applications or
                       $HOME/.local/share/applications)
-  --mime LIST        semicolon-separated MIME types (default: text/plain)
+  --mime LIST        semicolon-separated supported MIME types (default: the
+                     full supported set: plain text, Markdown, Rust, Python,
+                     shell, C source/header, JSON, YAML and PNG)
   --default          also set the entry as default where no other handler owns
                      the type; existing defaults are never replaced
   --uninstall        remove the entry written by this script
@@ -62,6 +85,9 @@ Examples:
   scripts/install-gui-desktop-linux.sh --bin /usr/local/bin/forcecraft-gui
   scripts/install-gui-desktop-linux.sh --bin ./target/debug/forcecraft-gui \
       --mime "text/plain;text/x-rust;"
+  # A narrower set is fine; an unhandled type is refused, not advertised:
+  scripts/install-gui-desktop-linux.sh --mime "text/plain;image/png;"
+  # --mime "image/jpeg;" is refused: this build decodes PNG only.
   scripts/install-gui-desktop-linux.sh --uninstall
 EOF
 }
@@ -92,6 +118,33 @@ quote_exec() {
     printf '"%s"' "$value"
 }
 
+# Why a well-formed type is not advertised. Keep these reasons concrete: a
+# silent skip would leave the user believing the type was registered.
+mime_refusal_reason() {
+    case $1 in
+        image/jpeg|image/gif|image/bmp|image/webp|image/tiff|image/svg+xml)
+            echo "this build's image paths decode PNG only; other image pixels are measured but not rendered" ;;
+        application/pdf|application/postscript)
+            echo "the GUI has no document renderer for this type" ;;
+        audio/*|video/*)
+            echo "the GUI has no audio or video preview" ;;
+        application/octet-stream|application/x-executable|application/x-sharedlib)
+            echo "binary content is not previewed; use an external Open With program" ;;
+        inode/directory)
+            echo "folders are selected by workspace path, not by a desktop MIME association" ;;
+        *)
+            echo "not a text/config type or PNG that the GUI previews or diffs (see docs/os-integration.md)" ;;
+    esac
+}
+
+is_supported_mime() {
+    local wanted=$1 candidate
+    for candidate in "${SUPPORTED_MIME[@]}"; do
+        [[ $candidate == "$wanted" ]] && return 0
+    done
+    return 1
+}
+
 normalize_mime() {
     local raw=$1
     local item
@@ -102,6 +155,9 @@ normalize_mime() {
         [[ -n $item ]] || continue
         [[ $item =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*/[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]] \
             || die "invalid MIME type: $item"
+        if ! is_supported_mime "$item"; then
+            die "unsupported MIME type: $item ($(mime_refusal_reason "$item"))"
+        fi
         out+="${item};"
     done
     [[ -n $out ]] || die "--mime needs at least one type"

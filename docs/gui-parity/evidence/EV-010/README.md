@@ -5,9 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-10): 1346 numbered records, contiguous 1-1346, and every
-record stays named below. The earlier 1-597 records are unchanged. The batch 2
-shelf metadata visibility, reshelve and unshelve target authorization, the
+Index status (2026-12-10): 1356 numbered records, contiguous 1-1356, and every
+record stays named below. The earlier 1-597 records are unchanged. The batch 2shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
@@ -3771,3 +3770,30 @@ Residual: a root with no durable guard from an older unsigned build cannot
 identify a first captured frame; changed bodies need signed frames; a signed
 upgrade in the same second as the last unsigned apply must be retried later.
 No live multi-server interoperability matrix was rerun by this lane.
+## Broadened packaged desktop association (issue #579, 2026-12-09)
+
+The opt-in tarball helper now advertises the ten types the client opens as
+local paths: plain text, Markdown, Rust, Python, shell, C source and header,
+JSON, YAML and PNG. Well-formed types outside that set are refused with the
+reason, `--default` still leaves existing handlers alone, and `--uninstall`
+removes only this entry. No icon ships: the original project mark is allowed by
+policy, but a flat archive has no stable icon install path. This lane adds
+1347-1356 after the reserved 1297-1346 ranges of lanes #574-#578; no earlier
+record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1347-desktop-type-decision.txt`](1347-desktop-type-decision.txt) | #579 | Supported-type decision from text preview/diff and PNG-only image decoding. |
+| [`1348-supported-types.txt`](1348-supported-types.txt) | #579 | Exact generated MimeType line, per-type assertions and a narrow --mime list. |
+| [`1349-refusal-reasons.txt`](1349-refusal-reasons.txt) | #579 | Refusal message for each unsupported category; a mixed list writes no entry. |
+| [`1350-default-and-uninstall.txt`](1350-default-and-uninstall.txt) | #579 | Existing, self-owned and unreadable defaults; eight unclaimed types set; uninstall. |
+| [`1351-help-and-validation.txt`](1351-help-and-validation.txt) | #579 | Help text, syntax-first validation and supported-set membership check. |
+| [`1352-icon-decision.txt`](1352-icon-decision.txt) | #579 | No icon ships: policy permits the original mark, packaging has no stable path; gate refuses icons. |
+| [`1353-packaging-checker.txt`](1353-packaging-checker.txt) | #579 | Tarball gate, per-type and icon checks, packaged install/refusal/default/uninstall. |
+| [`1354-shell-checks.txt`](1354-shell-checks.txt) | #579 | Syntax, prose, diff and both shell checks: 78 and 39 passes. |
+| [`1355-docs-and-boundary.txt`](1355-docs-and-boundary.txt) | #579 | Operator/release/workflow prose updates and the reserved numbering boundary. |
+| [`1356-summary.txt`](1356-summary.txt) | #579 | Delivered behavior and the honest residual list. |
+
+Residual: the index is contiguous only after the five preceding lanes land;
+no live desktop double-click was captured, no real default handler was changed,
+and other image formats stay outside the advertised set.
