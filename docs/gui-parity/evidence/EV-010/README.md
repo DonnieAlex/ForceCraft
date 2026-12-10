@@ -3640,3 +3640,32 @@ earlier record was renumbered.
 Residual: the ordinary multi-frame content commands remain outside the subset,
 the replica needs a pull to see a forwarded write, and a failed state save after
 verification is reported as a failure without rolling back the in-memory change.
+
+## Legacy unsigned replay ordering (issue #578, 2026-12-10)
+
+An unsigned snapshot is now admitted only on a fresh root and only once with a
+given body. The receiver commits a prefixed payload digest with the state,
+accepts an identical re-send as a no-op, refuses any different unsigned body,
+and refuses unsigned frames entirely once a signed stamp exists. A signed
+upgrade must be strictly newer than the unsigned receipt time. Signed mode,
+the clock window and the forwarding path are unchanged. This lane adds
+1337-1346 after lanes #574, #575, #576 and #577 record 1297-1336; no earlier
+record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1337-unsigned-ordering-rule.txt`](1337-unsigned-ordering-rule.txt) | #578 | First-apply digest guard, identical retry, refusal cases and signed upgrade rule. |
+| [`1338-fresh-legacy-root.txt`](1338-fresh-legacy-root.txt) | #578 | Fresh root installs v1, records the guard, and refuses a different unsigned body. |
+| [`1339-identical-retry.txt`](1339-identical-retry.txt) | #578 | Three identical unsigned frames leave state, stamp and mirror unchanged. |
+| [`1340-signed-upgrade.txt`](1340-signed-upgrade.txt) | #578 | Equal receipt time refused; a newer signed frame migrates the root; old bodies stay out. |
+| [`1341-no-downgrade.txt`](1341-no-downgrade.txt) | #578 | A signed root refuses unsigned frames even with the legacy opt-in enabled. |
+| [`1342-equal-timestamps.txt`](1342-equal-timestamps.txt) | #578 | Timestamp-only mirror blocks unsigned and equal-timestamp frames until a newer one arrives. |
+| [`1343-tests.txt`](1343-tests.txt) | #578 | Five new tests, 26 replication unit tests, 10 integration tests and 456 binary tests. |
+| [`1344-checks.txt`](1344-checks.txt) | #578 | Cargo check, prose and whitespace checks; lane numbering boundary. |
+| [`1345-docs-and-boundary.txt`](1345-docs-and-boundary.txt) | #578 | Operator doc changes; forwarded content-write state left to its own lane. |
+| [`1346-summary.txt`](1346-summary.txt) | #578 | Delivered behavior and the honest residual list. |
+
+Residual: a root with no durable guard from an older unsigned build cannot
+identify a first captured frame; changed bodies need signed frames; a signed
+upgrade in the same second as the last unsigned apply must be retried later.
+No live multi-server interoperability matrix was rerun by this lane.

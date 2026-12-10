@@ -1,0 +1,16 @@
+# Equal timestamps and timestamp-only mirrors (issue #578, 2026-12-10)
+
+`a_timestamp_only_mirror_keeps_unsigned_and_equal_timestamp_frames_out` seeds a
+root with only an older timestamp mirror and no database stamp.
+
+- An unsigned frame is refused because the mirror records a signed history.
+- A signed v1 frame at exactly that timestamp is refused with the existing
+  `without a payload digest` reason. There is no digest to show that it is the
+  body that was applied earlier, so last-write-wins is not allowed.
+- A signed v1 frame one second later installs and writes a paired stamp, which
+  migrates the root to the current form.
+
+The earlier signed equal-timestamp tests still pass: an identical body at the
+same timestamp is a harmless re-send, and a different body at the same
+timestamp is refused. The legacy rule adds the receipt-time comparison for a
+root that last accepted an unsigned body.

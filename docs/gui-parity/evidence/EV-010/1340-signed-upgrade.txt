@@ -1,0 +1,19 @@
+# Mixed unsigned-to-signed upgrade (issue #578, 2026-12-10)
+
+`a_legacy_root_upgrades_only_to_a_strictly_newer_signed_snapshot` applies an
+unsigned v1 body, then presents signed v2 frames.
+
+- A signed frame stamped at the same second as the unsigned receipt is refused
+  with `not newer than the unsigned snapshot already applied here`; state and
+  guard stay at v1. It cannot claim freshness from a time the unsigned sender
+  never supplied.
+- A signed frame one second later installs v2. Its stamp now holds that real
+  timestamp and a bare payload digest, with no legacy prefix.
+- Replaying the old unsigned v1 frame after that is refused with the signed
+  stamp message; the root stays at v2.
+- Re-sending the identical signed v2 at its own timestamp is still accepted as
+  an idempotent retry, while signed v1 at an older timestamp is refused as
+  `older than the state already applied here`.
+
+The upgrade moves the guard forward only; a captured body from either mode
+cannot roll the root back after it.

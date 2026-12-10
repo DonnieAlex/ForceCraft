@@ -1,0 +1,19 @@
+# Focused test runs (issue #578, 2026-12-10)
+
+New tests in `Server/src/main.rs`:
+
+- `a_fresh_legacy_root_guards_the_first_unsigned_snapshot`
+- `an_identical_legacy_frame_is_a_no_op_retry`
+- `a_legacy_root_upgrades_only_to_a_strictly_newer_signed_snapshot`
+- `a_signed_root_refuses_an_unsigned_snapshot`
+- `a_timestamp_only_mirror_keeps_unsigned_and_equal_timestamp_frames_out`
+
+`CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo
+test -p forcecraft replication` at this branch head: 26 binary unit tests and
+10 replication integration tests passed, 0 failed. The pre-existing signed
+replay, clock-window, blob-fetch and forwarding tests still pass unchanged.
+
+`CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target cargo
+test -p forcecraft --bin forcecraft` at this branch head: 456 passed, 0 failed.
+Later lanes may change the total when they merge; these numbers describe the
+state in which the new tests were run.
