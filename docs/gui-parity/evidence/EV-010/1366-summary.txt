@@ -28,5 +28,5 @@ Residual still explicit
 - Skip-unchanged shelving and revert-before-unshelve remain unavailable.
 - No live GUI frame was captured in this lane; the GUI actions are covered by
   deterministic tests and the server paths by live client runs.
-- The default-parallel server suite retains a pre-existing environment-variable
-  race in a download-resume test; see 1365.
+- The merge of origin/master needed a test-only lock-order adjustment in the
+  download-resume helpers; see 1365. No production command behavior changed.

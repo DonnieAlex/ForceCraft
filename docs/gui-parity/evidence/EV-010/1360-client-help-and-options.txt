@@ -4,8 +4,8 @@ Branch: issue/588-shelf-subsets
 
   CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
     cargo test -p forcecraft-client
-  result: all unit, integration and golden tests passed (68 unit tests in the
-  binary suite plus 9 output-golden tests; other targets reported 0 tests).
+  result: all suites passed (134 session/protocol tests, 68 binary unit tests,
+  9 output-golden tests; the remaining targets reported 0 tests).
 
 documented_command_options_are_implemented_or_refused
 - `shelve -c 12 -S //streams/dev`, `shelve -c 12 //depot/a.txt`,

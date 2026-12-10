@@ -19050,6 +19050,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .cloned()
                     .collect();
                 if let Some(rec) = st.changes.get_mut(&target) {
+                    if rec.shelf_specs.len() + copied_specs.len() > MAX_SHELF_SPECS {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "285220263",
+                            "A shelf keeps at most %limit% stream specs.",
+                            &[("limit", &MAX_SHELF_SPECS.to_string())],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     rec.shelved.append(&mut copied);
                     rec.shelf_specs.append(&mut copied_specs);
                     rec.status = "shelved".to_string();
@@ -46695,6 +46706,49 @@ mod lazy_write_tests {
     }
 
     #[test]
+    fn reshelve_refuses_to_exceed_the_stream_spec_bound() {
+        let root = scratch("reshelve-spec-bound");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = loaded_for_write(&root_s, false, |state| {
+            ordinary_users(state);
+            let mut source = shelf_change(&root_s, "alice", false);
+            source.shelved.clear();
+            source.files.clear();
+            for index in 0..MAX_SHELF_SPECS {
+                let name = format!("//streams/s{index}");
+                let text = format!("Stream:\t{name}\n");
+                source.shelf_specs.push(ShelvedSpec {
+                    name,
+                    digest: md5_hex(text.as_bytes()),
+                    text,
+                });
+            }
+            state.changes.insert(7, source);
+            let mut target = shelf_change(&root_s, "alice", false);
+            target.number = 8;
+            target.shelved.clear();
+            target.shelf_specs.push(ShelvedSpec {
+                name: "//streams/existing".to_string(),
+                text: "Stream:\t//streams/existing\n".to_string(),
+                digest: md5_hex(b"Stream:\t//streams/existing\n"),
+            });
+            state.changes.insert(8, target);
+        });
+        assert_eq!(state.read_ok().changes.get(&7).unwrap().shelf_specs.len(), MAX_SHELF_SPECS);
+        let mut reshelve = message("user-reshelve", "alice", "ws1", "/ws");
+        reshelve.put("", "-s").put("", "7").put("", "-c").put("", "8");
+        let frames = decode_all(&run(&root_s, &state, &[reshelve]));
+        assert!(frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .is_some_and(|text| text.contains("at most %limit% stream specs"))
+        }), "an over-bound copy is refused");
+        let loaded = metadata::load(&root_s).expect("state persisted");
+        assert_eq!(loaded.changes.get(&8).unwrap().shelf_specs.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_shelved_stream_spec_restores_only_with_write_access() {
         let root = scratch("shelf-stream-restore");
         let root_s = root.to_string_lossy().into_owned();
@@ -48909,10 +48963,13 @@ mod download_resume_tests {
     }
 
     fn run_sync(content: &[u8], resume_cap: bool, request: Option<Message>) -> Vec<Message> {
+        // Take the process-wide store lock before the audit lock. Other test
+        // modules hold the store lock while they call request helpers, so the
+        // reverse order would deadlock under parallel execution.
+        let _store = snapshot_mode();
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let _store = snapshot_mode();
         let root = temp_root("sync");
         let root_s = root.to_string_lossy().into_owned();
         // Store the body as a blob and keep the record lazy, matching the
@@ -48973,10 +49030,10 @@ mod download_resume_tests {
         target: Option<&str>,
         request: Option<Message>,
     ) -> Vec<Message> {
+        let _store = snapshot_mode();
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let _store = snapshot_mode();
         let root = temp_root("print");
         let root_s = root.to_string_lossy().into_owned();
         let mut body_content = content.to_vec();
@@ -49119,10 +49176,10 @@ mod download_resume_tests {
         opened: bool,
         lazy_history: bool,
     ) -> (Vec<Message>, Arc<RwLock<State>>) {
+        let _store = snapshot_mode();
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let _store = snapshot_mode();
         let root = temp_root("sync-rev");
         let root_s = root.to_string_lossy().into_owned();
         let mut revisions = Vec::new();

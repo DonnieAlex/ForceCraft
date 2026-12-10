@@ -13,7 +13,9 @@ Restart:
 - The server process was stopped before the record was written; no test
   process or background server was left running.
 
-Checks (shared CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target):
+Checks after merging origin/master (shared CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target):
+- cargo test -p forcecraft --bin forcecraft: 469 passed, 0 failed, 1 ignored
+  in the default parallel mode.
 - cargo test -p forcecraft-client: passed (unit, integration and golden suites).
 - cargo test -p forcecraft-gui: 451 passed, 0 failed, 1 ignored.
 - cargo check -p forcecraft: finished clean.
@@ -22,11 +24,9 @@ Checks (shared CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/ta
   contiguous 1..1356, all indexed.
 - git diff --check: clean.
 
-Server check note:
-- `cargo test -p forcecraft --bin forcecraft` in the default parallel mode
-  intermittently failed a pre-existing download-resume print test because the
-  process-wide metadata-store environment variable is changed by other tests
-  in the same suite. The same suite with `--test-threads=1` passed:
-  468 passed, 0 failed, 1 ignored. Focused shelf tests in 1358 and 1359 passed
-  in the default mode. The environment-isolation fix is tracked separately
-  and was not changed in this lane.
+Merge note:
+- origin/master brought in a download-resume isolation fix that held the
+  process-wide store lock after the audit lock. That inverted the lock order
+  used by other test modules and made the full parallel suite wait forever.
+  The three download-resume request helpers now take the store lock first;
+  the full suite is green again. No production command behavior changed.
