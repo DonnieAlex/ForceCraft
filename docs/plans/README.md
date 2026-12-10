@@ -126,7 +126,7 @@ completion.
 | 6 | 2026-12-09 | 9 (#554–#562) | #573 | `677593a` |
 | 7 | 2026-12-10 | 6 (#574–#579) | #586 | `7768226` |
 | 8 | 2026-12-10 | 2 (#588–#589) | #593 | `2a6538a` |
-| 9 | 2026-12-10 | 5 (#594–#598) | pending | pending |
+| 9 | 2026-12-10 | 5 (#594–#598) | #605 | `fe6a7b0` |
 
 The commit column records the refresh branch head; the PR column links its
 merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448;
