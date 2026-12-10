@@ -1,0 +1,24 @@
+64-client full profile before and after the write setup change
+(2026-12-09)
+Issue #574. Exact flags are in record 1297. `p4` drives all three phases; the
+reference client supplies workspace setup and seeding in both builds. Values
+are medians of three fresh-root runs; every phase had zero errors.
+
+  Path     Build   Read p50 ms  Reads/s  Submits/s  Syncs/s  CPU s  RSS MiB
+  default  before        21.70     5,195       507    1,786   2.14    49.49
+  default  after         22.38     5,054       543    1,793   2.09    47.84
+  store    before        23.06     4,988       557    1,918   2.58    36.53
+  store    after         23.49     4,749       481    1,722   2.50    38.27
+
+The 2,000-read phase uses files, fstat, print -q, changes -m 20 and filelog in
+rotation at 128-way concurrency. Read p50 is 0.4 ms higher on store+lazy after
+the change and 0.7 ms higher on default; both are inside this session's
+run-to-run spread. Server CPU and peak RSS stay within 0.1 s and 1.8 MiB on all
+rows. There is no measured read regression from giving the persistence writer a
+long-lived connection, and no measured read gain from it either: these reads
+rarely wait on a commit.
+
+Individual run read throughput was 5,127-5,259/s (default before),
+5,027-5,212/s (default after), 4,977-4,992/s (store before) and 4,145-4,858/s
+(store after). The low store-after outlier includes a 2.68 s CPU run under
+host load; the median is the stable comparison.

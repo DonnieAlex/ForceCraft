@@ -1,0 +1,22 @@
+Case-mode folding close-out (issue #576, 2026-12-09)
+
+Delivered:
+- One documented folding boundary: ASCII A-Z only, mirrored in the server and
+  the GUI, with non-ASCII code points kept exactly.
+- The GUI typemap path preview follows the server's reported case mode and
+  states that it is using exact case when the mode is unavailable.
+- A cached folded-name index replaces the per-command linear ambiguity scan,
+  invalidated on state write guard release and keyed by state identity and
+  generation. Exact spelling wins, ambiguous names are refused, and no variant
+  is selected silently.
+- A 1M-row latency fixture, default-mode regression, cache invalidation tests
+  and five GUI mirror tests.
+
+Mechanism: the first preflight after a change builds the index; later commands
+perform one hash lookup per namespace. The 1M-row run measured a 578 ns warm
+median against a 28.5 ms linear scan, with a 1.10 s one-time rebuild.
+
+Residual: Unicode case folding is out of scope by decision. A mutation-heavy
+workload pays one index rebuild after each state change. No live GUI frame was
+captured in this lane, and the evidence index check stays gapped locally until
+the two earlier lanes carrying 1297-1316 merge.

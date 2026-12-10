@@ -1348,13 +1348,34 @@ const TYPEMAP_BASE_TYPES: [&str; 13] = [
     "utf32be",
     "utf32le",
 ];
-/// Modifiers accepted by the server's filetype parser. Modifiers are
-/// case-sensitive; `+ko` is a single modifier, not `+k` followed by `+o`, and
-/// retention keeps the `+S1`..`+S3` spelling. `+E` and `+X` need an archive
-/// trigger that this server does not run, so they are rejected explicitly.
-const TYPEMAP_MODIFIERS: [&str; 13] = [
-    "l", "S", "S1", "S2", "S3", "C", "w", "x", "k", "ko", "m", "D", "F",
+/// Modifiers accepted in typemap rows. Modifiers are case-sensitive; `+ko` is
+/// a single modifier, not `+k` followed by `+o`, and retention keeps the
+/// `+S1`..`+S3` spelling. `+C` stays accepted only so a stored row can round
+/// trip: it is the server-assigned display marker, not a storage request.
+/// `+D` is refused before mutation, and `+E`/`+X` need an archive trigger this
+/// server does not run, so all three are rejected explicitly.
+const TYPEMAP_MODIFIERS: [&str; 12] = [
+    "l", "S", "S1", "S2", "S3", "C", "w", "x", "k", "ko", "m", "F",
 ];
+
+/// Help shown above the typemap table. It names the display-only role of `+C`
+/// and the refusal of `+D` instead of promising storage the server does not
+/// provide.
+const TYPEMAP_MODIFIER_HELP: &str = "First matching row wins. Base types: text, binary, symlink, \
+    apple, resource, unicode, utf8/16/32 variants. Modifiers: +l exclusive open (one client may \
+    edit/delete), +S head-only (or +S1..+S3 to retain that many revisions), +C display-only \
+    compatibility marker assigned when the server maps a type, +w writable, +x executable, \
+    +k/+ko keyword, +m modtime, +F full storage. +D is refused: delta storage is not implemented \
+    by this content-addressed store. +X needs an archive trigger, which this server does not run, \
+    so it is not accepted.";
+
+/// Refusal reasons shared by the client-side editors. They match the server's
+/// storage decision: a literal `+C`/`+D` asks for a form this store cannot
+/// provide, while a stored `+C` typemap marker is kept verbatim for display.
+const COMPRESSED_REQUEST_REFUSAL: &str =
+    "+C is refused: compressed storage is not implemented by this content-addressed store.";
+const DELTA_REQUEST_REFUSAL: &str =
+    "+D is refused: delta storage is not implemented by this content-addressed store.";
 const TYPEMAP_HEADER: &str = "# File Type Mapping Specifications.\n\
 #\n\
 #  TypeMap: a list of filetype mappings; one per line.\n\
@@ -1366,6 +1387,11 @@ const TYPEMAP_HEADER: &str = "# File Type Mapping Specifications.\n\
 \n\
 TypeMap:\n";
 
+/// The +C label stays in the picker so a type that already carries the
+/// server-assigned marker round-trips. It is display-only and cannot be
+/// requested in a `reopen -t`.
+const FILETYPE_COMPAT_MARKER_LABEL: &str = "display-only marker (+C; server-assigned)";
+
 /// Common p4 filetype modifiers offered by the change-filetype picker. The
 /// server stores the type string verbatim, so unknown modifiers already on a
 /// file are preserved when the dialog re-emits the type.
@@ -1374,7 +1400,7 @@ const FILETYPE_MODIFIERS: [(&str, &str); 8] = [
     ("w", "writable (+w)"),
     ("l", "exclusive open (+l)"),
     ("k", "keyword expansion (+k)"),
-    ("C", "compressed (+C)"),
+    ("C", FILETYPE_COMPAT_MARKER_LABEL),
     ("S", "only head revision (+S)"),
     ("m", "modtime (+m)"),
     ("F", "full content (+F)"),
@@ -16529,6 +16555,22 @@ fn render_filetype(base: &str, modifiers: &BTreeSet<String>) -> String {
     value
 }
 
+/// A literal storage request in the filetype picker is refused before a
+/// `reopen -t`. An existing `+C` marker is preserved in the rendered type, but
+/// it cannot be newly requested; `+D` is refused even when it was already on
+/// a file, because the server refuses it in any client type.
+fn filetype_storage_request_reason(modifiers: &BTreeSet<String>) -> Option<String> {
+    if modifiers.contains("D") {
+        return Some(DELTA_REQUEST_REFUSAL.to_string());
+    }
+    if modifiers.contains("C") {
+        return Some(format!(
+            "{COMPRESSED_REQUEST_REFUSAL} The server assigns its display-only marker when it maps a type."
+        ));
+    }
+    None
+}
+
 /// Split exactly two whitespace-separated tokens. The server stores and
 /// replays the whole line, but its matcher only reads the first two tokens.
 fn typemap_split_entry(text: &str) -> Option<(&str, &str)> {
@@ -16602,23 +16644,53 @@ fn typemap_pattern_is_plausible(pattern: &str) -> bool {
     pattern.contains("...")
 }
 
+/// Fold a name the same way the server's case-insensitive mode does: ASCII
+/// `A-Z` only. Non-ASCII code points keep their exact values, so names that
+/// differ only outside ASCII stay distinct here and on the server.
+fn fold_ascii_case(value: &str) -> String {
+    value.to_ascii_lowercase()
+}
+
+/// Interpret the `Case Handling` field of a server info reply. An absent,
+/// stale or unrecognised value is not guessed: callers keep exact-case
+/// behavior and say that the mode is unavailable.
+fn case_mode_from_info(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "insensitive" => Some(true),
+        "sensitive" => Some(false),
+        _ => None,
+    }
+}
+
 /// Local mirror of the server's `typemap_lookup`. Comments and blank lines are
 /// ignored; every other line contributes its first two tokens, even when the
-/// editor marks the row as unrecognised. The match is case-sensitive, like the
-/// server's string comparisons.
-fn typemap_match_row(rows: &[TypemapLine], depot: &str) -> Option<(usize, String)> {
+/// editor marks the row as unrecognised. Offline, or when the server reports
+/// `Case Handling: sensitive`, the comparison is exact. The reported
+/// insensitive mode folds ASCII case only.
+fn typemap_match_row(
+    rows: &[TypemapLine],
+    depot: &str,
+    case_insensitive: bool,
+) -> Option<(usize, String)> {
     for (index, row) in rows.iter().enumerate() {
         let Some((filetype, pattern)) = row.lookup_parts() else {
             continue;
         };
-        if typemap_pattern_matches(pattern, depot) {
+        if typemap_pattern_matches(pattern, depot, case_insensitive) {
             return Some((index, filetype.to_string()));
         }
     }
     None
 }
 
-fn typemap_pattern_matches(pattern: &str, depot: &str) -> bool {
+fn typemap_pattern_matches(pattern: &str, depot: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        return typemap_pattern_matches_exact(&fold_ascii_case(pattern), &fold_ascii_case(depot));
+    }
+    typemap_pattern_matches_exact(pattern, depot)
+}
+
+fn typemap_pattern_matches_exact(pattern: &str, depot: &str) -> bool {
     if let Some(rest) = pattern.strip_prefix("//depot/") {
         if let Some(stem) = rest.strip_prefix("....") {
             depot.ends_with(&format!(".{stem}"))
@@ -16685,6 +16757,9 @@ fn typemap_example(pattern: &str) -> String {
     pattern.to_string()
 }
 
+/// A stored `+C` marker is accepted verbatim for the spec round-trip. It only
+/// labels the type the server reports; no body is stored under a different
+/// form because of it. A `+D` request is refused before a spec write.
 fn validate_typemap_filetype(filetype: &str, errors: &mut Vec<String>) {
     if filetype.trim().is_empty() {
         errors.push("File type is empty.".to_string());
@@ -16714,6 +16789,8 @@ fn validate_typemap_filetype(filetype: &str, errors: &mut Vec<String>) {
     for modifier in parts {
         if modifier.is_empty() {
             errors.push("Empty modifier after '+'.".to_string());
+        } else if modifier == "D" {
+            errors.push(DELTA_REQUEST_REFUSAL.to_string());
         } else if modifier == "E" || modifier == "X" {
             errors.push(format!(
                 "Modifier '+{modifier}' needs an archive trigger, which the server does not run."
@@ -16756,6 +16833,13 @@ fn typemap_validate(rows: &[TypemapLine]) -> TypemapValidation {
                          path containing ..., or *."
                             .to_string(),
                     );
+                }
+                if filetype.split('+').skip(1).any(|modifier| modifier == "C") {
+                    validation.warnings.push((
+                        index,
+                        "The +C marker is display-only; the row is kept as stored and the body stays whole."
+                            .to_string(),
+                    ));
                 }
                 for error in errors {
                     validation.errors.push((index, error));
@@ -35727,6 +35811,9 @@ impl App {
                         .to_string(),
                 ),
             );
+        }
+        if let Some(reason) = filetype_storage_request_reason(&dialog.modifiers) {
+            return (new_type, Some(reason));
         }
         let (current_base, current_modifiers) = split_filetype(&dialog.current_type);
         if new_type == render_filetype(&current_base, &current_modifiers) {
@@ -67939,16 +68026,9 @@ impl App {
                     });
                 });
                 ui.label(
-                    RichText::new(
-                        "First matching row wins. Base types: text, binary, symlink, apple, \
-                         resource, unicode, utf8/16/32 variants. Modifiers: +l exclusive open (one \
-                         client may edit/delete), +S head-only (or +S1..+S3 to retain that many \
-                         revisions), +C compressed, +w writable, +x executable, +k/+ko keyword, \
-                         +m modtime, +D delta storage, +F full storage. +X needs an archive \
-                         trigger, which this server does not run, so it is not accepted.",
-                    )
-                    .small()
-                    .color(theme_text_muted()),
+                    RichText::new(TYPEMAP_MODIFIER_HELP)
+                        .small()
+                        .color(theme_text_muted()),
                 );
                 ui.add_space(4.0);
                 if editor.loading {
@@ -68248,6 +68328,30 @@ impl App {
                         }
                     }
                 });
+                let reported_case = self.reported_case_insensitive();
+                let case_note = match reported_case {
+                    Some(true) => {
+                        "Case Handling: insensitive in the server reply; this preview folds \
+                         ASCII case."
+                    }
+                    Some(false) => {
+                        "Case Handling: sensitive in the server reply; this preview uses exact \
+                         case."
+                    }
+                    None => {
+                        "Case Handling is not available from the server; this preview uses exact \
+                         case until server info is refreshed."
+                    }
+                };
+                ui.label(
+                    RichText::new(case_note)
+                        .small()
+                        .color(if reported_case.is_none() {
+                            theme_warning()
+                        } else {
+                            theme_text_dim()
+                        }),
+                );
                 let test = editor.test_path.trim().to_string();
                 if !test.is_empty() {
                     if !test.starts_with("//") {
@@ -68257,7 +68361,7 @@ impl App {
                             ),
                         );
                     } else {
-                        match typemap_match_row(&editor.rows, &test) {
+                        match typemap_match_row(&editor.rows, &test, reported_case.unwrap_or(false)) {
                             Some((index, filetype)) => {
                                 ui.label(
                                     RichText::new(format!(
@@ -68645,6 +68749,15 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     for (modifier, label) in FILETYPE_MODIFIERS {
                         let mut checked = dialog.modifiers.contains(modifier);
+                        if modifier == "C" {
+                            // A type already carrying the marker keeps it; the
+                            // store has no form to request with a checkbox.
+                            ui.add_enabled(false, egui::Checkbox::new(&mut checked, label))
+                                .on_hover_text(
+                                    "The server assigns this marker when it maps a type; a file request cannot set it.",
+                                );
+                            continue;
+                        }
                         if ui.checkbox(&mut checked, label).changed() {
                             if checked {
                                 dialog.modifiers.insert(modifier.to_string());
@@ -72519,6 +72632,14 @@ impl App {
             }
             None
         })
+    }
+
+    /// Case rule reported by the connected server's info reply. `None` while
+    /// offline or before that reply is read: the typemap preview then uses
+    /// exact case and says so instead of guessing a mode.
+    fn reported_case_insensitive(&self) -> Option<bool> {
+        self.help_info_field("Case Handling")
+            .and_then(|value| case_mode_from_info(&value))
     }
 
     fn connection_state_label(&self) -> &'static str {
@@ -89737,6 +89858,101 @@ mod typemap_validation_tests {
             "{errors:?}"
         );
     }
+
+    #[test]
+    fn modifier_help_names_the_display_marker_and_the_refusal() {
+        let help = TYPEMAP_MODIFIER_HELP.to_ascii_lowercase();
+        assert!(help.contains("+c display-only"), "{help}");
+        assert!(help.contains("+d is refused"), "{help}");
+        assert!(!help.contains("+c compressed"), "{help}");
+        assert!(!help.contains("+d delta storage"), "{help}");
+
+        let (_, marker_label) = FILETYPE_MODIFIERS
+            .iter()
+            .find(|(modifier, _)| *modifier == "C")
+            .expect("the stored marker stays in the picker");
+        assert!(marker_label.contains("display-only"), "{marker_label}");
+        assert!(
+            !marker_label.to_ascii_lowercase().contains("compress"),
+            "{marker_label}"
+        );
+    }
+
+    #[test]
+    fn typemap_rows_refuse_delta_storage_before_a_write() {
+        let errors = errors_for("text+D");
+        assert!(
+            errors.iter().any(|error| error == DELTA_REQUEST_REFUSAL),
+            "text+D must be refused without a mutation: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn stored_legacy_c_row_round_trips_without_a_rewrite() {
+        let form = "# File Type Mapping Specifications.\n\
+                    TypeMap:\n\
+                    \ttext+C\t//depot/...\n\
+                    \ttext+w\t//depot/src/...\n";
+        let rows = parse_typemap_form(form);
+        assert_eq!(
+            rows,
+            vec![
+                TypemapLine::Entry {
+                    filetype: "text+C".to_string(),
+                    pattern: "//depot/...".to_string(),
+                },
+                TypemapLine::Entry {
+                    filetype: "text+w".to_string(),
+                    pattern: "//depot/src/...".to_string(),
+                },
+            ]
+        );
+
+        let rendered = render_typemap_form(&rows);
+        assert!(
+            rendered.contains("\ttext+C\t//depot/...\n"),
+            "the stored marker must survive the spec round-trip: {rendered:?}"
+        );
+        assert_eq!(parse_typemap_form(&rendered), rows);
+
+        let validation = typemap_validate(&rows);
+        assert!(!validation.has_errors(), "{:?}", validation.errors);
+        assert!(
+            validation
+                .row_warnings(0)
+                .iter()
+                .any(|warning| warning.contains("display-only")),
+            "the marker must be labelled as display-only: {:?}",
+            validation.warnings
+        );
+
+        let mut editor = TypemapEditor::new(false, String::new(), String::new());
+        editor.original = rows.clone();
+        editor.rows = rows;
+        assert!(
+            !editor.is_dirty(),
+            "an untouched legacy row must not trigger a rewrite"
+        );
+    }
+
+    #[test]
+    fn filetype_picker_refuses_storage_requests_but_keeps_a_stored_marker() {
+        let (base, modifiers) = split_filetype("text+C");
+        assert_eq!(base, "text");
+        assert_eq!(render_filetype(&base, &modifiers), "text+C");
+        let reason = filetype_storage_request_reason(&modifiers)
+            .expect("a literal +C is not a request the store can honour");
+        assert!(reason.contains("+C is refused"), "{reason}");
+        assert!(reason.contains("display-only"), "{reason}");
+
+        let (_, modifiers) = split_filetype("text+D");
+        let reason = filetype_storage_request_reason(&modifiers)
+            .expect("a literal +D is refused before a reopen");
+        assert!(reason.contains("+D is refused"), "{reason}");
+
+        let plain = BTreeSet::from(["w".to_string()]);
+        assert!(filetype_storage_request_reason(&plain).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -94764,5 +94980,74 @@ mod error_window_tests {
         assert!(ErrorAction::ConfirmClear
             .tooltip()
             .contains("cannot be undone"));
+    }
+}
+
+#[cfg(test)]
+mod typemap_case_mirror_tests {
+    use super::*;
+
+    fn rows() -> Vec<TypemapLine> {
+        vec![TypemapLine::Entry {
+            filetype: "binary+l".to_string(),
+            pattern: "//depot/....TXT".to_string(),
+        }]
+    }
+
+    #[test]
+    fn case_mode_is_read_from_the_info_reply_value() {
+        assert_eq!(case_mode_from_info("insensitive"), Some(true));
+        assert_eq!(case_mode_from_info("  Sensitive \n"), Some(false));
+        assert_eq!(case_mode_from_info("sometimes"), None);
+        assert_eq!(case_mode_from_info(""), None);
+    }
+
+    #[test]
+    fn reported_case_uses_the_last_info_reply_line() {
+        let mut app = App::new(egui::Context::default(), None);
+        assert_eq!(app.reported_case_insensitive(), None);
+        app.help_info_lines
+            .push("Case Handling: sensitive".to_string());
+        assert_eq!(app.reported_case_insensitive(), Some(false));
+        app.help_info_lines
+            .push("Case Handling: insensitive".to_string());
+        assert_eq!(app.reported_case_insensitive(), Some(true));
+    }
+
+    #[test]
+    fn mirror_is_exact_without_a_reported_mode_or_with_sensitive_mode() {
+        let rows = rows();
+        assert_eq!(typemap_match_row(&rows, "//depot/a.txt", false), None);
+        assert_eq!(
+            typemap_match_row(&rows, "//depot/a.TXT", false).map(|(_, kind)| kind),
+            Some("binary+l".to_string())
+        );
+    }
+
+    #[test]
+    fn mirror_folds_ascii_when_the_server_reports_insensitive() {
+        let rows = rows();
+        assert_eq!(
+            typemap_match_row(&rows, "//DEPOT/a.txt", true).map(|(_, kind)| kind),
+            Some("binary+l".to_string())
+        );
+        assert_eq!(
+            typemap_match_row(&rows, "//depot/a.TxT", true).map(|(_, kind)| kind),
+            Some("binary+l".to_string())
+        );
+    }
+
+    #[test]
+    fn mirror_leaves_non_ascii_case_distinct_in_both_modes() {
+        let rows = vec![TypemapLine::Entry {
+            filetype: "binary".to_string(),
+            pattern: "//depot/....CAFÉ".to_string(),
+        }];
+        assert_eq!(typemap_match_row(&rows, "//depot/a.café", false), None);
+        assert_eq!(typemap_match_row(&rows, "//depot/a.café", true), None);
+        assert_eq!(
+            typemap_match_row(&rows, "//depot/a.CAFÉ", true).map(|(_, kind)| kind),
+            Some("binary".to_string())
+        );
     }
 }

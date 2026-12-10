@@ -1,0 +1,24 @@
+GUI modifier help and labels (issue #575, 2026-12-09)
+
+Before this lane the typemap editor described +C as "compressed" and +D as
+"delta storage", and the change-filetype picker called +C "compressed (+C)".
+After #561 those labels promised storage forms this content-addressed store
+does not provide.
+
+Original ForceCraft wording now in Gui/src/main.rs:
+
+- Typemap help (TYPEMAP_MODIFIER_HELP): "+C display-only compatibility marker
+  assigned when the server maps a type" and "+D is refused: delta storage is
+  not implemented by this content-addressed store".
+- Change-filetype picker (FILETYPE_COMPAT_MARKER_LABEL): "display-only marker
+  (+C; server-assigned)". The checkbox is disabled and explains: "The server
+  assigns this marker when it maps a type; a file request cannot set it."
+- Literal +C in a filetype request: "+C is refused: compressed storage is not
+  implemented by this content-addressed store. The server assigns its
+  display-only marker when it maps a type."
+- Literal +D in a typemap row or filetype request: "+D is refused: delta
+  storage is not implemented by this content-addressed store."
+
+Every sentence above was written for ForceCraft. No vendor help page, manual,
+form header or dialog text was copied. The compatibility tokens themselves
+(+C, +D, base type names) are unchanged.

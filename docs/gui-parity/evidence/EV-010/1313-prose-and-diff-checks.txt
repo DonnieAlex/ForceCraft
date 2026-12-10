@@ -1,0 +1,9 @@
+Prose and whitespace checks (issue #575, 2026-12-09)
+
+./scripts/check-original-prose.sh -> "original-prose: ok"
+git diff --check -> clean, no whitespace errors.
+
+scripts/check-evidence-index.sh on this branch reports the expected gap at
+1297-1306, which lane #574 owns and has not merged yet. This lane does not
+fill or renumber that range; the record names 1307-1316 are appended after it.
+The check must be rerun on the round branch after #574 lands.

@@ -1,0 +1,17 @@
+Typemap editor validation (issue #575, 2026-12-09)
+
+validate_typemap_filetype uses TYPEMAP_MODIFIERS with +D removed from the
+accepted set. A row containing +D produces the server's own refusal reason,
+"+D is refused: delta storage is not implemented by this content-addressed
+store", so Save stays disabled and no user-typemap -i write is attempted.
+
++C remains in the accepted set for one reason only: typemap rows are stored
+verbatim and the server assigns that label when it maps a text type. A row
+with +C produces a non-blocking warning, "The +C marker is display-only; the
+row is kept as stored and the body stays whole", and still passes validation.
+The +S, +S1..+S3, +l, +k/+ko, +w, +x, +m and +F tokens keep their previous
+behavior; +E and +X keep the explicit archive-trigger refusal from #549.
+
+This mirrors the server decision recorded in EV-010 1277-1286: a typed typemap
+marker is a compatibility exception, while a literal storage request is
+refused before mutation.
