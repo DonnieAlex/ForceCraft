@@ -1,0 +1,33 @@
+Journal storage and chain bounds (issue #594, 2026-12-10)
+
+Source-side files live beside the metadata store and are never part of the
+replicated `State`:
+
+- `replication-journal.jsonl` holds one JSON record per line. The source
+  appends a record only after the compact content write was saved. A failed
+  append is logged; it does not undo a committed change and is reported as a
+  residual in record 1386.
+- `replication-journal.id` holds the generated source id (mode 0600), unless
+  `FORCECRAFT_JOURNAL_ID` pins a readable id. Both accept the same identifier
+  alphabet as the forwarding counter.
+- `replication-journal.cursor` on a follower holds source id, last sequence
+  and that entry's digest (mode 0600). It advances only after the stamped
+  state save commits.
+
+Stamps are strictly increasing across records, so several changes inside one
+wall-clock second do not collapse into the snapshot guard's equal-timestamp
+case. The clock window still applies on arrival; a very long burst can outrun
+it and is retried by a later follow.
+
+Read validation treats the file as a chain: every retained record must parse,
+name the expected source and continue the sequence with the previous line's
+digest. The first retained line may carry the digest of a pruned predecessor;
+that anchor is what makes an old cursor detectable. A malformed file refuses
+the whole feed rather than serving a partial chain. Retention drops the oldest
+lines when either 64 records or 1 MiB would be exceeded.
+
+The follower's cursor is written by atomic rename with fsync. If the state save
+commits but the cursor write fails, the next follow presents the identical
+body, which the replay guard treats as a no-op retry; the cursor then catches
+up without duplicating rows. A forged cursor head is refused by the source
+before any entry is sent.

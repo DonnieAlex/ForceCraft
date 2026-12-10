@@ -229,6 +229,221 @@ pub fn verify_forward_frame(
     Ok(())
 }
 
+/// Joiner for the signed input of a journal request.
+///
+/// Journal requests carry no state body. They bind the source journal, the
+/// follower identity, its durable cursor and the digest of the entry at that
+/// cursor. A captured request therefore cannot be re-labelled with a later
+/// cursor or a different source.
+pub const JOURNAL_REQUEST_DOMAIN: &str = "fc-journal-request:";
+
+/// Joiner for the signed input of one journal entry.
+///
+/// The entry body itself is bound by its SHA-256 digest; this domain binds that
+/// digest to its chain position and timestamp. See [`journal_entry_mac`].
+pub const JOURNAL_ENTRY_DOMAIN: &str = "fc-journal-entry:";
+
+/// Exact bytes covered by a journal request MAC.
+pub fn journal_request_signed_input(
+    journal: &str,
+    replica: &str,
+    cursor: u64,
+    head: &str,
+    timestamp: u64,
+) -> Vec<u8> {
+    let mut input = JOURNAL_REQUEST_DOMAIN.as_bytes().to_vec();
+    input.extend_from_slice(journal.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(replica.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(cursor.to_string().as_bytes());
+    input.push(b':');
+    input.extend_from_slice(head.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(timestamp.to_string().as_bytes());
+    input
+}
+
+/// MAC for a signed `fc-journal` request.
+pub fn journal_request_mac(
+    secret: &str,
+    journal: &str,
+    replica: &str,
+    cursor: u64,
+    head: &str,
+    timestamp: u64,
+) -> String {
+    let tag = hmac_sha256(
+        secret.as_bytes(),
+        &journal_request_signed_input(journal, replica, cursor, head, timestamp),
+    );
+    tag.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Exact bytes covered by one journal entry MAC.
+pub fn journal_entry_signed_input(
+    journal: &str,
+    replica: &str,
+    sequence: u64,
+    previous: &str,
+    timestamp: u64,
+    digest: &str,
+) -> Vec<u8> {
+    let mut input = JOURNAL_ENTRY_DOMAIN.as_bytes().to_vec();
+    input.extend_from_slice(journal.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(replica.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(sequence.to_string().as_bytes());
+    input.push(b':');
+    input.extend_from_slice(previous.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(timestamp.to_string().as_bytes());
+    input.push(b':');
+    input.extend_from_slice(digest.as_bytes());
+    input
+}
+
+/// MAC for one journal entry. `digest` is the SHA-256 of the exact body bytes.
+pub fn journal_entry_mac(
+    secret: &str,
+    journal: &str,
+    replica: &str,
+    sequence: u64,
+    previous: &str,
+    timestamp: u64,
+    digest: &str,
+) -> String {
+    let tag = hmac_sha256(
+        secret.as_bytes(),
+        &journal_entry_signed_input(journal, replica, sequence, previous, timestamp, digest),
+    );
+    tag.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Verify a signed journal request, including its clock window.
+///
+/// The chain digest may be empty only at cursor zero. An empty source id is
+/// allowed on a follower's first request, before it knows which journal it is
+/// following; every later request must name the same source.
+pub fn verify_journal_request(
+    secret: &str,
+    journal: &str,
+    replica: &str,
+    cursor: &str,
+    head: &str,
+    timestamp: &str,
+    mac: &str,
+    window_seconds: u64,
+) -> Result<u64, String> {
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    if !journal.is_empty() && !valid_replica_id(journal) {
+        return Err("invalid journal source identifier".to_string());
+    }
+    if !valid_replica_id(replica) {
+        return Err("invalid journal follower identifier".to_string());
+    }
+    if !head.is_empty() && decode_hex_32(head).is_none() {
+        return Err("invalid journal chain digest".to_string());
+    }
+    let cursor_value: u64 = cursor
+        .trim()
+        .parse()
+        .map_err(|_| "invalid journal cursor".to_string())?;
+    if cursor_value == 0 && !head.is_empty() {
+        return Err("a cursor-zero journal request must have no chain digest".to_string());
+    }
+    let timestamp_value: u64 = timestamp
+        .trim()
+        .parse()
+        .map_err(|_| "invalid replication timestamp".to_string())?;
+    let expected = journal_request_mac(
+        secret,
+        journal,
+        replica,
+        cursor_value,
+        head,
+        timestamp_value,
+    );
+    let expected = decode_hex_32(&expected).expect("computed MAC is always 64 hex digits");
+    let received =
+        decode_hex_32(mac.trim()).ok_or_else(|| "invalid replication MAC".to_string())?;
+    if !constant_time_eq(&expected, &received) {
+        return Err("replication MAC mismatch".to_string());
+    }
+    if now_unix().abs_diff(timestamp_value) > window_seconds {
+        return Err(format!(
+            "replication timestamp is outside the {window_seconds}s window"
+        ));
+    }
+    Ok(cursor_value)
+}
+
+/// Verify one signed journal entry against the follower's expected chain.
+///
+/// Callers compare `sequence`, `previous` and `digest` with the durable cursor
+/// before applying the body. This function only proves that those values were
+/// signed by a peer holding the shared secret and that the frame is fresh.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_journal_entry(
+    secret: &str,
+    journal: &str,
+    replica: &str,
+    sequence: u64,
+    previous: &str,
+    timestamp: &str,
+    digest: &str,
+    mac: &str,
+    window_seconds: u64,
+) -> Result<u64, String> {
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    if !valid_replica_id(journal) || !valid_replica_id(replica) {
+        return Err("invalid journal entry identifier".to_string());
+    }
+    if sequence == 0 {
+        return Err("journal sequence must be positive".to_string());
+    }
+    let previous = previous.trim();
+    if !previous.is_empty() && decode_hex_32(previous).is_none() {
+        return Err("invalid journal chain digest".to_string());
+    }
+    if sequence == 1 && !previous.is_empty() {
+        return Err("the first journal entry must have no chain digest".to_string());
+    }
+    if decode_hex_32(digest).is_none() {
+        return Err("invalid journal payload digest".to_string());
+    }
+    let timestamp_value: u64 = timestamp
+        .trim()
+        .parse()
+        .map_err(|_| "invalid replication timestamp".to_string())?;
+    let expected = journal_entry_mac(
+        secret,
+        journal,
+        replica,
+        sequence,
+        previous,
+        timestamp_value,
+        digest,
+    );
+    let expected = decode_hex_32(&expected).expect("computed MAC is always 64 hex digits");
+    let received =
+        decode_hex_32(mac.trim()).ok_or_else(|| "invalid replication MAC".to_string())?;
+    if !constant_time_eq(&expected, &received) {
+        return Err("replication MAC mismatch".to_string());
+    }
+    if now_unix().abs_diff(timestamp_value) > window_seconds {
+        return Err(format!(
+            "replication timestamp is outside the {window_seconds}s window"
+        ));
+    }
+    Ok(timestamp_value)
+}
+
 /// Build an `fc-dumpstate` request.
 ///
 /// Signed mode sends only `func`, `ts`, and `mac`; the MAC covers
@@ -740,5 +955,171 @@ mod tests {
             ),
             Ok(FrameAuth::Signed)
         );
+    }
+
+    #[test]
+    fn replication_journal_request_signature_binds_every_field() {
+        let now = now_unix();
+        let head = payload_digest("entry-one");
+        let mac = journal_request_mac("s3cret", "source-journal", "follower", 3, &head, now);
+        assert_eq!(
+            verify_journal_request(
+                "s3cret",
+                "source-journal",
+                "follower",
+                "3",
+                &head,
+                &now.to_string(),
+                &mac,
+                300
+            ),
+            Ok(3)
+        );
+        assert!(verify_journal_request(
+            "s3cret",
+            "other-journal",
+            "follower",
+            "3",
+            &head,
+            &now.to_string(),
+            &mac,
+            300
+        )
+        .is_err());
+        assert!(verify_journal_request(
+            "s3cret",
+            "source-journal",
+            "follower",
+            "4",
+            &head,
+            &now.to_string(),
+            &mac,
+            300
+        )
+        .is_err());
+        assert!(verify_journal_request(
+            "s3cret",
+            "source-journal",
+            "follower",
+            "3",
+            &payload_digest("other"),
+            &now.to_string(),
+            &mac,
+            300
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn replication_journal_entry_signature_binds_chain_and_payload_digest() {
+        let now = now_unix();
+        let head = payload_digest("entry-one");
+        let body = "{\"change\":2}";
+        let digest = payload_digest(body);
+        let mac = journal_entry_mac("s3cret", "source-journal", "follower", 2, &head, now, &digest);
+        assert_eq!(
+            verify_journal_entry(
+                "s3cret",
+                "source-journal",
+                "follower",
+                2,
+                &head,
+                &now.to_string(),
+                &digest,
+                &mac,
+                300
+            ),
+            Ok(now)
+        );
+        assert_ne!(digest, payload_digest("{\"change\":3}"));
+        assert!(verify_journal_entry(
+            "s3cret",
+            "source-journal",
+            "follower",
+            2,
+            &head,
+            &now.to_string(),
+            &payload_digest("{\"change\":3}"),
+            &mac,
+            300
+        )
+        .is_err());
+        assert!(verify_journal_entry(
+            "s3cret",
+            "source-journal",
+            "follower",
+            3,
+            &head,
+            &now.to_string(),
+            &digest,
+            &mac,
+            300
+        )
+        .is_err());
+        assert!(verify_journal_entry(
+            "s3cret",
+            "source-journal",
+            "follower",
+            2,
+            &payload_digest("other"),
+            &now.to_string(),
+            &digest,
+            &mac,
+            300
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn replication_journal_frames_reject_unsigned_or_stale_inputs() {
+        let now = now_unix();
+        let stale = now.saturating_sub(301);
+        let mac = journal_request_mac("s3cret", "source-journal", "follower", 0, "", stale);
+        let error = verify_journal_request(
+            "s3cret",
+            "source-journal",
+            "follower",
+            "0",
+            "",
+            &stale.to_string(),
+            &mac,
+            300,
+        )
+        .expect_err("stale journal request must be refused");
+        assert!(error.contains("window"), "{error}");
+        assert!(verify_journal_request(
+            "",
+            "source-journal",
+            "follower",
+            "0",
+            "",
+            &now.to_string(),
+            &mac,
+            300
+        )
+        .is_err());
+        assert!(verify_journal_request(
+            "s3cret",
+            "source-journal",
+            "follower:bad",
+            "0",
+            "",
+            &now.to_string(),
+            &mac,
+            300
+        )
+        .is_err());
+        // A partial signature is never treated as an unsigned journal frame.
+        assert!(verify_journal_request(
+            "s3cret",
+            "source-journal",
+            "follower",
+            "0",
+            "",
+            &now.to_string(),
+            "",
+            300
+        )
+        .is_err());
     }
 }
