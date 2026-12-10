@@ -1,0 +1,18 @@
+# Forwarded content-write state summary (issue #577)
+
+Delivered: a forwarded content write reports its pull-only refresh in the
+client reply, and a save failure after verification restores the pre-command
+file, change, counters, undo bookkeeping and archive bytes before reporting an
+error. The server keeps serving the pre-command state; a later retry reuses the
+same change number. The signed envelope, CAS digest verification, allowlist,
+replay counter and forwarding cap are unchanged.
+
+This supersedes the #562 residual about an un-rolled-back in-memory change and
+the residual about clients being surprised by the missing local view.
+
+Residual: the replica still has no read-your-writes view and needs a pull.
+Ordinary multi-frame content commands remain outside the forwarding subset.
+The rollback is fail-stop for the command, not a whole-process exit like the
+ordinary submit save-failure path. The save fault is injected by a test-only
+hook, not a naturally occurring disk failure. No live interoperability matrix
+was rerun by this lane.

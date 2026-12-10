@@ -5,8 +5,9 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-09): 1326 numbered records, contiguous 1-1326, and every
-record stays named below. The earlier 1-597 records are unchanged. The batch 2shelf metadata visibility, reshelve and unshelve target authorization, the
+Index status (2026-12-09): 1336 numbered records, contiguous 1-1336, and every
+record stays named below. The earlier 1-597 records are unchanged. The batch 2
+shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
@@ -3720,3 +3721,27 @@ earlier record was renumbered.
 Residual: Unicode folding stays out of scope, a mutation-heavy workload pays
 one index rebuild per state change, no live GUI frame was captured in this
 lane, and the local index check remains gapped until 1297-1316 merge.
+## Forwarded content-write state semantics (issue #577, 2026-12-09)
+
+A replica cannot install one row of a signed full-snapshot replacement without
+creating a divergent depot view, so the pull-only rule stays. The success reply
+now says so explicitly. A save failure after verification restores the one
+file, change, counter and archive state the command staged, and the client is
+never told a change succeeded unless it was durable. This lane adds 1327-1336.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1327-pull-only-decision.txt`](1327-pull-only-decision.txt) | #577 | Why no immediate replica-local view; pull remains the only honest refresh. |
+| [`1328-cli-notice.txt`](1328-cli-notice.txt) | #577 | Exact client notice on success and its absence on a failed write. |
+| [`1329-rollback-design.txt`](1329-rollback-design.txt) | #577 | Bounded one-file capture and restore under one state write lock. |
+| [`1330-rollback-add.txt`](1330-rollback-add.txt) | #577 | Failed add leaves no file, change or archive; retry reuses change 1. |
+| [`1331-no-partial-edit.txt`](1331-no-partial-edit.txt) | #577 | Failed edit preserves the prior revision and mirror; retry uses change 2. |
+| [`1332-two-server-refresh.txt`](1332-two-server-refresh.txt) | #577 | Two-server notice, stale replica view and visibility after pull. |
+| [`1333-focused-tests.txt`](1333-focused-tests.txt) | #577 | Replication, integration and binary suite results with the new test names. |
+| [`1334-checks.txt`](1334-checks.txt) | #577 | Cargo check, original prose, whitespace and evidence-index checks. |
+| [`1335-docs-and-boundary.txt`](1335-docs-and-boundary.txt) | #577 | Operator doc changes and the 1297-1326 numbering boundary. |
+| [`1336-summary.txt`](1336-summary.txt) | #577 | Delivered behavior and the honest residual list. |
+
+Residual: the replica still needs a pull for read-your-writes, ordinary
+multi-frame content commands remain outside the subset, the fault is injected
+by a test-only hook, and the live interoperability matrix was not rerun.

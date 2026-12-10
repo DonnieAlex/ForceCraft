@@ -1187,6 +1187,39 @@ fn edge_files(server: &Server) -> String {
     ))
 }
 
+/// A commit server whose content-save failure can be switched on with a file.
+/// The server-side hook is test-only and fires after verification, so the
+/// counter and permission checks still run normally on every attempt.
+fn content_fault_pair(tag: &str) -> (Server, Server, PathBuf) {
+    let root = temp_root(tag);
+    let flag = root.join("fail-content-save");
+    let flag_text = flag.to_string_lossy().into_owned();
+    let commit = Server::start_with_root(
+        root,
+        &[
+            ("FORCECRAFT_FORWARD_USERS", "alice"),
+            ("FORCECRAFT_TEST_FAIL_CONTENT_SAVE", &flag_text),
+        ],
+    );
+    let replica = Server::start(
+        &[
+            ("FORCECRAFT_REPLICA", "1"),
+            ("FORCECRAFT_MASTER", &commit.addr),
+            ("FORCECRAFT_COMMIT_SERVER", &commit.addr),
+        ],
+        &format!("{tag}-replica"),
+    );
+    (commit, replica, flag)
+}
+
+fn arm_content_fault(flag: &std::path::Path) {
+    std::fs::write(flag, "fail").expect("arm the content save fault");
+}
+
+fn disarm_content_fault(flag: &std::path::Path) {
+    std::fs::remove_file(flag).expect("disarm the content save fault");
+}
+
 #[test]
 fn replication_snapshot_replay_is_refused_between_two_servers() {
     let master = Server::start(&[], "snapshot-master");
@@ -1293,6 +1326,10 @@ fn replication_forwards_one_content_write_and_refreshes_only_on_pull() {
     assert!(
         reply.contains("fwd.txt - added in change"),
         "the content write was not relayed: {reply:?}"
+    );
+    assert!(
+        reply.contains("refreshes only on its next pull"),
+        "the success reply did not announce the pull-only refresh: {reply:?}"
     );
 
     // The commit server owns the write; the replica snapshot is untouched.
@@ -1434,4 +1471,132 @@ fn replication_content_write_replay_and_transport_failure_leave_no_state_change(
     commit.restart(&[("FORCECRAFT_FORWARD_USERS", "alice")]);
     assert!(!depot_files(&commit).contains("failed.txt"));
     assert!(!archive_file(&commit, "//depot/failed.txt").exists());
+}
+
+/// A save failure after verification must undo the in-memory file, change and
+/// counters as well as the archive mirror. A later successful retry gets the
+/// same change number, so no partial row from the failed attempt survives.
+#[test]
+fn replication_content_write_save_failure_rolls_back_without_partial_state() {
+    let (commit, replica, flag) = content_fault_pair("content-rollback-add");
+    arm_content_fault(&flag);
+
+    let failed = message_text(&request(
+        &replica,
+        &content_frame("add", "//depot/rollback.txt", b"failed body", None, true),
+    ));
+    assert!(
+        failed.contains("could not persist the change"),
+        "the save failure was not reported: {failed:?}"
+    );
+    assert!(
+        !failed.contains("added in change"),
+        "a failed save was reported as a success: {failed:?}"
+    );
+    assert!(
+        !failed.contains("refreshes only on its next pull"),
+        "the refresh notice was sent for a failed write: {failed:?}"
+    );
+
+    // The commit process is still serving. Its in-memory state must show
+    // nothing from the failed command even though verification succeeded.
+    assert!(
+        !depot_files(&commit).contains("rollback.txt"),
+        "a failed write left a file row in memory"
+    );
+    assert!(
+        !all_changes(&commit).contains("Change 1"),
+        "a failed write left a change row in memory"
+    );
+    assert!(!archive_file(&commit, "//depot/rollback.txt").exists());
+    assert!(
+        !depot_files(&replica).contains("rollback.txt"),
+        "the replica applied a forwarded write locally"
+    );
+
+    disarm_content_fault(&flag);
+    // The next command proves next_change and the counters were restored: the
+    // retry takes change 1, not the number reserved by the failed attempt.
+    let retry = message_text(&request(
+        &replica,
+        &content_frame("add", "//depot/rollback.txt", b"retry body", None, true),
+    ));
+    assert!(
+        retry.contains("rollback.txt - added in change 1"),
+        "the retry did not reuse the rolled-back change: {retry:?}"
+    );
+    assert!(retry.contains("refreshes only on its next pull"));
+    assert_eq!(
+        std::fs::read(archive_file(&commit, "//depot/rollback.txt"))
+            .expect("retried archive"),
+        b"retry body"
+    );
+    assert!(
+        !depot_files(&replica).contains("rollback.txt"),
+        "the replica view changed without a pull"
+    );
+}
+
+/// A failed edit must leave the previous revision and its archive bytes in
+/// place. The rollback restores the published mirror as well as the row.
+#[test]
+fn replication_content_write_save_failure_restores_the_previous_revision() {
+    let (commit, replica, flag) = content_fault_pair("content-rollback-edit");
+    let depot = "//depot/keep.txt";
+
+    let first = message_text(&request(
+        &replica,
+        &content_frame("add", depot, b"first body", None, true),
+    ));
+    assert!(
+        first.contains("keep.txt - added in change 1"),
+        "the seed write failed: {first:?}"
+    );
+    let before_changes = all_changes(&commit);
+    let before_archive = std::fs::read(archive_file(&commit, depot)).expect("seed archive");
+
+    arm_content_fault(&flag);
+    let failed = message_text(&request(
+        &replica,
+        &content_frame("edit", depot, b"second body", None, true),
+    ));
+    assert!(
+        failed.contains("could not persist the change"),
+        "the edit save failure was not reported: {failed:?}"
+    );
+    assert_eq!(
+        all_changes(&commit), before_changes,
+        "a failed edit left a change row in memory"
+    );
+    assert_eq!(
+        std::fs::read(archive_file(&commit, depot)).expect("restored archive"),
+        before_archive,
+        "a failed edit replaced the published mirror"
+    );
+
+    disarm_content_fault(&flag);
+    let retry = message_text(&request(
+        &replica,
+        &content_frame("edit", depot, b"second body", None, true),
+    ));
+    assert!(
+        retry.contains("keep.txt - edited in change 2"),
+        "the retried edit did not reuse the rolled-back change: {retry:?}"
+    );
+    assert_eq!(
+        std::fs::read(archive_file(&commit, depot)).expect("edited archive"),
+        b"second body"
+    );
+    assert!(
+        !depot_files(&replica).contains("keep.txt"),
+        "the replica must still wait for a pull"
+    );
+
+    std::thread::sleep(Duration::from_millis(1_100));
+    let pulled = message_text(&request(&replica, &command("user-pull", &[])));
+    assert!(
+        pulled.contains("Pulled change"),
+        "the refresh pull failed: {pulled:?}"
+    );
+    assert!(depot_files(&replica).contains("keep.txt"));
 }

@@ -9922,13 +9922,167 @@ fn decode_forward_request(msg: &Message, tls: bool, root: &str) -> Result<Messag
     Ok(inner)
 }
 
+/// One tracked row saved so a failed content write can be undone exactly.
+///
+/// `State` is not `Clone`, and copying the whole file map would scale with the
+/// depot rather than with this one-file command. The dirty/removed flags are
+/// captured with the value: a failed write must not leave a row queued for a
+/// later save either.
+#[derive(Clone)]
+struct TrackedEntry<V> {
+    value: Option<V>,
+    dirty: bool,
+    removed: bool,
+}
+
+fn capture_tracked_entry<K, V>(map: &DirtyMap<K, V>, key: &K) -> TrackedEntry<V>
+where
+    K: Eq + std::hash::Hash + Clone,
+    V: Clone,
+{
+    TrackedEntry {
+        value: map.inner.get(key).cloned(),
+        dirty: map.dirty.contains(key),
+        removed: map.removed.contains(key),
+    }
+}
+
+/// Put one tracked row back without recording a new mutation.
+fn restore_tracked_entry<K, V>(map: &mut DirtyMap<K, V>, key: K, entry: TrackedEntry<V>)
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    match entry.value {
+        Some(value) => {
+            map.inner.insert(key.clone(), value);
+        }
+        None => {
+            map.inner.remove(&key);
+        }
+    }
+    if entry.dirty {
+        map.dirty.insert(key.clone());
+    } else {
+        map.dirty.remove(&key);
+    }
+    if entry.removed {
+        map.removed.insert(key);
+    } else {
+        map.removed.remove(&key);
+    }
+}
+
+fn archive_publish_path(root: &str, depot: &str) -> Option<PathBuf> {
+    Some(Path::new(root).join("archive").join(safe_rel_path(depot)?))
+}
+
+/// Everything a single forwarded content write can change in memory.
+///
+/// Only one file row, one change row and the two change counters are logical
+/// state. The save path also migrates undo bodies and trims inline bodies, so
+/// those bookkeeping maps are captured as well. The pre-write archive bytes are
+/// kept to undo the mirror publish when the durable save fails.
+struct ForwardContentUndo {
+    epoch: u64,
+    files: Vec<(String, TrackedEntry<FileRecord>)>,
+    change: u32,
+    change_row: TrackedEntry<ChangeRecord>,
+    counters: Vec<(String, TrackedEntry<String>)>,
+    next_change: u32,
+    undo_content: HashMap<String, Vec<u8>>,
+    undo_blobs_inner: HashMap<String, BlobRef>,
+    undo_blobs_dirty: HashSet<String>,
+    undo_blobs_removed: HashSet<String>,
+    archive: Option<Vec<u8>>,
+}
+
+impl ForwardContentUndo {
+    fn capture(state: &State, root: &str, depot: &str) -> Self {
+        let mut keys = vec![depot.to_string()];
+        let stored = stored_key(&state.files, depot).unwrap_or_else(|| depot.to_string());
+        if stored != depot {
+            keys.push(stored);
+        }
+        let files = keys
+            .iter()
+            .map(|key| (key.clone(), capture_tracked_entry(&state.files, key)))
+            .collect();
+        let change = state.next_change;
+        let change_row = capture_tracked_entry(&state.changes, &change);
+        let counters = ["change", "maxCommitChange"]
+            .iter()
+            .map(|key| {
+                let owned = (*key).to_string();
+                (owned.clone(), capture_tracked_entry(&state.counters, &owned))
+            })
+            .collect();
+        Self {
+            epoch: state_mutation_epoch(),
+            files,
+            change,
+            change_row,
+            counters,
+            next_change: state.next_change,
+            undo_content: state.undo_content.clone(),
+            undo_blobs_inner: state.undo_blobs.inner.clone(),
+            undo_blobs_dirty: state.undo_blobs.dirty.clone(),
+            undo_blobs_removed: state.undo_blobs.removed.clone(),
+            archive: archive_publish_path(root, depot).and_then(|path| std::fs::read(path).ok()),
+        }
+    }
+
+    /// Restore the pre-command state after a save failure. The caller holds
+    /// the same write lock from capture through save, so a concurrent command
+    /// cannot have its rows replaced by this rollback. The command is fail-stop
+    /// for this request: the client gets the error, no row it wrote can be
+    /// served, and no later save can commit it by accident.
+    fn restore_locked(self, st: &mut State, root: &str, depot: &str) {
+        for (key, entry) in self.files {
+            restore_tracked_entry(&mut st.files, key, entry);
+        }
+        restore_tracked_entry(&mut st.changes, self.change, self.change_row);
+        for (key, entry) in self.counters {
+            restore_tracked_entry(&mut st.counters, key, entry);
+        }
+        st.next_change = self.next_change;
+        st.undo_content = self.undo_content;
+        st.undo_blobs.inner = self.undo_blobs_inner;
+        st.undo_blobs.dirty = self.undo_blobs_dirty;
+        st.undo_blobs.removed = self.undo_blobs_removed;
+        match self.archive {
+            Some(bytes) => {
+                if let Err(error) = write_archive(root, depot, &bytes) {
+                    eprintln!("forcecraft: could not restore the pre-write archive: {error}");
+                }
+            }
+            None => remove_archive_snapshot(root, depot),
+        }
+        restore_state_mutation_epoch(self.epoch);
+        clear_persist_dirty();
+    }
+}
+
+/// Test-only fault at the post-verification save boundary.
+///
+/// When the named file exists, this content write reports a save failure after
+/// the body was verified and its rows were staged in memory. It exists so the
+/// rollback can be exercised in a two-server test without racing a filesystem
+/// failure; no production configuration sets the variable.
+fn content_save_failure_injected() -> bool {
+    std::env::var("FORCECRAFT_TEST_FAIL_CONTENT_SAVE")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .is_some_and(|path| Path::new(&path).exists())
+}
+
 /// Install one verified content write as a single submitted change.
 ///
 /// The archive mirror and the file, revision and change rows are installed
 /// under one write lock and the state is saved before success is reported. A
-/// publish failure happens before any row is installed. If the save itself
-/// fails, the error is reported after the in-memory change was installed; that
-/// matches the existing submit path.
+/// publish failure happens before any row is installed. If the save fails, the
+/// captured rows, counters and archive mirror are restored before the error is
+/// reported; the client can never be told a change succeeded that was not
+/// durable.
 fn commit_forwarded_content(
     root: &str,
     state: &Arc<RwLock<State>>,
@@ -9944,100 +10098,116 @@ fn commit_forwarded_content(
         body.len() as u64,
         md5_hex(body),
     );
-    let change = {
-        let mut st = state.write_ok();
-        if !ensure_history_for_write(&mut st, root, &write.depot) {
-            return Err(format!(
-                "the history for {} is unavailable; no change was committed",
-                write.depot
-            ));
-        }
-        write_archive_snapshot(root, &write.depot, &snapshot)
-            .map_err(|error| format!("could not publish the file body: {error}"))?;
-        note_state_mutation();
-        let change = st.next_change;
-        st.next_change += 1;
-        let next_rev = st
-            .files
-            .get(&write.depot)
-            .map(|record| record.head_rev + 1)
-            .unwrap_or(1);
-        let action = write.action.clone();
-        if let Some(record) = st.files.get_mut(&write.depot) {
-            record.head_rev = next_rev;
-            record.head_action = action.clone();
-            if record.head_type.is_empty() {
-                record.head_type = "text".to_string();
+    // One write lock covers capture, publish, save and rollback. A concurrent
+    // command cannot change these rows in the window where a failed save would
+    // be undone.
+    let mut st = state.write_ok();
+    let undo = ForwardContentUndo::capture(&st, root, &write.depot);
+    let outcome = (|| {
+        let change = {
+            if !ensure_history_for_write(&mut st, root, &write.depot) {
+                return Err(format!(
+                    "the history for {} is unavailable; no change was committed",
+                    write.depot
+                ));
             }
-            record.head_time = now;
-            record.head_mod_time = now;
-            record.head_change = change;
-            record.content = snapshot.content.clone();
-            record.content_id = snapshot.content_id.clone();
-            record.content_size = snapshot.content_size;
-            record.content_digest = snapshot.content_digest.clone();
-            record.revisions.push(Revision {
-                rev: next_rev,
-                action,
-                change,
-                time: now,
-                content: snapshot.content.clone(),
-                content_id: snapshot.content_id.clone(),
-                content_size: snapshot.content_size,
-                content_digest: snapshot.content_digest.clone(),
-            });
-        } else {
-            st.files.insert(
-                write.depot.clone(),
-                FileRecord {
-                    head_rev: 1,
-                    head_action: action.clone(),
-                    head_type: "text".to_string(),
-                    head_time: now,
-                    head_change: change,
-                    head_mod_time: now,
-                    client_file: write.depot.clone(),
+            write_archive_snapshot(root, &write.depot, &snapshot)
+                .map_err(|error| format!("could not publish the file body: {error}"))?;
+            note_state_mutation();
+            let change = st.next_change;
+            st.next_change += 1;
+            let next_rev = st
+                .files
+                .get(&write.depot)
+                .map(|record| record.head_rev + 1)
+                .unwrap_or(1);
+            let action = write.action.clone();
+            if let Some(record) = st.files.get_mut(&write.depot) {
+                record.head_rev = next_rev;
+                record.head_action = action.clone();
+                if record.head_type.is_empty() {
+                    record.head_type = "text".to_string();
+                }
+                record.head_time = now;
+                record.head_mod_time = now;
+                record.head_change = change;
+                record.content = snapshot.content.clone();
+                record.content_id = snapshot.content_id.clone();
+                record.content_size = snapshot.content_size;
+                record.content_digest = snapshot.content_digest.clone();
+                record.revisions.push(Revision {
+                    rev: next_rev,
+                    action,
+                    change,
+                    time: now,
                     content: snapshot.content.clone(),
                     content_id: snapshot.content_id.clone(),
                     content_size: snapshot.content_size,
                     content_digest: snapshot.content_digest.clone(),
-                    revisions: vec![Revision {
-                        rev: 1,
-                        action,
-                        change,
-                        time: now,
+                });
+            } else {
+                st.files.insert(
+                    write.depot.clone(),
+                    FileRecord {
+                        head_rev: 1,
+                        head_action: action.clone(),
+                        head_type: "text".to_string(),
+                        head_time: now,
+                        head_change: change,
+                        head_mod_time: now,
+                        client_file: write.depot.clone(),
                         content: snapshot.content.clone(),
                         content_id: snapshot.content_id.clone(),
                         content_size: snapshot.content_size,
                         content_digest: snapshot.content_digest.clone(),
-                    }],
-                    history_lazy: false,
+                        revisions: vec![Revision {
+                            rev: 1,
+                            action,
+                            change,
+                            time: now,
+                            content: snapshot.content.clone(),
+                            content_id: snapshot.content_id.clone(),
+                            content_size: snapshot.content_size,
+                            content_digest: snapshot.content_digest.clone(),
+                        }],
+                        history_lazy: false,
+                    },
+                );
+            }
+            st.changes.insert(
+                change,
+                ChangeRecord {
+                    number: change,
+                    user: user.to_string(),
+                    client: client.to_string(),
+                    time: now,
+                    description: write.description.clone(),
+                    files: vec![write.depot.clone()],
+                    status: "submitted".to_string(),
+                    shelved: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
                 },
             );
+            st.counters.insert("change".to_string(), change.to_string());
+            st.counters
+                .insert("maxCommitChange".to_string(), change.to_string());
+            change
+        };
+        if content_save_failure_injected() {
+            return Err("could not persist the change: injected save failure".to_string());
         }
-        st.changes.insert(
-            change,
-            ChangeRecord {
-                number: change,
-                user: user.to_string(),
-                client: client.to_string(),
-                time: now,
-                description: write.description.clone(),
-                files: vec![write.depot.clone()],
-                status: "submitted".to_string(),
-                shelved: Vec::new(),
-                global: false,
-                unsubmitted: false,
-            },
-        );
-        st.counters.insert("change".to_string(), change.to_string());
-        st.counters
-            .insert("maxCommitChange".to_string(), change.to_string());
-        change
-    };
-    save_state_to(root, "state.json", state)
-        .map_err(|error| format!("could not persist the change: {error}"))?;
-    Ok(change)
+        persist_locked(root, "state.json", &mut st)
+            .map_err(|error| format!("could not persist the change: {error}"))?;
+        Ok(change)
+    })();
+    match outcome {
+        Ok(change) => Ok(change),
+        Err(error) => {
+            undo.restore_locked(&mut st, root, &write.depot);
+            Err(error)
+        }
+    }
 }
 
 /// Apply one signed content write on the commit server.
@@ -10119,6 +10289,15 @@ fn handle_forwarded_content_write(
                     ("verb", verb),
                     ("change", &change.to_string()),
                 ],
+            )?;
+            // The commit server may only be reached through a replica. Say
+            // plainly that the replica's snapshot is not updated by this write,
+            // so a client is not surprised when its next local read is stale.
+            send_message_line(
+                stream,
+                "819997154",
+                "This change is committed here; a replica's local view refreshes only on its next pull.",
+                &[],
             )?;
         }
         Err(error) => return reject(error),
