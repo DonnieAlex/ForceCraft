@@ -1,0 +1,41 @@
+Live stream-spec shelf and restore on a loopback server
+Recorded: 2026-12-10
+Server: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/forcecraft,
+        127.0.0.1:17688, disposable root /tmp/opencode/fc588/root
+Client: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/fcc
+
+Create the stream depot and specs with the super user:
+$ printf 'Depot:\tstreams\n\nType:\tstream\n\nMap:\tstreams/...\n' | fcc -u admin depot -i
+Depot streams saved.
+$ printf 'Stream:\t//streams/main\n...Type:\tmainline...' | fcc -u admin stream -i
+Stream //streams/main saved.
+$ printf 'Stream:\t//streams/dev\n...Description:\n\tfirst spec...' | fcc -u admin stream -i
+Stream //streams/dev saved.
+$ fcc -u admin streams
+//streams/dev development //streams/main 'dev'
+//streams/main mainline none 'main'
+
+Store a changed spec on a numbered shelf:
+$ printf 'Stream:\t//streams/dev\n...Description:\n\tsecond spec...' | fcc -u admin stream -i
+Stream //streams/dev saved.
+$ printf 'Change:\tnew\n\nDescription:\n\tstream spec shelf\n' | fcc -u alice change -i
+Change 7 created.
+$ fcc -u alice shelve -c 7 -S //streams/dev
+1 stream spec(s) shelved on change 7.
+$ fcc -u alice changes -s shelved
+Change 7 on 2026/12/10 by alice@ws1 *pending* 'stream spec shelf'
+
+Restore with a user who has write access:
+$ printf 'Stream:\t//streams/dev\n...Description:\n\tfirst spec again...' | fcc -u admin stream -i
+$ fcc -u admin stream -o //streams/dev | grep -A2 Description
+Description:
+	first spec again
+$ fcc -u admin unshelve -s 7 -S //streams/dev
+Stream spec(s) restored from change 7.
+$ fcc -u admin stream -o //streams/dev | grep -A2 Description
+Description:
+	second spec
+
+Result: the live spec text was stored on the change, listed as a shelf, and
+restored only after an explicit restore command. The shelf row was retained.
+File shelves and stream-spec shelves share the same changelist records.

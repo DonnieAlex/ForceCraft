@@ -663,6 +663,8 @@ const SHELVE_OPTIONS: &[Opt] = &[
     pass("-d", false),
     pass("-g", false),
     pass("--global", false),
+    pass("-S", true),
+    pass("--stream", true),
     refuse("-p", false),
     refuse("-r", false),
     refuse("-s", false),
@@ -673,6 +675,8 @@ const SHELVE_OPTIONS: &[Opt] = &[
 const UNSHELVE_OPTIONS: &[Opt] = &[
     pass("-c", true),
     pass("-s", true),
+    pass("-S", true),
+    pass("--stream", true),
     refuse("-p", false),
     refuse("-r", false),
     refuse("-Af", false),
@@ -3137,6 +3141,8 @@ fn command_option_help(topic: &str) -> Option<&'static str> {
         "shelve" => {
             "options:\n\
              \x20 -c CHANGE       shelve the opens assigned to CHANGE\n\
+             \x20 FILE ...        shelve only these open files, keeping other shelf content\n\
+             \x20 -S, --stream STREAM  shelve the named stream spec instead of files\n\
              \x20 -d              delete the shelved files for CHANGE\n\
              \x20 -g, --global    promote the shelf so readers of every shelved file may use it\n\
              \x20 -p, -r, -s, -Af, -As  refused: the shelve request has no separate promote,\n\
@@ -3146,6 +3152,8 @@ fn command_option_help(topic: &str) -> Option<&'static str> {
             "options:\n\
              \x20 -s CHANGE       read the shelf stored on CHANGE\n\
              \x20 -c CHANGE       put the restored opens into CHANGE\n\
+             \x20 FILE ...        restore only these shelved files, keeping the rest on the shelf\n\
+             \x20 -S, --stream STREAM  restore the named shelved stream spec\n\
              \x20 -p, -r, -f, -Af, -As  refused: unshelve always replaces the workspace copy\n\
              \x20  and the request has no preview, replace-shelf or archive\n\
              \x20  field\n"
@@ -3450,15 +3458,15 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     },
     CommandDoc {
         topic: "shelve",
-        summary: "store open files on a shelf",
-        usage: "shelve -c CHANGE [-d] [-g] [FILE ...]",
-        detail: "Copies the selected open files into a numbered shelf. `-d` deletes the shelf (owner or super user), and `-g` promotes an existing shelf so users who can read every shelved file may unshelve it. Global promotion is a ForceCraft extension.",
+        summary: "store open files or a stream spec on a shelf",
+        usage: "shelve -c CHANGE [-S STREAM | FILE ...] [-d] [-g]",
+        detail: "Copies the selected open files into a numbered shelf. FILE operands replace only those entries and leave other shelf content untouched. `-S` shelves a stream spec instead of files. `-d` deletes the shelf (owner or super user), and `-g` promotes an existing shelf so users who can read every shelved file may unshelve it. Global promotion is a ForceCraft extension.",
     },
     CommandDoc {
         topic: "unshelve",
-        summary: "restore a shelf as open files",
-        usage: "unshelve [-s CHANGE] [-c CHANGE] [FILE ...]",
-        detail: "Opens the shelved files in the workspace. `-s` names the shelf and `-c` selects the receiving changelist; the default is the default changelist.",
+        summary: "restore a shelf or a shelved stream spec",
+        usage: "unshelve [-s CHANGE] [-c CHANGE] [-S STREAM | FILE ...]",
+        detail: "Opens the shelved files in the workspace. `-s` names the shelf and `-c` selects the receiving changelist; the default is the default changelist. FILE operands restore only those files and keep the rest on the shelf. `-S` restores a shelved stream spec and needs stream write access.",
     },
     CommandDoc {
         topic: "reshelve",
@@ -4472,6 +4480,14 @@ fn help_text(topic: Option<&str>) -> String {
             );
             let _ = writeln!(
                 text,
+                "  file operands    shelve only the named open files; other shelf content is kept"
+            );
+            let _ = writeln!(
+                text,
+                "  -S, --stream STREAM  shelve the named stream spec instead of files"
+            );
+            let _ = writeln!(
+                text,
                 "  -d              delete the shelved files; owner or super user only"
             );
             let _ = writeln!(
@@ -5238,6 +5254,24 @@ mod tests {
         assert!(text.contains("ForceCraft extension"), "{text}");
         assert!(text.contains("other"), "{text}");
         assert_eq!(command_func("shelve"), Some("user-shelve"));
+    }
+
+    #[test]
+    fn shelf_help_documents_subsets_and_stream_specs() {
+        let options = command_option_help("shelve").unwrap_or_default();
+        assert!(options.contains("FILE ..."), "{options}");
+        assert!(options.contains("other shelf content"), "{options}");
+        assert!(options.contains("-S, --stream STREAM"), "{options}");
+        let unshelve = command_option_help("unshelve").unwrap_or_default();
+        assert!(unshelve.contains("FILE ..."), "{unshelve}");
+        assert!(unshelve.contains("keeping the rest on the shelf"), "{unshelve}");
+        assert!(unshelve.contains("-S, --stream STREAM"), "{unshelve}");
+        let docs = COMMAND_DOCS
+            .iter()
+            .find(|doc| doc.topic == "shelve")
+            .expect("shelve doc");
+        assert!(docs.usage.contains("-S STREAM"), "{}", docs.usage);
+        assert!(docs.detail.contains("FILE operands"), "{}", docs.detail);
     }
 
     #[test]
@@ -6453,7 +6487,10 @@ mod tests {
             ("describe", vec!["-s", "-d", "-ds", "12"]),
             ("reconcile", vec!["-n"]),
             ("shelve", vec!["-c", "12", "-g", "-d"]),
-            ("unshelve", vec!["-s", "12", "-c", "13"]),
+            ("shelve", vec!["-c", "12", "-S", "//streams/dev"]),
+            ("shelve", vec!["-c", "12", "//depot/a.txt"]),
+            ("unshelve", vec!["-s", "12", "-c", "13", "-S", "//streams/dev"]),
+            ("unshelve", vec!["-s", "12", "//depot/a.txt"]),
             ("reshelve", vec!["-s", "12", "-c", "13"]),
             ("stream", vec!["-o", "-i", "-d", "-t", "mainline", "-P", "//p/main"]),
         ] {

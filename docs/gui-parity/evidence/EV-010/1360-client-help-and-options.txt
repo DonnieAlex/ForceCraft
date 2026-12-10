@@ -1,0 +1,20 @@
+Client tests: options, help and validation
+Recorded: 2026-12-10
+Branch: issue/588-shelf-subsets
+
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft-client
+  result: all unit, integration and golden tests passed (68 unit tests in the
+  binary suite plus 9 output-golden tests; other targets reported 0 tests).
+
+documented_command_options_are_implemented_or_refused
+- `shelve -c 12 -S //streams/dev`, `shelve -c 12 //depot/a.txt`,
+  `unshelve -s 12 -c 13 -S //streams/dev` and
+  `unshelve -s 12 //depot/a.txt` validate before a session opens.
+
+shelf_help_documents_subsets_and_stream_specs
+- The option help names FILE operands, `-S, --stream STREAM`, and the fact
+  that other shelf content is kept.
+- The command detail names FILE operands and the stream-spec route.
+- The existing global-promotion help test still passes unchanged; no
+  compatibility flag was removed or renamed.

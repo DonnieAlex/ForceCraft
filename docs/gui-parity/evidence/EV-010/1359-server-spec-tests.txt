@@ -1,0 +1,26 @@
+Server tests: stream-spec shelves and permission gates
+Recorded: 2026-12-10
+Branch: issue/588-shelf-subsets
+
+Focused run:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+    cargo test -p forcecraft --bin forcecraft lazy_write_tests::stream_spec \
+    lazy_write_tests::a_shelved_stream_spec
+
+stream_spec_shelving_is_bounded_persisted_and_owner_checked
+- `user-shelve -c 7 -S //streams/dev` from the stream owner stored one spec
+  on the change and kept the existing file row.
+- metadata::load after the request showed the name, the rendered spec text
+  and a digest equal to the digest of that text.
+- Bob, whose protections grant read but not write, could not shelve that spec
+  even on his own change; no second spec was stored.
+
+a_shelved_stream_spec_restores_only_with_write_access
+- A super user restored the stored spec; the stream spec was written back,
+  the description and paths matched the stored text, and the shelf kept its
+  spec row.
+- Bob's restore was refused with the permission message; the shelf stayed
+  unchanged.
+
+The stream save path now shares one spec parser with the restore path, so the
+same validation and field names apply to both.

@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-10): 1356 numbered records, contiguous 1-1356, and every
+Index status (2026-12-10): 1366 numbered records, contiguous 1-1366, and every
 record stays named below. The earlier 1-597 records are unchanged. The batch 2shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
@@ -3797,3 +3797,29 @@ record was renumbered.
 Residual: the index is contiguous only after the five preceding lanes land;
 no live desktop double-click was captured, no real default handler was changed,
 and other image formats stay outside the advertised set.
+## Per-file shelf subsets and stream-spec shelves (issue #588, 2026-12-10)
+
+A shelf now stores a bounded list of stream specifications on the same
+changelist record as shelved files. File operands on shelve and unshelve select
+a subset without changing the rest of a shelf; `-S` shelves or restores a
+named spec with owner and write-access checks. The client, GUI and server
+tests, loopback runs and restart check are recorded here. This lane adds
+1357-1366 after #579 recorded 1347-1356; no earlier number was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1357-shelf-subset-design.txt`](1357-shelf-subset-design.txt) | #588 | Bounded spec rows on the change record, command flags and unchanged checks. |
+| [`1358-server-subset-tests.txt`](1358-server-subset-tests.txt) | #588 | Two focused server tests: only the named file changed, shelf and digest survive restart. |
+| [`1359-server-spec-tests.txt`](1359-server-spec-tests.txt) | #588 | Spec shelf persistence, bounds, validation and read-only refusal. |
+| [`1360-client-help-and-options.txt`](1360-client-help-and-options.txt) | #588 | Client option validation, help text and preserved compatibility flags. |
+| [`1361-gui-subset-actions.txt`](1361-gui-subset-actions.txt) | #588 | GUI subset dialogs, command labels and full 451-test suite. |
+| [`1362-gui-stream-spec-action.txt`](1362-gui-stream-spec-action.txt) | #588 | Confirmed stream-spec action and its server-acknowledgement rule. |
+| [`1363-live-subset-shelve-unshelve.txt`](1363-live-subset-shelve-unshelve.txt) | #588 | Live subset shelve and restore; the unselected file keeps its earlier body. |
+| [`1364-live-stream-spec-shelf.txt`](1364-live-stream-spec-shelf.txt) | #588 | Live spec shelf, listing and explicit restore through the client. |
+| [`1365-live-restart-and-checks.txt`](1365-live-restart-and-checks.txt) | #588 | Restart persistence, all checks and the parallel-test isolation note. |
+| [`1366-summary.txt`](1366-summary.txt) | #588 | Verified behavior, evidence map and the honest residual list. |
+
+Residual: conflict preview, skip-unchanged and revert-before-unshelve stay
+unsupported; no live GUI frame was captured in this lane; and the default
+parallel server suite keeps a pre-existing environment-variable race in a
+download-resume test.

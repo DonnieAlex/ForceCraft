@@ -1,0 +1,32 @@
+P0-5 shelf residuals: delivered behavior and residual
+Recorded: 2026-12-10
+Branch: issue/588-shelf-subsets
+
+Supported and verified
+- Per-file shelf subsets: shelve only the selected open files and unshelve
+  only the selected shelf files, leaving every other shelf row unchanged.
+- Stream-spec shelves: shelve a named stream spec on a changelist and restore
+  it with an explicit unshelve. Bounds and digest verification are in the
+  change record; the rest of the shelf is untouched.
+- Permissions: the existing owner/super rules for shelve, delete and global
+  promotion are unchanged. Restoring a spec requires stream write access and
+  uses the same validation as an ordinary stream save.
+- Existing shelve, unshelve, delete, reshelve, global-promotion and restart
+  behavior was kept; digest verification and persistence are covered by the
+  existing tests plus the live restart check.
+- Client and GUI expose the actions with confirmations for the stream-spec
+  route and clear reasons on refusal paths.
+
+Evidence
+- 1357 representation and command decisions.
+- 1358-1359 server tests; 1360 client tests; 1361-1362 GUI tests.
+- 1363-1364 live loopback runs; 1365 restart and checks; this record.
+
+Residual still explicit
+- Shelf-revision conflict preview is not implemented; unshelve still overwrites
+  the workspace copy.
+- Skip-unchanged shelving and revert-before-unshelve remain unavailable.
+- No live GUI frame was captured in this lane; the GUI actions are covered by
+  deterministic tests and the server paths by live client runs.
+- The default-parallel server suite retains a pre-existing environment-variable
+  race in a download-resume test; see 1365.

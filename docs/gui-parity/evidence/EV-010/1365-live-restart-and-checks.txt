@@ -1,0 +1,32 @@
+Restart persistence and checks
+Recorded: 2026-12-10
+Branch: issue/588-shelf-subsets
+
+Restart:
+- The loopback server was stopped with SIGTERM and started again on the same
+  disposable root.
+- `changes -s shelved` listed both change 2 (file subset shelf) and change 7
+  (stream-spec shelf) after the restart.
+- `unshelve -s 2 -c 0 b.txt` restored the earlier "two" body.
+- `unshelve -s 7 -S //streams/dev` restored the stored description "second
+  spec", confirmed by `stream -o //streams/dev`.
+- The server process was stopped before the record was written; no test
+  process or background server was left running.
+
+Checks (shared CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target):
+- cargo test -p forcecraft-client: passed (unit, integration and golden suites).
+- cargo test -p forcecraft-gui: 451 passed, 0 failed, 1 ignored.
+- cargo check -p forcecraft: finished clean.
+- ./scripts/check-original-prose.sh: original-prose: ok.
+- ./scripts/check-evidence-index.sh before this lane: 1356 numbered files,
+  contiguous 1..1356, all indexed.
+- git diff --check: clean.
+
+Server check note:
+- `cargo test -p forcecraft --bin forcecraft` in the default parallel mode
+  intermittently failed a pre-existing download-resume print test because the
+  process-wide metadata-store environment variable is changed by other tests
+  in the same suite. The same suite with `--test-threads=1` passed:
+  468 passed, 0 failed, 1 ignored. Focused shelf tests in 1358 and 1359 passed
+  in the default mode. The environment-isolation fix is tracked separately
+  and was not changed in this lane.
