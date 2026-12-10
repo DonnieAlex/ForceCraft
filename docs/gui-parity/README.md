@@ -75,7 +75,7 @@ client 69/69 and server 81/81 in both.
 
 | Area | Implemented | Deferred/blocked | Notes |
 |---|---:|---:|---|
-| P0 | 19 / 19 | 0 | All 19 rows, including P0-0.1–P0-0.5, have live acceptance records; P0-0.3 is verified by EV-010 155–158, P0-5 global promotion by 819–828 and its file subsets and stream-spec shelves by 1357–1366, and P0-14 optional columns by 849–858 and 1217–1226. Residual sub-items: P0-5 shelf-revision conflict preview, skip-unchanged shelving and revert-before-unshelve stay unsupported; Submitted `Shelved` is explicitly unavailable because the changes reply carries no shelf state. |
+| P0 | 19 / 19 | 0 | All 19 rows, including P0-0.1–P0-0.5, have live acceptance records; P0-0.3 is verified by EV-010 155–158, P0-5 global promotion by 819–828 and its file subsets and stream-spec shelves by 1357–1366, and P0-14 optional columns by 849–858 and 1217–1226. P0-5 now has a bounded, focused-tested revision-conflict preview from open/have/Files data (1397–1406), but no live frame; skip-unchanged shelving and revert-before-unshelve stay unsupported, and Submitted `Shelved` is explicitly unavailable because the changes reply carries no shelf state. |
 | P1 | 17 / 17 | 0 | P1-1 through P1-17 are live-verified. Explicit core gaps remain: P1-3 video and compressed-audio preview (PCM WAV is rendered in-app as a bounded waveform; other codecs state the blocker and open externally), P1-7 charset conversion (fixed UTF-8 under [decision 0009](../decisions/0009-charset-boundary.md); #473), P1-17 MOTD display (implemented under [decision 0011](../decisions/0011-motd-command.md); live shown/dismissed frames 1376). |
 | P2 | 4 full + 7 partial | 2 blocked | Full: P2-1, P2-6 (read-only native panel; writes stay CLI-only), P2-7 (theme, icon scaling, font pickers and item counts live-verified), P2-11. Partial: P2-2 (live saved-view columns 1372–1373), P2-3 (live content-verified folder row 1374–1375), P2-4, P2-9 (fixed UTF-8 under [decision 0009](../decisions/0009-charset-boundary.md); #473), P2-10 (policy verified under decision 0002; MOTD implemented under decision 0011; update/analytics out of scope under decision 0002), P2-12, P2-13. Blocked: P2-5 DVCS (#288; supported subset live-verified 2026-12-06 and recorded by #303; [decision 0008](../decisions/0008-dvcs-transfer-boundary.md) keeps transfer, remote records and offline packages out of scope for the 0.2.x line, and #515 owns the wider command surface; clone/fetch/push remain unsupported), P2-8 hosted search/review (#291/#304; decision 0003 keeps local Find File and Find Text as the supported search paths; the desktop content view is implemented under #475, while the hosted index, review actions and service controls stay disabled with no endpoint). |
 
@@ -83,9 +83,10 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (1226 numbered
-evidence items, contiguous 1–1226 once records 1207–1216 from the
-store-performance lane are merged). Client parity: 69/69. Server parity: 81/81
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (records 1–1376 plus
+the client-correctness lane's 1397–1406; the intervening 1377–1396 range is
+owned by parallel batches, so the index is contiguous only after they land).
+Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
 and store+lazy modes. The last full workspace run recorded 1365 tests (server
 703, client 211, GUI 451); the GUI suite is 451 tests at this head, across nine
@@ -101,6 +102,12 @@ wording: `+C` is a display-only compatibility marker, `+D` is refused, and a
 stored `+C` row round-trips unchanged (EV-010 1307–1316). Live and focused
 records are EV-010 1277–1286 and 1307–1316; lane #574 owns 1297–1306 and merges
 first, so this lane does not renumber earlier records.
+
+Client-side refusal and bound coverage is collected in
+[`refusal-matrix.md`](refusal-matrix.md) and [`cap-semantics.md`](cap-semantics.md).
+The matrix records the visible reason for each disabled family; the cap table
+gives one authoritative value and overflow behavior per user-visible bound.
+Both were compiled under #596 and are linked from EV-010 1403 and 1405.
 
 ## 1. Purpose and rules of engagement
 
@@ -486,6 +493,18 @@ had no prioritised row, or to current source that contradicts the roadmap's
   and write-access checks. Server, client and GUI tests plus a loopback live
   run and restart check are in EV-010 1357–1366. Conflict preview,
   skip-unchanged and revert-before-unshelve remain explicit limitations.
+
+- 2026-12-10: #596 closes the client-correctness gaps. Shortcuts are editable
+  locally with a collision check that blocks Save, keeps a visible warning and
+  persists canonical chords; an overlapping saved set dispatches nothing. The
+  Unshelve dialog shows a read-only 32-row conflict preview from loaded open,
+  have and Files revisions without changing shelve/unshelve commands. A refusal
+  matrix and a single cap table record every disabled family and user-visible
+  bound, and three disabled controls gained visible reasons. GUI tests 458
+  passed; check and prose checks were clean. No live pointer capture or
+  second-user conflict run was made. See EV-010 1397–1406,
+  [`refusal-matrix.md`](refusal-matrix.md) and
+  [`cap-semantics.md`](cap-semantics.md).
 
 - 2026-12-08: P2-5 boundary recorded under #476. [Decision 0008](../decisions/0008-dvcs-transfer-boundary.md) keeps DVCS transfer, named remotes and `zip`/`unzip` packages out of scope for the 0.2.x line; `init`, `clone` and `fetch` remain explicit refusals, `push`/`pull` remain replica operations, and #515 owns precise refusals and help for `remote`, `remotes`, `zip` and `unzip`. The supported repo-spec and graph-read subset is unchanged, and the row stays blocked rather than being marked done.
 

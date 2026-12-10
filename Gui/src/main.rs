@@ -1589,9 +1589,14 @@ const FIND_TEXT_SKIP_NOTE: &str =
 const FIND_TEXT_CAP_NOTE: &str =
     "The cap counts matching lines, not files. When the core sends more lines than the cap, the \
      view keeps the first rows and shows a more-results state instead of dropping them silently.";
-const FIND_TEXT_TEXT_CAP_NOTE: &str =
-    "Match text is clipped to 4096 characters per line and 1 MiB of text in total. A clipped line \
-     keeps its visible prefix; the hidden tail is not loaded into the view.";
+fn find_text_text_cap_note() -> String {
+    format!(
+        "Match text is clipped to {} characters per line and {} MiB of text in total. A clipped \
+         line keeps its visible prefix; the hidden tail is not loaded into the view.",
+        FIND_TEXT_LINE_MAX_CHARS,
+        FIND_TEXT_TOTAL_MAX_BYTES / (1024 * 1024)
+    )
+}
 const FIND_DATE_SIZE_NOTE: &str =
     "Date and size are not part of the core's files reply; fstat is a per-file command, so these \
      columns show — instead of guessing values.";
@@ -4998,6 +5003,509 @@ fn update_policy_rows() -> [(bool, Option<&'static str>); 2] {
     ]
 }
 
+// Every permanently disabled preference/option control carries a reason in
+// this table. Disabled widgets do not report hover in this UI toolkit, so the
+// reason is drawn as ordinary text next to the control. The same rows are
+// asserted by tests and published in the refusal matrix.
+const PREF_IP_TICKETS_REASON: &str =
+    "Unavailable: the client core stores one ticket per server and user; it has no IP-specific ticket mode.";
+const DRAG_DIFF_REASON: &str =
+    "Unavailable: file-on-file drag needs a drag source, and these views use click-only hit testing.";
+const DRAG_MOVE_REASON: &str =
+    "Unavailable: moving open files onto a changelist would need internal drag routing; use the Change menu.";
+const DRAG_INTEGRATE_REASON: &str =
+    "Unavailable: directory-to-directory integration is not routed through drag; use Integrate.";
+const UNSHELVE_OVERWRITE_REASON: &str =
+    "Required: the core restores the shelf over the workspace file; choose a target and review the file list.";
+
+fn pref_refusal_rows() -> [(&'static str, &'static str); 4] {
+    [
+        ("Use IP-specific tickets when logging in", PREF_IP_TICKETS_REASON),
+        ("Diff two files dropped on each other", DRAG_DIFF_REASON),
+        ("Move open files to the changelist dropped on", DRAG_MOVE_REASON),
+        (
+            "Enable integration on directory-to-directory drag and drop",
+            DRAG_INTEGRATE_REASON,
+        ),
+    ]
+}
+
+/// A disabled checkbox plus its visible reason. The reason is never carried
+/// only by a tooltip: disabled widgets do not produce hover events here.
+fn disabled_checkbox_with_reason(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    label: &str,
+    reason: &str,
+) {
+    ui.add_enabled(false, egui::Checkbox::new(value, label));
+    ui.label(RichText::new(reason).color(theme_text_muted()).size(10.5));
+}
+
+// ---------------------------------------------------------------------------
+// Local shortcut assignment (client correctness lane)
+//
+// The chords that reach a global action are editable locally. Every other
+// chord shown by the shell is reserved, so assigning one cannot silently take
+// over a label or a table gesture. A save with a duplicate or a reserved chord
+// keeps the previous assignments and shows a visible reason on the page.
+// ---------------------------------------------------------------------------
+
+const SHORTCUT_STORE_PREFIX: &str = "ui.shortcut.";
+const SHORTCUT_CHORD_MAX_CHARS: usize = 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutCommand {
+    RenameMove,
+    GoTo,
+    SystemInfo,
+    HelpContents,
+    Find,
+    FindFile,
+    RevisionGraph,
+    Timelapse,
+    TypemapEditor,
+    Print,
+}
+
+impl ShortcutCommand {
+    const ALL: [Self; 10] = [
+        Self::RenameMove,
+        Self::GoTo,
+        Self::SystemInfo,
+        Self::HelpContents,
+        Self::Find,
+        Self::FindFile,
+        Self::RevisionGraph,
+        Self::Timelapse,
+        Self::TypemapEditor,
+        Self::Print,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::RenameMove => 0,
+            Self::GoTo => 1,
+            Self::SystemInfo => 2,
+            Self::HelpContents => 3,
+            Self::Find => 4,
+            Self::FindFile => 5,
+            Self::RevisionGraph => 6,
+            Self::Timelapse => 7,
+            Self::TypemapEditor => 8,
+            Self::Print => 9,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::RenameMove => "rename_move",
+            Self::GoTo => "go_to",
+            Self::SystemInfo => "system_info",
+            Self::HelpContents => "help_contents",
+            Self::Find => "find",
+            Self::FindFile => "find_file",
+            Self::RevisionGraph => "revision_graph",
+            Self::Timelapse => "timelapse",
+            Self::TypemapEditor => "typemap_editor",
+            Self::Print => "print",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::RenameMove => "Rename / Move",
+            Self::GoTo => "Go To",
+            Self::SystemInfo => "System Info",
+            Self::HelpContents => "Help Contents",
+            Self::Find => "Find",
+            Self::FindFile => "Find File",
+            Self::RevisionGraph => "Revision Graph",
+            Self::Timelapse => "Time-lapse View",
+            Self::TypemapEditor => "Typemap Editor",
+            Self::Print => "Print",
+        }
+    }
+
+    fn default_chord(self) -> &'static str {
+        match self {
+            Self::RenameMove => "F2",
+            Self::GoTo => "Ctrl+G",
+            Self::SystemInfo => "Ctrl+I",
+            Self::HelpContents => "F1",
+            Self::Find => "Ctrl+F",
+            Self::FindFile => "Ctrl+Shift+F",
+            Self::RevisionGraph => "Ctrl+Shift+R",
+            Self::Timelapse => "Ctrl+Shift+T",
+            Self::TypemapEditor => "Ctrl+Shift+A",
+            Self::Print => "Ctrl+P",
+        }
+    }
+
+    fn action(self) -> Action {
+        match self {
+            Self::RenameMove => Action::RenameMove,
+            Self::GoTo => Action::GoTo,
+            Self::SystemInfo => Action::HelpSystemInfo,
+            Self::HelpContents => Action::HelpContents,
+            Self::Find => Action::Search,
+            Self::FindFile => Action::FindFile,
+            Self::RevisionGraph => Action::RevisionGraph,
+            Self::Timelapse => Action::Timelapse,
+            Self::TypemapEditor => Action::TypemapEditor,
+            Self::Print => Action::Print,
+        }
+    }
+
+    /// Keeps the original focus rules: the tree rename and F1 help never fire
+    /// while text is being edited, and rename also yields to the focused table.
+    fn needs_text_focus_gate(self) -> bool {
+        matches!(self, Self::RenameMove | Self::HelpContents)
+    }
+}
+
+/// A parsed chord is stored in canonical form so different spellings cannot
+/// hide an overlap. Only keys the global handler can dispatch are accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortcutChord {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    key: &'static str,
+}
+
+impl ShortcutChord {
+    fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.chars().count() > SHORTCUT_CHORD_MAX_CHARS {
+            return None;
+        }
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut alt = false;
+        let mut key: Option<&'static str> = None;
+        for part in raw.split('+') {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            let lower = part.to_ascii_lowercase();
+            match lower.as_str() {
+                "ctrl" | "control" => ctrl = true,
+                "shift" => shift = true,
+                "alt" => alt = true,
+                _ => {
+                    if key.is_some() {
+                        return None;
+                    }
+                    key = Some(shortcut_key_token(part)?);
+                }
+            }
+        }
+        let key = key?;
+        Some(Self {
+            ctrl,
+            shift,
+            alt,
+            key,
+        })
+    }
+
+    fn canonical(self) -> String {
+        let mut text = String::new();
+        if self.ctrl {
+            text.push_str("Ctrl+");
+        }
+        if self.shift {
+            text.push_str("Shift+");
+        }
+        if self.alt {
+            text.push_str("Alt+");
+        }
+        text.push_str(self.key);
+        text
+    }
+
+    fn egui_key(self) -> Option<egui::Key> {
+        shortcut_egui_key(self.key)
+    }
+
+    fn pressed(self, input: &egui::InputState) -> bool {
+        let Some(key) = self.egui_key() else {
+            return false;
+        };
+        // Command is the portable spelling of Ctrl on the platform that uses
+        // it; the shell has always accepted both.
+        let ctrl_down = input.modifiers.ctrl || input.modifiers.command;
+        self.ctrl == ctrl_down
+            && self.shift == input.modifiers.shift
+            && self.alt == input.modifiers.alt
+            && input.key_pressed(key)
+    }
+}
+
+fn shortcut_key_token(part: &str) -> Option<&'static str> {
+    if part.len() == 1 && part.as_bytes()[0].is_ascii_alphabetic() {
+        return match part {
+            "A" | "a" => Some("A"),
+            "B" | "b" => Some("B"),
+            "C" | "c" => Some("C"),
+            "D" | "d" => Some("D"),
+            "E" | "e" => Some("E"),
+            "F" | "f" => Some("F"),
+            "G" | "g" => Some("G"),
+            "H" | "h" => Some("H"),
+            "I" | "i" => Some("I"),
+            "J" | "j" => Some("J"),
+            "K" | "k" => Some("K"),
+            "L" | "l" => Some("L"),
+            "M" | "m" => Some("M"),
+            "N" | "n" => Some("N"),
+            "O" | "o" => Some("O"),
+            "P" | "p" => Some("P"),
+            "Q" | "q" => Some("Q"),
+            "R" | "r" => Some("R"),
+            "S" | "s" => Some("S"),
+            "T" | "t" => Some("T"),
+            "U" | "u" => Some("U"),
+            "V" | "v" => Some("V"),
+            "W" | "w" => Some("W"),
+            "X" | "x" => Some("X"),
+            "Y" | "y" => Some("Y"),
+            "Z" | "z" => Some("Z"),
+            _ => None,
+        };
+    }
+    if part.len() == 1 && part.as_bytes()[0].is_ascii_digit() {
+        return match part {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            "2" => Some("2"),
+            "3" => Some("3"),
+            "4" => Some("4"),
+            "5" => Some("5"),
+            "6" => Some("6"),
+            "7" => Some("7"),
+            "8" => Some("8"),
+            "9" => Some("9"),
+            _ => None,
+        };
+    }
+    match part.to_ascii_uppercase().as_str() {
+        "F1" => Some("F1"),
+        "F2" => Some("F2"),
+        "F3" => Some("F3"),
+        "F4" => Some("F4"),
+        "F5" => Some("F5"),
+        "F6" => Some("F6"),
+        "F7" => Some("F7"),
+        "F8" => Some("F8"),
+        "F9" => Some("F9"),
+        "F10" => Some("F10"),
+        "F11" => Some("F11"),
+        "F12" => Some("F12"),
+        _ => None,
+    }
+}
+
+fn shortcut_egui_key(token: &str) -> Option<egui::Key> {
+    match token {
+        "A" => Some(egui::Key::A),
+        "B" => Some(egui::Key::B),
+        "C" => Some(egui::Key::C),
+        "D" => Some(egui::Key::D),
+        "E" => Some(egui::Key::E),
+        "F" => Some(egui::Key::F),
+        "G" => Some(egui::Key::G),
+        "H" => Some(egui::Key::H),
+        "I" => Some(egui::Key::I),
+        "J" => Some(egui::Key::J),
+        "K" => Some(egui::Key::K),
+        "L" => Some(egui::Key::L),
+        "M" => Some(egui::Key::M),
+        "N" => Some(egui::Key::N),
+        "O" => Some(egui::Key::O),
+        "P" => Some(egui::Key::P),
+        "Q" => Some(egui::Key::Q),
+        "R" => Some(egui::Key::R),
+        "S" => Some(egui::Key::S),
+        "T" => Some(egui::Key::T),
+        "U" => Some(egui::Key::U),
+        "V" => Some(egui::Key::V),
+        "W" => Some(egui::Key::W),
+        "X" => Some(egui::Key::X),
+        "Y" => Some(egui::Key::Y),
+        "Z" => Some(egui::Key::Z),
+        "0" => Some(egui::Key::Num0),
+        "1" => Some(egui::Key::Num1),
+        "2" => Some(egui::Key::Num2),
+        "3" => Some(egui::Key::Num3),
+        "4" => Some(egui::Key::Num4),
+        "5" => Some(egui::Key::Num5),
+        "6" => Some(egui::Key::Num6),
+        "7" => Some(egui::Key::Num7),
+        "8" => Some(egui::Key::Num8),
+        "9" => Some(egui::Key::Num9),
+        "F1" => Some(egui::Key::F1),
+        "F2" => Some(egui::Key::F2),
+        "F3" => Some(egui::Key::F3),
+        "F4" => Some(egui::Key::F4),
+        "F5" => Some(egui::Key::F5),
+        "F6" => Some(egui::Key::F6),
+        "F7" => Some(egui::Key::F7),
+        "F8" => Some(egui::Key::F8),
+        "F9" => Some(egui::Key::F9),
+        "F10" => Some(egui::Key::F10),
+        "F11" => Some(egui::Key::F11),
+        "F12" => Some(egui::Key::F12),
+        _ => None,
+    }
+}
+
+/// Chords still shown by the shell but outside the editable global set. They
+/// are observed literals, not claims that every label has a key handler.
+fn reserved_shortcut_owner(chord: &str) -> Option<&'static str> {
+    match chord {
+        "Ctrl+0" | "Ctrl+1" | "Ctrl+2" | "Ctrl+3" | "Ctrl+4" | "Ctrl+5" | "Ctrl+6"
+        | "Ctrl+7" | "Ctrl+8" | "Ctrl+9" => Some("view tab shortcut"),
+        "Alt+7" | "Alt+8" | "Alt+9" => Some("view tab shortcut"),
+        "Alt+L" => Some("address bar shortcut"),
+        "Ctrl+Z" => Some("undo label"),
+        "Ctrl+Y" => Some("redo label"),
+        "Ctrl+A" => Some("table selection"),
+        "Ctrl+E" => Some("check out label"),
+        "Ctrl+S" => Some("submit label"),
+        "Ctrl+R" => Some("revert label"),
+        "Ctrl+L" => Some("lock label"),
+        "Ctrl+U" => Some("unlock label"),
+        "Ctrl+O" => Some("open connection label"),
+        "Ctrl+D" => Some("diff against have label"),
+        "Ctrl+N" => Some("new changelist label"),
+        "Ctrl+T" => Some("folder history label"),
+        "Ctrl+Shift+G" => Some("get latest label"),
+        "Ctrl+Shift+D" => Some("diff files against label"),
+        "Ctrl+Shift+X" => Some("shelve label"),
+        "F5" => Some("refresh all label"),
+        "Home" | "End" | "PageUp" | "PageDown" | "Enter" | "Space" | "Escape" => {
+            Some("table navigation")
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShortcutBindings {
+    chords: Vec<String>,
+}
+
+impl Default for ShortcutBindings {
+    fn default() -> Self {
+        Self {
+            chords: ShortcutCommand::ALL
+                .iter()
+                .map(|command| command.default_chord().to_string())
+                .collect(),
+        }
+    }
+}
+
+impl ShortcutBindings {
+    fn load(settings: &std::collections::HashMap<String, String>) -> Self {
+        let mut bindings = Self::default();
+        for command in ShortcutCommand::ALL {
+            let key = format!("{SHORTCUT_STORE_PREFIX}{}", command.key());
+            if let Some(raw) = settings.get(&key) {
+                if let Some(chord) = ShortcutChord::parse(raw) {
+                    bindings.chords[command.index()] = chord.canonical();
+                }
+            }
+        }
+        // A corrupt or colliding store must not create a silent overlap. Fall
+        // back to the shipped assignments for the whole editable set.
+        if !shortcut_collisions(&bindings.chords).is_empty() {
+            return Self::default();
+        }
+        bindings
+    }
+
+    fn write(&self, values: &mut std::collections::HashMap<String, String>) {
+        for command in ShortcutCommand::ALL {
+            values.insert(
+                format!("{SHORTCUT_STORE_PREFIX}{}", command.key()),
+                self.chords[command.index()].clone(),
+            );
+        }
+    }
+
+    fn chord(&self, command: ShortcutCommand) -> &str {
+        &self.chords[command.index()]
+    }
+}
+
+/// Returns the warnings that block a save. A warning is always a visible
+/// string; an assignment set with warnings is never written to settings.
+fn shortcut_collisions(draft: &[String]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut parsed: Vec<(ShortcutCommand, ShortcutChord)> = Vec::new();
+    for command in ShortcutCommand::ALL {
+        let raw = draft.get(command.index()).map(String::as_str).unwrap_or("");
+        match ShortcutChord::parse(raw) {
+            Some(chord) => parsed.push((command, chord)),
+            None => warnings.push(format!(
+                "{}: '{}' is not a supported chord. Use Ctrl, Shift or Alt with a letter, digit or F key.",
+                command.label(),
+                raw
+            )),
+        }
+    }
+    for (index, (command, chord)) in parsed.iter().enumerate() {
+        for (other_command, other_chord) in parsed.iter().skip(index + 1) {
+            if chord == other_chord {
+                warnings.push(format!(
+                    "{} and {} both use {}.",
+                    command.label(),
+                    other_command.label(),
+                    chord.canonical()
+                ));
+            }
+        }
+        if let Some(owner) = reserved_shortcut_owner(&chord.canonical()) {
+            warnings.push(format!(
+                "{} uses {}, which is reserved for the {}.",
+                command.label(),
+                chord.canonical(),
+                owner
+            ));
+        }
+    }
+    warnings
+}
+
+/// One chord is dispatched only when the saved set is collision-free. An
+/// overlapping set is refused at save time and never reaches this path; the
+/// extra check keeps a hand-edited settings file from dispatching twice.
+fn shortcut_input_action(
+    input: &egui::InputState,
+    bindings: &ShortcutBindings,
+) -> Option<ShortcutCommand> {
+    if !shortcut_collisions(&bindings.chords).is_empty() {
+        return None;
+    }
+    let mut found = None;
+    for command in ShortcutCommand::ALL {
+        let Some(chord) = ShortcutChord::parse(bindings.chord(command)) else {
+            continue;
+        };
+        if chord.pressed(input) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(command);
+        }
+    }
+    found
+}
+
 #[derive(Clone, Default)]
 struct FileEntry {
     depot: String,
@@ -6320,6 +6828,119 @@ fn unshelve_apply_error(
         return Some("Select at least one shelved file to restore.");
     }
     None
+}
+
+/// The preview is read-only. It uses the open rows, the have list and the
+/// loaded Files head revisions; no shelf body or extra command is fetched.
+/// Both the row count and the stored path text are bounded.
+const SHELF_PREVIEW_MAX_ROWS: usize = 32;
+const SHELF_PREVIEW_PATH_MAX_CHARS: usize = 512;
+const SHELF_PREVIEW_NOTE: &str =
+    "Revisions come from the loaded open, have and Files rows. Shelf bodies are \
+     not fetched, so the server still decides the final unshelve result.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShelfConflictRow {
+    depot: String,
+    /// Revision the shelved file was opened from, from the open row.
+    shelf_base: Option<u32>,
+    have: Option<u32>,
+    head: Option<u32>,
+    finding: &'static str,
+}
+
+impl ShelfConflictRow {
+    fn text(&self) -> String {
+        let rev = |value: Option<u32>| {
+            value
+                .map(|number| format!("#{number}"))
+                .unwrap_or_else(|| "unknown".to_string())
+        };
+        format!(
+            "{}  shelf base {} · have {} · head {}  {}",
+            self.depot,
+            rev(self.shelf_base),
+            rev(self.have),
+            rev(self.head),
+            self.finding
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ShelfConflictPreview {
+    rows: Vec<ShelfConflictRow>,
+    /// Shelf paths beyond the preview bound; they are not silently dropped.
+    omitted: usize,
+}
+
+fn shelf_conflict_finding(
+    shelf_base: Option<u32>,
+    have: Option<u32>,
+    head: Option<u32>,
+    open_elsewhere: bool,
+    open_in_target: bool,
+) -> &'static str {
+    if matches!((shelf_base, have), (Some(base), Some(local)) if base != local) {
+        "Have revision differs from the shelved base"
+    } else if matches!((shelf_base, head), (Some(base), Some(latest)) if latest > base) {
+        "Head revision is newer than the shelved base"
+    } else if open_in_target {
+        "Already open in the target changelist"
+    } else if open_elsewhere {
+        "Open in another changelist"
+    } else if shelf_base.is_none() {
+        "No local open row for the shelved base"
+    } else {
+        "No revision difference in the loaded rows"
+    }
+}
+
+/// Build a bounded preview from data the client already has. Head revisions
+/// are supplied by the caller from the Files listing, have revisions by the
+/// have map, and shelf base revisions by the open-file rows.
+fn shelf_conflict_preview(
+    shelf_files: &[String],
+    open: &[FileEntry],
+    have: &BTreeMap<String, u32>,
+    head: &BTreeMap<String, u32>,
+    target_change: u32,
+) -> ShelfConflictPreview {
+    let mut preview = ShelfConflictPreview::default();
+    for depot in shelf_files {
+        if preview.rows.len() >= SHELF_PREVIEW_MAX_ROWS {
+            preview.omitted += 1;
+            continue;
+        }
+        let open_row = open.iter().find(|entry| entry.depot == *depot);
+        let shelf_base = open_row.map(|entry| entry.rev);
+        let open_in_target = open_row.is_some_and(|entry| entry.change == target_change);
+        let open_elsewhere = open_row.is_some_and(|entry| entry.change != target_change);
+        preview.rows.push(ShelfConflictRow {
+            depot: depot.chars().take(SHELF_PREVIEW_PATH_MAX_CHARS).collect(),
+            shelf_base,
+            have: have.get(depot).copied(),
+            head: head.get(depot).copied(),
+            finding: shelf_conflict_finding(
+                shelf_base,
+                have.get(depot).copied(),
+                head.get(depot).copied(),
+                open_elsewhere,
+                open_in_target,
+            ),
+        });
+    }
+    preview
+}
+
+/// Head revisions from the already-loaded Files rows. A duplicate path keeps
+/// the first row, matching the list order the user sees.
+fn shelf_head_revisions(files: &[FileEntry]) -> BTreeMap<String, u32> {
+    let mut head = BTreeMap::new();
+    for entry in files {
+        head.entry(entry.depot.clone()).or_insert(entry.rev);
+    }
+    head
 }
 
 #[derive(Default)]
@@ -13394,6 +14015,8 @@ fn save_settings_to(
 //   ui.tree.sort=name_asc|name_desc|status
 //   ui.tree.filter=<escaped text>         name/path filter (ancestors kept)
 //   ui.refresh.interval=60               active-view auto-refresh seconds (0=off)
+//   ui.shortcut.<command>=<chord>        saved global chord assignments; loaded
+//                                        only when collision-free
 //   ui.display.date_format=os|iso|us|eu  date layout for every view/export
 //   ui.display.time_format=24h|12h       clock layout (optional seconds below)
 //   ui.display.seconds=1                 show seconds when the source has them
@@ -21446,6 +22069,11 @@ struct App {
     admin: AdminPanel,
     log_filter_open: bool,
     preferences_page: usize,
+    /// Local global-chord assignments. Saved only after a collision-free save.
+    shortcuts: ShortcutBindings,
+    /// Unsaved edits on the Shortcuts page, so Cancel/Revert restores the saved set.
+    shortcut_draft: Vec<String>,
+    shortcut_warning: Option<String>,
     pref_launch: u8,
     pref_ip_tickets: bool,
     pref_logoff_close: bool,
@@ -23202,6 +23830,8 @@ impl App {
     fn new(ctx: egui::Context, instance_rx: Option<Receiver<String>>) -> Self {
         egui_extras::install_image_loaders(&ctx);
         let settings = load_settings();
+        let shortcuts = ShortcutBindings::load(&settings);
+        let shortcut_draft = shortcuts.chords.clone();
         // UI-only keys must not make an unconfigured install look connected.
         // Connection-manager recents/favourites are metadata, not a profile:
         // they must not trigger an automatic connection on first launch.
@@ -23595,6 +24225,9 @@ impl App {
             admin: AdminPanel::default(),
             log_filter_open: false,
             preferences_page: 0,
+            shortcuts,
+            shortcut_draft,
+            shortcut_warning: None,
             pref_launch: 2,
             pref_ip_tickets: false,
             pref_logoff_close: false,
@@ -25265,6 +25898,7 @@ impl App {
             "ui.refresh.interval".to_string(),
             self.refresh_interval_secs.min(MAX_REFRESH_SECS).to_string(),
         );
+        self.shortcuts.write(&mut values);
         for kind in MENU_OBJECT_TYPES {
             let context_key = format!("{CONTEXTMENU_STORE_PREFIX}{}", kind.key());
             let pref = &self.context_menu_prefs[kind.index()];
@@ -65091,6 +65725,7 @@ impl App {
                             7 => self.pref_drag_drop_page(ui),
                             8 => self.pref_double_click_page(ui),
                             9 => self.pref_context_menus_page(ui),
+                            10 => self.pref_shortcuts_page(ui),
                             12 => self.pref_display_page(ui),
                             14 => self.pref_fonts_page(ui),
                             page => {
@@ -65156,16 +65791,11 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new("Opening and closing connections:").strong());
         ui.add_space(6.0);
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(
-                &mut self.pref_ip_tickets,
-                "Use IP-specific tickets when logging in",
-            ),
-        )
-        .on_hover_text(
-            "The client core stores one ticket per server/user; it has no \
-             IP-specific ticket mode.",
+        disabled_checkbox_with_reason(
+            ui,
+            &mut self.pref_ip_tickets,
+            "Use IP-specific tickets when logging in",
+            PREF_IP_TICKETS_REASON,
         );
         ui.checkbox(
             &mut self.pref_logoff_close,
@@ -65292,21 +65922,9 @@ impl App {
         );
         ui.add_space(10.0);
         let mut disabled = false;
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(&mut disabled, "Diff two files dropped on each other"),
-        );
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(&mut disabled, "Move open files to the changelist dropped on"),
-        );
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(
-                &mut disabled,
-                "Enable integration on directory-to-directory drag and drop",
-            ),
-        );
+        for (label, reason) in pref_refusal_rows().into_iter().skip(1) {
+            disabled_checkbox_with_reason(ui, &mut disabled, label, reason);
+        }
     }
 
     fn pref_double_click_page(&mut self, ui: &mut egui::Ui) {
@@ -65409,6 +66027,112 @@ impl App {
             self.mark_ui_dirty();
         } else if changed {
             self.mark_ui_dirty();
+        }
+    }
+
+    fn pref_shortcuts_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.label(RichText::new("Global shortcuts").strong());
+        ui.label(
+            RichText::new(
+                "These chords reach the matching command when no dialog owns the keyboard. \
+                 Chords used by menus, view tabs and table navigation are reserved. Changes \
+                 stay unsaved until Save is pressed; an overlap blocks the save.",
+            )
+            .color(theme_text_dim()),
+        );
+        ui.add_space(8.0);
+        let warnings = shortcut_collisions(&self.shortcut_draft);
+        let mut save = false;
+        let mut revert = false;
+        let mut reset = false;
+        egui::ScrollArea::vertical()
+            .id_salt("pref-shortcuts-scroll")
+            .max_height(438.0)
+            .show(ui, |ui| {
+                for command in ShortcutCommand::ALL {
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(210.0, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new(command.label()).strong());
+                            },
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.shortcut_draft[command.index()])
+                                .id_salt(("shortcut", command.key()))
+                                .desired_width(160.0)
+                                .char_limit(SHORTCUT_CHORD_MAX_CHARS),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "default {}",
+                                command.default_chord()
+                            ))
+                            .color(theme_text_dim())
+                            .size(10.5),
+                        );
+                    });
+                }
+            });
+        ui.add_space(6.0);
+        ui.separator();
+        if warnings.is_empty() {
+            ui.label(
+                RichText::new("No overlap in the current assignments.")
+                    .color(theme_text_soft()),
+            );
+        } else {
+            for warning in &warnings {
+                ui.label(RichText::new(warning).color(theme_warning()));
+            }
+        }
+        if let Some(warning) = self.shortcut_warning.as_deref() {
+            ui.label(RichText::new(warning).color(theme_error()));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    warnings.is_empty(),
+                    egui::Button::new("Save shortcuts"),
+                )
+                .on_disabled_hover_text("Resolve the overlap above before saving.")
+                .clicked()
+            {
+                save = true;
+            }
+            if ui.button("Revert to saved").clicked() {
+                revert = true;
+            }
+            if ui.button("Reset to defaults").clicked() {
+                reset = true;
+            }
+        });
+        if save {
+            for command in ShortcutCommand::ALL {
+                if let Some(chord) = ShortcutChord::parse(&self.shortcut_draft[command.index()]) {
+                    self.shortcut_draft[command.index()] = chord.canonical();
+                }
+            }
+            self.shortcuts = ShortcutBindings {
+                chords: self.shortcut_draft.clone(),
+            };
+            self.shortcut_warning = None;
+            self.persist_ui_state();
+            self.status = "Shortcut assignments saved".to_string();
+        }
+        if revert {
+            self.shortcut_draft = self.shortcuts.chords.clone();
+            self.shortcut_warning = None;
+            self.status = "Shortcut edits reverted to the saved assignments".to_string();
+        }
+        if reset {
+            self.shortcut_draft = ShortcutBindings::default().chords;
+            self.shortcut_warning = Some(
+                "Defaults are staged only; press Save shortcuts to persist them.".to_string(),
+            );
         }
     }
 
@@ -66702,7 +67426,7 @@ impl App {
                 );
             }
             if self.find_text.text_truncated {
-                ui.label(RichText::new(FIND_TEXT_TEXT_CAP_NOTE).color(theme_warning()));
+                ui.label(RichText::new(find_text_text_cap_note()).color(theme_warning()));
             }
         } else if !active {
             ui.label(RichText::new("No content search has run yet.").color(theme_text_dim()));
@@ -69570,6 +70294,16 @@ impl App {
                     .exists()
             })
             .count();
+        // Read-only preview: existing open/have/Files rows supply the
+        // revisions. The shelf worker below is untouched by this model.
+        let head_revisions = shelf_head_revisions(&self.files);
+        let preview = shelf_conflict_preview(
+            &files,
+            &self.pending,
+            &self.have,
+            &head_revisions,
+            dialog.target,
+        );
         let mut open = true;
         let mut apply = false;
         let mut close = false;
@@ -69721,11 +70455,36 @@ impl App {
                     );
                 }
                 ui.label(
-                    RichText::new(
-                        "Conflict detection is limited: the client core has no shelf-revision query. Unshelve writes the shelf contents over the workspace files and opens them in the target changelist.",
-                    )
-                    .color(theme_text_dim()),
+                    RichText::new("Revision conflict preview (cached data):").strong(),
                 );
+                if preview.rows.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No shelf path has cached open or revision data in this workspace.",
+                        )
+                        .color(theme_text_dim()),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("unshelve-conflict-preview")
+                        .max_height(110.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for row in &preview.rows {
+                                ui.label(RichText::new(row.text()).size(10.5));
+                            }
+                        });
+                }
+                if preview.omitted > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} further shelf path(s) are outside the {} row preview.",
+                            preview.omitted, SHELF_PREVIEW_MAX_ROWS
+                        ))
+                        .color(theme_warning()),
+                    );
+                }
+                ui.label(RichText::new(SHELF_PREVIEW_NOTE).color(theme_text_dim()));
                 ui.separator();
                 ui.label(RichText::new("Options").strong());
                 let mut forced_overwrite = true;
@@ -69735,6 +70494,11 @@ impl App {
                         &mut forced_overwrite,
                         "Overwrite workspace files (required by the client core)",
                     ),
+                );
+                ui.label(
+                    RichText::new(UNSHELVE_OVERWRITE_REASON)
+                        .color(theme_text_muted())
+                        .size(10.5),
                 );
                 if ui
                     .checkbox(
@@ -77262,95 +78026,34 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
-        // F2 is global for the tree and non-table focus; the focused data
-        // table handles it in `handle_table_keyboard` so the key is not
-        // consumed twice.
-        if !self.modal_open()
-            && !ctx.wants_keyboard_input()
-            && !ctx.memory(|memory| {
-                memory.has_focus(Id::new(("fc-table-body", self.active_tab.index())))
+        // The editable global chords use one dispatch path. A saved overlap is
+        // refused before it reaches this path; a hand-edited settings file with
+        // an overlap dispatches nothing and raises a visible warning.
+        let table_has_focus = ctx.memory(|memory| {
+            memory.has_focus(Id::new(("fc-table-body", self.active_tab.index())))
+        });
+        let shortcut_command = (!self.modal_open())
+            .then(|| {
+                ctx.input(|input| {
+                    let invalid = shortcut_collisions(&self.shortcuts.chords);
+                    if !invalid.is_empty()
+                        && self.shortcuts.chords.iter().any(|raw| {
+                            ShortcutChord::parse(raw)
+                                .is_some_and(|chord| chord.pressed(input))
+                        })
+                    {
+                        self.shortcut_warning = Some(invalid[0].clone());
+                    }
+                    shortcut_input_action(input, &self.shortcuts)
+                })
             })
-            && ctx.input(|input| input.key_pressed(egui::Key::F2))
-        {
-            self.handle_action(Action::RenameMove);
-        }
-        if !self.modal_open()
-            && ctx.input(|input| {
-                (input.modifiers.command || input.modifiers.ctrl)
-                    && input.key_pressed(egui::Key::G)
-            })
-        {
-            self.handle_action(Action::GoTo);
-        }
-        if !self.modal_open()
-            && ctx.input(|input| {
-                (input.modifiers.command || input.modifiers.ctrl)
-                    && !input.modifiers.shift
-                    && input.key_pressed(egui::Key::I)
-            })
-        {
-            self.handle_action(Action::HelpSystemInfo);
-        }
-        if !self.modal_open()
-            && !ctx.wants_keyboard_input()
-            && ctx.input(|input| input.key_pressed(egui::Key::F1))
-        {
-            self.handle_action(Action::HelpContents);
-        }
-        // Ctrl+F opens the Find dialog on its content-search tab; Ctrl+Shift+F
-        // opens Find File. Both run local core commands.
-        if !self.modal_open()
-            && ctx.input(|input| {
-                (input.modifiers.command || input.modifiers.ctrl)
-                    && input.key_pressed(egui::Key::F)
-            })
-        {
-            let action = if ctx.input(|input| input.modifiers.shift) {
-                Action::FindFile
-            } else {
-                Action::Search
-            };
-            self.handle_action(action);
-        }
-        if !self.modal_open()
-            && !ctx.wants_keyboard_input()
-            && ctx.input(|input| {
-                input.modifiers.command
-                    && input.modifiers.shift
-                    && input.key_pressed(egui::Key::R)
-            })
-        {
-            self.handle_action(Action::RevisionGraph);
-        }
-        if !self.modal_open()
-            && !ctx.wants_keyboard_input()
-            && ctx.input(|input| {
-                input.modifiers.command
-                    && input.modifiers.shift
-                    && input.key_pressed(egui::Key::T)
-            })
-        {
-            self.handle_action(Action::Timelapse);
-        }
-        if !self.modal_open()
-            && !ctx.wants_keyboard_input()
-            && ctx.input(|input| {
-                input.modifiers.command
-                    && input.modifiers.shift
-                    && input.key_pressed(egui::Key::A)
-            })
-        {
-            self.handle_action(Action::TypemapEditor);
-        }
-        if !self.modal_open()
-            && !ctx.wants_keyboard_input()
-            && ctx.input(|input| {
-                (input.modifiers.command || input.modifiers.ctrl)
-                    && !input.modifiers.shift
-                    && input.key_pressed(egui::Key::P)
-            })
-        {
-            self.handle_action(Action::Print);
+            .flatten();
+        if let Some(command) = shortcut_command {
+            let blocked_by_text = command.needs_text_focus_gate() && ctx.wants_keyboard_input();
+            let blocked_by_table = command == ShortcutCommand::RenameMove && table_has_focus;
+            if !blocked_by_text && !blocked_by_table {
+                self.handle_action(command.action());
+            }
         }
         self.menu_bar(ctx);
         if self.show_toolbar {
@@ -95406,5 +96109,225 @@ mod typemap_case_mirror_tests {
             typemap_match_row(&rows, "//depot/a.CAFÉ", true).map(|(_, kind)| kind),
             Some("binary".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod client_correctness_tests {
+    use super::*;
+
+    fn open_file(depot: &str, rev: u32, change: u32) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            rev,
+            change,
+            ..FileEntry::default()
+        }
+    }
+
+    fn press<T>(
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        let event = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        ctx.begin_pass(egui::RawInput {
+            modifiers,
+            events: vec![event],
+            ..Default::default()
+        });
+        let result = action();
+        let _ = ctx.end_pass();
+        result
+    }
+
+    #[test]
+    fn chord_spellings_are_canonical_and_reserved_labels_are_detected() {
+        assert_eq!(
+            ShortcutChord::parse(" shift+ctrl+g ").map(|chord| chord.canonical()),
+            Some("Ctrl+Shift+G".to_string())
+        );
+        assert_eq!(
+            ShortcutChord::parse("f2").map(|chord| chord.canonical()),
+            Some("F2".to_string())
+        );
+        assert!(ShortcutChord::parse("Ctrl+ArrowUp").is_none());
+        assert!(ShortcutChord::parse("Ctrl+").is_none());
+        assert_eq!(
+            reserved_shortcut_owner("Ctrl+Shift+G"),
+            Some("get latest label")
+        );
+        assert_eq!(reserved_shortcut_owner("Ctrl+F"), None);
+    }
+
+    #[test]
+    fn duplicate_and_reserved_shortcuts_are_visible_and_block_dispatch() {
+        let mut draft: Vec<String> = ShortcutBindings::default().chords;
+        draft[ShortcutCommand::GoTo.index()] = "Ctrl+Shift+F".to_string();
+        let warnings = shortcut_collisions(&draft);
+        assert!(warnings.iter().any(|warning| warning.contains("Go To")
+            && warning.contains("Find File")
+            && warning.contains("Ctrl+Shift+F")));
+
+        let mut draft = ShortcutBindings::default().chords;
+        draft[ShortcutCommand::Print.index()] = "Ctrl+S".to_string();
+        assert!(shortcut_collisions(&draft)
+            .iter()
+            .any(|warning| warning.contains("reserved") && warning.contains("submit label")));
+
+        let mut draft = ShortcutBindings::default().chords;
+        draft[ShortcutCommand::Find.index()] = "Ctrl+ArrowUp".to_string();
+        assert!(shortcut_collisions(&draft)
+            .iter()
+            .any(|warning| warning.contains("not a supported chord")));
+    }
+
+    #[test]
+    fn saved_shortcuts_round_trip_and_a_colliding_store_falls_back() {
+        let guard = SettingsTestGuard::new("shortcut-store");
+        let mut bindings = ShortcutBindings::default();
+        bindings.chords[ShortcutCommand::Find.index()] = "Alt+F".to_string();
+        let mut values = std::collections::HashMap::new();
+        bindings.write(&mut values);
+        save_settings_to(guard.path(), &values).expect("shortcut settings save");
+        let loaded = ShortcutBindings::load(&load_settings());
+        assert_eq!(loaded, bindings);
+        assert_eq!(loaded.chord(ShortcutCommand::Find), "Alt+F");
+
+        values.insert(
+            format!("{SHORTCUT_STORE_PREFIX}{}", ShortcutCommand::GoTo.key()),
+            "Alt+F".to_string(),
+        );
+        save_settings_to(guard.path(), &values).expect("colliding settings save");
+        assert_eq!(ShortcutBindings::load(&load_settings()), ShortcutBindings::default());
+    }
+
+    #[test]
+    fn only_the_matching_chord_dispatches_and_overlaps_dispatch_nothing() {
+        let ctx = egui::Context::default();
+        let bindings = ShortcutBindings::default();
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            press(&ctx, egui::Key::G, egui::Modifiers::CTRL, || {
+                ctx.input(|input| shortcut_input_action(input, &bindings))
+            }),
+            Some(ShortcutCommand::GoTo)
+        );
+        assert_eq!(
+            press(&ctx, egui::Key::F, ctrl_shift, || {
+                ctx.input(|input| shortcut_input_action(input, &bindings))
+            }),
+            Some(ShortcutCommand::FindFile)
+        );
+        let mut colliding = bindings.clone();
+        colliding.chords[ShortcutCommand::Print.index()] = "Ctrl+G".to_string();
+        assert_eq!(
+            press(&ctx, egui::Key::G, egui::Modifiers::CTRL, || {
+                ctx.input(|input| shortcut_input_action(input, &colliding))
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn shelf_preview_uses_open_have_and_head_revisions() {
+        let shelf = vec![
+            "//depot/a.txt".to_string(),
+            "//depot/b.txt".to_string(),
+            "//depot/c.txt".to_string(),
+        ];
+        let open = vec![
+            open_file("//depot/a.txt", 2, 7),
+            open_file("//depot/b.txt", 3, 9),
+        ];
+        let have = BTreeMap::from([("//depot/b.txt".to_string(), 2)]);
+        let head = BTreeMap::from([
+            ("//depot/a.txt".to_string(), 2),
+            ("//depot/b.txt".to_string(), 3),
+            ("//depot/c.txt".to_string(), 5),
+        ]);
+        let preview = shelf_conflict_preview(&shelf, &open, &have, &head, 7);
+        assert_eq!(preview.omitted, 0);
+        assert_eq!(preview.rows.len(), 3);
+        assert_eq!(
+            preview.rows[0].finding,
+            "Already open in the target changelist"
+        );
+        assert_eq!(preview.rows[0].shelf_base, Some(2));
+        assert_eq!(preview.rows[0].head, Some(2));
+        assert_eq!(
+            preview.rows[1].finding,
+            "Have revision differs from the shelved base"
+        );
+        assert_eq!(preview.rows[1].have, Some(2));
+        assert_eq!(
+            preview.rows[2].finding,
+            "No local open row for the shelved base"
+        );
+        assert!(preview.rows[0].text().contains("shelf base #2"));
+        assert!(preview.rows[2].text().contains("head #5"));
+        assert!(SHELF_PREVIEW_NOTE.contains("not fetched"));
+    }
+
+    #[test]
+    fn shelf_preview_reports_revision_mismatch_and_stays_bounded() {
+        let shelf = vec!["//depot/a.txt".to_string()];
+        let open = vec![open_file("//depot/a.txt", 4, 0)];
+        let have = BTreeMap::from([("//depot/a.txt".to_string(), 2)]);
+        let head = BTreeMap::new();
+        let preview = shelf_conflict_preview(&shelf, &open, &have, &head, 0);
+        assert_eq!(
+            preview.rows[0].finding,
+            "Have revision differs from the shelved base"
+        );
+
+        let elsewhere = shelf_conflict_preview(
+            &["//depot/a.txt".to_string()],
+            &[open_file("//depot/a.txt", 4, 9)],
+            &BTreeMap::from([("//depot/a.txt".to_string(), 4)]),
+            &BTreeMap::from([("//depot/a.txt".to_string(), 4)]),
+            0,
+        );
+        assert_eq!(
+            elsewhere.rows[0].finding,
+            "Open in another changelist"
+        );
+
+        let many: Vec<String> = (0..SHELF_PREVIEW_MAX_ROWS + 6)
+            .map(|index| format!("//depot/f{index}.txt"))
+            .collect();
+        let preview = shelf_conflict_preview(&many, &[], &BTreeMap::new(), &BTreeMap::new(), 0);
+        assert_eq!(preview.rows.len(), SHELF_PREVIEW_MAX_ROWS);
+        assert_eq!(preview.omitted, 6);
+
+        let heads = shelf_head_revisions(&[
+            open_file("//depot/a.txt", 2, 0),
+            open_file("//depot/a.txt", 3, 0),
+        ]);
+        assert_eq!(heads.get("//depot/a.txt"), Some(&2));
+    }
+
+    #[test]
+    fn disabled_controls_carry_a_visible_reason_and_cap_labels_match_constants() {
+        for (label, reason) in pref_refusal_rows() {
+            assert!(!label.is_empty());
+            assert!(reason.starts_with("Unavailable:"), "{reason}");
+        }
+        assert!(UNSHELVE_OVERWRITE_REASON.starts_with("Required:"));
+        let note = find_text_text_cap_note();
+        assert!(note.contains(&FIND_TEXT_LINE_MAX_CHARS.to_string()));
+        assert!(note.contains(&(FIND_TEXT_TOTAL_MAX_BYTES / (1024 * 1024)).to_string()));
+        assert_eq!(ShortcutCommand::ALL.len(), ShortcutBindings::default().chords.len());
     }
 }

@@ -1,0 +1,27 @@
+EV-010 1406 — batch 11 summary and residual (issue #596, 2026-12-10)
+
+Delivered in this lane:
+  - local shortcut assignments with a visible collision warning, blocked Save,
+    persistent `ui.shortcut.*` keys and a collision-free dispatch path;
+  - a read-only, 32-row shelve revision-conflict preview using open, have and
+    Files rows, with explicit omission and data-boundary notices;
+  - a consolidated refusal matrix and a single cap semantics table;
+  - visible reasons for three previously silent disabled controls and an
+    accurate Unshelve boundary note;
+  - seven new GUI tests covering canonical chords, duplicates, reserved labels,
+    persistence fallback, dispatch refusal, preview revisions/bounds and the
+    refusal/cap assertions.
+
+Checks run in this worktree:
+  - `cargo test -p forcecraft-gui -- --test-threads=3`: 458 passed, 0 failed;
+  - `cargo check -p forcecraft-gui`: clean;
+  - `scripts/check-original-prose.sh`: ok; `git diff --check`: clean;
+  - `scripts/check-evidence-index.sh`: reports the expected 1377-1396 gap
+    owned by parallel batches; no record in this lane was renumbered.
+
+Status language: implemented and focused-tested; not live-verified in this
+batch. No pointer capture of the Shortcuts page or the Unshelve preview was
+taken, and no second-user shelf conflict run was performed. The shelf command
+arguments, subset rules, promotion checks and post-unshelve error handling were
+not changed. Later batches own evidence numbers 1407 onward; this lane adds
+1397-1406 without renumbering any earlier record.

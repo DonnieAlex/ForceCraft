@@ -1,0 +1,32 @@
+EV-010 1398 — shortcut collision and dispatch tests (issue #596, 2026-12-10)
+
+Focused test module: `client_correctness_tests` in `Gui/src/main.rs`.
+
+`chord_spellings_are_canonical_and_reserved_labels_are_detected` checks:
+  - `shift+ctrl+g` canonicalises to `Ctrl+Shift+G`;
+  - a bare `f2` canonicalises to `F2`;
+  - `Ctrl+ArrowUp` and `Ctrl+` are refused;
+  - `Ctrl+Shift+G` is reported as reserved for the get-latest label while
+    `Ctrl+F` is not reserved (it is the editable Find default).
+
+`duplicate_and_reserved_shortcuts_are_visible_and_block_dispatch` checks:
+  - assigning `Ctrl+Shift+F` to Go To yields a named warning containing both
+    command labels and the chord;
+  - assigning `Ctrl+S` to Print yields a warning that names the reserved
+    submit label and uses the word "reserved";
+  - an unsupported chord yields the visible "not a supported chord" text.
+
+`only_the_matching_chord_dispatches_and_overlaps_dispatch_nothing` drives a
+real egui pass with a synthetic key event:
+  - Ctrl+G dispatches Go To;
+  - Ctrl+Shift+F dispatches Find File;
+  - the same Ctrl+G press dispatches nothing when Print has been given the
+    same chord by a hand-edited binding set.
+
+`saved_shortcuts_round_trip_and_a_colliding_store_falls_back` writes an
+isolated settings file, saves `Alt+F` for Find, reloads it and compares the
+whole binding set. It then writes a colliding `Alt+F` for Go To and confirms
+that loading falls back to the shipped defaults.
+
+Result: `cargo test -p forcecraft-gui -- --test-threads=3` — 458 passed,
+0 failed (451 baseline plus seven new tests in this lane).

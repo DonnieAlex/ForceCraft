@@ -1,0 +1,22 @@
+EV-010 1403 — refusal-text coverage matrix (issue #596, 2026-12-10)
+
+`docs/gui-parity/refusal-matrix.md` is the consolidated view of disabled
+surfaces. It records, for each family, the control state, the reason the user
+can see and the focused test that holds it in place. Families covered:
+Connections preferences, Shortcuts save, Drag and Drop, Unshelve, toolbar and
+menu commands, context menus, hosted search and review, DVCS actions, the HTML
+sandbox, language and charset, and archived workspace actions. Cap messages
+are cross-referenced to the separate semantics table.
+
+Source alignment: the four stable preference rows come from
+`pref_refusal_rows()` in `Gui/src/main.rs`, so the document and the rendered UI
+share one set of literals. Dynamic controls attach their reason in the same
+expression that computes `enabled`; context entries use `MenuNode::reason`,
+which the popup draws and the dispatcher refuses.
+
+Existing coverage that the matrix draws on: `a11y_tests` for disabled toolbar
+labels and Tab-order behaviour, `search_boundary_tests` for the service
+refusals, `context_menu_tests` for unsupported entries, `html_tests` for
+sandbox rejections and `update_policy_tests` for the two Connections rows.
+The matrix does not claim a live pointer pass over every disabled widget; it
+claims source alignment plus focused tests for each family.

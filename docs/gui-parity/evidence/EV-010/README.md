@@ -5,9 +5,12 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-10): 1376 numbered records, contiguous 1-1376, and every
-record stays named below. The ranges 1357-1366 (#588) and 1367-1376 (#589) were
-added in order. The earlier 1-597 records are unchanged. The batch 2property read-only classifier, qualified sync matching, move source opens,
+Index status (2026-12-10): records 1-1376 and this lane's 1397-1406 are named
+below. The intervening 1377-1396 range is owned by parallel batches and is not
+present at this branch head; the numbered set becomes contiguous once those
+lanes land. No earlier record was renumbered. The ranges 1357-1366 (#588) and
+1367-1376 (#589) were added in order, and the earlier 1-597 records are
+unchanged. The batch 2property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
@@ -3863,3 +3866,30 @@ folder probe compares printed text rather than a content digest and used label
 scopes because a direct cross-depot folder path is refused from this client
 view. MOTD open and dismiss were invoked by acceptance hooks rather than
 pointer clicks; the button paths stay covered by the GUI tests.
+
+## Client shortcuts, shelf preview and refusals (issue #596, 2026-12-10)
+
+The desktop now keeps local global-chord assignments with a collision check on
+Save, a bounded read-only revision-conflict preview in the Unshelve dialog, a
+consolidated refusal matrix and one cap semantics table. Three disabled
+controls gained visible reasons. This lane adds 1397-1406 after the earlier
+1376 records; the 1377-1396 range belongs to parallel batches, so no earlier
+number was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1397-shortcut-assignment-design.txt`](1397-shortcut-assignment-design.txt) | #596 | Editable chord set, canonical parsing, reserved labels and settings keys. |
+| [`1398-shortcut-collision-tests.txt`](1398-shortcut-collision-tests.txt) | #596 | Duplicate, reserved and unsupported warnings plus synthetic-key dispatch tests. |
+| [`1399-shortcut-save-and-shelf-warning.txt`](1399-shortcut-save-and-shelf-warning.txt) | #596 | Save/Revert/Reset wiring, status text and preserved focus rules. |
+| [`1400-shelf-conflict-preview-design.txt`](1400-shelf-conflict-preview-design.txt) | #596 | Bounded rows from open/have/Files data; shelve and unshelve commands untouched. |
+| [`1401-shelf-conflict-preview-tests.txt`](1401-shelf-conflict-preview-tests.txt) | #596 | Real revision values, six findings, omission count and unchanged workflow tests. |
+| [`1402-unshelve-preview-surface.txt`](1402-unshelve-preview-surface.txt) | #596 | Dialog rows, boundary note and visible overwrite reason. |
+| [`1403-refusal-coverage-matrix.txt`](1403-refusal-coverage-matrix.txt) | #596 | Disabled families, visible reasons and linked tests. |
+| [`1404-visible-refusal-fixes.txt`](1404-visible-refusal-fixes.txt) | #596 | Tooltip-only and missing reasons fixed without relaxing enabled states. |
+| [`1405-cap-semantics-table.txt`](1405-cap-semantics-table.txt) | #596 | One bound table and the Find Text note generated from constants. |
+| [`1406-summary.txt`](1406-summary.txt) | #596 | Delivered behavior, checks and the honest residual list. |
+
+Residual: no live pointer capture of the Shortcuts page or the Unshelve preview
+was taken, and no second-user shelf conflict run was performed. The intervening
+numbered records belong to parallel batches; the index check is contiguous only
+after they land. Later batches own 1407 onward.

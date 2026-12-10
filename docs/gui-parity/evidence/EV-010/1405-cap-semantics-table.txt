@@ -1,0 +1,22 @@
+EV-010 1405 — cap semantics table (issue #596, 2026-12-10)
+
+`docs/gui-parity/cap-semantics.md` records one authoritative table for the
+bounds users can hit: shelf preview rows/path length, Find Text rows, line and
+total text volume, preview/diff payload, rendered preview lines, thumbnail
+cache and source limits, folder diff listing and probe caps, image diff pixels,
+history and revision graph rows, time-lapse revisions and bytes, auto-resolve,
+tool/Open With counts, HTML document size, MOTD size and log/notification
+limits. Each row names the source constant, what happens at the bound and the
+focused test or visible message.
+
+A drift defect was fixed in the same batch: `FIND_TEXT_TEXT_CAP_NOTE` was
+prose with the literals 4096 and 1 MiB copied in, while the enforcement used
+`FIND_TEXT_LINE_MAX_CHARS` and `FIND_TEXT_TOTAL_MAX_BYTES`. It is now
+`find_text_text_cap_note()`, which formats both numbers from the constants.
+The focused test asserts that the note contains the current values, so changing
+a bound cannot leave a stale refusal on screen.
+
+The shelf preview bound is likewise stated in code and in the dialog notice
+from the same `SHELF_PREVIEW_MAX_ROWS` constant. Internal bounds with no user
+visible message (queue depth, retry windows, cache stamp limits) are explicitly
+outside the table.
