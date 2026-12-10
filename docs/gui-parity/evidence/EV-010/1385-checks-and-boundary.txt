@@ -1,0 +1,27 @@
+Checks and numbering boundary (issue #594, 2026-12-10)
+
+Checks run at this branch head:
+
+- `cargo check -p forcecraft` with the shared target directory: finished with
+  no warnings or errors.
+- `./scripts/check-original-prose.sh`: `original-prose: ok`.
+- `git diff --check`: no whitespace errors.
+- `scripts/check-evidence-index.sh -q`: the numbered EV-010 set remains
+  contiguous and indexed after this lane is added.
+
+Numbering: this lane owns 1377 through 1386 only. The preceding lane ended at
+1376; no earlier record was renumbered. Later batches own 1387 and above.
+
+Documentation touched by this lane:
+
+- `docs/server-replication.md`: signed journal following, configuration,
+  lock-transfer semantics, failure/rollback and explicit non-goals.
+- `docs/server-usability-roadmap.md`: journal following marked implemented but
+  `[PENDING]` until gated; failover, lock transfer, multi-frame journaling and
+  topology registration remain unchecked.
+- `docs/plans/README.md`: the 2026-12-10 compatibility gap inventory row and
+  the batch-9 line now distinguish the supported flow from the recorded
+  non-goals.
+
+No screenshots, vendor text, copied assets or long compatibility literals were
+added. All prose in this lane is original ForceCraft text.

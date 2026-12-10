@@ -7941,11 +7941,12 @@ fn install_replicated_state(
         ) {
             // The transaction did not commit. Restore the durable state in
             // memory too, so a rejected push never serves the new snapshot.
-            if let Some(mut restored) = metadata::load(root) {
-                hydrate_blobs(root, &mut restored);
-                *current = restored;
-                note_state_mutation();
-            }
+            // A fresh root has no stored row yet; there the correct rollback
+            // is an empty state, not the uncommitted snapshot still in hand.
+            let mut restored = metadata::load(root).unwrap_or_else(default_state);
+            hydrate_blobs(root, &mut restored);
+            *current = restored;
+            note_state_mutation();
             metadata::invalidate_cache();
             return Err(error);
         }
@@ -8193,6 +8194,15 @@ fn persist_locked_impl(
     stamp: Option<&metadata::ReplicationStamp>,
     writer: Option<&mut metadata::WriterConnection>,
 ) -> std::io::Result<()> {
+    // Deterministic rollback point for the journal follower test. It fires
+    // before any store transaction, so the stamped save and its state either
+    // both commit or neither does; no production configuration sets it.
+    if stamp.is_some() && journal_save_failure_injected() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "injected replication save failure",
+        ));
+    }
     // Saving rewrites bookkeeping (blob ids, trimmed inline bodies) without
     // changing logical state; keep it out of the request's audit result.
     let _epoch = MutationEpochGuard(state_mutation_epoch());
@@ -10315,7 +10325,15 @@ fn commit_forwarded_content(
         Ok(change)
     })();
     match outcome {
-        Ok(change) => Ok(change),
+        Ok(change) => {
+            // The change is already durable. The journal is a change feed, so
+            // a failed append cannot roll it back; report it for the operator
+            // and let a follower reseed with a full pull if it needs the row.
+            if let Err(error) = append_journal_record(root, write, change, user, client) {
+                eprintln!("forcecraft: journal record was not published: {error}");
+            }
+            Ok(change)
+        }
         Err(error) => {
             undo.restore_locked(&mut st, root, &write.depot);
             Err(error)
@@ -10777,6 +10795,726 @@ fn push_remote_state(
                     .unwrap_or("peer rejected the replicated state");
                 return Err(line.to_string());
             }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signed journal following
+// ---------------------------------------------------------------------------
+//
+// The journal is a bounded change feed for the compact, single-file writes
+// already accepted by the forwarding path. Each record is one submitted
+// change: the depot path, the content address of its body, the change number
+// and the identity that made it. The source appends a record only after the
+// change was saved. A follower fetches records in sequence, verifies the HMAC,
+// the digest of the exact record bytes and the chain link, then installs the
+// resulting full state through the same stamped path a pull uses. Journal
+// following never creates an open or lock record and never promotes a
+// follower; lock decisions stay with the commit server.
+
+const JOURNAL_FILE: &str = "replication-journal.jsonl";
+const JOURNAL_ID_FILE: &str = "replication-journal.id";
+const JOURNAL_CURSOR_FILE: &str = "replication-journal.cursor";
+/// Retained records. An older cursor is an explicit reseed error, never a
+/// silent skip: skipping a record would leave the follower diverged.
+const JOURNAL_MAX_RECORDS: usize = 64;
+const JOURNAL_MAX_BYTES: usize = 1_048_576;
+const JOURNAL_MAX_FRAMES: usize = 8;
+const JOURNAL_MAX_ENTRY_BYTES: usize = 256 * 1024;
+
+static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
+
+/// One committed change in the signed journal. The body stays in the CAS.
+#[derive(Clone, Serialize, Deserialize)]
+struct JournalRecord {
+    journal: String,
+    seq: u64,
+    prev: String,
+    change: u32,
+    action: String,
+    depot: String,
+    blob: String,
+    size: u64,
+    description: String,
+    user: String,
+    client: String,
+    ts: u64,
+}
+
+fn journal_file_path(root: &str) -> PathBuf {
+    Path::new(root).join(JOURNAL_FILE)
+}
+
+fn journal_id_path(root: &str) -> PathBuf {
+    Path::new(root).join(JOURNAL_ID_FILE)
+}
+
+fn journal_cursor_path(root: &str) -> PathBuf {
+    Path::new(root).join(JOURNAL_CURSOR_FILE)
+}
+
+/// Write one private, fsynced file by atomic rename.
+fn write_journal_private_file(path: &Path, body: &str) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    let write = || -> std::io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        sync_blob_dir(&path);
+        Ok(())
+    };
+    write().map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {error}", path.display())
+    })
+}
+
+/// Source identity for the journal. A pinned id is accepted; otherwise a
+/// random id is generated once and kept beside the journal, never in `State`.
+fn journal_id(root: &str) -> Result<String, String> {
+    let configured = std::env::var("FORCECRAFT_JOURNAL_ID")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(id) = configured {
+        if !forcecraft::repl::valid_replica_id(&id) {
+            return Err(
+                "FORCECRAFT_JOURNAL_ID must use only ASCII letters, digits, '.', '-' or '_'"
+                    .to_string(),
+            );
+        }
+        return Ok(id);
+    }
+    if let Ok(text) = std::fs::read_to_string(journal_id_path(root)) {
+        let id = text.trim().to_string();
+        if forcecraft::repl::valid_replica_id(&id) {
+            return Ok(id);
+        }
+        return Err("the stored journal identity is invalid".to_string());
+    }
+    let id = forcecraft::repl::random_replica_id()
+        .map_err(|error| format!("cannot create a journal identity: {error}"))?;
+    write_journal_private_file(&journal_id_path(root), &format!("{id}\n"))
+        .map_err(|error| format!("cannot persist the journal identity: {error}"))?;
+    Ok(id)
+}
+
+/// Digest of one exact journal line. It is the value signed in every entry.
+fn journal_line_digest(line: &str) -> String {
+    forcecraft::repl::payload_digest(line)
+}
+
+/// Read and validate the retained journal under one lock.
+///
+/// Every line must parse, name the expected source, continue the sequence and
+/// repeat the preceding line's digest. A damaged file is refused as a whole so
+/// a follower can never be served a chain that silently skips a record.
+fn read_journal(root: &str) -> Result<Vec<(String, JournalRecord)>, String> {
+    let text = match std::fs::read_to_string(journal_file_path(root)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("journal is unreadable: {error}")),
+    };
+    let id = journal_id(root)?;
+    let mut previous_seq = 0u64;
+    let mut previous_digest = String::new();
+    let mut total = 0usize;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let record: JournalRecord = serde_json::from_str(line)
+            .map_err(|_| "journal contains a malformed record".to_string())?;
+        // The first retained line may carry the digest of a pruned
+        // predecessor; that anchor is what makes an old cursor detectable.
+        let first = entries.is_empty();
+        if record.journal != id
+            || (!first && record.seq != previous_seq + 1)
+            || (!first && record.prev != previous_digest)
+            || record.ts == 0
+            || forcecraft::blobtransfer::canonical_blob_id(&record.blob).is_none()
+            || !valid_journal_depot(&record.depot)
+            || !matches!(record.action.as_str(), "add" | "edit" | "delete")
+            || record.size as usize > FORWARD_CONTENT_MAX_BYTES
+        {
+            return Err("journal is not a valid ordered chain".to_string());
+        }
+        total += line.len() + 1;
+        if total > JOURNAL_MAX_BYTES {
+            return Err("journal exceeds its retained size bound".to_string());
+        }
+        let digest = journal_line_digest(line);
+        previous_seq = record.seq;
+        previous_digest = digest;
+        entries.push((line.to_string(), record));
+    }
+    Ok(entries)
+}
+
+fn valid_journal_depot(depot: &str) -> bool {
+    depot.starts_with("//depot/")
+        && !depot.ends_with('/')
+        && !depot.contains("..")
+        && !depot.contains(['*', '@', '#'])
+        && !depot.chars().any(char::is_control)
+}
+
+/// Append one record after a compact write was saved.
+///
+/// A failure here does not undo the committed change: the journal is a change
+/// feed, not the authority for depot state. The error is logged so an operator
+/// can reseed a follower with a full pull. Keeping the record small is what
+/// makes this bounded feed possible at all.
+fn append_journal_record(
+    root: &str,
+    write: &ForwardContentWrite,
+    change: u32,
+    user: &str,
+    client: &str,
+) -> Result<(), String> {
+    let _guard = JOURNAL_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let id = journal_id(root)?;
+    let mut entries = read_journal(root)?;
+    let (previous_seq, previous_digest, previous_ts) = match entries.last() {
+        Some((line, record)) => (record.seq, journal_line_digest(line), record.ts),
+        None => (0, String::new(), 0),
+    };
+    // Strictly increasing stamps let several journal changes land in one
+    // wall-clock second without collapsing into the snapshot guard's
+    // equal-timestamp replay case. The clock window still applies on arrival.
+    let timestamp = forcecraft::repl::now_unix().max(previous_ts.saturating_add(1));
+    let description = write
+        .description
+        .replace(['\r', '\n'], " ")
+        .chars()
+        .take(256)
+        .collect::<String>();
+    let record = JournalRecord {
+        journal: id,
+        seq: previous_seq + 1,
+        prev: previous_digest,
+        change,
+        action: write.action.clone(),
+        depot: write.depot.clone(),
+        blob: write.blob_id.clone(),
+        size: write.size,
+        description,
+        user: user.to_string(),
+        client: client.to_string(),
+        ts: timestamp,
+    };
+    let line = serde_json::to_string(&record)
+        .map_err(|_| "journal record could not be encoded".to_string())?;
+    let mut bytes: usize = entries.iter().map(|(line, _)| line.len() + 1).sum();
+    while !entries.is_empty()
+        && (entries.len() >= JOURNAL_MAX_RECORDS || bytes + line.len() + 1 > JOURNAL_MAX_BYTES)
+    {
+        let removed = entries.remove(0);
+        bytes = bytes.saturating_sub(removed.0.len() + 1);
+    }
+    let mut body = String::new();
+    for (retained, _) in entries {
+        body.push_str(&retained);
+        body.push('\n');
+    }
+    body.push_str(&line);
+    body.push('\n');
+    write_journal_private_file(&journal_file_path(root), &body)
+        .map_err(|error| format!("journal record could not be appended: {error}"))
+}
+
+/// Durable follower cursor: source id, last applied sequence and its digest.
+fn read_journal_cursor(root: &str) -> (String, u64, String) {
+    let Ok(text) = std::fs::read_to_string(journal_cursor_path(root)) else {
+        return (String::new(), 0, String::new());
+    };
+    let mut fields = text.split_whitespace();
+    let Some(journal) = fields.next() else {
+        return (String::new(), 0, String::new());
+    };
+    let Some(seq) = fields.next().and_then(|value| value.parse::<u64>().ok()) else {
+        return (String::new(), 0, String::new());
+    };
+    let Some(digest) = fields.next() else {
+        return (String::new(), 0, String::new());
+    };
+    if !forcecraft::repl::valid_replica_id(journal)
+        || forcecraft::repl::payload_digest("").len() != digest.len()
+    {
+        return (String::new(), 0, String::new());
+    }
+    (journal.to_string(), seq, digest.to_string())
+}
+
+fn write_journal_cursor(root: &str, journal: &str, seq: u64, digest: &str) -> Result<(), String> {
+    write_journal_private_file(
+        &journal_cursor_path(root),
+        &format!("{journal} {seq} {digest}\n"),
+    )
+    .map_err(|error| format!("could not persist the journal cursor: {error}"))
+}
+
+/// Follower identity. It binds the request MAC and is never used to decide
+/// locks or to look up commit-server-side counters.
+fn journal_follower_id() -> Result<String, String> {
+    let id = std::env::var("FORCECRAFT_JOURNAL_FOLLOWER_ID")
+        .unwrap_or_else(|_| "journal-follower".to_string());
+    if forcecraft::repl::valid_replica_id(&id) {
+        Ok(id)
+    } else {
+        Err("FORCECRAFT_JOURNAL_FOLLOWER_ID must use only ASCII letters, digits, '.', '-' or '_'".to_string())
+    }
+}
+
+/// Build the signed `fc-journal` request. No secret is put on the wire.
+fn journal_request_frame(
+    secret: &str,
+    journal: &str,
+    replica: &str,
+    cursor: u64,
+    head: &str,
+) -> Message {
+    let timestamp = forcecraft::repl::now_unix();
+    let mac =
+        forcecraft::repl::journal_request_mac(secret, journal, replica, cursor, head, timestamp);
+    let mut request = Message::new();
+    request
+        .put("func", "fc-journal")
+        .put("journal", journal)
+        .put("replica", replica)
+        .put("cursor", cursor.to_string())
+        .put("head", head)
+        .put("ts", timestamp.to_string())
+        .put("mac", mac);
+    request
+}
+
+/// Serve signed journal entries after a follower's durable cursor.
+///
+/// The request is never accepted over plaintext without the explicit opt-in,
+/// and a missing secret, malformed cursor or broken chain fails closed. Each
+/// reply frame signs the digest of its exact record bytes next to the sequence
+/// and chain link, so a captured entry cannot be reordered or rewritten.
+fn journal_refusal(stream: &mut impl Write, error: &str) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "822220069",
+        &format!("journal refused: {error}"),
+        &[],
+    )
+}
+
+fn serve_journal<S: ClientIo>(
+    stream: &mut S,
+    msg: &Message,
+    root: &str,
+) -> std::io::Result<()> {
+    if !stream.is_tls() && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
+        journal_refusal(stream, "replication requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1)")?;
+        send_release(stream)?;
+        return Ok(());
+    }
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        journal_refusal(stream, "replication secret is not configured")?;
+        send_release(stream)?;
+        return Ok(());
+    }
+    let cursor = match forcecraft::repl::verify_journal_request(
+        &secret,
+        msg.get_str("journal").unwrap_or_default(),
+        msg.get_str("replica").unwrap_or_default(),
+        msg.get_str("cursor").unwrap_or_default(),
+        msg.get_str("head").unwrap_or_default(),
+        msg.get_str("ts").unwrap_or_default(),
+        msg.get_str("mac").unwrap_or_default(),
+        forcecraft::repl::window_seconds_from_env(),
+    ) {
+        Ok(cursor) => cursor,
+        Err(error) => {
+            eprintln!("forcecraft: rejected fc-journal: {error}");
+            journal_refusal(stream, &error)?;
+            send_release(stream)?;
+            return Ok(());
+        }
+    };
+    let replica = msg.get_str("replica").unwrap_or_default();
+    let requested_journal = msg.get_str("journal").unwrap_or_default();
+    let id = match journal_id(root) {
+        Ok(id) => id,
+        Err(error) => {
+            journal_refusal(stream, &error)?;
+            send_release(stream)?;
+            return Ok(());
+        }
+    };
+    if !requested_journal.is_empty() && requested_journal != id {
+        journal_refusal(stream, "the follower is tracking a different journal source")?;
+        send_release(stream)?;
+        return Ok(());
+    }
+    let entries = match read_journal(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            journal_refusal(stream, &error)?;
+            send_release(stream)?;
+            return Ok(());
+        }
+    };
+    let expected_head = if cursor == 0 {
+        String::new()
+    } else {
+        match entries.iter().find(|(_, record)| record.seq == cursor) {
+            Some((line, _)) => journal_line_digest(line),
+            None => {
+                let first = entries.first().map(|(_, record)| record.seq).unwrap_or(0);
+                let reason = if cursor < first.saturating_sub(1) {
+                    "the journal cursor is behind the retained window; reseed with a full pull"
+                } else {
+                    "the journal cursor is unknown to this source"
+                };
+                journal_refusal(stream, reason)?;
+                send_release(stream)?;
+                return Ok(());
+            }
+        }
+    };
+    if msg.get_str("head").unwrap_or_default() != expected_head {
+        journal_refusal(stream, "the journal chain digest does not match the requested cursor")?;
+        send_release(stream)?;
+        return Ok(());
+    }
+    let mut sent = 0usize;
+    let mut bytes = 0usize;
+    for (line, record) in entries.iter().filter(|(_, record)| record.seq > cursor) {
+        if sent >= JOURNAL_MAX_FRAMES || bytes + line.len() > JOURNAL_MAX_ENTRY_BYTES {
+            break;
+        }
+        let digest = journal_line_digest(line);
+        let mac = forcecraft::repl::journal_entry_mac(
+            &secret, &id, replica, record.seq, &record.prev, record.ts, &digest,
+        );
+        let mut frame = Message::new();
+        frame
+            .put("func", "fc-journal-entry")
+            .put("journal", id.as_str())
+            .put("replica", replica)
+            .put("seq", record.seq.to_string())
+            .put("prev", record.prev.as_str())
+            .put("ts", record.ts.to_string())
+            .put("digest", digest.as_str())
+            .put("mac", mac)
+            .put("data", line.as_str());
+        send(stream, &frame)?;
+        sent += 1;
+        bytes += line.len();
+    }
+    send_release(stream)?;
+    Ok(())
+}
+
+/// Deterministic save fault for the journal rollback test. Test-only: no
+/// production configuration sets it.
+fn journal_save_failure_injected() -> bool {
+    std::env::var("FORCECRAFT_TEST_FAIL_JOURNAL_SAVE")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .is_some_and(|path| Path::new(&path).exists())
+}
+
+/// Install the rows of one journal record into a follower-owned state copy.
+///
+/// The source's change number and time are used verbatim, so the follower's
+/// submitted change rows match the committed state it is following. The
+/// archive mirror is left to `install_replicated_state`, which writes it only
+/// after the stamped save commits.
+#[allow(clippy::too_many_arguments)]
+fn install_journal_content_rows(
+    state: &mut State,
+    root: &str,
+    record: &JournalRecord,
+    body: &[u8],
+) -> Result<(), String> {
+    let depot = &record.depot;
+    if !ensure_history_for_write(state, root, depot) {
+        return Err(format!("the history for {depot} is unavailable"));
+    }
+    let snapshot = ContentSnapshot::from_parts(
+        body.to_vec(),
+        record.blob.clone(),
+        body.len() as u64,
+        md5_hex(body),
+    );
+    let now = record.ts as i64;
+    let change = record.change;
+    let next_rev = state
+        .files
+        .get(depot)
+        .map(|entry| entry.head_rev + 1)
+        .unwrap_or(1);
+    let action = record.action.clone();
+    if let Some(entry) = state.files.get_mut(depot) {
+        entry.head_rev = next_rev;
+        entry.head_action = action.clone();
+        if entry.head_type.is_empty() {
+            entry.head_type = "text".to_string();
+        }
+        entry.head_time = now;
+        entry.head_mod_time = now;
+        entry.head_change = change;
+        entry.content = snapshot.content.clone();
+        entry.content_id = snapshot.content_id.clone();
+        entry.content_size = snapshot.content_size;
+        entry.content_digest = snapshot.content_digest.clone();
+        entry.revisions.push(Revision {
+            rev: next_rev,
+            action,
+            change,
+            time: now,
+            content: snapshot.content.clone(),
+            content_id: snapshot.content_id.clone(),
+            content_size: snapshot.content_size,
+            content_digest: snapshot.content_digest.clone(),
+        });
+    } else {
+        state.files.insert(
+            depot.clone(),
+            FileRecord {
+                head_rev: 1,
+                head_action: action.clone(),
+                head_type: "text".to_string(),
+                head_time: now,
+                head_change: change,
+                head_mod_time: now,
+                client_file: depot.clone(),
+                content: snapshot.content.clone(),
+                content_id: snapshot.content_id.clone(),
+                content_size: snapshot.content_size,
+                content_digest: snapshot.content_digest.clone(),
+                revisions: vec![Revision {
+                    rev: 1,
+                    action,
+                    change,
+                    time: now,
+                    content: snapshot.content.clone(),
+                    content_id: snapshot.content_id.clone(),
+                    content_size: snapshot.content_size,
+                    content_digest: snapshot.content_digest.clone(),
+                }],
+                history_lazy: false,
+            },
+        );
+    }
+    state.changes.insert(
+        change,
+        ChangeRecord {
+            number: change,
+            user: record.user.clone(),
+            client: record.client.clone(),
+            time: now,
+            description: record.description.clone(),
+            files: vec![depot.clone()],
+            status: "submitted".to_string(),
+            shelved: Vec::new(),
+            shelf_specs: Vec::new(),
+            global: false,
+            unsubmitted: false,
+        },
+    );
+    state.counters.insert(
+        "change".to_string(),
+        change.max(state.next_change.saturating_sub(1)).to_string(),
+    );
+    state.counters.insert(
+        "maxCommitChange".to_string(),
+        change.max(state.next_change.saturating_sub(1)).to_string(),
+    );
+    state.next_change = state.next_change.max(change.saturating_add(1));
+    note_state_mutation();
+    Ok(())
+}
+
+/// Apply one verified journal record to the follower.
+///
+/// Returns whether a state install happened. An identical re-send is a no-op
+/// that still lets the cursor catch up, which is how a save that committed its
+/// state but lost its cursor is retried safely. A local open on the same depot
+/// path blocks the record: applying a submitted change under a local open
+/// would leave an open row the source does not own.
+fn apply_journal_record(
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    record: &JournalRecord,
+    line: &str,
+    master: &str,
+) -> Result<bool, String> {
+    let digest = journal_line_digest(line);
+    let stamp = metadata::ReplicationStamp {
+        timestamp: record.ts,
+        payload_digest: digest.clone(),
+    };
+    match snapshot_replay_decision(root, record.ts, line) {
+        SnapshotReplay::Stale(reason) => {
+            return Err(format!("journal record was already superseded here: {reason}"))
+        }
+        SnapshotReplay::Identical => return Ok(false),
+        SnapshotReplay::Fresh => {}
+    }
+    {
+        let st = state.read_ok();
+        if st.opened.contains_key(&record.depot) {
+            return Err(format!(
+                "a local open on {} blocks journal following; resolve or revert it first",
+                record.depot
+            ));
+        }
+    }
+    fetch_remote_blobs(master, root, std::slice::from_ref(&record.blob))?;
+    let body = read_blob(root, &record.blob)
+        .map_err(|error| format!("journal body is unavailable: {error}"))?;
+    if body.len() as u64 != record.size || sha256_hex(&body) != record.blob {
+        return Err("journal body failed digest or size verification".to_string());
+    }
+    ensure_snapshot_files(state, root);
+    let mut next: State = {
+        let st = state.read_ok();
+        let json = serde_json::to_string(&*st)
+            .map_err(|_| "follower state could not be serialized".to_string())?;
+        serde_json::from_str(&json)
+            .map_err(|_| "follower state could not be copied".to_string())?
+    };
+    install_journal_content_rows(&mut next, root, record, &body)?;
+    install_replicated_state(root, state, next, Some(stamp))
+        .map_err(|error| format!("journal state could not be saved: {error}"))?;
+    Ok(true)
+}
+
+/// Fetch and apply signed journal records in cursor order.
+///
+/// Every frame is checked before any state is touched. A failure at any point
+/// stops the batch and keeps the last durable cursor, so the same verified
+/// record can be fetched again instead of being skipped.
+fn follow_journal(
+    addr: &str,
+    root: &str,
+    state: &Arc<RwLock<State>>,
+) -> Result<(usize, u64), String> {
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    let replica = journal_follower_id()?;
+    let (mut journal, mut cursor, mut head) = read_journal_cursor(root);
+    let mut stream = peer_stream(addr)?;
+    let mut hello = Message::new();
+    hello.put("func", "protocol");
+    stream
+        .write_all(&encode(&hello))
+        .map_err(|error| error.to_string())?;
+    loop {
+        let frame = decode(&mut stream).map_err(|error| error.to_string())?;
+        if frame.as_ref().is_some_and(|frame| frame.func() == Some("protocol")) {
+            break;
+        }
+        if frame.is_none() {
+            return Err("journal source closed during protocol setup".to_string());
+        }
+    }
+    let request = journal_request_frame(&secret, &journal, &replica, cursor, &head);
+    stream
+        .write_all(&encode(&request))
+        .map_err(|error| error.to_string())?;
+    let mut applied = 0usize;
+    loop {
+        let frame = decode(&mut stream).map_err(|error| error.to_string())?;
+        let Some(frame) = frame else {
+            return Err("journal source closed before a release frame".to_string());
+        };
+        match frame.func().unwrap_or("") {
+            "fc-journal-entry" => {
+                let source = frame.get_str("journal").unwrap_or_default();
+                if journal.is_empty() {
+                    journal = source.to_string();
+                } else if source != journal {
+                    return Err("journal entry came from a different source".to_string());
+                }
+                if frame.get_str("replica").unwrap_or_default() != replica {
+                    return Err("journal entry was signed for a different follower".to_string());
+                }
+                let sequence: u64 = frame
+                    .get_str("seq")
+                    .unwrap_or_default()
+                    .parse()
+                    .map_err(|_| "journal entry has an invalid sequence".to_string())?;
+                if sequence != cursor + 1 {
+                    return Err(format!(
+                        "journal entry {sequence} is out of order after cursor {cursor}"
+                    ));
+                }
+                let previous = frame.get_str("prev").unwrap_or_default();
+                if previous != head {
+                    return Err("journal entry does not continue the local chain".to_string());
+                }
+                let digest = frame.get_str("digest").unwrap_or_default();
+                let line = frame.get_str("data").unwrap_or_default();
+                let timestamp = forcecraft::repl::verify_journal_entry(
+                    &secret,
+                    &journal,
+                    &replica,
+                    sequence,
+                    &previous,
+                    frame.get_str("ts").unwrap_or_default(),
+                    &digest,
+                    frame.get_str("mac").unwrap_or_default(),
+                    forcecraft::repl::window_seconds_from_env(),
+                )?;
+                if journal_line_digest(line) != digest {
+                    return Err("journal payload digest does not match the signed digest".to_string());
+                }
+                let record: JournalRecord = serde_json::from_str(line)
+                    .map_err(|_| "journal entry body is malformed".to_string())?;
+                if record.journal != journal
+                    || record.seq != sequence
+                    || record.prev != previous
+                    || record.ts != timestamp
+                {
+                    return Err("journal entry body disagrees with its signed envelope".to_string());
+                }
+                if forcecraft::blobtransfer::canonical_blob_id(&record.blob).is_none()
+                    || !valid_journal_depot(&record.depot)
+                    || !matches!(record.action.as_str(), "add" | "edit" | "delete")
+                    || record.size as usize > FORWARD_CONTENT_MAX_BYTES
+                {
+                    return Err("journal entry body is outside the supported subset".to_string());
+                }
+                if apply_journal_record(root, state, &record, line, addr)? {
+                    applied += 1;
+                }
+                cursor = sequence;
+                head = digest.to_string();
+                write_journal_cursor(root, &journal, cursor, &head)?;
+            }
+            "client-Message" => {
+                let error = frame
+                    .get_str("fmt0")
+                    .or_else(|| frame.get_str("line"))
+                    .unwrap_or("journal source refused the request");
+                return Err(error.to_string());
+            }
+            "release" | "release2" => return Ok((applied, cursor)),
             _ => {}
         }
     }
@@ -11827,6 +12565,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // configured shared secret inside their handler.
                 | "fc-dumpstate"
                 | "fc-fetchblob"
+                | "fc-journal"
                 | "fc-loadstate"
         );
         let initial_password = matches!(
@@ -12141,6 +12880,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .put("func", "fc-state");
                 send(&mut stream, &m)?;
                 send_release(&mut stream)?;
+            }
+
+            "fc-journal" => {
+                if let Err(error) = serve_journal(&mut stream, &msg, root) {
+                    eprintln!("forcecraft: fc-journal failed: {error}");
+                    let _ = send_message_line(
+                        &mut stream,
+                        "822220069",
+                        "%path% - journal failed: %error%",
+                        &[("path", "journal"), ("error", &error.to_string())],
+                    );
+                    let _ = send_release(&mut stream);
+                }
             }
 
             "fc-loadstate" => {
@@ -19609,6 +20361,42 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
+            "user-journalfollow" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
+                let master = std::env::var("FORCECRAFT_MASTER").unwrap_or_default();
+                if master.trim().is_empty() {
+                    send_message_line(
+                        &mut stream,
+                        "805379871",
+                        "Journal following needs FORCECRAFT_MASTER pointing at the source server.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                match follow_journal(&master, root, state) {
+                    Ok((applied, cursor)) => {
+                        send_message_line(
+                            &mut stream,
+                            "285219968",
+                            "Followed %count% journal change(s); cursor is %cursor%.",
+                            &[("count", &applied.to_string()), ("cursor", &cursor.to_string())],
+                        )?;
+                    }
+                    Err(error) => {
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "%path% - journal follow failed: %error%",
+                            &[("path", &master), ("error", &error)],
+                        )?;
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
             "user-journalcopy" => {
                 send_message_line(&mut stream, "807608014", "This command must be used with a standby replica.", &[])?;
                 send_release(&mut stream)?;
@@ -24977,7 +25765,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "user-servers" | "user-repos" | "user-protects" | "user-counters"
         | "user-spec" | "user-list" | "user-review" | "user-reviews"
         | "user-logger" | "user-graph" | "user-unloaded" | "user-streamspec"
-        | "fc-dumpstate" | "fc-fetchblob"
+        | "fc-dumpstate" | "fc-fetchblob" | "fc-journal"
         | "user-journals" | "user-logtail" | "user-logstat" | "user-logschema"
         | "user-logparse" | "user-diskspace" | "user-dbverify" | "user-dbschema"
         | "user-lockstat" | "user-storage" | "user-upgrades" | "user-ping"

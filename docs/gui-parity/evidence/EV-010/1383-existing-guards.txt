@@ -1,0 +1,27 @@
+Guard preservation (issue #594, 2026-12-10)
+
+The journal path is additive. The existing replay counter, snapshot stamp and
+legacy unsigned policy were not weakened.
+
+- Forwarded frames still bind replica id, decimal counter, timestamp and
+  payload with the same MAC construction. The counter is persisted on both
+  sides and accepted in one immediate metadata transaction. No journal code
+  reads, writes or resets `forward-seq:` rows.
+- A stamped state save still commits the timestamp and payload digest in the
+  same metadata transaction as the state. The journal follower calls the same
+  replay decision used by push and pull: strictly newer installs, identical
+  body is a no-op, older or equal-with-different-body is refused.
+- Legacy unsigned snapshots still require the explicit opt-in, are admitted
+  only on a fresh root and can never downgrade a signed root. The journal has
+  no legacy mode, so no journal frame can reach that path.
+- The authenticated blob transport still verifies declared size and SHA-256
+  before an atomic publish; a partial fetch publishes nothing.
+- The plaintext replication opt-in and the clock window retain their defaults
+  and apply to the journal request and entry frames as they do to the existing
+  signed endpoints.
+
+One rollback fix was required for a fresh root: a stamped save that fails
+before any metadata row exists now restores an empty state rather than keeping
+the uncommitted snapshot in memory. This makes the existing fail-closed rule
+hold on roots that have never saved. All pre-existing replication tests in the
+targeted run passed without changed assertions.

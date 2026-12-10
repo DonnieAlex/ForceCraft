@@ -1,0 +1,34 @@
+Signed journal primitives (issue #594, 2026-12-10)
+
+`Server/src/repl.rs` adds four primitives next to the existing replay helpers.
+The existing dump/load signing, forwarding counter MAC and legacy frame policy
+are untouched; the new domains are additive.
+
+- `journal_request_signed_input` / `journal_request_mac` use the domain
+  `fc-journal-request:` followed by source id, follower id, decimal cursor,
+  chain head and decimal timestamp, separated by colons.
+- `journal_entry_signed_input` / `journal_entry_mac` use the domain
+  `fc-journal-entry:` followed by source id, follower id, sequence, previous
+  digest, timestamp and payload digest.
+- `verify_journal_request` parses and bounds the cursor, rejects an empty
+  secret, an invalid identifier, a non-hex chain digest, a cursor-zero request
+  with a head, a malformed timestamp and a bad MAC, then applies the shared
+  clock window. It returns the parsed cursor.
+- `verify_journal_entry` rejects sequence zero, an invalid identifier or
+  digest, a malformed timestamp, a bad MAC and an out-of-window frame. It
+  returns the parsed timestamp so the caller can compare it with the record.
+
+Tags are lowercase 64-digit hex compared in constant time. The payload digest
+is the SHA-256 of the exact record bytes, computed by the existing helper, so
+re-serialization cannot change what was signed. A partial signature is never
+downgraded to an unsigned journal frame.
+
+Unit tests added:
+
+- `replication_journal_request_signature_binds_every_field`
+- `replication_journal_entry_signature_binds_chain_and_payload_digest`
+- `replication_journal_frames_reject_unsigned_or_stale_inputs`
+
+They cover substitution of source, cursor, head, chain digest and sequence,
+plus stale frames, an empty secret, an invalid follower id and a missing tag.
+All three passed in the targeted run recorded in record 1384.
