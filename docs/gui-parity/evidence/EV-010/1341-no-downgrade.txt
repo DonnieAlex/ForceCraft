@@ -1,0 +1,16 @@
+# Signed root refuses legacy frames (issue #578, 2026-12-10)
+
+`a_signed_root_refuses_an_unsigned_snapshot` applies signed v1, then turns on
+the legacy opt-in and sends an unsigned v2 body.
+
+- The unsigned frame is refused with `a signed replication stamp is already
+  durable in this root`; no error-free release is reported as success.
+- State stays at v1 in memory and after reload, and the signed stamp is
+  unchanged.
+- The same protected behavior holds for a root whose only record is a
+  timestamp-only mirror: it has a signed history but no payload digest, so it
+  refuses unsigned frames as well.
+
+The opt-in changes which peers may speak to a root, not whether an existing
+signed guard can be replaced. Downgrading a root still requires restoring it
+from a verified backup with the receiver stopped.

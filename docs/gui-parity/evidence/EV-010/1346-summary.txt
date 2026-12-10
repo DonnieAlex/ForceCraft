@@ -1,0 +1,20 @@
+# Delivery summary (issue #578, 2026-12-10)
+
+An unsigned snapshot can no longer be re-applied to roll back a root. The
+first accepted body is guarded by a prefixed payload digest committed with the
+state; an identical body may be re-sent, every different unsigned body is
+refused, and a root with a signed stamp cannot accept unsigned frames at all.
+A signed snapshot migrates a legacy root only with a strictly newer timestamp.
+
+Tests cover a fresh legacy root, repeated identical frames, both directions of
+a mixed signed/unsigned upgrade, a signed root with the opt-in enabled, and an
+older timestamp-only mirror with equal and newer signed timestamps. Targeted
+tests and checks passed; see 1343 and 1344.
+
+Residual: a root that was populated by an older unsigned build with no durable
+guard at all cannot tell a first captured frame from a genuine one; the guard
+starts with the next apply. Changed bodies require signed frames, so the legacy
+opt-in is not a replacement for signed replication. A signed upgrade in the
+same second as the last unsigned apply must be retried one second later. No
+live multi-server interoperability matrix was rerun by this lane, and the
+forwarded content-write state was left to its own lane.

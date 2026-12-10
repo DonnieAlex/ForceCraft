@@ -7734,6 +7734,69 @@ fn last_applied_replication_ts(root: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Prefix on the digest of a stamp written for an unsigned snapshot. A signed
+/// stamp stores a bare digest under the timestamp it carried, so the prefix
+/// keeps the two modes distinct in the database row and in the mirror file.
+const LEGACY_UNSIGNED_STAMP_PREFIX: &str = "legacy-unsigned:";
+
+fn legacy_unsigned_digest(payload: &str) -> String {
+    format!(
+        "{}{}",
+        LEGACY_UNSIGNED_STAMP_PREFIX,
+        forcecraft::repl::payload_digest(payload)
+    )
+}
+
+fn is_legacy_unsigned_stamp(stamp: &metadata::ReplicationStamp) -> bool {
+    stamp
+        .payload_digest
+        .starts_with(LEGACY_UNSIGNED_STAMP_PREFIX)
+}
+
+/// Stamp for the first unsigned snapshot accepted by a root. Unsigned frames
+/// carry no trusted timestamp, so this records the receipt time only: it lets a
+/// later signed frame prove it is newer without trusting anything the sender
+/// asserted.
+fn legacy_unsigned_stamp(payload: &str, received_at: u64) -> metadata::ReplicationStamp {
+    metadata::ReplicationStamp {
+        timestamp: received_at,
+        payload_digest: legacy_unsigned_digest(payload),
+    }
+}
+
+/// How an unsigned snapshot relates to the last one this receiver accepted.
+enum LegacySnapshotReplay {
+    /// No guard exists yet, so the first unsigned body may be installed.
+    Fresh,
+    /// The exact same body already applied: an idempotent re-send.
+    Identical,
+    /// A signed stamp or a different unsigned body is already durable here.
+    Stale(&'static str),
+}
+
+/// Decide replay status for an unsigned snapshot from the durable stamp.
+///
+/// An unsigned frame has no timestamp or signature to order it against an
+/// accepted body. Once a root has accepted one, only that same body may arrive
+/// again; a different one is refused instead of replacing state. A root that
+/// has ever applied a signed snapshot cannot accept unsigned bodies at all, so
+/// enabling the legacy opt-in cannot downgrade the signed replay guard.
+fn unsigned_snapshot_decision(root: &str, payload: &str) -> LegacySnapshotReplay {
+    let Some(applied) = applied_replication_stamp(root) else {
+        return LegacySnapshotReplay::Fresh;
+    };
+    if !is_legacy_unsigned_stamp(&applied) {
+        return LegacySnapshotReplay::Stale(
+            "a signed replication stamp is already durable in this root",
+        );
+    }
+    if applied.payload_digest == legacy_unsigned_digest(payload) {
+        LegacySnapshotReplay::Identical
+    } else {
+        LegacySnapshotReplay::Stale("a different unsigned snapshot is already durable here")
+    }
+}
+
 /// How a signed snapshot relates to the last one this receiver accepted.
 enum SnapshotReplay {
     /// Newer than anything applied here.
@@ -7749,11 +7812,23 @@ enum SnapshotReplay {
 /// An equal timestamp is accepted only for the identical payload. That closes
 /// the case where two different snapshots signed in the same wall-clock second
 /// let a captured body overwrite newer state, while keeping retries of the
-/// same frame idempotent.
+/// same frame idempotent. A root that last accepted an unsigned body records
+/// its receipt time; a signed snapshot must be strictly newer than that time,
+/// which lets a mixed-version root migrate without accepting an older signed
+/// frame captured before the unsigned apply.
 fn snapshot_replay_decision(root: &str, timestamp: u64, payload: &str) -> SnapshotReplay {
     let Some(applied) = applied_replication_stamp(root) else {
         return SnapshotReplay::Fresh;
     };
+    if is_legacy_unsigned_stamp(&applied) {
+        return if timestamp > applied.timestamp {
+            SnapshotReplay::Fresh
+        } else {
+            SnapshotReplay::Stale(
+                "not newer than the unsigned snapshot already applied here",
+            )
+        };
+    }
     if timestamp > applied.timestamp {
         return SnapshotReplay::Fresh;
     }
@@ -10501,7 +10576,7 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<PulledSnapshot, String> {
                 let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
                 let ts = m.get_str("ts").unwrap_or_default();
                 let mac = m.get_str("mac").unwrap_or_default();
-                let signed_timestamp = match forcecraft::repl::verify_frame(
+                let frame_auth = match forcecraft::repl::verify_frame(
                     &secret,
                     ts,
                     mac,
@@ -10509,34 +10584,44 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<PulledSnapshot, String> {
                     forcecraft::repl::window_seconds_from_env(),
                     env_flag("FORCECRAFT_REPL_ALLOW_LEGACY"),
                 ) {
-                    Ok(forcecraft::repl::FrameAuth::Signed) => {
-                        Some(ts.trim().parse::<u64>().map_err(|_| {
-                            "master returned an unparsable replication timestamp".to_string()
-                        })?)
-                    }
-                    Ok(forcecraft::repl::FrameAuth::LegacyUnsigned) => {
-                        eprintln!(
-                            "forcecraft: WARNING: accepted an unsigned fc-state from {addr} because \
-                             FORCECRAFT_REPL_ALLOW_LEGACY=1; replay protection is disabled"
-                        );
-                        None
-                    }
+                    Ok(auth) => auth,
                     Err(error) => {
                         return Err(format!("rejected state from {addr}: {error}"));
                     }
                 };
-                let frame_stamp = match signed_timestamp {
-                    Some(timestamp) => match snapshot_replay_decision(root, timestamp, data) {
-                        SnapshotReplay::Fresh => Some(metadata::ReplicationStamp {
-                            timestamp,
-                            payload_digest: forcecraft::repl::payload_digest(data),
-                        }),
-                        SnapshotReplay::Identical => None,
-                        SnapshotReplay::Stale(reason) => {
-                            return Err(format!("master returned a snapshot {reason}"));
+                let frame_stamp = match frame_auth {
+                    forcecraft::repl::FrameAuth::Signed => {
+                        let timestamp = ts.trim().parse::<u64>().map_err(|_| {
+                            "master returned an unparsable replication timestamp".to_string()
+                        })?;
+                        match snapshot_replay_decision(root, timestamp, data) {
+                            SnapshotReplay::Fresh => Some(metadata::ReplicationStamp {
+                                timestamp,
+                                payload_digest: forcecraft::repl::payload_digest(data),
+                            }),
+                            SnapshotReplay::Identical => None,
+                            SnapshotReplay::Stale(reason) => {
+                                return Err(format!("master returned a snapshot {reason}"));
+                            }
                         }
-                    },
-                    None => None,
+                    }
+                    forcecraft::repl::FrameAuth::LegacyUnsigned => {
+                        eprintln!(
+                            "forcecraft: WARNING: accepted an unsigned fc-state from {addr} because \
+                             FORCECRAFT_REPL_ALLOW_LEGACY=1; only an identical body can be retried"
+                        );
+                        match unsigned_snapshot_decision(root, data) {
+                            LegacySnapshotReplay::Fresh => {
+                                Some(legacy_unsigned_stamp(data, forcecraft::repl::now_unix()))
+                            }
+                            // An identical body is already here; refresh the
+                            // local copy without moving the accepted guard.
+                            LegacySnapshotReplay::Identical => None,
+                            LegacySnapshotReplay::Stale(reason) => {
+                                return Err(format!("master returned a snapshot {reason}"));
+                            }
+                        }
+                    }
                 };
                 let state: State =
                     serde_json::from_str(data).map_err(|e| e.to_string())?;
@@ -12035,7 +12120,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let data = msg.get_str("data").unwrap_or_default();
                 let ts = msg.get_str("ts").unwrap_or_default();
                 let mac = msg.get_str("mac").unwrap_or_default();
-                match forcecraft::repl::verify_frame(
+                let frame_auth = match forcecraft::repl::verify_frame(
                     &expected,
                     ts,
                     mac,
@@ -12043,7 +12128,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     forcecraft::repl::window_seconds_from_env(),
                     env_flag("FORCECRAFT_REPL_ALLOW_LEGACY"),
                 ) {
-                    Ok(forcecraft::repl::FrameAuth::Signed) => {}
+                    Ok(forcecraft::repl::FrameAuth::Signed) => {
+                        forcecraft::repl::FrameAuth::Signed
+                    }
                     Ok(forcecraft::repl::FrameAuth::LegacyUnsigned) => {
                         let got = msg.get_str("secret").unwrap_or_default();
                         if !constant_time_eq(expected.as_bytes(), got.as_bytes()) {
@@ -12053,8 +12140,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         eprintln!(
                             "forcecraft: WARNING: accepted an unsigned fc-loadstate because FORCECRAFT_REPL_ALLOW_LEGACY=1; \
-                             replay protection is disabled until every peer sends ts/mac"
+                             only an identical body can be retried"
                         );
+                        forcecraft::repl::FrameAuth::LegacyUnsigned
                     }
                     Err(error) => {
                         eprintln!("forcecraft: rejected fc-loadstate: {error}");
@@ -12086,41 +12174,89 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue;
                     }
-                }
-                let signed_timestamp = ts.trim().parse::<u64>().ok();
-                let frame_stamp = match signed_timestamp {
-                    Some(timestamp) => match snapshot_replay_decision(root, timestamp, data) {
-                        SnapshotReplay::Fresh => Some(metadata::ReplicationStamp {
-                            timestamp,
-                            payload_digest: forcecraft::repl::payload_digest(data),
-                        }),
-                        SnapshotReplay::Identical => {
-                            // The identical signed body is an idempotent
-                            // re-send: no state change and no stamp movement.
-                            audit_command(
-                                &user,
-                                &client,
-                                "fc-loadstate",
-                                &Message::new(),
-                                peer,
-                                AUDIT_NO_STATE_CHANGE,
+                };
+                let frame_stamp = match frame_auth {
+                    forcecraft::repl::FrameAuth::Signed => {
+                        let Ok(timestamp) = ts.trim().parse::<u64>() else {
+                            eprintln!(
+                                "forcecraft: rejected fc-loadstate: the signed timestamp is unparsable"
                             );
-                            send_release(&mut stream)?;
-                            continue;
-                        }
-                        SnapshotReplay::Stale(reason) => {
-                            eprintln!("forcecraft: rejected fc-loadstate: snapshot is {reason}");
                             send_message_line(
                                 &mut stream,
                                 "822220069",
-                                &format!("Replication snapshot replay rejected: {reason}."),
+                                "Replication snapshot replay rejected: the signed timestamp is unparsable.",
                                 &[],
                             )?;
                             send_release(&mut stream)?;
                             continue;
+                        };
+                        match snapshot_replay_decision(root, timestamp, data) {
+                            SnapshotReplay::Fresh => Some(metadata::ReplicationStamp {
+                                timestamp,
+                                payload_digest: forcecraft::repl::payload_digest(data),
+                            }),
+                            SnapshotReplay::Identical => {
+                                // The identical signed body is an idempotent
+                                // re-send: no state change and no stamp movement.
+                                audit_command(
+                                    &user,
+                                    &client,
+                                    "fc-loadstate",
+                                    &Message::new(),
+                                    peer,
+                                    AUDIT_NO_STATE_CHANGE,
+                                );
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                            SnapshotReplay::Stale(reason) => {
+                                eprintln!("forcecraft: rejected fc-loadstate: snapshot is {reason}");
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    &format!("Replication snapshot replay rejected: {reason}."),
+                                    &[],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
                         }
-                    },
-                    None => None,
+                    }
+                    forcecraft::repl::FrameAuth::LegacyUnsigned => {
+                        match unsigned_snapshot_decision(root, data) {
+                            LegacySnapshotReplay::Fresh => Some(legacy_unsigned_stamp(
+                                data,
+                                forcecraft::repl::now_unix(),
+                            )),
+                            LegacySnapshotReplay::Identical => {
+                                // The same unsigned body is an idempotent
+                                // re-send: no state change and no stamp movement.
+                                audit_command(
+                                    &user,
+                                    &client,
+                                    "fc-loadstate",
+                                    &Message::new(),
+                                    peer,
+                                    AUDIT_NO_STATE_CHANGE,
+                                );
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                            LegacySnapshotReplay::Stale(reason) => {
+                                eprintln!(
+                                    "forcecraft: rejected fc-loadstate: unsigned snapshot is {reason}"
+                                );
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    &format!("Replication snapshot replay rejected: {reason}."),
+                                    &[],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                        }
+                    }
                 };
                 match serde_json::from_str::<State>(data) {
                     Ok(new_state) => {
@@ -41483,6 +41619,14 @@ mod replication_tests {
             Self::install_with_window(None)
         }
 
+        /// Install the legacy opt-in as well as the shared secret, for tests
+        /// of peers that still send frames without `ts`/`mac`.
+        fn install_legacy() -> Self {
+            let env = Self::install();
+            std::env::set_var("FORCECRAFT_REPL_ALLOW_LEGACY", "1");
+            env
+        }
+
         /// Install the shared secret and, when `window` is set, pin the
         /// accepted clock window so a test does not depend on the default.
         fn install_with_window(window: Option<u64>) -> Self {
@@ -41596,6 +41740,17 @@ mod replication_tests {
     fn load_frame_with_master(payload: &str, timestamp: u64, master: &str) -> Message {
         let mut message = load_frame(payload, timestamp);
         message.put("masterAddr", master);
+        message
+    }
+
+    /// An unsigned snapshot from a peer that predates the `ts`/`mac` fields.
+    /// The plain secret is still present; there is no timestamp to order by.
+    fn legacy_load_frame(payload: &str) -> Message {
+        let mut message = Message::new();
+        message
+            .put("func", "fc-loadstate")
+            .put("data", payload)
+            .put("secret", SECRET);
         message
     }
 
@@ -42489,6 +42644,249 @@ mod replication_tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&source);
+    }
+
+    #[test]
+    fn a_fresh_legacy_root_guards_the_first_unsigned_snapshot() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install_legacy();
+        let root = temp_root("legacy-fresh");
+        let state = Arc::new(RwLock::new(default_state()));
+        let payload = serde_json::to_string(&snapshot_v1(root.to_str().unwrap())).unwrap();
+
+        let output = run(&root, &state, &[legacy_load_frame(&payload)]);
+        assert!(
+            !output
+                .iter()
+                .any(|message| message.func() == Some("client-Message")),
+            "the first unsigned snapshot was refused: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+        assert_v1(&reload(&root));
+        let stamp = metadata::replication_stamp(root.to_str().unwrap())
+            .unwrap()
+            .expect("an unsigned apply records a durable guard");
+        assert_eq!(stamp.payload_digest, legacy_unsigned_digest(&payload));
+        assert!(stamp.timestamp > 0, "the receipt time must be recorded");
+
+        // A different unsigned body has no ordering information at all, so it
+        // cannot replace the first one. The guard and the state stay put.
+        let other = serde_json::to_string(&snapshot_v2(root.to_str().unwrap())).unwrap();
+        let output = run(&root, &state, &[legacy_load_frame(&other)]);
+        assert!(
+            output
+                .iter()
+                .any(|message| message_text(message).contains("different unsigned snapshot")),
+            "a different unsigned body was accepted: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+        assert_v1(&reload(&root));
+        assert_eq!(
+            metadata::replication_stamp(root.to_str().unwrap()).unwrap(),
+            Some(stamp)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_identical_legacy_frame_is_a_no_op_retry() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install_legacy();
+        let root = temp_root("legacy-identical");
+        let state = Arc::new(RwLock::new(default_state()));
+        let payload = serde_json::to_string(&snapshot_v1(root.to_str().unwrap())).unwrap();
+        let frame = legacy_load_frame(&payload);
+
+        let output = run(&root, &state, &[frame.clone(), frame.clone(), frame]);
+        assert!(
+            !output
+                .iter()
+                .any(|message| message.func() == Some("client-Message")),
+            "an identical unsigned retry was refused: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+        assert_v1(&reload(&root));
+        let stamp = metadata::replication_stamp(root.to_str().unwrap())
+            .unwrap()
+            .expect("the first unsigned apply records a guard");
+        assert_eq!(stamp.payload_digest, legacy_unsigned_digest(&payload));
+        let mirror = std::fs::read_to_string(replication_stamp_path(root.to_str().unwrap()))
+            .expect("the operator mirror is written");
+        assert_eq!(mirror, format!("{} {}\n", stamp.timestamp, stamp.payload_digest));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_legacy_root_upgrades_only_to_a_strictly_newer_signed_snapshot() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install_legacy();
+        let root = temp_root("legacy-upgrade");
+        let state = Arc::new(RwLock::new(default_state()));
+        let v1 = serde_json::to_string(&snapshot_v1(root.to_str().unwrap())).unwrap();
+        run(&root, &state, &[legacy_load_frame(&v1)]);
+        assert_v1(&state.read_ok());
+        let unsigned_stamp = metadata::replication_stamp(root.to_str().unwrap())
+            .unwrap()
+            .expect("the unsigned apply recorded a guard");
+        let v2 = serde_json::to_string(&snapshot_v2(root.to_str().unwrap())).unwrap();
+
+        // Equal to the unsigned receipt time: the signed frame cannot prove it
+        // is newer, so it is refused without changing the guard.
+        let output = run(&root, &state, &[load_frame(&v2, unsigned_stamp.timestamp)]);
+        assert!(
+            output.iter().any(|message| {
+                message_text(message).contains("not newer than the unsigned snapshot")
+            }),
+            "a signed frame at the unsigned receipt time was accepted: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+        assert_eq!(
+            metadata::replication_stamp(root.to_str().unwrap()).unwrap(),
+            Some(unsigned_stamp.clone())
+        );
+
+        // A strictly newer signed timestamp migrates the root to signed mode.
+        let timestamp = unsigned_stamp.timestamp + 1;
+        let output = run(&root, &state, &[load_frame(&v2, timestamp)]);
+        assert!(
+            !output
+                .iter()
+                .any(|message| message.func() == Some("client-Message")),
+            "the newer signed snapshot was refused: {output:?}"
+        );
+        assert_v2(&state.read_ok());
+        let signed_stamp = metadata::replication_stamp(root.to_str().unwrap())
+            .unwrap()
+            .expect("the signed apply records a stamp");
+        assert_eq!(signed_stamp.timestamp, timestamp);
+        assert_eq!(signed_stamp.payload_digest, forcecraft::repl::payload_digest(&v2));
+        assert!(!is_legacy_unsigned_stamp(&signed_stamp));
+
+        // Once signed mode is in use, the old unsigned body cannot come back.
+        let output = run(&root, &state, &[legacy_load_frame(&v1)]);
+        assert!(
+            output
+                .iter()
+                .any(|message| message_text(message).contains("signed replication stamp")),
+            "an unsigned frame was accepted after a signed one: {output:?}"
+        );
+        assert_v2(&state.read_ok());
+
+        // Signed retries remain idempotent, and an older signed body is still
+        // refused after the upgrade.
+        let output = run(&root, &state, &[load_frame(&v2, timestamp)]);
+        assert!(
+            !output
+                .iter()
+                .any(|message| message.func() == Some("client-Message")),
+            "the identical signed retry was refused: {output:?}"
+        );
+        let output = run(&root, &state, &[load_frame(&v1, timestamp - 1)]);
+        assert!(
+            output
+                .iter()
+                .any(|message| message_text(message).contains("older than the state")),
+            "a captured signed body was accepted after the upgrade: {output:?}"
+        );
+        assert_v2(&state.read_ok());
+        assert_eq!(
+            metadata::replication_stamp(root.to_str().unwrap()).unwrap(),
+            Some(signed_stamp)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_signed_root_refuses_an_unsigned_snapshot() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install_legacy();
+        let root = temp_root("signed-to-legacy");
+        let state = Arc::new(RwLock::new(default_state()));
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(3);
+        apply(&root, &state, &snapshot_v1(root.to_str().unwrap()), timestamp);
+        assert_v1(&state.read_ok());
+        let recorded = metadata::replication_stamp(root.to_str().unwrap())
+            .unwrap()
+            .expect("the signed apply recorded a stamp");
+
+        let other = serde_json::to_string(&snapshot_v2(root.to_str().unwrap())).unwrap();
+        let output = run(&root, &state, &[legacy_load_frame(&other)]);
+        assert!(
+            output
+                .iter()
+                .any(|message| message_text(message).contains("signed replication stamp")),
+            "an unsigned snapshot downgraded a signed root: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+        assert_v1(&reload(&root));
+        assert_eq!(
+            metadata::replication_stamp(root.to_str().unwrap()).unwrap(),
+            Some(recorded)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_timestamp_only_mirror_keeps_unsigned_and_equal_timestamp_frames_out() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install_legacy();
+        let root = temp_root("legacy-mirror");
+        let state = Arc::new(RwLock::new(default_state()));
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(2);
+        // A root populated by an older build may have only the mirror file.
+        std::fs::write(
+            replication_stamp_path(root.to_str().unwrap()),
+            format!("{timestamp}\n"),
+        )
+        .unwrap();
+        let snapshot = snapshot_v1(root.to_str().unwrap());
+        let v1 = serde_json::to_string(&snapshot).unwrap();
+
+        let output = run(&root, &state, &[legacy_load_frame(&v1)]);
+        assert!(
+            output
+                .iter()
+                .any(|message| message_text(message).contains("signed replication stamp")),
+            "an unsigned frame was accepted by a signed mirror root: {output:?}"
+        );
+        assert!(state.read_ok().files.is_empty());
+
+        // There is no payload digest to prove an idempotent retry, so an equal
+        // signed timestamp is refused too.
+        let output = run(&root, &state, &[load_frame(&v1, timestamp)]);
+        assert!(
+            output
+                .iter()
+                .any(|message| message_text(message).contains("without a payload digest")),
+            "an equal-timestamp frame was accepted without a digest: {output:?}"
+        );
+        assert!(state.read_ok().files.is_empty());
+
+        // The next strictly newer signed snapshot installs and migrates the
+        // mirror to the paired stamp.
+        apply(&root, &state, &snapshot, timestamp + 1);
+        assert_v1(&state.read_ok());
+        let stamped = metadata::replication_stamp(root.to_str().unwrap())
+            .unwrap()
+            .expect("the newer signed apply records a stamp");
+        assert_eq!(stamped.timestamp, timestamp + 1);
+        assert_eq!(stamped.payload_digest, forcecraft::repl::payload_digest(&v1));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

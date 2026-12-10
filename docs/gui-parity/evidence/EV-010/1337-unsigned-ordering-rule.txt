@@ -1,0 +1,25 @@
+# Ordering rule for unsigned snapshots (issue #578, 2026-12-10)
+
+The legacy opt-in still admits `fc-loadstate` frames with no `ts`/`mac`, but an
+unsigned frame now has a durable replay guard. The rule is deliberately about
+identity, not freshness: the sender cannot claim a time that a receiver can
+check without a signature.
+
+- The first unsigned body a root accepts is recorded with the SHA-256 digest of
+  the exact payload bytes and the receiver's local receipt time. The digest has
+  a `legacy-unsigned:` prefix so it is never confused with a signed stamp. The
+  row is committed in the same transaction as the state.
+- A later unsigned body is accepted only when its digest matches that row. An
+  identical re-send is a no-op: a repeated push makes no state change, and a
+  pull refreshes the local copy from the same bytes.
+- Any different unsigned body is refused. Without a trustworthy timestamp the
+  receiver cannot prove that it is newer than the installed body.
+- A root with a signed stamp — or only a timestamp-only mirror from an older
+  build — refuses every unsigned frame, even one with a familiar body.
+- A signed frame can migrate a legacy root when its timestamp is strictly newer
+  than the recorded receipt time. It installs the body and replaces the prefix
+  guard with the ordinary signed stamp.
+
+Signed mode keeps its timestamp plus payload-digest rule and its clock window.
+Nothing in this lane makes a partial signature acceptable or lets an unsigned
+frame change a signed root.

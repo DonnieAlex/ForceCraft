@@ -1,0 +1,18 @@
+# Fresh legacy root (issue #578, 2026-12-10)
+
+`a_fresh_legacy_root_guards_the_first_unsigned_snapshot` starts an empty
+receiver with `FORCECRAFT_REPL_ALLOW_LEGACY=1` and sends an unsigned frame whose
+`data` is snapshot v1 and whose only credential is the shared secret.
+
+- The frame installs: two file rows, two changes, two opens/haves and the
+  client spec are visible in memory and after a metadata reload.
+- `metadata.db` contains a stamp whose digest equals the payload digest of the
+  exact JSON string sent on the wire, with the legacy prefix; the recorded time
+  is the receiver's receipt time.
+- A second unsigned frame carrying snapshot v2 is refused with an explicit
+  `different unsigned snapshot is already durable here` replay error. Both the
+  in-memory state and the reloaded state still match v1, and the stamp is byte
+  for byte unchanged.
+
+The receiver no longer treats an unsigned frame as an unconditional full-state
+replacement after the first apply.
