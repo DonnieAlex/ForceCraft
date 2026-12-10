@@ -5,9 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-09): 1316 numbered records, contiguous 1-1316, and every
-record stays named below. The earlier 1-597 records are unchanged. The batch 2 server protocol review records 919–928 cover
-shelf metadata visibility, reshelve and unshelve target authorization, the
+Index status (2026-12-09): 1326 numbered records, contiguous 1-1326, and every
+record stays named below. The earlier 1-597 records are unchanged. The batch 2shelf metadata visibility, reshelve and unshelve target authorization, the
 property read-only classifier, qualified sync matching, move source opens,
 sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
@@ -3693,3 +3692,31 @@ Residual: no live GUI frame was captured by this lane; a stored +C remains a
 display marker with no storage effect, and the exact-case "test a path" mirror
 gap from #560 is unchanged. The evidence index check must be rerun after #574
 lands with 1297-1306.
+## Case-mode folding and bounded preflight (issue #576, 2026-12-09)
+
+The folding boundary is settled as ASCII only: ASCII `A-Z` folds in the server
+and the GUI preview, and non-ASCII code points keep their exact values. The
+GUI "test a path" preview follows the `Case Handling` field of the last server
+info reply, falls back to exact case with an explicit note when that reply is
+unavailable, and the per-command ambiguity preflight uses a cached folded-name
+index invalidated on state write guard release. Exact spelling still wins and
+an ambiguous name is refused without selecting a variant. This lane adds
+1317-1326 after lane #575 recorded 1307-1316 and lane #574 owns 1297-1306; no
+earlier record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1317-case-folding-boundary.txt`](1317-case-folding-boundary.txt) | #576 | ASCII-only decision, non-ASCII examples and the server/GUI consistency boundary. |
+| [`1318-gui-mirror-mode.txt`](1318-gui-mirror-mode.txt) | #576 | Reported mode parsing, preview wording and the offline exact-case note. |
+| [`1319-index-design.txt`](1319-index-design.txt) | #576 | Folded-name buckets, per-namespace rule, invalidation and race handling. |
+| [`1320-one-million-fixture.txt`](1320-one-million-fixture.txt) | #576 | 1M-row fixture: 28.5 ms linear scan, 1.10 s rebuild, 578 ns warm median. |
+| [`1321-default-mode-regression.txt`](1321-default-mode-regression.txt) | #576 | Default exact-mode lookups, preflight and typemap matching regression. |
+| [`1322-cache-invalidation-tests.txt`](1322-cache-invalidation-tests.txt) | #576 | Cache reuse, generation bump, rebuild and namespace-scoped refusal tests. |
+| [`1323-gui-mirror-tests.txt`](1323-gui-mirror-tests.txt) | #576 | Five focused mirror tests and the 445-test GUI suite. |
+| [`1324-targeted-checks.txt`](1324-targeted-checks.txt) | #576 | Server/GUI tests, cargo check, original prose, whitespace and index results. |
+| [`1325-docs-and-numbering.txt`](1325-docs-and-numbering.txt) | #576 | Final boundary in the operator roadmap and the lane numbering boundary. |
+| [`1326-summary.txt`](1326-summary.txt) | #576 | Delivered behavior, mechanism and honest residual list. |
+
+Residual: Unicode folding stays out of scope, a mutation-heavy workload pays
+one index rebuild per state change, no live GUI frame was captured in this
+lane, and the local index check remains gapped until 1297-1316 merge.

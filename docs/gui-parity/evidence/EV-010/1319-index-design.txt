@@ -1,0 +1,23 @@
+Bounded ambiguity preflight design (issue #576, 2026-12-09)
+
+The per-command preflight no longer scans every stored map for each argument.
+A folded-name index is built once per state generation and reused by later
+commands. It contains one bucket set per namespace, in the same order as the
+old linear checks: depot paths, clients, archived clients, depots, streams,
+archived streams, branches, label specs, labels, archived labels, jobs, repos
+and server specs. Typemap patterns are still reported at enable time but are
+not command operands.
+
+Each bucket maps a folded name to the set of distinct stored spellings that
+produce it. A name is refused only when it is not one of those spellings and
+the bucket holds more than one spelling. This preserves the original rule:
+exact spelling wins, ambiguous names are refused, and the server never makes
+a silent variant selection. Keeping buckets separate preserves the case where
+an exact name in one namespace must not clear an ambiguity in another.
+
+Invalidation is explicit: releasing any state write guard bumps a generation
+counter and drops entries built at older generations. The cache is keyed by a
+process-local state identity as well as the generation, so a reloaded snapshot
+or a test fixture cannot read another state's names. A build that races with a
+write publishes nothing; the next command rebuilds against the current state.
+With no intervening write, repeated commands reuse the same cached index.

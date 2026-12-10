@@ -1,0 +1,19 @@
+GUI path preview follows the reported case mode (issue #576, 2026-12-09)
+
+The typemap editor's "Test a path" preview now reads the `Case Handling` field
+of the last server info reply through the same cached reply lines used by
+System Info. `insensitive` maps to ASCII folding, `sensitive` maps to exact
+comparison, and an absent or unrecognised value maps to no reported mode.
+
+The dialog states which rule it is using:
+- "Case Handling: insensitive in the server reply; this preview folds ASCII
+  case."
+- "Case Handling: sensitive in the server reply; this preview uses exact
+  case."
+- "Case Handling is not available from the server; this preview uses exact
+  case until server info is refreshed."
+
+When no mode is available (offline, disconnected or before the info reply is
+read), the preview keeps exact-case behavior and shows the warning note rather
+than guessing. The server remains authoritative: the preview only selects a
+typemap row and never chooses a stored variant on the caller's behalf.

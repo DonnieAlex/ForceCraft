@@ -1,0 +1,21 @@
+GUI mirror tests (issue #576, 2026-12-09)
+
+Five focused tests in typemap_case_mirror_tests:
+
+- case_mode_is_read_from_the_info_reply_value: insensitive and sensitive
+  values map to the expected modes with trimming; missing or unknown values
+  map to no mode.
+- reported_case_uses_the_last_info_reply_line: an App with no info lines has
+  no reported mode; a sensitive line and then an insensitive line are both
+  read, with the last line winning.
+- mirror_is_exact_without_a_reported_mode_or_with_sensitive_mode: a lowercase
+  path does not match an uppercase pattern in either exact case.
+- mirror_folds_ascii_when_the_server_reports_insensitive: the same pattern
+  matches a differently-cased path and depot prefix in the reported mode.
+- mirror_leaves_non_ascii_case_distinct_in_both_modes: an accented pattern
+  matches its exact spelling only; the lower-case accented path stays a
+  non-match in both modes.
+
+Result: 5 passed, 0 failed. Full GUI suite at this head: 445 passed, 0 failed.
+No live dialog frame was captured in this lane; the behavior is covered by the
+focused tests and the mode note is rendered in the typemap editor.

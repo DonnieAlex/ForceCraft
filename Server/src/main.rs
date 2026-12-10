@@ -87,6 +87,10 @@ impl<T> DerefMut for StateWriteGuard<'_, T> {
 
 impl<T> Drop for StateWriteGuard<'_, T> {
     fn drop(&mut self) {
+        // Releasing a write guard is the single explicit invalidation point
+        // for the folded-name cache. A guard may have added, renamed or
+        // removed a name, so no index built before this point is reusable.
+        invalidate_case_index();
         if let Some(started) = self.held_since {
             lockstat::write_held(started.elapsed());
         }
@@ -1323,7 +1327,17 @@ fn set_case_insensitive_mode(enabled: bool) {
     CASE_INSENSITIVE.with(|mode| mode.set(enabled));
 }
 
-/// Compare two names using the active case rule.
+/// Fold a name for the case-insensitive rule. Only ASCII `A-Z` is folded;
+/// every non-ASCII code point keeps its exact value and no locale table is
+/// consulted. The same boundary is used by the GUI preview. Names that differ
+/// only outside ASCII therefore remain distinct, and an exact spelling still
+/// addresses its own entry.
+fn fold_case_name(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+/// Compare two names using the active case rule. The comparison itself is
+/// ASCII-only; see [`fold_case_name`] for the documented boundary.
 fn names_equal(left: &str, right: &str) -> bool {
     if case_insensitive() {
         left.eq_ignore_ascii_case(right)
@@ -1387,7 +1401,7 @@ fn collect_case_variant_groups(
     let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for name in names {
         folded
-            .entry(name.to_ascii_lowercase())
+            .entry(fold_case_name(&name))
             .or_default()
             .push(name);
     }
@@ -1473,8 +1487,10 @@ fn log_case_variant_report(st: &State) {
 
 /// True when a name has two stored spellings in one namespace and does not
 /// itself name an exact entry. The exact spelling always wins, so it is never
-/// treated as ambiguous. No allocation is needed: the scan stops once a second
-/// spelling has been found.
+/// treated as ambiguous. The linear form is kept as the reference definition
+/// of the rule for tests and for the large-fixture comparison; the command
+/// path answers the same question from the cached index.
+#[cfg(test)]
 fn map_has_ambiguous_variant<V>(map: &HashMap<String, V>, name: &str) -> bool {
     if map.contains_key(name) {
         return false;
@@ -1495,25 +1511,148 @@ fn map_has_ambiguous_variant<V>(map: &HashMap<String, V>, name: &str) -> bool {
     false
 }
 
+/// Folded name spellings for one namespace. The key is the folded name and
+/// the value is the set of distinct stored spellings that produce it.
+#[derive(Clone, Default)]
+struct FoldedNamespace {
+    spellings: HashMap<String, BTreeSet<String>>,
+}
+
+impl FoldedNamespace {
+    fn insert(&mut self, name: &str) {
+        self.spellings
+            .entry(fold_case_name(name))
+            .or_default()
+            .insert(name.to_string());
+    }
+
+    /// The rule is unchanged from the linear scan: an exact spelling wins,
+    /// and a name that is not stored exactly is refused when its folded bucket
+    /// holds more than one spelling.
+    fn is_ambiguous(&self, name: &str) -> bool {
+        self.spellings
+            .get(&fold_case_name(name))
+            .is_some_and(|variants| variants.len() > 1 && !variants.contains(name))
+    }
+}
+
+/// Per-command preflight index. Each namespace is a separate bucket so an
+/// ambiguity in one namespace cannot be cleared by an exact name in another.
+#[derive(Clone, Default)]
+struct CaseNameIndex {
+    namespaces: Vec<FoldedNamespace>,
+}
+
+impl CaseNameIndex {
+    fn from_state(st: &State) -> Self {
+        let mut index = Self::default();
+        index.namespaces.push(folded_namespace(st.files.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.clients.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.archived_clients.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.depots.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.streams.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.archived_streams.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.branches.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.label_specs.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.labels.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.archived_labels.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.jobs.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.repos.keys().map(String::as_str)));
+        index.namespaces.push(folded_namespace(st.servers.keys().map(String::as_str)));
+        index
+    }
+
+    fn is_ambiguous(&self, name: &str) -> bool {
+        self.namespaces.iter().any(|namespace| namespace.is_ambiguous(name))
+    }
+}
+
+fn folded_namespace<'a>(names: impl Iterator<Item = &'a str>) -> FoldedNamespace {
+    let mut namespace = FoldedNamespace::default();
+    for name in names {
+        namespace.insert(name);
+    }
+    namespace
+}
+
+/// The cached index is keyed by the state identity and a generation. A write
+/// guard release bumps the generation and drops older entries, so a changed
+/// name can never be answered from an index built before the change.
+static CASE_INDEX_CACHE: OnceLock<RwLock<HashMap<(u64, u64), Arc<CaseNameIndex>>>> =
+    OnceLock::new();
+static CASE_INDEX_GENERATION: AtomicU64 = AtomicU64::new(0);
+static CASE_STATE_IDS: AtomicU64 = AtomicU64::new(1);
+
+fn next_case_state_id() -> u64 {
+    CASE_STATE_IDS.fetch_add(1, Ordering::Relaxed)
+}
+
+fn invalidate_case_index() {
+    let generation = CASE_INDEX_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(cache) = CASE_INDEX_CACHE.get() {
+        if let Ok(mut cache) = cache.write() {
+            cache.retain(|(_, built_at), _| *built_at == generation);
+        }
+    }
+}
+
+#[cfg(test)]
+fn clear_case_index_cache() {
+    if let Some(cache) = CASE_INDEX_CACHE.get() {
+        if let Ok(mut cache) = cache.write() {
+            cache.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+fn case_index_cache_len() -> usize {
+    CASE_INDEX_CACHE
+        .get()
+        .and_then(|cache| cache.read().ok().map(|cache| cache.len()))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn case_index_generation() -> u64 {
+    CASE_INDEX_GENERATION.load(Ordering::Acquire)
+}
+
+/// Answer the preflight from the cached folded-name index. The first call
+/// after a state change builds the index; later calls do a bounded number of
+/// hash lookups, one per namespace, independent of the number of stored rows.
+fn current_case_name_index(st: &State) -> Arc<CaseNameIndex> {
+    let generation = CASE_INDEX_GENERATION.load(Ordering::Acquire);
+    let cache = CASE_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (st.case_state_id, generation);
+    if let Ok(cache) = cache.read() {
+        if let Some(index) = cache.get(&key) {
+            return index.clone();
+        }
+    }
+    let index = Arc::new(CaseNameIndex::from_state(st));
+    if let Ok(mut cache) = cache.write() {
+        // A write during the build changed the generation. Publish only when
+        // this snapshot is still current; otherwise the next call rebuilds.
+        if CASE_INDEX_GENERATION.load(Ordering::Acquire) == generation {
+            cache.retain(|(_, built_at), _| *built_at == generation);
+            cache.insert(key, index.clone());
+        }
+    }
+    index
+}
+
 /// Refuse a command argument that names an ambiguous stored path or spec
 /// without using one of its exact spellings. Typemap patterns are reported at
 /// enable time but are not command operands, so they are not checked here.
 fn ambiguous_command_argument<'a>(msg: &'a Message, st: &State) -> Option<&'a [u8]> {
+    if !case_insensitive() {
+        return None;
+    }
+    let index = current_case_name_index(st);
     msg.args().iter().find(|arg| {
         let Ok(name) = std::str::from_utf8(arg) else { return false };
-        map_has_ambiguous_variant(&st.files, name)
-            || map_has_ambiguous_variant(&st.clients, name)
-            || map_has_ambiguous_variant(&st.archived_clients, name)
-            || map_has_ambiguous_variant(&st.depots, name)
-            || map_has_ambiguous_variant(&st.streams, name)
-            || map_has_ambiguous_variant(&st.archived_streams, name)
-            || map_has_ambiguous_variant(&st.branches, name)
-            || map_has_ambiguous_variant(&st.label_specs, name)
-            || map_has_ambiguous_variant(&st.labels, name)
-            || map_has_ambiguous_variant(&st.archived_labels, name)
-            || map_has_ambiguous_variant(&st.jobs, name)
-            || map_has_ambiguous_variant(&st.repos, name)
-            || map_has_ambiguous_variant(&st.servers, name)
+        index.is_ambiguous(name)
     }).copied()
 }
 
@@ -3232,6 +3371,10 @@ struct State {
     #[serde(default)]
     case_insensitive: bool,
     next_change: u32,
+    /// Process-local identity for the folded-name cache. It is never stored,
+    /// so a reloaded snapshot cannot inherit another state's cached names.
+    #[serde(skip, default = "next_case_state_id")]
+    case_state_id: u64,
 }
 
 /// In-flight submit on a single connection.
@@ -6592,6 +6735,7 @@ fn default_state() -> State {
         archives: Vec::new(),
         case_insensitive: false,
         next_change: 1,
+        case_state_id: next_case_state_id(),
     }
 }
 
@@ -31693,10 +31837,7 @@ fn typemap_pattern_matches(pattern: &str, depot: &str) -> bool {
     if !case_insensitive() {
         return typemap_pattern_matches_exact(pattern, depot);
     }
-    typemap_pattern_matches_exact(
-        &pattern.to_ascii_lowercase(),
-        &depot.to_ascii_lowercase(),
-    )
+    typemap_pattern_matches_exact(&fold_case_name(pattern), &fold_case_name(depot))
 }
 
 fn typemap_pattern_matches_exact(pattern: &str, depot: &str) -> bool {
@@ -31723,10 +31864,7 @@ fn depot_matches_strict(pattern: &str, path: &str) -> bool {
     if !case_insensitive() {
         return depot_matches_strict_exact(pattern, path);
     }
-    depot_matches_strict_exact(
-        &pattern.to_ascii_lowercase(),
-        &path.to_ascii_lowercase(),
-    )
+    depot_matches_strict_exact(&fold_case_name(pattern), &fold_case_name(path))
 }
 
 fn depot_matches_strict_exact(pattern: &str, path: &str) -> bool {
@@ -31783,7 +31921,7 @@ fn depot_matches(pattern: &str, path: &str) -> bool {
     if !case_insensitive() {
         return depot_matches_exact(pattern, path);
     }
-    depot_matches_exact(&pattern.to_ascii_lowercase(), &path.to_ascii_lowercase())
+    depot_matches_exact(&fold_case_name(pattern), &fold_case_name(path))
 }
 
 fn depot_matches_exact(pattern: &str, path: &str) -> bool {
@@ -37134,6 +37272,206 @@ mod typemap_tests {
     fn duplicate_typemap_patterns_differing_only_by_case_are_refused() {
         let table = "text //depot/....txt\nbinary //depot/....TXT";
         assert!(validate_typemap_table(table).is_err());
+    }
+}
+
+#[cfg(test)]
+mod case_folding_tests {
+    use super::*;
+
+    // The folded-name cache and the connection case mode are process/thread
+    // wide state. Serialize these tests so one fixture cannot invalidate
+    // another fixture's cached index mid-assertion.
+    static CASE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn locked() -> MutexGuard<'static, ()> {
+        CASE_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn message(arg: &str) -> Message {
+        let mut msg = Message::new();
+        msg.put("", arg.as_bytes());
+        msg
+    }
+
+    fn state_with_variants() -> Arc<RwLock<State>> {
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.clients.insert("Alpha".to_string(), "spec".to_string());
+            st.clients.insert("alpha".to_string(), "spec".to_string());
+            st.depots.insert("Depot".to_string(), DepotRecord::default());
+        }
+        state
+    }
+
+    #[test]
+    fn ascii_folding_boundary_is_explicit() {
+        let _guard = locked();
+        set_case_insensitive_mode(true);
+        assert!(names_equal("ALPHA", "alpha"));
+        assert_eq!(fold_case_name("AaBb9"), "aabb9");
+        // Only the ASCII letters fold; the accented letter keeps its value.
+        assert_eq!(fold_case_name("CAFÉ"), "cafÉ");
+        assert!(!names_equal("CAFÉ", "café"));
+        assert!(!names_equal("Ångström", "ångström"));
+        set_case_insensitive_mode(false);
+        assert!(!names_equal("ALPHA", "alpha"));
+    }
+
+    #[test]
+    fn typemap_matching_uses_the_same_folding_boundary() {
+        let _guard = locked();
+        let table = "binary+l //depot/....TXT";
+        set_case_insensitive_mode(false);
+        assert_eq!(typemap_lookup(table, "//depot/a.txt"), None);
+        set_case_insensitive_mode(true);
+        assert_eq!(
+            typemap_lookup(table, "//depot/a.txt").as_deref(),
+            Some("binary+l")
+        );
+        assert_eq!(typemap_lookup("binary //depot/....CAFÉ", "//depot/a.café"), None);
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn exact_spelling_wins_and_non_exact_variant_is_refused() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(true);
+        let state = state_with_variants();
+        let st = state.read_ok();
+        assert!(ambiguous_command_argument(&message("ALPHA"), &st).is_some());
+        assert!(ambiguous_command_argument(&message("alpha"), &st).is_none());
+        assert!(ambiguous_command_argument(&message("Alpha"), &st).is_none());
+        assert!(ambiguous_command_argument(&message("depot"), &st).is_none());
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn ambiguity_is_scoped_to_each_namespace() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(true);
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.clients.insert("CLIENT".to_string(), "spec".to_string());
+            st.clients.insert("client".to_string(), "spec".to_string());
+            // An exact name in this namespace does not clear the ambiguity in
+            // the client namespace.
+            st.depots.insert("Client".to_string(), DepotRecord::default());
+        }
+        let st = state.read_ok();
+        assert!(ambiguous_command_argument(&message("Client"), &st).is_some());
+        assert!(ambiguous_command_argument(&message("client"), &st).is_none());
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn cached_index_is_reused_without_a_state_change() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(true);
+        let state = state_with_variants();
+        let st = state.read_ok();
+        let first = current_case_name_index(&st);
+        let second = current_case_name_index(&st);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(case_index_cache_len(), 1);
+        assert!(ambiguous_command_argument(&message("ALPHA"), &st).is_some());
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn cached_index_invalidates_on_state_change() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(true);
+        let state = state_with_variants();
+        let generation = case_index_generation();
+        {
+            let st = state.read_ok();
+            assert!(ambiguous_command_argument(&message("ALPHA"), &st).is_some());
+        }
+        assert_eq!(case_index_cache_len(), 1);
+        {
+            let mut st = state.write_ok();
+            st.clients.remove("alpha");
+        }
+        assert!(case_index_generation() > generation);
+        assert_eq!(case_index_cache_len(), 0);
+        {
+            let st = state.read_ok();
+            assert!(ambiguous_command_argument(&message("ALPHA"), &st).is_none());
+        }
+        assert_eq!(case_index_cache_len(), 1);
+        set_case_insensitive_mode(false);
+    }
+
+    #[test]
+    fn exact_mode_keeps_the_default_lookup_and_preflight_rules() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(false);
+        let state = state_with_variants();
+        let st = state.read_ok();
+        assert!(ambiguous_command_argument(&message("ALPHA"), &st).is_none());
+        assert!(stored_key(&st.clients, "Alpha").is_some());
+        assert!(stored_key(&st.clients, "ALPHA").is_none());
+    }
+
+    /// Large fixture for the bounded preflight. Run explicitly with:
+    /// `cargo test -p forcecraft --bin forcecraft \
+    ///   case_folding_tests::one_million_row_preflight_is_bounded -- --ignored --nocapture`
+    #[test]
+    #[ignore = "large fixture: run explicitly to measure the 1M-row preflight"]
+    fn one_million_row_preflight_is_bounded() {
+        let _guard = locked();
+        clear_case_index_cache();
+        set_case_insensitive_mode(true);
+        let mut st = default_state();
+        for index in 0..1_000_000 {
+            st.files.insert(
+                format!("//depot/data/f{index:07}.txt"),
+                FileRecord::default(),
+            );
+        }
+        st.files
+            .insert("//depot/data/Ambiguous.txt".to_string(), FileRecord::default());
+        st.files
+            .insert("//depot/data/ambiguous.txt".to_string(), FileRecord::default());
+
+        let msg = message("//depot/data/AMBIGUOUS.txt");
+        let started = Instant::now();
+        let linear = msg
+            .args()
+            .iter()
+            .any(|arg| map_has_ambiguous_variant(&st.files, std::str::from_utf8(arg).unwrap()));
+        let linear_elapsed = started.elapsed();
+
+        let started = Instant::now();
+        let first = ambiguous_command_argument(&msg, &st);
+        let build_elapsed = started.elapsed();
+
+        let mut warm = Vec::with_capacity(1_000);
+        for _ in 0..1_000 {
+            let started = Instant::now();
+            let _ = ambiguous_command_argument(&msg, &st);
+            warm.push(started.elapsed());
+        }
+        warm.sort();
+        let median = warm[warm.len() / 2];
+        eprintln!(
+            "1M-row preflight: linear scan {:?}, first cached preflight {:?}, warm median {:?}",
+            linear_elapsed, build_elapsed, median
+        );
+
+        assert!(linear);
+        assert!(first.is_some());
+        assert!(median < Duration::from_millis(10));
+        assert!(linear_elapsed > median);
+        set_case_insensitive_mode(false);
     }
 }
 

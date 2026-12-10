@@ -1,0 +1,13 @@
+Documents and lane numbering (issue #576, 2026-12-09)
+
+docs/server-usability-roadmap.md now states the final boundary in the current
+status list, in §6.5 and in the open-questions list: ASCII-only folding, exact
+non-ASCII spelling, a GUI preview that follows the reported mode or says when
+it is unavailable, and a bounded ambiguity preflight with its measured cost.
+
+The GUI's exact-case note is part of the typemap editor itself, so the user can
+see which rule the preview is applying without reading a manual.
+
+This lane adds EV-010 records 1317-1326. Lane #574 owns 1297-1306 and lane
+#575 owns 1307-1316; those ranges merge first and no earlier record was
+renumbered.
