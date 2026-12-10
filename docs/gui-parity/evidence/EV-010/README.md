@@ -5,9 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-10): 1406 numbered records, contiguous 1-1406, and every
-record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
-1377-1386 (#594), 1387-1396 (#595) and 1397-1406 (#596) were added in order.
+Index status (2026-12-10): 1426 numbered records; this lane adds 1417-1426 in
+order and does not renumber an earlier record. The ranges 1357-1366 (#588),
+1367-1376 (#589), 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596) and
+1417-1426 (#598) were added in order. Numbers 1407-1416 belong to the parallel
+client-fidelity lane, so the index is contiguous only after that lane lands.
 The earlier 1-597 records are unchanged. The batch 2sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
@@ -3094,7 +3096,7 @@ command is sent, with a bound of 0-10 and no command replay. `-L` and
 connecting. `--script` is refused because no engine exists. `-C`, `-Q` and the
 configured charset names keep the UTF-8-only rule from decision 0009. The
 reasons and rejected alternatives are recorded in [decision
-0010](../../decisions/0010-client-option-boundaries.md). Records 1069-1078
+0010](../../../decisions/0010-client-option-boundaries.md). Records 1069-1078
 (#474) merge before this change, so the merged set is contiguous 1-1088.
 
 | Artifact | Task | Observation |
@@ -3949,3 +3951,42 @@ Residual: no live pointer capture of the Shortcuts page or the Unshelve preview
 was taken, and no second-user shelf conflict run was performed. The intervening
 numbered records belong to parallel batches; the index check is contiguous only
 after they land. Later batches own 1407 onward.
+
+## Capture and documentation parity set (issue #598, 2026-12-10)
+
+The shipped-artifact compatibility inventory left a capture/documentation set
+that changes no product behavior. This lane captured live frames of the tab
+strip, the top-level menu tree, notification wording, a saved job query with a
+status filter, a task/sparse stream boundary and the preview over-limit
+message. It published a per-view column map, a UI state-key map, saved-filter
+naming and association boundaries, and a preference-label check. The frame
+sources were validated PPMs converted locally to PNG. Acceptance hooks and
+settings fixtures stand in for pointer gestures; the driver has no input
+synthesis, and no hook was added to the product for this lane. This lane owns
+1417-1426; the parallel client-fidelity lane owns 1407-1416, so the index is
+contiguous only after that lane lands.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1417-live-capture-setup.txt`](1417-live-capture-setup.txt) | #598 | Binary hashes, driver options, base and extra seeds, settings fixtures and all capture commands. |
+| [`1418-tab-strip.png`](1418-tab-strip.png) | P0-12 | Eleven restored tabs, their live labels, the selected Pending tab and the "+" / view-mode controls at 2400x1200; notes in `tab-strip-notes.txt`. |
+| [`1419-menu-tree.png`](1419-menu-tree.png) | P0-13 | File menu hierarchy with submenu arrows, enabled items and greyed associations/print/cancel entries; notes in `menu-tree-notes.txt`. |
+| [`1420-notification-wording.png`](1420-notification-wording.png) | P1-17 | Two notices with exact visible wording, filter counts and an unread server notice; notes in `notification-wording-notes.txt`. |
+| [`1421-job-query-status.png`](1421-job-query-status.png) | P2-2 | Saved "Open Jobs" query, `user-jobs -m 2000 -e status=open`, two open rows and the closed row excluded; notes in `job-query-status-notes.txt`. |
+| [`1422-preview-over-limit.png`](1422-preview-over-limit.png) | P1-3 | Preview pane refusal for a 1.5 MiB file at a 1 MiB cap with the exact visible sentence; notes in `preview-over-limit-notes.txt`. |
+| [`1423-task-stream-boundary.png`](1423-task-stream-boundary.png) | P1-6 | Live task-stream row in Streams; paired server refusal transcript and source-verified shell literal; notes in `task-stream-boundary-notes.txt`. |
+| [`1424-column-map-and-state-keys.txt`](1424-column-map-and-state-keys.txt) | #598 | Live-row column map, state-key map and saved-filter/association boundaries with the two contact sheets. |
+| [`1425-preference-label-checks.txt`](1425-preference-label-checks.txt) | #598 | System-palette change, font/icon labels and language/encoding labels with explicit limits. |
+| [`1426-summary-and-residual.txt`](1426-summary-and-residual.txt) | #598 | Checks, status-marker changes, accepted evidence and the honest residual list. |
+| [`column-map-primary.png`](column-map-primary.png) | #598 | Support contact sheet of the twelve primary views drawn from live rows. |
+| [`column-map-optional.png`](column-map-optional.png) | #598 | Support contact sheet of Pending, Submitted, Workspaces and Streams with optional columns enabled. |
+| [`preferences-display.png`](preferences-display.png) | P2-7, P2-9 | Support frame: icon, palette, language and encoding labels on the Display page. |
+| [`preferences-fonts.png`](preferences-fonts.png) | P2-7 | Support frame: application, content and log font pickers and their labels. |
+| [`theme-system-light.png`](theme-system-light.png) | P2-7 | Support frame: System palette sampled from a light platform signal. |
+| [`theme-system-dark.png`](theme-system-dark.png) | P2-7 | Support frame: same fixture sampled from a dark platform signal. |
+
+Residual: no pointer-driven child-stream refusal, submenu expansion or
+per-extension association dialog was captured; language selection and charset
+conversion remain explicit unavailable states. The 1407-1416 gap belongs to
+the parallel lane. No numbered record was renumbered, and no vendor text,
+asset, icon, font or translation was added.

@@ -65,7 +65,10 @@ changes product behaviour unless a verified defect is found.
 - **#595 (P1, batch 10)** — broker/proxy trust, cache and flag parity.
 - **#596 (P1, batch 11)** — client shortcuts, shelf conflict preview and refusal coverage.
 - **#597 (P2, batch 12)** — CLI defaults, help, error text and startup banners.
-- **#598 (P3, batch 13)** — capture and documentation parity set.
+- **#598 (P3, batch 13)** — capture and documentation parity set; documented
+  in this tree with EV-010 1417-1426 (live tab strip, menu tree, notification,
+  saved job query, task-stream boundary and preview over-limit frames, plus the
+  column map, state-key map and label checks).
 
 Each item is a separate epic issue with its own acceptance criteria. Batch 10
 (#595) is implemented in this tree and recorded in EV-010 1387-1396: broker
@@ -74,8 +77,9 @@ proxy gzip cache-on-submit and size-based eviction metrics, the documented
 flag matrix, and a TLS 1.2 scope decision under
 [`../decisions/0012-tls13-scope.md`](../decisions/0012-tls13-scope.md). Direct
 listeners keep TLS 1.2; TLS 1.3-only peers use an external terminator. Credential
-handling stays pass-through. Batches 9 and 11-13 (#594, #596-#598) have not
-started in this tree.
+handling stays pass-through. Batch 11 (#596) is recorded in EV-010 1397-1406
+and batch 13 (#598) in EV-010 1417-1426; batch 9 (#594) and batch 12 (#597)
+stay with their owners.
 
 ## Roadmap refresh cadence
 

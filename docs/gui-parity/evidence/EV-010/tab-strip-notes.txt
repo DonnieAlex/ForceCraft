@@ -1,0 +1,34 @@
+EV-010 1418 — live tab strip (issue #598, 2026-12-10)
+
+Command: record 1417, capture 1418. Frame: 1418-tab-strip.png, a validated
+1600x1000 PPM source converted to PNG and captured at 2400x1200.
+
+Settings fixture:
+    ui.refresh.interval=1
+    ui.left_width=280
+    ui.tabs=files,pending,submitted,history,workspaces,streams,branches,labels,jobs,groups,streamgraph
+    ui.current_tab=pending
+Port 24663 in this run; the driver sandbox was removed after the frame.
+
+Observed in the frame
+---------------------
+The strip renders eleven tabs in the fixture order with their live labels:
+Files in Folder, Pending Changelists, Submitted Changelists, History,
+Workspaces, Streams, Branch Mappings, Labels, Jobs, Groups and Stream Graph.
+Pending Changelists is selected and underlined. The "+" control sits at the
+left of the strip, the view-mode control at the right, and every tab label and
+close control is inside the 2400 px window. The selected Pending view shows
+its filter rows, its one live default-change row and the Details / Open Files /
+Jobs / Diff Summary details tabs. At the default 1600 px width a first capture
+showed only the first five labels and a clipped sixth, consistent with the
+scrollable strip recorded in 298-307; widening the window revealed all eleven
+without a scroll.
+
+Persistence keys exercised here are `ui.tabs` and `ui.current_tab`; their
+load, validation and name-based reconciliation are covered by the settings
+tests in the 155-158 and 166-169 records. This run loaded a fixture rather than
+clicking close/reopen, so the pointer lifecycle stays covered by 298-307.
+
+Residual: no native Wayland strip and no mouse-wheel scroll gesture were
+exercised. The tab labels are the ForceCraft labels implemented at this head,
+not a claim about another client's exact caption set.
