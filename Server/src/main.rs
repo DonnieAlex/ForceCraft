@@ -48093,6 +48093,32 @@ mod download_resume_tests {
         messages
     }
 
+    /// The 1M metadata tests flip the process-wide store flag. These print
+    /// and sync cases assert the snapshot-path wire format, so hold the shared
+    /// env lock and force snapshot mode for the duration of the helper.
+    struct SnapshotModeGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for SnapshotModeGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+                None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+            }
+        }
+    }
+
+    fn snapshot_mode() -> SnapshotModeGuard {
+        let lock = crate::metadata_read_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var_os("FORCECRAFT_METADATA_STORE");
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "0");
+        SnapshotModeGuard { _lock: lock, previous }
+    }
+
     fn temp_root(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forcecraft-download-{tag}-{}",
@@ -48189,6 +48215,7 @@ mod download_resume_tests {
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let _store = snapshot_mode();
         let root = temp_root("sync");
         let root_s = root.to_string_lossy().into_owned();
         // Store the body as a blob and keep the record lazy, matching the
@@ -48252,6 +48279,7 @@ mod download_resume_tests {
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let _store = snapshot_mode();
         let root = temp_root("print");
         let root_s = root.to_string_lossy().into_owned();
         let mut body_content = content.to_vec();
@@ -48397,6 +48425,7 @@ mod download_resume_tests {
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let _store = snapshot_mode();
         let root = temp_root("sync-rev");
         let root_s = root.to_string_lossy().into_owned();
         let mut revisions = Vec::new();
