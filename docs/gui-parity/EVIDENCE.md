@@ -54,6 +54,13 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > parallel batches, so the index check stays gapped until those lanes land;
 > no earlier number was renumbered.
 >
+> CLI fidelity lane (2026-12-10): records 1407-1416 cover the client batch
+> default, the startup-help flag matrix, focused error-text comparisons, the
+> companion-service banner and language/encoding labels. They are named in
+> `evidence/EV-010/README.md`; the matrix itself lives in
+> [`../cli-flag-matrix.md`](../cli-flag-matrix.md). No earlier record was
+> renumbered, and 1417 onward stays with later batches.
+>
 > At this head the GUI suite passes 431 tests; the full workspace total is
 > 1365 (server 703, client 211, GUI 451);
 > `cargo check -p forcecraft-gui` is clean, and the 42/42 command, 70/70

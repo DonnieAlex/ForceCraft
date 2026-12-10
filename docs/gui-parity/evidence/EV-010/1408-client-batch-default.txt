@@ -1,0 +1,30 @@
+Evidence 1408 — client argument-batch default (issue #597)
+
+Recorded: 2026-12-10
+
+Observed surface
+- The command-line compatibility surface prints a `-b` default of 128. The
+  local client previously shipped a default of 1 and reported that value in
+  `fcc --help`.
+
+Implemented
+- `DEFAULT_BATCH_SIZE` is 128 in Client/src/main.rs. `-x FILE` without `-b`
+  now groups successive trimmed arguments into batches of 128; `-b N` and
+  `--batch-size N` still override the size, and a command without `-x` still
+  runs once.
+- The global help line and docs/client-output.md now say `default 128`. The
+  option order, the per-batch command shape and the `-i`/`-x` refusal are
+  unchanged.
+
+Tests
+- `argument_batches_use_the_observed_default_unless_overridden`: 300 arguments
+  split into 128/128/44 by default and into 75 groups of four with `-b 4`; the
+  first and last arguments keep their positions.
+- `global_help_reports_the_batch_default`: help contains the `-b` option and
+  the 128 default.
+- Existing parse tests still assert an explicit `-b 4` value.
+
+Residual
+- The default was changed rather than documented as a divergence because the
+  observed token and value are unambiguous. Network behavior was not retested
+  live in this batch; the batching helper is covered by focused unit tests.

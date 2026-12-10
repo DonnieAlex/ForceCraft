@@ -1,0 +1,30 @@
+Evidence 1411 — quota error-text comparison (issue #597)
+
+Recorded: 2026-12-10
+
+Observed functional literals
+- Short literals naming `maximum file size` and `quota` were selected from the
+  shipped compatibility surface. Only those tokens were compared; the longer
+  sentences around them are expressive and were not retained.
+
+ForceCraft anchors
+- `quota_violation` in Server/src/main.rs reports the depot path and both byte
+  counts with `maximum file size is N bytes`, and reports per-depot and
+  per-user totals with `the quota is N bytes`.
+- The upload spool reports `upload exceeds the maximum file size of N bytes`
+  before a mutation is published.
+
+Tests
+- `cli_limit_errors_keep_the_shared_functional_tokens` constructs an oversized
+  file, a depot-total overflow and a user-total overflow, then asserts the
+  shared tokens and both byte values are present in each message.
+- It also asserts that no CLI-authored message in the set carries an
+  embedded-library diagnostic (see 1413).
+
+Decision
+- Functional tokens and numeric semantics are matched. The surrounding prose
+  is original ForceCraft text and is deliberately not byte-identical.
+
+Residual
+- No live over-quota submit was repeated in this batch; the comparison uses
+  the existing deterministic quota fixtures.

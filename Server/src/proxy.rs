@@ -1276,10 +1276,8 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
 
     if !config.quiet {
         crate::safe_eprintln!(
-            "forcecraft-proxy: listening on {} -> {} (cache {})",
-            listen.display(),
-            target.display(),
-            cache_root.display()
+            "{}",
+            startup_banner(listen.display(), target.display(), cache_root.display())
         );
     }
     if config.no_compression {
@@ -2422,6 +2420,20 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+/// One-line startup notice. The shipped compatibility surface prints a name
+/// followed by a single `starting` notice; this implementation reports the
+/// bound endpoint, the upstream and the cache root instead, keeping the notice
+/// on one stream and one line.
+fn startup_banner(
+    listen: impl std::fmt::Display,
+    target: impl std::fmt::Display,
+    cache_root: impl std::fmt::Display,
+) -> String {
+    format!(
+        "forcecraft-proxy: listening on {listen} -> {target} (cache {cache_root})"
+    )
+}
+
 fn print_usage() {
     println!(
         "forcecraft-proxy {PROXY_VERSION_DATE}\n\n\
@@ -2476,6 +2488,16 @@ Usage: forcecraft-proxy [options]\n\n\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_banner_names_the_bound_endpoint_and_cache() {
+        let banner = startup_banner("127.0.0.1:1666", "127.0.0.1:1667", "/cache/root");
+        assert_eq!(
+            banner,
+            "forcecraft-proxy: listening on 127.0.0.1:1666 -> 127.0.0.1:1667 (cache /cache/root)"
+        );
+        assert!(!banner.contains('\n'));
+    }
 
     #[test]
     fn parses_sizes() {
