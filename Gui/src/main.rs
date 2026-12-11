@@ -1067,8 +1067,11 @@ const FOLDER_DIFF_MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 /// `user-files` reports no content digest, so cross-root rows are verified with
 /// a bounded `user-print -q <path>#<rev>` probe. Cap the number of pairs and the
 /// per-file payload so a folder run cannot turn into an unbounded transfer.
-const FOLDER_DIFF_MAX_PROBES: usize = 32;
-const FOLDER_DIFF_PROBE_MAX_BYTES: usize = 1024 * 1024;
+/// The pair cap bounds serialized commands at two per pair; the byte cap bounds
+/// the two held payload buffers at twice its value. Numbers are derived from the
+/// in-process budget measurement in `folder_diff_tests`.
+const FOLDER_DIFF_MAX_PROBES: usize = 128;
+const FOLDER_DIFF_PROBE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 // Print/export (P1-11). The export dialog and print preview are ordinary
 // floating windows; their options and geometry live in the additive UI store.
@@ -94781,6 +94784,200 @@ mod folder_diff_tests {
         let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
         assert_eq!(summary.cross_root_pairs, FOLDER_DIFF_MAX_PROBES + 8);
         assert_eq!(summary.revision_only, FOLDER_DIFF_MAX_PROBES + 8);
+        drop(guard);
+    }
+
+    #[test]
+    fn final_probe_caps_are_bounded_and_exceeded_rows_stay_revision_only() {
+        assert_eq!(FOLDER_DIFF_MAX_PROBES, 128);
+        assert_eq!(FOLDER_DIFF_PROBE_MAX_BYTES, 8 * 1024 * 1024);
+
+        let guard = SettingsTestGuard::new("folder-diff-final-probe-caps");
+        let mut app = App::new(egui::Context::default(), None);
+        app.folder_diff.rows = (0..(FOLDER_DIFF_MAX_PROBES + 8))
+            .map(|index| FolderDiffRow {
+                class: FolderDiffClass::Identical,
+                display: format!("f{index:03}.txt"),
+                left: Some(FolderDiffSide {
+                    path: format!("//depot/left/f{index:03}.txt"),
+                    rel: format!("f{index:03}.txt"),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                right: Some(FolderDiffSide {
+                    path: format!("//depot/right/f{index:03}.txt"),
+                    rel: format!("f{index:03}.txt"),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                equality: FolderDiffEquality::Unprobed,
+            })
+            .collect();
+        app.reset_folder_diff_probe();
+        assert_eq!(app.folder_diff.probe.queue.len(), FOLDER_DIFF_MAX_PROBES);
+        let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
+        assert_eq!(summary.cross_root_pairs, FOLDER_DIFF_MAX_PROBES + 8);
+        assert_eq!(summary.revision_only, FOLDER_DIFF_MAX_PROBES + 8);
+        assert!(app
+            .folder_diff
+            .rows
+            .iter()
+            .skip(FOLDER_DIFF_MAX_PROBES)
+            .all(|row| row.equality == FolderDiffEquality::Unprobed
+                && row.classification_label() == "Identical (revision only)"));
+
+        let oversized = vec![0x5Au8; FOLDER_DIFF_PROBE_MAX_BYTES + 1];
+        app.folder_diff.probe.row = Some(0);
+        app.append_folder_diff_probe(&oversized);
+        assert!(app.folder_diff.probe.oversize);
+        assert!(app.folder_diff.probe.buffer.is_empty());
+        assert_eq!(
+            folder_probe_relation(Some(&oversized), Some(&oversized), true),
+            FolderDiffEquality::TooLarge
+        );
+        app.folder_diff.rows[0].equality = FolderDiffEquality::TooLarge;
+        let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
+        let notice = folder_diff_notice(
+            folder_diff_counts_from_rows(&app.folder_diff.rows),
+            false,
+            false,
+            false,
+            summary,
+        )
+        .expect("notice");
+        assert!(notice.contains("8192 KiB probe cap"), "{notice}");
+        assert!(notice.contains("revision identity only"), "{notice}");
+        drop(guard);
+    }
+
+    #[test]
+    fn large_fixture_probes_beyond_the_former_pair_and_byte_caps() {
+        let guard = SettingsTestGuard::new("folder-diff-large-fixture");
+        let mut app = App::new(egui::Context::default(), None);
+        let pairs = 40usize;
+        app.folder_diff.rows = (0..pairs)
+            .map(|index| FolderDiffRow {
+                class: FolderDiffClass::Identical,
+                display: format!("large{index:03}.bin"),
+                left: Some(FolderDiffSide {
+                    path: format!("//depot/left/large{index:03}.bin"),
+                    rel: format!("large{index:03}.bin"),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                right: Some(FolderDiffSide {
+                    path: format!("//depot/right/large{index:03}.bin"),
+                    rel: format!("large{index:03}.bin"),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                equality: FolderDiffEquality::Unprobed,
+            })
+            .collect();
+        app.reset_folder_diff_probe();
+        assert_eq!(app.folder_diff.probe.queue.len(), pairs);
+        assert!(pairs > 32, "the fixture crosses the former 32-pair cap");
+
+        // One MiB plus 64 KiB crosses the former 1 MiB per-side cap but stays
+        // under the final 8 MiB cap; a completed comparison verifies the row.
+        let payload = vec![0x3Cu8; 1024 * 1024 + 64 * 1024];
+        assert!(payload.len() > 1024 * 1024);
+        assert!(payload.len() < FOLDER_DIFF_PROBE_MAX_BYTES);
+        let result = folder_probe_relation(Some(&payload), Some(&payload), false);
+        assert_eq!(result, FolderDiffEquality::BytesEqual);
+        for row in &mut app.folder_diff.rows {
+            apply_folder_probe(row, result);
+        }
+        assert!(app
+            .folder_diff
+            .rows
+            .iter()
+            .all(|row| row.classification_label() == "Identical (content verified)"));
+
+        let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
+        let notice = folder_diff_notice(
+            folder_diff_counts_from_rows(&app.folder_diff.rows),
+            false,
+            false,
+            false,
+            summary,
+        )
+        .expect("notice");
+        assert!(notice.contains("printed payloads match"), "{notice}");
+        assert!(!notice.contains("not probed"), "{notice}");
+        drop(guard);
+    }
+
+    /// In-process budget measurement behind the two probe caps. Multi-megabyte
+    /// fixtures make it unsuitable for the normal suite; run it explicitly when
+    /// the caps are revisited. The byte figure covers the two payload buffers a
+    /// pair holds at once; the row figure covers queueing and notice rebuild.
+    #[test]
+    #[ignore = "budget measurement; run explicitly with --ignored --nocapture"]
+    fn cross_root_probe_budget_measurement() {
+        for mib in [1usize, 4, 8, 16] {
+            let bytes = mib * 1024 * 1024;
+            let left = vec![0xA5u8; bytes];
+            let mut right = vec![0xA5u8; bytes];
+            let started = Instant::now();
+            let equal = folder_probe_relation(Some(&left), Some(&right), false);
+            let equal_ms = started.elapsed().as_secs_f64() * 1000.0;
+            right[bytes - 1] ^= 0x01;
+            let started = Instant::now();
+            let different = folder_probe_relation(Some(&left), Some(&right), false);
+            let different_ms = started.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "payload {mib} MiB/side; held {} MiB; equal {equal:?} {equal_ms:.3} ms; \
+                 different-at-last-byte {different:?} {different_ms:.3} ms",
+                mib * 2
+            );
+        }
+
+        let guard = SettingsTestGuard::new("folder-diff-probe-budget");
+        for pairs in [32usize, 128, 256, 2000] {
+            let mut app = App::new(egui::Context::default(), None);
+            app.folder_diff.rows = (0..pairs)
+                .map(|index| FolderDiffRow {
+                    class: FolderDiffClass::Identical,
+                    display: format!("f{index:04}.txt"),
+                    left: Some(FolderDiffSide {
+                        path: format!("//depot/left/f{index:04}.txt"),
+                        rel: format!("f{index:04}.txt"),
+                        rev: 1,
+                        action: "add".to_string(),
+                    }),
+                    right: Some(FolderDiffSide {
+                        path: format!("//depot/right/f{index:04}.txt"),
+                        rel: format!("f{index:04}.txt"),
+                        rev: 1,
+                        action: "add".to_string(),
+                    }),
+                    equality: FolderDiffEquality::Unprobed,
+                })
+                .collect();
+            app.folder_diff.counts = folder_diff_counts_from_rows(&app.folder_diff.rows);
+            let started = Instant::now();
+            app.reset_folder_diff_probe();
+            let reset_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let started = Instant::now();
+            let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
+            let notice = folder_diff_notice(
+                app.folder_diff.counts,
+                false,
+                false,
+                false,
+                summary,
+            );
+            let rebuild_ms = started.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "rows {pairs}; queued {}; revision-only {}; queue {} ms; summary-notice {} ms; {}",
+                app.folder_diff.probe.queue.len(),
+                pairs - app.folder_diff.probe.queue.len(),
+                format_args!("{reset_ms:.3}"),
+                format_args!("{rebuild_ms:.3}"),
+                notice.unwrap_or_default()
+            );
+        }
         drop(guard);
     }
 }

@@ -1,0 +1,25 @@
+Focused tests (P2-3, issue #610)
+Date: 2026-12-11
+
+Command
+-------
+CARGO_TARGET_DIR=/tmp/opencode/wt610-target cargo test -p forcecraft-gui \
+  folder_diff_tests -- --test-threads=3
+
+Result
+------
+running 19 tests; 18 passed; 0 failed; 1 ignored; 0 measured.
+
+Measurement harness
+-------------------
+CARGO_TARGET_DIR=/tmp/opencode/wt610-target cargo test -p forcecraft-gui \
+  cross_root_probe_budget_measurement -- --ignored --nocapture --test-threads=1
+  -> 1 passed; figures recorded in 1479 and 1480. It stays out of the normal
+     suite because it allocates multi-megabyte fixtures.
+
+Coverage
+--------
+Existing classification, moved-pair identity, listing cap, label filtering,
+both revision refusals, stale clearing, equal/different/unavailable results and
+same-revision text, plus the 40-pair large fixture and the pinned final caps.
+The tests are in-process model tests; no live connection is opened.

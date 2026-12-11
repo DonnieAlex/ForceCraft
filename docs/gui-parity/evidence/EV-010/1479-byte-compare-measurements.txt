@@ -1,0 +1,17 @@
+Byte comparison cost (P2-3, issue #610)
+Date: 2026-12-11
+
+In-process measurement on the local build host, unoptimized debug profile.
+The differing case flips the last byte, so both cases scan the full payload.
+
+| Per side | Held together | Equal result | Different-at-last-byte result |
+|---|---|---|---|
+| 1 MiB | 2 MiB | BytesEqual 0.036 ms | BytesDiffer 0.031 ms |
+| 4 MiB | 8 MiB | BytesEqual 0.208 ms | BytesDiffer 0.114 ms |
+| 8 MiB | 16 MiB | BytesEqual 0.350 ms | BytesDiffer 0.322 ms |
+| 16 MiB | 32 MiB | BytesEqual 0.897 ms | BytesDiffer 1.008 ms |
+
+The 8 MiB row is the adopted cap: 0.350 ms for equal payloads, 0.322 ms for a
+difference discovered at the end, 16 MiB held at once. The 16 MiB row was
+measured but not adopted, because doubling the per-side cap doubles both held
+memory and worst-case transfer. No comparison was shortened or sampled.
