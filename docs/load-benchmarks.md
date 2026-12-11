@@ -45,6 +45,50 @@ scripts/load-server.py --profile full --out /tmp/load-p4
 scripts/load-server.py --profile full --client fcc --out /tmp/load-fcc
 ```
 
+<a id="current-baseline-2026-12-11"></a>
+## Current baseline (2026-12-11, issue #612)
+
+No product source changed in this lane. These rows re-profile the mixed
+300-session shape and the 64-client read profile on the current tree with both
+metadata modes. The host exposed 3 logical CPUs, so absolute latencies are not
+comparable to the 32-CPU tables below; both modes on this host use the same
+clean binaries and flags. Every value is the median of three fresh-root runs,
+all phases had zero errors, and the exact commands and binary identities are in
+EV-010 [`1447`](gui-parity/evidence/EV-010/1447-mixed-profile-method.txt).
+
+| Measurement | Client | default | store+lazy | Evidence |
+|---|---|---:|---:|---|
+| Mixed 300-session p50 | load driver | 15.60 ms | 24.07 ms | [`1451`](gui-parity/evidence/EV-010/1451-mixed-300-medians.txt) |
+| Mixed 300-session p95 | load driver | 49.01 ms | 64.53 ms | [`1451`](gui-parity/evidence/EV-010/1451-mixed-300-medians.txt) |
+| Mixed 300-session p99 | load driver | 66.30 ms | 68.85 ms | [`1451`](gui-parity/evidence/EV-010/1451-mixed-300-medians.txt) |
+| 64-client read p50 | reference CLI | 48.88 ms | 51.39 ms | [`1452`](gui-parity/evidence/EV-010/1452-64-client-medians.txt) |
+| 64-client read p95 | reference CLI | 173.23 ms | 137.77 ms | [`1452`](gui-parity/evidence/EV-010/1452-64-client-medians.txt) |
+| 64-client read p99 | reference CLI | 324.94 ms | 292.83 ms | [`1452`](gui-parity/evidence/EV-010/1452-64-client-medians.txt) |
+| 64-client read throughput | reference CLI | 1,483 reads/s | 1,695 reads/s | [`1452`](gui-parity/evidence/EV-010/1452-64-client-medians.txt) |
+| 64-client submit throughput | reference CLI | 346.97 submits/s | 439.51 submits/s | [`1452`](gui-parity/evidence/EV-010/1452-64-client-medians.txt) |
+| 64-client sync throughput | reference CLI | 597.04 syncs/s | 677.01 syncs/s | [`1452`](gui-parity/evidence/EV-010/1452-64-client-medians.txt) |
+| 64-client server CPU | reference CLI | 1.25 s | 1.24 s | [`1452`](gui-parity/evidence/EV-010/1452-64-client-medians.txt) |
+| 64-client peak RSS | reference CLI | 51.84 MiB | 59.99 MiB | [`1452`](gui-parity/evidence/EV-010/1452-64-client-medians.txt) |
+
+The 64-client rows use the full profile: 64 clients, 8 users, 128 files of
+1,048,576 bytes, 2,000 reads at 128-way concurrency, 64 submits and 128 syncs.
+`default` leaves both metadata flags unset; `store+lazy` sets
+`FORCECRAFT_METADATA_STORE=1` and `FORCECRAFT_METADATA_LAZY_REVISIONS=1`.
+`FORCECRAFT_GROUP_COMMIT_MS` stays at its 2 ms default.
+
+The mixed store+lazy p50 is an accepted residual: 24.07 ms against 15.60 ms on
+default (8.47 ms higher), while the p99 medians differ by 2.55 ms and overlap
+the run-to-run spread. Per-command controls and phase counters show that the
+mixed gap comes from listing read-lock waits overlapping commit acknowledgement
+waits, with cold connection checkout and statement preparation as a secondary
+variance term ([`1448`](gui-parity/evidence/EV-010/1448-mixed-by-command.txt),
+[`1449`](gui-parity/evidence/EV-010/1449-residual-attribution.txt)). Disabling
+the artificial commit window gave no stable improvement
+([`1450`](gui-parity/evidence/EV-010/1450-bounded-fix-evaluation.txt)); every
+other bounded candidate would weaken access checks, materialize a match set,
+exceed a bound or break durability. No parity is claimed. The 2026-12-09/10
+table below remains the earlier baseline on a different host and binaries.
+
 <a id="current-baseline-2026-12-09"></a>
 ## Current baseline (2026-12-09, issue #554)
 

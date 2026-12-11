@@ -1,0 +1,52 @@
+Mixed store+lazy latency profile: method and exact flags (2026-12-11)
+Issue #612. Branch issue/612-mixed-latency. Worktree ../fc-wt-612.
+
+Question
+  Record 1303 left a mixed 300-session store+lazy p50 gap attributed to cold
+  bounded store listings and commit waits that overlap them. This lane
+  re-profiles that shape on a smaller host, tests a bounded change against the
+  measured cause, and publishes medians for the mixed 300-session and 64-client
+  read profiles in both metadata modes.
+
+Host and binaries
+  Linux x86_64, 3 logical CPUs (every command pinned to CPUs 0-2), loopback,
+  tmpfs server root, release build. Base commit
+  789076d8abe1e5859817609f0f6f3b318ff641df. Clean server SHA-256
+  df0289b57abb07842228f787d39eac0c4fb973c697c5ec1ef65c817a7a985255; local
+  counter build SHA-256 31f12b31d2126455da38685b3e0011869edbe8d8cd5664df13142046dd2aab2f;
+  clean-room client SHA-256 bc92233aadb85a8a7eb9b9df15207904dc7564dc8bcdb8c1b8d3e6548f10d9bf;
+  load driver SHA-256 7c6985e5fd4026761d914eacb0d2860efde094a12c3cad73731be9478de78afe;
+  reference CLI client SHA-256 41b2d2f9fa41b2e2775471103270c59d0b098504d52abf3e3e0ce6171ecdc877.
+
+Exact public flags
+  PARITY_TMPDIR=/tmp/opencode SERVER_BIN=<clean server> FCCLOAD=<load driver> \
+    scripts/session-storm.sh --sessions 300 --mixed --timeout 240
+  PARITY_TMPDIR=/tmp/opencode SERVER_BIN=<clean server> FCCLOAD=<load driver> \
+    scripts/session-storm.sh --sessions 300 --command user-files --timeout 240
+  PARITY_TMPDIR=/tmp/opencode SERVER_BIN=<clean server> FCCLOAD=<load driver> FCC=<client> \
+    scripts/lock-contention.sh --sessions 300 --iterations 1 --write-every 1 \
+      --persistent --timeout 240
+  PARITY_TMPDIR=/tmp/opencode SERVER_BIN=<clean server> \
+    scripts/load-server.py --profile full --server <clean server> --out <dir>
+
+  The 64-client profile uses the harness default command-line client (the
+  reference CLI client) with 64 clients, 8 users, 128 seed files of exactly
+  1,048,576 bytes, 2,000 reads at 128-way concurrency, 64 submits and 128
+  syncs. Its read rotation is files, fstat, print -q, changes -m 20 and
+  filelog. A default row leaves both metadata flags unset; a store+lazy row
+  sets FORCECRAFT_METADATA_STORE=1 and FORCECRAFT_METADATA_LAZY_REVISIONS=1.
+  FORCECRAFT_GROUP_COMMIT_MS stays at its 2 ms default except in the candidate
+  test in record 1450. The storm harness disables the per-address admission
+  cap on its disposable server (FORCECRAFT_MAX_CONNECTIONS_PER_IP=0); a stock
+  server keeps 256. Session barriers hold every connection open before the
+  first command.
+
+Measurement convention
+  Every published row is the median of three fresh-root runs with zero
+  errors; percentiles are the harness's nearest-rank values. Runs alternate
+  between the two modes where noted so both see the same host window. The
+  counter build added cumulative atomic wall-time counters behind
+  FORCECRAFT_PROFILE_MIXED and printed them at shutdown. It was never
+  committed: the tree was restored and the clean server rebuilt before every
+  published row. Counter milliseconds are summed over worker threads and
+  describe work, not additive wall time.

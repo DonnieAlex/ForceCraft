@@ -1,0 +1,27 @@
+Issue #612 summary and numbering boundary (2026-12-11)
+
+Delivered
+  - Profiled the mixed 300-session shape by command with exact flags and
+    three-run medians in both metadata modes (1447-1448).
+  - Attributed the remaining p50 to the overlap of read-lock waits in the
+    listing path and commit acknowledgement waits, with cold connection
+    checkout and statement preparation as a secondary variance term (1449).
+  - Tested the only bounded change that could remove the commit wait without
+    touching durability: disabling the artificial group window. Two
+    interleaved sets showed no stable gain, so no default changed (1450).
+  - Re-measured the mixed 300-session and 64-client read profiles in both
+    modes with medians and extended the dated baseline table (1451-1452,
+    1455).
+  - Recorded the unchanged correctness boundary and the checks (1453-1454).
+
+Accepted residual
+  On this 3-logical-CPU host the mixed store+lazy p50 median is 24.07 ms
+  against 15.60 ms on default, while p99 medians are 68.85 ms against 66.30 ms
+  and overlap the run spread. The 64-client read p50 medians are 51.39 ms and
+  48.88 ms with store+lazy read throughput slightly higher. No parity is
+  claimed. The gap is recorded, not closed, because every bounded candidate
+  either weakened access checks, reintroduced a materialized match set,
+  exceeded a bound or broke commit-before-release durability.
+
+  This lane records 1447-1456. The 1427-1446 numbers belong to other lanes
+  and are not renumbered. Later lanes own 1457 and above.

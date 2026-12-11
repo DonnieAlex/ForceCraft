@@ -5,10 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-11): 1446 numbered records, contiguous 1-1446, and every
+Index status (2026-12-11): 1466 numbered records, contiguous 1-1466, and every
 record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
-1417-1426 (#598), 1427-1436 (#606) and 1437-1446 (#607) were added in order.
+1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612) and
+1457-1466 (#608) were added in order.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4065,6 +4066,33 @@ desktop pointer or key-forwarding capture in this lane. The 1427-1436 range is
 owned by parallel batches, so the numbered set is contiguous only after those
 records land. This lane owns 1437-1446; later lanes own 1447 onward.
 
+## Mixed store+lazy latency residual (issue #612, 2026-12-11)
+
+The mixed 300-session shape was profiled again on a three-logical-CPU host.
+Phase counters put the remaining p50 in listing read-lock waits that overlap
+commit acknowledgement waits; cold connection checkout and statement
+preparation add variance but are not the main term. Removing the artificial
+commit window gave no stable gain, so the gap is recorded as an accepted
+residual with medians instead of a parity claim. No product source changed.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1447-mixed-profile-method.txt`](1447-mixed-profile-method.txt) | #612 | Host, binary identities, exact flags, modes and median convention. |
+| [`1448-mixed-by-command.txt`](1448-mixed-by-command.txt) | #612 | Mixed, all-files and all-write medians in both metadata modes. |
+| [`1449-residual-attribution.txt`](1449-residual-attribution.txt) | #612 | Phase counters: read-lock waits, access checks, commit waits and save work. |
+| [`1450-bounded-fix-evaluation.txt`](1450-bounded-fix-evaluation.txt) | #612 | Commit-window experiment and rejected bounded alternatives. |
+| [`1451-mixed-300-medians.txt`](1451-mixed-300-medians.txt) | #612 | Mixed 300-session medians and individual runs on the clean server. |
+| [`1452-64-client-medians.txt`](1452-64-client-medians.txt) | #612 | 64-client read, submit, sync, CPU and RSS medians in both modes. |
+| [`1453-correctness-boundary.txt`](1453-correctness-boundary.txt) | #612 | Unchanged digest, bound, ordering, access and durability paths. |
+| [`1454-checks.txt`](1454-checks.txt) | #612 | Targeted test, check and prose commands with results. |
+| [`1455-baseline-update.txt`](1455-baseline-update.txt) | #612 | Dated benchmark table update and retained earlier baselines. |
+| [`1456-summary.txt`](1456-summary.txt) | #612 | Delivered items, accepted residual and numbering boundary. |
+
+Residual: the mixed store+lazy p50 median is 24.07 ms against 15.60 ms on
+default, with p99 medians 68.85 ms and 66.30 ms inside the run spread. The
+numbers are loopback and tmpfs on three logical CPUs, not a 1M-row or remote
+result. Numbers 1427-1446 belong to parallel lanes and remain in this index;
+no earlier record was renumbered.
 ## Independent Refresh control (issue #608, 2026-12-11)
 
 The active view now has an explicit refresh command in the View menu, the main
@@ -4073,8 +4101,7 @@ rule, refuses to duplicate an in-flight read, keeps selection and filter state
 and reports refusals and failures on the existing status and error surfaces.
 The timed refresh and the all-views shortcut are unchanged. The P1 multi-window
 row records the verified production paths; no desktop gesture or external
-server mutation was driven in this lane. This lane owns 1457-1466; another
-batch owns 1447-1456 and merges first, so no record was renumbered.
+server mutation was driven in this lane. This lane owns 1457-1466.
 
 | Artifact | Task | Observation |
 |---|---|---|

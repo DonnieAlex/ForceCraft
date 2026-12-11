@@ -1,0 +1,38 @@
+Mixed profile by command on the current tree (2026-12-11)
+Issue #612. Method, binaries and flags are in record 1447. Clean server only.
+
+All values are medians of three fresh-root runs, zero errors. The all-write
+shape uses the persistent-session harness; its absolute values are a control,
+not a like-for-like replacement for the one-command-per-connection mixed shape.
+
+  Shape                     Path      p50 ms  p95 ms  p99 ms  max ms
+  mixed 300 (half add)      default     15.60   49.01   66.30   68.49
+  mixed 300 (half add)      store       24.07   64.53   68.85   69.46
+  all-files 300             default      3.24   10.10   12.06   18.69
+  all-files 300             store        1.54   12.40   13.87   14.20
+  all-write 300, persistent default     11.17   16.98   18.66   18.72
+  all-write 300, persistent store       14.27   17.29   17.78   18.73
+
+Individual p50 values (ms):
+  mixed default     9.43, 15.60, 17.89
+  mixed store      21.27, 24.07, 25.17
+  all-files default 1.73, 5.53, 3.24
+  all-files store   1.54, 0.48, 47.41
+  all-write default 11.17, 8.46, 15.55
+  all-write store   4.58, 14.27, 15.99
+
+Finding
+  The store+lazy penalty is specific to the mixed shape. An all-files storm
+  is usually as fast as, or faster than, the default path, although one run
+  reached 47.41 ms p50 when the small read pool was cold. An all-write storm
+  is not consistently slower on the store path either. Only the mixed shape
+  raises p50 on every run (21.27-25.17 ms against 9.43-17.89 ms), so the gap
+  is an interaction between the two halves rather than a single command
+  family. Record 1449 attributes that interaction with per-phase counters.
+
+Limits
+  The storm runs are short (about 0.1-1.2 s including connection setup) and
+  this host has 3 logical CPUs. Absolute values are not comparable to the
+  32-CPU rows in earlier records; the two modes here share the same host and
+  binaries. Peak RSS was 29-37 MiB on default and 44-54 MiB on store+lazy;
+  every run had zero errors.
