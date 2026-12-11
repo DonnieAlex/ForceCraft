@@ -44181,9 +44181,10 @@ impl App {
                     ui.set_clip_rect(rows_rect);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .show(ui, |ui| {
+                        .show_rows(ui, row_height, rows.len(), |ui, visible_rows| {
                             ui.set_width(rows_rect.width());
-                            for (depth, node) in &rows {
+                            for index in visible_rows {
+                                let (depth, node) = &rows[index];
                                 let (row_rect, response) = ui.allocate_exact_size(
                                     Vec2::new(rows_rect.width(), row_height),
                                     Sense::click(),
@@ -84359,6 +84360,333 @@ mod workspace_tree_tests {
             !nav_popup_survives_press(&rects, true, None, false),
             "a press without a position dismisses rather than leaking the menu"
         );
+    }
+}
+
+#[cfg(test)]
+mod deep_tree_latency_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    const DEEP_ROOT: &str = "/tmp/fc-deep-tree-root";
+
+    fn deep_node() -> TreeNode {
+        TreeNode {
+            id: "depot:".to_string(),
+            name: "depot".to_string(),
+            suffix: String::new(),
+            icon: "depot_db",
+            workspace_path: DEEP_ROOT.to_string(),
+            depot_path: "//".to_string(),
+            is_file: false,
+            status: None,
+            stale: false,
+            meta: TreeMeta::default(),
+            children: Vec::new(),
+        }
+    }
+
+    /// A deterministic fixture: three mixed branch levels, a shared deep
+    /// chain and a distinct file at the declared depth. Files share the deep
+    /// folders, so the expanded tree has both depth and wide leaves.
+    fn seeded_paths(count: usize, levels: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| {
+                let mut path = String::from("//depot");
+                for level in 0..levels.saturating_sub(2) {
+                    let branch = if level < 3 {
+                        (index / 4usize.pow(level as u32)) % 4
+                    } else {
+                        0
+                    };
+                    path.push_str(&format!("/b{level:02}-{branch}"));
+                }
+                path.push_str(&format!("/file{index:05}.txt"));
+                path
+            })
+            .collect()
+    }
+
+    fn seeded_file(path: &str) -> FileEntry {
+        FileEntry {
+            depot: path.to_string(),
+            rev: 1,
+            change: 1,
+            action: "add".to_string(),
+            kind: "text".to_string(),
+            locked: false,
+        }
+    }
+
+    /// Disposable loopback fixture source. The seeded list is written over a
+    /// local TCP listener and read back before it reaches the tree builders, so
+    /// the measurement exercises the same handoff shape as a live listing.
+    fn via_loopback(paths: &[String]) -> Vec<FileEntry> {
+        let payload = paths.join("\n");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(address).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.write_all(payload.as_bytes()).unwrap();
+        drop(server);
+        let mut received = String::new();
+        client.read_to_string(&mut received).unwrap();
+        received.lines().map(seeded_file).collect()
+    }
+
+    fn count_nodes(node: &TreeNode) -> usize {
+        1 + node.children.iter().map(count_nodes).sum::<usize>()
+    }
+
+    fn deepest(node: &TreeNode, depth: usize) -> usize {
+        node.children
+            .iter()
+            .map(|child| deepest(child, depth + 1))
+            .fold(depth, |left, right| left.max(right))
+    }
+
+    fn median_ms(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(|left, right| left.partial_cmp(right).unwrap());
+        let middle = samples.len() / 2;
+        if samples.len() % 2 == 1 {
+            samples[middle]
+        } else {
+            (samples[middle - 1] + samples[middle]) / 2.0
+        }
+    }
+
+    fn timed<F: FnMut()>(repetitions: usize, mut work: F) -> f64 {
+        let mut samples = Vec::with_capacity(repetitions);
+        for _ in 0..repetitions {
+            let started = std::time::Instant::now();
+            work();
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        median_ms(samples)
+    }
+
+    #[test]
+    fn deep_tree_latency_at_declared_caps() {
+        let paths = seeded_paths(TREE_MAX_FILES, TREE_MAX_DEPTH);
+        let files = via_loopback(&paths);
+        assert_eq!(files.len(), TREE_MAX_FILES);
+        let mut raw = deep_node();
+        build_live_tree(
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            DEEP_ROOT,
+            &[],
+            &mut raw,
+        );
+        let depth = deepest(&raw, 0);
+        assert_eq!(depth, TREE_MAX_DEPTH, "fixture reaches the declared depth");
+        let nodes = count_nodes(&raw);
+
+        let base_view = tree_view_key_for(
+            "",
+            true,
+            false,
+            false,
+            true,
+            TreeTypeFilter::All,
+            TreeSortMode::NameAsc,
+        );
+        let mut needle_view = base_view.clone();
+        needle_view.filter = "file09999".to_string();
+        let filter_ms = timed(7, || {
+            let _ = build_visible_tree(&raw, &needle_view, DEEP_ROOT);
+        });
+
+        let (visible, shown) = build_visible_tree(&raw, &base_view, DEEP_ROOT);
+        assert_eq!(shown, TREE_MAX_FILES);
+        let mut ids = Vec::new();
+        collect_expand_ids(&visible, &mut ids, usize::MAX);
+        let expanded: BTreeSet<String> = ids.into_iter().collect();
+        let flatten_ms = timed(7, || {
+            let mut rows: Vec<(usize, &TreeNode)> = Vec::new();
+            flatten_tree_ref(&visible, 0, &expanded, &mut rows);
+            assert_eq!(rows.len(), nodes);
+        });
+
+        let mut rows: Vec<(usize, &TreeNode)> = Vec::new();
+        flatten_tree_ref(&visible, 0, &expanded, &mut rows);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let paint = |slice: &[(usize, &TreeNode)]| {
+            for (_, node) in slice {
+                let _ = truncate_text(&ctx, &node.name, 13.0, 120.0);
+                let _ = text_width(&ctx, &node.suffix, 13.0);
+            }
+        };
+        let unbounded_ms = timed(3, || paint(&rows));
+        const VIEWPORT_ROWS: usize = 32;
+        let first = rows.len().saturating_sub(VIEWPORT_ROWS + 1) / 2;
+        let last = (first + VIEWPORT_ROWS).min(rows.len());
+        let bounded_ms = timed(3, || paint(&rows[first..last]));
+
+        let target = files.last().unwrap().depot.clone();
+        let selection_ms = timed(7, || {
+            let mut ancestors = Vec::new();
+            assert!(find_tree_path(&raw, &target, true, &mut ancestors).is_some());
+        });
+        let refresh_ms = timed(3, || {
+            let mut fresh = deep_node();
+            let _ = build_live_tree(
+                &files,
+                &[],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                true,
+                DEEP_ROOT,
+                &[],
+                &mut fresh,
+            );
+            let _ = build_visible_tree(&fresh, &base_view, DEEP_ROOT);
+        });
+
+        eprintln!(
+            "DEEP_TREE_METRICS files={} levels={} nodes={} rows={} viewport={}\nfilter_p50_ms={:.3}\nflatten_p50_ms={:.3}\nunbounded_font_p50_ms={:.3}\nbounded_font_p50_ms={:.3}\nselection_p50_ms={:.3}\nrefresh_p50_ms={:.3}",
+            TREE_MAX_FILES,
+            TREE_MAX_DEPTH,
+            nodes,
+            rows.len(),
+            VIEWPORT_ROWS,
+            filter_ms,
+            flatten_ms,
+            unbounded_ms,
+            bounded_ms,
+            selection_ms,
+            refresh_ms
+        );
+    }
+
+    #[test]
+    fn bounded_rows_keep_selection_reachable() {
+        let paths = seeded_paths(TREE_MAX_FILES, TREE_MAX_DEPTH);
+        let files = via_loopback(&paths);
+        let mut raw = deep_node();
+        build_live_tree(
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            DEEP_ROOT,
+            &[],
+            &mut raw,
+        );
+        let view = tree_view_key_for(
+            "",
+            true,
+            false,
+            false,
+            true,
+            TreeTypeFilter::All,
+            TreeSortMode::NameAsc,
+        );
+        let (visible, _) = build_visible_tree(&raw, &view, DEEP_ROOT);
+        let mut ids = Vec::new();
+        collect_expand_ids(&visible, &mut ids, usize::MAX);
+        let expanded: BTreeSet<String> = ids.into_iter().collect();
+        let mut rows: Vec<(usize, &TreeNode)> = Vec::new();
+        flatten_tree_ref(&visible, 0, &expanded, &mut rows);
+        assert_eq!(rows.len(), count_nodes(&visible));
+
+        let deep_file = files.last().unwrap();
+        let mut ancestors = Vec::new();
+        let found = find_tree_path(&raw, &deep_file.depot, true, &mut ancestors).unwrap().0;
+        let selection = tree_selection(&found);
+        let position = rows
+            .iter()
+            .position(|(_, node)| node.id == selection.id)
+            .expect("selected row stays in the full row set");
+
+        const VIEWPORT_ROWS: usize = 32;
+        let first = position.saturating_sub(VIEWPORT_ROWS / 2);
+        let window = &rows[first..(first + VIEWPORT_ROWS).min(rows.len())];
+        assert!(window.len() <= VIEWPORT_ROWS);
+        assert!(
+            window.iter().any(|(_, node)| node.id == selection.id),
+            "scrolling to the selection keeps it inside the bounded window"
+        );
+    }
+
+    #[test]
+    fn scan_file_cap_stops_at_ten_thousand() {
+        let root = std::env::temp_dir().join(format!("fc-deep-cap-{}-files", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..TREE_MAX_FILES + 50 {
+            std::fs::write(root.join(format!("f{index:05}.txt")), b"x").unwrap();
+        }
+        let mut raw = TreeNode {
+            id: "ws:".to_string(),
+            name: root.to_string_lossy().into_owned(),
+            suffix: String::new(),
+            icon: "workspace_root",
+            workspace_path: root.to_string_lossy().into_owned(),
+            depot_path: "//".to_string(),
+            is_file: false,
+            status: None,
+            stale: false,
+            meta: TreeMeta::default(),
+            children: Vec::new(),
+        };
+        let stats = build_live_tree(
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root.to_str().unwrap(),
+            &[],
+            &mut raw,
+        );
+        assert_eq!(stats.files, TREE_MAX_FILES);
+        assert!(stats.truncated);
+        assert!(!stats.depth_limited);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_depth_cap_stops_at_thirty_two() {
+        let root = std::env::temp_dir().join(format!("fc-deep-cap-{}-depth", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut directory = root.clone();
+        for level in 0..TREE_MAX_DEPTH + 2 {
+            directory.push(format!("L{level:02}"));
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(format!("f{level:02}.txt")), b"x").unwrap();
+        }
+        let mut raw = TreeNode {
+            id: "ws:".to_string(),
+            name: root.to_string_lossy().into_owned(),
+            suffix: String::new(),
+            icon: "workspace_root",
+            workspace_path: root.to_string_lossy().into_owned(),
+            depot_path: "//".to_string(),
+            is_file: false,
+            status: None,
+            stale: false,
+            meta: TreeMeta::default(),
+            children: Vec::new(),
+        };
+        let stats = build_live_tree(
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root.to_str().unwrap(),
+            &[],
+            &mut raw,
+        );
+        assert!(stats.depth_limited);
+        assert_eq!(deepest(&raw, 0), TREE_MAX_DEPTH);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

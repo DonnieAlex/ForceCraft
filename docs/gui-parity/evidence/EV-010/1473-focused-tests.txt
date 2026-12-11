@@ -1,0 +1,17 @@
+Focused tests added (issue #609)
+
+Four tests in the GUI crate's tree module:
+
+1. deep_tree_latency_at_declared_caps — builds the seeded 10,000-file /
+   32-level fixture over the loopback source, asserts depth and file count,
+   and emits the six median figures used in 1468 and 1471.
+2. bounded_rows_keep_selection_reachable — asserts the full flattened row set
+   is complete, the deep selection is present, and a 32-row window around it
+   still contains the selection.
+3. scan_file_cap_stops_at_ten_thousand — 10,050 files on disk; the scan stops
+   at 10,000 with the truncation flag.
+4. scan_depth_cap_stops_at_thirty_two — 34 nested levels; the scan stops at
+   depth 32 with the depth-limit flag.
+
+The tests do not assert wall-clock thresholds. Timing output is informational
+so a loaded machine cannot make the suite flaky.
