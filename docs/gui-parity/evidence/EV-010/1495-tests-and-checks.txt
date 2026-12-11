@@ -1,0 +1,30 @@
+Focused and full checks (2026-12-11)
+
+Focused thumbnail suite
+  CARGO_TARGET_DIR=/tmp/opencode/wt611-target cargo test -p forcecraft-gui \
+    thumbnail_tests -- --test-threads=3
+  18 passed; 0 failed; 0 ignored.
+  New coverage: every supported format decodes in process; broken headers and
+  truncated images refuse explicitly; byte, side and pixel caps refuse before a
+  decode; the encoded output cap and an unsupported extension refuse with their
+  own reasons. Existing PNG, stored-attribute and cache tests remain green.
+
+Full GUI suite
+  CARGO_TARGET_DIR=/tmp/opencode/wt611-target cargo test -p forcecraft-gui \
+    -- --test-threads=3
+  474 passed; 0 failed; 0 ignored.
+
+Targeted compile and prose checks
+  CARGO_TARGET_DIR=/tmp/opencode/wt611-target cargo check -p forcecraft-gui
+    Finished dev profile; no warnings.
+  ./scripts/check-original-prose.sh
+    original-prose: ok
+  git diff --check
+    clean (exit 0, no output)
+  CARGO_NET_OFFLINE=true scripts/audit-third-party.sh
+    third-party-licenses: ok (484 registry packages, 4 review, 0 incompatible)
+
+Evidence index
+  scripts/check-evidence-index.sh reports the reserved gap 1467-1486 on this
+  branch. Those numbers belong to other lanes that merge ahead of this one; the
+  new records are 1487-1496 and no earlier record was renumbered.

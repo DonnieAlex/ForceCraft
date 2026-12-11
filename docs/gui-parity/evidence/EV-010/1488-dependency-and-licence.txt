@@ -1,0 +1,19 @@
+Dependency and licence review (2026-12-11)
+
+The decoder is a crate that the GUI already resolved through its image loader.
+The GUI manifest now names it directly with unrelated default features off and
+with only png, jpeg, gif, bmp and webp selected. The png feature is also
+requested by the windowing layer, so this enables format coverage on an
+existing image stack rather than adding a second one.
+
+The newly resolved transitive crates are color_quant, gif, image-webp,
+quick-error, weezl, zune-core and zune-jpeg. Their declared licences are MIT,
+Apache-2.0 or dual permissive terms; none is copyleft-only. The locked graph
+was checked offline:
+
+  CARGO_NET_OFFLINE=true scripts/audit-third-party.sh
+    third-party-licenses: ok (484 registry packages, 4 review, 0 incompatible)
+
+The four review entries are the pre-existing SVG stack and are unchanged. No
+binary asset, copied help text, translation or expressive UI string was added,
+so no new provenance row is required.

@@ -4115,3 +4115,30 @@ server mutation was driven in this lane. This lane owns 1457-1466.
 | [`1464-guarded-checks.txt`](1464-guarded-checks.txt) | #608 | Full GUI suite, compile check, original-prose check and patch check. |
 | [`1465-status-row.txt`](1465-status-row.txt) | P1-8 | Row update limited to verified paths and the numbering boundary. |
 | [`1466-summary.txt`](1466-summary.txt) | #608 | Delivered behaviour, checks and the honest residual. |
+
+## Non-PNG thumbnails decoded in-process (issue #611, 2026-12-11)
+
+JPEG/JPG, GIF, BMP and WebP thumbnails are now decoded inside the GUI. The
+local read, header parse and source caps are unchanged; the decoded picture is
+shrunk to the largest grid cell, encoded as PNG and validated before it reaches
+the texture cache. No external conversion program is started for a supported
+format, and unsupported or broken files keep their explicit reason icons. This
+lane owns 1487-1496 and did not capture a new live frame.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1487-in-process-decoder-design.txt`](1487-in-process-decoder-design.txt) | #611 | Guard order, bounded inner task, PNG output shape and unchanged cache rules. |
+| [`1488-dependency-and-licence.txt`](1488-dependency-and-licence.txt) | #611 | Existing image crate, selected formats, permissive transitive licences and offline audit. |
+| [`1489-format-jpeg.txt`](1489-format-jpeg.txt) | #611 | JPEG fixture decoded to a 160x80 PNG; broken header and header-only refusals. |
+| [`1490-format-gif.txt`](1490-format-gif.txt) | #611 | GIF fixture decoded to 160x80; side and pixel guards precede pixel work. |
+| [`1491-format-bmp.txt`](1491-format-bmp.txt) | #611 | BMP fixture decoded to 160x80; header-only and output-cap refusals. |
+| [`1492-format-webp.txt`](1492-format-webp.txt) | #611 | Lossless WebP fixture decoded to 160x80; lossy branch not separately claimed. |
+| [`1493-caps-and-refusals.txt`](1493-caps-and-refusals.txt) | #611 | Byte, side, pixel, output and time bounds plus the unsupported-format fallback. |
+| [`1494-broken-inputs.txt`](1494-broken-inputs.txt) | #611 | Text payloads and pixel-less headers for all five formats refuse explicitly. |
+| [`1495-tests-and-checks.txt`](1495-tests-and-checks.txt) | #611 | Focused 18, full GUI 474, compile, prose, patch, licence and index checks. |
+| [`1496-summary.txt`](1496-summary.txt) | #611 | Delivered items, retained boundaries, residual and numbering scope. |
+
+Residual: no new live frame was captured for this change, the WebP fixture is
+lossless, and a decode that misses the ten-second wait cannot be interrupted
+although its allocation is bounded. Numbers 1467-1486 are reserved for lanes
+that merge first and were not renumbered here.

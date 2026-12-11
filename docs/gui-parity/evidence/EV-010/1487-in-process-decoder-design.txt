@@ -1,0 +1,28 @@
+In-process thumbnail decoding design (2026-12-11)
+
+Scope
+  The Files grid now decodes JPEG/JPG, GIF, BMP and WebP locally. The existing
+  thumbnail worker reads the file, parses its header and applies the caps. Pixel
+  work runs in a bounded inner task whose only output is a freshly encoded PNG,
+  the same payload shape the texture cache already receives for PNG rows. This
+  path starts no external program.
+
+Order of guards
+  1. Read at most ui.files.thumbs.max_mb bytes from a regular local file.
+  2. Parse the source header; an unreadable one gets a format-named reason.
+  3. Apply the 8,192-pixel side cap and the 16-megapixel source cap.
+  4. Give the decoder strict width, height and allocation limits.
+  5. Shrink the picture to at most 160 pixels per side and encode PNG.
+  6. Cap the encoded bytes and validate the PNG before it enters the cache.
+
+Time bound
+  The inner task is waited on for at most ten seconds. A task that misses that
+  window cannot be interrupted once started; its allocation is bounded by the
+  decoder limits and its result is discarded. The tile shows an explicit reason
+  and the existing five-second retry window still applies.
+
+Boundaries kept
+  PNG rows and stored hex-PNG preview attributes use their original paths. A
+  non-image or unsupported extension keeps the type icon with its explicit
+  refusal. Cache accounting, eviction order and the visible-frame protection
+  are unchanged.

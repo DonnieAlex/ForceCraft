@@ -1016,15 +1016,15 @@ const IMAGE_DIFF_MAX_ZOOM: f32 = 8.0;
 const IMAGE_DIFF_FORMATS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "bmp", "webp"];
 
 // File-view thumbnails (P2-4). PNG bytes go straight to the installed loader.
-// JPEG/GIF/BMP/WebP use a bounded conversion step that downscales the pixels to
-// the largest thumbnail and then validates the result as PNG. A stored `thumb`
-// revision attribute (the server's real preview slot, a hex-encoded PNG) is
-// preferred when present, which also gives Maya scene files a preview without
-// inventing a sidecar format. Reads, conversion and the validating decode run
-// on a worker thread, and the cache is bounded by entry count, compressed bytes
-// and decoded pixels so scrolling a large folder can never grow memory without
-// limit. `ui.files.thumbs.max_mb` is the per-file read cap (an additive,
-// cache-affecting preference).
+// JPEG/GIF/BMP/WebP are decoded in-process, downscaled to the largest thumbnail
+// and re-encoded as PNG before the texture cache; no external program is
+// involved. A stored `thumb` revision attribute (the server's real preview
+// slot, a hex-encoded PNG) is preferred when present, which also gives Maya
+// scene files a preview without inventing a sidecar format. Reads, decode and
+// the validating decode run on a worker thread, and the cache is bounded by
+// entry count, compressed bytes and decoded pixels so scrolling a large folder
+// can never grow memory without limit. `ui.files.thumbs.max_mb` is the per-file
+// read cap (an additive, cache-affecting preference).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ThumbCaps {
     entries: usize,
@@ -1047,16 +1047,15 @@ const THUMB_STAT_TTL: Duration = Duration::from_secs(2);
 const THUMB_MAX_STAMPS: usize = 2_048;
 const THUMB_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const THUMB_RETRY_AFTER: Duration = Duration::from_secs(5);
-/// Largest side needed by any grid mode. Converted bitmaps are shrunk to this
+/// Largest side needed by any grid mode. Decoded bitmaps are shrunk to this
 /// size before they reach the texture cache.
-const THUMB_CONVERT_SIDE: u32 = 160;
-const THUMB_CONVERT_TIMEOUT: Duration = Duration::from_secs(10);
-const THUMB_CONVERT_MAX_OUTPUT: usize = 8 * 1024 * 1024;
+const THUMB_DECODE_SIDE: u32 = 160;
+const THUMB_DECODE_TIMEOUT: Duration = Duration::from_secs(10);
+const THUMB_DECODE_MAX_OUTPUT: usize = 8 * 1024 * 1024;
 /// Stored `thumb` attributes are hex strings, so the string budget is twice the
 /// decoded PNG budget. A folder's attribute table is also bounded.
 const THUMB_ATTR_MAX_ENTRIES: usize = 1_024;
 const THUMB_ATTR_MAX_BYTES: usize = 32 * 1024 * 1024;
-const THUMB_CONVERTER_ENV: &str = "FORCECRAFT_GUI_THUMB_CONVERTER";
 
 // Folder diff (P2-3). `user-files -m` bounds each side. The capture limit is
 // a second guard for `@label` queries, which the core does not bound with -m.
@@ -10319,10 +10318,6 @@ fn thumb_uri(key: &str) -> String {
     format!("bytes://forcecraft-thumb/{hash:016x}.png")
 }
 
-fn is_convertible_image_ext(ext: &str) -> bool {
-    matches!(ext, "jpg" | "jpeg" | "gif" | "bmp" | "webp")
-}
-
 fn is_maya_scene_ext(ext: &str) -> bool {
     matches!(ext, "ma" | "mb")
 }
@@ -10409,28 +10404,89 @@ fn read_thumbnail_png(path: &str, max_bytes: u64) -> Result<(Vec<u8>, (u32, u32)
     Ok((bytes, dims))
 }
 
-/// Reads one JPEG/GIF/BMP/WebP image and converts it to a bounded PNG through a
-/// local converter. The source header is checked before the converter runs, so
-/// an oversized image never reaches it; the result is checked again because the
-/// converter is an external process.
-fn read_thumbnail_converted(
+/// Reads one supported non-PNG thumbnail and decodes it inside the process.
+/// The source header and the byte/side/pixel caps are checked before any pixel
+/// work, so an oversized image never reaches the decoder. The worker that calls
+/// us is already bounded by `THUMB_MAX_INFLIGHT`; the inner wait adds the same
+/// wall-clock ceiling the old conversion step had. Work that misses the ceiling
+/// cannot be interrupted, but its allocations are bounded by the decoder limits
+/// below and its result is discarded.
+fn read_thumbnail_decoded(
     path: &str,
     ext: &str,
+    format: image::ImageFormat,
     max_bytes: u64,
-    converter: Option<&str>,
 ) -> Result<(Vec<u8>, (u32, u32)), String> {
     let bytes = read_bounded_image_file(path, max_bytes)?;
     let dims = image_dimensions(&bytes, ext).ok_or_else(|| {
         format!("the {} header could not be read", ext.to_ascii_uppercase())
     })?;
     check_thumbnail_source_dims(ext, dims)?;
-    let program = converter.ok_or_else(|| {
-        format!(
-            "{} preview needs a local image converter; install ImageMagick (magick or convert)",
-            ext.to_ascii_uppercase()
-        )
-    })?;
-    convert_thumbnail_file_with(program, path, max_bytes)
+    let label = ext.to_ascii_uppercase();
+    let max_output = (max_bytes as usize).min(THUMB_DECODE_MAX_OUTPUT);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_label = label.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(decode_thumbnail_to_png(
+            &bytes,
+            format,
+            max_output,
+            &worker_label,
+        ));
+    });
+    match rx.recv_timeout(THUMB_DECODE_TIMEOUT) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "{label} decode did not finish in {} s",
+            THUMB_DECODE_TIMEOUT.as_secs()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("{label} decode worker stopped unexpectedly"))
+        }
+    }
+}
+
+/// Decode with decoder-side limits, scale to the largest grid cell and write a
+/// fresh PNG. Only encoded bytes leave this function; the decoded bitmap is
+/// dropped before it can enter the thumbnail cache.
+fn decode_thumbnail_to_png(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    max_output: usize,
+    label: &str,
+) -> Result<(Vec<u8>, (u32, u32)), String> {
+    use image::GenericImageView as _;
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(THUMB_MAX_SIDE);
+    limits.max_image_height = Some(THUMB_MAX_SIDE);
+    // Four bytes per pixel at the source pixel cap.
+    limits.max_alloc = Some(THUMB_MAX_PIXELS.saturating_mul(4));
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    reader.set_format(format);
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|error| format!("{label} decode failed: {error}"))?;
+    let picture = image::DynamicImage::from_decoder(decoder)
+        .map_err(|error| format!("{label} decode failed: {error}"))?;
+    let thumbnail = picture.thumbnail(THUMB_DECODE_SIDE, THUMB_DECODE_SIDE);
+    let dims = thumbnail.dimensions();
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    thumbnail
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .map_err(|error| format!("{label} thumbnail encoding failed: {error}"))?;
+    let png = encoded.into_inner();
+    if png.len() > max_output {
+        return Err(format!(
+            "{label} thumbnail is {:.1} MiB; thumbnails stop at {} MiB",
+            png.len() as f64 / (1024.0 * 1024.0),
+            max_output / (1024 * 1024)
+        ));
+    }
+    egui_extras::image::load_image_bytes(&png)
+        .map_err(|error| format!("{label} thumbnail PNG decode failed: {error}"))?;
+    Ok((png, dims))
 }
 
 fn read_thumbnail_file(
@@ -10438,29 +10494,19 @@ fn read_thumbnail_file(
     ext: &str,
     max_bytes: u64,
 ) -> Result<(Vec<u8>, (u32, u32)), String> {
-    if ext == "png" {
-        return read_thumbnail_png(path, max_bytes);
+    match ext {
+        "png" => read_thumbnail_png(path, max_bytes),
+        "jpg" | "jpeg" => {
+            read_thumbnail_decoded(path, ext, image::ImageFormat::Jpeg, max_bytes)
+        }
+        "gif" => read_thumbnail_decoded(path, ext, image::ImageFormat::Gif, max_bytes),
+        "bmp" => read_thumbnail_decoded(path, ext, image::ImageFormat::Bmp, max_bytes),
+        "webp" => read_thumbnail_decoded(path, ext, image::ImageFormat::WebP, max_bytes),
+        _ => Err(format!(
+            "{} format is not a thumbnail image format",
+            ext.to_ascii_uppercase()
+        )),
     }
-    let converter = thumb_converter_program();
-    read_thumbnail_file_with_converter(path, ext, max_bytes, converter.as_deref())
-}
-
-fn read_thumbnail_file_with_converter(
-    path: &str,
-    ext: &str,
-    max_bytes: u64,
-    converter: Option<&str>,
-) -> Result<(Vec<u8>, (u32, u32)), String> {
-    if ext == "png" {
-        return read_thumbnail_png(path, max_bytes);
-    }
-    if is_convertible_image_ext(ext) {
-        return read_thumbnail_converted(path, ext, max_bytes, converter);
-    }
-    Err(format!(
-        "{} format is not a thumbnail image format",
-        ext.to_ascii_uppercase()
-    ))
 }
 
 /// The real server preview slot: a `thumb` revision attribute whose value is a
@@ -10525,225 +10571,6 @@ fn decode_thumb_hex(value: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
         out.push(((high << 4) | low) as u8);
     }
     Ok(out)
-}
-
-fn command_available(program: &str) -> bool {
-    std::process::Command::new(program)
-        .arg("-version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-fn thumb_converter_program() -> Option<String> {
-    static PROGRAM: OnceLock<Option<String>> = OnceLock::new();
-    PROGRAM
-        .get_or_init(|| {
-            if let Ok(value) = std::env::var(THUMB_CONVERTER_ENV) {
-                let value = value.trim();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-            ["magick", "convert"]
-                .into_iter()
-                .find(|program| command_available(program))
-                .map(str::to_string)
-        })
-        .clone()
-}
-
-/// Create a unique temp file for converter output with O_EXCL. A predictable
-/// name in the shared temp directory would let another process pre-create a
-/// symlink that the converter then writes through.
-fn secure_thumb_output() -> Result<std::path::PathBuf, String> {
-    use std::io::Read;
-
-    let dir = std::env::temp_dir();
-    let mut random = [0u8; 16];
-    let random = std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut random))
-        .ok()
-        .map(|_| u128::from_le_bytes(random))
-        .unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default()
-        });
-    for attempt in 0u32..32 {
-        let path = dir.join(format!(
-            "forcecraft-thumb-{}-{random:032x}-{attempt}.png",
-            std::process::id()
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => return Ok(path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!("cannot create a thumbnail temp file: {error}"));
-            }
-        }
-    }
-    Err("cannot create a unique thumbnail temp file".to_string())
-}
-
-/// Build the converter command line. `--` ends option parsing before the
-/// server-supplied input path, so a path that begins with `-` cannot become a
-/// converter option.
-fn thumb_converter_command(
-    program: &str,
-    path: &std::path::Path,
-    output: &std::path::Path,
-) -> std::process::Command {
-    let mut command = std::process::Command::new(program);
-    command
-        .arg("-limit")
-        .arg("memory")
-        .arg("64MiB")
-        .arg("-limit")
-        .arg("map")
-        .arg("128MiB")
-        .arg("-limit")
-        .arg("area")
-        .arg(THUMB_MAX_PIXELS.to_string())
-        .arg("-limit")
-        .arg("time")
-        .arg(THUMB_CONVERT_TIMEOUT.as_secs().to_string())
-        .arg("-limit")
-        .arg("thread")
-        .arg("1")
-        .arg("--")
-        .arg(path)
-        .arg("-resize")
-        .arg(format!(
-            "{THUMB_CONVERT_SIDE}x{THUMB_CONVERT_SIDE}>"
-        ))
-        .arg("-strip")
-        .arg(output)
-        .env("MAGICK_THREAD_LIMIT", "1")
-        .env("MAGICK_MEMORY_LIMIT", "64MiB")
-        .env("MAGICK_MAP_LIMIT", "128MiB")
-        .env("MAGICK_AREA_LIMIT", THUMB_MAX_PIXELS.to_string())
-        .env(
-            "MAGICK_TIME_LIMIT",
-            THUMB_CONVERT_TIMEOUT.as_secs().to_string(),
-        )
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-    command
-}
-
-/// Convert one image to a PNG no larger than the largest thumbnail grid cell.
-/// The converter runs without a shell, with its own memory/time/thread limits,
-/// a wall-clock timeout and a bounded output read.
-fn convert_thumbnail_file_with(
-    program: &str,
-    path: &str,
-    max_bytes: u64,
-) -> Result<(Vec<u8>, (u32, u32)), String> {
-    use std::io::Read;
-
-    let output = secure_thumb_output()?;
-    let max_output = (max_bytes as usize).min(THUMB_CONVERT_MAX_OUTPUT);
-    let mut command = thumb_converter_command(
-        program,
-        std::path::Path::new(path),
-        std::path::Path::new(&output),
-    );
-    let mut child = command.spawn().map_err(|error| {
-        let _ = std::fs::remove_file(&output);
-        format!("cannot start the image converter: {error}")
-    })?;
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() > THUMB_CONVERT_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_file(&output);
-                    return Err("the image converter did not finish in time".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(&output);
-                return Err(format!("cannot wait for the image converter: {error}"));
-            }
-        }
-    };
-    let stderr = child
-        .stderr
-        .take()
-        .map(|pipe| {
-            let mut buf = Vec::new();
-            let _ = pipe.take(4_096).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-        .unwrap_or_default();
-    if !status.success() {
-        let _ = std::fs::remove_file(&output);
-        let detail = stderr.lines().next().unwrap_or("").trim();
-        return Err(if detail.is_empty() {
-            format!("the image converter failed ({status})")
-        } else {
-            format!("the image converter failed: {detail}")
-        });
-    }
-    let metadata = std::fs::metadata(&output).map_err(|_| {
-        let _ = std::fs::remove_file(&output);
-        "the image converter produced no thumbnail".to_string()
-    })?;
-    if metadata.len() > max_output as u64 {
-        let _ = std::fs::remove_file(&output);
-        return Err(format!(
-            "the converted thumbnail is {:.1} MiB; thumbnails stop at {} MiB",
-            metadata.len() as f64 / (1024.0 * 1024.0),
-            max_output / (1024 * 1024)
-        ));
-    }
-    let file = std::fs::File::open(&output)
-        .map_err(|error| format!("cannot read the converted thumbnail: {error}"))?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(max_output as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read the converted thumbnail: {error}"))?;
-    let _ = std::fs::remove_file(&output);
-    if bytes.len() > max_output {
-        return Err("the converted thumbnail grew while it was read; skipped".to_string());
-    }
-    let dims = image_dimensions(&bytes, "png")
-        .ok_or_else(|| "the image converter produced a non-PNG thumbnail".to_string())?;
-    if dims.0 == 0 || dims.1 == 0 {
-        return Err("the image converter produced an empty thumbnail".to_string());
-    }
-    if dims.0 > THUMB_MAX_SIDE || dims.1 > THUMB_MAX_SIDE {
-        return Err(format!(
-            "converted thumbnail is {}×{}; thumbnails stop at {} px per side",
-            dims.0, dims.1, THUMB_MAX_SIDE
-        ));
-    }
-    if u64::from(dims.0) * u64::from(dims.1) > THUMB_MAX_PIXELS {
-        return Err(format!(
-            "converted thumbnail is {}×{}; thumbnails decode at most {} megapixels",
-            dims.0,
-            dims.1,
-            THUMB_MAX_PIXELS / 1_000_000
-        ));
-    }
-    egui_extras::image::load_image_bytes(&bytes)
-        .map_err(|error| format!("converted PNG decode failed: {error}"))?;
-    Ok((bytes, dims))
 }
 
 /// Per-file counts for the Diff Summary tab. The model is filled either from a
@@ -87503,10 +87330,10 @@ mod syntax_tests {
 #[cfg(test)]
 mod thumbnail_tests {
     use super::{
-        read_thumbnail_attribute, read_thumbnail_file_with_converter, read_thumbnail_png,
-        thumb_cache_lookup, thumb_cache_totals, thumb_eviction_order, ThumbCaps, ThumbEntry,
-        ThumbLookup, ThumbState, THUMB_CAPS, THUMB_MAX_PIXELS, THUMB_MAX_SIDE,
-        THUMB_RETRY_AFTER,
+        decode_thumbnail_to_png, read_thumbnail_attribute, read_thumbnail_file,
+        read_thumbnail_png, thumb_cache_lookup, thumb_cache_totals, thumb_eviction_order,
+        ThumbCaps, ThumbEntry, ThumbLookup, ThumbState, THUMB_CAPS, THUMB_DECODE_MAX_OUTPUT,
+        THUMB_MAX_PIXELS, THUMB_MAX_SIDE, THUMB_RETRY_AFTER,
     };
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -87555,8 +87382,8 @@ mod thumbnail_tests {
         out
     }
 
-    /// A minimal GIF header carries only dimensions; the converter stub
-    /// ignores the rest, which is enough to exercise the source bound.
+    /// A minimal GIF header carries only dimensions; the cap checks run before
+    /// any pixel work, so the rest of the image is deliberately missing.
     fn gif_header(width: u16, height: u16) -> Vec<u8> {
         let mut bytes = Vec::from(&b"GIF89a"[..]);
         bytes.extend_from_slice(&width.to_le_bytes());
@@ -87565,24 +87392,62 @@ mod thumbnail_tests {
         bytes
     }
 
-    #[cfg(unix)]
-    fn converter_script(tag: &str, png: &str, fail: bool) -> TestFile {
-        use std::os::unix::fs::PermissionsExt;
-
-        let script = if fail {
-            "#!/bin/sh\nexit 3\n".to_string()
-        } else {
-            format!(
-                "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\ncat '{png}' > \"$out\"\n"
-            )
+    /// Build a small real image in one of the supported non-PNG formats. The
+    /// encoder lives in the same crate as the decoder, so no binary fixture or
+    /// external program is needed for these tests.
+    fn encoded_image(ext: &str, width: u32, height: u32) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, 96, 255]);
+            }
+        }
+        let picture = image::DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(width, height, pixels).expect("fixture pixel buffer"),
+        );
+        let format = match ext {
+            "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+            "gif" => image::ImageFormat::Gif,
+            "bmp" => image::ImageFormat::Bmp,
+            "webp" => image::ImageFormat::WebP,
+            other => panic!("unexpected fixture format {other}"),
         };
-        let file = TestFile::new_ext(tag, "sh", script.as_bytes());
-        let mut permissions = std::fs::metadata(file.path())
-            .expect("stub metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(file.path(), permissions).expect("stub executable");
-        file
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut bytes, format).expect("encode fixture");
+        bytes.into_inner()
+    }
+
+    /// A header that passes `image_dimensions` but carries no pixel data. Every
+    /// supported format must refuse one of these with a decode reason, not a
+    /// blank or partially decoded tile.
+    fn header_only_image(ext: &str) -> Vec<u8> {
+        match ext {
+            "jpg" | "jpeg" => vec![
+                0xff, 0xd8, // start of image
+                0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x02, 0x01, 0x01, 0x11, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+            "gif" => gif_header(2, 2),
+            "bmp" => {
+                let mut bytes = vec![0u8; 26];
+                bytes[0] = b'B';
+                bytes[1] = b'M';
+                bytes[18..22].copy_from_slice(&2i32.to_le_bytes());
+                bytes[22..26].copy_from_slice(&2i32.to_le_bytes());
+                bytes
+            }
+            "webp" => {
+                let mut bytes = vec![0u8; 30];
+                bytes[0..4].copy_from_slice(b"RIFF");
+                bytes[8..12].copy_from_slice(b"WEBP");
+                bytes[12..16].copy_from_slice(b"VP8L");
+                // Two by two pixels, encoded as the VP8L dimension bit field.
+                let bits = 1u32 | (1u32 << 14);
+                bytes[21..25].copy_from_slice(&bits.to_le_bytes());
+                bytes
+            }
+            other => panic!("unexpected fixture format {other}"),
+        }
     }
 
     impl Drop for TestFile {
@@ -87718,66 +87583,44 @@ mod thumbnail_tests {
         assert!(!super::is_maya_scene_ext("maya"));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_non_png_image_converts_through_the_bounded_path() {
-        let png = TestFile::new("stub-output", ONE_PIXEL_PNG);
-        let converter = converter_script("ok-converter", png.path(), false);
-        let gif = TestFile::new_ext("anim", "gif", &gif_header(2, 2));
-        let (bytes, dims) =
-            read_thumbnail_file_with_converter(gif.path(), "gif", 8 * 1024 * 1024, Some(converter.path()))
-                .expect("a GIF header reaches the converter");
-        assert_eq!(dims, (1, 1));
-        assert_eq!(bytes, ONE_PIXEL_PNG);
+    fn every_supported_format_decodes_in_process() {
+        for ext in ["jpg", "jpeg", "gif", "bmp", "webp"] {
+            let file = TestFile::new_ext("decode", ext, &encoded_image(ext, 200, 100));
+            let (bytes, dims) = read_thumbnail_file(file.path(), ext, 8 * 1024 * 1024)
+                .unwrap_or_else(|error| panic!("{ext} should decode in process: {error}"));
+            assert_eq!(dims, (160, 80), "{ext} fits the largest grid cell");
+            assert_eq!(
+                super::image_dimensions(&bytes, "png"),
+                Some((160, 80)),
+                "{ext} output is a PNG for the texture cache"
+            );
+        }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn broken_non_png_and_converter_failures_refuse_explicitly() {
-        let png = TestFile::new("unused-output", ONE_PIXEL_PNG);
-        let converter = converter_script("ok-converter-2", png.path(), false);
-        let broken = TestFile::new_ext("broken", "gif", b"not a gif at all");
-        assert_eq!(
-            read_thumbnail_file_with_converter(
-                broken.path(),
-                "gif",
-                8 * 1024 * 1024,
-                Some(converter.path())
-            )
-            .expect_err("a broken GIF header is refused"),
-            "the GIF header could not be read"
-        );
+    fn broken_headers_and_truncated_images_refuse_explicitly() {
+        for ext in ["jpg", "jpeg", "gif", "bmp", "webp"] {
+            let broken = TestFile::new_ext("broken", ext, b"not an image at all");
+            assert_eq!(
+                read_thumbnail_file(broken.path(), ext, 8 * 1024 * 1024)
+                    .expect_err("a broken header is refused"),
+                format!("the {} header could not be read", ext.to_ascii_uppercase())
+            );
 
-        let gif = TestFile::new_ext("anim-fail", "gif", &gif_header(2, 2));
-        let failing = converter_script("failing-converter", png.path(), true);
-        let reason = read_thumbnail_file_with_converter(
-            gif.path(),
-            "gif",
-            8 * 1024 * 1024,
-            Some(failing.path()),
-        )
-        .expect_err("a failing converter is a visible failure");
-        assert!(
-            reason.starts_with("the image converter failed"),
-            "{reason}"
-        );
+            let truncated = TestFile::new_ext("truncated", ext, &header_only_image(ext));
+            let reason = read_thumbnail_file(truncated.path(), ext, 8 * 1024 * 1024)
+                .expect_err("a header without pixels is refused");
+            assert!(reason.contains("decode failed"), "{ext}: {reason}");
+        }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn non_png_caps_refuse_before_the_converter_runs() {
-        let png = TestFile::new("cap-output", ONE_PIXEL_PNG);
-        let converter = converter_script("cap-converter", png.path(), true);
-
+    fn non_png_caps_refuse_before_a_decode() {
         let wide = TestFile::new_ext("wide-gif", "gif", &gif_header((THUMB_MAX_SIDE + 1) as u16, 1));
         assert_eq!(
-            read_thumbnail_file_with_converter(
-                wide.path(),
-                "gif",
-                8 * 1024 * 1024,
-                Some(converter.path())
-            )
-            .expect_err("a wide source is refused"),
+            read_thumbnail_file(wide.path(), "gif", 8 * 1024 * 1024)
+                .expect_err("a wide source is refused"),
             format!(
                 "image is {}×1; thumbnails stop at {} px per side",
                 THUMB_MAX_SIDE + 1,
@@ -87787,19 +87630,44 @@ mod thumbnail_tests {
 
         let side = (THUMB_MAX_PIXELS as f64).sqrt().ceil() as u16 + 1;
         let mega = TestFile::new_ext("mega-gif", "gif", &gif_header(side, side));
-        let reason = read_thumbnail_file_with_converter(
-            mega.path(),
-            "gif",
-            8 * 1024 * 1024,
-            Some(converter.path()),
-        )
-        .expect_err("an over-pixel source is refused before conversion");
+        let reason = read_thumbnail_file(mega.path(), "gif", 8 * 1024 * 1024)
+            .expect_err("an over-pixel source is refused before decoding");
         assert!(
             reason.starts_with(&format!(
                 "image is {}×{}; thumbnails decode at most ",
                 side, side
             )),
             "{reason}"
+        );
+
+        let big = TestFile::new_ext("big-gif", "gif", &vec![0u8; 1024 * 1024 + 1]);
+        assert_eq!(
+            read_thumbnail_file(big.path(), "gif", 1024 * 1024)
+                .expect_err("the per-file byte cap still applies"),
+            "image is 1.0 MiB; thumbnails stop at 1 MiB"
+        );
+    }
+
+    #[test]
+    fn output_cap_and_unsupported_extensions_refuse_explicitly() {
+        let bmp = TestFile::new_ext("cap-bmp", "bmp", &encoded_image("bmp", 4, 4));
+        let source = std::fs::read(bmp.path()).expect("BMP fixture");
+        let reason = decode_thumbnail_to_png(
+            &source,
+            image::ImageFormat::Bmp,
+            1,
+            "BMP",
+        )
+        .expect_err("a one-byte output budget cannot hold a PNG");
+        assert!(reason.starts_with("BMP thumbnail is"), "{reason}");
+        assert!(reason.contains("thumbnails stop at"), "{reason}");
+        assert!(THUMB_DECODE_MAX_OUTPUT >= 8 * 1024 * 1024);
+
+        let text = TestFile::new_ext("unsupported", "txt", b"plain text");
+        assert_eq!(
+            read_thumbnail_file(text.path(), "txt", 8 * 1024 * 1024)
+                .expect_err("unsupported images keep an explicit reason"),
+            "TXT format is not a thumbnail image format"
         );
     }
 
@@ -91263,37 +91131,6 @@ mod workspace_path_security_tests {
             .is_none());
     }
 
-    #[test]
-    fn converter_options_end_before_the_input_path() {
-        let command = thumb_converter_command(
-            "magick",
-            std::path::Path::new("-looks-like-an-option.png"),
-            std::path::Path::new("/tmp/thumb-output.png"),
-        );
-        let args: Vec<String> = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        let marker = args
-            .iter()
-            .position(|arg| arg == "--")
-            .expect("converter command needs an option terminator");
-        assert_eq!(
-            args.get(marker + 1).map(String::as_str),
-            Some("-looks-like-an-option.png")
-        );
-    }
-
-    #[test]
-    fn converter_output_is_created_exclusively() {
-        let first = secure_thumb_output().expect("first temp output");
-        let second = secure_thumb_output().expect("second temp output");
-        assert_ne!(first, second);
-        assert!(first.is_file());
-        assert!(second.is_file());
-        let _ = std::fs::remove_file(&first);
-        let _ = std::fs::remove_file(&second);
-    }
 }
 
 #[cfg(test)]

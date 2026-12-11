@@ -1,0 +1,16 @@
+Broken input handling (2026-12-11)
+
+A text payload was written under each of the five supported non-PNG extension
+labels. Every one was refused before decoding with "the <format> header could
+not be read", using the upper-case extension in the message.
+
+A second fixture for each format carried a valid signature and enough header
+fields to pass the dimension check, but no complete pixel payload. Each was
+refused with a reason containing "decode failed"; none produced a blank tile,
+an unbounded allocation or a panic. The stored-attribute refusal messages for
+non-hex, odd-length and non-PNG values were left unchanged and are still
+asserted in the focused suite.
+
+These cases exercise the failure path that the grid paints as a type icon with
+an explicit reason. The retry window is unchanged, so a broken file is not
+retried on every frame.

@@ -1,0 +1,15 @@
+GIF thumbnails decoded in process (2026-12-11)
+
+A generated 200x100 GIF fixture was read through the local thumbnail entry
+point. The decode produced PNG bytes recorded as 160x80, matching the largest
+grid cell bound. The logical screen description is read first for the cap
+check, so an oversized image is refused before pixel work starts.
+
+A payload that begins with a GIF signature and dimensions but carries no image
+data returned a reason containing "decode failed", and a text payload returned
+"the GIF header could not be read". A header-only 8,193x1 GIF and a header
+above the source pixel cap returned the shared side and pixel messages, which
+shows that those checks still precede the decoder.
+
+Residual: only the first frame is relevant to a thumbnail; multi-frame timing
+is not part of the grid.
