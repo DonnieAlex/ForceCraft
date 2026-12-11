@@ -4115,3 +4115,30 @@ server mutation was driven in this lane. This lane owns 1457-1466.
 | [`1464-guarded-checks.txt`](1464-guarded-checks.txt) | #608 | Full GUI suite, compile check, original-prose check and patch check. |
 | [`1465-status-row.txt`](1465-status-row.txt) | P1-8 | Row update limited to verified paths and the numbering boundary. |
 | [`1466-summary.txt`](1466-summary.txt) | #608 | Delivered behaviour, checks and the honest residual. |
+
+## Deep-tree responsiveness (issue #609, 2026-12-11)
+
+A seeded 10,000-file / 32-level tree served from a disposable loopback listener
+was used to time the four tree operations through the production functions. The
+verified bottleneck was the per-frame row loop, which laid out and text-measured
+every flattened row; it is now bounded to the scroll viewport. Filter, selection,
+expansion and refresh medians are recorded as an accepted budget rather than a
+parity claim. This lane owns 1467-1476; later lanes own 1477 onward.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1467-deep-tree-method.txt`](1467-deep-tree-method.txt) | #609 | Host, build profile, seeded 10,000-file / 32-level fixture, loopback source, operations and median convention. |
+| [`1468-baseline-medians.txt`](1468-baseline-medians.txt) | #609 | Warm and cold before medians; 11,814 rows laid out and measured per frame. |
+| [`1469-bottleneck-attribution.txt`](1469-bottleneck-attribution.txt) | #609 | Per-frame row work identified as the bottleneck; other four operations attributed. |
+| [`1470-bounded-fix.txt`](1470-bounded-fix.txt) | #609 | Fixed-row viewport change, unchanged row set and stable identities. |
+| [`1471-after-medians.txt`](1471-after-medians.txt) | #609 | Warm after medians; per-frame row text work 0.036 ms against 15.7 ms. |
+| [`1472-correctness-boundary.txt`](1472-correctness-boundary.txt) | #609 | Cap enforcement, filter/toggle/expansion/selection preservation, no server change. |
+| [`1473-focused-tests.txt`](1473-focused-tests.txt) | #609 | Four added tests for caps, reachable selection and the measured operations. |
+| [`1474-guarded-checks.txt`](1474-guarded-checks.txt) | #609 | Full GUI suite, compile check, prose check, patch check and evidence index. |
+| [`1475-status-row.txt`](1475-status-row.txt) | P1-16 | Row update limited to verified behaviour and the accepted budget. |
+| [`1476-summary.txt`](1476-summary.txt) | #609 | Delivered change, numbers, residual and numbering boundary. |
+
+Residual: the filter and refresh medians are accepted budgets, not a parity
+match, and no desktop pointer gesture was driven in this lane. The numbers are
+debug-profile medians on a three-logical-CPU host. Earlier records were not
+renumbered; 1477 and above remain for later lanes.
