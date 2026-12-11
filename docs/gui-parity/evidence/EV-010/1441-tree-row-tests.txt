@@ -1,0 +1,16 @@
+EV-010 1441 — tree-shaped table rows (issue #607, 2026-12-11)
+
+ctrl_shift_arrow_adds_across_tree_rows
+  The Pending view is populated with two numbered changelists and two open
+  files in the first one. Both lists are expanded, so the row model contains
+  change headers, indented file rows and the shelf placeholder rows. The rows
+  are taken from the view's own row model; no row is written by the test.
+
+  A file row and the second change header are selected. One
+  Ctrl+Shift+ArrowUp step from the header reaches the row above it and adds
+  that row, leaving all three rows selected. The lead row's changelist drives
+  the detail selection, and the bulk action path resolves to the one loaded
+  file path represented by the selection.
+
+This confirms that the same modifier semantics apply to flat tables and to
+tree-shaped tables without a second handler or a separate selection store.
