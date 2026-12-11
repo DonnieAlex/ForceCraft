@@ -1,0 +1,14 @@
+P1-16 status row update (issue #609)
+
+Changed only the deep-tree residual item and the row's verification note.
+
+- Marked the bounded visible-row behaviour verified at the declared caps with
+  the measured per-frame numbers.
+- Recorded filter, selection, expansion and refresh medians as an accepted
+  latency budget, not a parity claim.
+- Kept the residual that no desktop pointer gesture was driven and that the
+  filter and refresh figures are accepted rather than matched to another
+  client.
+
+Evidence cited: EV-010 1467-1476. No earlier row or numbered record was
+rewritten.

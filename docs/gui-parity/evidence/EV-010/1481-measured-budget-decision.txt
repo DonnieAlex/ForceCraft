@@ -1,0 +1,23 @@
+Final caps from the measured budget (P2-3, issue #610)
+Date: 2026-12-11
+
+Budget applied
+--------------
+- At most 16 MiB held at once: 8 MiB per side for the two active buffers.
+  Measured comparison at the cap was 0.350 ms equal and 0.322 ms different.
+- At most 0.5 ms of comparison work per pair at the cap: measured 0.350 ms.
+- At most 256 serialized commands per folder run: 128 pairs x 2 sides.
+- At most 2 GiB worst-case transfer per run: 128 x 2 x 8 MiB.
+- Below 0.1 ms model work for a full 2,000-row listing: measured 0.037 ms for
+  queueing and 0.028 ms for summary plus notice.
+
+Why not higher
+--------------
+A 16 MiB per-side cap measured 0.897 ms equal and 1.008 ms different with 32 MiB
+held, and at 128 pairs would double worst-case transfer to 4 GiB. The byte cap
+is therefore set at 8 MiB. The pair cap is deliberately finite: it bounds the
+serialized command count and keeps the notice's explicit revision-identity
+state meaningful for a larger folder.
+
+Exact byte comparison is retained. No digest, no sampling, no truncation-based
+match and no fabricated content equality were introduced.

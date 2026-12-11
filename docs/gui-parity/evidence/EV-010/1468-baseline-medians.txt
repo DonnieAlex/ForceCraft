@@ -1,0 +1,21 @@
+Before numbers — unbounded tree draw loop (issue #609)
+
+Draw-loop shape at this point: every flattened row is allocated and
+text-measured each frame. The scroll container clips the paint but does not
+skip the layout or text work.
+
+Warm repeated runs, same binary and host as 1467, medians in milliseconds:
+
+run   filter    flatten   all-row text   viewport text   selection   refresh
+1     24.872    0.517     15.934         0.033           0.372       117.446
+2     24.749    0.533     15.707         0.032           0.384       112.602
+3     25.030    0.526     15.732         0.033           0.387       112.409
+median-of-runs 24.872 0.526 15.732 0.033 0.384 112.602
+
+Two cold-start runs taken just after a rebuild were higher: filter 39.594 and
+35.893 ms, refresh 202.841 and 194.965 ms, all-row text 28.826 and 28.827 ms.
+They are kept as the warm-up spread, not as the steady-state median.
+
+Rows allocated and text-measured in the draw loop before the change: 11,814 of
+11,814 flattened rows. The viewport column is the bounded shape modelled in
+the harness; it was not yet what the draw path did.

@@ -1,0 +1,28 @@
+Protocol and residual limits (P2-3, issue #610)
+Date: 2026-12-11
+
+Protocol
+--------
+`user-print -q` prints text through the server's UTF-8 text form, so text
+revisions are compared in that printed form rather than raw storage bytes.
+Binary revisions use the raw payload. The folder listing reply carries no
+content digest, and none was invented here.
+
+Failure states
+--------------
+A missing or failed side is Unavailable, never equality. An oversized side is
+TooLarge, never equality. Rows past the pair cap stay Unprobed and are described
+as revision identity only. Only a completed comparison can label a row content
+verified or move it to Changed.
+
+Unchanged behaviour
+-------------------
+The 2,000-entry listing cap, label filtering, the folder `#revision` refusal,
+stale-result clearing, filters and selection all stay as recorded in 949-958.
+
+Residual
+--------
+A full queue can issue 256 serialized commands and transfer up to 2 GiB; a run
+of maximum-size pairs is slow by design, and the progress count is shown while
+it runs. A folder with more cross-root pairs than the cap still leaves revision-
+identity-only rows. No live progress frame was captured in this lane.

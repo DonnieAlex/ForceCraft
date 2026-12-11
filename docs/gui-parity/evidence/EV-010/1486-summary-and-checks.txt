@@ -1,0 +1,32 @@
+Summary and checks (P2-3, issue #610)
+Date: 2026-12-11
+Branch: issue/610-crossroot; base origin/master 7053c07.
+
+Delivered
+---------
+- Cross-root proof caps raised from 32 pairs and 1 MiB per side to 128 pairs
+  and 8 MiB per side, derived from an in-process budget measurement.
+- Exact payload comparison, every result label and the explicit revision-identity
+  notice for unqueued, unavailable and oversized rows are preserved.
+- A 40-pair, 1 MiB+64 KiB fixture and a pinned final-boundary test cover the
+  larger range without weakening the failure paths.
+
+Checks
+------
+- CARGO_TARGET_DIR=/tmp/opencode/wt610-target cargo test -p forcecraft-gui
+  -- --test-threads=3 -> 477 passed; 0 failed; 1 ignored; 0 filtered out.
+- CARGO_TARGET_DIR=/tmp/opencode/wt610-target cargo check -p forcecraft-gui
+  -> finished dev profile; no warnings.
+- ./scripts/check-original-prose.sh -> original-prose: ok
+- git diff --check -> clean
+
+Numbering
+---------
+Records 1477-1486 follow 1466. The 1467-1476 range belongs to another lane and
+1487 onward is reserved, so no record was renumbered. A contiguous evidence
+index check waits for those ranges to land.
+
+Residual
+--------
+See 1484: worst-case transfer, remaining unprobed rows, printed-text protocol
+limit and the absent live progress frame.

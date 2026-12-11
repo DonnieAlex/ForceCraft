@@ -1,0 +1,26 @@
+Final boundary and preserved labels (P2-3, issue #610)
+Date: 2026-12-11
+Test: `final_probe_caps_are_bounded_and_exceeded_rows_stay_revision_only`
+
+Pinned constants
+----------------
+FOLDER_DIFF_MAX_PROBES = 128; FOLDER_DIFF_PROBE_MAX_BYTES = 8,388,608.
+
+Pair boundary
+-------------
+With 136 cross-root identical rows, the first 128 are queued and the remaining
+8 stay Unprobed with "Identical (revision only)". Until results arrive the
+summary counts all 136 as cross-root pairs and revision-only; queue membership
+is not a result and is never presented as one.
+
+Byte boundary
+-------------
+Appending one chunk of 8 MiB + 1 byte sets the oversize flag and discards the
+partial buffer. A comparison flagged too large returns TooLarge even when both
+sides are present. The notice then contains "8192 KiB probe cap" and "revision
+identity only".
+
+Unchanged labels
+----------------
+"Identical (content verified)", "Identical (same revision)", "Identical
+(revision only)" and "Changed (bytes differ)" keep their exact text.

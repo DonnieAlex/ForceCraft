@@ -1,0 +1,23 @@
+Before and after bounds (P2-3, issue #610)
+Date: 2026-12-11
+
+| Quantity | Before | After |
+|---|---|---|
+| Same-revision pair cap | 32 | 128 |
+| Per-side byte cap | 1,048,576 (1 MiB) | 8,388,608 (8 MiB) |
+| Cap text in the notice | "1024 KiB probe cap" | "8192 KiB probe cap" |
+| Simultaneously held payload buffers | 2 MiB | 16 MiB |
+| Serialized commands for a full queue | 64 | 256 |
+| Worst-case transfer for a full queue | 64 MiB | 2 GiB |
+| Folder listing cap | 2,000 | 2,000 |
+
+Unchanged
+---------
+"Identical (content verified)" for a completed equal comparison, "Changed
+(bytes differ)" for a completed difference, "Identical (same revision)" for
+same-path identity, and "Identical (revision only)" with a revision-identity
+notice for unqueued, unavailable and oversized rows. A payload difference still
+recomputes the counts before the filters are drawn.
+
+The constants are pinned by a focused test so a later change cannot widen the
+boundary without revisiting the measurement.

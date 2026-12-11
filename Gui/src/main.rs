@@ -1066,8 +1066,11 @@ const FOLDER_DIFF_MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 /// `user-files` reports no content digest, so cross-root rows are verified with
 /// a bounded `user-print -q <path>#<rev>` probe. Cap the number of pairs and the
 /// per-file payload so a folder run cannot turn into an unbounded transfer.
-const FOLDER_DIFF_MAX_PROBES: usize = 32;
-const FOLDER_DIFF_PROBE_MAX_BYTES: usize = 1024 * 1024;
+/// The pair cap bounds serialized commands at two per pair; the byte cap bounds
+/// the two held payload buffers at twice its value. Numbers are derived from the
+/// in-process budget measurement in `folder_diff_tests`.
+const FOLDER_DIFF_MAX_PROBES: usize = 128;
+const FOLDER_DIFF_PROBE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 // Print/export (P1-11). The export dialog and print preview are ordinary
 // floating windows; their options and geometry live in the additive UI store.
@@ -44005,9 +44008,10 @@ impl App {
                     ui.set_clip_rect(rows_rect);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .show(ui, |ui| {
+                        .show_rows(ui, row_height, rows.len(), |ui, visible_rows| {
                             ui.set_width(rows_rect.width());
-                            for (depth, node) in &rows {
+                            for index in visible_rows {
+                                let (depth, node) = &rows[index];
                                 let (row_rect, response) = ui.allocate_exact_size(
                                     Vec2::new(rows_rect.width(), row_height),
                                     Sense::click(),
@@ -84187,6 +84191,333 @@ mod workspace_tree_tests {
 }
 
 #[cfg(test)]
+mod deep_tree_latency_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    const DEEP_ROOT: &str = "/tmp/fc-deep-tree-root";
+
+    fn deep_node() -> TreeNode {
+        TreeNode {
+            id: "depot:".to_string(),
+            name: "depot".to_string(),
+            suffix: String::new(),
+            icon: "depot_db",
+            workspace_path: DEEP_ROOT.to_string(),
+            depot_path: "//".to_string(),
+            is_file: false,
+            status: None,
+            stale: false,
+            meta: TreeMeta::default(),
+            children: Vec::new(),
+        }
+    }
+
+    /// A deterministic fixture: three mixed branch levels, a shared deep
+    /// chain and a distinct file at the declared depth. Files share the deep
+    /// folders, so the expanded tree has both depth and wide leaves.
+    fn seeded_paths(count: usize, levels: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| {
+                let mut path = String::from("//depot");
+                for level in 0..levels.saturating_sub(2) {
+                    let branch = if level < 3 {
+                        (index / 4usize.pow(level as u32)) % 4
+                    } else {
+                        0
+                    };
+                    path.push_str(&format!("/b{level:02}-{branch}"));
+                }
+                path.push_str(&format!("/file{index:05}.txt"));
+                path
+            })
+            .collect()
+    }
+
+    fn seeded_file(path: &str) -> FileEntry {
+        FileEntry {
+            depot: path.to_string(),
+            rev: 1,
+            change: 1,
+            action: "add".to_string(),
+            kind: "text".to_string(),
+            locked: false,
+        }
+    }
+
+    /// Disposable loopback fixture source. The seeded list is written over a
+    /// local TCP listener and read back before it reaches the tree builders, so
+    /// the measurement exercises the same handoff shape as a live listing.
+    fn via_loopback(paths: &[String]) -> Vec<FileEntry> {
+        let payload = paths.join("\n");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(address).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.write_all(payload.as_bytes()).unwrap();
+        drop(server);
+        let mut received = String::new();
+        client.read_to_string(&mut received).unwrap();
+        received.lines().map(seeded_file).collect()
+    }
+
+    fn count_nodes(node: &TreeNode) -> usize {
+        1 + node.children.iter().map(count_nodes).sum::<usize>()
+    }
+
+    fn deepest(node: &TreeNode, depth: usize) -> usize {
+        node.children
+            .iter()
+            .map(|child| deepest(child, depth + 1))
+            .fold(depth, |left, right| left.max(right))
+    }
+
+    fn median_ms(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(|left, right| left.partial_cmp(right).unwrap());
+        let middle = samples.len() / 2;
+        if samples.len() % 2 == 1 {
+            samples[middle]
+        } else {
+            (samples[middle - 1] + samples[middle]) / 2.0
+        }
+    }
+
+    fn timed<F: FnMut()>(repetitions: usize, mut work: F) -> f64 {
+        let mut samples = Vec::with_capacity(repetitions);
+        for _ in 0..repetitions {
+            let started = std::time::Instant::now();
+            work();
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        median_ms(samples)
+    }
+
+    #[test]
+    fn deep_tree_latency_at_declared_caps() {
+        let paths = seeded_paths(TREE_MAX_FILES, TREE_MAX_DEPTH);
+        let files = via_loopback(&paths);
+        assert_eq!(files.len(), TREE_MAX_FILES);
+        let mut raw = deep_node();
+        build_live_tree(
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            DEEP_ROOT,
+            &[],
+            &mut raw,
+        );
+        let depth = deepest(&raw, 0);
+        assert_eq!(depth, TREE_MAX_DEPTH, "fixture reaches the declared depth");
+        let nodes = count_nodes(&raw);
+
+        let base_view = tree_view_key_for(
+            "",
+            true,
+            false,
+            false,
+            true,
+            TreeTypeFilter::All,
+            TreeSortMode::NameAsc,
+        );
+        let mut needle_view = base_view.clone();
+        needle_view.filter = "file09999".to_string();
+        let filter_ms = timed(7, || {
+            let _ = build_visible_tree(&raw, &needle_view, DEEP_ROOT);
+        });
+
+        let (visible, shown) = build_visible_tree(&raw, &base_view, DEEP_ROOT);
+        assert_eq!(shown, TREE_MAX_FILES);
+        let mut ids = Vec::new();
+        collect_expand_ids(&visible, &mut ids, usize::MAX);
+        let expanded: BTreeSet<String> = ids.into_iter().collect();
+        let flatten_ms = timed(7, || {
+            let mut rows: Vec<(usize, &TreeNode)> = Vec::new();
+            flatten_tree_ref(&visible, 0, &expanded, &mut rows);
+            assert_eq!(rows.len(), nodes);
+        });
+
+        let mut rows: Vec<(usize, &TreeNode)> = Vec::new();
+        flatten_tree_ref(&visible, 0, &expanded, &mut rows);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let paint = |slice: &[(usize, &TreeNode)]| {
+            for (_, node) in slice {
+                let _ = truncate_text(&ctx, &node.name, 13.0, 120.0);
+                let _ = text_width(&ctx, &node.suffix, 13.0);
+            }
+        };
+        let unbounded_ms = timed(3, || paint(&rows));
+        const VIEWPORT_ROWS: usize = 32;
+        let first = rows.len().saturating_sub(VIEWPORT_ROWS + 1) / 2;
+        let last = (first + VIEWPORT_ROWS).min(rows.len());
+        let bounded_ms = timed(3, || paint(&rows[first..last]));
+
+        let target = files.last().unwrap().depot.clone();
+        let selection_ms = timed(7, || {
+            let mut ancestors = Vec::new();
+            assert!(find_tree_path(&raw, &target, true, &mut ancestors).is_some());
+        });
+        let refresh_ms = timed(3, || {
+            let mut fresh = deep_node();
+            let _ = build_live_tree(
+                &files,
+                &[],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                true,
+                DEEP_ROOT,
+                &[],
+                &mut fresh,
+            );
+            let _ = build_visible_tree(&fresh, &base_view, DEEP_ROOT);
+        });
+
+        eprintln!(
+            "DEEP_TREE_METRICS files={} levels={} nodes={} rows={} viewport={}\nfilter_p50_ms={:.3}\nflatten_p50_ms={:.3}\nunbounded_font_p50_ms={:.3}\nbounded_font_p50_ms={:.3}\nselection_p50_ms={:.3}\nrefresh_p50_ms={:.3}",
+            TREE_MAX_FILES,
+            TREE_MAX_DEPTH,
+            nodes,
+            rows.len(),
+            VIEWPORT_ROWS,
+            filter_ms,
+            flatten_ms,
+            unbounded_ms,
+            bounded_ms,
+            selection_ms,
+            refresh_ms
+        );
+    }
+
+    #[test]
+    fn bounded_rows_keep_selection_reachable() {
+        let paths = seeded_paths(TREE_MAX_FILES, TREE_MAX_DEPTH);
+        let files = via_loopback(&paths);
+        let mut raw = deep_node();
+        build_live_tree(
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            DEEP_ROOT,
+            &[],
+            &mut raw,
+        );
+        let view = tree_view_key_for(
+            "",
+            true,
+            false,
+            false,
+            true,
+            TreeTypeFilter::All,
+            TreeSortMode::NameAsc,
+        );
+        let (visible, _) = build_visible_tree(&raw, &view, DEEP_ROOT);
+        let mut ids = Vec::new();
+        collect_expand_ids(&visible, &mut ids, usize::MAX);
+        let expanded: BTreeSet<String> = ids.into_iter().collect();
+        let mut rows: Vec<(usize, &TreeNode)> = Vec::new();
+        flatten_tree_ref(&visible, 0, &expanded, &mut rows);
+        assert_eq!(rows.len(), count_nodes(&visible));
+
+        let deep_file = files.last().unwrap();
+        let mut ancestors = Vec::new();
+        let found = find_tree_path(&raw, &deep_file.depot, true, &mut ancestors).unwrap().0;
+        let selection = tree_selection(&found);
+        let position = rows
+            .iter()
+            .position(|(_, node)| node.id == selection.id)
+            .expect("selected row stays in the full row set");
+
+        const VIEWPORT_ROWS: usize = 32;
+        let first = position.saturating_sub(VIEWPORT_ROWS / 2);
+        let window = &rows[first..(first + VIEWPORT_ROWS).min(rows.len())];
+        assert!(window.len() <= VIEWPORT_ROWS);
+        assert!(
+            window.iter().any(|(_, node)| node.id == selection.id),
+            "scrolling to the selection keeps it inside the bounded window"
+        );
+    }
+
+    #[test]
+    fn scan_file_cap_stops_at_ten_thousand() {
+        let root = std::env::temp_dir().join(format!("fc-deep-cap-{}-files", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..TREE_MAX_FILES + 50 {
+            std::fs::write(root.join(format!("f{index:05}.txt")), b"x").unwrap();
+        }
+        let mut raw = TreeNode {
+            id: "ws:".to_string(),
+            name: root.to_string_lossy().into_owned(),
+            suffix: String::new(),
+            icon: "workspace_root",
+            workspace_path: root.to_string_lossy().into_owned(),
+            depot_path: "//".to_string(),
+            is_file: false,
+            status: None,
+            stale: false,
+            meta: TreeMeta::default(),
+            children: Vec::new(),
+        };
+        let stats = build_live_tree(
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root.to_str().unwrap(),
+            &[],
+            &mut raw,
+        );
+        assert_eq!(stats.files, TREE_MAX_FILES);
+        assert!(stats.truncated);
+        assert!(!stats.depth_limited);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_depth_cap_stops_at_thirty_two() {
+        let root = std::env::temp_dir().join(format!("fc-deep-cap-{}-depth", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut directory = root.clone();
+        for level in 0..TREE_MAX_DEPTH + 2 {
+            directory.push(format!("L{level:02}"));
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(format!("f{level:02}.txt")), b"x").unwrap();
+        }
+        let mut raw = TreeNode {
+            id: "ws:".to_string(),
+            name: root.to_string_lossy().into_owned(),
+            suffix: String::new(),
+            icon: "workspace_root",
+            workspace_path: root.to_string_lossy().into_owned(),
+            depot_path: "//".to_string(),
+            is_file: false,
+            status: None,
+            stale: false,
+            meta: TreeMeta::default(),
+            children: Vec::new(),
+        };
+        let stats = build_live_tree(
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root.to_str().unwrap(),
+            &[],
+            &mut raw,
+        );
+        assert!(stats.depth_limited);
+        assert_eq!(deepest(&raw, 0), TREE_MAX_DEPTH);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
 mod file_column_tests {
     use super::local_file_metadata;
 
@@ -94290,6 +94621,200 @@ mod folder_diff_tests {
         let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
         assert_eq!(summary.cross_root_pairs, FOLDER_DIFF_MAX_PROBES + 8);
         assert_eq!(summary.revision_only, FOLDER_DIFF_MAX_PROBES + 8);
+        drop(guard);
+    }
+
+    #[test]
+    fn final_probe_caps_are_bounded_and_exceeded_rows_stay_revision_only() {
+        assert_eq!(FOLDER_DIFF_MAX_PROBES, 128);
+        assert_eq!(FOLDER_DIFF_PROBE_MAX_BYTES, 8 * 1024 * 1024);
+
+        let guard = SettingsTestGuard::new("folder-diff-final-probe-caps");
+        let mut app = App::new(egui::Context::default(), None);
+        app.folder_diff.rows = (0..(FOLDER_DIFF_MAX_PROBES + 8))
+            .map(|index| FolderDiffRow {
+                class: FolderDiffClass::Identical,
+                display: format!("f{index:03}.txt"),
+                left: Some(FolderDiffSide {
+                    path: format!("//depot/left/f{index:03}.txt"),
+                    rel: format!("f{index:03}.txt"),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                right: Some(FolderDiffSide {
+                    path: format!("//depot/right/f{index:03}.txt"),
+                    rel: format!("f{index:03}.txt"),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                equality: FolderDiffEquality::Unprobed,
+            })
+            .collect();
+        app.reset_folder_diff_probe();
+        assert_eq!(app.folder_diff.probe.queue.len(), FOLDER_DIFF_MAX_PROBES);
+        let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
+        assert_eq!(summary.cross_root_pairs, FOLDER_DIFF_MAX_PROBES + 8);
+        assert_eq!(summary.revision_only, FOLDER_DIFF_MAX_PROBES + 8);
+        assert!(app
+            .folder_diff
+            .rows
+            .iter()
+            .skip(FOLDER_DIFF_MAX_PROBES)
+            .all(|row| row.equality == FolderDiffEquality::Unprobed
+                && row.classification_label() == "Identical (revision only)"));
+
+        let oversized = vec![0x5Au8; FOLDER_DIFF_PROBE_MAX_BYTES + 1];
+        app.folder_diff.probe.row = Some(0);
+        app.append_folder_diff_probe(&oversized);
+        assert!(app.folder_diff.probe.oversize);
+        assert!(app.folder_diff.probe.buffer.is_empty());
+        assert_eq!(
+            folder_probe_relation(Some(&oversized), Some(&oversized), true),
+            FolderDiffEquality::TooLarge
+        );
+        app.folder_diff.rows[0].equality = FolderDiffEquality::TooLarge;
+        let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
+        let notice = folder_diff_notice(
+            folder_diff_counts_from_rows(&app.folder_diff.rows),
+            false,
+            false,
+            false,
+            summary,
+        )
+        .expect("notice");
+        assert!(notice.contains("8192 KiB probe cap"), "{notice}");
+        assert!(notice.contains("revision identity only"), "{notice}");
+        drop(guard);
+    }
+
+    #[test]
+    fn large_fixture_probes_beyond_the_former_pair_and_byte_caps() {
+        let guard = SettingsTestGuard::new("folder-diff-large-fixture");
+        let mut app = App::new(egui::Context::default(), None);
+        let pairs = 40usize;
+        app.folder_diff.rows = (0..pairs)
+            .map(|index| FolderDiffRow {
+                class: FolderDiffClass::Identical,
+                display: format!("large{index:03}.bin"),
+                left: Some(FolderDiffSide {
+                    path: format!("//depot/left/large{index:03}.bin"),
+                    rel: format!("large{index:03}.bin"),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                right: Some(FolderDiffSide {
+                    path: format!("//depot/right/large{index:03}.bin"),
+                    rel: format!("large{index:03}.bin"),
+                    rev: 1,
+                    action: "add".to_string(),
+                }),
+                equality: FolderDiffEquality::Unprobed,
+            })
+            .collect();
+        app.reset_folder_diff_probe();
+        assert_eq!(app.folder_diff.probe.queue.len(), pairs);
+        assert!(pairs > 32, "the fixture crosses the former 32-pair cap");
+
+        // One MiB plus 64 KiB crosses the former 1 MiB per-side cap but stays
+        // under the final 8 MiB cap; a completed comparison verifies the row.
+        let payload = vec![0x3Cu8; 1024 * 1024 + 64 * 1024];
+        assert!(payload.len() > 1024 * 1024);
+        assert!(payload.len() < FOLDER_DIFF_PROBE_MAX_BYTES);
+        let result = folder_probe_relation(Some(&payload), Some(&payload), false);
+        assert_eq!(result, FolderDiffEquality::BytesEqual);
+        for row in &mut app.folder_diff.rows {
+            apply_folder_probe(row, result);
+        }
+        assert!(app
+            .folder_diff
+            .rows
+            .iter()
+            .all(|row| row.classification_label() == "Identical (content verified)"));
+
+        let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
+        let notice = folder_diff_notice(
+            folder_diff_counts_from_rows(&app.folder_diff.rows),
+            false,
+            false,
+            false,
+            summary,
+        )
+        .expect("notice");
+        assert!(notice.contains("printed payloads match"), "{notice}");
+        assert!(!notice.contains("not probed"), "{notice}");
+        drop(guard);
+    }
+
+    /// In-process budget measurement behind the two probe caps. Multi-megabyte
+    /// fixtures make it unsuitable for the normal suite; run it explicitly when
+    /// the caps are revisited. The byte figure covers the two payload buffers a
+    /// pair holds at once; the row figure covers queueing and notice rebuild.
+    #[test]
+    #[ignore = "budget measurement; run explicitly with --ignored --nocapture"]
+    fn cross_root_probe_budget_measurement() {
+        for mib in [1usize, 4, 8, 16] {
+            let bytes = mib * 1024 * 1024;
+            let left = vec![0xA5u8; bytes];
+            let mut right = vec![0xA5u8; bytes];
+            let started = Instant::now();
+            let equal = folder_probe_relation(Some(&left), Some(&right), false);
+            let equal_ms = started.elapsed().as_secs_f64() * 1000.0;
+            right[bytes - 1] ^= 0x01;
+            let started = Instant::now();
+            let different = folder_probe_relation(Some(&left), Some(&right), false);
+            let different_ms = started.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "payload {mib} MiB/side; held {} MiB; equal {equal:?} {equal_ms:.3} ms; \
+                 different-at-last-byte {different:?} {different_ms:.3} ms",
+                mib * 2
+            );
+        }
+
+        let guard = SettingsTestGuard::new("folder-diff-probe-budget");
+        for pairs in [32usize, 128, 256, 2000] {
+            let mut app = App::new(egui::Context::default(), None);
+            app.folder_diff.rows = (0..pairs)
+                .map(|index| FolderDiffRow {
+                    class: FolderDiffClass::Identical,
+                    display: format!("f{index:04}.txt"),
+                    left: Some(FolderDiffSide {
+                        path: format!("//depot/left/f{index:04}.txt"),
+                        rel: format!("f{index:04}.txt"),
+                        rev: 1,
+                        action: "add".to_string(),
+                    }),
+                    right: Some(FolderDiffSide {
+                        path: format!("//depot/right/f{index:04}.txt"),
+                        rel: format!("f{index:04}.txt"),
+                        rev: 1,
+                        action: "add".to_string(),
+                    }),
+                    equality: FolderDiffEquality::Unprobed,
+                })
+                .collect();
+            app.folder_diff.counts = folder_diff_counts_from_rows(&app.folder_diff.rows);
+            let started = Instant::now();
+            app.reset_folder_diff_probe();
+            let reset_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let started = Instant::now();
+            let summary = FolderDiffProbeSummary::from_rows(&app.folder_diff.rows, false);
+            let notice = folder_diff_notice(
+                app.folder_diff.counts,
+                false,
+                false,
+                false,
+                summary,
+            );
+            let rebuild_ms = started.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "rows {pairs}; queued {}; revision-only {}; queue {} ms; summary-notice {} ms; {}",
+                app.folder_diff.probe.queue.len(),
+                pairs - app.folder_diff.probe.queue.len(),
+                format_args!("{reset_ms:.3}"),
+                format_args!("{rebuild_ms:.3}"),
+                notice.unwrap_or_default()
+            );
+        }
         drop(guard);
     }
 }

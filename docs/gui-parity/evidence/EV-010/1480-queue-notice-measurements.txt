@@ -1,0 +1,20 @@
+Queue and notice cost (P2-3, issue #610)
+Date: 2026-12-11
+
+Same in-process measurement as 1479: cross-root identical rows at the final
+128-pair cap. Timings cover queue rebuild, summary computation and notice text.
+
+| Rows | Queued | Revision-only at build | Queue | Summary plus notice |
+|---|---|---|---|---|
+| 32 | 32 | 0 | 0.006 ms | 0.010 ms |
+| 128 | 128 | 0 | 0.005 ms | 0.007 ms |
+| 256 | 128 | 128 | 0.007 ms | 0.007 ms |
+| 2,000 | 128 | 1,872 | 0.037 ms | 0.028 ms |
+
+At 2,000 rows the combined model work stayed below 0.1 ms per rebuild, and
+rebuilds happen only when a result arrives or the run changes. Queue membership
+is not itself a result: rows past the cap stay Unprobed and the notice names
+them as revision identity only until a comparison completes.
+
+Service round trips are not included. Each pair adds two serialized commands,
+so the pair cap also bounds command count and progress steps.
