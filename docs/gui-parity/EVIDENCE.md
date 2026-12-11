@@ -61,12 +61,16 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > [`../cli-flag-matrix.md`](../cli-flag-matrix.md). No earlier record was
 > renumbered, and 1417 onward stays with later batches.
 >
-> At this head the GUI suite passes 431 tests; the full workspace total is
-> 1399 (server 727, client 214, GUI 458);
+> At this head the GUI suite passes 480 tests; the full workspace total is
+> 1421 (server 727, client 214, GUI 480);
 > `cargo check -p forcecraft-gui` is clean, and the 42/42 command, 70/70
 > authorization, daemon and topology harnesses plus 69/69 client and 81/81
 > server parity were green in the final gate.
 
+> Index refresh (2026-12-11): the EV-010 numbered set is contiguous through
+> 1496. The 1427-1496 records cover the residual batches (#606-#612); all are
+> named in `evidence/EV-010/README.md`, and no earlier number was renumbered.
+>
 > EV-006 is deliberately a directory link. The parallel RE effort owns its file
 > names; do not invent or create files under `docs/re/`. When a file lands, add
 > one row per useful document rather than editing this record in place.
