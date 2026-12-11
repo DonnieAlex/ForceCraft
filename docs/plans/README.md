@@ -71,7 +71,6 @@ verified defect is found.
   [`../cli-flag-matrix.md`](../cli-flag-matrix.md), unimplemented server tokens
   have named refusals, and focused error-text and banner/label comparisons are
   recorded in EV-010 1407–1416. Later batches own 1417 and above.
-- **#598 (P3, batch 13)** — capture and documentation parity set.
 - **#598 (P3, batch 13)** — capture and documentation parity set; documented
   in this tree with EV-010 1417-1426 (live tab strip, menu tree, notification,
   saved job query, task-stream boundary and preview over-limit frames, plus the
@@ -87,6 +86,29 @@ listeners keep TLS 1.2; TLS 1.3-only peers use an external terminator. Credentia
 handling stays pass-through. Batch 9 (#594) is recorded in EV-010 1377-1386,
 batch 10 (#595) in 1387-1396, batch 11 (#596) in 1397-1406, batch 12 (#597) in
 1407-1416 and batch 13 (#598) in 1417-1426; all are `[PENDING]` until gated.
+### Residual fixes (2026-12-11)
+
+- **#606 (P0)** — Auto Resolve and a re-resolve cycle were exercised on a seeded
+  one-sided conflict; read-only workspace writes now clear and restore the mode.
+  EV-010 1427–1436.
+- **#607 (P0)** — Ctrl/Cmd+Shift+arrow adds a selection range while plain Shift
+  still replaces it. EV-010 1437–1446.
+- **#612 (P2)** — the mixed store+lazy latency residual was profiled and left as
+  an accepted, measured budget; no product change. EV-010 1447–1456.
+- **#608 (P1)** — an independent Refresh active-view action with a busy guard and
+  visible refusal reasons. EV-010 1457–1466.
+- **#609 (P1)** — tree rows are bounded to the scroll viewport, cutting per-frame
+  text work from 15.7 ms to 0.036 ms at the declared caps. EV-010 1467–1476.
+- **#610 (P2)** — cross-root proof caps raised from 32 pairs / 1 MiB to 128 pairs
+  / 8 MiB from a measured budget; unprobed rows stay revision-only. EV-010
+  1477–1486.
+- **#611 (P2)** — JPEG/GIF/BMP/WebP thumbnails decode in-process within the
+  existing caps; the external converter dependency is removed. EV-010 1487–1496.
+
+All seven are merged and gated. The final gate also exposed four GUI tests that
+constructed `App` without the settings guard and could overwrite process-wide
+font state; they now take the guard (#620).
+
 ## Roadmap refresh cadence
 
 Roadmap and status documents are refreshed by the main orchestrator in batches,
@@ -127,6 +149,7 @@ completion.
 | 7 | 2026-12-10 | 6 (#574–#579) | #586 | `7768226` |
 | 8 | 2026-12-10 | 2 (#588–#589) | #593 | `2a6538a` |
 | 9 | 2026-12-10 | 5 (#594–#598) | #605 | `fe6a7b0` |
+| 10 | 2026-12-11 | 7 (#606–#612) | #621 | `cbc1b1f` |
 
 The commit column records the refresh branch head; the PR column links its
 merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448;
