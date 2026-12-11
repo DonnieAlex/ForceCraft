@@ -1,0 +1,23 @@
+EV-010 1457 — Independent refresh control: design (issue #608)
+
+The explicit control refetches the view that is currently on screen. It is a
+separate action from the all-views shortcut and from the timer, so a user can
+ask for fresh data in one view without disturbing the others.
+
+Scope of the change:
+
+  - a distinct action for the active view, routed through the same handler as
+    the other menu and toolbar commands;
+  - one shared availability rule used by the View menu, the main toolbar and
+    the header of a torn-off window;
+  - a single refusal path that writes the reason to the status line and the
+    existing log;
+  - no change to selection state, filter state, the queued-command worker or
+    the timer that drives automatic refresh.
+
+The refresh asks the server again through the ordinary read command for the
+view. It never reopens a connection, never clears the loaded rows before the
+reply arrives, and never starts a second read while a command is in flight.
+Views whose data comes from a local document or from a capability the connected
+server does not expose say why they cannot be refreshed instead of pretending
+to do so.

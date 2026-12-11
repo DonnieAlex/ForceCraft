@@ -723,10 +723,24 @@ fn drag_only_sense() -> Sense {
     }
 }
 
+/// Spoken name of the explicit refresh control, shared by the main toolbar and
+/// the header of a torn-off window.
+const REFRESH_ACTIVE_VIEW_LABEL: &str = "Refresh active view";
+
+/// Tooltip text for the explicit refresh control. The disabled form names the
+/// precondition instead of leaving a grey button unexplained.
+fn refresh_active_view_tooltip(reason: Option<&str>) -> String {
+    match reason {
+        Some(reason) => format!("Refresh is unavailable: {reason}"),
+        None => "Refetch this view from the server. F5 refreshes every view.".to_string(),
+    }
+}
+
 /// Spoken toolbar name. The painted label is kept short for layout parity, but
 /// assistive technology gets the unambiguous command name.
 fn toolbar_accessible_label(visible: &str) -> &str {
     match visible {
+        "Refresh" => REFRESH_ACTIVE_VIEW_LABEL,
         "Get Latest" => "Get Latest Revision",
         "Checkout" => "Check Out",
         "Delete" => "Mark for Delete",
@@ -748,6 +762,8 @@ struct ToolbarContext {
     tracked: bool,
     has_open_action: bool,
     connected: bool,
+    /// Set when the active view has no fetchable server query right now.
+    refresh_reason: Option<&'static str>,
 }
 
 /// Why a toolbar command is disabled. Every disabled button uses this text in
@@ -755,6 +771,11 @@ struct ToolbarContext {
 fn toolbar_disabled_reason(label: &str, c: ToolbarContext) -> &'static str {
     if c.busy {
         return "A command is running. Wait for it to finish or cancel it.";
+    }
+    if label == "Refresh" {
+        return c
+            .refresh_reason
+            .unwrap_or("The command is not available in the current state.");
     }
     match label {
         "Cancel" => "No operation is running.",
@@ -3288,6 +3309,9 @@ enum Action {
     HelpContents,
     Refresh,
     RefreshAll,
+    /// Refetch only the view currently on screen. Kept separate from the F5
+    /// "refresh all" path so a torn-off view has its own refresh control.
+    RefreshActiveView,
     GetLatest,
     SubmitDialog,
     Checkout,
@@ -29460,6 +29484,57 @@ impl App {
         self.refresh_dashboard();
     }
 
+    /// Why the explicit active-view refresh cannot run. The View menu, the
+    /// toolbar and a torn-off window's header all use this one answer, so an
+    /// enabled control always has a real query behind it.
+    fn refresh_active_view_reason(&self) -> Option<&'static str> {
+        self.refresh_reason_for(self.active_tab)
+    }
+
+    fn refresh_reason_for(&self, tab: MainTab) -> Option<&'static str> {
+        if !self.configured || !self.connected {
+            return Some("Connect to a server before refreshing this view.");
+        }
+        if self.busy.is_some() || self.rx.is_some() {
+            return Some("A command is already running; wait for it to finish.");
+        }
+        match tab {
+            MainTab::RemoteMappings | MainTab::GitReferences => {
+                Some("This server exposes no listing command for this view.")
+            }
+            MainTab::Html => Some("HTML views have no server data to refresh."),
+            _ => None,
+        }
+    }
+
+    /// Refetch the view on screen without reconnecting. The selected rows, the
+    /// filter state and the other views are left alone; a repeated request
+    /// while a command is in flight is refused instead of queued twice. Any
+    /// refusal or start failure goes to the status line and the existing log.
+    fn refresh_active_view(&mut self) {
+        if let Some(reason) = self.refresh_active_view_reason() {
+            self.status = reason.to_string();
+            self.push(format!("fcc: {reason}"), true);
+            return;
+        }
+        let tab = self.active_tab;
+        self.reset_refresh_timer();
+        self.status = format!("Refreshing {}…", tab.label());
+        self.push(format!("fcc: refreshing {} view", tab.label()), false);
+        if tab == MainTab::StreamGraph {
+            // The activation path keeps an already-populated graph; an
+            // explicit refresh always asks the server again.
+            self.refresh_stream_graph();
+        } else {
+            self.refresh_active();
+        }
+        if self.busy.is_none() && self.rx.is_none() {
+            let reason = format!("Could not refresh {}; check the connection.", tab.label());
+            self.status = reason.clone();
+            self.push(format!("fcc: {reason}"), true);
+        }
+    }
+
     /// Manual Update now and the timed refresh both land here. A request while
     /// a probe chain is already running only marks one follow-up refresh
     /// instead of creating a second chain. A request while another command owns
@@ -35343,6 +35418,53 @@ impl App {
             app_font(13.0),
             theme_text_soft(),
         );
+        // A torn view owns its own refresh control: its header is the only
+        // place left where the main window's toolbar and View menu are absent.
+        let refresh_reason = self.refresh_reason_for(tab);
+        let refresh_rect = Rect::from_min_size(
+            Pos2::new(header_rect.right() - 148.0, header_rect.top() + 4.0),
+            Vec2::new(64.0, 22.0),
+        );
+        let refresh_response = ui.interact(
+            refresh_rect,
+            Id::new(("torn-refresh", tab.index())),
+            if refresh_reason.is_none() {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        refresh_response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                refresh_reason.is_none(),
+                REFRESH_ACTIVE_VIEW_LABEL,
+            )
+        });
+        if refresh_response.hovered() && refresh_reason.is_none() {
+            painter.rect_filled(refresh_rect, 2.0, theme_hover());
+        }
+        painter.rect_stroke(
+            refresh_rect,
+            2.0,
+            Stroke::new(1.0_f32, theme_field_border()),
+        );
+        painter.text(
+            refresh_rect.center(),
+            Align2::CENTER_CENTER,
+            "Refresh",
+            app_font(12.0),
+            if refresh_reason.is_none() {
+                theme_text_soft()
+            } else {
+                theme_text_disabled()
+            },
+        );
+        paint_focus_ring(ui, refresh_rect, &refresh_response);
+        let refresh_clicked = refresh_response
+            .on_hover_text(refresh_active_view_tooltip(refresh_reason))
+            .clicked();
+
         let dock_rect = Rect::from_min_size(
             Pos2::new(header_rect.right() - 76.0, header_rect.top() + 4.0),
             Vec2::new(64.0, 22.0),
@@ -35393,6 +35515,11 @@ impl App {
         self.draw_active_view(ui, content_rect);
         if details_height > 0.0 {
             self.draw_details_strip(ui, details_rect);
+        }
+        if refresh_clicked && refresh_reason.is_none() {
+            // Run while the child tab is active so the shared action refetches
+            // this view rather than the main window's selection.
+            self.handle_action(Action::RefreshActiveView);
         }
         self.active_tab = saved_active;
         self.detail_tab = saved_detail_tab;
@@ -40817,6 +40944,7 @@ impl App {
             Action::HelpContents => self.open_help_contents(),
             Action::Refresh => self.manual_refresh(),
             Action::RefreshAll => self.manual_refresh(),
+            Action::RefreshActiveView => self.refresh_active_view(),
             Action::TreeToggle(toggle) => {
                 let enabled = match toggle {
                     TreeToggle::Local => {
@@ -41624,11 +41752,6 @@ impl App {
             .map(|(spec, name)| format!("Delete {} '{}'…", spec.label(), name))
             .unwrap_or_else(|| "Delete…".to_string());
         let stream_name = self.selected_stream_name().unwrap_or_default();
-        let refresh_name = self
-            .selected_tree
-            .as_ref()
-            .map(|selection| selection.name.clone())
-            .unwrap_or_else(|| "configuration".to_string());
         let shelve_reason = self.shelve_reason();
         let unshelve_reason = self.unshelve_reason();
         let delete_shelved_reason = self.delete_shelved_reason();
@@ -42190,9 +42313,11 @@ impl App {
             ),
             separator(),
             item_sc("Jump to Address Bar", "Alt+L", Action::FocusAddress),
-            item(
-                format!("Refresh '{refresh_name}'"),
-                Action::Refresh,
+            item_sc_reason(
+                format!("Refresh '{}' view", self.active_tab.label()),
+                "",
+                Action::RefreshActiveView,
+                self.refresh_active_view_reason().map(str::to_string),
             ),
             item_sc("Refresh All", "F5", Action::RefreshAll),
         ];
@@ -43009,6 +43134,7 @@ impl App {
                         && self.selected_row[MainTab::Files.index()].is_some());
                 let tracked = self.selection_tracked();
                 let open_action = self.selection_open_action();
+                let refresh_reason = self.refresh_active_view_reason();
                 let toolbar_state = ToolbarContext {
                     busy,
                     has_selection: has,
@@ -43016,15 +43142,17 @@ impl App {
                     tracked,
                     has_open_action: open_action.is_some(),
                     connected: self.connected,
+                    refresh_reason,
                 };
+                let refresh_tooltip = refresh_active_view_tooltip(refresh_reason);
                 let buttons: [(&str, &str, f32, &str, bool, Action); 11] = [
                     (
                         "Refresh",
                         "refresh",
                         62.0,
-                        "Refresh all (F5)",
-                        !busy,
-                        Action::Refresh,
+                        refresh_tooltip.as_str(),
+                        refresh_reason.is_none(),
+                        Action::RefreshActiveView,
                     ),
                     (
                         "Get Latest",
@@ -96085,7 +96213,7 @@ mod a11y_tests {
         assert_eq!(toolbar_accessible_label("Timelapse"), "Time-lapse View");
         assert_eq!(toolbar_accessible_label("Checkout"), "Check Out");
         assert_eq!(toolbar_accessible_label("Get Latest"), "Get Latest Revision");
-        assert_eq!(toolbar_accessible_label("Refresh"), "Refresh");
+        assert_eq!(toolbar_accessible_label("Refresh"), REFRESH_ACTIVE_VIEW_LABEL);
     }
 
     #[test]
@@ -96876,5 +97004,187 @@ mod client_correctness_tests {
         assert!(note.contains(&FIND_TEXT_LINE_MAX_CHARS.to_string()));
         assert!(note.contains(&(FIND_TEXT_TOTAL_MAX_BYTES / (1024 * 1024)).to_string()));
         assert_eq!(ShortcutCommand::ALL.len(), ShortcutBindings::default().chords.len());
+    }
+}
+
+#[cfg(test)]
+mod refresh_control_tests {
+    use super::*;
+
+    fn test_app() -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new("refresh-control");
+        let mut app = App::new(egui::Context::default(), None);
+        app.configured = true;
+        app.connected = true;
+        (app, settings)
+    }
+
+    fn file(depot: &str, rev: u32) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            rev,
+            change: 11,
+            action: "edit".to_string(),
+            kind: "text".to_string(),
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn refresh_action_is_offered_only_where_a_view_has_a_server_query() {
+        let (mut app, _settings) = test_app();
+        for tab in MainTab::ALL_TABS {
+            app.active_tab = tab;
+            let queryable = !matches!(
+                tab,
+                MainTab::RemoteMappings | MainTab::GitReferences | MainTab::Html
+            );
+            assert_eq!(
+                app.refresh_active_view_reason().is_none(),
+                queryable,
+                "{tab:?} availability"
+            );
+        }
+        app.active_tab = MainTab::Files;
+        app.connected = false;
+        assert!(app
+            .refresh_active_view_reason()
+            .is_some_and(|reason| reason.contains("Connect")));
+        app.connected = true;
+        app.configured = false;
+        assert!(app.refresh_active_view_reason().is_some());
+        app.configured = true;
+        app.busy = Some(Job::Opened);
+        assert!(app
+            .refresh_active_view_reason()
+            .is_some_and(|reason| reason.contains("running")));
+    }
+
+    #[test]
+    fn refresh_control_has_a_spoken_name_and_an_explanatory_tooltip() {
+        assert_eq!(toolbar_accessible_label("Refresh"), "Refresh active view");
+        let idle = refresh_active_view_tooltip(None);
+        assert!(idle.contains("server"));
+        assert!(idle.contains("F5"), "the all-views shortcut stays discoverable");
+        let refused = refresh_active_view_tooltip(Some("Connect to a server"));
+        assert!(refused.contains("Connect to a server"));
+        let state = ToolbarContext {
+            connected: true,
+            refresh_reason: Some("This view has no query."),
+            ..ToolbarContext::default()
+        };
+        assert_eq!(toolbar_disabled_reason("Refresh", state), "This view has no query.");
+    }
+
+    #[test]
+    fn a_refresh_while_busy_is_refused_without_queuing_another_fetch() {
+        let (mut app, _settings) = test_app();
+        app.active_tab = MainTab::Files;
+        app.busy = Some(Job::Sync);
+        app.begin_activity("fcc sync".to_string());
+        let before = app.log.len();
+        app.handle_action(Action::RefreshActiveView);
+        assert_eq!(app.busy, Some(Job::Sync));
+        assert!(app.queued.is_empty(), "no duplicate fetch was queued");
+        assert!(app.status.contains("already running"));
+        assert_eq!(app.log.len(), before + 1);
+        assert!(app.log.last().is_some_and(|line| line.error));
+    }
+
+    #[test]
+    fn a_refresh_without_a_connection_reports_an_error_and_starts_nothing() {
+        let (mut app, _settings) = test_app();
+        app.active_tab = MainTab::Files;
+        app.connected = false;
+        app.handle_action(Action::RefreshActiveView);
+        assert!(app.busy.is_none());
+        assert!(app.status.contains("Connect to a server"));
+        assert!(app.log.last().is_some_and(|line| line.error));
+    }
+
+    #[test]
+    fn a_failed_start_reports_the_reason_in_status_log_and_errors() {
+        let (mut app, _settings) = test_app();
+        app.active_tab = MainTab::Files;
+        app.server = "not a valid server address".to_string();
+        app.next_refresh = Instant::now() - Duration::from_secs(1);
+        let errors_before = app.errors.entries.len();
+        app.handle_action(Action::RefreshActiveView);
+        assert!(app.busy.is_none());
+        assert!(app.status.contains("Could not refresh"));
+        assert!(app.log.iter().any(|line| line.error && line.text.contains("Could not refresh")));
+        assert!(app.errors.entries.len() > errors_before);
+        assert!(app.next_refresh > Instant::now(), "the timed refresh is kept alive");
+    }
+
+    #[test]
+    fn a_completed_refresh_updates_rows_and_keeps_selection_and_filters() {
+        let (mut app, _settings) = test_app();
+        app.active_tab = MainTab::Files;
+        app.files = vec![file("//depot/old.txt", 1)];
+        app.pending = vec![file("//depot/open.txt", 1)];
+        app.have.insert("//depot/old.txt".to_string(), 1);
+        app.queued.clear();
+        app.selected_row[MainTab::Files.index()] = Some(0);
+        app.selected_rows[MainTab::Files.index()].insert(0);
+        app.filters[MainTab::Files.index()].match_case = true;
+        let (tx, rx) = channel();
+        app.rx = Some(rx);
+        app.busy = Some(Job::Files);
+        app.begin_activity("fcc user-files //depot/...".to_string());
+        tx.send(UiEvent::Line {
+            text: "//depot/new.txt#2 - edit change 12 (text)".to_string(),
+            error: false,
+        })
+        .expect("reply line sent");
+        tx.send(UiEvent::Finished {
+            job: Job::Files,
+            error: false,
+            cancelled: false,
+            cancel: None,
+        })
+        .expect("completion sent");
+        app.poll();
+        assert_eq!(app.files.len(), 1);
+        assert_eq!(app.files[0].depot, "//depot/new.txt");
+        assert_eq!(app.files[0].rev, 2);
+        assert_eq!(app.selected_row[MainTab::Files.index()], Some(0));
+        assert!(app.selected_rows[MainTab::Files.index()].contains(&0));
+        assert!(app.filters[MainTab::Files.index()].match_case);
+        assert!(app.status.contains("complete"));
+        assert!(app.last_refresh.is_some());
+    }
+
+    #[test]
+    fn a_server_failure_keeps_the_old_rows_and_shows_the_error() {
+        let (mut app, _settings) = test_app();
+        app.active_tab = MainTab::Files;
+        app.files = vec![file("//depot/kept.txt", 4)];
+        app.pending = vec![file("//depot/open.txt", 1)];
+        app.have.insert("//depot/kept.txt".to_string(), 4);
+        app.queued.clear();
+        let (tx, rx) = channel();
+        app.rx = Some(rx);
+        app.busy = Some(Job::Files);
+        app.begin_activity("fcc user-files //depot/...".to_string());
+        let errors_before = app.errors.entries.len();
+        tx.send(UiEvent::Line {
+            text: "fcc: permission denied".to_string(),
+            error: true,
+        })
+        .expect("failure line sent");
+        tx.send(UiEvent::Finished {
+            job: Job::Files,
+            error: true,
+            cancelled: false,
+            cancel: None,
+        })
+        .expect("completion sent");
+        app.poll();
+        assert_eq!(app.files.len(), 1, "a failed fetch does not empty the view");
+        assert_eq!(app.files[0].depot, "//depot/kept.txt");
+        assert_eq!(app.status, "Files failed");
+        assert!(app.log.iter().any(|line| line.error && line.text.contains("permission denied")));
+        assert!(app.errors.entries.len() > errors_before);
     }
 }

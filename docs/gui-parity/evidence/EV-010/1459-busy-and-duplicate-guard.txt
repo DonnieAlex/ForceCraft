@@ -1,0 +1,20 @@
+EV-010 1459 — Busy state and duplicate fetch prevention (issue #608)
+
+A refresh request is refused while the worker holds a command or while an
+event receiver is still open. The refusal happens before any read is queued,
+so rapid repeated presses cannot build a backlog of identical fetches.
+
+Observed in the production handler:
+
+  - with a command running, the action left that command in place, added no
+    queued command and no second activity entry;
+  - the status line carried the "already running" reason and the log gained
+    one error-marked line describing the refusal;
+  - with no connection, nothing was started and the same visible refusal was
+    recorded;
+  - a successful start resets the automatic refresh interval, so the timer
+    keeps its place after a manual request.
+
+The guard is shared by the main window and the torn-off window. A torn view
+temporarily makes its own tab active before dispatching, so the control always
+refetches the view the user is looking at rather than the main window's tab.

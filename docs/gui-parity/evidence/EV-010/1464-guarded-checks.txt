@@ -1,0 +1,12 @@
+EV-010 1464 — Guarded checks (issue #608)
+
+The checks were run with three worker threads.
+
+  - GUI test suite: 475 passed, 0 failed, 0 ignored, in 1.41 s.
+  - GUI compile check: finished cleanly with no warnings from the changed path.
+  - Original-prose check: ok.
+  - Patch whitespace check: no output.
+
+The focused prefix run before the full suite reported 7 passed for the refresh
+control tests. The compile check ran after the final test edits. No build
+artefact, generated cache or settings fixture was added to the change set.

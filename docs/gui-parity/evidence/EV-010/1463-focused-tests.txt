@@ -1,0 +1,22 @@
+EV-010 1463 — Focused refresh-control tests (issue #608)
+
+Seven focused tests were added beside the GUI code. All passed in the focused
+run and again in the full GUI suite.
+
+  - refresh_action_is_offered_only_where_a_view_has_a_server_query —
+    availability across every view type, offline, unconfigured and busy;
+  - refresh_control_has_a_spoken_name_and_an_explanatory_tooltip —
+    accessible label, enabled tooltip and disabled reason;
+  - a_refresh_while_busy_is_refused_without_queuing_a_second_fetch —
+    busy state, empty queue and one error-marked log line;
+  - a_refresh_without_a_connection_reports_an_error_and_starts_nothing —
+    offline refusal;
+  - a_failed_start_reports_the_reason_in_status_log_and_errors —
+    bad endpoint, error list, preserved timer;
+  - a_completed_refresh_updates_rows_and_keeps_selection_and_filters —
+    fresh row, selection set and filter state;
+  - a_server_failure_keeps_the_old_rows_and_shows_the_error —
+    failed reply, old rows and error surface.
+
+Existing accessibility expectations were updated so the compact painted
+"Refresh" label expands to the unambiguous spoken command name.

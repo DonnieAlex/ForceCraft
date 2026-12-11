@@ -1,0 +1,18 @@
+EV-010 1460 — Error reporting for refresh (issue #608)
+
+Failures use the surfaces the application already shows: the status line, the
+log ring and the error list with its notification badge.
+
+Three paths were exercised through the production code:
+
+  1. no connection — the status line names the missing connection, one
+     error-marked log line is appended and no command starts;
+  2. the read cannot be started — the status line says the view could not be
+     refreshed, an error-marked log line carries the reason and the error list
+     gains an entry; the refresh timer is still reset;
+  3. the server rejects the read — the reply line is logged as an error, the
+     error list gains an entry, the status line reports the failed job and the
+     previously loaded rows stay in place.
+
+An empty successful reply is not treated as an error. A failed fetch keeps the
+last good rows so the user can review the reason without losing the view.

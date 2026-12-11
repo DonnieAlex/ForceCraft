@@ -4064,3 +4064,27 @@ Residual: the live check used real key events in the running handler, with no
 desktop pointer or key-forwarding capture in this lane. The 1427-1436 range is
 owned by parallel batches, so the numbered set is contiguous only after those
 records land. This lane owns 1437-1446; later lanes own 1447 onward.
+
+## Independent Refresh control (issue #608, 2026-12-11)
+
+The active view now has an explicit refresh command in the View menu, the main
+toolbar and the header of a torn-off window. The command uses one availability
+rule, refuses to duplicate an in-flight read, keeps selection and filter state
+and reports refusals and failures on the existing status and error surfaces.
+The timed refresh and the all-views shortcut are unchanged. The P1 multi-window
+row records the verified production paths; no desktop gesture or external
+server mutation was driven in this lane. This lane owns 1457-1466; another
+batch owns 1447-1456 and merges first, so no record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1457-refresh-control-design.txt`](1457-refresh-control-design.txt) | #608 | Scope, boundaries and the shared availability rule for the explicit command. |
+| [`1458-action-availability.txt`](1458-action-availability.txt) | P1-8 | Enabled views, refused views, spoken label and enabled/disabled tooltips. |
+| [`1459-busy-and-duplicate-guard.txt`](1459-busy-and-duplicate-guard.txt) | #608 | Busy refusal, empty queue, one log line and the reset timer. |
+| [`1460-error-path.txt`](1460-error-path.txt) | #608 | Offline, failed start and failed reply on the status, log and error surfaces. |
+| [`1461-view-data-update.txt`](1461-view-data-update.txt) | #608 | Fresh row swapped in through the reply loop with selection and filters intact. |
+| [`1462-torn-window-control.txt`](1462-torn-window-control.txt) | P1-8 | Header button beside Dock, shared label/tooltip and child-tab dispatch. |
+| [`1463-focused-tests.txt`](1463-focused-tests.txt) | #608 | Seven focused tests covering availability, busy state, errors and data update. |
+| [`1464-guarded-checks.txt`](1464-guarded-checks.txt) | #608 | Full GUI suite, compile check, original-prose check and patch check. |
+| [`1465-status-row.txt`](1465-status-row.txt) | P1-8 | Row update limited to verified paths and the numbering boundary. |
+| [`1466-summary.txt`](1466-summary.txt) | #608 | Delivered behaviour, checks and the honest residual. |
