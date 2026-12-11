@@ -1,0 +1,20 @@
+Large-fixture test beyond the former bounds (P2-3, issue #610)
+Date: 2026-12-11
+Test: `large_fixture_probes_beyond_the_former_pair_and_byte_caps`
+
+Fixture
+-------
+Forty cross-root same-revision rows, each with a 1 MiB + 64 KiB payload. The
+pair count crosses the former 32-pair cap; the payload crosses the former 1 MiB
+per-side cap and stays under the final 8 MiB cap.
+
+Assertions
+----------
+- The rebuilt queue holds all 40 pairs.
+- A completed comparison of two identical large payloads returns BytesEqual.
+- Every row is labelled "Identical (content verified)".
+- The notice says the printed payloads match and has no "not probed" clause.
+- Counts remain consistent with the rows after the probe results are applied.
+
+The fixture is in-process. It does not fabricate service rows or claim a live
+probe session; it exercises the model path that the live run uses.

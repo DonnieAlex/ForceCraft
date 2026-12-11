@@ -1,0 +1,33 @@
+Raise or bound the cross-root content proof limits (P2-3, issue #610)
+Date: 2026-12-11
+Branch: issue/610-crossroot; base origin/master 7053c07.
+
+Problem
+-------
+The folder diff proved cross-root content only for the first 32 same-revision
+pairs and only up to 1 MiB per side. Later and larger rows stayed explicitly
+revision-identity-only.
+
+Approach
+--------
+Keep exact payload comparison and every existing result label. Measure the
+in-process cost of wider bounds in the GUI model, then derive finite caps from
+that budget instead of picking numbers by hand. No service command, wire field,
+wire value or dependency changed.
+
+Budget
+------
+- Held buffers: two payloads for the active pair (left plus right).
+- Work per run: two serialized `user-print -q` commands per queued pair.
+- Worst-case transfer: queued pairs x 2 x per-side cap.
+
+Final boundary
+--------------
+128 pairs and 8 MiB per side; 16 MiB held, 256 serialized commands and 2 GiB
+worst-case transfer per folder run. The 2,000-entry listing cap, the printed
+notice shape and all result labels are unchanged.
+
+Scope
+-----
+The cross-root proof path and its tests in `Gui/src/main.rs`, the P2-3 status,
+and records 1477-1486. No other surface was touched.

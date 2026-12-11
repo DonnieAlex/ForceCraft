@@ -5,11 +5,13 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-11): 1466 numbered records, contiguous 1-1466, and every
-record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
-1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
-1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612) and
-1457-1466 (#608) were added in order.
+Index status (2026-12-11): 1476 numbered records; every record is named below.
+The named set covers 1-1466 and 1477-1486. The ranges 1357-1366 (#588),
+1367-1376 (#589), 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596),
+1407-1416 (#597), 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607),
+1447-1456 (#612), 1457-1466 (#608) and 1477-1486 (#610) were added in order.
+The 1467-1476 range belongs to another lane and 1487 onward is reserved, so no
+record was renumbered; the contiguous index check waits for those ranges.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4115,3 +4117,24 @@ server mutation was driven in this lane. This lane owns 1457-1466.
 | [`1464-guarded-checks.txt`](1464-guarded-checks.txt) | #608 | Full GUI suite, compile check, original-prose check and patch check. |
 | [`1465-status-row.txt`](1465-status-row.txt) | P1-8 | Row update limited to verified paths and the numbering boundary. |
 | [`1466-summary.txt`](1466-summary.txt) | #608 | Delivered behaviour, checks and the honest residual. |
+
+## Cross-root proof bounds (2026-12-11, #610)
+
+The cross-root content proof now covers up to 128 same-revision pairs at 8 MiB
+per side, chosen from an in-process budget measurement rather than set by hand.
+Exact payload comparison and every result label are unchanged; rows beyond the
+caps still say revision identity only. This lane owns 1477-1486; the 1467-1476
+range is another lane's and 1487 onward is reserved.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1477-cross-root-proof-bound-design.txt`](1477-cross-root-proof-bound-design.txt) | #610 | Problem, measurement approach, budget terms and the final boundary. |
+| [`1478-before-after-bounds.txt`](1478-before-after-bounds.txt) | #610 | Old and new caps, held buffers, command counts, transfer and unchanged labels. |
+| [`1479-byte-compare-measurements.txt`](1479-byte-compare-measurements.txt) | #610 | Equal and differing comparison timings from 1 to 16 MiB per side. |
+| [`1480-queue-notice-measurements.txt`](1480-queue-notice-measurements.txt) | #610 | Queue and notice cost at 32, 128, 256 and 2,000 rows. |
+| [`1481-measured-budget-decision.txt`](1481-measured-budget-decision.txt) | #610 | Budget applied, measured headroom and why the caps stop where they do. |
+| [`1482-large-fixture-test.txt`](1482-large-fixture-test.txt) | #610 | 40-pair, 1 MiB+64 KiB fixture beyond the former caps and its assertions. |
+| [`1483-final-caps-and-labels.txt`](1483-final-caps-and-labels.txt) | #610 | Pinned constants, pair and byte boundaries, and unchanged label text. |
+| [`1484-protocol-and-residual-limits.txt`](1484-protocol-and-residual-limits.txt) | #610 | Printed-text protocol limit, failure states and worst-case transfer residual. |
+| [`1485-focused-tests.txt`](1485-focused-tests.txt) | #610 | Nineteen focused tests, ignored measurement harness and coverage. |
+| [`1486-summary-and-checks.txt`](1486-summary-and-checks.txt) | #610 | Full suite, check, prose and diff results, plus the numbering boundary. |
