@@ -1,0 +1,19 @@
+P0-6 status updated for the behavior verified here
+
+  Verified: the Auto Resolve page applied Safe acceptance to a seeded one-sided
+  conflict, and the server record plus workspace bytes matched the result.
+  Verified: the Re-resolve… entry point reopened that resolved file, accepted a
+  new merged buffer, and changed both the server action and the local bytes.
+  Verified: the disabled Auto Resolve control names its reason when no file is
+  selected, the selection is over the limit, or an operation is running.
+
+Boundary and residual
+
+  Safe auto resolve only decides when one side still matches the base; a
+  conflict where both sides changed was not exercised and is not claimed here.
+  The re-resolve page kept the earlier source-versus-target diff snapshot; it
+  did not recompute the diff after the second acceptance. The resolved file was
+  not submitted in this run, so the P0-6 item about submitting from the UI stays
+  open. A read-only workspace file initially refused the merged write; that
+  path was fixed and verified, including mode restoration. No later evidence
+  number was touched: 1437 and above belong to other lanes.

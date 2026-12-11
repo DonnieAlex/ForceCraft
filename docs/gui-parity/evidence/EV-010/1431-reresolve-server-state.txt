@@ -1,0 +1,27 @@
+Re-resolve — server-side result and workspace bytes
+
+The Re-resolve… entry point queried the server's resolved records and reopened
+the file accepted by Auto Resolve. The page reported one resolved file, showed
+the same path in the resolved list, and offered the Source, Target and Merged
+choices on that record. The merged buffer was then replaced and accepted again:
+  fcc: user-resolved
+  fcc: user-diff -du //depot/tgt.txt
+  fcc: user-resolve -af <ws-target>/tgt.txt
+  //depot/tgt.txt#1 - edit from //depot/src.txt#2
+
+Checks afterwards
+  resolve -n
+    No file(s) to resolve.
+  resolved
+    <ws-target>/tgt.txt - edit from //depot/src.txt#2
+  workspace file bytes
+    re-resolved content
+
+The same resolve record was revisited rather than recreated: its action moved
+from `copy` to `edit`, and the local bytes moved from the incoming revision to
+the newly accepted buffer. The row in the page read `resolved (Merged)`.
+
+A first attempt in this run failed with `Permission denied` because the resolved
+workspace file kept its read-only mode. The acceptance path now clears that bit
+for the write and restores the original mode afterwards; a focused test covers
+both the bytes and the restored mode.

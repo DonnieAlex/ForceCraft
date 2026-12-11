@@ -1,0 +1,21 @@
+Focused tests added with this lane (Gui/src/main.rs, resolve_state_tests)
+
+  auto_control_reports_each_disabled_reason
+    No selection, over-limit selection, busy state and ready state each map to
+    one precise sentence; the Safe strategy maps to the auto flag.
+
+  safe_auto_result_records_the_file_and_its_acceptance
+    A safe result marks the row resolved, removes it from the auto selection,
+    labels it `safe`, and enters the session resolved list.
+
+  re_resolve_lists_a_resolved_file_and_accepts_a_new_merged_buffer
+    A `resolved` capture reopens the file as resolved, a new merged buffer is
+    written to the workspace, and the second acceptance keeps that file in the
+    resolved list with the new result.
+
+  accepted_resolve_writes_a_read_only_workspace_file_and_restores_its_mode
+    The write path succeeds on a read-only file, replaces the bytes, and puts
+    the original permission mode back.
+
+Focused run: 9 tests in the resolve state module passed (the five pre-existing
+resolve tests plus the four above), with three test threads.

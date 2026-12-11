@@ -1,0 +1,22 @@
+Auto Resolve — server-side result and workspace bytes
+
+The Auto Resolve page listed one conflict and the Safe strategy was selected.
+After confirmation the row read `resolved (safe)` and the session list showed
+one resolved file. The log recorded the preview and the acceptance:
+  fcc: user-resolve -n //depot/tgt.txt
+  <ws-target>/tgt.txt - merging //depot/src.txt#2
+  fcc: user-resolve -as <ws-target>/tgt.txt
+  //merger-ws/tgt.txt#1 - copy from //depot/src.txt#2
+
+Checks through the same client afterwards
+  resolve -n
+    No file(s) to resolve.
+  resolved
+    <ws-target>/tgt.txt - copy from //depot/src.txt#2
+  workspace file bytes
+    incoming line
+
+The server resolve record therefore changed from unresolved to accepted with
+action `copy`, and the workspace file held the incoming revision's content. The
+Auto Resolve button was disabled again once no unresolved selection remained;
+its stated reasons are pinned by the focused tests in 1433.

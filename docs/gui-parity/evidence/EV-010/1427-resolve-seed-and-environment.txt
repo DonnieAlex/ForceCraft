@@ -1,0 +1,23 @@
+Auto Resolve and re-resolve live run — 2026-12-11
+
+Environment
+  Disposable ForceCraft server bound to 127.0.0.1:17861 with a private root,
+  super user `merger`, and two workspaces: `merger-ws` (target) and `source-ws`
+  (second user `source`). The GUI ran against `merger-ws` on an X11 display at
+  1600x1000 with a private connection file. No hosted service was contacted.
+
+Seed
+  //depot/src.txt and //depot/tgt.txt both started at revision 1 with
+  `base line`. `source` edited src.txt to `incoming line` and submitted it as
+  revision 2. `merger` opened tgt.txt for edit without changing its bytes, then
+  integrated the source file into it. The server reported:
+    //depot/tgt.txt#1 - must resolve branch from //depot/src.txt#2
+  The GUI preview reported the conflict without changing the workspace:
+    <ws-target>/tgt.txt - merging //depot/src.txt#2
+
+Why this seed
+  Safe auto resolve accepts a one-sided change: the target copy still matched
+  the base revision while the incoming revision carried the edit. This makes
+  the automatic decision observable without inventing a result. A conflict in
+  which both sides changed still requires an explicit interactive choice and
+  was not part of this run.
