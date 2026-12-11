@@ -4016,3 +4016,32 @@ per-extension association dialog was captured; language selection and charset
 conversion remain explicit unavailable states. The 1407-1416 gap belongs to
 the parallel lane. No numbered record was renumbered, and no vendor text,
 asset, icon, font or translation was added.
+
+## Mixed store+lazy latency residual (issue #612, 2026-12-11)
+
+The mixed 300-session shape was profiled again on a three-logical-CPU host.
+Phase counters put the remaining p50 in listing read-lock waits that overlap
+commit acknowledgement waits; cold connection checkout and statement
+preparation add variance but are not the main term. Removing the artificial
+commit window gave no stable gain, so the gap is recorded as an accepted
+residual with medians instead of a parity claim. No product source changed.
+This lane owns 1447-1456; later lanes own 1457 and above.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1447-mixed-profile-method.txt`](1447-mixed-profile-method.txt) | #612 | Host, binary identities, exact flags, modes and median convention. |
+| [`1448-mixed-by-command.txt`](1448-mixed-by-command.txt) | #612 | Mixed, all-files and all-write medians in both metadata modes. |
+| [`1449-residual-attribution.txt`](1449-residual-attribution.txt) | #612 | Phase counters: read-lock waits, access checks, commit waits and save work. |
+| [`1450-bounded-fix-evaluation.txt`](1450-bounded-fix-evaluation.txt) | #612 | Commit-window experiment and rejected bounded alternatives. |
+| [`1451-mixed-300-medians.txt`](1451-mixed-300-medians.txt) | #612 | Mixed 300-session medians and individual runs on the clean server. |
+| [`1452-64-client-medians.txt`](1452-64-client-medians.txt) | #612 | 64-client read, submit, sync, CPU and RSS medians in both modes. |
+| [`1453-correctness-boundary.txt`](1453-correctness-boundary.txt) | #612 | Unchanged digest, bound, ordering, access and durability paths. |
+| [`1454-checks.txt`](1454-checks.txt) | #612 | Targeted test, check and prose commands with results. |
+| [`1455-baseline-update.txt`](1455-baseline-update.txt) | #612 | Dated benchmark table update and retained earlier baselines. |
+| [`1456-summary.txt`](1456-summary.txt) | #612 | Delivered items, accepted residual and numbering boundary. |
+
+Residual: the mixed store+lazy p50 median is 24.07 ms against 15.60 ms on
+default, with p99 medians 68.85 ms and 66.30 ms inside the run spread. The
+numbers are loopback and tmpfs on three logical CPUs, not a 1M-row or remote
+result. Numbers 1427-1446 belong to other lanes; no earlier record was
+renumbered.

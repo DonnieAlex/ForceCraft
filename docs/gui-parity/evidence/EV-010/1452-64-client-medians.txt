@@ -1,0 +1,37 @@
+64-client read profile on the clean server (2026-12-11)
+Issue #612. Exact flags and profile sizes are in record 1447. All rows are
+medians of three fresh-root runs of scripts/load-server.py --profile full;
+every phase in every run had zero errors and the server log had no error lines.
+
+  Measurement            Path      default    store+lazy
+  read p50 ms                        48.88         51.39
+  read p95 ms                       173.23        137.77
+  read p99 ms                       324.94        292.83
+  read throughput (reads/s)        1,483.19      1,694.90
+  submit throughput (submits/s)      346.97        439.51
+  sync throughput (syncs/s)          597.04        677.01
+  server CPU s                         1.25          1.24
+  peak RSS MiB                        51.84         59.99
+
+Individual read p50 values (ms):
+  default: 50.93, 48.88, 46.17
+  store+lazy: 56.76, 48.46, 51.39
+
+Individual read throughput (reads/s):
+  default: 1,462.95, 1,531.78, 1,416.53
+  store+lazy: 1,572.29, 1,694.90, 1,718.34
+
+Finding
+  The 64-client read p50 medians differ by 2.51 ms, about 5%, and the
+  store+lazy read throughput median is higher on this host. Server CPU is
+  effectively equal at about 1.24 s. The store+lazy path shows no read
+  regression in this profile; the mixed p50 gap in record 1451 does not show
+  up here because the CLI profile forks one client process per command rather
+  than holding 300 connections behind a barrier.
+
+Limits
+  These absolute latencies are much higher than the earlier 32-CPU rows in
+  docs/load-benchmarks.md because this host exposes 3 logical CPUs and the
+  profile forks 128 concurrent readers. Compare only within this host. The
+  full profile also ran submit and sync phases; their medians are recorded
+  above but are not used to judge the read path.

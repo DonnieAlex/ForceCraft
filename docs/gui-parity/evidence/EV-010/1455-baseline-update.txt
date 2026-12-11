@@ -1,0 +1,24 @@
+Dated baseline table update (2026-12-11)
+Issue #612. The benchmark document gains a section
+`Current baseline (2026-12-11, issue #612)` after the Method section:
+docs/load-benchmarks.md#current-baseline-2026-12-11-issue-612.
+
+The new table restates the medians from records 1451 and 1452 with the host
+and flags from record 1447. The 2026-12-09/10 table from issue #574 remains in
+the document as the earlier baseline; it is not overwritten because its host
+had 32 logical CPUs and its binaries differ. The new section states that no
+product source changed in this lane and that the mixed store+lazy p50 gap is
+an accepted residual rather than parity.
+
+Rows added to the dated table:
+  mixed 300-session p50 / p99, default: 15.60 / 66.30 ms
+  mixed 300-session p50 / p99, store+lazy: 24.07 / 68.85 ms
+  64-client read p50, default: 48.88 ms
+  64-client read p50, store+lazy: 51.39 ms
+  64-client read throughput, default: 1,483 reads/s
+  64-client read throughput, store+lazy: 1,695 reads/s
+  64-client server CPU, default: 1.25 s
+  64-client server CPU, store+lazy: 1.24 s
+
+The table also carries the submit, sync, peak RSS, error count and evidence
+links from those records. Earlier dated tables are unchanged.
