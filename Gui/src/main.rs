@@ -91450,6 +91450,7 @@ mod workspace_path_security_tests {
 
     #[test]
     fn have_paths_are_confined_before_use() {
+        let _settings = SettingsTestGuard::new("have-paths");
         let root = TestRoot::new("have");
         let inside = root.0.join("file.txt");
         std::fs::write(&inside, b"body").unwrap();
@@ -92968,6 +92969,7 @@ mod search_boundary_tests {
 
     #[test]
     fn opening_find_text_keeps_text_mode_and_seeds_a_scope() {
+        let _settings = SettingsTestGuard::new("find-text-scope");
         let mut app = App::new(egui::Context::default(), None);
         app.find.scope.clear();
         app.open_find(FindMode::Text);
@@ -92992,6 +92994,7 @@ mod search_boundary_tests {
 
     #[test]
     fn service_menu_entries_have_a_reason_and_no_action() {
+        let _settings = SettingsTestGuard::new("service-menu-reasons");
         let app = App::new(egui::Context::default(), None);
         let menus = app.menu_defs();
         let (_, search) = menus
@@ -97094,6 +97097,7 @@ mod typemap_case_mirror_tests {
 
     #[test]
     fn reported_case_uses_the_last_info_reply_line() {
+        let _settings = SettingsTestGuard::new("reported-case-info");
         let mut app = App::new(egui::Context::default(), None);
         assert_eq!(app.reported_case_insensitive(), None);
         app.help_info_lines
