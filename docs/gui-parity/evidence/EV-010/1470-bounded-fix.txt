@@ -1,0 +1,16 @@
+Bounded visible rows (issue #609)
+
+Change: the tree's vertical scroll container now uses its fixed-row viewport
+mode with the existing 23 px row height and the full flattened row count. Its
+loop receives only the row indices the viewport needs, so those rows alone are
+allocated and text-measured. The container keeps the full scroll extent and
+stable row identities for the remaining rows.
+
+- Before: 11,814 rows allocated and text-measured per frame.
+- After: at most the viewport's rows (about 32 at the tested window), with
+  0.036 ms p50 of text work against 15.7 ms p50 before.
+- The full flattened row set is unchanged, so expansion state, selection ids,
+  filter results and the footer counts are untouched. Off-screen rows stay
+  reachable by scrolling, and their identities remain stable.
+- The same fixed-row viewport pattern is already used by another scroll view in
+  the same file, so this follows the file's existing behaviour.

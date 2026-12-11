@@ -1,0 +1,13 @@
+Guarded checks — task-affected commands (issue #609)
+
+- cargo test -p forcecraft-gui -- --test-threads=3 : 479 passed, 0 failed.
+  The suite had 475 tests before this lane; four were added.
+- cargo check -p forcecraft-gui : finished cleanly with no warning from this
+  change.
+- scripts/check-original-prose.sh : ok.
+- git diff --check : clean.
+- scripts/check-evidence-index.sh : ok; the numbered set is contiguous and
+  every record is named by the index.
+
+Every command ran with three-logical-CPU affinity and an isolated build
+directory. No build server or background process was left running.

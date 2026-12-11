@@ -1,0 +1,13 @@
+Correctness and boundaries (issue #609)
+
+- Both caps were verified with dedicated fixtures: a 10,050-file scan stops at
+  10,000 files and sets the truncation flag; a 34-level scan stops at depth 32
+  and sets the depth-limit flag. The footer wording for both states is unchanged.
+- Filter and visibility toggles still re-prune the cached raw tree; the raw
+  scan is not repeated. Expansion survives a refresh.
+- The selected deep file remains present in the full row set and inside the
+  bounded viewport when scrolled to its index; selection ids are unchanged.
+- Fixture rows are generated for the measurement only. The production tree
+  builders consume the same listing shape as a live reply; the draw path
+  invents no row, and no listing or server field was changed.
+- No server command, field, accepted value or short functional string changed.

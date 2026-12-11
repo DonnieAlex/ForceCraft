@@ -1,0 +1,17 @@
+Where the time goes at the caps (issue #609)
+
+- Per-frame row work: 15.7 ms p50 to allocate and text-measure 11,814 rows.
+  It repeats on every repaint although the viewport shows only about 32 rows.
+  This is the verified bottleneck and the only production path changed.
+- Expansion traversal: 0.53 ms p50 to flatten the fully expanded tree into
+  11,814 row references. This is a reference walk with no row cloning, so it is
+  not the bottleneck.
+- Text filter: 25 ms p50 to re-prune and sort the cached raw tree. The raw tree
+  is not rescanned and typed filtering debounces the re-prune. Accepted.
+- Selection: 0.38 ms p50 to find the deepest file through the raw tree.
+- Refresh: 112 ms p50 to rebuild the raw tree from 10,000 entries and re-prune
+  it. This is data work on the UI thread and is accepted with a budget.
+
+Alternatives not taken: removing rows from the cached raw tree would drop
+filtered or hidden state, and changing the listing command or its fields would
+change compatibility. Neither was attempted; no server semantics were touched.

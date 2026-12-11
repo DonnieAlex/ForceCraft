@@ -1,0 +1,18 @@
+After numbers — bounded tree draw loop (issue #609)
+
+Warm repeated runs, medians in milliseconds:
+
+run   filter    flatten   all-row text (model)   viewport text   selection   refresh
+1     25.105    0.523     17.512                 0.037           0.375       111.595
+2     25.584    0.527     16.130                 0.032           0.363       111.578
+3     25.004    0.533     17.613                 0.037           0.380       112.586
+extra 25.538    0.565     17.209                 0.033           0.376       114.479
+median-of-runs 25.105 0.527 17.209 0.036 0.376 111.595
+
+The all-row text column is kept in the harness as the model of the old
+draw-loop shape; it is no longer what the production draw path does. The
+viewport text column is the shape now in production.
+
+Filter, flatten, selection and refresh are unchanged within run-to-run noise:
+the bounded-row change affects painting only. No improvement is claimed for
+those four operations. Their medians are the accepted budget in 1475.
