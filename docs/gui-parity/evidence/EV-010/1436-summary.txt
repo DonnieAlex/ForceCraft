@@ -1,0 +1,11 @@
+Summary
+
+A two-user conflict was seeded on a disposable loopback server. The GUI's Auto
+Resolve page accepted it with the Safe strategy; the server moved the record to
+`copy from` and the workspace held the incoming revision. Re-opening that file
+through the Re-resolve… entry point listed it as resolved, accepted a new merged
+buffer, moved the server record to `edit from`, and replaced the local bytes.
+Focused tests cover both paths, the disabled-control reasons, and the read-only
+write case; the full GUI suite and the targeted checks are recorded in 1434.
+
+Artifacts in this lane: 1427-1436 only. Earlier numbered records are unchanged.

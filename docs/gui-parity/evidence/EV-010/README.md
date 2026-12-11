@@ -5,10 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-10): 1426 numbered records, contiguous 1-1426, and every
+Index status (2026-12-11): 1436 numbered records, contiguous 1-1436, and every
 record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
-1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597) and
-1417-1426 (#598) were added in order.The earlier 1-597 records are unchanged. The batch 2sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
+1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
+1417-1426 (#598) and 1427-1436 (#606) were added in order.The earlier 1-597 records are unchanged. The batch 2sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
 adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4016,3 +4016,24 @@ per-extension association dialog was captured; language selection and charset
 conversion remain explicit unavailable states. The 1407-1416 gap belongs to
 the parallel lane. No numbered record was renumbered, and no vendor text,
 asset, icon, font or translation was added.
+
+## Auto Resolve and re-resolve cycle (issue #606, 2026-12-11)
+
+A seeded two-user conflict was accepted by the Auto Resolve page, then reopened
+and accepted again through the Re-resolve… entry point. The server records and
+workspace bytes were checked after each step; a read-only workspace file exposed
+and fixed a write failure in the second path. This lane owns 1427-1436; later
+lanes own 1437 and above.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1427-resolve-seed-and-environment.txt`](1427-resolve-seed-and-environment.txt) | #606 | Disposable loopback setup, two users and workspaces, the integrated conflict and the safe-accept boundary. |
+| [`1428-auto-resolve-page.png`](1428-auto-resolve-page.png) | P0-6 | Auto Resolve page after the acceptance: one file `resolved (safe)`, the Safe strategy selected, the session resolved list and the command log. |
+| [`1429-auto-resolve-server-state.txt`](1429-auto-resolve-server-state.txt) | #606 | Empty unresolved query, `copy from` server record and incoming workspace bytes after Auto Resolve. |
+| [`1430-re-resolve-result.png`](1430-re-resolve-result.png) | P0-6 | Reopened resolved file on the Interactive page, `resolved (Merged)`, the resolved list and the second acceptance in the log. |
+| [`1431-reresolve-server-state.txt`](1431-reresolve-server-state.txt) | #606 | Same record moved to `edit from`, new workspace bytes, and the read-only write fix. |
+| [`1432-resolve-command-transcript.txt`](1432-resolve-command-transcript.txt) | #606 | Preview, safe auto flag, resolved query and force accept lines with server results. |
+| [`1433-focused-tests.txt`](1433-focused-tests.txt) | #606 | Four focused tests for both paths, the disabled reasons and the read-only write. |
+| [`1434-checks.txt`](1434-checks.txt) | #606 | Full GUI suite, GUI check, prose and whitespace checks. |
+| [`1435-status-and-boundary.txt`](1435-status-and-boundary.txt) | P0-6 | Verified items, unchanged submit item, safe-resolve boundary and diff residual. |
+| [`1436-summary.txt`](1436-summary.txt) | #606 | Outcome of the two resolve passes and the owned evidence range. |

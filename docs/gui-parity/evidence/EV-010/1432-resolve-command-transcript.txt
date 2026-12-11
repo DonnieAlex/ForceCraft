@@ -1,0 +1,20 @@
+Resolve commands recorded by the GUI in this run
+
+Preview before acceptance
+  fcc: user-resolve -n //depot/tgt.txt
+  <ws-target>/tgt.txt - merging //depot/src.txt#2
+
+Auto acceptance
+  fcc: user-resolve -as <ws-target>/tgt.txt
+  //merger-ws/tgt.txt#1 - copy from //depot/src.txt#2
+
+Re-resolve review and second acceptance
+  fcc: user-resolved
+  fcc: user-diff -du //depot/tgt.txt
+  fcc: user-resolve -af <ws-target>/tgt.txt
+  //depot/tgt.txt#1 - edit from //depot/src.txt#2
+
+The first decision used the safe auto strategy; the second used the force form
+because the merged buffer was client-owned. Neither command recreated the
+conflict. The embedded diff on the re-resolve page still showed the earlier
+source-versus-target snapshot, which is recorded as a residual in 1435.
