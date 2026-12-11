@@ -1,0 +1,25 @@
+EV-010 1446 — additive keyboard selection summary (issue #607, 2026-12-11)
+
+Delivered:
+  - Ctrl/Cmd+Shift+arrow, Home, End and Page keys add the anchor-to-target
+    range to the existing selection in both flat and tree-shaped tables;
+  - plain Shift still replaces the range, plain arrow still selects one row,
+    Ctrl/Cmd+arrow still moves the lead without dropping the set, and Ctrl+A
+    still selects every visible row;
+  - Ctrl+Shift letter chords remain with the shortcut registry; an arrow key
+    is not a chord and dispatches no command;
+  - selection indices stay inside the loaded row model, including at the
+    first and last rows and after a stale anchor, with no fabricated rows;
+  - six new focused GUI tests and one added shortcut assertion, with no
+    preference key or settings migration.
+
+Checks: full GUI suite 464 passed; focused selection module 18 passed;
+shortcut filter 1 passed; GUI compile clean; original-prose check ok;
+patch whitespace check clean. The evidence index still reports the parallel
+1427-1436 gap.
+
+Residual: the live check was in-process with real key events on the production
+handler; no desktop pointer/key capture or window-manager forwarding check was
+performed in this lane. Command dispatch, server state and bulk actions were
+not changed. This lane owns 1437-1446; later lanes own 1447 onward, and no
+earlier record was renumbered.

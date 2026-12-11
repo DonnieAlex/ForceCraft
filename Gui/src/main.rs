@@ -13560,6 +13560,20 @@ fn resolve_has_unsaved(window: &ResolveWindow) -> bool {
     window.records.iter().any(|record| record.merged_dirty)
 }
 
+/// The reason shown on a disabled Auto Resolve button. Keeping this beside the
+/// enablement check lets a focused test pin each refusal to its own sentence.
+fn resolve_auto_disabled_reason(idle: bool, selected: usize, over_limit: bool) -> &'static str {
+    if selected == 0 {
+        "Select at least one unresolved file."
+    } else if over_limit {
+        "Too many files for auto resolve; use Interactive."
+    } else if !idle {
+        "Wait for the current operation to finish."
+    } else {
+        ""
+    }
+}
+
 /// Parse one `resolve -n` / `resolved` record. The server implementations in
 /// the server prints a workspace path (or, from older builds, the depot path)
 /// followed by the incoming revision; this parser accepts either form.
@@ -32882,6 +32896,107 @@ impl App {
                     .memory_mut(|memory| memory.request_focus(id));
             }
         }
+        // Acceptance hook: drive the Auto Resolve page and the Re-resolve
+        // review through the same entry points as the visible controls, for a
+        // run that has no pointer input. Inert unless the flow name is set.
+        static RESOLVE_FLOW_STAGE: std::sync::atomic::AtomicU8 =
+            std::sync::atomic::AtomicU8::new(0);
+        if let Ok(flow) = std::env::var("FORCECRAFT_GUI_RESOLVE_FLOW") {
+            let idle = self.started
+                && self.connected
+                && self.busy.is_none()
+                && self.queued.is_empty();
+            let stage = RESOLVE_FLOW_STAGE.load(std::sync::atomic::Ordering::Relaxed);
+            if idle {
+                match (flow.trim().to_ascii_lowercase().as_str(), stage) {
+                    ("auto", 0) => {
+                        let target =
+                            std::env::var("FORCECRAFT_GUI_RESOLVE_TARGET").unwrap_or_default();
+                        self.open_resolve_dialog(vec![target], true, false);
+                        RESOLVE_FLOW_STAGE.store(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ("auto", 1) if !self.resolve.previewing && !self.resolve.records.is_empty() => {
+                        self.resolve.page = ResolvePage::Auto;
+                        self.resolve.strategy = ResolveStrategy::Safe;
+                        for record in &mut self.resolve.records {
+                            if !record.resolved {
+                                record.selected = true;
+                            }
+                        }
+                        self.resolve.confirm = Some(ResolveConfirm {
+                            title: "Auto Resolve".to_string(),
+                            message: "Apply 'safe' to the selected file(s)?".to_string(),
+                            warning: None,
+                            action: ResolveConfirmAction::Auto,
+                        });
+                        RESOLVE_FLOW_STAGE.store(2, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ("auto", 2) if self.resolve.confirm.is_some() => {
+                        if let Some(confirm) = self.resolve.confirm.take() {
+                            if matches!(confirm.action, ResolveConfirmAction::Auto) {
+                                self.apply_resolve_auto();
+                            }
+                        }
+                        RESOLVE_FLOW_STAGE.store(3, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ("auto", 3)
+                        if !self.resolve.applying
+                            && self.resolve.records.iter().any(|record| record.resolved) =>
+                    {
+                        RESOLVE_FLOW_STAGE.store(4, std::sync::atomic::Ordering::Relaxed);
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                    }
+                    ("reresolve", 0) => {
+                        self.open_resolve_dialog(Vec::new(), false, true);
+                        RESOLVE_FLOW_STAGE.store(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ("reresolve", 1)
+                        if !self.resolve.previewing && !self.resolve.records.is_empty() =>
+                    {
+                        let depot = self.resolve.records[0].depot.clone();
+                        let edited = std::env::var("FORCECRAFT_GUI_RESOLVE_MERGED").unwrap_or_default();
+                        if let Some(record) = self
+                            .resolve
+                            .records
+                            .iter_mut()
+                            .find(|record| record.depot == depot)
+                        {
+                            record.merged_loaded = true;
+                            record.merged = edited;
+                            record.merged_dirty = true;
+                        }
+                        self.resolve.confirm = Some(ResolveConfirm {
+                            title: "Accept Merged".to_string(),
+                            message: format!(
+                                "Write the merged buffer and mark this file resolved?\n\n{depot}"
+                            ),
+                            warning: None,
+                            action: ResolveConfirmAction::Accept {
+                                depot,
+                                side: ResolveAccept::Merged,
+                            },
+                        });
+                        RESOLVE_FLOW_STAGE.store(2, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ("reresolve", 2) if self.resolve.confirm.is_some() => {
+                        if let Some(confirm) = self.resolve.confirm.take() {
+                            if let ResolveConfirmAction::Accept { depot, side } = confirm.action {
+                                self.apply_resolve_accept(&depot, side);
+                            }
+                        }
+                        RESOLVE_FLOW_STAGE.store(3, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ("reresolve", 3)
+                        if !self.resolve.applying
+                            && self.resolve.records.iter().any(|record| record.resolved) =>
+                    {
+                        RESOLVE_FLOW_STAGE.store(4, std::sync::atomic::Ordering::Relaxed);
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                    }
+                    _ => {}
+                }
+            }
+        }
         if APPLIED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -35630,6 +35745,34 @@ impl App {
             self.selected_rows[slot].insert(row);
         }
         self.selected_row[slot] = Some(index);
+        self.selection_anchor[slot] = Some(anchor);
+    }
+
+    /// Add the range between the anchor and `index` to the rows already
+    /// selected. Ctrl+Shift+arrow uses this so rows picked earlier with
+    /// Ctrl+click or a previous additive step stay selected; plain Shift+arrow
+    /// keeps replacing the range instead. `row_count` is the loaded row model,
+    /// so neither end of the range can name a row that is not displayed.
+    fn add_selection_range_to(&mut self, tab: MainTab, index: usize, row_count: usize) {
+        if row_count == 0 {
+            return;
+        }
+        let slot = tab.index();
+        let last = row_count - 1;
+        let target = index.min(last);
+        let anchor = self.selection_anchor[slot]
+            .or(self.selected_row[slot])
+            .unwrap_or(target)
+            .min(last);
+        let (first, end) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        for row in first..=end {
+            self.selected_rows[slot].insert(row);
+        }
+        self.selected_row[slot] = Some(target);
         self.selection_anchor[slot] = Some(anchor);
     }
 
@@ -39713,8 +39856,24 @@ impl App {
         if local.is_empty() {
             return Err("No workspace path is known for this file.".to_string());
         }
-        std::fs::write(&local, content)
-            .map_err(|error| format!("Write {local}: {error}"))?;
+        // A submitted or synced workspace file can be read-only. A resolution
+        // still has to write the accepted bytes, then put the mode back.
+        let path = std::path::Path::new(&local);
+        let previous = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+        #[cfg(unix)]
+        if let Some(mut writable) = previous.clone() {
+            use std::os::unix::fs::PermissionsExt;
+            if writable.readonly() {
+                writable.set_mode(writable.mode() | 0o200);
+                let _ = std::fs::set_permissions(path, writable);
+            }
+        }
+        let written = std::fs::write(path, content);
+        #[cfg(unix)]
+        if let Some(permissions) = previous {
+            let _ = std::fs::set_permissions(path, permissions);
+        }
+        written.map_err(|error| format!("Write {local}: {error}"))?;
         if let Some(record) = self
             .resolve
             .records
@@ -40432,6 +40591,12 @@ impl App {
 
     /// Keyboard navigation for the focused data table. Returns the row that
     /// should be scrolled into view, if any.
+    ///
+    /// Plain arrow selects one row; Shift+arrow replaces the range from the
+    /// anchor; Ctrl/Cmd+arrow moves the anchor and lead without dropping the
+    /// selected set; Ctrl/Cmd+Shift+arrow adds the traversed range to that set.
+    /// Letter chords such as Ctrl+Shift+G belong to the shortcut registry and
+    /// never enter this navigation branch.
     fn handle_table_keyboard(
         &mut self,
         ctx: &egui::Context,
@@ -40507,7 +40672,11 @@ impl App {
                 self.on_row_selected(tab, target, row);
             }
             if shift {
-                self.extend_selection_to(tab, target);
+                if ctrl {
+                    self.add_selection_range_to(tab, target, len);
+                } else {
+                    self.extend_selection_to(tab, target);
+                }
             } else if ctrl {
                 // Move the anchor/lead without discarding the selected set.
                 self.selection_anchor[tab.index()] = Some(target);
@@ -58538,15 +58707,8 @@ impl App {
                             );
                         }
                     }
-                    let disabled_reason = if selected == 0 {
-                        "Select at least one unresolved file."
-                    } else if over_limit {
-                        "Too many files for auto resolve; use Interactive."
-                    } else if !idle {
-                        "Wait for the current operation to finish."
-                    } else {
-                        ""
-                    };
+                    let disabled_reason =
+                        resolve_auto_disabled_reason(idle, selected, over_limit);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -81765,6 +81927,140 @@ mod resolve_state_tests {
         assert!(resolve_result_for_target(&results, "/ws/sub/f.txt#2").is_some());
         assert!(resolve_result_for_target(&results, "/ws/other.txt").is_none());
     }
+
+    #[test]
+    fn auto_control_reports_each_disabled_reason() {
+        assert_eq!(
+            resolve_auto_disabled_reason(true, 0, false),
+            "Select at least one unresolved file."
+        );
+        assert_eq!(
+            resolve_auto_disabled_reason(true, RESOLVE_AUTO_LIMIT + 1, true),
+            "Too many files for auto resolve; use Interactive."
+        );
+        assert_eq!(
+            resolve_auto_disabled_reason(false, 1, false),
+            "Wait for the current operation to finish."
+        );
+        assert_eq!(resolve_auto_disabled_reason(true, 1, false), "");
+        assert_eq!(ResolveStrategy::Safe.flag(), "-as");
+    }
+
+    #[test]
+    fn safe_auto_result_records_the_file_and_its_acceptance() {
+        let (mut app, _settings) = test_app("resolve-auto-safe");
+        let path = "/ws/auto.txt";
+        app.resolve.page = ResolvePage::Auto;
+        app.resolve.strategy = ResolveStrategy::Safe;
+        app.resolve.records = vec![record(path, true)];
+        app.resolve.resolved.clear();
+        app.busy = Some(Job::ResolveApply);
+        app.resolve.apply_paths = vec![path.to_string()];
+        app.resolve.apply_strategy = Some(ResolveStrategy::Safe);
+        app.resolve.capture =
+            format!("{path} - copy from //depot/src.txt#2\n").to_string();
+
+        app.finish_resolve_apply(false);
+
+        let accepted = &app.resolve.records[0];
+        assert!(accepted.resolved);
+        assert!(!accepted.selected, "an accepted file leaves the auto selection");
+        assert_eq!(accepted.resolved_by, "safe");
+        assert_eq!(app.resolve.resolved.len(), 1);
+        assert_eq!(app.resolve.resolved[0].depot, path);
+        assert_eq!(app.status, "Resolved 1 file(s)");
+        assert!(app.resolve.error.is_none());
+    }
+
+    #[test]
+    fn re_resolve_lists_a_resolved_file_and_accepts_a_new_merged_buffer() {
+        let (mut app, _settings) = test_app("resolve-reresolve");
+        let path = "/ws/again.txt";
+        app.resolve.preview_is_resolved = true;
+        app.resolve.capture =
+            format!("{path} - copy from //depot/src.txt#2\n").to_string();
+
+        app.finish_resolve_preview(false);
+
+        assert_eq!(app.resolve.records.len(), 1);
+        assert!(app.resolve.records[0].resolved);
+        assert_eq!(app.resolve.records[0].depot, path);
+        assert_eq!(app.resolve.resolved.len(), 1);
+
+        let local = std::env::temp_dir().join(format!(
+            "forcecraft-gui-reresolve-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        app.resolve.records[0].local = local.to_string_lossy().into_owned();
+        let merged = "re-resolved content\n";
+        app.write_resolve_source(path, merged).expect("merged buffer writes");
+        assert_eq!(std::fs::read_to_string(&local).expect("workspace bytes"), merged);
+
+        finish_accept(
+            &mut app,
+            ResolveAccept::Merged,
+            &format!("{path} - edit from //depot/src.txt#2\n"),
+            path,
+        );
+
+        let record = &app.resolve.records[0];
+        assert!(record.resolved);
+        assert_eq!(record.resolved_by, "Merged");
+        assert_eq!(app.resolve.resolved.len(), 1, "the same file stays in the list");
+        assert_eq!(
+            std::fs::read_to_string(&local).expect("workspace bytes after re-resolve"),
+            merged
+        );
+        let _ = std::fs::remove_file(&local);
+    }
+
+    #[test]
+    fn accepted_resolve_writes_a_read_only_workspace_file_and_restores_its_mode() {
+        let (mut app, _settings) = test_app("resolve-readonly");
+        let path = "/ws/locked.txt";
+        let local = std::env::temp_dir().join(format!(
+            "forcecraft-gui-readonly-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::write(&local, b"before\n").expect("fixture is writable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o444))
+                .expect("fixture can be made read-only");
+        }
+        app.resolve.records = vec![{
+            let mut item = record(path, false);
+            item.local = local.to_string_lossy().into_owned();
+            item
+        }];
+
+        app.write_resolve_source(path, "after\n")
+            .expect("a read-only file still accepts a resolve result");
+
+        assert_eq!(
+            std::fs::read_to_string(&local).expect("workspace bytes"),
+            "after\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&local)
+                .expect("fixture still exists")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o444, "the original mode is restored");
+        }
+        let _ = std::fs::remove_file(&local);
+    }
 }
 
 #[cfg(test)]
@@ -91277,6 +91573,250 @@ mod selection_keyboard_tests {
     }
 
     #[test]
+    fn ctrl_arrow_moves_the_anchor_without_discarding_rows() {
+        let (mut app, _settings) = test_app("selection-keys-ctrl-move");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+
+        app.select_single(tab, 1);
+        app.toggle_row(tab, 3);
+        assert_eq!(selected(&app, tab), vec![1, 3]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, egui::Modifiers::CTRL, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(4)
+        );
+        assert_eq!(selected(&app, tab), vec![1, 3], "Ctrl+arrow keeps the set");
+        assert_eq!(app.selection_anchor[tab.index()], Some(4));
+        assert_eq!(app.selected_row[tab.index()], Some(4));
+    }
+
+    #[test]
+    fn ctrl_shift_arrow_adds_the_range_to_a_disjoint_selection() {
+        let (mut app, _settings) = test_app("selection-keys-ctrl-shift-add");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        app.select_single(tab, 1);
+        app.toggle_row(tab, 4);
+        assert_eq!(selected(&app, tab), vec![1, 4]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(3)
+        );
+        assert_eq!(selected(&app, tab), vec![1, 3, 4]);
+        assert_eq!(app.selection_anchor[tab.index()], Some(4));
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(2)
+        );
+        assert_eq!(selected(&app, tab), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn plain_shift_arrow_still_replaces_the_range() {
+        let (mut app, _settings) = test_app("selection-keys-plain-shift");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+
+        app.select_single(tab, 1);
+        app.toggle_row(tab, 4);
+        assert_eq!(selected(&app, tab), vec![1, 4]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, egui::Modifiers::SHIFT, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(3)
+        );
+        assert_eq!(selected(&app, tab), vec![3, 4], "the disjoint row is dropped");
+        assert_eq!(app.selection_anchor[tab.index()], Some(4));
+    }
+
+    #[test]
+    fn ctrl_shift_arrow_grows_the_range_and_keeps_rows_already_passed() {
+        let (mut app, _settings) = test_app("selection-keys-ctrl-shift-grow");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        app.select_single(tab, 2);
+        for (key, expected) in [
+            (egui::Key::ArrowDown, Some(3)),
+            (egui::Key::ArrowDown, Some(4)),
+            (egui::Key::ArrowUp, Some(3)),
+        ] {
+            assert_eq!(
+                press(&ctx, key, ctrl_shift, || {
+                    app.handle_table_keyboard(&ctx, tab, &rows, 2)
+                }),
+                expected
+            );
+        }
+        assert_eq!(selected(&app, tab), vec![2, 3, 4]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, egui::Modifiers::SHIFT, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(2)
+        );
+        assert_eq!(selected(&app, tab), vec![2], "plain Shift still shrinks");
+    }
+
+    #[test]
+    fn ctrl_shift_arrow_clamps_at_both_loaded_row_boundaries() {
+        let (mut app, _settings) = test_app("selection-keys-ctrl-shift-bounds");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        app.select_single(tab, 0);
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(0),
+            "ArrowUp clamps at the first loaded row"
+        );
+        assert_eq!(selected(&app, tab), vec![0]);
+
+        app.toggle_row(tab, 4);
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(4),
+            "ArrowDown clamps at the last loaded row"
+        );
+        assert_eq!(selected(&app, tab), vec![0, 4]);
+
+        for expected in [Some(3), Some(2), Some(1), Some(0)] {
+            assert_eq!(
+                press(&ctx, egui::Key::ArrowUp, ctrl_shift, || {
+                    app.handle_table_keyboard(&ctx, tab, &rows, 2)
+                }),
+                expected
+            );
+        }
+        assert_eq!(selected(&app, tab), vec![0, 1, 2, 3, 4]);
+        assert!(
+            selected(&app, tab).iter().all(|index| *index < rows.len()),
+            "no index outside the loaded rows is ever selected"
+        );
+
+        let empty: Vec<TableRow> = Vec::new();
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &empty, 2)
+            }),
+            None,
+            "an empty row model adds nothing"
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_arrow_adds_across_tree_rows() {
+        let (mut app, _settings) = test_app("selection-keys-ctrl-shift-tree");
+        let tab = MainTab::Pending;
+        app.active_tab = tab;
+        app.pending_changes = [10, 11]
+            .into_iter()
+            .map(|number| ChangeEntry {
+                number,
+                date: String::new(),
+                user: "alice".to_string(),
+                client: "ws".to_string(),
+                description: format!("change {number}"),
+            })
+            .collect();
+        app.pending = ["//depot/a.txt", "//depot/b.txt"]
+            .into_iter()
+            .map(|depot| FileEntry {
+                depot: depot.to_string(),
+                rev: 1,
+                change: 10,
+                action: "edit".to_string(),
+                kind: "text".to_string(),
+                locked: false,
+            })
+            .collect();
+        app.expanded_changes = [10, 11].into_iter().collect();
+        let rows = app.visible_rows(tab);
+        let head_11 = rows
+            .iter()
+            .position(|row| row.cells.first().is_some_and(|c| c.text == "11"))
+            .expect("the second change row is visible");
+        let b_row = rows
+            .iter()
+            .position(|row| row.path.as_deref() == Some("//depot/b.txt"))
+            .expect("the loaded file row is visible");
+        assert!(
+            head_11 > b_row + 1,
+            "shelved placeholder rows are part of the model"
+        );
+        let ctx = egui::Context::default();
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        app.select_single(tab, b_row);
+        app.toggle_row(tab, head_11);
+        assert_eq!(selected(&app, tab), vec![b_row, head_11]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(head_11 - 1)
+        );
+        assert_eq!(selected(&app, tab), vec![b_row, head_11 - 1, head_11]);
+        assert_eq!(
+            app.selected_change,
+            Some(10),
+            "the lead tree row drives the detail selection"
+        );
+        assert_eq!(
+            app.selection_paths(tab),
+            vec!["//depot/b.txt".to_string()],
+            "bulk actions use the loaded row paths"
+        );
+    }
+
+    #[test]
     fn enter_and_double_click_run_the_row_primary_action() {
         let (mut app, _settings) = test_app("selection-enter");
         app.active_tab = MainTab::Pending;
@@ -96229,6 +96769,13 @@ mod client_correctness_tests {
                 ctx.input(|input| shortcut_input_action(input, &bindings))
             }),
             Some(ShortcutCommand::FindFile)
+        );
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, ctrl_shift, || {
+                ctx.input(|input| shortcut_input_action(input, &bindings))
+            }),
+            None,
+            "arrow navigation is not a registered letter chord"
         );
         let mut colliding = bindings.clone();
         colliding.chords[ShortcutCommand::Print.index()] = "Ctrl+G".to_string();

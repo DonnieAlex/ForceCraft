@@ -18,7 +18,7 @@ Every command ran pinned to CPUs 0-2 with at most three build jobs.
     -> no output, exit 0
 
   ./scripts/check-evidence-index.sh
-    -> ok before this lane: 1426 numbered files, contiguous 1..1426, all
-       indexed. The 1427-1446 numbers belong to other lanes that have not
-       landed on this branch, so the index cannot be contiguous through 1456
-       here. No earlier number was moved or renumbered.
+    -> after origin/master was merged into this branch: ok, 1456 numbered
+       files, contiguous 1..1456, all indexed. Before the merge the 1427-1446
+       records were still on mainline, so the check reported that interval;
+       no earlier number was moved or renumbered.

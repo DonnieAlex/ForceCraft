@@ -1,0 +1,15 @@
+EV-010 1445 — keyboard row update (issue #607, 2026-12-11)
+
+The P0-9 implementation note no longer describes Ctrl+Shift+arrow as pending.
+It now records the additive union semantics, the unchanged plain Shift and
+Ctrl behaviour, and the preserved letter chords, with the six focused tests
+and the live dispatch check linked here.
+
+The status line notes the additional keyboard verification date and this
+evidence range while keeping the earlier acceptance claims intact. No other
+P0 row was marked complete, and no item was presented as gated before the
+checks in EV-010 1443 and 1444 had run.
+
+Residual recorded in the same row: no pointer-driven desktop capture of the
+modifier matrix was taken in this lane, so the live claim covers in-process
+key dispatch rather than window-manager key forwarding.
