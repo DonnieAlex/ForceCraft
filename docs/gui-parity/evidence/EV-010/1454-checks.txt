@@ -1,0 +1,24 @@
+Checks run in the worktree (2026-12-11)
+Issue #612. Working directory ../fc-wt-612, branch issue/612-mixed-latency.
+Every command ran pinned to CPUs 0-2 with at most three build jobs.
+
+  CARGO_TARGET_DIR=<shared build directory> \
+    cargo test -p forcecraft --bin forcecraft -- --test-threads=3
+    -> 471 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;
+       68.08 s
+
+  CARGO_TARGET_DIR=<shared build directory> \
+    cargo check -p forcecraft
+    -> Finished `dev` profile
+
+  ./scripts/check-original-prose.sh
+    -> original-prose: ok
+
+  git diff --check
+    -> no output, exit 0
+
+  ./scripts/check-evidence-index.sh
+    -> after origin/master was merged into this branch: ok, 1456 numbered
+       files, contiguous 1..1456, all indexed. Before the merge the 1427-1446
+       records were still on mainline, so the check reported that interval;
+       no earlier number was moved or renumbered.

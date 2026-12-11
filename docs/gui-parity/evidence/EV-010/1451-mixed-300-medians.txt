@@ -1,0 +1,28 @@
+Mixed 300-session profile on the clean server (2026-12-11)
+Issue #612. Exact flags and binaries are in record 1447. There was no code
+change in this lane, so these rows compare the two metadata modes on the same
+binary rather than a before/after pair.
+
+Medians of three fresh-root runs, zero errors in every run:
+
+  Path      p50 ms  p95 ms  p99 ms  max ms  peak RSS  server threads
+  default    15.60   49.01   66.30   68.49    35 MiB             252
+  store      24.07   64.53   68.85   69.46    47 MiB             292
+
+Individual runs:
+
+  Path      run   p50 ms  p95 ms  p99 ms  max ms  elapsed s
+  default     1     9.43   49.01   72.70   75.46       0.161
+  default     2    15.60   39.00   41.81   43.10       0.130
+  default     3    17.89   65.24   66.30   68.49       0.150
+  store       1    21.27   64.53   68.85   69.23       1.156
+  store       2    24.07   63.57   75.23   78.50       0.155
+  store       3    25.17   66.93   68.82   69.46       0.134
+
+Result
+  Store+lazy p50 is 8.47 ms above default (24.07 against 15.60 ms). The p99
+  medians differ by 2.55 ms, which is inside the 41.81-72.70 ms spread of the
+  default runs. Every store run is slower at p50 than every default run, so
+  the p50 residual is consistent within this host; it is not a parity claim.
+  Record 1449 attributes it to read-lock and commit waits, and record 1450
+  records why no bounded change was applied.

@@ -1,0 +1,39 @@
+Bounded-change evaluation for the mixed residual (2026-12-11)
+Issue #612. Method and binaries are in record 1447.
+
+Candidate tested: remove the artificial commit window
+  FORCECRAFT_GROUP_COMMIT_MS=0 is an existing public setting. It keeps the
+  rule that a release is acknowledged only after its commit, so durability is
+  unchanged; it only removes the deliberate 2 ms coalescing delay. Two
+  interleaved sets of three fresh-root mixed runs in store+lazy mode used the
+  clean server. All twelve runs had zero errors.
+
+  Set 1 p50 ms   window 2 ms: 14.05, 18.51, 13.45 (median 14.05)
+                 window 0 ms: 14.38,  7.73, 17.14 (median 14.38)
+  Set 2 p50 ms   window 2 ms: 17.25, 11.27, 18.59 (median 17.25)
+                 window 0 ms: 13.35, 14.28, 11.29 (median 13.35)
+  p99 ms ranged 29.34-50.42 across the twelve runs.
+
+  One set shows no gain and the other shows a 3.90 ms median gain, inside this
+  host's run-to-run spread. There is no stable improvement to justify making a
+  different default: it would also change how many releases share one commit
+  in every mode. The setting was left at its 2 ms default and no source change
+  was made for this candidate.
+
+Other bounded changes considered and rejected
+  - Taking one access snapshot per listing instead of one check per row would
+    stop repeated read-lock acquisitions, but it would evaluate access rules
+    against a stale snapshot and therefore weaken the access check. Rejected.
+  - Caching compact listing rows in the bounded metadata cache would need
+    invalidation on every mutation to keep digest metadata and ordering
+    correct, and it reintroduces materialization of a match set. Rejected.
+  - Warming or enlarging the read-only connection pool would raise idle memory
+    beyond the existing 16-connection-per-root bound and does not address the
+    read-lock and commit waits measured in record 1449. Rejected.
+  - Acknowledging a release before its commit completes would remove the wait
+    by breaking the durability rule. Rejected.
+
+Decision
+  No change met every constraint: exact digest metadata, bounded caches,
+  depot ordering, live access checks and commit-before-release durability.
+  The residual is recorded with numbers rather than claimed as closed.

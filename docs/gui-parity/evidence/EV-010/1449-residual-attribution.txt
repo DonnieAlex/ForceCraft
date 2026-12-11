@@ -1,0 +1,44 @@
+What actually consumes the mixed store+lazy p50 (2026-12-11)
+Issue #612. Method and binaries are in record 1447; latencies in record 1448.
+
+The counter build (SHA-256 31f12b31...) added phase timers to the store
+listing loop and the commit-ticket wait. Each of these three mixed store+lazy
+runs saw 150 listings and 153 commit tickets; the mixed split supplies 151 add
+commands. Counters are
+cumulative wall milliseconds over worker threads, so a row can exceed wall
+time; they attribute work, they do not add to latency.
+
+  Phase                        run 1     run 2     run 3
+  command p50 ms               15.05     18.10     15.56
+  listing total ms            726.2     284.1     380.1
+    connection checkout ms      31.4       9.9      14.4
+    statement prepare ms      101.0      28.9      31.3
+    query start ms              0.0       0.0       0.0
+    row decode ms               0.2       0.5       0.2
+    read-lock wait ms         572.0     226.0     319.8
+    access check ms             0.0       0.0       0.0
+    visit / frame ms           14.3      11.1       5.6
+  commit ack wait ms         1373.6    1321.8    1806.4
+  save work ms                 30.5      23.1      40.1
+  deferred commits               0         0         0
+
+Reading
+  The access rule itself and JSON decoding are effectively free here. Nearly
+  all listing time is waiting for the shared read lock (79-84% of the listing
+  total), which happens while the add half mutates state and its writer saves.
+  Each commit ticket waits roughly 9-12 ms on average while the actual save
+  work is about 0.15-0.26 ms per ticket; the wait is batching and queueing,
+  not SQLite work. No ticket was deferred, so no retry path is involved.
+
+  The cold bounded read pool is still real: the all-files control in record
+  1448 has one 47.41 ms p50 run, and the larger counter set in record 1298
+  measured 574 ms of checkout and 1,957 ms of statement prepare across 150
+  listings on a different host. In the mixed shape on this host, checkout and
+  prepare sum to 39-132 ms per run, well below the read-lock and commit waits.
+
+Attribution
+  Both mechanisms from records 1298 and 1303 exist. For this host's mixed
+  p50, the dominant term is the overlap of listing read-lock waits with
+  commit acknowledgement waits; cold connection checkout and statement
+  preparation add variance but are not the main p50 term. Changing the
+  artificial commit window did not remove the gap reliably (record 1450).

@@ -1,0 +1,27 @@
+Correctness boundary for the accepted residual (2026-12-11)
+Issue #612. No product source is changed by this lane.
+
+  - Digest metadata and byte-exact content are untouched: no read handler,
+    blob path or output frame was edited.
+  - Cache bounds are untouched: the 16-connection-per-root read pool, the
+    metadata entry/byte limits and the content cache budgets keep their
+    shipped values. No pool was warmed or enlarged.
+  - Ordering is untouched: the same indexed and ordered store queries and the
+    same snapshot matcher are used. No listing rows are cached across commands.
+  - Access checks are untouched: every row still calls the existing live
+    access rule under a fresh state read lock, and view filtering stays where
+    it was. The rejected snapshot idea in record 1450 would have changed this.
+  - Durability is untouched: every release still waits for its commit ticket,
+    strict mode still commits on the command thread, and the group commit
+    window stayed at its 2 ms default in every published row.
+  - The temporary counter source was reverted from the worktree and the clean
+    server was rebuilt; the published binaries and the current tree agree.
+  - No asset, generated file, binary, copied text or external artifact was
+    added. Changes are limited to numbered evidence and the dated benchmark
+    table.
+
+Scope
+  The numbers cover a small-root store on loopback and tmpfs with 300 queued
+  connections and a 64-client CLI profile on a 3-logical-CPU host. They are not
+  a 1M-row claim, not a TLS or remote-disk result, and not a claim that the
+  two metadata modes have identical latency.
