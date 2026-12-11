@@ -1,0 +1,28 @@
+Non-PNG thumbnails without an external converter — summary (2026-12-11)
+
+Delivered
+  JPEG/JPG, GIF, BMP and WebP local thumbnails are decoded inside the GUI,
+  downscaled to the largest grid cell and validated as PNG before the existing
+  texture cache. The per-file byte cap, source side and pixel caps, the
+  ten-second wait, the encoded output cap and the explicit refusal messages are
+  retained. Unsupported images and missing local files still show a typed icon
+  with a reason. No conversion program is started for a supported format.
+
+Checks
+  The focused thumbnail suite has 18 passing tests, the full GUI suite has 474
+  passing tests, the compile, prose and patch checks are clean, and the licence
+  audit passes with four pre-existing review entries. See 1495 for the commands
+  and exact results.
+
+Residual
+  This lane did not capture a new live GUI frame; the earlier 80/160 captures
+  remain in 969-978. The WebP fixture is lossless and no lossy sample was
+  generated here. A decode that misses the ten-second wait cannot be cancelled
+  once started, although its allocation is bounded by the decoder limits and
+  its result is discarded. The stored-preview pass is still scoped to folders
+  with a scene row, and the cache-byte cap is still a unit-test claim rather
+  than a live folder of that size.
+
+Numbering
+  Records 1487-1496 are added here. The 1467-1486 range is reserved for lanes
+  that merge first; it is not renumbered or filled by this change.

@@ -1,0 +1,15 @@
+JPEG thumbnails decoded in process (2026-12-11)
+
+A generated 200x100 JPEG fixture was read through the local thumbnail entry
+point with an eight-megabyte file cap. It produced PNG bytes whose recorded
+dimensions were 160x80, so the aspect ratio was kept while the largest grid
+cell bound was respected. The same result was returned for the jpg and jpeg
+extension labels.
+
+The path performs no process launch and reads no sidecar file. A text payload
+with a jpg name returned "the JPG header could not be read" before any decode
+work; a JPEG header without pixel data returned a reason containing "decode
+failed". Both cases are asserted in the focused suite described in 1495.
+
+Residual: the fixture uses the encoder bundled with the decoder crate. No
+separately sourced camera-style sample was used in this lane.

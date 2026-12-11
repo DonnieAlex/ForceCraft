@@ -1,0 +1,26 @@
+Caps and explicit refusals (2026-12-11)
+
+Per-file bytes
+  A GIF file one byte above a one-megabyte cap returned the exact sentence
+  "image is 1.0 MiB; thumbnails stop at 1 MiB". This is the same read guard the
+  PNG path uses.
+
+Source side and pixels
+  A header describing 8,193 by 1 pixels returned the side-cap sentence with
+  both numbers. A header whose square side is one pixel above the square root
+  of 16,000,000 returned the megapixel sentence. Both were refused before the
+  decoder was asked for pixels.
+
+Decoder and output bounds
+  The decoder receives strict width and height limits of 8,192 and an
+  allocation limit of four bytes times the 16-megapixel source cap. Downscaled
+  output is at most 160 pixels per side. The encoded PNG is compared with the
+  smaller of the per-file byte cap and the eight-megabyte output budget; a
+  one-byte budget refused a small BMP thumbnail.
+
+Time and unsupported formats
+  The inner decode task has a ten-second wait. No fixture in this lane took
+  that long, so the timeout branch is a code guard rather than a measured
+  event; its reason names the format and the limit. An unsupported extension
+  returned "TXT format is not a thumbnail image format", which is the
+  documented fallback for files that are not supported images.

@@ -5,11 +5,12 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-11): 1486 numbered records, contiguous 1-1486, and every
+Index status (2026-12-11): 1496 numbered records, contiguous 1-1496, and every
 record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
-1457-1466 (#608), 1467-1476 (#609) and 1477-1486 (#610) were added in order.
+1457-1466 (#608), 1467-1476 (#609), 1477-1486 (#610) and 1487-1496 (#611)
+were added in order.
 The 1467-1476 range belongs to another lane and 1487 onward is reserved, so no
 record was renumbered; the contiguous index check waits for those ranges.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
@@ -4125,8 +4126,7 @@ was used to time the four tree operations through the production functions. The
 verified bottleneck was the per-frame row loop, which laid out and text-measured
 every flattened row; it is now bounded to the scroll viewport. Filter, selection,
 expansion and refresh medians are recorded as an accepted budget rather than a
-parity claim. This lane owns 1467-1476; later lanes own 1477 onward.
-
+parity claim.
 | Artifact | Task | Observation |
 |---|---|---|
 | [`1467-deep-tree-method.txt`](1467-deep-tree-method.txt) | #609 | Host, build profile, seeded 10,000-file / 32-level fixture, loopback source, operations and median convention. |
@@ -4164,3 +4164,29 @@ range is another lane's and 1487 onward is reserved.
 | [`1484-protocol-and-residual-limits.txt`](1484-protocol-and-residual-limits.txt) | #610 | Printed-text protocol limit, failure states and worst-case transfer residual. |
 | [`1485-focused-tests.txt`](1485-focused-tests.txt) | #610 | Nineteen focused tests, ignored measurement harness and coverage. |
 | [`1486-summary-and-checks.txt`](1486-summary-and-checks.txt) | #610 | Full suite, check, prose and diff results, plus the numbering boundary. |
+## Non-PNG thumbnails decoded in-process (issue #611, 2026-12-11)
+
+JPEG/JPG, GIF, BMP and WebP thumbnails are now decoded inside the GUI. The
+local read, header parse and source caps are unchanged; the decoded picture is
+shrunk to the largest grid cell, encoded as PNG and validated before it reaches
+the texture cache. No external conversion program is started for a supported
+format, and unsupported or broken files keep their explicit reason icons. This
+lane owns 1487-1496 and did not capture a new live frame.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1487-in-process-decoder-design.txt`](1487-in-process-decoder-design.txt) | #611 | Guard order, bounded inner task, PNG output shape and unchanged cache rules. |
+| [`1488-dependency-and-licence.txt`](1488-dependency-and-licence.txt) | #611 | Existing image crate, selected formats, permissive transitive licences and offline audit. |
+| [`1489-format-jpeg.txt`](1489-format-jpeg.txt) | #611 | JPEG fixture decoded to a 160x80 PNG; broken header and header-only refusals. |
+| [`1490-format-gif.txt`](1490-format-gif.txt) | #611 | GIF fixture decoded to 160x80; side and pixel guards precede pixel work. |
+| [`1491-format-bmp.txt`](1491-format-bmp.txt) | #611 | BMP fixture decoded to 160x80; header-only and output-cap refusals. |
+| [`1492-format-webp.txt`](1492-format-webp.txt) | #611 | Lossless WebP fixture decoded to 160x80; lossy branch not separately claimed. |
+| [`1493-caps-and-refusals.txt`](1493-caps-and-refusals.txt) | #611 | Byte, side, pixel, output and time bounds plus the unsupported-format fallback. |
+| [`1494-broken-inputs.txt`](1494-broken-inputs.txt) | #611 | Text payloads and pixel-less headers for all five formats refuse explicitly. |
+| [`1495-tests-and-checks.txt`](1495-tests-and-checks.txt) | #611 | Focused 18, full GUI 474, compile, prose, patch, licence and index checks. |
+| [`1496-summary.txt`](1496-summary.txt) | #611 | Delivered items, retained boundaries, residual and numbering scope. |
+
+Residual: no new live frame was captured for this change, the WebP fixture is
+lossless, and a decode that misses the ten-second wait cannot be interrupted
+although its allocation is bounded. Numbers 1467-1486 are reserved for lanes
+that merge first and were not renumbered here.

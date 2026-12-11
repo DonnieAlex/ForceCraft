@@ -1,0 +1,14 @@
+WebP thumbnails decoded in process (2026-12-11)
+
+A generated 200x100 WebP fixture carrying lossless pixel data was read through
+the local thumbnail entry point. It produced PNG bytes recorded as 160x80. The
+container signature and dimension field are parsed before the decoder, so the
+same byte, side and pixel guards apply here as to the other formats.
+
+A header with a valid container signature and dimension field but no compressed
+payload returned a reason containing "decode failed". A text payload returned
+"the WEBP header could not be read".
+
+Residual: the fixture exercises the lossless branch. The decoder crate also
+contains a lossy branch, but no lossy sample was generated or captured in this
+lane, so no separate claim is made for it.

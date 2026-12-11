@@ -1,0 +1,16 @@
+BMP thumbnails decoded in process (2026-12-11)
+
+A generated 200x100 BMP fixture was read through the local thumbnail entry
+point and yielded PNG bytes recorded as 160x80. The bitmap header supplies the
+dimensions used by the pre-decode cap check; the decoder then reads the pixel
+array under its own allocation limit.
+
+A minimal BMP header with two-by-two dimensions and no pixel array returned a
+reason containing "decode failed" rather than a blank tile. A text payload
+returned "the BMP header could not be read". A four-by-four BMP was also passed
+straight to the encoder stage with a one-byte output budget and was refused by
+the output cap, which keeps the encoded payload bounded independently of the
+source file cap.
+
+Residual: the fixture is an uncompressed bottom-up bitmap; compressed bitmap
+variants were not separately generated for this lane.
