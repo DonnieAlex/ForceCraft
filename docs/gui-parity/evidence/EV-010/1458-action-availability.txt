@@ -1,0 +1,23 @@
+EV-010 1458 — Action availability, labels and tooltips (issue #608)
+
+Every surface that offers the explicit refresh uses the same availability
+answer. The View menu names the active view, the main toolbar keeps its compact
+painted label, and the header of a torn-off window carries its own small button
+beside the dock control.
+
+Available: Files, Pending Changelists, History, Submitted, Workspaces, Streams,
+Branches, Labels, Jobs, Groups, Repos and Stream Graph, when a connection is
+live and no command is running.
+
+Declined with a visible reason:
+
+  - no live connection — "Connect to a server before refreshing this view.";
+  - a command already owns the worker — "A command is already running; wait
+    for it to finish.";
+  - views with no server listing behind them — a specific reason for the two
+    unsupported listing views and for local HTML documents.
+
+Assistive technology hears "Refresh active view" from both the toolbar button
+and the torn-off header button. The enabled tooltip says that the command
+refetches this view and that F5 still refreshes every view. A disabled tooltip
+prefixes the specific reason, so a grey control is never unexplained.

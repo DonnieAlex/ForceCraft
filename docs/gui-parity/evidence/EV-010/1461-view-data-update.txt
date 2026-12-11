@@ -1,0 +1,21 @@
+EV-010 1461 — View data update and preserved state (issue #608)
+
+The reply path was driven through the normal event loop with a Files read that
+was already in flight. A server row for a new file arrived, followed by a
+successful completion.
+
+Observed after the completion:
+
+  - the loaded row set was replaced by the fresh server row, with its new
+    revision and change number;
+  - the selected row and the multi-row selection set were unchanged;
+  - the filter setting on that view was unchanged;
+  - other views, the connection state and the automatic refresh setting were
+    untouched;
+  - the last-refresh marker was set and the status line reported completion.
+
+A second run with an error reply and completion left the original row in the
+view, recorded the server reason and still kept the selection. Both runs use
+the same reply handling as the timed refresh. They show the path a change made
+outside the application would take after an explicit refresh without a
+reconnect; this lane did not mutate a live server to produce the reply.

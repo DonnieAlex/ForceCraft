@@ -1,0 +1,14 @@
+EV-010 1465 — Status row update and numbering boundary (issue #608)
+
+The P1 multi-window row now states that a torn-off view has its own explicit
+refresh control and that the control was verified through the production action
+path and the reply loop. The row keeps its earlier verified facts about
+tearing off, docking, focus, persistence and refusal.
+
+No claim was added for a desktop pointer gesture: none was driven in this lane.
+The row does not claim that a live server mutation was performed for this
+refresh check; 1461 describes the reply path that was exercised instead.
+
+This lane owns numbered evidence 1457 through 1466. The parallel batch that
+owns 1447 through 1456 merges before this one, so no record was renumbered and
+no earlier record was edited to make the set contiguous.

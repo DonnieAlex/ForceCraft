@@ -1,0 +1,16 @@
+EV-010 1462 — Refresh control in a torn-off window (issue #608)
+
+A torn-off table view now has a Refresh button in its compact header, to the
+left of Dock. The button uses the same spoken name, tooltip and availability
+rule as the main toolbar button, and it is greyed with the same reason when the
+view has no query or a command is running.
+
+The dispatch happens while the child window's tab is temporarily active. That
+keeps the shared action aimed at the view in that window and restores the main
+window's active tab and detail tab immediately afterwards. Docking, focus and
+the window registry are unchanged, as are the child's filters, columns and
+selection state.
+
+The header button is laid out beside Dock without overlapping the view title
+or the content area. The layout relies on the existing header height and does
+not add a second refresh surface inside the table itself.

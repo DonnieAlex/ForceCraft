@@ -5,11 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-11): 1456 numbered records, contiguous 1-1456, and every
+Index status (2026-12-11): 1466 numbered records, contiguous 1-1466, and every
 record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
-1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607) and 1447-1456 (#612)
-were added in order.
+1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612) and
+1457-1466 (#608) were added in order.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4074,7 +4074,6 @@ commit acknowledgement waits; cold connection checkout and statement
 preparation add variance but are not the main term. Removing the artificial
 commit window gave no stable gain, so the gap is recorded as an accepted
 residual with medians instead of a parity claim. No product source changed.
-This lane owns 1447-1456; later lanes own 1457 and above.
 
 | Artifact | Task | Observation |
 |---|---|---|
@@ -4094,3 +4093,25 @@ default, with p99 medians 68.85 ms and 66.30 ms inside the run spread. The
 numbers are loopback and tmpfs on three logical CPUs, not a 1M-row or remote
 result. Numbers 1427-1446 belong to parallel lanes and remain in this index;
 no earlier record was renumbered.
+## Independent Refresh control (issue #608, 2026-12-11)
+
+The active view now has an explicit refresh command in the View menu, the main
+toolbar and the header of a torn-off window. The command uses one availability
+rule, refuses to duplicate an in-flight read, keeps selection and filter state
+and reports refusals and failures on the existing status and error surfaces.
+The timed refresh and the all-views shortcut are unchanged. The P1 multi-window
+row records the verified production paths; no desktop gesture or external
+server mutation was driven in this lane. This lane owns 1457-1466.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1457-refresh-control-design.txt`](1457-refresh-control-design.txt) | #608 | Scope, boundaries and the shared availability rule for the explicit command. |
+| [`1458-action-availability.txt`](1458-action-availability.txt) | P1-8 | Enabled views, refused views, spoken label and enabled/disabled tooltips. |
+| [`1459-busy-and-duplicate-guard.txt`](1459-busy-and-duplicate-guard.txt) | #608 | Busy refusal, empty queue, one log line and the reset timer. |
+| [`1460-error-path.txt`](1460-error-path.txt) | #608 | Offline, failed start and failed reply on the status, log and error surfaces. |
+| [`1461-view-data-update.txt`](1461-view-data-update.txt) | #608 | Fresh row swapped in through the reply loop with selection and filters intact. |
+| [`1462-torn-window-control.txt`](1462-torn-window-control.txt) | P1-8 | Header button beside Dock, shared label/tooltip and child-tab dispatch. |
+| [`1463-focused-tests.txt`](1463-focused-tests.txt) | #608 | Seven focused tests covering availability, busy state, errors and data update. |
+| [`1464-guarded-checks.txt`](1464-guarded-checks.txt) | #608 | Full GUI suite, compile check, original-prose check and patch check. |
+| [`1465-status-row.txt`](1465-status-row.txt) | P1-8 | Row update limited to verified paths and the numbering boundary. |
+| [`1466-summary.txt`](1466-summary.txt) | #608 | Delivered behaviour, checks and the honest residual. |

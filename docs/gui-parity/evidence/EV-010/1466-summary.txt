@@ -1,0 +1,18 @@
+EV-010 1466 — Independent refresh control: summary (issue #608)
+
+An explicit refresh action now refetches the active view from the server. It is
+reachable from the View menu, the main toolbar and the header of a torn-off
+window. The command preserves selection, filter state and the timed refresh,
+refuses to duplicate an in-flight fetch and reports every refusal or failure
+on the existing status, log and error surfaces.
+
+Verification covered action availability, the busy guard, the offline and
+failed-start paths, a successful reply that swapped in fresh rows without
+changing selection or filters, and a failed reply that kept the old rows. The
+full GUI suite, compile check, original-prose check and patch check passed.
+
+Residual: no desktop pointer activation and no external server mutation were
+driven in this lane, so the acceptance wording in P1 describes the verified
+production paths rather than a captured desktop gesture. Views without a
+server listing remain explicitly unavailable; the all-views shortcut and the
+timer are unchanged.
