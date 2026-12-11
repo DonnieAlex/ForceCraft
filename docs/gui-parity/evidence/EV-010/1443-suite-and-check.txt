@@ -1,0 +1,18 @@
+EV-010 1443 — suite and compile checks (issue #607, 2026-12-11)
+
+Commands run in this worktree with three test threads. The final runs used an
+isolated build directory because other lanes were compiling into the shared one
+at the same time; the earlier shared-directory run reported the same 464 tests
+before that interference.
+
+  - `cargo test -p forcecraft-gui -- --test-threads=3`
+      464 passed, 0 failed, 0 ignored, 0 measured, 0 filtered out.
+  - filtered `cargo test -p forcecraft-gui selection_keyboard_tests`
+      18 passed, 0 failed; the six new modifier tests are included.
+  - filtered `cargo test -p forcecraft-gui only_the_matching_chord_dispatches`
+      1 passed; the reserved letter chords are unaffected.
+  - `cargo check -p forcecraft-gui`
+      finished clean, no warnings from the changed file.
+
+The full suite count is 464, up from 458 in the preceding batch: six focused
+tests were added and no existing test was removed or weakened.

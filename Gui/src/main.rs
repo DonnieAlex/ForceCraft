@@ -35748,6 +35748,34 @@ impl App {
         self.selection_anchor[slot] = Some(anchor);
     }
 
+    /// Add the range between the anchor and `index` to the rows already
+    /// selected. Ctrl+Shift+arrow uses this so rows picked earlier with
+    /// Ctrl+click or a previous additive step stay selected; plain Shift+arrow
+    /// keeps replacing the range instead. `row_count` is the loaded row model,
+    /// so neither end of the range can name a row that is not displayed.
+    fn add_selection_range_to(&mut self, tab: MainTab, index: usize, row_count: usize) {
+        if row_count == 0 {
+            return;
+        }
+        let slot = tab.index();
+        let last = row_count - 1;
+        let target = index.min(last);
+        let anchor = self.selection_anchor[slot]
+            .or(self.selected_row[slot])
+            .unwrap_or(target)
+            .min(last);
+        let (first, end) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        for row in first..=end {
+            self.selected_rows[slot].insert(row);
+        }
+        self.selected_row[slot] = Some(target);
+        self.selection_anchor[slot] = Some(anchor);
+    }
+
     fn select_all_visible(&mut self, tab: MainTab, row_count: usize) {
         if row_count == 0 {
             self.clear_selection(tab);
@@ -40563,6 +40591,12 @@ impl App {
 
     /// Keyboard navigation for the focused data table. Returns the row that
     /// should be scrolled into view, if any.
+    ///
+    /// Plain arrow selects one row; Shift+arrow replaces the range from the
+    /// anchor; Ctrl/Cmd+arrow moves the anchor and lead without dropping the
+    /// selected set; Ctrl/Cmd+Shift+arrow adds the traversed range to that set.
+    /// Letter chords such as Ctrl+Shift+G belong to the shortcut registry and
+    /// never enter this navigation branch.
     fn handle_table_keyboard(
         &mut self,
         ctx: &egui::Context,
@@ -40638,7 +40672,11 @@ impl App {
                 self.on_row_selected(tab, target, row);
             }
             if shift {
-                self.extend_selection_to(tab, target);
+                if ctrl {
+                    self.add_selection_range_to(tab, target, len);
+                } else {
+                    self.extend_selection_to(tab, target);
+                }
             } else if ctrl {
                 // Move the anchor/lead without discarding the selected set.
                 self.selection_anchor[tab.index()] = Some(target);
@@ -91535,6 +91573,250 @@ mod selection_keyboard_tests {
     }
 
     #[test]
+    fn ctrl_arrow_moves_the_anchor_without_discarding_rows() {
+        let (mut app, _settings) = test_app("selection-keys-ctrl-move");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+
+        app.select_single(tab, 1);
+        app.toggle_row(tab, 3);
+        assert_eq!(selected(&app, tab), vec![1, 3]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, egui::Modifiers::CTRL, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(4)
+        );
+        assert_eq!(selected(&app, tab), vec![1, 3], "Ctrl+arrow keeps the set");
+        assert_eq!(app.selection_anchor[tab.index()], Some(4));
+        assert_eq!(app.selected_row[tab.index()], Some(4));
+    }
+
+    #[test]
+    fn ctrl_shift_arrow_adds_the_range_to_a_disjoint_selection() {
+        let (mut app, _settings) = test_app("selection-keys-ctrl-shift-add");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        app.select_single(tab, 1);
+        app.toggle_row(tab, 4);
+        assert_eq!(selected(&app, tab), vec![1, 4]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(3)
+        );
+        assert_eq!(selected(&app, tab), vec![1, 3, 4]);
+        assert_eq!(app.selection_anchor[tab.index()], Some(4));
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(2)
+        );
+        assert_eq!(selected(&app, tab), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn plain_shift_arrow_still_replaces_the_range() {
+        let (mut app, _settings) = test_app("selection-keys-plain-shift");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+
+        app.select_single(tab, 1);
+        app.toggle_row(tab, 4);
+        assert_eq!(selected(&app, tab), vec![1, 4]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, egui::Modifiers::SHIFT, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(3)
+        );
+        assert_eq!(selected(&app, tab), vec![3, 4], "the disjoint row is dropped");
+        assert_eq!(app.selection_anchor[tab.index()], Some(4));
+    }
+
+    #[test]
+    fn ctrl_shift_arrow_grows_the_range_and_keeps_rows_already_passed() {
+        let (mut app, _settings) = test_app("selection-keys-ctrl-shift-grow");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        app.select_single(tab, 2);
+        for (key, expected) in [
+            (egui::Key::ArrowDown, Some(3)),
+            (egui::Key::ArrowDown, Some(4)),
+            (egui::Key::ArrowUp, Some(3)),
+        ] {
+            assert_eq!(
+                press(&ctx, key, ctrl_shift, || {
+                    app.handle_table_keyboard(&ctx, tab, &rows, 2)
+                }),
+                expected
+            );
+        }
+        assert_eq!(selected(&app, tab), vec![2, 3, 4]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, egui::Modifiers::SHIFT, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(2)
+        );
+        assert_eq!(selected(&app, tab), vec![2], "plain Shift still shrinks");
+    }
+
+    #[test]
+    fn ctrl_shift_arrow_clamps_at_both_loaded_row_boundaries() {
+        let (mut app, _settings) = test_app("selection-keys-ctrl-shift-bounds");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        app.select_single(tab, 0);
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(0),
+            "ArrowUp clamps at the first loaded row"
+        );
+        assert_eq!(selected(&app, tab), vec![0]);
+
+        app.toggle_row(tab, 4);
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(4),
+            "ArrowDown clamps at the last loaded row"
+        );
+        assert_eq!(selected(&app, tab), vec![0, 4]);
+
+        for expected in [Some(3), Some(2), Some(1), Some(0)] {
+            assert_eq!(
+                press(&ctx, egui::Key::ArrowUp, ctrl_shift, || {
+                    app.handle_table_keyboard(&ctx, tab, &rows, 2)
+                }),
+                expected
+            );
+        }
+        assert_eq!(selected(&app, tab), vec![0, 1, 2, 3, 4]);
+        assert!(
+            selected(&app, tab).iter().all(|index| *index < rows.len()),
+            "no index outside the loaded rows is ever selected"
+        );
+
+        let empty: Vec<TableRow> = Vec::new();
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &empty, 2)
+            }),
+            None,
+            "an empty row model adds nothing"
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_arrow_adds_across_tree_rows() {
+        let (mut app, _settings) = test_app("selection-keys-ctrl-shift-tree");
+        let tab = MainTab::Pending;
+        app.active_tab = tab;
+        app.pending_changes = [10, 11]
+            .into_iter()
+            .map(|number| ChangeEntry {
+                number,
+                date: String::new(),
+                user: "alice".to_string(),
+                client: "ws".to_string(),
+                description: format!("change {number}"),
+            })
+            .collect();
+        app.pending = ["//depot/a.txt", "//depot/b.txt"]
+            .into_iter()
+            .map(|depot| FileEntry {
+                depot: depot.to_string(),
+                rev: 1,
+                change: 10,
+                action: "edit".to_string(),
+                kind: "text".to_string(),
+                locked: false,
+            })
+            .collect();
+        app.expanded_changes = [10, 11].into_iter().collect();
+        let rows = app.visible_rows(tab);
+        let head_11 = rows
+            .iter()
+            .position(|row| row.cells.first().is_some_and(|c| c.text == "11"))
+            .expect("the second change row is visible");
+        let b_row = rows
+            .iter()
+            .position(|row| row.path.as_deref() == Some("//depot/b.txt"))
+            .expect("the loaded file row is visible");
+        assert!(
+            head_11 > b_row + 1,
+            "shelved placeholder rows are part of the model"
+        );
+        let ctx = egui::Context::default();
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        app.select_single(tab, b_row);
+        app.toggle_row(tab, head_11);
+        assert_eq!(selected(&app, tab), vec![b_row, head_11]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, ctrl_shift, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(head_11 - 1)
+        );
+        assert_eq!(selected(&app, tab), vec![b_row, head_11 - 1, head_11]);
+        assert_eq!(
+            app.selected_change,
+            Some(10),
+            "the lead tree row drives the detail selection"
+        );
+        assert_eq!(
+            app.selection_paths(tab),
+            vec!["//depot/b.txt".to_string()],
+            "bulk actions use the loaded row paths"
+        );
+    }
+
+    #[test]
     fn enter_and_double_click_run_the_row_primary_action() {
         let (mut app, _settings) = test_app("selection-enter");
         app.active_tab = MainTab::Pending;
@@ -96487,6 +96769,13 @@ mod client_correctness_tests {
                 ctx.input(|input| shortcut_input_action(input, &bindings))
             }),
             Some(ShortcutCommand::FindFile)
+        );
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, ctrl_shift, || {
+                ctx.input(|input| shortcut_input_action(input, &bindings))
+            }),
+            None,
+            "arrow navigation is not a registered letter chord"
         );
         let mut colliding = bindings.clone();
         colliding.chords[ShortcutCommand::Print.index()] = "Ctrl+G".to_string();

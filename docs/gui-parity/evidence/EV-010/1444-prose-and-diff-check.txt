@@ -1,0 +1,15 @@
+EV-010 1444 — prose and patch checks (issue #607, 2026-12-11)
+
+  - `scripts/check-original-prose.sh`: ok.
+  - `git diff --check`: clean, no whitespace errors.
+
+The change is confined to the keyboard navigation branch, one selection helper,
+focused tests, the P0 keyboard row and this evidence set. No compatibility
+token, field name or command string was changed. No external text, image,
+font or translation was added. No preference key was added, so no settings
+migration or provenance row is required.
+
+`scripts/check-evidence-index.sh` reports the ten new records as named once the
+index is updated, and still reports the missing 1427-1436 range owned by the
+parallel batches. No existing number was reused or renumbered; later lanes own
+1447 onward.

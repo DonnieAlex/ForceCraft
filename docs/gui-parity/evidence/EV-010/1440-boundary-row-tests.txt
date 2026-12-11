@@ -1,0 +1,20 @@
+EV-010 1440 — boundary rows and loaded-row authority (issue #607, 2026-12-11)
+
+ctrl_shift_arrow_clamps_at_both_loaded_row_boundaries
+  Loaded rows a..e, five rows total.
+  - With row 0 selected, Ctrl+Shift+ArrowUp returns row 0 and selects {0}.
+  - Row 4 is added to the set; Ctrl+Shift+ArrowDown returns row 4 and the set
+    stays {0, 4}. Neither chord reports a row past the end of the model.
+  - Four Ctrl+Shift+ArrowUp steps return rows 3, 2, 1 and 0; the final set is
+    {0, 1, 2, 3, 4}. Every index is asserted to be less than the loaded row
+    count, so no row is invented to complete a range.
+  - With an empty row model the same chord returns no target and adds nothing.
+
+The additive helper clamps a stale anchor to the loaded row count as well, so a
+selection left over from a shorter model cannot extend beyond the rows on
+screen. The handler still obtains its row count from the loaded rows passed to
+it; it never reads or creates server state.
+
+empty_and_filtered_tables_do_not_select_hidden_rows
+  Existing check: Select All and the action path use only visible loaded rows.
+  Unchanged and still passing.

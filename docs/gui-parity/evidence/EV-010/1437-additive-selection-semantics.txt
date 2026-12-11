@@ -1,0 +1,30 @@
+EV-010 1437 — additive arrow selection semantics (issue #607, 2026-12-11)
+
+The focused data table and the tree-shaped tables share one navigation path.
+The modifier matrix is now defined as follows, for arrow, Home, End, PageUp
+and PageDown alike:
+
+  plain arrow          select only the reached loaded row; move anchor and lead
+  Shift+arrow          replace the range from the anchor to the reached row
+  Ctrl/Cmd+arrow       move anchor and lead, keep the existing selected set
+  Ctrl/Cmd+Shift+arrow add the range from the anchor to the reached row to the
+                       existing selected set (union, not replacement)
+
+"Add" means that rows already selected outside the traversed span survive the
+step. Reversing direction with the additive chord does not discard rows the
+lead passed earlier; plain Shift retains its replace semantics and still shrinks
+the range. The anchor is the last set origin (the existing anchor, or the lead
+when no anchor is set); it does not move during an additive step.
+
+Implementation boundary:
+  - one new selection helper unions the anchor-to-target span into the set;
+  - the navigation branch chooses the helper when both modifiers are held;
+  - plain Shift, plain Ctrl, plain arrow and Ctrl+A are unchanged;
+  - letter chords such as Ctrl+Shift+G stay in the shortcut registry; an arrow
+    is not a registered chord and never dispatches one;
+  - no preference key was added because selection modifiers are not persisted
+    in the existing preference model.
+
+Selection indices always come from the row model passed to the handler. The
+target is clamped to the loaded row count, the additive helper clamps a stale
+anchor to the same bound, and no row is synthesized to make a range fit.

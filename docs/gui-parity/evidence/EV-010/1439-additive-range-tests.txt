@@ -1,0 +1,19 @@
+EV-010 1439 — additive range tests (issue #607, 2026-12-11)
+
+Two focused tests exercise the union behaviour against loaded rows.
+
+ctrl_shift_arrow_adds_the_range_to_a_disjoint_selection
+  Loaded rows a..e. Rows 1 and 4 are selected, with row 4 as anchor and lead.
+  Ctrl+Shift+ArrowUp reaches row 3: the result is {1, 3, 4}; the earlier
+  disjoint row 1 survives. A second Ctrl+Shift+ArrowUp reaches row 2: the
+  result is {1, 2, 3, 4}. The anchor remains 4 across both steps.
+
+ctrl_shift_arrow_grows_the_range_and_keeps_rows_already_passed
+  Start from row 2. Two Ctrl+Shift+ArrowDown steps reach rows 3 and 4, then
+  Ctrl+Shift+ArrowUp returns the lead to row 3. The selected set stays
+  {2, 3, 4}; row 4 is not removed on the return step. A following plain
+  Shift+ArrowUp reaches row 2 and replaces the set with {2}, confirming that
+  the additive chord is the only path that keeps passed rows.
+
+Together the two tests separate additive accumulation from range replacement
+and show that reversing the lead has different effects for the two chords.

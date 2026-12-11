@@ -5,11 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-11): 1436 numbered records, contiguous 1-1436, and every
+Index status (2026-12-11): 1446 numbered records, contiguous 1-1446, and every
 record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
-1417-1426 (#598) and 1427-1436 (#606) were added in order.The earlier 1-597 records are unchanged. The batch 2sync preview resolve state, lock-recovery revalidation and their checks. Issue #468
-adds the per-job-view column design, save/apply, relaunch, malformed,
+1417-1426 (#598), 1427-1436 (#606) and 1437-1446 (#607) were added in order.
+The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
 mixed and write scaling runs, wait detail, decision and checks records 939–948.
@@ -4037,3 +4037,30 @@ lanes own 1437 and above.
 | [`1434-checks.txt`](1434-checks.txt) | #606 | Full GUI suite, GUI check, prose and whitespace checks. |
 | [`1435-status-and-boundary.txt`](1435-status-and-boundary.txt) | P0-6 | Verified items, unchanged submit item, safe-resolve boundary and diff residual. |
 | [`1436-summary.txt`](1436-summary.txt) | #606 | Outcome of the two resolve passes and the owned evidence range. |
+## Additive keyboard selection (issue #607, 2026-12-11)
+
+The table navigation path now distinguishes plain Shift range replacement from
+Ctrl/Cmd+Shift additive range extension. Plain arrow movement, Ctrl/Cmd
+anchor moves, Ctrl+A, and the reserved letter chords keep their earlier
+behaviour. Flat tables and tree-shaped tables share the same selection store,
+and the range is bounded by the rows the view has loaded. Six focused tests
+were added; the keyboard row in [`P0.md`](../../P0.md) records the verified
+behaviour and its residual.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1437-additive-selection-semantics.txt`](1437-additive-selection-semantics.txt) | #607 | Modifier matrix, anchor rules and the loaded-row boundary of the new helper. |
+| [`1438-modifier-matrix-tests.txt`](1438-modifier-matrix-tests.txt) | #607 | Plain arrow, Shift, Ctrl, Ctrl+Shift and the reserved letter chords, focused run. |
+| [`1439-additive-range-tests.txt`](1439-additive-range-tests.txt) | #607 | Disjoint rows survive, passed rows survive reversal, plain Shift still shrinks. |
+| [`1440-boundary-row-tests.txt`](1440-boundary-row-tests.txt) | #607 | First and last loaded rows, empty model, stale anchor, no invented indices. |
+| [`1441-tree-row-tests.txt`](1441-tree-row-tests.txt) | #607 | Additive step across change headers, indented file rows and shelf placeholders. |
+| [`1442-live-dispatch-check.txt`](1442-live-dispatch-check.txt) | #607 | Real key events through the production handler and the shortcut registry. |
+| [`1443-suite-and-check.txt`](1443-suite-and-check.txt) | #607 | Full GUI suite 464 passed, focused filters, clean compile. |
+| [`1444-prose-and-diff-check.txt`](1444-prose-and-diff-check.txt) | #607 | Original-prose check, patch check and evidence-index scope. |
+| [`1445-p0-status-update.txt`](1445-p0-status-update.txt) | #607 | Keyboard row update tied to the verified checks. |
+| [`1446-summary.txt`](1446-summary.txt) | #607 | Delivered behaviour, checks, residual and numbering boundary. |
+
+Residual: the live check used real key events in the running handler, with no
+desktop pointer or key-forwarding capture in this lane. The 1427-1436 range is
+owned by parallel batches, so the numbered set is contiguous only after those
+records land. This lane owns 1437-1446; later lanes own 1447 onward.

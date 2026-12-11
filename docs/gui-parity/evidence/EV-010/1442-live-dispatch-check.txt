@@ -1,0 +1,21 @@
+EV-010 1442 — live dispatch check (issue #607, 2026-12-11)
+
+The handler was driven with real per-frame key events, including the modifier
+bits, on an active egui context and the production table row model. This is
+the same dispatch path used by a focused table: key event, modifier read,
+target calculation, selection update, scroll target.
+
+  - Ctrl+Shift+ArrowDown from a single loaded row: the lead advanced one row
+    and both rows were selected.
+  - Ctrl+Shift+ArrowUp from that lead: the lead moved back and the previously
+    passed row stayed selected.
+  - Shift+ArrowUp from the same state: the range shrank and the passed row was
+    removed.
+  - Ctrl+ArrowDown: the lead moved and the set stayed as it was.
+  - Ctrl+Shift+G and Ctrl+Shift+F: the registered commands still dispatched.
+  - Ctrl+Shift+ArrowDown: no command dispatched.
+
+All six observations matched the semantics recorded in EV-010 1437. No
+pointer-driven desktop frame was taken in this lane; the modifier matrix was
+checked through the live in-process dispatch path instead. This limits the
+claim to keyboard handling, not to window-manager key forwarding.
