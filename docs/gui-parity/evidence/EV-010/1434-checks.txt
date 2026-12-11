@@ -1,0 +1,16 @@
+Checks for this lane (three threads)
+
+  cargo test -p forcecraft-gui -- --test-threads=3
+    462 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out.
+
+  cargo check -p forcecraft-gui
+    Finished cleanly.
+
+  ./scripts/check-original-prose.sh
+    original-prose: ok
+
+  git diff --check
+    No whitespace errors reported.
+
+  scripts/check-evidence-index.sh
+    Numbered records 1..1436 are contiguous and named by the evidence index.
