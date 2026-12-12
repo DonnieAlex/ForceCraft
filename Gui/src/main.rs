@@ -13740,6 +13740,30 @@ impl Drop for SettingsTestGuard {
     }
 }
 
+/// Restores the startup-tab hook after a test. Create it only inside a
+/// `SettingsTestGuard` scope so the process-wide settings lock is already held.
+#[cfg(test)]
+struct TabEnvGuard(Option<std::ffi::OsString>);
+
+#[cfg(test)]
+impl TabEnvGuard {
+    fn set(value: &str) -> Self {
+        let previous = std::env::var_os("FORCECRAFT_GUI_TAB");
+        std::env::set_var("FORCECRAFT_GUI_TAB", value);
+        Self(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TabEnvGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("FORCECRAFT_GUI_TAB", value),
+            None => std::env::remove_var("FORCECRAFT_GUI_TAB"),
+        }
+    }
+}
+
 fn settings_path() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("FORCECRAFT_GUI_SETTINGS") {
         return std::path::PathBuf::from(path);
@@ -22028,6 +22052,8 @@ struct App {
     exit_requested: bool,
     started: bool,
     startup_tab: Option<MainTab>,
+    /// True when the startup hook, rather than a saved tab key, chose the view.
+    initial_tab_hook: bool,
     configured: bool,
     workspace_check: bool,
     live_data: bool,
@@ -24180,6 +24206,7 @@ impl App {
             exit_requested: false,
             started: false,
             startup_tab: None,
+            initial_tab_hook: false,
             configured,
             workspace_check: false,
             live_data: true,
@@ -24234,6 +24261,7 @@ impl App {
         // or malformed values are ignored, leaving the defaults above intact.
         app.restore_ui_state(&settings);
         app.restore_torn_state(&settings);
+        app.apply_initial_tab_request();
         // Resolve the persisted theme and text preferences once the settings
         // have populated them, before the first frame is painted.
         let startup_ctx = app.ctx.clone();
@@ -25689,6 +25717,31 @@ impl App {
         // Notification dismissals/read ids are additive and scoped to the
         // server+user+workspace identity, so a different profile keeps its own.
         self.restore_notification_state(settings);
+    }
+
+    /// Reapply a startup tab request after the saved layout has been restored.
+    /// The saved key wins for an ordinary launch; an explicit hook wins for a
+    /// capture and is remembered as the tab the initial load should reveal.
+    fn apply_initial_tab_request(&mut self) {
+        let Some(tab) = requested_initial_tab() else {
+            return;
+        };
+        if !self.open_tabs.contains(&tab) {
+            self.open_tabs.push(tab);
+        }
+        self.active_tab = tab;
+        self.startup_tab = Some(tab);
+        self.initial_tab_hook = true;
+    }
+
+    /// A capture may proceed only once the initial load has also revealed the
+    /// requested tab; otherwise the readiness marker names a Files frame that
+    /// still says `0 / 0 files`.
+    fn capture_ready(&self) -> bool {
+        self.started
+            && self.busy.is_none()
+            && self.queued.is_empty()
+            && self.startup_tab.is_none()
     }
 
     fn mark_ui_dirty(&mut self) {
@@ -32999,14 +33052,26 @@ impl App {
     }
 
     fn begin_initial_load(&mut self) {
-        self.startup_tab = if self.active_tab != MainTab::Files {
-            Some(self.active_tab)
-        } else {
-            None
-        };
+        let requested = std::mem::take(&mut self.initial_tab_hook);
+        if !requested {
+            self.startup_tab = if self.active_tab != MainTab::Files {
+                Some(self.active_tab)
+            } else {
+                None
+            };
+        }
         self.workspace_check = true;
-        self.active_tab = MainTab::Files;
-        self.start(Job::Clients, "user-clients", vec!["-h".to_string()]);
+        if requested {
+            // The hook already selected the view. Keep it visible and queue
+            // its own query behind the workspace probe, instead of parking the
+            // switch on a Files reply the capture may never wait for.
+            self.start(Job::Clients, "user-clients", vec!["-h".to_string()]);
+            self.refresh_active();
+            self.startup_tab = None;
+        } else {
+            self.active_tab = MainTab::Files;
+            self.start(Job::Clients, "user-clients", vec!["-h".to_string()]);
+        }
         if self.unloaded_open && self.unloaded.refresh_pending {
             self.unloaded.refresh_pending = false;
             self.refresh_unloaded();
@@ -77935,7 +78000,7 @@ impl eframe::App for App {
         // acceptance-hook selection have settled. A caller can wait for this
         // marker instead of guessing a frame count. Inert unless
         // FORCECRAFT_GUI_READY_FILE names a path.
-        let capture_ready = self.started && self.busy.is_none() && self.queued.is_empty();
+        let capture_ready = self.capture_ready();
         static READY_STREAK: std::sync::atomic::AtomicU32 =
             std::sync::atomic::AtomicU32::new(0);
         static READY_WRITTEN: std::sync::atomic::AtomicBool =
@@ -78589,28 +78654,32 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-fn initial_tab() -> MainTab {
-    match std::env::var("FORCECRAFT_GUI_TAB")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "pending" => MainTab::Pending,
-        "history" => MainTab::History,
-        "workspaces" => MainTab::Workspaces,
-        "submitted" => MainTab::Submitted,
-        "streams" => MainTab::Streams,
-        "branches" | "branch" => MainTab::Branches,
-        "labels" => MainTab::Labels,
-        "jobs" => MainTab::Jobs,
-        "streamgraph" | "stream_graph" => MainTab::StreamGraph,
-        "groups" => MainTab::Groups,
-        "remotes" | "remote" | "remote_mappings" => MainTab::RemoteMappings,
-        "repos" | "repo" => MainTab::Repos,
-        "gitrefs" | "git_refs" | "gitreferences" => MainTab::GitReferences,
-        "html" => MainTab::Html,
-        _ => MainTab::Files,
+/// Tab named by the startup hook, if it names one. An absent or unknown value
+/// is not a request: the saved layout and the Files default stay in charge.
+fn requested_initial_tab() -> Option<MainTab> {
+    let raw = std::env::var("FORCECRAFT_GUI_TAB").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "files" => Some(MainTab::Files),
+        "pending" => Some(MainTab::Pending),
+        "history" => Some(MainTab::History),
+        "workspaces" => Some(MainTab::Workspaces),
+        "submitted" => Some(MainTab::Submitted),
+        "streams" => Some(MainTab::Streams),
+        "branches" | "branch" => Some(MainTab::Branches),
+        "labels" => Some(MainTab::Labels),
+        "jobs" => Some(MainTab::Jobs),
+        "streamgraph" | "stream_graph" => Some(MainTab::StreamGraph),
+        "groups" => Some(MainTab::Groups),
+        "remotes" | "remote" | "remote_mappings" => Some(MainTab::RemoteMappings),
+        "repos" | "repo" => Some(MainTab::Repos),
+        "gitrefs" | "git_refs" | "gitreferences" => Some(MainTab::GitReferences),
+        "html" => Some(MainTab::Html),
+        _ => None,
     }
+}
+
+fn initial_tab() -> MainTab {
+    requested_initial_tab().unwrap_or(MainTab::Files)
 }
 
 fn bold_family() -> FontFamily {
@@ -97683,5 +97752,103 @@ mod refresh_control_tests {
         assert_eq!(app.status, "Files failed");
         assert!(app.log.iter().any(|line| line.error && line.text.contains("permission denied")));
         assert!(app.errors.entries.len() > errors_before);
+    }
+}
+
+#[cfg(test)]
+mod initial_tab_tests {
+    use super::*;
+
+    #[test]
+    fn the_startup_tab_hook_wins_over_a_saved_tab_key() {
+        let settings = SettingsTestGuard::new("initial-tab-hook");
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("ui.version".to_string(), UI_VERSION.to_string());
+        seeded.insert("ui.tabs".to_string(), "files,pending,history".to_string());
+        seeded.insert("ui.current_tab".to_string(), "files".to_string());
+        save_settings(&seeded).expect("seed settings");
+        let _tab = TabEnvGuard::set("pending");
+
+        let mut app = App::new(egui::Context::default(), None);
+
+        assert_eq!(app.active_tab, MainTab::Pending);
+        assert!(app.open_tabs.contains(&MainTab::Pending));
+        assert_eq!(
+            app.filters[MainTab::Files.index()].rows.len(),
+            FilterState::new(MainTab::Files).rows.len(),
+            "per-view state is not replaced by the tab switch"
+        );
+        app.startup_tab = Some(MainTab::Pending);
+        app.persist_ui_state();
+        let stored = load_settings_from(settings.path());
+        assert_eq!(
+            stored.get("ui.current_tab").map(String::as_str),
+            Some("pending"),
+            "the requested tab is remembered for the initial load"
+        );
+    }
+
+    #[test]
+    fn an_unknown_hook_keeps_the_saved_key_or_the_files_default() {
+        let settings = SettingsTestGuard::new("initial-tab-default");
+        let _tab = TabEnvGuard::set("not-a-tab");
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("ui.version".to_string(), UI_VERSION.to_string());
+        seeded.insert("ui.current_tab".to_string(), "history".to_string());
+        save_settings(&seeded).expect("seed settings");
+        let app = App::new(egui::Context::default(), None);
+        assert_eq!(app.active_tab, MainTab::History, "an unknown hook is not a request");
+
+        std::fs::remove_file(settings.path()).expect("remove seeded settings");
+        let app = App::new(egui::Context::default(), None);
+        assert_eq!(app.active_tab, MainTab::Files, "a fresh launch still starts on Files");
+    }
+
+    #[test]
+    fn a_startup_hook_keeps_the_requested_view_through_initial_load() {
+        let settings = SettingsTestGuard::new("initial-tab-load");
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("ui.version".to_string(), UI_VERSION.to_string());
+        seeded.insert("ui.current_tab".to_string(), "files".to_string());
+        save_settings(&seeded).expect("seed settings");
+        let _tab = TabEnvGuard::set("pending");
+
+        let mut app = App::new(egui::Context::default(), None);
+        assert_eq!(app.active_tab, MainTab::Pending);
+        app.begin_initial_load();
+
+        assert_eq!(app.active_tab, MainTab::Pending, "the hook view stays visible");
+        assert!(app.startup_tab.is_none(), "the switch is already complete");
+        assert!(
+            app.queued.iter().any(|command| command.job == Job::Opened)
+                || app.busy == Some(Job::Opened),
+            "the requested view's own query is loaded"
+        );
+        drop(settings);
+    }
+
+    #[test]
+    fn readiness_waits_for_the_startup_tab_switch() {
+        let guard = SettingsTestGuard::new("initial-tab-ready");
+        let mut app = App::new(egui::Context::default(), None);
+        app.started = true;
+        app.startup_tab = Some(MainTab::Pending);
+        assert!(!app.capture_ready(), "the marker must not name a Files frame");
+        app.startup_tab = None;
+        assert!(app.capture_ready());
+        app.busy = Some(Job::Files);
+        assert!(!app.capture_ready());
+        app.busy = None;
+        app.queued.push_back(QueuedCommand {
+            job: Job::Files,
+            func: "user-files".to_string(),
+            args: Vec::new(),
+            input_spec: None,
+            client: None,
+            cwd: None,
+            batch: None,
+        });
+        assert!(!app.capture_ready());
+        drop(guard);
     }
 }
