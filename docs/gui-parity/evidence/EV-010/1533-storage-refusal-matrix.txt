@@ -1,0 +1,14 @@
+Storage-modifier refusal matrix (issue #629)
+
+These are the exact reason strings returned by type validation. Each refusal
+happens before an open or spec write, so no state is mutated.
+
+  text+D    +D is refused: delta storage is not implemented by this content-addressed store
+  -t +C     +C is refused: compressed storage is not implemented by this content-addressed store
+  text+X    storage modifier '+X' needs an archive trigger, which this server does not run
+  text+E    storage modifier '+E' needs an archive trigger, which this server does not run
+  text+S4   retention '+S4' is outside the supported range 1-3
+  bogus     unknown base filetype 'bogus'
+
+The matrix is pinned by an exact-equality test in 1536. No delta chain,
+compression codec or archive trigger was added to the content store.

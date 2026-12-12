@@ -1,0 +1,10 @@
+Type-map editor explanation (issue #629)
+
+The help above the type-map table now names `+E` alongside `+X` as needing an
+archive trigger, states that `+S4` and above and unknown base types are refused,
+and explains that a literal `+C` is refused while a stored marker is echoed
+verbatim and dropped from the applied type.
+
+The existing client-side refusal constants still carry the exact `+C` and `+D`
+sentences, and the editor tests that check the help wording still pass. No
+editor validation rule was loosened to match the matrix.

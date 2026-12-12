@@ -1,0 +1,9 @@
+binary+C type-map row exception (issue #630)
+
+A row `binary+C //depot/....bin` passes type-map validation and is stored
+verbatim. The stored kind returned for a matching path is exactly `binary+C`,
+so a type-map read-back echoes the row spelling unchanged.
+
+The applied type is `binary`: the display-only `+C` marker is dropped for a
+binary-storage base. The focused test asserts the save, verbatim echo, lookup
+and applied type as one path.

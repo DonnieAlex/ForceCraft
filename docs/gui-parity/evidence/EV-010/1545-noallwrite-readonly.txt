@@ -1,0 +1,12 @@
+noallwrite read-only boundary (issue #631)
+
+Live CLI run with a workspace using `noallwrite`:
+
+  after submit and sync: mode 444 on the plain-text workspace file
+  append before checkout: Permission denied (exit 1)
+  after 'edit ro.txt':   mode 644
+  append after checkout: succeeds
+
+The download frame sends `perms=ro` for plain text and `perms=rw` for a `+w`
+type; the client applies those bits. Checkout is the supported way to make the
+file writable, and revert restores the submitted body.

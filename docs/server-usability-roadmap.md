@@ -139,6 +139,16 @@ snapshot as historical.
   64-bit quotas are enforced before mutation. Downloads restart from zero
   because the reference push protocol has no range request; see
   [`transfer-resume.md`](transfer-resume.md).
+- A text body above the materialisation ceiling is not expanded into stdout.
+  Printing a 1.6 GB text revision refuses with
+  `//depot/data/fewbig/fewbig-0001.txt#1 is too large to print as text (1600000000 bytes); sync it or print a binary revision.`
+  The headerless file-output path streams the same body with its exact size
+  and digest; sync is the other supported transfer. Both boundaries are pinned
+  in EV-010 1543–1548.
+- `noallwrite` leaves submitted plain-text workspace bodies read-only. A local
+  append is refused by the filesystem with `Permission denied`; checkout
+  (`edit`) makes the file writable before the change. The download frame sends
+  `perms=ro` for plain text and `perms=rw` for a `+w` type (EV-010 1543–1548).
 
 ### Shelving
 - Private shelves remain owner-only. A ForceCraft extension,
@@ -459,7 +469,7 @@ Verified against the reference server on 2026-12-08 (EV-010 869–878):
   the five confirmed bases above receive it. A later reference pass can either
   confirm or narrow the accepted set.
 
-### 6.6 Storage-modifier decision (EV-010 1277–1286)
+### 6.6 Storage-modifier decision (EV-010 1277–1286, 1533–1542)
 
 Revision, shelf and archive bodies are stored as one whole blob per distinct
 body under `blobs/<aa>/<bb>/<sha256>`. Identical bodies share that blob; the
@@ -484,6 +494,17 @@ text verbatim and the canonical applied type can carry the `+C` label so the
 verified display and parity behavior in §6.5 is unchanged. That label never
 changes physical storage, and it cannot be requested directly with `-t`.
 Historical aliases keep their compatibility spelling for the same reason.
+The exact refusal reasons are pinned by focused tests (EV-010 1533–1538):
+`+D is refused: delta storage is not implemented by this content-addressed store`,
+`+C is refused: compressed storage is not implemented by this content-addressed store`,
+`storage modifier '+X' needs an archive trigger, which this server does not run`
+(and the same sentence for `+E`), `retention '+S4' is outside the supported
+range 1-3`, and `unknown base filetype 'bogus'`. A type-map row prefixes the
+reason with its line number. None of these paths mutates state. A `binary+C`
+type-map row is the narrow exception: it is saved and echoed verbatim and its
+applied type drops the marker to plain `binary`, while a literal `-t binary+C`
+is still refused (EV-010 1539–1542).
+
 `+l` exclusive opens, `+k`/`+ko` keyword expansion and the client `+x`/`+w`/`+m`
 handling are unaffected by this decision. Type validation, blob accounting and
 the client help wording are covered by EV-010 1277–1286; `fcc help filetypes`

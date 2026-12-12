@@ -1,0 +1,17 @@
+Type-map +C display marker — summary (issue #630)
+
+Delivered
+  The `binary+C` type-map exception is explicit and tested: the row is saved
+  and echoed verbatim, the applied type drops the marker, and the body stays a
+  whole blob. A literal `+C` request remains refused with the exact reason.
+
+Checks
+  One focused server test passes; section 6.6 and the editor help describe the
+  same boundary.
+
+Residual
+  No behavior change was needed; this issue pins an existing exception rather
+  than adding storage support.
+
+Numbering
+  Records 1539-1542 are added here; 1543 onward is reserved for the next fix.

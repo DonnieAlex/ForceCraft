@@ -1,0 +1,10 @@
+Documentation of both boundaries (issue #631)
+
+Section 2 of the server usability roadmap now records the 1.6 GB text-print
+reason verbatim, the headerless file-output and sync alternatives, and the
+`noallwrite` sequence ending in `Permission denied` until checkout. Section 6.6
+keeps the storage-modifier and display-marker matrix separate from these
+transfer and workspace boundaries.
+
+No product change was needed: both behaviors were already implemented and are
+now pinned by tests and exact wording.

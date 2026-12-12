@@ -1,0 +1,9 @@
+Headerless alternate transfer (issue #631)
+
+The file-output path for one selected revision sends a `client-OpenFile`
+frame with `path`, `print=1`, `fileSize`, `digest` and `perms`, then streams the
+body in chunks. The focused test asserts that the frame carries the exact size
+and digest and that no header text precedes it in quiet mode.
+
+Sync is the other supported route for a large text body. Neither route
+requires expanding 1.6 GB into a text buffer.

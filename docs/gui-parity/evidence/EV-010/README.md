@@ -5,14 +5,15 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-11): 1496 numbered records, contiguous 1-1496, and every
-record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
-1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
-1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
-1457-1466 (#608), 1467-1476 (#609), 1477-1486 (#610) and 1487-1496 (#611)
-were added in order.
-The 1467-1476 range belongs to another lane and 1487 onward is reserved, so no
-record was renumbered; the contiguous index check waits for those ranges.
+Index status (2026-12-12): records 1-1496 and 1533-1548 are named below. The
+ranges 1357-1366 (#588), 1367-1376 (#589), 1377-1386 (#594), 1387-1396 (#595),
+1397-1406 (#596), 1407-1416 (#597), 1417-1426 (#598), 1427-1436 (#606),
+1437-1446 (#607), 1447-1456 (#612), 1457-1466 (#608), 1467-1476 (#609),
+1477-1486 (#610), 1487-1496 (#611), 1533-1538 (#629), 1539-1542 (#630) and
+1543-1548 (#631) were added in order.
+Numbers 1497-1532 are owned by other lanes and are not renumbered or filled
+here; the contiguous index check waits for those lanes to merge. Later lanes
+own 1549 and above.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4190,3 +4191,28 @@ Residual: no new live frame was captured for this change, the WebP fixture is
 lossless, and a decode that misses the ten-second wait cannot be interrupted
 although its allocation is bounded. Numbers 1467-1486 are reserved for lanes
 that merge first and were not renumbered here.
+## NOT SUPPORTED boundaries from the stress run (2026-12-12)
+
+Three by-design boundaries are pinned without product changes: the exact
+storage-modifier refusals, the `binary+C` type-map display-marker exception and
+the large text-print/`noallwrite` limits. This lane owns 1533-1548; numbers
+1497-1532 belong to other lanes and were not renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1533-storage-refusal-matrix.txt`](1533-storage-refusal-matrix.txt) | #629 | Exact reasons for `+D`, literal `+C`, `+X`, `+E`, `text+S4` and `bogus`. |
+| [`1534-typemap-row-refusals.txt`](1534-typemap-row-refusals.txt) | #629 | Line-numbered type-map save refusals. |
+| [`1535-accepted-boundaries.txt`](1535-accepted-boundaries.txt) | #629 | Accepted `+F`, `+S`, `+S3` and `+l` forms stay valid. |
+| [`1536-focused-matrix-test.txt`](1536-focused-matrix-test.txt) | #629 | Exact-equality matrix test and result. |
+| [`1537-gui-editor-text.txt`](1537-gui-editor-text.txt) | #629 | Type-map editor explanation reconciled. |
+| [`1538-summary.txt`](1538-summary.txt) | #629 | Delivered items, checks and residual. |
+| [`1539-binary-plus-c-row.txt`](1539-binary-plus-c-row.txt) | #630 | Row saved, echoed verbatim and applied as `binary`. |
+| [`1540-no-compression.txt`](1540-no-compression.txt) | #630 | Marker has no physical effect; body stays a whole blob. |
+| [`1541-literal-plus-c-refusal.txt`](1541-literal-plus-c-refusal.txt) | #630 | Literal `-t binary+C` still refused with exact text. |
+| [`1542-summary.txt`](1542-summary.txt) | #630 | Exception pinned, no product change. |
+| [`1543-large-text-print-refusal.txt`](1543-large-text-print-refusal.txt) | #631 | Exact 1.6 GB text-print refusal. |
+| [`1544-headerless-transfer.txt`](1544-headerless-transfer.txt) | #631 | Headerless file-output frame shape and sync alternative. |
+| [`1545-noallwrite-readonly.txt`](1545-noallwrite-readonly.txt) | #631 | Live 444 / `Permission denied` / 644 after checkout sequence. |
+| [`1546-focused-tests.txt`](1546-focused-tests.txt) | #631 | Three server and one client focused tests. |
+| [`1547-docs-boundary.txt`](1547-docs-boundary.txt) | #631 | Roadmap records both limits and alternatives. |
+| [`1548-summary.txt`](1548-summary.txt) | #631 | Delivered items, checks, residual and numbering. |
