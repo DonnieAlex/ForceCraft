@@ -16,8 +16,8 @@
 > - The password-mangling investigation is resolved; see
 >   [`Client/MANGLE.md`](../Client/MANGLE.md).
 > - The current matrix (2026-12-08) is server 81/81 and client 69/69 in both
->   metadata modes, with 1421 workspace tests (server 727 including the
->   integration tests, client 214, GUI 480).
+>   metadata modes, with 1453 workspace tests (server 741 including the
+>   integration tests, client 215, GUI 497).
 > - The initial-password bootstrap is off by default, not merely disableable;
 >   see [`server-security.md`](server-security.md) for the loopback and explicit
 >   remote opt-ins.

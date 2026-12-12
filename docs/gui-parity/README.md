@@ -68,7 +68,7 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
 #466 added 889–898). Later records extend the same set to 1226 through the merged batches, the final reviews and the two outstanding lanes. The last full workspace run recorded
-1421 tests (server 727, client 214, GUI 480); the GUI suite is 480 tests at
+1453 tests (server 741, client 215, GUI 497); the GUI suite is 497 tests at
 this head across nine unit targets, one replication integration target and two
 doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
 client 69/69 and server 81/81 in both.
@@ -83,9 +83,8 @@ The P2-6 row no longer claims the reference administration tool: Tools >
 Administration opens a native read-only panel whose sections map to the
 existing server commands.
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (records 1–1496 are
-contiguous; this lane adds 1515–1532, while 1497–1514 and 1533 onward belong to
-other lanes). The
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (records 1–1560,
+contiguous). The
 1418 tab strip, 1419 menu tree, 1420 notification wording, 1421 saved job
 query, 1422 preview over-limit wording and 1423 task-stream boundary frames
 were captured on a disposable loopback server with the existing screenshot
@@ -96,8 +95,8 @@ association boundaries, and preference labels are published in
 [`preference-label-checks.md`](preference-label-checks.md).
 Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
-and store+lazy modes. The last full workspace run recorded 1421 tests (server
-727, client 214, GUI 480); the GUI suite is 480 tests at this head, across nine
+and store+lazy modes. The last full workspace run recorded 1453 tests (server
+741, client 215, GUI 497); the GUI suite is 497 tests at this head, across nine
 unit targets, one replication integration target and two empty doc-test targets.
 
 Storage-modifier semantics are documented in
