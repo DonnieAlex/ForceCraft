@@ -5,13 +5,15 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-12): 1514 numbered records, contiguous 1-1514, and every
+Index status (2026-12-12): 1560 numbered records, contiguous 1-1560, and every
 record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
 1457-1466 (#608), 1467-1476 (#609), 1477-1486 (#610), 1487-1496 (#611),
-1497-1502 (#622), 1503-1508 (#623) and 1509-1514 (#624) were added in order.
-No record was renumbered; later lanes own 1515 and above.
+1497-1502 (#622), 1503-1508 (#623), 1509-1514 (#624), 1515-1520 (#625),
+1521-1526 (#626), 1527-1532 (#627), 1533-1538 (#629), 1539-1542 (#630),
+1543-1548 (#631), 1549-1554 (#632) and 1555-1560 (#633) were added in order.
+Later lanes own 1561 and above.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4189,6 +4191,31 @@ Residual: no new live frame was captured for this change, the WebP fixture is
 lossless, and a decode that misses the ten-second wait cannot be interrupted
 although its allocation is bounded. Numbers 1467-1486 are reserved for lanes
 that merge first and were not renumbered here.
+## NOT SUPPORTED boundaries from the stress run (2026-12-12)
+
+Three by-design boundaries are pinned without product changes: the exact
+storage-modifier refusals, the `binary+C` type-map display-marker exception and
+the large text-print/`noallwrite` limits. This lane owns 1533-1548.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1533-storage-refusal-matrix.txt`](1533-storage-refusal-matrix.txt) | #629 | Exact reasons for `+D`, literal `+C`, `+X`, `+E`, `text+S4` and `bogus`. |
+| [`1534-typemap-row-refusals.txt`](1534-typemap-row-refusals.txt) | #629 | Line-numbered type-map save refusals. |
+| [`1535-accepted-boundaries.txt`](1535-accepted-boundaries.txt) | #629 | Accepted `+F`, `+S`, `+S3` and `+l` forms stay valid. |
+| [`1536-focused-matrix-test.txt`](1536-focused-matrix-test.txt) | #629 | Exact-equality matrix test and result. |
+| [`1537-gui-editor-text.txt`](1537-gui-editor-text.txt) | #629 | Type-map editor explanation reconciled. |
+| [`1538-summary.txt`](1538-summary.txt) | #629 | Delivered items, checks and residual. |
+| [`1539-binary-plus-c-row.txt`](1539-binary-plus-c-row.txt) | #630 | Row saved, echoed verbatim and applied as `binary`. |
+| [`1540-no-compression.txt`](1540-no-compression.txt) | #630 | Marker has no physical effect; body stays a whole blob. |
+| [`1541-literal-plus-c-refusal.txt`](1541-literal-plus-c-refusal.txt) | #630 | Literal `-t binary+C` still refused with exact text. |
+| [`1542-summary.txt`](1542-summary.txt) | #630 | Exception pinned, no product change. |
+| [`1543-large-text-print-refusal.txt`](1543-large-text-print-refusal.txt) | #631 | Exact 1.6 GB text-print refusal. |
+| [`1544-headerless-transfer.txt`](1544-headerless-transfer.txt) | #631 | Headerless file-output frame shape and sync alternative. |
+| [`1545-noallwrite-readonly.txt`](1545-noallwrite-readonly.txt) | #631 | Live 444 / `Permission denied` / 644 after checkout sequence. |
+| [`1546-focused-tests.txt`](1546-focused-tests.txt) | #631 | Three server and one client focused tests. |
+| [`1547-docs-boundary.txt`](1547-docs-boundary.txt) | #631 | Roadmap records both limits and alternatives. |
+| [`1548-summary.txt`](1548-summary.txt) | #631 | Delivered items, checks, residual and numbering. |
+
 ## Server-core stress findings (2026-12-12)
 
 Three live server fixes from the large-data run: an edit of a path with no
@@ -4218,13 +4245,49 @@ and did not renumber any earlier record.
 | [`1513-editor-and-docs.txt`](1513-editor-and-docs.txt) | #624 | Editor, preview and roadmap spelling updated. |
 | [`1514-summary.txt`](1514-summary.txt) | #624 | Delivered items, checks, residual and numbering. |
 
+## GUI stress-run fixes (issues #625, #626, #627, 2026-12-12)
+
+Three short-lived GUI findings were fixed: bare Find File patterns now carry a
+depot anchor, the startup tab hook selects the visible view after settings
+restore, and an empty resolve reply is presented as information rather than a
+command failure. Each change has focused tests; the live checks used one
+disposable loopback server per frame with a readiness-gated capture. This lane
+owns 1515-1532; 1497-1514 and 1533-1548 are recorded above, and no earlier
+record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1515-find-bare-pattern-before-note.txt`](1515-find-bare-pattern-before-note.txt) | #625 | The observed bare-pattern refusal and the depot-qualified success. |
+| [`1516-find-qualification-tests.txt`](1516-find-qualification-tests.txt) | #625 | Focused query-builder cases, full GUI suite and compile check. |
+| [`1517-gui-find-bare-qualified.png`](1517-gui-find-bare-qualified.png) | #625 | `fewbig` qualified as `//depot/*fewbig`, note visible, three typed rows. |
+| [`1518-gui-find-wildcard.png`](1518-gui-find-wildcard.png) | #625 | `*.txt` qualified as `//depot/*.txt` with four live rows. |
+| [`1519-gui-find-no-match.png`](1519-gui-find-no-match.png) | #625 | No-match state, cap count and visible qualification note. |
+| [`1520-gui-find-explicit-equivalent.png`](1520-gui-find-explicit-equivalent.png) | #625 | Explicit `//depot/*fewbig` returns the same three rows as the bare name. |
+| [`1521-initial-tab-tests.txt`](1521-initial-tab-tests.txt) | #626 | Hook precedence, default behavior, initial-load path and ready predicate. |
+| [`1522-pending-initial-tab.png`](1522-pending-initial-tab.png) | #626 | Pending tab selected with its one live change and file. |
+| [`1523-workspaces-initial-tab.png`](1523-workspaces-initial-tab.png) | #626 | Workspaces tab selected with the live workspace row. |
+| [`1524-initial-tab-capture-order.txt`](1524-initial-tab-capture-order.txt) | #626 | Save-key conflict, launch commands and marker ordering. |
+| [`1525-submitted-initial-tab.png`](1525-submitted-initial-tab.png) | #626 | Submitted tab selected with both seeded changes. |
+| [`1526-initial-tab-summary.txt`](1526-initial-tab-summary.txt) | #626 | Delivered behavior, unchanged paths and the Files-view residual. |
+| [`1527-resolve-no-conflict-classification.txt`](1527-resolve-no-conflict-classification.txt) | #627 | Classification rule, dialog state and mixed-selection handling. |
+| [`1528-gui-resolve-nothing.png`](1528-gui-resolve-nothing.png) | #627 | No-conflict resolve dialog with the calm empty-result note. |
+| [`1529-resolve-live-log.txt`](1529-resolve-live-log.txt) | #627 | Live preview command and the raw no-file-to-resolve line. |
+| [`1530-resolve-error-preservation-tests.txt`](1530-resolve-error-preservation-tests.txt) | #627 | Genuine error, mixed selection and empty preview cases. |
+| [`1531-resolve-candidate-list-tests.txt`](1531-resolve-candidate-list-tests.txt) | #627 | Candidate wording and preserved candidate rows. |
+| [`1532-resolve-summary.txt`](1532-resolve-summary.txt) | #627 | Delivered behavior, checks and the command-exit residual. |
+
+Residual: the Find File expansion uses a depot-root wildcard, so a bare word
+matches names anywhere under that root rather than only exact basenames; the
+client-side scope filter still narrows subtree scopes. The resolve command keeps
+its own exit status for an empty reply, so the raw Log severity is unchanged.
+
 ## GUI-side NOT SUPPORTED boundaries (issues #632, #633, 2026-12-12)
 
 The unsupported `shelved` command spelling stays unknown; `changes -s shelved`
 is named in help and pinned in a client test. The GUI type-map editor's
 by-design refusal texts and its scoped `....ext` hint are pinned in focused GUI
-tests. This lane owns 1549-1560; 1515-1548 and 1561 onward belong to other
-lanes and were not renumbered.
+tests. This lane owns 1549-1560; the earlier ranges are recorded above and
+1561 onward belongs to later lanes. No earlier record was renumbered.
 
 | Artifact | Task | Observation |
 |---|---|---|

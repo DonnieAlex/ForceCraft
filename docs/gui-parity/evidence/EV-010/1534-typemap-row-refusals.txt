@@ -1,0 +1,12 @@
+Type-map row refusals (issue #629)
+
+A type-map save validates each row before replacing the stored table. The
+reason from type validation is prefixed with the line number:
+
+  text+D //depot/....txt
+    line 1: +D is refused: delta storage is not implemented by this content-addressed store
+  bogus //depot/....txt
+    line 1: unknown base filetype 'bogus'
+
+The two exact strings above are asserted by the focused matrix test. An
+earlier row is preserved when a later row is refused.

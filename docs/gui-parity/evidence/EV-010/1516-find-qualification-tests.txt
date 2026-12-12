@@ -1,0 +1,18 @@
+# Focused tests for Find File qualification
+
+`find_query_tests` covers the new query builder:
+
+- `a_bare_name_gets_a_depot_anchor_and_a_visible_note`: `fewbig` with scope
+  `//...` becomes `//*fewbig`; the note names the pattern and filespec, and a
+  nested `//proj/dev/data/fewbig/fewbig-0001.txt` row stays visible.
+- `a_bare_name_under_a_subtree_scope_keeps_that_scope`: `//proj/dev/...`
+  qualifies to `//proj/dev/*fewbig` and keeps the `//proj/dev/` prefix filter.
+- `a_whole_depot_wildcard_is_qualified_before_the_query`: `*.rs` becomes
+  `//*.rs` and reports the expansion in the notice.
+- `explicit_depot_client_and_label_scopes_are_not_rewritten`: `//depot/src/...`
+  and `@release` patterns and an `@release` scope keep their own syntax.
+- The earlier subtree, folder, file-scope and invalid-scope cases still pass.
+
+Checks at this head: `cargo test -p forcecraft-gui -- --test-threads=4`
+493 passed, 1 ignored (the separately timed budget measurement);
+`cargo check -p forcecraft-gui` clean.

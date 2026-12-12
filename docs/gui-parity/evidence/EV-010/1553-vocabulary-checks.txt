@@ -5,8 +5,9 @@
 - `cargo check -p forcecraft-client -p forcecraft-gui`: clean.
 - `scripts/check-original-prose.sh`: ok.
 - `git diff --check`: clean.
-- `scripts/check-evidence-index.sh`: reports the 1515-1548 gap owned by other
-  lanes; no duplicate or orphaned record from this lane.
+- `scripts/check-evidence-index.sh`: after the parallel lanes merged, 1560
+  numbered records are contiguous 1-1560 and all are indexed; no duplicate or
+  orphaned record from this lane.
 
 The unknown-command reply is unchanged and the parity command list has no new
 entry. The added help sentence is original ForceCraft prose.

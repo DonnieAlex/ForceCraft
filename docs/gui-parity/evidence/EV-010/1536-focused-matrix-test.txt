@@ -1,0 +1,13 @@
+Focused refusal-matrix test (issue #629)
+
+Command
+  cargo test -p forcecraft --bin forcecraft -- --test-threads=4 not_supported_boundary_tests
+
+Test
+  storage_modifier_refusal_matrix_is_pinned
+    Asserts exact equality for the six reasons in 1533, the two line-numbered
+    type-map reasons in 1534, and the four accepted boundaries in 1535.
+
+Result
+  running 5 tests; 5 passed, 0 failed (the other four tests in this module
+  belong to issues #630 and #631).

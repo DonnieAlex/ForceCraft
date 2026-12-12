@@ -1,0 +1,18 @@
+# Resolve no-conflict classification
+
+The dialog now recognises the empty-result replies `no file(s) to resolve`,
+`no files to resolve` and `no resolve record found` wherever they appear in a
+resolve capture. `is_no_conflict_resolve_message` and
+`resolve_capture_has_no_conflict` keep this rule in one place.
+
+Behaviour when an error-coded reply is one of those messages:
+
+- the preview shows `Nothing to resolve: the selected path(s) have no
+  unresolved records.` and no red dialog error;
+- the apply path leaves the row unresolved, sets its result to `Nothing to
+  resolve for this path.` and puts `Nothing to resolve` in the status line;
+- with a mixed selection, paths that really resolved are still reported as
+  resolved and the paths without a record stay in the candidate list.
+
+Genuine failures keep the red `The resolve command reported an error` dialog
+line and `Resolve command failed.` on each affected row.

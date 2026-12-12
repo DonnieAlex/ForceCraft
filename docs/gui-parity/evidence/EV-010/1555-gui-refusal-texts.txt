@@ -10,6 +10,7 @@ The typemap editor and filetype picker keep these exact ForceCraft strings:
 - `The +C marker is display-only; the row is kept as stored and the body stays whole.`
 - `+C is refused: compressed storage is not implemented by this content-addressed store. The server assigns its display-only marker when it maps a type.`
 
-The modifier help also keeps `+X needs an archive trigger, which this server
-does not run, so it is not accepted.` and the `+D` refusal above. Each string is
-asserted from the constants or the validation result in focused tests.
+The modifier help also keeps `+X and +E need an archive trigger, which this
+server does not run, so neither is accepted; +S4 and above and unknown base
+types are refused too.` and the `+D` refusal above. Each string is asserted from
+the constants or the validation result in focused tests.

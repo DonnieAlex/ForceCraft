@@ -1,0 +1,18 @@
+Storage-modifier refusal matrix — summary (issue #629)
+
+Delivered
+  Every by-design refusal from the stress run is pinned by exact string
+  assertions, including the type-map line-number prefix. Accepted forms and
+  exclusive/keyword/mode handling are unchanged. No new storage machinery was
+  introduced.
+
+Checks
+  Focused server test passes; section 6.6 and the type-map editor help were
+  reconciled with the verified text.
+
+Residual
+  The quoted token spelling in the server reasons is the functional form; the
+  editor help is a summary and does not reproduce every quote verbatim.
+
+Numbering
+  Records 1533-1538 are added here; 1539 onward is reserved for the next fix.

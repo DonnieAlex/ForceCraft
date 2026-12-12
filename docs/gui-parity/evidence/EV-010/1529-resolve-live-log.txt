@@ -1,0 +1,21 @@
+# Live no-conflict resolve trace
+
+The capture run started a disposable loopback listener with one pending edit on
+`//depot/src/hello.txt` and no unresolved resolve records. The Auto Resolve
+hook opened the dialog on that path.
+
+Visible dialog state in frame 1528:
+
+- `Nothing to resolve: the selected path(s) have no unresolved records.`
+- `Files 0 unresolved; 0 selected for auto resolve`
+- `No unresolved files are listed. Preview after merging, integrating or
+  syncing a changed file.`
+- no red command-failure line in the dialog.
+
+Log lines in the same frame:
+
+    fcc: user-resolve -n //depot/src/hello.txt
+    //depot/src/hello.txt - no file(s) to resolve.
+
+The raw server line stays visible in the Log pane with its own severity; it is
+not presented as a failed resolve command in the dialog.

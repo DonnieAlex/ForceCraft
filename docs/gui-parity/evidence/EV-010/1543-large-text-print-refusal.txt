@@ -1,0 +1,11 @@
+Large text print refusal (issue #631)
+
+A text body larger than the materialisation ceiling is not expanded into
+stdout. The focused server test builds a lazy 1,600,000,000-byte revision and
+asserts the rendered line exactly:
+
+  //depot/data/fewbig/fewbig-0001.txt#1 is too large to print as text (1600000000 bytes); sync it or print a binary revision.
+
+No file-output frame is opened on the refused text path. The header is emitted
+first, then the refusal and an empty text terminator; the client sees the
+reason rather than an incomplete body.

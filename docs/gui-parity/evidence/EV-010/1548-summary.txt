@@ -1,0 +1,19 @@
+Large print and noallwrite — summary (issue #631)
+
+Delivered
+  Both by-design boundaries are documented with exact text and verified
+  alternatives: a large text print refuses with the named reason while the
+  headerless transfer and sync carry the body; `noallwrite` keeps submitted
+  bodies read-only until checkout.
+
+Checks
+  Three focused server tests, one focused client test and a live CLI check
+  passed; the live sequence is recorded in 1545.
+
+Residual
+  The 1.6 GB refusal is pinned by a synthetic lazy record rather than by a new
+  1.6 GB transfer; the headerless transfer test uses a small body to check the
+  frame shape without repeating that cost.
+
+Numbering
+  Records 1543-1548 are added here. Later lanes own 1549 and above.
