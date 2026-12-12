@@ -273,6 +273,11 @@ They do not grant any licence or endorsement.
 
 ## 8. Sign-off
 
+Release numbers are rolling: the build workflow derives `<series>` from the
+server manifest and increments the patch number only when the head commit
+differs from the latest release tag. A rerun on the same commit keeps its
+number and refreshes that release in place.
+
 Record the release version, commit, reviewer, date and any accepted exception:
 
 | Field | Value |
