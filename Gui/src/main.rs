@@ -5758,6 +5758,33 @@ impl Default for FindState {
     }
 }
 
+/// Add a depot anchor to a bare name or wildcard. The listing matcher treats
+/// `*` as a separator that can span folders, so one leading wildcard keeps
+/// nested paths under the chosen root while still giving the command a depot
+/// path it can execute.
+fn find_qualify_pattern(root: &str, pattern: &str) -> String {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        format!("//*{}", pattern.trim_start_matches('*'))
+    } else {
+        format!("{}/*{}", root, pattern.trim_start_matches('*'))
+    }
+}
+
+/// Short visible description of an automatically qualified pattern.
+fn find_qualification_notice(pattern: &str, spec: &str, scope: &str) -> String {
+    format!("Pattern '{pattern}' was searched as '{spec}' in {scope}.")
+}
+
+/// Folder that contains a single-file scope. A bare name still needs a depot
+/// anchor, while the exact-file filter keeps the results on the named file.
+fn find_file_scope_parent(trimmed: &str) -> String {
+    trimmed
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .unwrap_or_else(|| "//".to_string())
+}
+
 /// Best-effort "this scope names a file, not a folder" test used only when an
 /// empty pattern has to choose between `path` and `path/...`.
 fn find_scope_is_file_like(path: &str) -> bool {
@@ -66890,18 +66917,18 @@ impl App {
             }
         } else if pattern.contains('*') {
             if whole_depot {
-                pattern.clone()
+                let qualified = find_qualify_pattern("//", &pattern);
+                let note = find_qualification_notice(&pattern, &qualified, "the whole depot");
+                return Ok((qualified, None, Some(note)));
             } else if !subtree {
                 // A single-file scope cannot contain a wildcard subtree. Let
-                // the pattern run depot-wide instead of building `file/*.rs`.
-                return Ok((
-                    pattern,
-                    None,
-                    Some(
-                        "The scope names a file; the wildcard pattern was searched across the depot."
-                            .to_string(),
-                    ),
-                ));
+                // the pattern run depot-wide instead of building `file/*.rs`,
+                // but keep the depot anchor so the command can execute.
+                let qualified = find_qualify_pattern("//", &pattern);
+                let note = format!(
+                    "The scope names a file; the wildcard pattern was searched as '{qualified}' across the depot."
+                );
+                return Ok((qualified, None, Some(note)));
             } else {
                 format!(
                     "{}/{}",
@@ -66919,9 +66946,36 @@ impl App {
                     trimmed.clone()
                 });
             }
-            pattern.clone()
+            let base = if whole_depot {
+                "//".to_string()
+            } else if subtree {
+                root.clone()
+            } else {
+                find_file_scope_parent(&trimmed)
+            };
+            let qualified = find_qualify_pattern(&base, &pattern);
+            let scope_label = if whole_depot {
+                "the whole depot"
+            } else {
+                base.as_str()
+            };
+            let note = find_qualification_notice(&pattern, &qualified, scope_label);
+            return Ok((qualified, scope_filter, Some(note)));
         };
-        Ok((spec, scope_filter, None))
+        let note = if pattern.is_empty() || spec == pattern {
+            None
+        } else {
+            Some(find_qualification_notice(
+                &pattern,
+                &spec,
+                if whole_depot {
+                    "the whole depot"
+                } else {
+                    root.as_str()
+                },
+            ))
+        };
+        Ok((spec, scope_filter, note))
     }
 
     fn run_find(&mut self) {
@@ -92908,13 +92962,23 @@ mod find_query_tests {
         app
     }
 
+    fn guarded_app_with_find(
+        tag: &str,
+        pattern: &str,
+        scope: &str,
+        scope_is_file: bool,
+    ) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        (app_with_find(pattern, scope, scope_is_file), settings)
+    }
+
     #[test]
     fn a_depot_subtree_scope_narrows_a_bare_name_to_its_root() {
         let mut app = app_with_find("hello.txt", "//depot/...", false);
         let (spec, scope_filter, notice) = app.find_build_query().expect("query");
-        assert_eq!(spec, "hello.txt");
+        assert_eq!(spec, "//depot/*hello.txt");
         assert_eq!(scope_filter.as_deref(), Some("//depot/"));
-        assert!(notice.is_none());
+        assert!(notice.is_some_and(|note| note.contains("//depot/*hello.txt")));
 
         app.find.results = vec![FileEntry {
             depot: "//depot/src/hello.txt".to_string(),
@@ -92932,7 +92996,7 @@ mod find_query_tests {
     fn a_folder_subtree_scope_narrows_to_the_folder() {
         let app = app_with_find("hello.txt", "//depot/src/...", false);
         let (spec, scope_filter, _) = app.find_build_query().expect("query");
-        assert_eq!(spec, "hello.txt");
+        assert_eq!(spec, "//depot/src/*hello.txt");
         assert_eq!(scope_filter.as_deref(), Some("//depot/src/"));
     }
 
@@ -92960,6 +93024,73 @@ mod find_query_tests {
     fn a_depot_scope_without_slashes_is_refused() {
         let app = app_with_find("hello.txt", "depot", false);
         assert!(app.find_build_query().is_err());
+    }
+
+    #[test]
+    fn a_bare_name_gets_a_depot_anchor_and_a_visible_note() {
+        let (mut app, _settings) =
+            guarded_app_with_find("find-qualify-name", "fewbig", "//...", false);
+        let (spec, scope_filter, notice) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//*fewbig");
+        assert!(scope_filter.is_none());
+        let note = notice.expect("automatic qualification is visible");
+        assert!(note.contains("fewbig"));
+        assert!(note.contains("//*fewbig"));
+        assert!(note.contains("the whole depot"));
+
+        app.find.results = vec![FileEntry {
+            depot: "//proj/dev/data/fewbig/fewbig-0001.txt".to_string(),
+            rev: 1,
+            ..FileEntry::default()
+        }];
+        app.find.scope_filter = scope_filter;
+        assert_eq!(app.find_view_indices().len(), 1, "the qualified rows stay visible");
+    }
+
+    #[test]
+    fn a_bare_name_under_a_subtree_scope_keeps_that_scope() {
+        let (app, _settings) =
+            guarded_app_with_find("find-qualify-subtree", "fewbig", "//proj/dev/...", false);
+        let (spec, scope_filter, notice) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//proj/dev/*fewbig");
+        assert_eq!(scope_filter.as_deref(), Some("//proj/dev/"));
+        assert!(notice.is_some_and(|note| note.contains("//proj/dev/*fewbig")));
+    }
+
+    #[test]
+    fn a_whole_depot_wildcard_is_qualified_before_the_query() {
+        let (app, _settings) =
+            guarded_app_with_find("find-qualify-wildcard", "*.rs", "//...", false);
+        let (spec, scope_filter, notice) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//*.rs");
+        assert!(scope_filter.is_none());
+        assert!(notice.is_some_and(|note| note.contains("//*.rs")));
+    }
+
+    #[test]
+    fn explicit_depot_client_and_label_scopes_are_not_rewritten() {
+        {
+            let (app, _settings) =
+                guarded_app_with_find("find-explicit-depot", "//depot/src/...", "//other/...", false);
+            let (spec, scope_filter, notice) = app.find_build_query().expect("query");
+            assert_eq!(spec, "//depot/src/...");
+            assert!(scope_filter.is_none());
+            assert!(notice.is_some_and(|note| note.contains("absolute")));
+        }
+        {
+            let (app, _settings) =
+                guarded_app_with_find("find-explicit-label", "@release", "", false);
+            let (spec, _, notice) = app.find_build_query().expect("query");
+            assert_eq!(spec, "@release");
+            assert!(notice.is_some_and(|note| note.contains("absolute")));
+        }
+        {
+            let (app, _settings) =
+                guarded_app_with_find("find-explicit-scope", "fewbig", "@release", false);
+            let (spec, _, notice) = app.find_build_query().expect("query");
+            assert_eq!(spec, "@release");
+            assert!(notice.is_some_and(|note| note.contains("@label")));
+        }
     }
 }
 
