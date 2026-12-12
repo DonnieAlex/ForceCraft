@@ -6343,6 +6343,20 @@ fn is_empty_resolve_message(text: &str) -> bool {
     lower.contains("no file(s) to resolve") || lower.contains("no files to resolve")
 }
 
+/// A resolve command can answer with an error-coded line that simply says the
+/// selected paths have nothing left to resolve. That is an empty result, not a
+/// failed command; every other error-coded reply remains a real failure.
+fn is_no_conflict_resolve_message(text: &str) -> bool {
+    is_empty_resolve_message(text) || text.to_ascii_lowercase().contains("no resolve record found")
+}
+
+fn resolve_capture_has_no_conflict(capture: &str) -> bool {
+    capture.lines().any(is_no_conflict_resolve_message)
+}
+
+const RESOLVE_NOTHING_NOTE: &str =
+    "Nothing to resolve: the selected path(s) have no unresolved records.";
+
 fn parse_dashboard_widgets(raw: &str) -> Option<[bool; DASH_WIDGET_COUNT]> {
     let mut visible = [false; DASH_WIDGET_COUNT];
     let mut known = false;
@@ -39416,10 +39430,11 @@ impl App {
                 .map(|file| file.action.clone())
                 .unwrap_or_default();
             let reason = if action.is_empty() {
-                "Selected path; the client core returned no resolve record.".to_string()
+                "Selected path; no unresolved record is available for a manual preview."
+                    .to_string()
             } else {
                 format!(
-                    "Pending action '{action}'; the client core returned no resolve record."
+                    "Pending action '{action}'; no unresolved record is available for a manual preview."
                 )
             };
             records.push(ResolveRecord {
@@ -39547,6 +39562,7 @@ impl App {
 
     fn finish_resolve_preview(&mut self, error: bool) {
         self.resolve.previewing = false;
+        let no_conflict = resolve_capture_has_no_conflict(&self.resolve.capture);
         let mut parsed = parse_resolve_preview(&self.resolve.capture);
         for record in &mut parsed {
             record.local = self.resolve_local_for(&record.depot);
@@ -39592,6 +39608,12 @@ impl App {
                     Some("No resolved files were returned.".to_string());
                 self.resolve.core_unsupported = false;
             }
+        } else if no_conflict && parsed.is_empty() {
+            // An empty reply with an error code is still an empty preview.
+            self.resolve.records.clear();
+            self.resolve.preview_note = Some(RESOLVE_NOTHING_NOTE.to_string());
+            self.status = "Nothing to resolve".to_string();
+            self.resolve.core_unsupported = false;
         } else if !parsed.is_empty() {
             self.resolve.preview_note = Some(format!(
                 "{} unresolved file(s) reported by the client core.",
@@ -39625,7 +39647,7 @@ impl App {
         } else {
             Some(0)
         };
-        if error && self.resolve.error.is_none() {
+        if error && !no_conflict && self.resolve.error.is_none() {
             self.resolve.error = Some(
                 "The resolve preview command reported an error; see the Log pane.".to_string(),
             );
@@ -40217,13 +40239,14 @@ impl App {
         let targets = std::mem::take(&mut self.resolve.apply_paths);
         let strategy = self.resolve.apply_strategy.take();
         let accept = self.resolve.apply_accept.take();
+        let no_conflict = resolve_capture_has_no_conflict(&self.resolve.capture);
         let mut results = Vec::new();
         for line in self.resolve.capture.lines() {
             if let Some(pair) = parse_resolve_result_line(line) {
                 results.push(pair);
             }
         }
-        if error {
+        if error && !no_conflict {
             self.resolve.error = Some(
                 "The resolve command reported an error; see the Log pane for the server output."
                     .to_string(),
@@ -40246,7 +40269,9 @@ impl App {
             .map(|(_, side)| side.label().to_string())
             .or_else(|| strategy.map(|strategy| strategy.short().to_string()))
             .unwrap_or_else(|| "resolve".to_string());
-        let fallback = if self.resolve.core_unsupported {
+        let fallback = if no_conflict {
+            "Nothing to resolve for this path.".to_string()
+        } else if self.resolve.core_unsupported {
             "Resolve command sent; the client core does not report per-file resolve state."
                 .to_string()
         } else {
@@ -40255,16 +40280,22 @@ impl App {
         let mut resolved_count = 0;
         let mut skipped_count = 0;
         for path in &targets {
-            let (matched, skipped) = resolve_result_for_target(&results, path)
-                .map(|(_, text)| (text.clone(), resolve_result_was_skipped(text)))
-                .unwrap_or_else(|| (fallback.clone(), false));
+            let matched = resolve_result_for_target(&results, path)
+                .map(|(_, text)| (text.clone(), resolve_result_was_skipped(text)));
             if let Some(record) = self
                 .resolve
                 .records
                 .iter_mut()
                 .find(|record| record.depot == *path)
             {
-                let outcome = apply_resolve_outcome(record, matched, skipped, &label);
+                if no_conflict && matched.is_none() {
+                    // An empty reply for this path is not an acceptance. Keep
+                    // the row selectable and say plainly that nothing matched.
+                    record.result = Some(fallback.clone());
+                    continue;
+                }
+                let (text, skipped) = matched.unwrap_or_else(|| (fallback.clone(), false));
+                let outcome = apply_resolve_outcome(record, text, skipped, &label);
                 if outcome.resolved() {
                     resolved_count += 1;
                 } else if outcome.skipped() {
@@ -40287,10 +40318,16 @@ impl App {
             }
         }
         if resolved_count == 0 && skipped_count == 0 {
-            self.resolve.error = Some(
-                "The resolve command completed but no requested file matched the current list."
-                    .to_string(),
-            );
+            if no_conflict {
+                self.resolve.error = None;
+                self.resolve.preview_note = Some(RESOLVE_NOTHING_NOTE.to_string());
+                self.status = "Nothing to resolve".to_string();
+            } else {
+                self.resolve.error = Some(
+                    "The resolve command completed but no requested file matched the current list."
+                        .to_string(),
+                );
+            }
         } else if resolved_count == 0 {
             self.status = format!("Resolve skipped for {skipped_count} file(s)");
             self.resolve.error = Some(
@@ -82142,6 +82179,113 @@ mod resolve_state_tests {
             assert_eq!(mode & 0o777, 0o444, "the original mode is restored");
         }
         let _ = std::fs::remove_file(&local);
+    }
+
+    #[test]
+    fn no_conflict_reply_is_informational_not_a_command_failure() {
+        for capture in [
+            "No file(s) to resolve.\n",
+            "//depot/f.txt - no resolve record found.\n",
+        ] {
+            let tag = format!("resolve-no-conflict-{}", capture.len());
+            let (mut app, _settings) = test_app(&tag);
+            let path = "/ws/f.txt";
+            app.resolve.page = ResolvePage::Auto;
+            app.resolve.records = vec![record(path, true)];
+            app.busy = Some(Job::ResolveApply);
+            app.resolve.apply_paths = vec![path.to_string()];
+            app.resolve.apply_strategy = Some(ResolveStrategy::Safe);
+            app.resolve.capture = capture.to_string();
+
+            app.finish_resolve_apply(true);
+
+            assert!(app.resolve.error.is_none(), "an empty result is not an error");
+            assert_eq!(app.status, "Nothing to resolve");
+            assert_eq!(app.resolve.preview_note.as_deref(), Some(RESOLVE_NOTHING_NOTE));
+            let row = &app.resolve.records[0];
+            assert!(!row.resolved);
+            assert_eq!(row.result.as_deref(), Some("Nothing to resolve for this path."));
+            assert!(app.resolve.resolved.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_genuine_resolve_error_stays_red_and_visible() {
+        let (mut app, _settings) = test_app("resolve-real-error");
+        let path = "/ws/f.txt";
+        app.resolve.page = ResolvePage::Auto;
+        app.resolve.records = vec![record(path, true)];
+        app.busy = Some(Job::ResolveApply);
+        app.resolve.apply_paths = vec![path.to_string()];
+        app.resolve.apply_strategy = Some(ResolveStrategy::Safe);
+        app.resolve.capture = "fcc: permission denied\n".to_string();
+
+        app.finish_resolve_apply(true);
+
+        assert!(app.resolve.error.is_some_and(|error| error.contains("reported an error")));
+        assert_eq!(app.resolve.records[0].result.as_deref(), Some("Resolve command failed."));
+        assert_eq!(app.status, "Resolve failed");
+    }
+
+    #[test]
+    fn a_mixed_selection_keeps_its_candidate_list_and_resolved_rows() {
+        let (mut app, _settings) = test_app("resolve-mixed");
+        let resolved_path = "/ws/a.txt";
+        let empty_path = "/ws/b.txt";
+        app.resolve.page = ResolvePage::Auto;
+        app.resolve.records = vec![record(resolved_path, true), record(empty_path, true)];
+        app.busy = Some(Job::ResolveApply);
+        app.resolve.apply_paths = vec![resolved_path.to_string(), empty_path.to_string()];
+        app.resolve.apply_strategy = Some(ResolveStrategy::Safe);
+        app.resolve.capture = concat!(
+            "/ws/a.txt - copy from //depot/a.txt\n",
+            "/ws/b.txt - no resolve record found.\n",
+        )
+        .to_string();
+
+        app.finish_resolve_apply(true);
+
+        assert_eq!(app.resolve.records.len(), 2, "both candidates stay listed");
+        assert!(app.resolve.records[0].resolved);
+        assert!(!app.resolve.records[1].resolved);
+        assert_eq!(
+            app.resolve.records[1].result.as_deref(),
+            Some("Nothing to resolve for this path.")
+        );
+        assert!(app.resolve.error.is_none());
+        assert_eq!(app.status, "Resolved 1 file(s)");
+        assert_eq!(app.resolve.resolved.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_preview_does_not_raise_an_error_or_fake_candidates() {
+        let (mut app, _settings) = test_app("resolve-preview-empty");
+        app.resolve.preview_is_resolved = false;
+        app.resolve.requested_paths = vec!["/ws/f.txt".to_string()];
+        app.resolve.capture = "No file(s) to resolve.\n".to_string();
+
+        app.finish_resolve_preview(true);
+
+        assert!(app.resolve.records.is_empty());
+        assert_eq!(app.resolve.preview_note.as_deref(), Some(RESOLVE_NOTHING_NOTE));
+        assert!(app.resolve.error.is_none());
+        assert_eq!(app.status, "Nothing to resolve");
+    }
+
+    #[test]
+    fn a_candidate_note_describes_an_empty_result_without_blaming_a_command() {
+        let (mut app, _settings) = test_app("resolve-candidate-note");
+        app.pending.push(FileEntry {
+            depot: "//depot/a.txt".to_string(),
+            action: "branch".to_string(),
+            ..FileEntry::default()
+        });
+        app.resolve.requested_paths = vec!["//depot/a.txt".to_string()];
+        let records = app.resolve_candidate_records();
+        let reason = records[0].reason.as_str();
+        assert!(reason.contains("branch"));
+        assert!(reason.contains("no unresolved record"));
+        assert!(!reason.contains("returned no resolve record"));
     }
 }
 
