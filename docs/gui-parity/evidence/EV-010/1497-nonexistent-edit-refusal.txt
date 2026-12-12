@@ -1,0 +1,13 @@
+Edit of a nonexistent path — refusal (issue #622)
+
+A live CLI run against a fresh loopback server asked to edit a file that had
+no depot revision, no pending open and no workspace file:
+
+  fcc edit stress/no-such-file-xyz.txt
+  //depot/stress/no-such-file-xyz.txt - cannot open for edit: no depot revision and no workspace file.
+
+The command exited 1. The server recorded no open and no file row; the path
+was not added to the workspace or the depot map.
+
+The reason names both missing conditions and is emitted before any state
+mutation, so a later revert has nothing to clean up.

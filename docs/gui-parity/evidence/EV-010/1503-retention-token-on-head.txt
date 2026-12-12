@@ -1,0 +1,17 @@
+Retention token on the submitted head (issue #623)
+
+Live CLI sequence
+  add -t text+S1 ret.txt
+  submit -d first
+  edit ret.txt; write "two"; submit -d second
+  edit ret.txt; write "three"; submit -d third
+  fstat -T depotFile,headRev,headType //depot/ret.txt
+
+Observed fstat fields
+  ... depotFile //depot/ret.txt
+  ... headRev 3
+  ... headType text+S1
+
+The exact +S1 spelling survives three submits. A submit whose open type omits
+the token inherits it from the previous head instead of reverting to plain
+text; the -t token still wins when it names a different retention count.

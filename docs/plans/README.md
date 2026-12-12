@@ -105,7 +105,22 @@ batch 10 (#595) in 1387-1396, batch 11 (#596) in 1397-1406, batch 12 (#597) in
 - **#611 (P2)** — JPEG/GIF/BMP/WebP thumbnails decode in-process within the
   existing caps; the external converter dependency is removed. EV-010 1487–1496.
 
-All seven are merged and gated. The final gate also exposed four GUI tests that
+### Server-core stress findings (2026-12-12)
+
+- **#622 (P1)** — an edit of a path with no depot revision, pending open, synced
+  record or visible workspace file is refused before an open is recorded;
+  pending adds, moves, stream and case-variant paths keep their existing opens.
+  `[PENDING]` until gated. EV-010 1497–1502.
+- **#623 (P1)** — the submitted head keeps its exact `+S`/`+S1`–`+S3` token and
+  `fstat` reports it; a successful submit prunes older revision rows to the
+  configured count while the head revision and manifest-protected blobs stay.
+  `[PENDING]` until gated. EV-010 1503–1508.
+- **#624 (P1)** — the first-match typemap engine accepts depot-scoped
+  `//<depot>/path/....ext` rows and rejects cross-depot matches, with the GUI
+  editor and preview using the same spelling. `[PENDING]` until gated.
+  EV-010 1509–1514. Later lanes own 1515 and above.
+
+All seven residual fixes above are merged and gated. The final gate also exposed four GUI tests that
 constructed `App` without the settings guard and could overwrite process-wide
 font state; they now take the guard (#620).
 

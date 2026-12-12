@@ -1,0 +1,13 @@
+Older revision rows pruned to the configured count (issue #623)
+
+The same live run printed the history after the third submit:
+
+  //depot/ret.txt
+  ... #3 change 3 edit ... (text+S1) 'three'
+
+Revisions #1 and #2 no longer appear, while headRev stayed 3. The head body is
+still a whole CAS blob at its exact byte size; no delta form is introduced and
+revision numbering never decreases.
+
+With +S2 the configured window keeps the two newest rows; a bare +S keeps one.
+Both boundaries are covered by the focused tests in 1505.

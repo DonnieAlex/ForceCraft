@@ -1,0 +1,11 @@
+Scoped typemap extension rows (issue #624)
+
+The first-match matcher now splits a row at its `....ext` marker. The text
+before the marker is an optional depot subtree, so both spellings are accepted:
+
+  //<depot>/path/....ext    applies under that depot path
+  ....ext                   applies under every depot
+
+A scoped row also matches files in nested directories, and the row order still
+decides the winner. Exact rows and depot wildcard rows keep their previous
+matching rule; the stored row text is never rewritten.

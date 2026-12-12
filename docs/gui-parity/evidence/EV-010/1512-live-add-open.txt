@@ -1,0 +1,18 @@
+Live add and open check for a scoped row (issue #624)
+
+A fresh server stored these rows through the typemap command:
+
+  text+l //proj/dev/....txt
+  binary+l //proj/dev/....bin
+
+A workspace mapped to //proj/dev/... added a.txt and a.bin. The add lines and
+the subsequent opened listing were:
+
+  //proj/dev/a.txt#1 - opened for add
+  //proj/dev/a.bin#1 - opened for add
+  //proj/dev/a.bin#1 - add default change (binary+l) *exclusive*
+  //proj/dev/a.txt#1 - add default change (text+Cl) *exclusive*
+
+The text row shows the canonical display marker before +l; the binary row has
+no compression marker. Both opens carry the exclusive lock from the scoped row
+with no diagnostic noise.

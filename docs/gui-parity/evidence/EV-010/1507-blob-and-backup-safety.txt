@@ -1,0 +1,11 @@
+Blob and backup safety (issue #623)
+
+Pruning removes metadata rows only. It never deletes a blob, so the head body
+and every captured body stay in the content store. Blob collection now also
+reads ids from blobs.manifest and named *.blobs manifests before deciding what
+is unreferenced; an id listed only by such a manifest survives.
+
+The pruning guard keeps the head revision and any older row named by a pending
+resolve. It waits while another client's open or a shelved file names the path,
+so no pending workflow loses the row it may need. The focused test exercises
+the manifest case, the other-open case and the resolve reference set.

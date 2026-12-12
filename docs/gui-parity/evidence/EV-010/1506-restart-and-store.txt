@@ -1,0 +1,10 @@
+Restart and store interaction (issue #623)
+
+The restart test saves the metadata store after two submits with bare text+S,
+then loads state through the normal load path. The loaded record still reports
+headType text+S, headRev 2 and a single revision row numbered 2.
+
+Submit already hydrates lazy history before mutation, so pruning sees the full
+row list in store mode; a dirty file row rewrites its revision list when saved,
+which is what makes the smaller window durable. Checkpoint snapshots keep their
+own rows and can still restore the pre-prune history.

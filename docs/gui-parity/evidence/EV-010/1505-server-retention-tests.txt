@@ -1,0 +1,22 @@
+Focused retention tests (issue #623)
+
+Command
+  cargo test -p forcecraft --bin forcecraft -- --test-threads=4 retention_ multiple_revisions_prune_to_the_configured_window
+
+Tests
+  retention_modifier_purges_older_revisions_on_submit
+    Existing case: add/submit/edit/submit with text+S1 keeps one row and the
+    head blob.
+  retention_token_reaches_the_head_and_fstat_after_add_submit
+    The head type and the fstat headType field both carry text+S1.
+  multiple_revisions_prune_to_the_configured_window
+    Four submits with text+S2 leave only #3 and #4; headRev is 4 and the head
+    blob still reads back as the fourth body.
+  bare_retention_and_restart_preserve_the_token_and_window
+    The token and the one-row window survive a metadata save and reload.
+  retention_pruning_keeps_manifest_blobs_and_pending_references
+    A blob named only by a backup manifest is kept by collection; an unrelated
+    open blocks pruning and resolve revisions are reported as protected.
+
+Result
+  5 focused tests pass, 0 fail.

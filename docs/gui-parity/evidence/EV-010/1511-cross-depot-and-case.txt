@@ -1,0 +1,13 @@
+Cross-depot and case boundaries (issue #624)
+
+With the fixture in 1510, //other/a.txt and //other/a.bin resolve to no row:
+a scoped `//proj/dev/....ext` row never selects a file in another depot, even
+when the extension is identical.
+
+Case-sensitive mode still requires the exact spelling: `//Proj/Dev/....TXT`
+does not match `//proj/dev/a.txt`. With insensitive mode selected, the same
+row matches that path (and still not //other/a.txt); only ASCII letters fold.
+The stored pattern and type spelling remain unchanged in both modes.
+
+Existing tests for //depot/....ext, bare ....ext, comments, canonical +C
+display and duplicate pattern detection stayed green.
