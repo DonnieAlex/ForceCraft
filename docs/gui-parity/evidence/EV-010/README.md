@@ -5,14 +5,15 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-12): 1548 numbered records, contiguous 1-1548, and every
+Index status (2026-12-12): 1560 numbered records, contiguous 1-1560, and every
 record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
 1457-1466 (#608), 1467-1476 (#609), 1477-1486 (#610), 1487-1496 (#611),
 1497-1502 (#622), 1503-1508 (#623), 1509-1514 (#624), 1515-1520 (#625),
-1521-1526 (#626), 1527-1532 (#627), 1533-1538 (#629), 1539-1542 (#630) and
-1543-1548 (#631) were added in order. Later lanes own 1549 and above.
+1521-1526 (#626), 1527-1532 (#627), 1533-1538 (#629), 1539-1542 (#630),
+1543-1548 (#631), 1549-1554 (#632) and 1555-1560 (#633) were added in order.
+Later lanes own 1561 and above.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4251,8 +4252,8 @@ depot anchor, the startup tab hook selects the visible view after settings
 restore, and an empty resolve reply is presented as information rather than a
 command failure. Each change has focused tests; the live checks used one
 disposable loopback server per frame with a readiness-gated capture. This lane
-owns 1515-1532; 1497-1514 are recorded above, 1533 onward belongs to other
-lanes, and no earlier record was renumbered.
+owns 1515-1532; 1497-1514 and 1533-1548 are recorded above, and no earlier
+record was renumbered.
 
 | Artifact | Task | Observation |
 |---|---|---|
@@ -4279,3 +4280,26 @@ Residual: the Find File expansion uses a depot-root wildcard, so a bare word
 matches names anywhere under that root rather than only exact basenames; the
 client-side scope filter still narrows subtree scopes. The resolve command keeps
 its own exit status for an empty reply, so the raw Log severity is unchanged.
+
+## GUI-side NOT SUPPORTED boundaries (issues #632, #633, 2026-12-12)
+
+The unsupported `shelved` command spelling stays unknown; `changes -s shelved`
+is named in help and pinned in a client test. The GUI type-map editor's
+by-design refusal texts and its scoped `....ext` hint are pinned in focused GUI
+tests. This lane owns 1549-1560; the earlier ranges are recorded above and
+1561 onward belongs to later lanes. No earlier record was renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1549-command-vocabulary-decision.txt`](1549-command-vocabulary-decision.txt) | #632 | Why no `shelved` alias was added and what was documented instead. |
+| [`1550-live-unknown-command.txt`](1550-live-unknown-command.txt) | #632 | Exact live refusal and the shelved change listed by the supported spelling. |
+| [`1551-supported-spelling-help.txt`](1551-supported-spelling-help.txt) | #632 | The original help sentence naming `changes -s shelved`. |
+| [`1552-focused-client-test.txt`](1552-focused-client-test.txt) | #632 | Test assertions for both spellings and the focused/full client results. |
+| [`1553-vocabulary-checks.txt`](1553-vocabulary-checks.txt) | #632 | Client suite, compile, prose and patch checks. |
+| [`1554-summary.txt`](1554-summary.txt) | #632 | Delivered boundary and the residual unchanged spelling. |
+| [`1555-gui-refusal-texts.txt`](1555-gui-refusal-texts.txt) | #633 | Exact pinned editor and picker strings for all observed tokens. |
+| [`1556-scoped-pattern-hint.txt`](1556-scoped-pattern-hint.txt) | #633 | Scoped spelling hint, nested match, cross-depot non-match and example. |
+| [`1557-focused-gui-tests.txt`](1557-focused-gui-tests.txt) | #633 | Four new focused validation tests and their results. |
+| [`1558-boundary-classification.txt`](1558-boundary-classification.txt) | #633 | By-design boundaries kept separate from #627 and #629. |
+| [`1559-guarded-checks.txt`](1559-guarded-checks.txt) | #633 | Full GUI suite, compile, prose, patch and index checks. |
+| [`1560-summary.txt`](1560-summary.txt) | #632/#633 | Delivered items and residual for both boundaries. |

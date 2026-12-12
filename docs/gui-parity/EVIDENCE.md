@@ -71,11 +71,16 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > 1496. The 1427-1496 records cover the residual batches (#606-#612); all are
 > named in `evidence/EV-010/README.md`, and no earlier number was renumbered.
 >
-> GUI stress-fix lane (2026-12-12): records 1515–1532 cover Find File pattern
+> GUI stress-fix lane (2026-12-12): records 1515-1532 cover Find File pattern
 > qualification, the startup-tab capture hook and the informational no-conflict
-> resolve result. They are named in `evidence/EV-010/README.md`. Records
-> 1497–1514 and 1533 onward belong to other lanes, so a gap in the numbered
-> check is expected until those records land.
+> resolve result. They are named in `evidence/EV-010/README.md`, as are the
+> server-lane records 1533-1548.
+>
+> GUI NOT SUPPORTED lane (2026-12-12): records 1549-1560 cover the
+> `changes -s shelved` boundary and the pinned GUI type-map refusal and scoped
+> hint texts. They are named in `evidence/EV-010/README.md`. Records 1561 onward
+> belong to later lanes, so a gap in the numbered check is expected until those
+> records land.
 >
 > EV-006 is deliberately a directory link. The parallel RE effort owns its file
 > names; do not invent or create files under `docs/re/`. When a file lands, add

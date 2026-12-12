@@ -1,0 +1,10 @@
+# GUI NOT SUPPORTED summary (issues #632 and #633)
+
+#632 keeps `shelved` as an unknown client command and documents
+`changes -s shelved` in the help text, with a focused test and a live transcript
+of both spellings. #633 pins the GUI type-map refusal and marker texts and the
+scoped `//<depot>/path/....ext` hint with four focused GUI tests.
+
+Residual: no convenience `shelved` alias was added, so callers must use the
+documented `changes -s shelved` spelling. The typemap checks are static and
+focused; no new live frame was captured and no server-side matrix was changed.

@@ -3387,7 +3387,7 @@ const COMMAND_DOCS: &[CommandDoc] = &[
         topic: "changes",
         summary: "list changelists",
         usage: "changes [-s STATUS] [-l] [-c CLIENT] [-u USER] [-m MAX] [FILE ...]",
-        detail: "Lists changelists, submitted by default. `-s` selects `pending`, `shelved`, `submitted` or another stored status; `-l` prints full descriptions; `-c` and `-u` filter by client and user; `-m` caps the rows.",
+        detail: "Lists changelists, submitted by default. `-s` selects `pending`, `shelved`, `submitted` or another stored status; `-l` prints full descriptions; `-c` and `-u` filter by client and user; `-m` caps the rows. There is no separate `shelved` command; use `changes -s shelved` to list shelved changes.",
     },
     CommandDoc {
         topic: "describe",
@@ -5265,6 +5265,29 @@ mod tests {
         assert!(text.contains("ForceCraft extension"), "{text}");
         assert!(text.contains("other"), "{text}");
         assert_eq!(command_func("shelve"), Some("user-shelve"));
+    }
+
+    #[test]
+    fn shelved_spelling_stays_unknown_and_changes_minus_s_is_supported() {
+        assert_eq!(command_func("shelved"), None, "no new command alias");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(&strings(&["shelved"]), &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "an unknown command wrote to stdout");
+        assert_eq!(
+            String::from_utf8_lossy(&err),
+            "fcc: unknown command 'shelved'; run `fcc help` for the command list\n"
+        );
+
+        let help = help_text(Some("changes"));
+        assert!(help.contains("Wire command: user-changes"), "{help}");
+        assert!(
+            help.contains("use `changes -s shelved` to list shelved changes"),
+            "{help}"
+        );
+        assert!(command_option_help("changes").unwrap_or_default().contains("-s STATUS"));
     }
 
     #[test]

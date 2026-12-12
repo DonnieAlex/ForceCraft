@@ -1,0 +1,11 @@
+# Shelved command vocabulary decision (issue #632, 2026-12-12)
+
+The unsupported spelling `shelved` was not added as a client command. Shelved
+changes are already listed by the supported spelling `changes -s shelved`, and
+the command matrix treats `shelved` as unknown. Adding an alias would accept a
+spelling the matrix refuses, changing the command vocabulary and the parity
+surface without adding data access.
+
+Decision: document the boundary in `fcc help changes`, keep `command_func`
+unchanged, and pin both the unknown-command reply and the supported spelling in
+a focused client test. No wire command, flag or output grammar was changed.

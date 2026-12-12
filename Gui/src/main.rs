@@ -91898,6 +91898,113 @@ mod typemap_validation_tests {
         let plain = BTreeSet::from(["w".to_string()]);
         assert!(filetype_storage_request_reason(&plain).is_none());
     }
+
+    #[test]
+    fn refused_storage_reason_texts_cannot_drift() {
+        assert_eq!(
+            DELTA_REQUEST_REFUSAL,
+            "+D is refused: delta storage is not implemented by this content-addressed store."
+        );
+        assert_eq!(
+            errors_for("text+D"),
+            vec![DELTA_REQUEST_REFUSAL.to_string()]
+        );
+
+        let archive = |modifier: &str| {
+            format!("Modifier '+{modifier}' needs an archive trigger, which the server does not run.")
+        };
+        assert_eq!(errors_for("text+X"), vec![archive("X")]);
+        assert_eq!(errors_for("text+E"), vec![archive("E")]);
+
+        assert_eq!(
+            errors_for("text+S4"),
+            vec![format!(
+                "Unsupported modifier '+S4'. Supported: +{}.",
+                TYPEMAP_MODIFIERS.join(", +")
+            )]
+        );
+        assert_eq!(
+            errors_for("bogus"),
+            vec![format!(
+                "Unknown base file type 'bogus'. Supported: {}.",
+                TYPEMAP_BASE_TYPES.join(", ")
+            )]
+        );
+    }
+
+    #[test]
+    fn modifier_help_pins_the_by_design_boundaries() {
+        assert!(TYPEMAP_MODIFIER_HELP.contains(
+            "+D is refused: delta storage is not implemented by this content-addressed store."
+        ));
+        assert!(TYPEMAP_MODIFIER_HELP.contains(
+            "+X and +E need an archive trigger, which this server does not run, so neither is accepted; +S4 and above and unknown base types are refused too."
+        ));
+        assert!(TYPEMAP_MODIFIER_HELP.contains(
+            "+C display-only compatibility marker assigned when the server maps a type"
+        ));
+    }
+
+    #[test]
+    fn stored_c_marker_keeps_its_exact_display_only_reason() {
+        let rows = vec![TypemapLine::Entry {
+            filetype: "text+C".to_string(),
+            pattern: "//depot/...".to_string(),
+        }];
+        let validation = typemap_validate(&rows);
+        assert!(validation.errors.is_empty(), "{:?}", validation.errors);
+        assert_eq!(
+            validation.warnings,
+            vec![(
+                0usize,
+                "The +C marker is display-only; the row is kept as stored and the body stays whole."
+                    .to_string()
+            )]
+        );
+        let reason = filetype_storage_request_reason(&BTreeSet::from(["C".to_string()]))
+            .expect("a literal +C is not a request the store can honour");
+        assert_eq!(
+            reason,
+            format!(
+                "{COMPRESSED_REQUEST_REFUSAL} The server assigns its display-only marker when it maps a type."
+            )
+        );
+    }
+
+    #[test]
+    fn scoped_typemap_hint_and_preview_are_pinned() {
+        assert!(TYPEMAP_HEADER.contains("//<depot>/path/....ext"));
+        assert!(typemap_pattern_is_plausible("//proj/dev/....txt"));
+        let rows = vec![TypemapLine::Entry {
+            filetype: "text".to_string(),
+            pattern: "//proj/dev/....txt".to_string(),
+        }];
+        let matched = |path: &str| {
+            typemap_match_row(&rows, path, false)
+                .map(|(_, kind)| kind.to_string())
+        };
+        assert_eq!(matched("//proj/dev/a.txt"), Some("text".to_string()));
+        assert_eq!(
+            matched("//proj/dev/sub/a.txt"),
+            Some("text".to_string()),
+            "the scoped form includes nested paths"
+        );
+        assert_eq!(matched("//other/a.txt"), None, "another depot is not matched");
+        assert_eq!(
+            typemap_example("//proj/dev/....txt"),
+            "//proj/dev/file.txt"
+        );
+
+        let invalid = typemap_validate(&[TypemapLine::Entry {
+            filetype: "text".to_string(),
+            pattern: "no-wildcards".to_string(),
+        }]);
+        assert_eq!(
+            invalid.errors[0].1,
+            "Path pattern must be a depot pattern such as //depot/..., \
+             //<depot>/path/....ext, ....ext, a path containing ..., or *."
+        );
+    }
 }
 
 #[cfg(test)]

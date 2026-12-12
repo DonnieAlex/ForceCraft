@@ -1,0 +1,11 @@
+# Boundary classification (issue #633)
+
+Every observed type-token refusal is a by-design boundary of the
+content-addressed store or the absent archive trigger, not an unfinished GUI
+feature. The editor says so directly and refuses before a spec write. A stored
+`+C` marker is preserved verbatim for display and is labelled display-only;
+that is a compatibility round-trip, not a promise of compressed storage.
+
+This lane touches only GUI strings, validation and the local preview. It does
+not change the no-conflict resolve presentation (#627) or the server-side
+filetype and typemap matrix (#629).
