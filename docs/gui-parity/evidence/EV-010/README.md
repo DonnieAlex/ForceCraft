@@ -4217,3 +4217,26 @@ and did not renumber any earlier record.
 | [`1512-live-add-open.txt`](1512-live-add-open.txt) | #624 | Live add/open shows the applied types and `*exclusive*`. |
 | [`1513-editor-and-docs.txt`](1513-editor-and-docs.txt) | #624 | Editor, preview and roadmap spelling updated. |
 | [`1514-summary.txt`](1514-summary.txt) | #624 | Delivered items, checks, residual and numbering. |
+
+## GUI-side NOT SUPPORTED boundaries (issues #632, #633, 2026-12-12)
+
+The unsupported `shelved` command spelling stays unknown; `changes -s shelved`
+is named in help and pinned in a client test. The GUI type-map editor's
+by-design refusal texts and its scoped `....ext` hint are pinned in focused GUI
+tests. This lane owns 1549-1560; 1515-1548 and 1561 onward belong to other
+lanes and were not renumbered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1549-command-vocabulary-decision.txt`](1549-command-vocabulary-decision.txt) | #632 | Why no `shelved` alias was added and what was documented instead. |
+| [`1550-live-unknown-command.txt`](1550-live-unknown-command.txt) | #632 | Exact live refusal and the shelved change listed by the supported spelling. |
+| [`1551-supported-spelling-help.txt`](1551-supported-spelling-help.txt) | #632 | The original help sentence naming `changes -s shelved`. |
+| [`1552-focused-client-test.txt`](1552-focused-client-test.txt) | #632 | Test assertions for both spellings and the focused/full client results. |
+| [`1553-vocabulary-checks.txt`](1553-vocabulary-checks.txt) | #632 | Client suite, compile, prose and patch checks. |
+| [`1554-summary.txt`](1554-summary.txt) | #632 | Delivered boundary and the residual unchanged spelling. |
+| [`1555-gui-refusal-texts.txt`](1555-gui-refusal-texts.txt) | #633 | Exact pinned editor and picker strings for all observed tokens. |
+| [`1556-scoped-pattern-hint.txt`](1556-scoped-pattern-hint.txt) | #633 | Scoped spelling hint, nested match, cross-depot non-match and example. |
+| [`1557-focused-gui-tests.txt`](1557-focused-gui-tests.txt) | #633 | Four new focused validation tests and their results. |
+| [`1558-boundary-classification.txt`](1558-boundary-classification.txt) | #633 | By-design boundaries kept separate from #627 and #629. |
+| [`1559-guarded-checks.txt`](1559-guarded-checks.txt) | #633 | Full GUI suite, compile, prose, patch and index checks. |
+| [`1560-summary.txt`](1560-summary.txt) | #632/#633 | Delivered items and residual for both boundaries. |
