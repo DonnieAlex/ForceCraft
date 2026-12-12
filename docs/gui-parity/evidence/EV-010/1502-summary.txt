@@ -1,0 +1,18 @@
+Nonexistent edit — summary (issue #622)
+
+Delivered
+  Edits, opens and deletes of a path with no depot revision, pending open,
+  synced record or visible workspace file are refused before an open is
+  written. The reason names both absent sources and reaches the client.
+
+Checks
+  Two focused server tests pass; the live CLI refusal, exit status and empty
+  stdout are recorded in 1497 and 1500.
+
+Residual
+  A remote workspace file that was synced and then deleted locally cannot be
+  distinguished from a still-present one without a client handshake; the have
+  record is accepted. This lane did not add such a handshake.
+
+Numbering
+  Records 1497-1502 are added here; 1503 onward is reserved for the next fix.

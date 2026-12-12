@@ -1,0 +1,19 @@
+First-match and precedence fixture (issue #624)
+
+Fixture rows, in order
+  binary //proj/dev/special.txt
+  text+l //proj/dev/....txt
+  binary+l //proj/dev/....bin
+  text+Sw ....log
+  text //depot/....txt
+
+Resolved types
+  //proj/dev/special.txt    binary      (exact row wins before the scoped row)
+  //proj/dev/a.txt          text+l
+  //proj/dev/sub/a.txt      text+l
+  //proj/dev/sub/a.bin      binary+l
+  //depot/a.txt             text
+  //depot/a.log             text+Sw
+  //other/a.log             text+Sw     (unscoped row still applies)
+
+The focused server test asserts every resolution above.

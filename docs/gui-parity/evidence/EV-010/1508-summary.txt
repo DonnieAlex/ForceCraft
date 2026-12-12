@@ -1,0 +1,19 @@
+Retention after submit — summary (issue #623)
+
+Delivered
+  The exact +S/+S1-+S3 token stays on the head and in fstat after submit;
+  successful submits prune older revision rows to the configured count with
+  monotonic head numbering. Pending opens, shelves, resolves, checkpoints and
+  backup manifests are protected.
+
+Checks
+  Five focused tests pass; the live add/submit/fstat/filelog run is recorded in
+  1503-1504. The roadmap section 6.6 was reconciled with this behavior.
+
+Residual
+  +S4 and above remain refused by the accepted range; no compression or delta
+  storage is implied by the token. Pruning leaves captured blobs in place for
+  manifest and checkpoint safety rather than reclaiming them immediately.
+
+Numbering
+  Records 1503-1508 are added here; 1509 onward is reserved for the next fix.

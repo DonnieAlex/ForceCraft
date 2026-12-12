@@ -1,0 +1,19 @@
+Depot-scoped typemap rows — summary (issue #624)
+
+Delivered
+  `//<depot>/path/....ext` rows match files under that path, including nested
+  directories, with first-match precedence over later rows. Cross-depot paths
+  do not match a scoped row; bare and exact rows and the case and canonical
+  display rules are unchanged. The editor text, preview and roadmap agree.
+
+Checks
+  Scoped matcher, precedence, cross-depot, case and live add/open tests pass;
+  the live add/open result is recorded in 1512.
+
+Residual
+  Wildcard scopes are matched by parent-directory walk rather than a full
+  pattern algebra; the supported spelling is limited to an optional depot
+  subtree before `....ext`.
+
+Numbering
+  Records 1509-1514 are added here. Later lanes own 1515 and above.

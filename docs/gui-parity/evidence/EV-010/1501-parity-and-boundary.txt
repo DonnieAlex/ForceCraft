@@ -1,0 +1,11 @@
+Compatibility boundary for the open-target check (issue #622)
+
+The server parity matrix still edits paths that already have depot revisions,
+including a second client that opens a file before syncing it. Those opens
+pass the new check because the depot row exists. The negative file case in the
+matrix is a read command and is unchanged.
+
+Remote workspaces remain opaque: the server never inspects a remote client
+file system. The have record is the server-side proof of a synced copy; when
+server-side workspace I/O is enabled by deployment opt-in, the local file is
+checked inside the client root only. No new client handshake was introduced.
