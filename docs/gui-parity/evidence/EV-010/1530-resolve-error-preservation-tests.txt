@@ -1,0 +1,15 @@
+# Genuine resolve failures stay visible
+
+`resolve_state_tests::a_genuine_resolve_error_stays_red_and_visible` feeds an
+error-coded reply that is not an empty-result message. The dialog error says
+the command reported an error, the row says `Resolve command failed.` and the
+status says `Resolve failed`.
+
+`a_mixed_selection_keeps_its_candidate_list_and_resolved_rows` feeds one
+successful action line plus one `no resolve record found` line with an error
+flag. Both candidate rows remain; the accepted one is resolved, the other is
+unresolved with `Nothing to resolve for this path.`, no dialog error is raised
+and the status reports one resolved file.
+
+`an_empty_preview_does_not_raise_an_error_or_fake_candidates` confirms that an
+empty preview does not synthesise candidate rows or raise a dialog error.

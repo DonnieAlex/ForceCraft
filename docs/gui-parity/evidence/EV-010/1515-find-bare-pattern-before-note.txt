@@ -1,0 +1,10 @@
+# Bare Find File pattern before qualification
+
+A large-data run typed the bare name `fewbig` into Find File. The GUI showed
+`fewbig - must refer to client 'stress-ws' or a depot.` and zero result rows.
+Entering the depot-qualified name returned the expected typed rows. The query
+builder had sent the bare name as its only filespec, so the command had no
+depot anchor to match.
+
+This record names the observed pattern and reply. It makes no claim about how
+any other implementation builds its query.
