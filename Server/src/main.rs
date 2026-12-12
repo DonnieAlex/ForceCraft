@@ -7559,6 +7559,20 @@ fn referenced_blob_ids(root: &str, state: &State) -> std::collections::BTreeSet<
             if name.starts_with("checkpoint.") || name == "journal" {
                 snapshots.push(entry.path());
             }
+            // A backup manifest names blobs that may no longer appear in the
+            // live metadata after retention pruning. Keep those bodies until
+            // the manifest itself is retired.
+            if name == "blobs.manifest" || name.ends_with(".blobs") {
+                if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                    for line in text.lines() {
+                        if let Some(id) = line.split_whitespace().next() {
+                            if !id.is_empty() {
+                                ids.insert(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     for path in snapshots {
@@ -15768,12 +15782,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     stored_key(&st.files, &requested_depot).unwrap_or(requested_depot)
                 };
                 let local = local_for(&cwd, &arg);
-                let allowed = {
+                let (allowed, target_exists) = {
                     let st = state.write_ok();
-                    has_open_access(&st, &user, &depot)
+                    (
+                        has_open_access(&st, &user, &depot),
+                        open_target_exists(&st, &client, &depot, &local, allow_local_io),
+                    )
                 };
                 if !allowed {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
+                if !target_exists {
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile% - cannot open for %action%: no depot revision and no workspace file.",
+                        &[("depotFile", &depot), ("action", action)],
+                    )?;
                     send_release(&mut stream)?;
                     continue 'session;
                 }
@@ -25114,7 +25141,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 if head_type.is_empty() {
                                     "text".to_string()
                                 } else {
-                                    head_type
+                                    head_type.clone()
                                 }
                             } else {
                                 ftype.clone()
@@ -25141,7 +25168,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             } else {
                                 now
                             };
-                            let retention = filetype_retention(&effective_type);
+                            let submitted_type = preserve_retention_token(&effective_type, &head_type);
+                            let retention = filetype_retention(&submitted_type);
+                            let referenced = resolve_referenced_revisions(&st, depot);
+                            let prune_blocked = retention_prune_blocked(&st, depot, local);
                             if let Some(rec) = st.files.get_mut(depot) {
                                 // A later edit/delete: append a new revision.
                                 let rev = next_rev;
@@ -25150,9 +25180,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 rec.head_time = now;
                                 rec.head_change = change;
                                 rec.head_mod_time = mod_time;
-                                if !ftype.is_empty() {
-                                    rec.head_type = ftype.clone();
-                                }
+                                rec.head_type = submitted_type.clone();
                                 rec.content = snapshot.content.clone();
                                 rec.content_id = snapshot.content_id.clone();
                                 rec.content_size = snapshot.content_size;
@@ -25168,9 +25196,21 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     content_digest: snapshot.content_digest.clone(),
                                 });
                                 if let Some(keep) = retention {
-                                    let excess = rec.revisions.len().saturating_sub(keep);
-                                    if excess > 0 {
-                                        rec.revisions.drain(0..excess);
+                                    if !prune_blocked {
+                                        // Only rows older than the configured
+                                        // window may go; the head and any row a
+                                        // pending resolve still names stay put.
+                                        let candidates = rec.revisions.len().saturating_sub(keep);
+                                        let mut cut = 0usize;
+                                        for old in &rec.revisions[..candidates] {
+                                            if old.rev == rec.head_rev || referenced.contains(&old.rev) {
+                                                break;
+                                            }
+                                            cut += 1;
+                                        }
+                                        if cut > 0 {
+                                            rec.revisions.drain(0..cut);
+                                        }
                                     }
                                 }
                             } else {
@@ -25180,7 +25220,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     FileRecord {
                                         head_rev: 1,
                                         head_action: action.clone(),
-                                        head_type: effective_type.clone(),
+                                        head_type: submitted_type.clone(),
                                         head_time: now,
                                         head_change: change,
                                         head_mod_time: mod_time,
@@ -32252,6 +32292,69 @@ fn filetype_retention(kind: &str) -> Option<usize> {
     None
 }
 
+/// The exact `+S` token carried by a type, if any. The spelling is preserved
+/// so a head that reported `+S1` does not become the looser bare `+S`.
+fn retention_token(kind: &str) -> Option<String> {
+    let (_, modifiers) = filetype_parts(kind);
+    parse_filetype_modifiers(&modifiers)
+        .ok()?
+        .into_iter()
+        .find(|token| token.starts_with('S'))
+}
+
+/// Carry a retention token from the previous head onto a submitted type that
+/// omitted it. Other modifications on the open are kept in their existing
+/// order; this only prevents a submit from silently dropping retention.
+fn preserve_retention_token(preferred: &str, fallback: &str) -> String {
+    if preferred.is_empty() || retention_token(preferred).is_some() {
+        return preferred.to_string();
+    }
+    let Some(token) = retention_token(fallback) else {
+        return preferred.to_string();
+    };
+    let (base, modifiers) = filetype_parts(preferred);
+    let merged = parse_filetype_modifiers(&format!("{modifiers}{token}"))
+        .unwrap_or_else(|_| vec![token]);
+    if merged.is_empty() {
+        base
+    } else {
+        format!("{base}+{}", merged.join(""))
+    }
+}
+
+/// Exact older revisions still needed by a pending resolve. Shelves and other
+/// clients' opens do not name a revision, so retention waits for them rather
+/// than guessing which history they may read.
+fn resolve_referenced_revisions(st: &State, depot: &str) -> HashSet<u32> {
+    let mut refs = HashSet::new();
+    for record in st.resolves.values() {
+        if names_equal(&record.depot, depot) {
+            refs.insert(record.base_rev);
+            refs.insert(record.target_rev);
+            refs.extend(record.pending_sources.iter().copied());
+        }
+        if names_equal(&record.source_depot, depot) {
+            refs.insert(record.source_rev);
+        }
+    }
+    refs.retain(|rev| *rev > 0);
+    refs
+}
+
+/// True when pending state other than the open being submitted still names
+/// this path. Pruning waits until those opens or shelves are gone.
+fn retention_prune_blocked(st: &State, depot: &str, local: &str) -> bool {
+    let other_open = st
+        .opened
+        .values()
+        .any(|entry| names_equal(&entry.depot_file, depot) && entry.local_file != local);
+    let shelved = st
+        .changes
+        .values()
+        .any(|change| change.shelved.iter().any(|file| names_equal(&file.depot_file, depot)));
+    other_open || shelved
+}
+
 /// Client workspace permissions for a downloaded revision.
 fn filetype_download_perms(kind: &str) -> &'static str {
     let (_, modifiers) = filetype_parts(kind);
@@ -32442,6 +32545,36 @@ fn exclusive_open_conflict(st: &State, client: &str, depot: &str) -> Option<(Str
         }
     }
     None
+}
+
+/// Whether an open may target `depot`. A depot revision, an existing open
+/// (pending add, move or branch) and a recorded synced copy all name a real
+/// target. On a deployment that opted into server-side workspace I/O the local
+/// file itself is also accepted; a remote client stays a black box and is
+/// represented only by its have record.
+fn open_target_exists(
+    st: &State,
+    client: &str,
+    depot: &str,
+    local: &str,
+    allow_local_io: bool,
+) -> bool {
+    if stored_get(&st.files, depot).is_some() {
+        return true;
+    }
+    if st
+        .opened
+        .values()
+        .any(|entry| names_equal(&entry.depot_file, depot))
+    {
+        return true;
+    }
+    if st.have.contains_key(&have_key(client, depot)) {
+        return true;
+    }
+    allow_local_io
+        && workspace_local_allowed(st, client, local)
+        && std::fs::metadata(local).map(|meta| meta.is_file()).unwrap_or(false)
 }
 
 /// Whether an open record currently owns an exclusive lock. A `+l` open owns
@@ -33418,19 +33551,46 @@ fn typemap_pattern_matches(pattern: &str, depot: &str) -> bool {
 }
 
 fn typemap_pattern_matches_exact(pattern: &str, depot: &str) -> bool {
-    if let Some(rest) = pattern.strip_prefix("//depot/") {
-        if let Some(stem) = rest.strip_prefix("....") {
-            depot.ends_with(&format!(".{}", stem))
-        } else if let Some(stem) = rest.strip_suffix("....") {
-            depot.contains(&format!("/{}", stem.trim_end_matches('.')))
-        } else {
-            depot_matches(pattern, depot)
+    // `....ext` selects a file extension. An optional `//<depot>/path/` scope
+    // limits the row to that subtree; without a scope it applies to every
+    // depot. Bare and depot-scoped rows share the same first-match rule.
+    if let Some((scope, stem)) = pattern.rsplit_once("....") {
+        if stem.is_empty() {
+            // The historical `...name....` directory row has no extension.
+            if let Some(prefix) = scope.strip_suffix('/') {
+                return depot.contains(&format!("/{}", prefix.trim_end_matches('.')));
+            }
+            return depot_matches(pattern, depot);
         }
-    } else if let Some(stem) = pattern.strip_prefix("....") {
-        depot.ends_with(&format!(".{}", stem))
-    } else {
-        depot_matches(pattern, depot)
+        let suffix = format!(".{stem}");
+        if !depot.ends_with(&suffix) {
+            return false;
+        }
+        let scope = scope.trim_end_matches('/');
+        if scope.is_empty() {
+            return true;
+        }
+        let base = &depot[..depot.len() - suffix.len()];
+        if !scope.contains("...") && !scope.contains('*') {
+            return base == scope || base.starts_with(&format!("{scope}/"));
+        }
+        // A scoped row may itself use wildcards before the extension. Walk the
+        // parent directories so `//proj/.../....txt` also reaches nested files.
+        let mut candidate = base;
+        loop {
+            if depot_matches_strict_exact(scope, candidate) {
+                return true;
+            }
+            let Some((parent, _)) = candidate.rsplit_once('/') else {
+                return false;
+            };
+            if parent == candidate {
+                return false;
+            }
+            candidate = parent;
+        }
     }
+    depot_matches(pattern, depot)
 }
 
 /// Match a depot path against a simple depot pattern (`...` and `*`).
@@ -36381,6 +36541,261 @@ mod stream_creation_tests {
     }
 
     #[test]
+    fn scoped_typemap_row_applies_an_exclusive_type_on_add() {
+        let (root, state, workspace_s) =
+            ft_workspace("typemap-scoped", &[("a.txt", b"one\n"), ("a.bin", b"\x00two")]);
+        {
+            let mut st = state.write_ok();
+            st.clients.insert(
+                "wsa".to_string(),
+                format!(
+                    "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{workspace_s}\n\nView:\n\t//proj/dev/... //wsa/...\n"
+                ),
+            );
+            st.typemap = "text+l //proj/dev/....txt\nbinary+l //proj/dev/....bin".to_string();
+        }
+        let txt = format!("{workspace_s}/a.txt");
+        let bin = format!("{workspace_s}/a.bin");
+        run(
+            &root,
+            &state,
+            &[
+                cwd_args("user-add", &workspace_s, &[txt.as_str(), bin.as_str()]),
+                cwd_args("user-opened", &workspace_s, &[]),
+            ],
+        );
+        let st = state.read_ok();
+        let types: Vec<(&str, &str)> = st
+            .opened
+            .values()
+            .map(|open| (open.depot_file.as_str(), open.file_type.as_str()))
+            .collect();
+        assert!(types.contains(&("//proj/dev/a.txt", "text+Cl")), "{types:?}");
+        assert!(types.contains(&("//proj/dev/a.bin", "binary+l")), "{types:?}");
+        drop(st);
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-opened", &workspace_s, &[])],
+        );
+        assert!(has_fmt(&frames, "*exclusive*"), "{frames:#?}");
+        assert!(has_field(&frames, "type", "text+Cl"), "{frames:#?}");
+        assert!(has_field(&frames, "type", "binary+l"), "{frames:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn retention_cycle(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        workspace_s: &str,
+        local: &str,
+        body: &[u8],
+        description: &str,
+        add_type: Option<&str>,
+    ) {
+        let mut messages = Vec::new();
+        match add_type {
+            Some(kind) => messages.push(cwd_args("user-add", workspace_s, &["-t", kind, local])),
+            None => messages.push(cwd_args("user-edit", workspace_s, &[local])),
+        }
+        messages.push(cwd_args("user-submit", workspace_s, &["-d", description]));
+        messages.push(ft_lbr(local));
+        messages.push(ft_write(body));
+        messages.push(ft_submitted());
+        messages.push(ft_commit(workspace_s));
+        let frames = run(root, state, &messages);
+        assert!(
+            frames.iter().any(|frame| frame.get_str("fmt0") == Some("%change% submitted.")),
+            "submit {description} was not reported: {frames:#?}"
+        );
+    }
+
+    #[test]
+    fn retention_token_reaches_the_head_and_fstat_after_add_submit() {
+        let (root, state, workspace_s) =
+            ft_workspace("retention-head-type", &[("keep.txt", b"one\n")]);
+        let local = format!("{workspace_s}/keep.txt");
+        retention_cycle(&root, &state, &workspace_s, &local, b"one\n", "first", Some("text+S1"));
+        let fstat = run(
+            &root,
+            &state,
+            &[cwd_args("user-fstat", &workspace_s, &["//depot/keep.txt"])],
+        );
+        assert!(
+            fstat.iter().any(|frame| {
+                frame.get_str("headType") == Some("text+S1")
+                    && frame.get_str("headRev") == Some("1")
+            }),
+            "retention token missing from fstat: {fstat:#?}"
+        );
+        let st = state.read_ok();
+        assert_eq!(
+            st.files.get("//depot/keep.txt").unwrap().head_type,
+            "text+S1"
+        );
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multiple_revisions_prune_to_the_configured_window() {
+        let (root, state, workspace_s) =
+            ft_workspace("retention-window", &[("keep.txt", b"one\n")]);
+        let local = format!("{workspace_s}/keep.txt");
+        retention_cycle(&root, &state, &workspace_s, &local, b"one\n", "first", Some("text+S2"));
+        for (body, description) in [
+            (b"two\n".as_slice(), "second"),
+            (b"three\n", "third"),
+            (b"four\n", "fourth"),
+        ] {
+            std::fs::write(&local, body).unwrap();
+            retention_cycle(&root, &state, &workspace_s, &local, body, description, None);
+        }
+        let st = state.read_ok();
+        let record = st.files.get("//depot/keep.txt").unwrap();
+        assert_eq!(record.head_rev, 4, "head numbering must stay monotonic");
+        assert_eq!(record.head_type, "text+S2");
+        assert_eq!(record.revisions.iter().map(|rev| rev.rev).collect::<Vec<_>>(), vec![3, 4]);
+        assert_eq!(read_blob(&root.to_string_lossy(), &record.revisions[1].content_id).unwrap(), b"four\n");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bare_retention_and_restart_preserve_the_token_and_window() {
+        let (root, state, workspace_s) =
+            ft_workspace("retention-restart", &[("keep.txt", b"one\n")]);
+        let root_s = root.to_string_lossy().into_owned();
+        let local = format!("{workspace_s}/keep.txt");
+        retention_cycle(&root, &state, &workspace_s, &local, b"one\n", "first", Some("text+S"));
+        std::fs::write(&local, b"two\n").unwrap();
+        retention_cycle(&root, &state, &workspace_s, &local, b"two\n", "second", None);
+        {
+            let mut st = state.write_ok();
+            metadata::save(&root_s, &mut st).unwrap();
+        }
+        let loaded = load_state(&root_s);
+        let record = loaded.files.get("//depot/keep.txt").unwrap();
+        assert_eq!(record.head_type, "text+S");
+        assert_eq!(record.head_rev, 2);
+        assert_eq!(record.revisions.len(), 1);
+        assert_eq!(record.revisions[0].rev, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retention_pruning_keeps_manifest_blobs_and_pending_references() {
+        let (root, state, workspace_s) =
+            ft_workspace("retention-blob-gc", &[("keep.txt", b"one\n")]);
+        let root_s = root.to_string_lossy().into_owned();
+        let local = format!("{workspace_s}/keep.txt");
+        retention_cycle(&root, &state, &workspace_s, &local, b"one\n", "first", Some("text+S1"));
+        let old_blob = state.read_ok().files["//depot/keep.txt"].content_id.clone();
+        std::fs::write(
+            root.join("blobs.manifest"),
+            format!("{old_blob} 4\n"),
+        )
+        .unwrap();
+        std::fs::write(&local, b"two\n").unwrap();
+        retention_cycle(&root, &state, &workspace_s, &local, b"two\n", "second", None);
+        let head_blob = state.read_ok().files["//depot/keep.txt"].content_id.clone();
+        {
+            let st = state.read_ok();
+            gc_unreferenced_blobs(&root_s, &st, 0).unwrap();
+        }
+        assert!(blob_path(&root_s, &old_blob).unwrap().is_file(), "manifest blob was collected");
+        assert!(blob_path(&root_s, &head_blob).unwrap().is_file(), "head blob was collected");
+
+        let mut st = state.write_ok();
+        st.opened.insert(
+            format!("{workspace_s}/second.txt"),
+            OpenedFile {
+                depot_file: "//depot/keep.txt".to_string(),
+                action: "edit".to_string(),
+                local_file: format!("{workspace_s}/second.txt"),
+                change: 0,
+                locked: false,
+                client: "other".to_string(),
+                file_type: "text".to_string(),
+            },
+        );
+        assert!(retention_prune_blocked(&st, "//depot/keep.txt", &local));
+        st.opened.clear();
+        st.resolves.insert(
+            have_key("wsa", "//depot/keep.txt"),
+            ResolveRecord {
+                depot: "//depot/keep.txt".to_string(),
+                client: "wsa".to_string(),
+                local: local.clone(),
+                base_rev: 2,
+                target_rev: 2,
+                source_rev: 1,
+                source_depot: "//depot/keep.txt".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(resolve_referenced_revisions(&st, "//depot/keep.txt"), HashSet::from([2, 1]));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_of_a_path_with_no_revision_and_no_workspace_file_is_refused() {
+        let (root, state, workspace_s) = ft_workspace("edit-missing", &[]);
+        let local = format!("{workspace_s}/no-such-file-xyz.txt");
+        let edit = cwd_args("user-edit", &workspace_s, &[local.as_str()]);
+        let frames = run(&root, &state, &[edit]);
+        assert!(
+            has_fmt(&frames, "no depot revision and no workspace file"),
+            "no precise refusal: {frames:#?}"
+        );
+        let st = state.read_ok();
+        assert!(st.opened.is_empty(), "refusal wrote an open record");
+        assert!(st.files.is_empty(), "refusal wrote a file record");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_target_check_keeps_adds_moves_synced_paths_and_case_variants() {
+        let (root, state, workspace_s) = ft_workspace("edit-valid", &[("tracked.txt", b"body\n")]);
+        seed_source_file(&root, &state, "//depot/tracked.txt", b"body\n", "add");
+        let pending = format!("{workspace_s}/pending.txt");
+        let synced = format!("{workspace_s}/VARIANT.TXT");
+        {
+            let mut st = state.write_ok();
+            st.opened.insert(
+                pending.clone(),
+                OpenedFile {
+                    depot_file: "//depot/pending.txt".to_string(),
+                    action: "add".to_string(),
+                    local_file: pending.clone(),
+                    change: 0,
+                    locked: false,
+                    client: "wsa".to_string(),
+                    file_type: "text".to_string(),
+                },
+            );
+            st.have.insert(
+                have_key("wsa", "//depot/VARIANT.TXT"),
+                synced.clone(),
+            );
+        }
+        {
+            let st = state.read_ok();
+            assert!(open_target_exists(&st, "wsa", "//depot/tracked.txt", &format!("{workspace_s}/tracked.txt"), false));
+            assert!(open_target_exists(&st, "wsa", "//depot/pending.txt", &pending, false));
+            assert!(open_target_exists(&st, "wsa", "//depot/VARIANT.TXT", &synced, false));
+            assert!(!open_target_exists(&st, "wsa", "//depot/absent.txt", &format!("{workspace_s}/absent.txt"), false));
+        }
+        let edit = cwd_args("user-edit", &workspace_s, &[format!("{workspace_s}/tracked.txt").as_str()]);
+        let frames = run(&root, &state, &[edit]);
+        assert!(has_fmt(&frames, "opened for"), "{frames:#?}");
+        assert!(!has_fmt(&frames, "no depot revision and no workspace file"), "{frames:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn refused_storage_requests_leave_the_state_unchanged() {
         let (root, state, workspace_s) =
             ft_workspace("filetype-refused", &[("refused.txt", b"body\n")]);
@@ -38784,6 +39199,26 @@ mod typemap_tests {
     }
 
     #[test]
+    fn scoped_typemap_rows_match_only_their_own_subtree() {
+        let table = "binary //proj/dev/special.txt\n\
+                     text+l //proj/dev/....txt\n\
+                     binary+l //proj/dev/....bin\n\
+                     text+Sw ....log\n\
+                     text //depot/....txt";
+        assert_eq!(typemap_lookup(table, "//proj/dev/a.txt").as_deref(), Some("text+l"));
+        assert_eq!(typemap_lookup(table, "//proj/dev/sub/a.txt").as_deref(), Some("text+l"));
+        assert_eq!(typemap_lookup(table, "//proj/dev/special.txt").as_deref(), Some("binary"));
+        assert_eq!(typemap_lookup(table, "//proj/dev/sub/a.bin").as_deref(), Some("binary+l"));
+        assert_eq!(typemap_lookup(table, "//depot/a.txt").as_deref(), Some("text"));
+        assert_eq!(typemap_lookup(table, "//depot/a.log").as_deref(), Some("text+Sw"));
+        // A row scoped to one depot never reaches another depot, even with the
+        // same extension; the unscoped extension row still applies everywhere.
+        assert_eq!(typemap_lookup(table, "//other/a.txt"), None);
+        assert_eq!(typemap_lookup(table, "//other/a.bin"), None);
+        assert_eq!(typemap_lookup(table, "//other/a.log").as_deref(), Some("text+Sw"));
+    }
+
+    #[test]
     fn typemap_matching_is_case_sensitive() {
         let table = "binary+l //depot/....BBB\ntext //depot/....aaa";
         assert_eq!(
@@ -38880,6 +39315,20 @@ mod case_folding_tests {
             st.depots.insert("Depot".to_string(), DepotRecord::default());
         }
         state
+    }
+
+    #[test]
+    fn scoped_typemap_rows_follow_the_selected_case_mode() {
+        let _guard = locked();
+        let table = "binary+l //Proj/Dev/....TXT";
+        set_case_insensitive_mode(true);
+        assert_eq!(
+            typemap_lookup(table, "//proj/dev/a.txt").as_deref(),
+            Some("binary+l")
+        );
+        assert_eq!(typemap_lookup(table, "//other/a.txt"), None);
+        set_case_insensitive_mode(false);
+        assert_eq!(typemap_lookup(table, "//proj/dev/a.txt"), None);
     }
 
     #[test]

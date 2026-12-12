@@ -1,0 +1,11 @@
+Editor and documentation spelling (issue #624)
+
+The typemap form header and the inline validation hint now name
+`//<depot>/path/....ext` alongside `//depot/...`, `....ext` and `*`. The editor
+already accepted the scoped spelling; no validation rule was loosened or
+removed.
+
+The local "test a path" preview uses the same scoped matcher and example
+output, so a previewed `//proj/dev/....txt` row shows a path under //proj/dev
+and does not preview a match in a different depot. The server roadmap records
+the supported spelling and the case/canonicalisation boundary.

@@ -1404,7 +1404,7 @@ const TYPEMAP_HEADER: &str = "# File Type Mapping Specifications.\n\
 #  TypeMap: a list of filetype mappings; one per line.\n\
 #\n\
 #  Filetype: the file type to use on add or first open.\n\
-#  Path:     a depot path pattern (//depot/..., ....ext, or *).\n\
+#  Path:     a depot pattern (//depot/..., //<depot>/path/....ext, ....ext, or *).\n\
 #\n\
 # First matching row wins; later rows are ignored for the same path.\n\
 \n\
@@ -17192,19 +17192,42 @@ fn typemap_pattern_matches(pattern: &str, depot: &str, case_insensitive: bool) -
 }
 
 fn typemap_pattern_matches_exact(pattern: &str, depot: &str) -> bool {
-    if let Some(rest) = pattern.strip_prefix("//depot/") {
-        if let Some(stem) = rest.strip_prefix("....") {
-            depot.ends_with(&format!(".{stem}"))
-        } else if let Some(stem) = rest.strip_suffix("....") {
-            depot.contains(&format!("/{}", stem.trim_end_matches('.')))
-        } else {
-            typemap_depot_matches(pattern, depot)
+    // Mirror the server's scoped `....ext` rule for the preview. An optional
+    // `//<depot>/path/` scope limits the row to that subtree.
+    if let Some((scope, stem)) = pattern.rsplit_once("....") {
+        if stem.is_empty() {
+            if let Some(prefix) = scope.strip_suffix('/') {
+                return depot.contains(&format!("/{}", prefix.trim_end_matches('.')));
+            }
+            return typemap_depot_matches(pattern, depot);
         }
-    } else if let Some(stem) = pattern.strip_prefix("....") {
-        depot.ends_with(&format!(".{stem}"))
-    } else {
-        typemap_depot_matches(pattern, depot)
+        let suffix = format!(".{stem}");
+        if !depot.ends_with(&suffix) {
+            return false;
+        }
+        let scope = scope.trim_end_matches('/');
+        if scope.is_empty() {
+            return true;
+        }
+        let base = &depot[..depot.len() - suffix.len()];
+        if !scope.contains("...") && !scope.contains('*') {
+            return base == scope || base.starts_with(&format!("{scope}/"));
+        }
+        let mut candidate = base;
+        loop {
+            if typemap_depot_matches(scope, candidate) {
+                return true;
+            }
+            let Some((parent, _)) = candidate.rsplit_once('/') else {
+                return false;
+            };
+            if parent == candidate {
+                return false;
+            }
+            candidate = parent;
+        }
     }
+    typemap_depot_matches(pattern, depot)
 }
 
 fn typemap_depot_matches(pattern: &str, path: &str) -> bool {
@@ -17234,13 +17257,14 @@ fn typemap_depot_matches(pattern: &str, path: &str) -> bool {
 }
 
 fn typemap_example(pattern: &str) -> String {
-    if let Some(rest) = pattern.strip_prefix("//depot/") {
-        if let Some(stem) = rest.strip_prefix("....") {
-            return format!("//depot/file.{stem}");
+    if let Some((scope, stem)) = pattern.rsplit_once("....") {
+        if !stem.is_empty() {
+            let scope = scope.trim_end_matches('/');
+            if scope.is_empty() {
+                return format!("//depot/file.{stem}");
+            }
+            return format!("{scope}/file.{stem}");
         }
-    }
-    if let Some(stem) = pattern.strip_prefix("....") {
-        return format!("//depot/file.{stem}");
     }
     if let Some(prefix) = pattern.strip_suffix("...") {
         let prefix = prefix.trim_end_matches('/');
@@ -17330,8 +17354,8 @@ fn typemap_validate(rows: &[TypemapLine]) -> TypemapValidation {
                     errors.push("Path pattern must not contain whitespace.".to_string());
                 } else if !typemap_pattern_is_plausible(pattern) {
                     errors.push(
-                        "Path pattern must be a depot pattern such as //depot/..., ....ext, a \
-                         path containing ..., or *."
+                        "Path pattern must be a depot pattern such as //depot/..., \
+                         //<depot>/path/....ext, ....ext, a path containing ..., or *."
                             .to_string(),
                     );
                 }
