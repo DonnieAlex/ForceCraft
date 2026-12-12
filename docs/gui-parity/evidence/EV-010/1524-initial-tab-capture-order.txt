@@ -1,0 +1,20 @@
+# Live initial-tab capture order
+
+Each disposable launch seeded one user, one workspace, three files and two
+submitted changes on a loopback listener. The settings file carried
+`ui.current_tab=files` before launch, so the saved key disagreed with the
+requested view.
+
+Captures (readiness gated, one view per launch):
+
+- `scripts/gui-screenshot.sh --out .../1522-pending-initial-tab.png --view
+  pending --settings-extra .../saved-tab-files.conf`
+- `scripts/gui-screenshot.sh --out .../1523-workspaces-initial-tab.png --view
+  workspaces --settings-extra .../saved-tab-files.conf`
+- `scripts/gui-screenshot.sh --out .../1525-submitted-initial-tab.png --view
+  submitted --settings-extra .../saved-tab-files.conf`
+
+`FORCECRAFT_GUI_TAB` named the view in each run and the marker file was written
+after the view settled. Every frame shows the requested tab selected with its
+own loaded rows: Pending has one default change with one file, Workspaces has
+the `accept-ws` row, and Submitted has the two seeded changes.

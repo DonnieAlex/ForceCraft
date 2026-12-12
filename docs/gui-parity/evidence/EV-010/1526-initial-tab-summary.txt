@@ -1,0 +1,16 @@
+# Initial-tab hook summary
+
+Delivered: a named startup tab is reapplied after the saved layout is restored
+and before the first frame paints. The requested view loads its own query
+directly, so a short-lived capture waits for that view rather than for a
+Files frame. The readiness marker requires the app to be settled, with no
+busy or queued command and no deferred switch.
+
+Unchanged: an unrecognised or absent hook leaves the saved key in place; the
+fresh-install default is Files; per-view filters, columns, sort and selection
+stay with their own tab; explicit selection hooks run after the tab is chosen.
+
+Residual: in these launches the Files view stayed at `0 / 0 files` because the
+requested view's query superseded the initial Files refresh in the single
+worker queue. That is expected for a named startup tab and is not a claim that
+Files loads on its own in this run.

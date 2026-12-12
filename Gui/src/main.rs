@@ -5759,6 +5759,33 @@ impl Default for FindState {
     }
 }
 
+/// Add a depot anchor to a bare name or wildcard. The listing matcher treats
+/// `*` as a separator that can span folders, so one leading wildcard keeps
+/// nested paths under the chosen root while still giving the command a depot
+/// path it can execute.
+fn find_qualify_pattern(root: &str, pattern: &str) -> String {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        format!("//*{}", pattern.trim_start_matches('*'))
+    } else {
+        format!("{}/*{}", root, pattern.trim_start_matches('*'))
+    }
+}
+
+/// Short visible description of an automatically qualified pattern.
+fn find_qualification_notice(pattern: &str, spec: &str, scope: &str) -> String {
+    format!("Pattern '{pattern}' was searched as '{spec}' in {scope}.")
+}
+
+/// Folder that contains a single-file scope. A bare name still needs a depot
+/// anchor, while the exact-file filter keeps the results on the named file.
+fn find_file_scope_parent(trimmed: &str) -> String {
+    trimmed
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .unwrap_or_else(|| "//".to_string())
+}
+
 /// Best-effort "this scope names a file, not a folder" test used only when an
 /// empty pattern has to choose between `path` and `path/...`.
 fn find_scope_is_file_like(path: &str) -> bool {
@@ -6316,6 +6343,20 @@ fn is_empty_resolve_message(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     lower.contains("no file(s) to resolve") || lower.contains("no files to resolve")
 }
+
+/// A resolve command can answer with an error-coded line that simply says the
+/// selected paths have nothing left to resolve. That is an empty result, not a
+/// failed command; every other error-coded reply remains a real failure.
+fn is_no_conflict_resolve_message(text: &str) -> bool {
+    is_empty_resolve_message(text) || text.to_ascii_lowercase().contains("no resolve record found")
+}
+
+fn resolve_capture_has_no_conflict(capture: &str) -> bool {
+    capture.lines().any(is_no_conflict_resolve_message)
+}
+
+const RESOLVE_NOTHING_NOTE: &str =
+    "Nothing to resolve: the selected path(s) have no unresolved records.";
 
 fn parse_dashboard_widgets(raw: &str) -> Option<[bool; DASH_WIDGET_COUNT]> {
     let mut visible = [false; DASH_WIDGET_COUNT];
@@ -13711,6 +13752,30 @@ impl Drop for SettingsTestGuard {
             None => std::env::remove_var("FORCECRAFT_GUI_SETTINGS"),
         }
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Restores the startup-tab hook after a test. Create it only inside a
+/// `SettingsTestGuard` scope so the process-wide settings lock is already held.
+#[cfg(test)]
+struct TabEnvGuard(Option<std::ffi::OsString>);
+
+#[cfg(test)]
+impl TabEnvGuard {
+    fn set(value: &str) -> Self {
+        let previous = std::env::var_os("FORCECRAFT_GUI_TAB");
+        std::env::set_var("FORCECRAFT_GUI_TAB", value);
+        Self(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TabEnvGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("FORCECRAFT_GUI_TAB", value),
+            None => std::env::remove_var("FORCECRAFT_GUI_TAB"),
+        }
     }
 }
 
@@ -22026,6 +22091,8 @@ struct App {
     exit_requested: bool,
     started: bool,
     startup_tab: Option<MainTab>,
+    /// True when the startup hook, rather than a saved tab key, chose the view.
+    initial_tab_hook: bool,
     configured: bool,
     workspace_check: bool,
     live_data: bool,
@@ -24178,6 +24245,7 @@ impl App {
             exit_requested: false,
             started: false,
             startup_tab: None,
+            initial_tab_hook: false,
             configured,
             workspace_check: false,
             live_data: true,
@@ -24232,6 +24300,7 @@ impl App {
         // or malformed values are ignored, leaving the defaults above intact.
         app.restore_ui_state(&settings);
         app.restore_torn_state(&settings);
+        app.apply_initial_tab_request();
         // Resolve the persisted theme and text preferences once the settings
         // have populated them, before the first frame is painted.
         let startup_ctx = app.ctx.clone();
@@ -25687,6 +25756,31 @@ impl App {
         // Notification dismissals/read ids are additive and scoped to the
         // server+user+workspace identity, so a different profile keeps its own.
         self.restore_notification_state(settings);
+    }
+
+    /// Reapply a startup tab request after the saved layout has been restored.
+    /// The saved key wins for an ordinary launch; an explicit hook wins for a
+    /// capture and is remembered as the tab the initial load should reveal.
+    fn apply_initial_tab_request(&mut self) {
+        let Some(tab) = requested_initial_tab() else {
+            return;
+        };
+        if !self.open_tabs.contains(&tab) {
+            self.open_tabs.push(tab);
+        }
+        self.active_tab = tab;
+        self.startup_tab = Some(tab);
+        self.initial_tab_hook = true;
+    }
+
+    /// A capture may proceed only once the initial load has also revealed the
+    /// requested tab; otherwise the readiness marker names a Files frame that
+    /// still says `0 / 0 files`.
+    fn capture_ready(&self) -> bool {
+        self.started
+            && self.busy.is_none()
+            && self.queued.is_empty()
+            && self.startup_tab.is_none()
     }
 
     fn mark_ui_dirty(&mut self) {
@@ -32997,14 +33091,26 @@ impl App {
     }
 
     fn begin_initial_load(&mut self) {
-        self.startup_tab = if self.active_tab != MainTab::Files {
-            Some(self.active_tab)
-        } else {
-            None
-        };
+        let requested = std::mem::take(&mut self.initial_tab_hook);
+        if !requested {
+            self.startup_tab = if self.active_tab != MainTab::Files {
+                Some(self.active_tab)
+            } else {
+                None
+            };
+        }
         self.workspace_check = true;
-        self.active_tab = MainTab::Files;
-        self.start(Job::Clients, "user-clients", vec!["-h".to_string()]);
+        if requested {
+            // The hook already selected the view. Keep it visible and queue
+            // its own query behind the workspace probe, instead of parking the
+            // switch on a Files reply the capture may never wait for.
+            self.start(Job::Clients, "user-clients", vec!["-h".to_string()]);
+            self.refresh_active();
+            self.startup_tab = None;
+        } else {
+            self.active_tab = MainTab::Files;
+            self.start(Job::Clients, "user-clients", vec!["-h".to_string()]);
+        }
         if self.unloaded_open && self.unloaded.refresh_pending {
             self.unloaded.refresh_pending = false;
             self.refresh_unloaded();
@@ -39349,10 +39455,11 @@ impl App {
                 .map(|file| file.action.clone())
                 .unwrap_or_default();
             let reason = if action.is_empty() {
-                "Selected path; the client core returned no resolve record.".to_string()
+                "Selected path; no unresolved record is available for a manual preview."
+                    .to_string()
             } else {
                 format!(
-                    "Pending action '{action}'; the client core returned no resolve record."
+                    "Pending action '{action}'; no unresolved record is available for a manual preview."
                 )
             };
             records.push(ResolveRecord {
@@ -39480,6 +39587,7 @@ impl App {
 
     fn finish_resolve_preview(&mut self, error: bool) {
         self.resolve.previewing = false;
+        let no_conflict = resolve_capture_has_no_conflict(&self.resolve.capture);
         let mut parsed = parse_resolve_preview(&self.resolve.capture);
         for record in &mut parsed {
             record.local = self.resolve_local_for(&record.depot);
@@ -39525,6 +39633,12 @@ impl App {
                     Some("No resolved files were returned.".to_string());
                 self.resolve.core_unsupported = false;
             }
+        } else if no_conflict && parsed.is_empty() {
+            // An empty reply with an error code is still an empty preview.
+            self.resolve.records.clear();
+            self.resolve.preview_note = Some(RESOLVE_NOTHING_NOTE.to_string());
+            self.status = "Nothing to resolve".to_string();
+            self.resolve.core_unsupported = false;
         } else if !parsed.is_empty() {
             self.resolve.preview_note = Some(format!(
                 "{} unresolved file(s) reported by the client core.",
@@ -39558,7 +39672,7 @@ impl App {
         } else {
             Some(0)
         };
-        if error && self.resolve.error.is_none() {
+        if error && !no_conflict && self.resolve.error.is_none() {
             self.resolve.error = Some(
                 "The resolve preview command reported an error; see the Log pane.".to_string(),
             );
@@ -40150,13 +40264,14 @@ impl App {
         let targets = std::mem::take(&mut self.resolve.apply_paths);
         let strategy = self.resolve.apply_strategy.take();
         let accept = self.resolve.apply_accept.take();
+        let no_conflict = resolve_capture_has_no_conflict(&self.resolve.capture);
         let mut results = Vec::new();
         for line in self.resolve.capture.lines() {
             if let Some(pair) = parse_resolve_result_line(line) {
                 results.push(pair);
             }
         }
-        if error {
+        if error && !no_conflict {
             self.resolve.error = Some(
                 "The resolve command reported an error; see the Log pane for the server output."
                     .to_string(),
@@ -40179,7 +40294,9 @@ impl App {
             .map(|(_, side)| side.label().to_string())
             .or_else(|| strategy.map(|strategy| strategy.short().to_string()))
             .unwrap_or_else(|| "resolve".to_string());
-        let fallback = if self.resolve.core_unsupported {
+        let fallback = if no_conflict {
+            "Nothing to resolve for this path.".to_string()
+        } else if self.resolve.core_unsupported {
             "Resolve command sent; the client core does not report per-file resolve state."
                 .to_string()
         } else {
@@ -40188,16 +40305,22 @@ impl App {
         let mut resolved_count = 0;
         let mut skipped_count = 0;
         for path in &targets {
-            let (matched, skipped) = resolve_result_for_target(&results, path)
-                .map(|(_, text)| (text.clone(), resolve_result_was_skipped(text)))
-                .unwrap_or_else(|| (fallback.clone(), false));
+            let matched = resolve_result_for_target(&results, path)
+                .map(|(_, text)| (text.clone(), resolve_result_was_skipped(text)));
             if let Some(record) = self
                 .resolve
                 .records
                 .iter_mut()
                 .find(|record| record.depot == *path)
             {
-                let outcome = apply_resolve_outcome(record, matched, skipped, &label);
+                if no_conflict && matched.is_none() {
+                    // An empty reply for this path is not an acceptance. Keep
+                    // the row selectable and say plainly that nothing matched.
+                    record.result = Some(fallback.clone());
+                    continue;
+                }
+                let (text, skipped) = matched.unwrap_or_else(|| (fallback.clone(), false));
+                let outcome = apply_resolve_outcome(record, text, skipped, &label);
                 if outcome.resolved() {
                     resolved_count += 1;
                 } else if outcome.skipped() {
@@ -40220,10 +40343,16 @@ impl App {
             }
         }
         if resolved_count == 0 && skipped_count == 0 {
-            self.resolve.error = Some(
-                "The resolve command completed but no requested file matched the current list."
-                    .to_string(),
-            );
+            if no_conflict {
+                self.resolve.error = None;
+                self.resolve.preview_note = Some(RESOLVE_NOTHING_NOTE.to_string());
+                self.status = "Nothing to resolve".to_string();
+            } else {
+                self.resolve.error = Some(
+                    "The resolve command completed but no requested file matched the current list."
+                        .to_string(),
+                );
+            }
         } else if resolved_count == 0 {
             self.status = format!("Resolve skipped for {skipped_count} file(s)");
             self.resolve.error = Some(
@@ -66915,18 +67044,18 @@ impl App {
             }
         } else if pattern.contains('*') {
             if whole_depot {
-                pattern.clone()
+                let qualified = find_qualify_pattern("//", &pattern);
+                let note = find_qualification_notice(&pattern, &qualified, "the whole depot");
+                return Ok((qualified, None, Some(note)));
             } else if !subtree {
                 // A single-file scope cannot contain a wildcard subtree. Let
-                // the pattern run depot-wide instead of building `file/*.rs`.
-                return Ok((
-                    pattern,
-                    None,
-                    Some(
-                        "The scope names a file; the wildcard pattern was searched across the depot."
-                            .to_string(),
-                    ),
-                ));
+                // the pattern run depot-wide instead of building `file/*.rs`,
+                // but keep the depot anchor so the command can execute.
+                let qualified = find_qualify_pattern("//", &pattern);
+                let note = format!(
+                    "The scope names a file; the wildcard pattern was searched as '{qualified}' across the depot."
+                );
+                return Ok((qualified, None, Some(note)));
             } else {
                 format!(
                     "{}/{}",
@@ -66944,9 +67073,36 @@ impl App {
                     trimmed.clone()
                 });
             }
-            pattern.clone()
+            let base = if whole_depot {
+                "//".to_string()
+            } else if subtree {
+                root.clone()
+            } else {
+                find_file_scope_parent(&trimmed)
+            };
+            let qualified = find_qualify_pattern(&base, &pattern);
+            let scope_label = if whole_depot {
+                "the whole depot"
+            } else {
+                base.as_str()
+            };
+            let note = find_qualification_notice(&pattern, &qualified, scope_label);
+            return Ok((qualified, scope_filter, Some(note)));
         };
-        Ok((spec, scope_filter, None))
+        let note = if pattern.is_empty() || spec == pattern {
+            None
+        } else {
+            Some(find_qualification_notice(
+                &pattern,
+                &spec,
+                if whole_depot {
+                    "the whole depot"
+                } else {
+                    root.as_str()
+                },
+            ))
+        };
+        Ok((spec, scope_filter, note))
     }
 
     fn run_find(&mut self) {
@@ -77906,7 +78062,7 @@ impl eframe::App for App {
         // acceptance-hook selection have settled. A caller can wait for this
         // marker instead of guessing a frame count. Inert unless
         // FORCECRAFT_GUI_READY_FILE names a path.
-        let capture_ready = self.started && self.busy.is_none() && self.queued.is_empty();
+        let capture_ready = self.capture_ready();
         static READY_STREAK: std::sync::atomic::AtomicU32 =
             std::sync::atomic::AtomicU32::new(0);
         static READY_WRITTEN: std::sync::atomic::AtomicBool =
@@ -78560,28 +78716,32 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-fn initial_tab() -> MainTab {
-    match std::env::var("FORCECRAFT_GUI_TAB")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "pending" => MainTab::Pending,
-        "history" => MainTab::History,
-        "workspaces" => MainTab::Workspaces,
-        "submitted" => MainTab::Submitted,
-        "streams" => MainTab::Streams,
-        "branches" | "branch" => MainTab::Branches,
-        "labels" => MainTab::Labels,
-        "jobs" => MainTab::Jobs,
-        "streamgraph" | "stream_graph" => MainTab::StreamGraph,
-        "groups" => MainTab::Groups,
-        "remotes" | "remote" | "remote_mappings" => MainTab::RemoteMappings,
-        "repos" | "repo" => MainTab::Repos,
-        "gitrefs" | "git_refs" | "gitreferences" => MainTab::GitReferences,
-        "html" => MainTab::Html,
-        _ => MainTab::Files,
+/// Tab named by the startup hook, if it names one. An absent or unknown value
+/// is not a request: the saved layout and the Files default stay in charge.
+fn requested_initial_tab() -> Option<MainTab> {
+    let raw = std::env::var("FORCECRAFT_GUI_TAB").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "files" => Some(MainTab::Files),
+        "pending" => Some(MainTab::Pending),
+        "history" => Some(MainTab::History),
+        "workspaces" => Some(MainTab::Workspaces),
+        "submitted" => Some(MainTab::Submitted),
+        "streams" => Some(MainTab::Streams),
+        "branches" | "branch" => Some(MainTab::Branches),
+        "labels" => Some(MainTab::Labels),
+        "jobs" => Some(MainTab::Jobs),
+        "streamgraph" | "stream_graph" => Some(MainTab::StreamGraph),
+        "groups" => Some(MainTab::Groups),
+        "remotes" | "remote" | "remote_mappings" => Some(MainTab::RemoteMappings),
+        "repos" | "repo" => Some(MainTab::Repos),
+        "gitrefs" | "git_refs" | "gitreferences" => Some(MainTab::GitReferences),
+        "html" => Some(MainTab::Html),
+        _ => None,
     }
+}
+
+fn initial_tab() -> MainTab {
+    requested_initial_tab().unwrap_or(MainTab::Files)
 }
 
 fn bold_family() -> FontFamily {
@@ -82044,6 +82204,113 @@ mod resolve_state_tests {
             assert_eq!(mode & 0o777, 0o444, "the original mode is restored");
         }
         let _ = std::fs::remove_file(&local);
+    }
+
+    #[test]
+    fn no_conflict_reply_is_informational_not_a_command_failure() {
+        for capture in [
+            "No file(s) to resolve.\n",
+            "//depot/f.txt - no resolve record found.\n",
+        ] {
+            let tag = format!("resolve-no-conflict-{}", capture.len());
+            let (mut app, _settings) = test_app(&tag);
+            let path = "/ws/f.txt";
+            app.resolve.page = ResolvePage::Auto;
+            app.resolve.records = vec![record(path, true)];
+            app.busy = Some(Job::ResolveApply);
+            app.resolve.apply_paths = vec![path.to_string()];
+            app.resolve.apply_strategy = Some(ResolveStrategy::Safe);
+            app.resolve.capture = capture.to_string();
+
+            app.finish_resolve_apply(true);
+
+            assert!(app.resolve.error.is_none(), "an empty result is not an error");
+            assert_eq!(app.status, "Nothing to resolve");
+            assert_eq!(app.resolve.preview_note.as_deref(), Some(RESOLVE_NOTHING_NOTE));
+            let row = &app.resolve.records[0];
+            assert!(!row.resolved);
+            assert_eq!(row.result.as_deref(), Some("Nothing to resolve for this path."));
+            assert!(app.resolve.resolved.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_genuine_resolve_error_stays_red_and_visible() {
+        let (mut app, _settings) = test_app("resolve-real-error");
+        let path = "/ws/f.txt";
+        app.resolve.page = ResolvePage::Auto;
+        app.resolve.records = vec![record(path, true)];
+        app.busy = Some(Job::ResolveApply);
+        app.resolve.apply_paths = vec![path.to_string()];
+        app.resolve.apply_strategy = Some(ResolveStrategy::Safe);
+        app.resolve.capture = "fcc: permission denied\n".to_string();
+
+        app.finish_resolve_apply(true);
+
+        assert!(app.resolve.error.is_some_and(|error| error.contains("reported an error")));
+        assert_eq!(app.resolve.records[0].result.as_deref(), Some("Resolve command failed."));
+        assert_eq!(app.status, "Resolve failed");
+    }
+
+    #[test]
+    fn a_mixed_selection_keeps_its_candidate_list_and_resolved_rows() {
+        let (mut app, _settings) = test_app("resolve-mixed");
+        let resolved_path = "/ws/a.txt";
+        let empty_path = "/ws/b.txt";
+        app.resolve.page = ResolvePage::Auto;
+        app.resolve.records = vec![record(resolved_path, true), record(empty_path, true)];
+        app.busy = Some(Job::ResolveApply);
+        app.resolve.apply_paths = vec![resolved_path.to_string(), empty_path.to_string()];
+        app.resolve.apply_strategy = Some(ResolveStrategy::Safe);
+        app.resolve.capture = concat!(
+            "/ws/a.txt - copy from //depot/a.txt\n",
+            "/ws/b.txt - no resolve record found.\n",
+        )
+        .to_string();
+
+        app.finish_resolve_apply(true);
+
+        assert_eq!(app.resolve.records.len(), 2, "both candidates stay listed");
+        assert!(app.resolve.records[0].resolved);
+        assert!(!app.resolve.records[1].resolved);
+        assert_eq!(
+            app.resolve.records[1].result.as_deref(),
+            Some("Nothing to resolve for this path.")
+        );
+        assert!(app.resolve.error.is_none());
+        assert_eq!(app.status, "Resolved 1 file(s)");
+        assert_eq!(app.resolve.resolved.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_preview_does_not_raise_an_error_or_fake_candidates() {
+        let (mut app, _settings) = test_app("resolve-preview-empty");
+        app.resolve.preview_is_resolved = false;
+        app.resolve.requested_paths = vec!["/ws/f.txt".to_string()];
+        app.resolve.capture = "No file(s) to resolve.\n".to_string();
+
+        app.finish_resolve_preview(true);
+
+        assert!(app.resolve.records.is_empty());
+        assert_eq!(app.resolve.preview_note.as_deref(), Some(RESOLVE_NOTHING_NOTE));
+        assert!(app.resolve.error.is_none());
+        assert_eq!(app.status, "Nothing to resolve");
+    }
+
+    #[test]
+    fn a_candidate_note_describes_an_empty_result_without_blaming_a_command() {
+        let (mut app, _settings) = test_app("resolve-candidate-note");
+        app.pending.push(FileEntry {
+            depot: "//depot/a.txt".to_string(),
+            action: "branch".to_string(),
+            ..FileEntry::default()
+        });
+        app.resolve.requested_paths = vec!["//depot/a.txt".to_string()];
+        let records = app.resolve_candidate_records();
+        let reason = records[0].reason.as_str();
+        assert!(reason.contains("branch"));
+        assert!(reason.contains("no unresolved record"));
+        assert!(!reason.contains("returned no resolve record"));
     }
 }
 
@@ -92933,13 +93200,23 @@ mod find_query_tests {
         app
     }
 
+    fn guarded_app_with_find(
+        tag: &str,
+        pattern: &str,
+        scope: &str,
+        scope_is_file: bool,
+    ) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        (app_with_find(pattern, scope, scope_is_file), settings)
+    }
+
     #[test]
     fn a_depot_subtree_scope_narrows_a_bare_name_to_its_root() {
         let mut app = app_with_find("hello.txt", "//depot/...", false);
         let (spec, scope_filter, notice) = app.find_build_query().expect("query");
-        assert_eq!(spec, "hello.txt");
+        assert_eq!(spec, "//depot/*hello.txt");
         assert_eq!(scope_filter.as_deref(), Some("//depot/"));
-        assert!(notice.is_none());
+        assert!(notice.is_some_and(|note| note.contains("//depot/*hello.txt")));
 
         app.find.results = vec![FileEntry {
             depot: "//depot/src/hello.txt".to_string(),
@@ -92957,7 +93234,7 @@ mod find_query_tests {
     fn a_folder_subtree_scope_narrows_to_the_folder() {
         let app = app_with_find("hello.txt", "//depot/src/...", false);
         let (spec, scope_filter, _) = app.find_build_query().expect("query");
-        assert_eq!(spec, "hello.txt");
+        assert_eq!(spec, "//depot/src/*hello.txt");
         assert_eq!(scope_filter.as_deref(), Some("//depot/src/"));
     }
 
@@ -92985,6 +93262,73 @@ mod find_query_tests {
     fn a_depot_scope_without_slashes_is_refused() {
         let app = app_with_find("hello.txt", "depot", false);
         assert!(app.find_build_query().is_err());
+    }
+
+    #[test]
+    fn a_bare_name_gets_a_depot_anchor_and_a_visible_note() {
+        let (mut app, _settings) =
+            guarded_app_with_find("find-qualify-name", "fewbig", "//...", false);
+        let (spec, scope_filter, notice) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//*fewbig");
+        assert!(scope_filter.is_none());
+        let note = notice.expect("automatic qualification is visible");
+        assert!(note.contains("fewbig"));
+        assert!(note.contains("//*fewbig"));
+        assert!(note.contains("the whole depot"));
+
+        app.find.results = vec![FileEntry {
+            depot: "//proj/dev/data/fewbig/fewbig-0001.txt".to_string(),
+            rev: 1,
+            ..FileEntry::default()
+        }];
+        app.find.scope_filter = scope_filter;
+        assert_eq!(app.find_view_indices().len(), 1, "the qualified rows stay visible");
+    }
+
+    #[test]
+    fn a_bare_name_under_a_subtree_scope_keeps_that_scope() {
+        let (app, _settings) =
+            guarded_app_with_find("find-qualify-subtree", "fewbig", "//proj/dev/...", false);
+        let (spec, scope_filter, notice) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//proj/dev/*fewbig");
+        assert_eq!(scope_filter.as_deref(), Some("//proj/dev/"));
+        assert!(notice.is_some_and(|note| note.contains("//proj/dev/*fewbig")));
+    }
+
+    #[test]
+    fn a_whole_depot_wildcard_is_qualified_before_the_query() {
+        let (app, _settings) =
+            guarded_app_with_find("find-qualify-wildcard", "*.rs", "//...", false);
+        let (spec, scope_filter, notice) = app.find_build_query().expect("query");
+        assert_eq!(spec, "//*.rs");
+        assert!(scope_filter.is_none());
+        assert!(notice.is_some_and(|note| note.contains("//*.rs")));
+    }
+
+    #[test]
+    fn explicit_depot_client_and_label_scopes_are_not_rewritten() {
+        {
+            let (app, _settings) =
+                guarded_app_with_find("find-explicit-depot", "//depot/src/...", "//other/...", false);
+            let (spec, scope_filter, notice) = app.find_build_query().expect("query");
+            assert_eq!(spec, "//depot/src/...");
+            assert!(scope_filter.is_none());
+            assert!(notice.is_some_and(|note| note.contains("absolute")));
+        }
+        {
+            let (app, _settings) =
+                guarded_app_with_find("find-explicit-label", "@release", "", false);
+            let (spec, _, notice) = app.find_build_query().expect("query");
+            assert_eq!(spec, "@release");
+            assert!(notice.is_some_and(|note| note.contains("absolute")));
+        }
+        {
+            let (app, _settings) =
+                guarded_app_with_find("find-explicit-scope", "fewbig", "@release", false);
+            let (spec, _, notice) = app.find_build_query().expect("query");
+            assert_eq!(spec, "@release");
+            assert!(notice.is_some_and(|note| note.contains("@label")));
+        }
     }
 }
 
@@ -97577,5 +97921,103 @@ mod refresh_control_tests {
         assert_eq!(app.status, "Files failed");
         assert!(app.log.iter().any(|line| line.error && line.text.contains("permission denied")));
         assert!(app.errors.entries.len() > errors_before);
+    }
+}
+
+#[cfg(test)]
+mod initial_tab_tests {
+    use super::*;
+
+    #[test]
+    fn the_startup_tab_hook_wins_over_a_saved_tab_key() {
+        let settings = SettingsTestGuard::new("initial-tab-hook");
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("ui.version".to_string(), UI_VERSION.to_string());
+        seeded.insert("ui.tabs".to_string(), "files,pending,history".to_string());
+        seeded.insert("ui.current_tab".to_string(), "files".to_string());
+        save_settings(&seeded).expect("seed settings");
+        let _tab = TabEnvGuard::set("pending");
+
+        let mut app = App::new(egui::Context::default(), None);
+
+        assert_eq!(app.active_tab, MainTab::Pending);
+        assert!(app.open_tabs.contains(&MainTab::Pending));
+        assert_eq!(
+            app.filters[MainTab::Files.index()].rows.len(),
+            FilterState::new(MainTab::Files).rows.len(),
+            "per-view state is not replaced by the tab switch"
+        );
+        app.startup_tab = Some(MainTab::Pending);
+        app.persist_ui_state();
+        let stored = load_settings_from(settings.path());
+        assert_eq!(
+            stored.get("ui.current_tab").map(String::as_str),
+            Some("pending"),
+            "the requested tab is remembered for the initial load"
+        );
+    }
+
+    #[test]
+    fn an_unknown_hook_keeps_the_saved_key_or_the_files_default() {
+        let settings = SettingsTestGuard::new("initial-tab-default");
+        let _tab = TabEnvGuard::set("not-a-tab");
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("ui.version".to_string(), UI_VERSION.to_string());
+        seeded.insert("ui.current_tab".to_string(), "history".to_string());
+        save_settings(&seeded).expect("seed settings");
+        let app = App::new(egui::Context::default(), None);
+        assert_eq!(app.active_tab, MainTab::History, "an unknown hook is not a request");
+
+        std::fs::remove_file(settings.path()).expect("remove seeded settings");
+        let app = App::new(egui::Context::default(), None);
+        assert_eq!(app.active_tab, MainTab::Files, "a fresh launch still starts on Files");
+    }
+
+    #[test]
+    fn a_startup_hook_keeps_the_requested_view_through_initial_load() {
+        let settings = SettingsTestGuard::new("initial-tab-load");
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("ui.version".to_string(), UI_VERSION.to_string());
+        seeded.insert("ui.current_tab".to_string(), "files".to_string());
+        save_settings(&seeded).expect("seed settings");
+        let _tab = TabEnvGuard::set("pending");
+
+        let mut app = App::new(egui::Context::default(), None);
+        assert_eq!(app.active_tab, MainTab::Pending);
+        app.begin_initial_load();
+
+        assert_eq!(app.active_tab, MainTab::Pending, "the hook view stays visible");
+        assert!(app.startup_tab.is_none(), "the switch is already complete");
+        assert!(
+            app.queued.iter().any(|command| command.job == Job::Opened)
+                || app.busy == Some(Job::Opened),
+            "the requested view's own query is loaded"
+        );
+        drop(settings);
+    }
+
+    #[test]
+    fn readiness_waits_for_the_startup_tab_switch() {
+        let guard = SettingsTestGuard::new("initial-tab-ready");
+        let mut app = App::new(egui::Context::default(), None);
+        app.started = true;
+        app.startup_tab = Some(MainTab::Pending);
+        assert!(!app.capture_ready(), "the marker must not name a Files frame");
+        app.startup_tab = None;
+        assert!(app.capture_ready());
+        app.busy = Some(Job::Files);
+        assert!(!app.capture_ready());
+        app.busy = None;
+        app.queued.push_back(QueuedCommand {
+            job: Job::Files,
+            func: "user-files".to_string(),
+            args: Vec::new(),
+            input_spec: None,
+            client: None,
+            cwd: None,
+            batch: None,
+        });
+        assert!(!app.capture_ready());
+        drop(guard);
     }
 }

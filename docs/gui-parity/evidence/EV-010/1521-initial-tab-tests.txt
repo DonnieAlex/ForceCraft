@@ -1,0 +1,19 @@
+# Focused tests for the startup tab hook
+
+`initial_tab_tests` covers the startup path:
+
+- `the_startup_tab_hook_wins_over_a_saved_tab_key`: with `ui.current_tab=files`
+  on disk and `FORCECRAFT_GUI_TAB=pending`, the restored app shows Pending and
+  remembers Pending as the tab for the initial load.
+- `an_unknown_hook_keeps_the_saved_key_or_the_files_default`: an unrecognised
+  hook does not override a saved History key; with no saved key the app still
+  starts on Files.
+- `a_startup_hook_keeps_the_requested_view_through_initial_load`: after
+  `begin_initial_load`, the requested view is active, no deferred switch is
+  pending, and its own query is started or queued.
+- `readiness_waits_for_the_startup_tab_switch`: the capture-ready predicate is
+  false while a deferred saved-key switch is pending, while a command is busy
+  and while a command is queued.
+
+The tests also assert that per-view filter state is not replaced by the switch.
+Full GUI suite: 493 passed, 1 ignored.
