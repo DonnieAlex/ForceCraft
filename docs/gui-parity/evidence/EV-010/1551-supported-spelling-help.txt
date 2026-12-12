@@ -1,0 +1,9 @@
+# Supported spelling in client help (issue #632)
+
+The `changes` help topic now says, in original ForceCraft prose:
+
+    There is no separate `shelved` command; use `changes -s shelved` to list shelved changes.
+
+The topic still names its wire command and the `-s STATUS` option. This is a
+documentation sentence only: it adds no command alias, flag or accepted value,
+so the command vocabulary and parity matrices are unchanged.

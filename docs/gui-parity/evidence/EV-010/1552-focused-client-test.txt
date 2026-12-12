@@ -1,0 +1,13 @@
+# Focused client test (issue #632)
+
+`tests::shelved_spelling_stays_unknown_and_changes_minus_s_is_supported` asserts:
+
+- `command_func("shelved") == None`, so no alias was introduced;
+- `run_and_report(["shelved"])` exits 1, writes nothing to stdout and writes
+  exactly `fcc: unknown command 'shelved'; run `fcc help` for the command list`
+  to stderr;
+- `fcc help changes` names `user-changes` and the sentence from record 1551;
+- option help for `changes` still offers `-s STATUS`.
+
+Focused run: 1 passed, 0 failed. Full client suite: 215 passed across the
+library, binary, load helper and golden-output targets, 0 failed.

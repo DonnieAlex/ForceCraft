@@ -1,0 +1,12 @@
+# Vocabulary and compile checks (issue #632)
+
+- `cargo test -p forcecraft-client -- --test-threads=4`: 134 lib, 72 binary,
+  9 golden-output tests passed; 0 failed.
+- `cargo check -p forcecraft-client -p forcecraft-gui`: clean.
+- `scripts/check-original-prose.sh`: ok.
+- `git diff --check`: clean.
+- `scripts/check-evidence-index.sh`: reports the 1515-1548 gap owned by other
+  lanes; no duplicate or orphaned record from this lane.
+
+The unknown-command reply is unchanged and the parity command list has no new
+entry. The added help sentence is original ForceCraft prose.

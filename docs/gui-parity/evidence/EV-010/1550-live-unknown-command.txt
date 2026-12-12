@@ -1,0 +1,21 @@
+# Live command check (issue #632)
+
+A disposable loopback listener seeded one user, one workspace, a submitted
+file and one shelved numbered change. The client binary was the debug build at
+this branch head.
+
+    $ fcc shelved
+    exit=1
+    stdout:
+    stderr:
+    fcc: unknown command 'shelved'; run `fcc help` for the command list
+
+    $ fcc changes -s shelved
+    exit=0
+    stdout:
+    Change 2 on 2026/12/12 by accept@accept-ws *pending* 'Shelf boundary check'
+    stderr:
+
+The shelved change is visible through the supported spelling; the unsupported
+spelling produces only the named refusal. The same session shelved the file
+with `fcc shelve -c 2`, which wrote no error text.

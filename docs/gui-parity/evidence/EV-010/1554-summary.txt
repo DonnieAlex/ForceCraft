@@ -1,0 +1,11 @@
+# Shelved boundary summary (issue #632)
+
+Delivered: the unsupported `shelved` spelling stays unknown with its exact
+client reply; `changes -s shelved` is named as the supported way to list shelved
+changes; one focused client test pins both sides. No product behavior, wire
+command or parity matrix changed.
+
+Residual: this lane did not add a convenience alias, so scripts that type
+`shelved` still receive the named refusal. That is the intended boundary, not a
+lost-data case: the shelf row is present in `changes -s shelved` and in the
+Pending view.
