@@ -165,11 +165,12 @@ completion.
 | 8 | 2026-12-10 | 2 (#588–#589) | #593 | `2a6538a` |
 | 9 | 2026-12-10 | 5 (#594–#598) | #605 | `fe6a7b0` |
 | 10 | 2026-12-11 | 7 (#606–#612) | #621 | `cbc1b1f` |
+| 11 | 2026-12-12 | 10 (#622–#627, #629–#633) | pending | pending |
 
 The commit column records the refresh branch head; the PR column links its
 merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448;
 batch 2 deliveries are #460–#467, batch 3 #468–#475, batch 4 #476–#482, and the
-compatibility batch #506–#518, backlog batches #554–#562, #574–#579, #588–#589 and #594–#598. #235 remains blocked (no Windows host).
+compatibility batch #506–#518, backlog batches #554–#562, #574–#579, #588–#589, #594–#598 and the stress batch #622–#633. #235 remains blocked (no Windows host).
 
 Issue and PR templates: `.github/ISSUE_TEMPLATE/agent-task.yml`,
 `.github/pull_request_template.md`.
