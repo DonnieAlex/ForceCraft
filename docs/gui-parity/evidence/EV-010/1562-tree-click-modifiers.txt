@@ -1,0 +1,9 @@
+Focused tree modifier cases
+
+Four adjacent depot nodes were used to exercise replace, toggle, Shift range
+and additive Ctrl+Shift range. The resulting id list after the additive step
+was b, d, c, preserving the earlier picks. A direct lead assignment with no
+recorded list still resolves to exactly one item, and the displayed path
+follows the depot or workspace tree that is visible.
+
+Result: 8 focused multi-selection tests passed.

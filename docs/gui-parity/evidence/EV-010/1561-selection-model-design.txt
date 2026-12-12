@@ -1,0 +1,11 @@
+GUI multi-selection model
+
+The navigation trees now keep an explicit list of selected nodes next to the
+lead item used for focus. A table keeps its existing per-view set and lead row.
+One conversion builds a small target list with a displayed path, a depot path,
+a workspace path and a file/folder flag from either source, so commands read
+the whole list instead of the lead item.
+
+A plain click replaces the tree list, Ctrl/Cmd-click toggles one node, Shift
+replaces the range from the earlier anchor, and Ctrl/Cmd+Shift adds that range
+to nodes picked earlier. The same anchor and lead rules as the tables are used.

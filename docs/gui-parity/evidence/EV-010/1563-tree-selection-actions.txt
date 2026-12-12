@@ -1,0 +1,8 @@
+Actions from both navigation trees
+
+Two selected files in the workspace tree produced two paths in Copy Selected
+Paths, Check Out and Revert, and two depot entries in the custom-tool context.
+The same list in the depot tree produced depot paths for the commands. No
+action used only the lead item.
+
+Result: focused tests for both trees passed.

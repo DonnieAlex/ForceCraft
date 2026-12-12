@@ -1,0 +1,7 @@
+Revision tools with several blocks
+
+Get Revision, Diff, Preview and Annotate keep a single file target. With more
+than one History section they show a visible reason naming the multi-file
+selection instead of applying a revision action to the first file.
+
+Result: focused reason case passed.

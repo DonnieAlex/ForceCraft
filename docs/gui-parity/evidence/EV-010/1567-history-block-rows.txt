@@ -1,0 +1,7 @@
+Rendered History sections
+
+Two cached file histories rendered one visible separator row between the
+sections, one labelled heading row per file, and the revision rows of each
+file in its own block. The filter count summed the two loaded lists.
+
+Result: focused row-model case passed.

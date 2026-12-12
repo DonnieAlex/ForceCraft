@@ -1,0 +1,9 @@
+Actions that need one target
+
+Open, Show In, Show In Browser, Diff, Rename/Move, Change Filetype, File
+Properties, Delete Local File and Mark for Add show a visible reason when the
+selection holds more than one item. Workspace, stream and spec actions use one
+row and refuse a multi-row selection rather than acting on the lead. Revision
+graph and time-lapse use the same single-file check.
+
+Result: focused refusal cases passed.
