@@ -1,0 +1,9 @@
+No compression is performed (issue #630)
+
+Dropping the marker from the applied type is a display decision only. The body
+remains one whole content-addressed blob at its exact byte size; no codec or
+delta representation is selected by the row.
+
+The focused test asserts that the applied type has no `+C` modifier and that
+the only literal request for the form is refused. No product behavior changed
+for existing stored rows.

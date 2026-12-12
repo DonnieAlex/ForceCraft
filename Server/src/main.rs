@@ -52748,3 +52748,269 @@ mod admin_surface_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod not_supported_boundary_tests {
+    use super::*;
+    use std::io::{Cursor, Read, Write};
+
+    struct Capture {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for Capture {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture() -> (Capture, Arc<Mutex<Vec<u8>>>) {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        (
+            Capture {
+                input: Cursor::new(Vec::new()),
+                output: Arc::clone(&output),
+            },
+            output,
+        )
+    }
+
+    fn decode_frames(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut frames = Vec::new();
+        while let Some(frame) = decode(&mut reader).unwrap() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    fn render(frame: &Message) -> String {
+        let fmt = frame.get_str("fmt0").unwrap_or("").to_string();
+        frame.fields.iter().fold(fmt, |text, (key, value)| {
+            if key.is_empty() {
+                text
+            } else {
+                text.replace(
+                    &format!("%{}%", String::from_utf8_lossy(key)),
+                    &String::from_utf8_lossy(value),
+                )
+            }
+        })
+    }
+
+    fn record(kind: &str, size: u64, content_id: &str, content: &[u8]) -> (FileRecord, Revision) {
+        let record = FileRecord {
+            head_rev: 1,
+            head_action: "add".to_string(),
+            head_type: kind.to_string(),
+            head_change: 1,
+            head_mod_time: 1,
+            content: content.to_vec(),
+            content_id: content_id.to_string(),
+            content_size: size,
+            content_digest: md5_hex(content),
+            ..Default::default()
+        };
+        let revision = Revision {
+            rev: 1,
+            action: "add".to_string(),
+            change: 1,
+            content: content.to_vec(),
+            content_id: content_id.to_string(),
+            content_size: size,
+            content_digest: md5_hex(content),
+            ..Default::default()
+        };
+        (record, revision)
+    }
+
+    #[test]
+    fn storage_modifier_refusal_matrix_is_pinned() {
+        for (kind, reason) in [
+            (
+                "text+D",
+                "+D is refused: delta storage is not implemented by this content-addressed store",
+            ),
+            (
+                "text+C",
+                "+C is refused: compressed storage is not implemented by this content-addressed store",
+            ),
+            (
+                "text+X",
+                "storage modifier '+X' needs an archive trigger, which this server does not run",
+            ),
+            (
+                "text+E",
+                "storage modifier '+E' needs an archive trigger, which this server does not run",
+            ),
+            (
+                "text+S4",
+                "retention '+S4' is outside the supported range 1-3",
+            ),
+            ("bogus", "unknown base filetype 'bogus'"),
+        ] {
+            assert_eq!(validate_filetype(kind).unwrap_err(), reason, "{kind}");
+        }
+        assert_eq!(
+            validate_typemap_table("text+D //depot/....txt").unwrap_err(),
+            "line 1: +D is refused: delta storage is not implemented by this content-addressed store"
+        );
+        assert_eq!(
+            validate_typemap_table("bogus //depot/....txt").unwrap_err(),
+            "line 1: unknown base filetype 'bogus'"
+        );
+        // Accepted boundaries stay accepted: no new storage machinery appears.
+        for kind in ["text+F", "text+S", "text+S3", "binary+l"] {
+            assert!(validate_filetype(kind).is_ok(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn binary_plus_c_row_is_a_verbatim_display_marker_only() {
+        let table = "binary+C //depot/....bin";
+        assert!(validate_typemap_table(table).is_ok());
+        assert_eq!(
+            validate_typemap_type("binary+C").as_deref(),
+            Ok("binary+C"),
+            "the stored row spelling is echoed verbatim"
+        );
+        assert_eq!(
+            typemap_lookup(table, "//depot/a.bin").as_deref(),
+            Some("binary+C")
+        );
+        assert_eq!(
+            typemap_effective_type("binary+C"),
+            "binary",
+            "the marker is dropped from the applied type; the body stays whole"
+        );
+        assert!(!filetype_parts(&typemap_effective_type("binary+C")).1.contains('C'));
+        assert_eq!(
+            validate_filetype("binary+C").unwrap_err(),
+            "+C is refused: compressed storage is not implemented by this content-addressed store"
+        );
+    }
+
+    #[test]
+    fn oversized_text_print_refuses_with_the_exact_reason() {
+        let root_s = std::env::temp_dir()
+            .join(format!("fc-print-limit-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let (record, revision) = record("text", 1_600_000_000, "not-read", b"");
+        let (mut stream, output) = capture();
+        let mut deferred = Vec::new();
+        send_print_revision(
+            &mut stream,
+            &mut deferred,
+            "//depot/data/fewbig/fewbig-0001.txt",
+            &record,
+            &revision,
+            false,
+            "",
+            &DirtyMap::default(),
+            &[],
+            None,
+            true,
+            &root_s,
+        )
+        .unwrap();
+        let frames = decode_frames(&output.lock().unwrap());
+        let rendered: Vec<String> = frames.iter().map(render).collect();
+        assert!(
+            rendered.iter().any(|line| line == "//depot/data/fewbig/fewbig-0001.txt#1 is too large to print as text (1600000000 bytes); sync it or print a binary revision."),
+            "missing exact refusal: {rendered:?}"
+        );
+        assert!(
+            !rendered.iter().any(|line| line.contains("client-OpenFile")),
+            "the refused text path must not start a transfer"
+        );
+    }
+
+    #[test]
+    fn headerless_print_transfer_carries_size_and_digest_without_a_header() {
+        let root_s = std::env::temp_dir()
+            .join(format!("fc-print-transfer-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let (record, revision) = record("text", 7, "", b"payload");
+        let (mut stream, output) = capture();
+        let mut deferred = Vec::new();
+        send_print_revision(
+            &mut stream,
+            &mut deferred,
+            "//depot/small.txt",
+            &record,
+            &revision,
+            true,
+            "",
+            &DirtyMap::default(),
+            &[],
+            Some("/ws/out.txt"),
+            true,
+            &root_s,
+        )
+        .unwrap();
+        let frames = decode_frames(&output.lock().unwrap());
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("headerless print open");
+        assert_eq!(open.get_str("path"), Some("/ws/out.txt"));
+        assert_eq!(open.get_str("print"), Some("1"));
+        assert_eq!(open.get_str("fileSize"), Some("7"));
+        assert_eq!(open.get_str("digest"), Some(md5_hex(b"payload").as_str()));
+        let header: Vec<String> = frames
+            .iter()
+            .filter(|frame| frame.get_str("fmt0").is_some())
+            .map(render)
+            .collect();
+        assert!(header.is_empty(), "quiet transfer emitted a header: {header:?}");
+    }
+
+    #[test]
+    fn plain_text_download_perms_stay_read_only_until_checkout() {
+        let root_s = std::env::temp_dir()
+            .join(format!("fc-print-perms-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        for (kind, expected) in [("text", "ro"), ("text+w", "rw")] {
+            let (record, revision) = record(kind, 4, "", b"body");
+            let (mut stream, output) = capture();
+            let mut deferred = Vec::new();
+            send_print_revision(
+                &mut stream,
+                &mut deferred,
+                "//depot/file.txt",
+                &record,
+                &revision,
+                true,
+                "",
+                &DirtyMap::default(),
+                &[],
+                Some("/ws/file.txt"),
+                true,
+                &root_s,
+            )
+            .unwrap();
+            let frames = decode_frames(&output.lock().unwrap());
+            let open = frames
+                .iter()
+                .find(|frame| frame.func() == Some("client-OpenFile"))
+                .expect("download open");
+            assert_eq!(open.get_str("perms"), Some(expected), "{kind}");
+        }
+        assert_eq!(filetype_download_perms("text"), "ro");
+        assert_eq!(filetype_download_perms("text+w"), "rw");
+    }
+}

@@ -1,0 +1,10 @@
+Literal +C stays refused (issue #630)
+
+A direct `-t binary+C` (or `reopen -t`) does not use the type-map exception:
+
+  +C is refused: compressed storage is not implemented by this content-addressed store
+
+The refusal is asserted by exact equality in the focused test. Historical
+aliases such as `ctext` keep their compatibility spelling but do not promise
+compression; the marker can only arrive through a stored type-map row or the
+server-assigned display canonicalisation.

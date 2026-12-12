@@ -5297,6 +5297,12 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            set_perms(&file, "ro");
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o444,
+                "noallwrite leaves a plain text body read-only until checkout"
+            );
             set_perms(&file, "rox");
             assert_eq!(
                 fs::metadata(&file).unwrap().permissions().mode() & 0o777,

@@ -1389,8 +1389,9 @@ const TYPEMAP_MODIFIER_HELP: &str = "First matching row wins. Base types: text, 
     edit/delete), +S head-only (or +S1..+S3 to retain that many revisions), +C display-only \
     compatibility marker assigned when the server maps a type, +w writable, +x executable, \
     +k/+ko keyword, +m modtime, +F full storage. +D is refused: delta storage is not implemented \
-    by this content-addressed store. +X needs an archive trigger, which this server does not run, \
-    so it is not accepted.";
+    by this content-addressed store. +X and +E need an archive trigger, which this server does not \
+    run, so neither is accepted; +S4 and above and unknown base types are refused too. A literal \
+    +C is refused, while a stored +C marker is echoed verbatim and dropped from the applied type.";
 
 /// Refusal reasons shared by the client-side editors. They match the server's
 /// storage decision: a literal `+C`/`+D` asks for a form this store cannot

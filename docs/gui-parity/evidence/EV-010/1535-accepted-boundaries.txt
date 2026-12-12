@@ -1,0 +1,9 @@
+Accepted boundaries stay accepted (issue #629)
+
+The matrix test also asserts that the following types still validate:
+
+  text+F, text+S, text+S3, binary+l
+
+`+F` is the exact full-blob form; bare `+S` keeps one revision and `+S3` keeps
+three; `+l` still owns the exclusive checkout. The refusals are limited to
+forms the store cannot provide and to values outside the documented range.

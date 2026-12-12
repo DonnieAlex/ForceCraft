@@ -1,0 +1,16 @@
+Focused tests for print and workspace permissions (issue #631)
+
+Server module not_supported_boundary_tests
+  oversized_text_print_refuses_with_the_exact_reason
+  headerless_print_transfer_carries_size_and_digest_without_a_header
+  plain_text_download_perms_stay_read_only_until_checkout
+
+Client test
+  session::tests::workspace_permissions_carry_write_and_execute_modifiers
+    now also asserts that a "ro" download leaves mode 444.
+
+Commands
+  cargo test -p forcecraft --bin forcecraft -- --test-threads=4 not_supported_boundary_tests
+  cargo test -p forcecraft-client --lib -- --test-threads=4 workspace_permissions_carry_write_and_execute_modifiers
+
+Both commands passed with no failures.
