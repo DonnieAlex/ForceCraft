@@ -1,0 +1,9 @@
+Folder targets
+
+A selected folder is expanded from loaded file rows before a file operation.
+With two loaded children under //depot/src and one outside it, Get Latest
+addressed only the two children. With no loaded children the recursive folder
+spec is passed, so the command still names the selection without inventing a
+file or server record.
+
+Result: focused folder expansion case passed.

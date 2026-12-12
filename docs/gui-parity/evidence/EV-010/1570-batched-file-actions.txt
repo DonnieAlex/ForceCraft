@@ -1,0 +1,8 @@
+Batched file commands
+
+Check Out and Revert issued one command carrying both selected tree files.
+Copy Selected Paths reported both paths, and the custom-tool context listed
+both depot files. Selection-dependent dialogs already consume the unified
+path list.
+
+Result: focused batched-action case passed.

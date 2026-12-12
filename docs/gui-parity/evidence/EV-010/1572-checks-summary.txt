@@ -1,0 +1,11 @@
+Checks for the multiple-selection change
+
+cargo test -p forcecraft-gui -- --test-threads=2: 507 passed, 0 failed.
+cargo check -p forcecraft-gui: clean.
+scripts/tests/test-gui-screenshot.sh: 44 passed, 0 failed.
+scripts/check-original-prose.sh: pass.
+git diff --check: pass.
+
+The GUI suite grew from 497 to 507 tests with ten focused cases for tree
+modifiers, both trees, folder expansion, History blocks and separators,
+Get Latest, batched actions and single-target refusals.

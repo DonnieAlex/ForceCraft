@@ -1101,6 +1101,10 @@ const REVGRAPH_MOVE: Color32 = Color32::from_rgb(0xB4, 0x8E, 0xDE);
 const HISTORY_DEFAULT_LIMIT: u32 = 200;
 const HISTORY_MAX_LIMIT: u32 = 5_000;
 const HISTORY_MAX_ROWS: usize = 5_000;
+/// Bounded fan-out for a multi-file History selection. Each block is a real
+/// server-backed file history; the bound keeps a large folder click from
+/// starting an unbounded command chain.
+const HISTORY_BLOCK_MAX: usize = 32;
 const HISTORY_DESCRIPTION_CHARS: usize = 400;
 const HISTORY_FILES_SHOWN: usize = 4;
 
@@ -9016,8 +9020,11 @@ struct HistoryState {
     limit: u32,
     limit_text: String,
     cache: BTreeMap<String, HistoryCacheEntry>,
-    /// Key currently displayed/requested for the active selection.
+    /// Key currently displayed/requested for the active selection. With a
+    /// multi-file selection this is the first block's key.
     key: Option<String>,
+    /// File-history sections shown for the current selection, one per file.
+    blocks: Vec<HistoryBlock>,
     /// Key of the running history job (or folder file-list job).
     fetch_key: Option<String>,
     request_key: String,
@@ -9051,6 +9058,7 @@ impl Default for HistoryState {
             limit_text: HISTORY_DEFAULT_LIMIT.to_string(),
             cache: BTreeMap::new(),
             key: None,
+            blocks: Vec::new(),
             fetch_key: None,
             request_key: String::new(),
             request_mode: HistoryMode::File,
@@ -19372,6 +19380,65 @@ struct TreeSelection {
     pending_action: String,
 }
 
+/// One item in the authoritative selection list. Tree rows and table rows
+/// produce the same shape so actions can consume either without knowing where
+/// the user clicked. A folder is kept as a folder; operations that need files
+/// expand it from loaded rows before issuing a command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectedTarget {
+    id: String,
+    /// Path named by the clicked view: depot path in the depot tree or table,
+    /// workspace path in the workspace tree.
+    path: String,
+    depot_path: String,
+    workspace_path: String,
+    is_file: bool,
+}
+
+impl SelectedTarget {
+    fn from_tree(selection: &TreeSelection, depot: bool) -> Self {
+        let path = if depot && !selection.depot_path.is_empty() {
+            selection.depot_path.clone()
+        } else if !selection.workspace_path.is_empty() {
+            selection.workspace_path.clone()
+        } else {
+            selection.depot_path.clone()
+        };
+        Self {
+            id: selection.id.clone(),
+            path,
+            depot_path: selection.depot_path.clone(),
+            workspace_path: selection.workspace_path.clone(),
+            is_file: selection.is_file,
+        }
+    }
+
+    fn from_row(id: String, path: String, is_file: bool) -> Self {
+        let mut target = Self {
+            id,
+            path: path.clone(),
+            depot_path: String::new(),
+            workspace_path: String::new(),
+            is_file,
+        };
+        if path.starts_with("//") {
+            target.depot_path = path;
+        } else {
+            target.workspace_path = path;
+        }
+        target
+    }
+}
+
+/// A displayed History section. Multiple selected files produce one section
+/// each; the key indexes the existing server-backed history cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryBlock {
+    depot: String,
+    key: String,
+    mode: HistoryMode,
+}
+
 #[derive(Clone)]
 struct FilterRow {
     field: usize,
@@ -21665,6 +21732,13 @@ struct App {
     /// Changelist to reveal once an outstanding Submitted listing arrives.
     submitted_reselect: Option<u32>,
     selected_tree: Option<TreeSelection>,
+    /// Full tree selection. `selected_tree` is the lead item for focus and
+    /// keyboard navigation; this list is what selection-dependent actions
+    /// consume. It stays empty until a tree selection is made, so tests and
+    /// callers that set only `selected_tree` keep the single-item behaviour.
+    tree_selections: Vec<TreeSelection>,
+    /// Node id anchoring Shift ranges in the current tree.
+    tree_selection_anchor: Option<String>,
 
     active_tab: MainTab,
     open_tabs: Vec<MainTab>,
@@ -23899,6 +23973,8 @@ impl App {
             pending_reselect: None,
             submitted_reselect: None,
             selected_tree: None,
+            tree_selections: Vec::new(),
+            tree_selection_anchor: None,
             active_tab: initial,
             open_tabs,
             tab_scroll: 0.0,
@@ -31928,6 +32004,9 @@ impl App {
         if self.active_tab != MainTab::Workspaces {
             return None;
         }
+        if self.selected_rows[MainTab::Workspaces.index()].len() > 1 {
+            return None;
+        }
         let row = self.selected_row[MainTab::Workspaces.index()]?;
         let rows = self.table_rows(MainTab::Workspaces);
         let entry = rows.get(row).filter(|entry| !entry.span_all)?;
@@ -35576,6 +35655,24 @@ impl App {
         self.selected_tree.is_some() || self.selected_row[self.active_tab.index()].is_some()
     }
 
+    /// Reason shown by an action that truly needs one target. The user always
+    /// gets a visible explanation instead of silently acting on the lead row.
+    fn single_target_reason(&self, action: &str) -> Option<String> {
+        if self.effective_tree_selections().len() > 1 {
+            Some(format!(
+                "{action} works on one item at a time; select a single file or folder."
+            ))
+        } else if self.active_tab != MainTab::History
+            && self.selected_rows[self.active_tab.index()].len() > 1
+        {
+            Some(format!(
+                "{action} works on one item at a time; select a single row."
+            ))
+        } else {
+            None
+        }
+    }
+
     fn selected_tree_is_file(&self) -> bool {
         self.selected_tree
             .as_ref()
@@ -35584,6 +35681,9 @@ impl App {
     }
 
     fn history_is_file(&self) -> bool {
+        if let Some(block) = self.history.blocks.first() {
+            return block.mode == HistoryMode::File;
+        }
         if let Some(selection) = &self.selected_tree {
             return selection.is_file;
         }
@@ -35595,6 +35695,14 @@ impl App {
     }
 
     fn history_file_path(&self) -> String {
+        if let Some(block) = self.history.blocks.first() {
+            return if block.mode == HistoryMode::File {
+                self.local_path_for_depot(&block.depot)
+                    .unwrap_or_else(|| block.depot.clone())
+            } else {
+                block.depot.clone()
+            };
+        }
         if let Some(selection) = &self.selected_tree {
             if selection.is_file {
                 return selection.workspace_path.clone();
@@ -35619,6 +35727,9 @@ impl App {
     }
 
     fn history_depot_path(&self) -> String {
+        if let Some(block) = self.history.blocks.first() {
+            return block.depot.clone();
+        }
         if let Some(selection) = &self.selected_tree {
             if selection.is_file {
                 return selection.depot_path.clone();
@@ -35663,6 +35774,9 @@ impl App {
     /// Path named by the History header. File history is fetched and filtered
     /// by depot path, so the header must not show the mapped workspace path.
     fn history_header_path(&self) -> String {
+        if self.history.blocks.len() > 1 {
+            return format!("{} selected files", self.history.blocks.len());
+        }
         if self.history_is_file() {
             self.history_depot_path().trim_end_matches('/').to_string()
         } else {
@@ -35695,6 +35809,147 @@ impl App {
                 Ok((HistoryMode::Folder, folder, limit))
             }
         }
+    }
+
+    /// The item or items whose history the viewer should show. Tree selection
+    /// leads, then the Files table, then the last requested path and address.
+    fn history_source_targets(&self) -> Vec<SelectedTarget> {
+        let depot_tree = self.left_tab == LeftTab::Depot;
+        let tree = self.effective_tree_selections();
+        if !tree.is_empty() {
+            return tree
+                .iter()
+                .map(|selection| SelectedTarget::from_tree(selection, depot_tree))
+                .collect();
+        }
+        let rows = self.visible_rows(MainTab::Files);
+        let mut targets: Vec<SelectedTarget> = Vec::new();
+        for index in self.selected_rows[MainTab::Files.index()].iter().copied() {
+            if let Some(path) = rows
+                .get(index)
+                .and_then(|row| row.path.as_ref())
+                .filter(|path| !path.is_empty())
+            {
+                let target = SelectedTarget::from_row(format!("row:{index}"), path.clone(), true);
+                if !targets.iter().any(|existing| existing.path == target.path) {
+                    targets.push(target);
+                }
+            }
+        }
+        if targets.is_empty() {
+            if let Some(index) = self.selected_row[MainTab::Files.index()] {
+                if let Some(path) = rows
+                    .get(index)
+                    .and_then(|row| row.path.as_ref())
+                    .filter(|path| !path.is_empty())
+                {
+                    targets.push(SelectedTarget::from_row(
+                        format!("row:{index}"),
+                        path.clone(),
+                        true,
+                    ));
+                }
+            }
+        }
+        if targets.is_empty() {
+            for path in [
+                self.history.request_path.trim().to_string(),
+                self.address.trim().trim_end_matches('/').to_string(),
+            ] {
+                if path.is_empty() {
+                    continue;
+                }
+                let target = SelectedTarget::from_row("history-source".to_string(), path, true);
+                if !targets.iter().any(|existing| existing.path == target.path) {
+                    targets.push(target);
+                }
+            }
+        }
+        targets
+    }
+
+    /// One block per selected file. A folder expands to its loaded files; if
+    /// none are loaded the folder's own change history is kept with an
+    /// explicit note instead of inventing file paths.
+    fn history_blocks(&self) -> Vec<HistoryBlock> {
+        let limit = self.history.limit.clamp(1, HISTORY_MAX_LIMIT);
+        let mut blocks: Vec<HistoryBlock> = Vec::new();
+        for target in self.history_source_targets() {
+            if blocks.len() >= HISTORY_BLOCK_MAX {
+                break;
+            }
+            if target.is_file {
+                let depot = if target.depot_path.is_empty() {
+                    self.depot_path_for_local(&target.path).unwrap_or_default()
+                } else {
+                    target.depot_path.trim_end_matches('/').to_string()
+                };
+                if depot.is_empty() {
+                    continue;
+                }
+                let key = history_cache_key(HistoryMode::File, &depot, limit);
+                if !blocks.iter().any(|block| block.key == key) {
+                    blocks.push(HistoryBlock {
+                        depot,
+                        key,
+                        mode: HistoryMode::File,
+                    });
+                }
+                continue;
+            }
+            let folder = if target.depot_path.is_empty() {
+                self.depot_path_for_local(&target.path).unwrap_or_default()
+            } else {
+                target.depot_path.trim().trim_end_matches('/').to_string()
+            };
+            if folder.is_empty() {
+                continue;
+            }
+            let prefix = format!("{folder}/");
+            let mut children: Vec<String> = self
+                .files
+                .iter()
+                .map(|file| file.depot.as_str())
+                .filter(|depot| depot.starts_with(&prefix))
+                .map(str::to_string)
+                .collect();
+            children.sort();
+            children.dedup();
+            if children.is_empty() {
+                let key = history_cache_key(HistoryMode::Folder, &folder, limit);
+                if !blocks.iter().any(|block| block.key == key) {
+                    blocks.push(HistoryBlock {
+                        depot: folder,
+                        key,
+                        mode: HistoryMode::Folder,
+                    });
+                }
+            } else {
+                for child in children {
+                    if blocks.len() >= HISTORY_BLOCK_MAX {
+                        break;
+                    }
+                    let key = history_cache_key(HistoryMode::File, &child, limit);
+                    if !blocks.iter().any(|block| block.key == key) {
+                        blocks.push(HistoryBlock {
+                            depot: child,
+                            key,
+                            mode: HistoryMode::File,
+                        });
+                    }
+                }
+            }
+        }
+        if blocks.is_empty() {
+            if let Ok((mode, path, limit)) = self.history_request() {
+                blocks.push(HistoryBlock {
+                    key: history_cache_key(mode, &path, limit),
+                    depot: path,
+                    mode,
+                });
+            }
+        }
+        blocks
     }
 
     fn active_row(&self) -> Option<usize> {
@@ -35882,31 +36137,256 @@ impl App {
         self.selection_anchor[slot] = None;
     }
 
+    /// Tree selections actually in force. A caller that sets only the lead
+    /// (`selected_tree`) keeps the historical single-item behaviour; a real
+    /// tree click records the whole list and the lead must belong to it.
+    fn effective_tree_selections(&self) -> Vec<TreeSelection> {
+        if self.tree_selections.is_empty() {
+            return self.selected_tree.clone().into_iter().collect();
+        }
+        if self
+            .selected_tree
+            .as_ref()
+            .is_some_and(|lead| self.tree_selections.iter().any(|item| item.id == lead.id))
+        {
+            self.tree_selections.clone()
+        } else {
+            self.selected_tree.clone().into_iter().collect()
+        }
+    }
+
+    fn set_tree_single(&mut self, node: &TreeNode) {
+        self.tree_selections = vec![tree_selection(node)];
+        self.selected_tree = self.tree_selections.first().cloned();
+        self.tree_selection_anchor = Some(node.id.clone());
+    }
+
+    /// Keep a multi-selection intact when an item inside it is the target of a
+    /// context menu, a double-click or another lead-only interaction.
+    fn set_tree_lead(&mut self, node: &TreeNode) {
+        let selection = tree_selection(node);
+        if self.tree_selections.iter().any(|item| item.id == node.id) {
+            self.selected_tree = Some(selection);
+            return;
+        }
+        self.set_tree_single(node);
+    }
+
+    fn apply_tree_click(
+        &mut self,
+        rows: &[(usize, TreeNode)],
+        index: usize,
+        shift: bool,
+        ctrl: bool,
+    ) {
+        let Some((_, node)) = rows.get(index) else {
+            return;
+        };
+        let anchor = self
+            .tree_selection_anchor
+            .as_ref()
+            .and_then(|id| rows.iter().position(|(_, row)| row.id == *id))
+            .unwrap_or(index);
+        let current = self.effective_tree_selections();
+        let mut selected = if shift {
+            let (first, last) = if anchor <= index {
+                (anchor, index)
+            } else {
+                (index, anchor)
+            };
+            let range: Vec<TreeSelection> = rows[first..=last]
+                .iter()
+                .map(|(_, node)| tree_selection(node))
+                .collect();
+            if ctrl {
+                let mut combined = current;
+                for item in range {
+                    if !combined.iter().any(|existing| existing.id == item.id) {
+                        combined.push(item);
+                    }
+                }
+                combined
+            } else {
+                range
+            }
+        } else if ctrl {
+            let mut toggled = current;
+            if let Some(position) = toggled.iter().position(|item| item.id == node.id) {
+                toggled.remove(position);
+                if toggled.is_empty() {
+                    self.tree_selections.clear();
+                    self.selected_tree = None;
+                    self.tree_selection_anchor = None;
+                    self.selected_row[MainTab::Files.index()] = None;
+                    return;
+                }
+                self.selected_tree = toggled.last().cloned();
+            } else {
+                toggled.push(tree_selection(node));
+                self.selected_tree = Some(tree_selection(node));
+            }
+            toggled
+        } else {
+            self.tree_selection_anchor = Some(node.id.clone());
+            vec![tree_selection(node)]
+        };
+        if selected.is_empty() {
+            selected.push(tree_selection(node));
+        }
+        if !selected
+            .iter()
+            .any(|item| self.selected_tree.as_ref().is_some_and(|lead| lead.id == item.id))
+        {
+            self.selected_tree = selected.last().cloned();
+        }
+        self.tree_selections = selected;
+        self.selected_row[MainTab::Files.index()] = None;
+    }
+
+    /// Unified selection model: table rows win when the active view has a
+    /// selection, otherwise the full tree list is used. Both become the same
+    /// small target struct so actions never read only the lead row.
+    fn selected_targets(&self, tab: MainTab) -> Vec<SelectedTarget> {
+        let rows = self.visible_rows(tab);
+        let mut targets: Vec<SelectedTarget> = Vec::new();
+        let indices: Vec<usize> = self.selected_rows[tab.index()].iter().copied().collect();
+        for index in indices {
+            if let Some(path) = rows
+                .get(index)
+                .and_then(|row| row.path.as_ref())
+                .filter(|path| !path.is_empty())
+            {
+                let is_file = matches!(tab, MainTab::Files | MainTab::Pending | MainTab::History);
+                let target = SelectedTarget::from_row(format!("row:{index}"), path.clone(), is_file);
+                if !targets.iter().any(|existing| existing.path == target.path) {
+                    targets.push(target);
+                }
+            }
+        }
+        if targets.is_empty() {
+            if let Some(index) = self.selected_row[tab.index()] {
+                if let Some(path) = rows
+                    .get(index)
+                    .and_then(|row| row.path.as_ref())
+                    .filter(|path| !path.is_empty())
+                {
+                    let is_file = matches!(tab, MainTab::Files | MainTab::Pending | MainTab::History);
+                    targets.push(SelectedTarget::from_row(
+                        format!("row:{index}"),
+                        path.clone(),
+                        is_file,
+                    ));
+                }
+            }
+        }
+        if targets.is_empty() {
+            let depot = self.left_tab == LeftTab::Depot;
+            for selection in self.effective_tree_selections() {
+                let target = SelectedTarget::from_tree(&selection, depot);
+                if target.path.is_empty() {
+                    continue;
+                }
+                if !targets.iter().any(|existing| existing.path == target.path) {
+                    targets.push(target);
+                }
+            }
+        }
+        if targets.is_empty() && tab == self.active_tab {
+            if let Some(path) = self.target_path().filter(|path| !path.is_empty()) {
+                targets.push(SelectedTarget::from_row("address".to_string(), path, true));
+            }
+        }
+        targets
+    }
+
     /// Paths represented by the current multi-selection, falling back to the
     /// single lead row and then to the legacy selection path.
     fn selection_paths(&self, tab: MainTab) -> Vec<String> {
-        let rows = self.visible_rows(tab);
+        self.selected_targets(tab)
+            .into_iter()
+            .map(|target| target.path)
+            .collect()
+    }
+
+    /// File specs for an operation that works on files. A selected folder is
+    /// expanded from loaded rows; when no child has been loaded the recursive
+    /// folder spec is passed instead, so the command still addresses the
+    /// selection rather than inventing a file.
+    fn selected_file_paths(&self, tab: MainTab) -> Vec<String> {
         let mut paths = Vec::new();
-        for index in self.selected_rows[tab.index()].iter().copied() {
-            if let Some(path) = rows.get(index).and_then(|row| row.path.as_ref()) {
-                if !path.is_empty() && !paths.contains(path) {
-                    paths.push(path.clone());
+        for target in self.selected_targets(tab) {
+            if target.is_file {
+                let depot = if target.depot_path.is_empty() {
+                    self.depot_path_for_local(&target.path).unwrap_or_default()
+                } else {
+                    target.depot_path.clone()
+                };
+                let path = if !depot.is_empty() {
+                    depot
+                } else if target.path.starts_with("//") {
+                    target.path.clone()
+                } else {
+                    target.workspace_path.clone()
+                };
+                if !path.is_empty() && !paths.contains(&path) {
+                    paths.push(path);
                 }
+                continue;
             }
-        }
-        if paths.is_empty() {
-            if let Some(index) = self.selected_row[tab.index()] {
-                if let Some(path) = rows.get(index).and_then(|row| row.path.as_ref()) {
-                    if !path.is_empty() {
-                        paths.push(path.clone());
+            let folder = if target.depot_path.is_empty() {
+                self.depot_path_for_local(&target.path).unwrap_or_default()
+            } else {
+                target.depot_path.trim_end_matches('/').to_string()
+            };
+            if !folder.is_empty() {
+                let prefix = format!("{folder}/");
+                let mut children: Vec<String> = self
+                    .files
+                    .iter()
+                    .chain(self.pending.iter())
+                    .map(|file| file.depot.as_str())
+                    .filter(|depot| depot.starts_with(&prefix))
+                    .map(str::to_string)
+                    .collect();
+                children.sort();
+                children.dedup();
+                if children.is_empty() {
+                    let recursive = format!("{prefix}...");
+                    if !paths.contains(&recursive) {
+                        paths.push(recursive);
+                    }
+                } else {
+                    for child in children {
+                        if !paths.contains(&child) {
+                            paths.push(child);
+                        }
                     }
                 }
-            }
-        }
-        if paths.is_empty() && tab == self.active_tab {
-            if let Some(path) = self.target_path() {
-                if !path.is_empty() {
-                    paths.push(path);
+            } else if !target.workspace_path.is_empty() {
+                let workspace = target.workspace_path.trim_end_matches('/').to_string();
+                let prefix = format!("{workspace}/");
+                let mut children: Vec<String> = self
+                    .files
+                    .iter()
+                    .map(|file| file.depot.as_str())
+                    .filter(|depot| {
+                        self.local_path_for_depot(depot)
+                            .is_some_and(|local| local.starts_with(&prefix))
+                    })
+                    .map(str::to_string)
+                    .collect();
+                children.sort();
+                children.dedup();
+                if children.is_empty() {
+                    if !paths.contains(&workspace) {
+                        paths.push(workspace);
+                    }
+                } else {
+                    for child in children {
+                        if !paths.contains(&child) {
+                            paths.push(child);
+                        }
+                    }
                 }
             }
         }
@@ -36039,6 +36519,9 @@ impl App {
                 return Ok(self.file_target_for_raw(&path));
             }
             return Err("Select an open file, not a changelist.".to_string());
+        }
+        if let Some(reason) = self.single_target_reason("Rename/move, filetype and properties") {
+            return Err(reason);
         }
         if let Some(selection) = &self.selected_tree {
             if selection.is_file {
@@ -37415,6 +37898,10 @@ impl App {
     }
 
     fn open_diff_for_selection(&mut self, left: DiffSide, right: DiffSide) {
+        if let Some(reason) = self.single_target_reason("Diff") {
+            self.status = reason;
+            return;
+        }
         let Some(target) = self.diff_target() else {
             self.status = "Select a file to diff".to_string();
             return;
@@ -40581,7 +41068,7 @@ impl App {
         } else {
             MenuObjectType::TreeFolder
         };
-        self.selected_tree = Some(tree_selection(node));
+        self.set_tree_single(node);
         self.selected_row[MainTab::Files.index()] = None;
         let action = self.doubleclick_actions[object.index()];
         match action {
@@ -41313,7 +41800,11 @@ impl App {
                         );
                     }
                 } else {
-                    let paths = self.selection_paths(self.active_tab);
+                    // A selected file, several files, or a folder all produce
+                    // one authoritative list of file specs. Folders expand
+                    // from loaded rows; a local path is checked against the
+                    // workspace root, depot paths are already scoped there.
+                    let paths = self.selected_file_paths(self.active_tab);
                     let root = self
                         .client_root
                         .clone()
@@ -41321,6 +41812,7 @@ impl App {
                         .unwrap_or_default();
                     let outside = paths.iter().find(|path| {
                         path.starts_with('/')
+                            && !path.starts_with("//")
                             && !root.is_empty()
                             && !path.starts_with(root.trim_end_matches('/'))
                     });
@@ -41330,7 +41822,27 @@ impl App {
                                 "{path} is outside the current workspace root {root}."
                             );
                         }
-                        None => self.start_selected_paths(Job::Sync, "user-sync", &["-f"]),
+                        None if paths.is_empty() => {
+                            self.status = "No file or folder selected for Get Latest.".to_string();
+                        }
+                        None => {
+                            let mut args = vec!["-f".to_string()];
+                            args.extend(paths);
+                            if self.busy.is_some() {
+                                self.enqueue_command(QueuedCommand {
+                                    job: Job::Sync,
+                                    func: "user-sync".to_string(),
+                                    args,
+                                    input_spec: None,
+                                    client: None,
+                                    cwd: None,
+                                    batch: None,
+                                });
+                            } else {
+                                self.start(Job::Sync, "user-sync", args);
+                            }
+                            self.status = "Getting latest for the selected item(s)".to_string();
+                        }
                     }
                 }
             }
@@ -41385,7 +41897,9 @@ impl App {
                 }
             }
             Action::ShowIn(tab) => {
-                if let Some(selection) = self.selected_tree.clone() {
+                if let Some(reason) = self.single_target_reason("Show In") {
+                    self.status = reason;
+                } else if let Some(selection) = self.selected_tree.clone() {
                     let target = if tab == LeftTab::Depot {
                         selection.depot_path
                     } else {
@@ -41397,7 +41911,9 @@ impl App {
                 }
             }
             Action::ShowInBrowser => {
-                if let Some(selection) = self.selected_tree.clone() {
+                if let Some(reason) = self.single_target_reason("Show In Browser") {
+                    self.status = reason;
+                } else if let Some(selection) = self.selected_tree.clone() {
                     self.open_file_browser(&selection.workspace_path);
                 } else {
                     self.status = "Select a local file or folder first".to_string();
@@ -41498,6 +42014,10 @@ impl App {
                 }
             }
             Action::DeleteLocalFile | Action::CtxDeleteLocal => {
+                if let Some(reason) = self.single_target_reason("Delete Local File") {
+                    self.status = reason;
+                    return;
+                }
                 let path = self
                     .selected_tree
                     .as_ref()
@@ -42779,6 +43299,9 @@ impl App {
         if self.active_tab != MainTab::Streams {
             return None;
         }
+        if self.selected_rows[MainTab::Streams.index()].len() > 1 {
+            return None;
+        }
         let row = self.selected_row[MainTab::Streams.index()]?;
         let rows = self.visible_rows(MainTab::Streams);
         let selected = rows.get(row)?;
@@ -42801,6 +43324,9 @@ impl App {
             MainTab::Repos => SpecType::Repo,
             _ => return None,
         };
+        if self.selected_rows[self.active_tab.index()].len() > 1 {
+            return None;
+        }
         let row = self.selected_row[self.active_tab.index()]?;
         let rows = if spec == SpecType::Stream {
             self.visible_rows(MainTab::Streams)
@@ -43018,6 +43544,9 @@ impl App {
     /// action removes an untracked workspace file, so a tracked selection is
     /// refused and an empty selection explains what is missing.
     fn delete_local_reason(&self) -> Option<String> {
+        if let Some(reason) = self.single_target_reason("Delete Local File") {
+            return Some(reason);
+        }
         let has_local_file = self.selected_tree.as_ref().is_some_and(|selection| {
             selection.is_file && !selection.workspace_path.is_empty()
         });
@@ -43061,6 +43590,9 @@ impl App {
     /// Why Mark for Add is unavailable for the current selection. A file that
     /// exists in the depot is tracked and must be checked out, never added.
     fn mark_add_reason(&self) -> Option<String> {
+        if let Some(reason) = self.single_target_reason("Mark for Add") {
+            return Some(reason);
+        }
         let is_file = self.selected_tree_is_file()
             || (self.active_tab == MainTab::Files
                 && self.selected_row[MainTab::Files.index()].is_some());
@@ -44139,14 +44671,16 @@ impl App {
                 (rect.bottom() - footer_height).max(rect.top() + row_height),
             ),
         );
-        let mut clicked = None;
+        let mut clicked: Option<(TreeNode, usize, bool, bool)> = None;
         let mut toggled = None;
         let mut secondary = None;
         let mut double_clicked_node = None;
-        let selected_id = self
-            .selected_tree
-            .as_ref()
-            .map(|selection| selection.id.clone());
+        let mut click_rows: Vec<(usize, TreeNode)> = Vec::new();
+        let selected_ids: BTreeSet<String> = self
+            .effective_tree_selections()
+            .iter()
+            .map(|selection| selection.id.clone())
+            .collect();
         {
             let Some(cache) = self.tree_cache.as_ref() else {
                 return;
@@ -44171,7 +44705,7 @@ impl App {
                                     Sense::click(),
                                 );
                                 let response = response.interact(Sense::click());
-                                let selected = selected_id.as_deref() == Some(node.id.as_str());
+                                let selected = selected_ids.contains(&node.id);
                                 let mut tree_label = node.name.clone();
                                 if !node.suffix.is_empty() {
                                     tree_label.push_str(" · ");
@@ -44313,7 +44847,13 @@ impl App {
                                     if triangle_clicked {
                                         toggled = Some(node.id.clone());
                                     } else {
-                                        clicked = Some((*node).clone());
+                                        let (shift, ctrl) = ui.input(|input| {
+                                            (
+                                                input.modifiers.shift,
+                                                input.modifiers.ctrl || input.modifiers.command,
+                                            )
+                                        });
+                                        clicked = Some(((*node).clone(), index, shift, ctrl));
                                     }
                                 }
                                 if response.double_clicked() {
@@ -44324,6 +44864,10 @@ impl App {
                                 }
                             }
                         });
+                    click_rows = rows
+                        .iter()
+                        .map(|(depth, node)| (*depth, (*node).clone()))
+                        .collect();
                 },
             );
         }
@@ -44338,7 +44882,7 @@ impl App {
         }
         if let Some((node, row_rect)) = secondary {
             let pointer = ui.input(|input| input.pointer.interact_pos()).unwrap_or(row_rect.center());
-            self.selected_tree = Some(tree_selection(&node));
+            self.set_tree_lead(&node);
             self.selected_row[MainTab::Files.index()] = None;
             self.context = Some(CtxMenu {
                 pos: pointer,
@@ -44372,9 +44916,8 @@ impl App {
                 submenu: Vec::new(),
             });
         }
-        if let Some(node) = clicked {
-            self.selected_tree = Some(tree_selection(&node));
-            self.selected_row[MainTab::Files.index()] = None;
+        if let Some((node, index, shift, ctrl)) = clicked {
+            self.apply_tree_click(&click_rows, index, shift, ctrl);
             self.address = if self.left_tab == LeftTab::Depot {
                 node.depot_path.clone()
             } else {
@@ -44463,6 +45006,10 @@ impl App {
     }
 
     fn open_selection(&mut self) {
+        if let Some(reason) = self.single_target_reason("Open") {
+            self.status = reason;
+            return;
+        }
         let tree_file = self
             .selected_tree
             .as_ref()
@@ -51493,21 +52040,102 @@ impl App {
     }
 
     fn history_current_entry(&self) -> Option<&HistoryCacheEntry> {
-        self.history
-            .key
-            .as_ref()
-            .and_then(|key| self.history.cache.get(key))
+        self.history.blocks.first().and_then(|block| {
+            self.history.cache.get(&block.key)
+        }).or_else(|| {
+            self.history
+                .key
+                .as_ref()
+                .and_then(|key| self.history.cache.get(key))
+        })
     }
 
     fn history_rows(&self) -> Vec<TableRow> {
-        if self.history_is_file() {
-            self.history_file_rows()
-        } else {
-            self.history_folder_rows()
+        if self.history.blocks.len() <= 1 {
+            return if self.history_is_file() {
+                self.history_file_rows()
+            } else {
+                self.history_folder_rows()
+            };
         }
+        let blocks = self.history.blocks.clone();
+        let mut rows = Vec::new();
+        let columns = history_file_columns().len();
+        for (index, block) in blocks.iter().enumerate() {
+            if index > 0 {
+                rows.push(
+                    TableRow::new(
+                        vec![cell("────────────────────────────────────────")],
+                        None,
+                    )
+                    .span_all(),
+                );
+            }
+            let entry = self.history.cache.get(&block.key);
+            let summary = match entry {
+                Some(found) if found.error.is_none() => {
+                    format!("{} · {} revision(s)", block.depot, found.file_nodes.len())
+                }
+                Some(_) => format!("{} · history unavailable", block.depot),
+                None if self.history.loading => {
+                    format!("{} · loading history…", block.depot)
+                }
+                None => format!("{} · no history loaded", block.depot),
+            };
+            rows.push(
+                TableRow::new(vec![cell(summary)], Some("folder"))
+                    .span_all()
+                    .with_path(block.depot.clone()),
+            );
+            match (block.mode, entry) {
+                (HistoryMode::File, Some(found)) => {
+                    rows.extend(self.history_file_rows_for(&block.depot, found));
+                }
+                (HistoryMode::File, None) => {
+                    rows.extend(self.history_notice_rows(
+                        "Loading this file's history…".to_string(),
+                    ));
+                }
+                (HistoryMode::Folder, Some(found)) => {
+                    let _ = columns;
+                    rows.extend(self.history_folder_rows_for(found));
+                }
+                (HistoryMode::Folder, None) => {
+                    rows.extend(self.history_notice_rows(
+                        "Loading folder history…".to_string(),
+                    ));
+                }
+            }
+        }
+        rows
     }
 
     fn history_counts(&self) -> (usize, usize) {
+        if self.history.blocks.len() > 1 {
+            let mut visible = 0;
+            let mut total = 0;
+            for block in &self.history.blocks {
+                let Some(entry) = self.history.cache.get(&block.key) else {
+                    continue;
+                };
+                if block.mode == HistoryMode::File {
+                    visible += entry
+                        .file_nodes
+                        .iter()
+                        .filter(|node| self.history.filters.matches_node(node))
+                        .count();
+                    total += entry.file_nodes.len();
+                } else {
+                    visible += entry
+                        .changes
+                        .iter()
+                        .filter(|change| self.history.filters.matches_change(change))
+                        .count();
+                    total += entry.changes.len();
+                }
+            }
+            return (visible, total);
+        }
         let Some(entry) = self.history_current_entry() else {
             return (0, 0);
         };
@@ -51596,6 +52224,13 @@ impl App {
                 "Select a file in the depot tree or Files view to load its history.".to_string(),
             );
         };
+        self.history_file_rows_for(&depot, entry)
+    }
+
+    /// Revision rows for one server-backed history block. The caller owns the
+    /// section heading and separators, so a selected folder can show one such
+    /// block per loaded file.
+    fn history_file_rows_for(&self, depot: &str, entry: &HistoryCacheEntry) -> Vec<TableRow> {
         if let Some(error) = &entry.error {
             return self.history_notice_rows(format!("History unavailable: {error}"));
         }
@@ -51607,6 +52242,7 @@ impl App {
                     .unwrap_or_else(|| "No revisions were reported for this file.".to_string()),
             );
         }
+        let _ = depot;
         let columns = history_file_columns();
         let mut nodes: Vec<RevisionNode> = entry
             .file_nodes
@@ -51689,6 +52325,10 @@ impl App {
                 "Select a depot folder to load its history.".to_string(),
             );
         };
+        self.history_folder_rows_for(entry)
+    }
+
+    fn history_folder_rows_for(&self, entry: &HistoryCacheEntry) -> Vec<TableRow> {
         if let Some(error) = &entry.error {
             return self.history_notice_rows(format!("History unavailable: {error}"));
         }
@@ -55701,7 +56341,16 @@ impl App {
             return;
         }
         if force {
+            let mut keys: Vec<String> = self
+                .history
+                .blocks
+                .iter()
+                .map(|block| block.key.clone())
+                .collect();
             if let Some(key) = self.history.key.clone() {
+                keys.push(key);
+            }
+            for key in keys {
                 self.history.cache.remove(&key);
             }
             self.history.loading = true;
@@ -55724,48 +56373,56 @@ impl App {
         if self.active_tab != MainTab::History {
             return;
         }
-        let request = match self.history_request() {
-            Ok(request) => request,
-            Err(reason) => {
-                self.history.key = None;
-                self.history.loading = false;
-                self.history.error = Some(reason);
-                self.history.note = None;
-                self.history.fetch_key = None;
-                self.history.refresh_pending = false;
-                self.history.selected_revision = None;
-                self.history.selected_change = None;
-                return;
-            }
-        };
-        let (mode, path, limit) = request;
-        let key = history_cache_key(mode, &path, limit);
-        if self.history.key.as_deref() != Some(key.as_str()) {
-            self.history.key = Some(key.clone());
+        let blocks = self.history_blocks();
+        if blocks.is_empty() {
+            let reason = self.history_request().err().unwrap_or_else(|| {
+                "Select a file or folder in a tree or the Files view first.".to_string()
+            });
+            self.history.key = None;
+            self.history.blocks.clear();
+            self.history.loading = false;
+            self.history.error = Some(reason);
+            self.history.note = None;
+            self.history.fetch_key = None;
+            self.history.refresh_pending = false;
+            self.history.selected_revision = None;
+            self.history.selected_change = None;
+            return;
+        }
+        if self.history.blocks != blocks {
+            self.history.blocks = blocks.clone();
+            self.history.key = blocks.first().map(|block| block.key.clone());
             self.history.loading = true;
             self.history.error = None;
             self.history.note = None;
+            self.history.fetch_key = None;
             self.history.selected_revision = None;
             self.history.selected_change = None;
         }
-        if let Some(entry) = self.history.cache.get(&key) {
+        let missing = blocks
+            .iter()
+            .find(|block| !self.history.cache.contains_key(&block.key))
+            .cloned();
+        let Some(missing) = missing else {
             self.history.loading = false;
-            self.history.error = entry.error.clone();
-            self.history.note = entry.note.clone();
+            self.history.error = blocks
+                .iter()
+                .filter_map(|block| self.history.cache.get(&block.key))
+                .find_map(|entry| entry.error.clone());
+            self.history.note = blocks
+                .iter()
+                .filter_map(|block| self.history.cache.get(&block.key))
+                .find_map(|entry| entry.note.clone());
+            self.history.refresh_pending = false;
             return;
-        }
-        if self.history.loading
-            && self.busy.is_none()
-            && self.history.fetch_key.as_deref() != Some(key.as_str())
-            && self.history.refresh_pending
+        };
+        self.history.loading = true;
+        if self.busy.is_none()
+            && self.history.fetch_key.as_deref() != Some(missing.key.as_str())
         {
             self.history.refresh_pending = false;
-            self.start_history_fetch(mode, path, limit, key);
-        } else if self.history.loading
-            && self.busy.is_none()
-            && self.history.fetch_key.as_deref() != Some(key.as_str())
-        {
-            self.start_history_fetch(mode, path, limit, key);
+            let limit = self.history.limit.clamp(1, HISTORY_MAX_LIMIT);
+            self.start_history_fetch(missing.mode, missing.depot, limit, missing.key);
         }
     }
 
@@ -56043,6 +56700,12 @@ impl App {
                     .to_string(),
             );
         }
+        if self.history.blocks.len() > 1 {
+            return Some(
+                "Select one file history block before using a revision action; the viewer is showing several files."
+                    .to_string(),
+            );
+        }
         if !self.connected {
             return Some("Open a connection before using revision actions.".to_string());
         }
@@ -56097,6 +56760,12 @@ impl App {
         }
         if !self.history_is_file() {
             return Some("Preview is available for file history, not folder history.".to_string());
+        }
+        if self.history.blocks.len() > 1 {
+            return Some(
+                "Select one file history block before previewing; the viewer is showing several files."
+                    .to_string(),
+            );
         }
         if !self.connected {
             return Some("Open a connection before previewing a depot revision.".to_string());
@@ -63241,7 +63910,7 @@ impl App {
             for id in ids {
                 self.expanded.insert(id);
             }
-            self.selected_tree = Some(tree_selection(&node));
+            self.set_tree_single(&node);
             self.selected_row[MainTab::Files.index()] = None;
             self.address = if depot {
                 node.depot_path.clone()
@@ -75852,7 +76521,7 @@ impl App {
 
     fn tool_context_from_current(&self) -> ToolContext {
         let mut context = ToolContext::default();
-        if let Some(selection) = &self.selected_tree {
+        for selection in self.effective_tree_selections() {
             if selection.is_file {
                 let raw = if !selection.depot_path.trim().is_empty() {
                     selection.depot_path.clone()
@@ -98126,5 +98795,340 @@ mod initial_tab_tests {
         });
         assert!(!app.capture_ready());
         drop(guard);
+    }
+}
+
+#[cfg(test)]
+mod multi_selection_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    fn node(id: &str, depot: &str, local: &str, is_file: bool) -> TreeNode {
+        TreeNode {
+            id: id.to_string(),
+            name: basename(depot).to_string(),
+            suffix: String::new(),
+            icon: if is_file { "file_text" } else { "folder" },
+            workspace_path: local.to_string(),
+            depot_path: depot.to_string(),
+            is_file,
+            status: None,
+            stale: false,
+            meta: TreeMeta {
+                tracked: is_file,
+                ..TreeMeta::default()
+            },
+            children: Vec::new(),
+        }
+    }
+
+    fn tree_rows(nodes: &[TreeNode]) -> Vec<(usize, TreeNode)> {
+        nodes.iter().cloned().enumerate().collect()
+    }
+
+    fn file_entry(depot: &str) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            rev: 2,
+            change: 7,
+            action: "edit".to_string(),
+            kind: "text".to_string(),
+            locked: false,
+        }
+    }
+
+    fn revision(depot: &str, rev: u32) -> RevisionNode {
+        RevisionNode {
+            rev,
+            change: 10 + rev,
+            date: "2026/12/12".to_string(),
+            user: "alice".to_string(),
+            action: "edit".to_string(),
+            filetype: "text".to_string(),
+            depot: depot.to_string(),
+            ..RevisionNode::default()
+        }
+    }
+
+    #[test]
+    fn tree_clicks_replace_toggle_and_extend_the_selection_list() {
+        let (_settings, mut app) = {
+            let settings = SettingsTestGuard::new("multi-tree-clicks");
+            (settings, App::new(egui::Context::default(), None))
+        };
+        let rows = tree_rows(&[
+            node("depot:a", "//depot/a.txt", "/ws/a.txt", true),
+            node("depot:b", "//depot/b.txt", "/ws/b.txt", true),
+            node("depot:c", "//depot/c.txt", "/ws/c.txt", true),
+            node("depot:d", "//depot/d.txt", "/ws/d.txt", true),
+        ]);
+        app.apply_tree_click(&rows, 0, false, false);
+        assert_eq!(app.effective_tree_selections().len(), 1);
+        app.apply_tree_click(&rows, 2, false, true);
+        assert_eq!(app.effective_tree_selections().len(), 2);
+        assert_eq!(app.selected_tree.as_ref().unwrap().id, "depot:c");
+        app.apply_tree_click(&rows, 3, true, false);
+        assert_eq!(app.effective_tree_selections().len(), 4);
+        app.apply_tree_click(&rows, 1, false, false);
+        app.apply_tree_click(&rows, 3, false, true);
+        app.apply_tree_click(&rows, 2, true, true);
+        let selections = app.effective_tree_selections();
+        let ids: Vec<&str> = selections
+            .iter()
+            .map(|selection| selection.id.as_str())
+            .collect();
+        assert_eq!(ids, ["depot:b", "depot:d", "depot:c"]);
+    }
+
+    #[test]
+    fn tree_selection_falls_back_to_the_lead_and_follows_the_visible_tree() {
+        let (mut app, _settings) = test_app("multi-tree-paths");
+        let selection = node("depot:a", "//depot/src/a.txt", "/ws/src/a.txt", true);
+        app.set_tree_single(&selection);
+        app.left_tab = LeftTab::Depot;
+        assert_eq!(
+            app.selected_targets(MainTab::Files)[0].path,
+            "//depot/src/a.txt"
+        );
+        app.left_tab = LeftTab::Workspace;
+        assert_eq!(app.selected_targets(MainTab::Files)[0].path, "/ws/src/a.txt");
+
+        // A direct single lead still works when no list was recorded.
+        app.tree_selections.clear();
+        app.selected_tree = Some(tree_selection(&selection));
+        assert_eq!(app.effective_tree_selections().len(), 1);
+    }
+
+    #[test]
+    fn history_blocks_split_selected_files_and_a_folder() {
+        let (mut app, _settings) = test_app("multi-history-blocks");
+        app.left_tab = LeftTab::Depot;
+        let a = node("depot:a", "//depot/src/a.txt", "/ws/src/a.txt", true);
+        let b = node("depot:b", "//depot/src/b.txt", "/ws/src/b.txt", true);
+        app.set_tree_single(&a);
+        app.tree_selections.push(tree_selection(&b));
+        app.selected_tree = Some(tree_selection(&b));
+
+        let blocks = app.history_blocks();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].depot, "//depot/src/a.txt");
+        assert_eq!(blocks[1].depot, "//depot/src/b.txt");
+        assert!(blocks.iter().all(|block| block.mode == HistoryMode::File));
+
+        app.tree_selections.clear();
+        let folder = node("depot:src", "//depot/src", "/ws/src", false);
+        app.set_tree_single(&folder);
+        app.files = vec![file_entry("//depot/src/a.txt"), file_entry("//depot/src/b.txt")];
+        assert_eq!(app.history_blocks().len(), 2);
+        app.files.clear();
+        assert_eq!(app.history_blocks().len(), 1);
+        assert_eq!(app.history_blocks()[0].mode, HistoryMode::Folder);
+    }
+
+    #[test]
+    fn history_rows_show_separated_blocks_with_each_files_revisions() {
+        let (mut app, _settings) = test_app("multi-history-rows");
+        let limit = app.history.limit;
+        let a = "//depot/src/a.txt".to_string();
+        let b = "//depot/src/b.txt".to_string();
+        let key_a = history_cache_key(HistoryMode::File, &a, limit);
+        let key_b = history_cache_key(HistoryMode::File, &b, limit);
+        app.history.blocks = vec![
+            HistoryBlock {
+                depot: a.clone(),
+                key: key_a.clone(),
+                mode: HistoryMode::File,
+            },
+            HistoryBlock {
+                depot: b.clone(),
+                key: key_b.clone(),
+                mode: HistoryMode::File,
+            },
+        ];
+        app.history.cache.insert(
+            key_a.clone(),
+            HistoryCacheEntry {
+                file_nodes: vec![revision(&a, 2)],
+                loaded: true,
+                ..HistoryCacheEntry::default()
+            },
+        );
+        app.history.cache.insert(
+            key_b.clone(),
+            HistoryCacheEntry {
+                file_nodes: vec![revision(&b, 3)],
+                loaded: true,
+                ..HistoryCacheEntry::default()
+            },
+        );
+        let rows = app.history_rows();
+        let separators = rows
+            .iter()
+            .filter(|row| row.span_all && row.cells.first().is_some_and(|cell| cell.text.contains('─')))
+            .count();
+        assert_eq!(separators, 1);
+        assert!(rows.iter().any(|row| row.cells.first().is_some_and(|cell| cell.text.contains(&a))));
+        assert!(rows.iter().any(|row| row.cells.first().is_some_and(|cell| cell.text.contains(&b))));
+        assert!(rows.iter().any(|row| row.revision == Some(2)));
+        assert!(rows.iter().any(|row| row.revision == Some(3)));
+        assert_eq!(app.history_counts(), (2, 2));
+    }
+
+    #[test]
+    fn revision_actions_explain_a_multi_file_history_selection() {
+        let (mut app, _settings) = test_app("multi-history-reason");
+        app.active_tab = MainTab::History;
+        app.history.blocks = vec![
+            HistoryBlock {
+                depot: "//depot/a.txt".to_string(),
+                key: "one".to_string(),
+                mode: HistoryMode::File,
+            },
+            HistoryBlock {
+                depot: "//depot/b.txt".to_string(),
+                key: "two".to_string(),
+                mode: HistoryMode::File,
+            },
+        ];
+        let reason = app.history_file_context_reason().unwrap();
+        assert!(reason.contains("several files"));
+    }
+
+    #[test]
+    fn get_latest_uses_every_selected_file_and_folder_contents() {
+        let (mut app, _settings) = test_app("multi-get-latest");
+        app.active_tab = MainTab::Files;
+        app.busy = Some(Job::Files);
+        app.files = vec![
+            file_entry("//depot/src/a.txt"),
+            file_entry("//depot/src/b.txt"),
+            file_entry("//depot/other/c.txt"),
+        ];
+        let folder = node("depot:src", "//depot/src", "/ws/src", false);
+        app.set_tree_single(&folder);
+        app.handle_action(Action::GetLatest);
+        let command = app.queued.pop_back().unwrap();
+        assert_eq!(command.func, "user-sync");
+        assert_eq!(command.args[0], "-f");
+        assert!(command.args.contains(&"//depot/src/a.txt".to_string()));
+        assert!(command.args.contains(&"//depot/src/b.txt".to_string()));
+        assert!(!command.args.contains(&"//depot/other/c.txt".to_string()));
+
+        let a = node("depot:a", "//depot/src/a.txt", "/ws/src/a.txt", true);
+        let b = node("depot:b", "//depot/src/b.txt", "/ws/src/b.txt", true);
+        app.tree_selections = vec![tree_selection(&a), tree_selection(&b)];
+        app.selected_tree = Some(tree_selection(&b));
+        app.handle_action(Action::GetLatest);
+        let command = app.queued.pop_back().unwrap();
+        assert_eq!(command.args, vec![
+            "-f".to_string(),
+            "//depot/src/a.txt".to_string(),
+            "//depot/src/b.txt".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn checkout_revert_and_shelve_carry_the_full_tree_selection() {
+        let (mut app, _settings) = test_app("multi-batched-actions");
+        app.active_tab = MainTab::Files;
+        app.busy = Some(Job::Files);
+        let a = node("depot:a", "//depot/a.txt", "/ws/a.txt", true);
+        let b = node("depot:b", "//depot/b.txt", "/ws/b.txt", true);
+        app.tree_selections = vec![tree_selection(&a), tree_selection(&b)];
+        app.selected_tree = Some(tree_selection(&b));
+
+        app.handle_action(Action::Checkout);
+        assert_eq!(app.queued.pop_back().unwrap().args, vec![
+            "//depot/a.txt".to_string(),
+            "//depot/b.txt".to_string(),
+        ]);
+        app.handle_action(Action::Revert);
+        assert_eq!(app.queued.pop_back().unwrap().args, vec![
+            "//depot/a.txt".to_string(),
+            "//depot/b.txt".to_string(),
+        ]);
+        assert_eq!(app.selection_paths(MainTab::Files), vec![
+            "//depot/a.txt".to_string(),
+            "//depot/b.txt".to_string(),
+        ]);
+        assert!(app.tool_context_from_current().depot_files.contains(&"//depot/a.txt".to_string()));
+        assert!(app.tool_context_from_current().depot_files.contains(&"//depot/b.txt".to_string()));
+    }
+
+    #[test]
+    fn single_target_actions_name_the_multi_selection_refusal() {
+        let (mut app, _settings) = test_app("multi-single-target-reasons");
+        app.active_tab = MainTab::Files;
+        let a = node("depot:a", "//depot/a.txt", "/ws/a.txt", true);
+        let b = node("depot:b", "//depot/b.txt", "/ws/b.txt", true);
+        app.tree_selections = vec![tree_selection(&a), tree_selection(&b)];
+        app.selected_tree = Some(tree_selection(&b));
+        app.handle_action(Action::OpenSelection);
+        assert!(app.status.contains("one item at a time"));
+        assert!(app.selected_file_target().is_err());
+        assert!(app.single_target_reason("Diff").is_some());
+    }
+}
+
+#[cfg(test)]
+mod multi_selection_additional_tests {
+    use super::*;
+
+    fn app(tag: &str) -> (App, SettingsTestGuard) {
+        let guard = SettingsTestGuard::new(tag);
+        (App::new(egui::Context::default(), None), guard)
+    }
+
+    fn selection(id: &str, depot: &str, local: &str, is_file: bool) -> TreeSelection {
+        TreeSelection {
+            id: id.to_string(),
+            name: basename(depot).to_string(),
+            workspace_path: local.to_string(),
+            depot_path: depot.to_string(),
+            is_file,
+            tracked: true,
+            pending_action: String::new(),
+        }
+    }
+
+    #[test]
+    fn workspace_tree_selection_supports_the_same_multi_file_actions() {
+        let (mut app, _guard) = app("multi-workspace-tree");
+        app.left_tab = LeftTab::Workspace;
+        app.active_tab = MainTab::Files;
+        app.busy = Some(Job::Files);
+        app.tree_selections = vec![
+            selection("ws:a", "//depot/src/a.txt", "/ws/src/a.txt", true),
+            selection("ws:b", "//depot/src/b.txt", "/ws/src/b.txt", true),
+        ];
+        app.selected_tree = app.tree_selections.last().cloned();
+
+        let paths = app.selection_paths(MainTab::Files);
+        assert_eq!(paths, vec!["/ws/src/a.txt", "/ws/src/b.txt"]);
+        app.handle_action(Action::GetLatest);
+        let command = app.queued.pop_back().unwrap();
+        assert_eq!(command.args[0], "-f");
+        assert_eq!(command.args.len(), 3);
+        assert!(app.history_blocks().iter().all(|block| block.mode == HistoryMode::File));
+    }
+
+    #[test]
+    fn table_multi_selection_refuses_actions_that_need_one_row() {
+        let (mut app, _guard) = app("multi-table-single-row");
+        app.active_tab = MainTab::Workspaces;
+        app.selected_rows[MainTab::Workspaces.index()] = [0, 1].into_iter().collect();
+        app.selected_row[MainTab::Workspaces.index()] = Some(1);
+        assert!(app.selected_workspace_name().is_none());
+        assert!(app.single_target_reason("Switch Workspace").is_some());
+
+        app.active_tab = MainTab::Streams;
+        app.selected_rows[MainTab::Streams.index()] = [0, 1].into_iter().collect();
+        app.selected_row[MainTab::Streams.index()] = Some(1);
+        assert!(app.selected_stream_name().is_none());
     }
 }

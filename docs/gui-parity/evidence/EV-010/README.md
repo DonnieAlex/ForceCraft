@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-12): 1560 numbered records, contiguous 1-1560, and every
+Index status (2026-12-12): 1572 numbered records, contiguous 1-1572, and every
 record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
@@ -13,7 +13,8 @@ record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1497-1502 (#622), 1503-1508 (#623), 1509-1514 (#624), 1515-1520 (#625),
 1521-1526 (#626), 1527-1532 (#627), 1533-1538 (#629), 1539-1542 (#630),
 1543-1548 (#631), 1549-1554 (#632) and 1555-1560 (#633) were added in order.
-Later lanes own 1561 and above.
+The multiple-selection lane owns 1561-1572 and is recorded below; later lanes
+own 1573 and above.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4286,8 +4287,9 @@ its own exit status for an empty reply, so the raw Log severity is unchanged.
 The unsupported `shelved` command spelling stays unknown; `changes -s shelved`
 is named in help and pinned in a client test. The GUI type-map editor's
 by-design refusal texts and its scoped `....ext` hint are pinned in focused GUI
-tests. This lane owns 1549-1560; the earlier ranges are recorded above and
-1561 onward belongs to later lanes. No earlier record was renumbered.
+tests. This lane owns 1549-1560; the earlier ranges are recorded above. The
+multiple-selection lane owns 1561-1572 below, and later lanes own 1573 and
+above. No earlier record was renumbered.
 
 | Artifact | Task | Observation |
 |---|---|---|
@@ -4303,3 +4305,34 @@ tests. This lane owns 1549-1560; the earlier ranges are recorded above and
 | [`1558-boundary-classification.txt`](1558-boundary-classification.txt) | #633 | By-design boundaries kept separate from #627 and #629. |
 | [`1559-guarded-checks.txt`](1559-guarded-checks.txt) | #633 | Full GUI suite, compile, prose, patch and index checks. |
 | [`1560-summary.txt`](1560-summary.txt) | #632/#633 | Delivered items and residual for both boundaries. |
+
+## Multiple selection across GUI actions (2026-12-12)
+
+The navigation trees keep an authoritative selected-node list beside the lead
+item used for focus. A shared target model feeds table and tree selections into
+the same command paths. History shows one separated, server-backed block per
+selected file (or per loaded file under a selected folder), and Get Latest and
+the other file commands consume the whole list. Actions that truly need one
+target show a visible reason instead of quietly using the lead item. This lane
+owns 1561-1572; earlier ranges are unchanged and later lanes own 1573 onward.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1561-selection-model-design.txt`](1561-selection-model-design.txt) | GUI selection | Lead item plus full tree list; one target shape for trees and tables. |
+| [`1562-tree-click-modifiers.txt`](1562-tree-click-modifiers.txt) | GUI selection | Replace, toggle, Shift range and additive Ctrl+Shift range in both trees. |
+| [`1563-tree-selection-actions.txt`](1563-tree-selection-actions.txt) | GUI actions | Depot and workspace tree selections drive the same batched actions. |
+| [`1564-folder-expansion.txt`](1564-folder-expansion.txt) | GUI actions | Folder expands from loaded rows, with a recursive spec when none are loaded. |
+| [`1565-history-blocks-design.txt`](1565-history-blocks-design.txt) | History | Bounded per-file blocks with the existing cache keys and sequential fetch. |
+| [`1566-history-multi-file-blocks.txt`](1566-history-multi-file-blocks.txt) | History | Multi-file and folder selections produce the expected section lists. |
+| [`1567-history-block-rows.txt`](1567-history-block-rows.txt) | History | Separator and heading rows bound each file's revision rows. |
+| [`1568-history-single-target-reasons.txt`](1568-history-single-target-reasons.txt) | History | Revision tools explain a multi-block selection. |
+| [`1569-get-latest-multi.txt`](1569-get-latest-multi.txt) | Get Latest | One batch for several files, one spec per loaded child of a folder. |
+| [`1570-batched-file-actions.txt`](1570-batched-file-actions.txt) | GUI actions | Check Out, Revert, copy and custom-tool context carry the full list. |
+| [`1571-single-target-refusals.txt`](1571-single-target-refusals.txt) | GUI actions | One-target actions show a reason for a multi-selection. |
+| [`1572-checks-summary.txt`](1572-checks-summary.txt) | Checks | GUI suite 507 passed, check clean, screenshot smoke 44 passed, prose and patch checks clean. |
+
+Residual: a folder with no loaded children is shown as one folder-history block
+rather than invented file sections. Revision-row tools remain single-file by
+design and refuse a multi-block selection explicitly. Live frames for the new
+History blocks and Get Latest batches are owned by the acceptance run after
+this change; the records above are focused and build-level evidence.

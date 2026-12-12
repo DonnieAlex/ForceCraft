@@ -1,0 +1,7 @@
+History block model
+
+The History viewer keeps a bounded list of sections. Each section is one
+server-backed file history keyed by mode, depot path and limit. A single file
+keeps the previous single-list layout. Several selected files, or a folder with
+loaded children, produce one section per file; sections are fetched in order
+and cached by the same key as before.

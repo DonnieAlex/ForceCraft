@@ -1,0 +1,8 @@
+Get Latest over the selection
+
+A folder selection produced one user-sync file spec per loaded child. Two
+selected files produced a single command with both file specs in one batch.
+Workspace-root checks apply only to local paths; depot specs keep their
+existing server-side scope.
+
+Result: focused command assembly cases passed.

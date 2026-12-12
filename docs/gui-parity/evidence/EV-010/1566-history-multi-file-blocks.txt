@@ -1,0 +1,8 @@
+Two selected files in History
+
+Two selected tree files produced two file-history sections with distinct depot
+keys. A folder selection with two loaded children produced the same two
+sections; with no loaded children it kept one folder-history section with its
+existing note.
+
+Result: focused block construction case passed.
