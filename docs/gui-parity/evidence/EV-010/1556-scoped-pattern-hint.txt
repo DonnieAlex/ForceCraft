@@ -1,0 +1,14 @@
+# Scoped typemap spelling hint (issue #633)
+
+The form header and the invalid-pattern hint both name the scoped spelling:
+
+    //<depot>/path/....ext
+
+The local preview uses the same rule as the server-side matcher recorded in
+EV-010 1509–1514: a scoped `//proj/dev/....txt` row matches `//proj/dev/a.txt`
+and a nested `//proj/dev/sub/a.txt`, but not `//other/a.txt`. The example text
+for that row is `//proj/dev/file.txt`.
+
+`typemap_pattern_is_plausible` accepts the scoped spelling, so no validation
+rule was loosened or duplicated here. This record pins only the GUI hint and its
+local preview; the server-side type matrix remains with issue #629.

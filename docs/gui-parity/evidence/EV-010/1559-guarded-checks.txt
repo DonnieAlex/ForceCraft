@@ -1,0 +1,12 @@
+# Guarded checks (issue #633)
+
+- `cargo test -p forcecraft-gui -- --test-threads=4`: 484 passed, 0 failed,
+  1 ignored (the separately timed budget measurement).
+- `cargo check -p forcecraft-client -p forcecraft-gui`: clean.
+- `scripts/check-original-prose.sh`: ok.
+- `git diff --check`: clean.
+- `scripts/check-evidence-index.sh`: the 1515-1548 gap belongs to other lanes;
+  no duplicate or orphaned numbered record was introduced here.
+
+No live frame was captured for the typemap editor; the pinned strings come from
+the production constants and validation functions exercised by the tests above.

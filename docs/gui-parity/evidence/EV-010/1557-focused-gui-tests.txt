@@ -1,0 +1,15 @@
+# Focused GUI tests (issue #633)
+
+Four tests were added to `typemap_validation_tests`:
+
+- `refused_storage_reason_texts_cannot_drift`: exact strings for `+D`, `+X`,
+  `+E`, `+S4` and `bogus`.
+- `modifier_help_pins_the_by_design_boundaries`: exact `+D`, `+X` and `+C`
+  sentences in `TYPEMAP_MODIFIER_HELP`.
+- `stored_c_marker_keeps_its_exact_display_only_reason`: `text+C` stays valid,
+  its warning text is exact, and a literal `+C` filetype request keeps the
+  compressed-storage refusal.
+- `scoped_typemap_hint_and_preview_are_pinned`: header and validation hints,
+  plausible scoped pattern, nested match, cross-depot non-match and example.
+
+Focused run: 10 passed, 0 failed (six earlier tests plus the four new ones).
