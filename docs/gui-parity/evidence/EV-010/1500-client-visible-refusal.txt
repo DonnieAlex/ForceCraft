@@ -1,0 +1,11 @@
+Refusal text reaches a client (issue #622)
+
+The live CLI check used a workspace mapped to //depot/... and a path that has
+never been added, synced or written locally. The complete client output was:
+
+  stdout: (empty)
+  stderr: //depot/stress/no-such-file-xyz.txt - cannot open for edit: no depot revision and no workspace file.
+  exit:   1
+
+The client therefore shows the reason to the user; no success or "opened for"
+line is printed for the refused path. The server log recorded no new open.

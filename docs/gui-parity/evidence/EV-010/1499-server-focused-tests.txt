@@ -1,0 +1,15 @@
+Focused server tests for the open-target rule (issue #622)
+
+Command
+  cargo test -p forcecraft --bin forcecraft -- --test-threads=4 <filters>
+
+Tests
+  edit_of_a_path_with_no_revision_and_no_workspace_file_is_refused
+    A missing path produces the exact reason, no open row and no file row.
+  open_target_check_keeps_adds_moves_synced_paths_and_case_variants
+    A tracked path, a pending add, a synced case variant and a local file are
+    accepted; a path with none of those is refused. A protocol edit of the
+    tracked path still reports the normal "opened for" line.
+
+Result
+  running 2 tests; 2 passed, 0 failed.

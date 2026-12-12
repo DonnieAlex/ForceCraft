@@ -5,13 +5,14 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-12): records 1-1496 and 1533-1548 are named below. The
+Index status (2026-12-12): records 1-1514 and 1533-1548 are named below. The
 ranges 1357-1366 (#588), 1367-1376 (#589), 1377-1386 (#594), 1387-1396 (#595),
 1397-1406 (#596), 1407-1416 (#597), 1417-1426 (#598), 1427-1436 (#606),
 1437-1446 (#607), 1447-1456 (#612), 1457-1466 (#608), 1467-1476 (#609),
-1477-1486 (#610), 1487-1496 (#611), 1533-1538 (#629), 1539-1542 (#630) and
-1543-1548 (#631) were added in order.
-Numbers 1497-1532 are owned by other lanes and are not renumbered or filled
+1477-1486 (#610), 1487-1496 (#611), 1497-1502 (#622), 1503-1508 (#623),
+1509-1514 (#624), 1533-1538 (#629), 1539-1542 (#630) and 1543-1548 (#631) were
+added in order.
+Numbers 1515-1532 are owned by other lanes and are not renumbered or filled
 here; the contiguous index check waits for those lanes to merge. Later lanes
 own 1549 and above.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
@@ -4216,3 +4217,32 @@ the large text-print/`noallwrite` limits. This lane owns 1533-1548; numbers
 | [`1546-focused-tests.txt`](1546-focused-tests.txt) | #631 | Three server and one client focused tests. |
 | [`1547-docs-boundary.txt`](1547-docs-boundary.txt) | #631 | Roadmap records both limits and alternatives. |
 | [`1548-summary.txt`](1548-summary.txt) | #631 | Delivered items, checks, residual and numbering. |
+
+## Server-core stress findings (2026-12-12)
+
+Three live server fixes from the large-data run: an edit of a path with no
+depot revision or workspace file is refused before an open is recorded; a
+submitted head keeps its retention token and older revision rows are pruned;
+and a depot-scoped `....ext` typemap row takes effect. This lane owns 1497-1514
+and did not renumber any earlier record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1497-nonexistent-edit-refusal.txt`](1497-nonexistent-edit-refusal.txt) | #622 | Live edit refusal, exact reason, exit status and no state change. |
+| [`1498-open-target-rule.txt`](1498-open-target-rule.txt) | #622 | Target validation rule and the four preserved open sources. |
+| [`1499-server-focused-tests.txt`](1499-server-focused-tests.txt) | #622 | Missing-target refusal and preserved adds, moves and synced paths. |
+| [`1500-client-visible-refusal.txt`](1500-client-visible-refusal.txt) | #622 | The reason reaches the client with no success line. |
+| [`1501-parity-and-boundary.txt`](1501-parity-and-boundary.txt) | #622 | Parity paths keep their opens; remote workspaces stay opaque. |
+| [`1502-summary.txt`](1502-summary.txt) | #622 | Delivered items, checks and residual. |
+| [`1503-retention-token-on-head.txt`](1503-retention-token-on-head.txt) | #623 | `fstat` reports the exact `+S1` token after three submits. |
+| [`1504-pruning-window.txt`](1504-pruning-window.txt) | #623 | Older history rows are gone while `headRev` stays 3. |
+| [`1505-server-retention-tests.txt`](1505-server-retention-tests.txt) | #623 | Five focused tests for token, windows, restart and protection. |
+| [`1506-restart-and-store.txt`](1506-restart-and-store.txt) | #623 | Token and window survive a save/reload; store history is hydrated. |
+| [`1507-blob-and-backup-safety.txt`](1507-blob-and-backup-safety.txt) | #623 | Manifest blobs, head rows, resolves, opens and shelves are protected. |
+| [`1508-summary.txt`](1508-summary.txt) | #623 | Delivered items, checks and residual. |
+| [`1509-scoped-typemap-rule.txt`](1509-scoped-typemap-rule.txt) | #624 | Supported scoped and bare `....ext` spellings. |
+| [`1510-first-match-precedence.txt`](1510-first-match-precedence.txt) | #624 | Exact, scoped and bare rows resolve in first-match order. |
+| [`1511-cross-depot-and-case.txt`](1511-cross-depot-and-case.txt) | #624 | Cross-depot refusal and case-mode boundary. |
+| [`1512-live-add-open.txt`](1512-live-add-open.txt) | #624 | Live add/open shows the applied types and `*exclusive*`. |
+| [`1513-editor-and-docs.txt`](1513-editor-and-docs.txt) | #624 | Editor, preview and roadmap spelling updated. |
+| [`1514-summary.txt`](1514-summary.txt) | #624 | Delivered items, checks, residual and numbering. |

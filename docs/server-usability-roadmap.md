@@ -208,6 +208,11 @@ snapshot as historical.
   including comments, first-match order, line-number validation and a bounded
   audit history (`admin typemaphistory`). The GUI ships a full editor,
   validation, effective-type preview and import/export.
+- An open for edit/delete is refused before any record is written when the
+  path has no depot revision, no pending open or synced record and no
+  workspace file visible to an opted-in local server. Remote clients keep
+  their workspace opaque; their have record stands for the synced copy
+  (EV-010 1497–1502).
 - Remaining gaps: takeover of a live lock (orphaned-lock recovery is delivered
   and audited), replica lock semantics and full type/modifier validation. The
   journal follow path transfers submitted changes only, never opens or locks;
@@ -375,7 +380,9 @@ Targets:
   - valid modifiers (`+l`, `+S`, `+C`, `+w`, `+x`, `+k`, `+ko`, `+m`, `+D`,
     `+E`, …), with a literal `+C`/`+D` request refused before mutation and
     the typemap's `+C` row marker kept only for display (§6.6);
-  - pattern syntax (`//depot/...`, `....ext`, `*`, `%%` rules as supported);
+  - pattern syntax (`//depot/...`, `//<depot>/path/....ext`, `....ext`, `*`, `%%`
+    rules as supported); a scoped extension row applies under its own depot
+    path, while an unscoped `....ext` row applies to every depot;
   - duplicate/conflicting patterns and empty filetype/pattern;
   - unsupported combinations explained inline.
 - **Test a path**: enter a depot path and show the effective type and which
@@ -463,6 +470,11 @@ Verified against the reference server on 2026-12-08 (EV-010 869–878):
   when it reports `sensitive`, and states explicitly that it is using exact
   case when no reply is available (offline or before refresh). The server stays
   authoritative; the preview does not choose a stored variant.
+- A scoped extension row such as `text+l //proj/dev/....txt` matches files
+  under `//proj/dev/...`, including nested directories, and never a file in a
+  different depot. Exact rows still win by their line order, unscoped
+  `....ext` rows keep applying everywhere, and the stored spelling and the
+  `+C` display canonicalisation are unchanged (EV-010 1509–1514).
 - ForceCraft additionally accepts `utf16be`, `utf16le`, `utf32`, `utf32be`
   and `utf32le` rows. The reference rejected those in the fixture, so they are
   not reference-verified and are not treated as text storage for `+C`; only
@@ -480,11 +492,20 @@ can actually provide are accepted.
 | Token | Decision | Testable effect |
 |---|---|---|
 | `+F` | accepted | keeps the token; the body is a full CAS blob at its exact byte size |
-| `+S`, `+S1`–`+S3` | accepted | keeps the token; a successful submit prunes older revision rows while `head_rev` stays monotonic |
+| `+S`, `+S1`–`+S3` | accepted | keeps the exact token on the submitted head and in `fstat`; a successful submit prunes older revision rows to the configured count while `head_rev` stays monotonic |
 | `+C` | refused when written literally in `-t` or `reopen -t`; kept only as the server-assigned compatibility display marker of §6.5 and in the historical `ctext`/`cxtext` aliases | no compression; the body is still a full blob |
 | `+D` | refused in client types and typemap rows | no delta encoding; no new file type carries `+D` |
 | `+X`, `+E` | refused | the server runs no archive trigger |
 | other letters, `+S0`, `+S4` and above | refused | explicit validation reason, no mutation |
+
+A successful submit carries the retention token onto the head even when the
+open type omitted it, then prunes only rows older than the configured window.
+The head revision and any older row named by a pending resolve stay in place;
+pruning waits while another client's open or a shelved file still names the
+path. Pruning removes metadata rows only, never a blob: bodies remain whole CAS
+objects, and blob collection keeps ids listed in checkpoint and backup
+manifests, so a snapshot taken before pruning can still restore its history
+(EV-010 1503–1508).
 
 A literal storage request fails before an open or spec write with
 `+C is refused: compressed storage is not implemented by this content-addressed store`

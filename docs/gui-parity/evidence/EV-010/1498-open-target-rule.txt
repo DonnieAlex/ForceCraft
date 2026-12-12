@@ -1,0 +1,15 @@
+Open-target validation rule (issue #622)
+
+Before an edit/open/delete open is recorded, the server now requires one of:
+
+  - a depot revision for the resolved path (case-aware stored lookup);
+  - an existing open record for that path, which covers pending adds, moves,
+    renames, branches and integrates;
+  - a have record for the client/path, which stands for a synced copy on a
+    remote client;
+  - on a deployment that opted into server-side workspace I/O, a visible local
+    file inside the client root.
+
+Only when all four are absent does the server emit the refusal and release the
+connection without an open. The check runs after the view and permission
+checks, so the existing permission wording keeps its precedence.
