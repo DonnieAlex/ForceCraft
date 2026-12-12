@@ -20,10 +20,12 @@ env:
 # Option A: the GitHub-hosted runner label is only the container supervisor.
 # Every build, test, package and release step executes inside Rocky Linux 9.
 jobs:
-  # The release version comes from Server/Cargo.toml. Client and Gui must
-  # declare the same package version; the release tag is v<version>. Manual
-  # dispatch publishes for the selected ref; use master unless a branch release
-  # is intentional.
+  # Release numbers are rolling: v<series>.<n>, where <series> comes from the
+  # Server/Cargo.toml version and <n> increases only when HEAD differs from the
+  # commit of the latest release tag. A rerun on the same commit keeps its
+  # number; a new commit gets the next number. Client and Gui must still declare
+  # the same product version as the server. Manual dispatch publishes for the
+  # selected ref; use master unless a branch release is intentional.
   gate:
     runs-on: ubuntu-24.04
     container:
@@ -43,23 +45,35 @@ jobs:
       - id: check
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          version=$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Server/Cargo.toml)
-          [[ -n "$version" ]] || {
+          product_version=$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Server/Cargo.toml)
+          [[ -n "$product_version" ]] || {
             echo "Server/Cargo.toml does not declare a package version" >&2
             exit 1
           }
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Server/Cargo.toml version is not a release version: $version" >&2
+          if [[ ! "$product_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Server/Cargo.toml version is not a release version: $product_version" >&2
             exit 1
           fi
           for manifest in Client/Cargo.toml Gui/Cargo.toml; do
             member=$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "$manifest")
-            if [[ "$member" != "$version" ]]; then
-              echo "$manifest version '$member' does not match Server/Cargo.toml '$version'" >&2
+            if [[ "$member" != "$product_version" ]]; then
+              echo "$manifest version '$member' does not match Server/Cargo.toml '$product_version'" >&2
               exit 1
             fi
           done
-          echo "release version: $version"
+          series=${product_version%.*}
+          patch=$(git tag -l "v${series}.*" | awk -F. '$3 ~ /^[0-9]+$/ { print $3 }' | sort -n | tail -1)
+          [[ -n "$patch" ]] || patch=0
+          head_sha=$(git rev-parse HEAD)
+          latest_sha=""
+          if [[ -n "$patch" ]]; then
+            latest_sha=$(git rev-list -n 1 "v${series}.${patch}")
+          fi
+          if [[ "$head_sha" != "$latest_sha" ]]; then
+            patch=$((patch + 1))
+          fi
+          version="${series}.${patch}"
+          echo "release version: $version (product version $product_version, head $head_sha)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   # End-to-end parity smoke test. CI images do not ship the official p4 client,
@@ -262,8 +276,9 @@ jobs:
             forcecraft-*-source.tar.gz
             forcecraft-*-source.tar.gz.sha256
 
-  # Scheduled and manual runs both publish. A rerun on the same version updates
-  # the release and overwrites its assets instead of failing on an existing tag.
+  # Scheduled and manual runs both publish. The gate reuses the current number
+  # when HEAD matches the latest release tag, so a rerun refreshes that release
+  # in place; a different commit publishes the next number in the series.
   #
   # This job runs only after the gate, parity, gui and portable jobs all
   # succeeded. Integrity: the packaging job publishes each archive together
