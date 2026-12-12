@@ -1,0 +1,12 @@
+# Candidate list and empty-result wording
+
+`resolve_candidate_records` no longer says that the client core returned no
+resolve record. Its notes now say that no unresolved record is available for a
+manual preview, while keeping the pending action in the sentence. The focused
+test `a_candidate_note_describes_an_empty_result_without_blaming_a_command`
+pins that wording for a `branch` action.
+
+The candidate list itself is unchanged: rows still come from the explicitly
+requested paths or from the pending actions that normally need a resolve, and
+they keep their selection and manual-preview behaviour. A mixed selection keeps
+every candidate row; only the per-row result text changes.

@@ -1,0 +1,16 @@
+# Resolve no-conflict summary and residual
+
+Delivered: no-conflict and no-record replies are an informational empty result
+in the resolve dialog, with a clear `Nothing to resolve` note and status. Real
+command failures remain red and visible, and mixed selections keep the full
+candidate list.
+
+Checks: the five new resolve-state tests pass; the full GUI suite records
+493 passed and 1 ignored; `cargo check -p forcecraft-gui` is clean; the
+original-prose and patch checks are reported in the evidence index.
+
+Residual: the underlying command still exits with an error code for this
+reply, so the raw server line keeps its Log severity and the error badge counts
+it. The dialog presentation, not the command exit status, was changed here.
+No two-sided conflict was produced in this lane, so the conflicted-path
+behaviour relies on the earlier recorded runs and the focused tests.
