@@ -5,16 +5,17 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-12): 1572 numbered records, contiguous 1-1572, and every
+Index status (2026-12-13): 1604 numbered records, contiguous 1-1604, and every
 record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
 1457-1466 (#608), 1467-1476 (#609), 1477-1486 (#610), 1487-1496 (#611),
 1497-1502 (#622), 1503-1508 (#623), 1509-1514 (#624), 1515-1520 (#625),
 1521-1526 (#626), 1527-1532 (#627), 1533-1538 (#629), 1539-1542 (#630),
-1543-1548 (#631), 1549-1554 (#632) and 1555-1560 (#633) were added in order.
-The multiple-selection lane owns 1561-1572 and is recorded below; later lanes
-own 1573 and above.
+1543-1548 (#631), 1549-1554 (#632), 1555-1560 (#633), 1561-1572 (multiple
+selection), 1573-1582 (Get Latest chord), 1583-1593 (fstat paths), 1594-1598
+(resource analysis), 1599-1600 (#649), 1601-1602 (#648) and 1603-1604 (#652)
+were added in order. Later lanes own 1605 and above.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4391,6 +4392,19 @@ table path, multi-file and folder selections are covered by focused tests only.
 The file branch of Get Latest writes no command-echo line to the Log panel.
 Other editable commands (Find File, Revision Graph, Time-lapse, and the rest)
 still show their literal chords in menus; only Get Latest reads the registry.
+
+## Empty shelve replies promptly (issue #652, 2026-12-13)
+
+`shelve -c N` on a pending changelist with no opened files opened a shelve
+transfer with zero files and sent no release, so the client waited for its
+120 s read timeout. The reply now matches the reference reply for the same
+case (start line, then the short refusal, then a release). Records 1601-1602
+belong to #648 and are not on this base.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1603-652-shelve-empty.txt`](1603-652-shelve-empty.txt) | #652 | Before 122.04 s; after 0.019 s; reference reply shown for comparison. |
+| [`1604-652-checks.txt`](1604-652-checks.txt) | #652 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
 
 ## Resource analysis of long-running deployments (issue #638, 2026-12-13)
 
