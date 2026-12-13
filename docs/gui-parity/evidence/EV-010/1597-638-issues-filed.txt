@@ -1,0 +1,12 @@
+Issue #638: follow-up issues filed (one per finding, batch:15) and their PRs.
+
+#648 P1  GUI file-history cache has no bound or eviction         -> PR #656 (fixed; 1601)
+#649 P1  changes listing clones every change record per command -> PR #655 (fixed; 1599)
+#650 P2  server memory tracks stored state, not returned after idle  filed (design)
+#651 P2  blob store grows with every submit; no retention policy     filed (policy)
+#652 P2  shelve of an empty pending changelist waits for timeout     filed (semantics)
+#653 P2  proxy disk cache has no default byte budget                 filed (policy; not measured)
+#654 P3  sync cost grows with stored state; cause not isolated       filed (attribute first)
+
+Labels on each: priority (P1/P2/P3), kind:task, status:todo, batch:15.
+Filing script: resource-analysis-work/file-issues-638.py (REST API; credential helper; body from issues-638.json).

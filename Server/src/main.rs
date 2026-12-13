@@ -29878,9 +29878,8 @@ fn send_changes(
         }
     }
 
-    let mut list: Vec<ChangeRecord> = { state.read_ok().changes.values().cloned().collect() };
     let visibility = state.read_ok();
-    list.retain(|c| {
+    let mut list: Vec<&ChangeRecord> = visibility.changes.values().filter(|&c| {
         let status = if c.status.is_empty() { "submitted" } else { c.status.as_str() };
         // Private shelves stay owner-only; global shelves are listed for users
         // who may read every shelved file. Submitted changes keep their
@@ -29904,10 +29903,11 @@ fn send_changes(
                     .any(|f| depot_matches(p, f) || basename_eq(p, f))
             });
         ok_status && ok_client && ok_user && ok_files
-    });
-    drop(visibility);
+    }).collect();
     list.sort_by(|a, b| b.number.cmp(&a.number));
     list.truncate(max);
+    let list: Vec<ChangeRecord> = list.into_iter().cloned().collect();
+    drop(visibility);
 
     for c in list {
         let change = format!("Change {}", c.number);
