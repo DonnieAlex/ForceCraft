@@ -1,0 +1,15 @@
+Issue #653 (finding of #638): the proxy content cache had no default byte budget.
+
+Default change (behaviour change, stated in the PR title and body):
+  Before: max_cache_size = None unless P4PCACHEMAX or proxy.maxcachesize was set; with None
+          the cache never evicts, so the disk use grows with every distinct digest.
+  After:  the default budget is 10 GiB (DEFAULT_CACHE_BUDGET). Eviction uses the existing path
+          (Cache::evict removes the oldest objects once the cache is over the budget).
+  Override: proxy.maxcachesize=SIZE or P4PCACHEMAX=SIZE (unchanged syntax); proxy.maxcachesize=unlimited
+          or P4PCACHEMAX=unlimited turns the budget off (the old behaviour).
+  An explicit 0 keeps its existing meaning (evict everything beyond zero bytes).
+  An unparseable P4PCACHEMAX now falls back to the default budget (before: no budget).
+  Help text (-v proxy.maxcachesize) states the default and the override.
+
+Unit test: proxy::tests::cache_budget_defaults_to_ten_gigabytes_and_unlimited_disables_it
+  (default constant, unlimited in any case, 64M, 0 and an invalid value).

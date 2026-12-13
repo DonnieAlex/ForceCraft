@@ -4474,3 +4474,18 @@ retention change is made here. Records 1609-1610 are the investigation and decis
 |---|---|---|
 | [`1609-651-blob-investigation.txt`](1609-651-blob-investigation.txt) | #651 | 0 unreferenced blobs; growth is full copies per revision (about 574 MB estimated vs 592 MB measured). |
 | [`1610-651-decision.txt`](1610-651-decision.txt) | #651 | Not implemented: retention breaks history; the reduction is a storage-format change. |
+
+## Proxy cache default budget (issue #653, 2026-12-13)
+
+Default change: the proxy content cache had no byte budget unless one was set,
+so the disk use grew with every distinct digest. The default budget is now
+10 GiB, with the existing eviction path. `proxy.maxcachesize=unlimited` (or
+`P4PCACHEMAX=unlimited`) restores the old unbounded behaviour; an explicit size
+or `0` keeps its meaning. Records 1603-1609 belong to #652, #654 and the #651
+investigation and are not on this base.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1611-653-proxy-budget-default.txt`](1611-653-proxy-budget-default.txt) | #653 | Default, override and unit test; behaviour change stated. |
+| [`1612-653-proxy-budget-measure.txt`](1612-653-proxy-budget-measure.txt) | #653 | 192 MiB workload: default and unlimited 192 MiB, explicit 64 MiB budget bounded at 64 MiB; syncs succeed. |
+| [`1613-653-checks.txt`](1613-653-checks.txt) | #653 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
