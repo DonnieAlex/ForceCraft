@@ -1,0 +1,57 @@
+Internal drag and drop (#672): gesture, payload and refusal design
+===================================================================
+
+Drag source
+-----------
+- Table rows (Files list, Files thumbnail grid, Pending, Submitted) and tree
+  nodes register a pending press only while the primary button is down and the
+  pointer is over the row or tile.
+- The pending press becomes an active drag after 5 points of pointer travel.
+  Below that distance the release stays an ordinary click, so plain,
+  Shift-click, Ctrl-click, double-click and keyboard selection are unchanged.
+- The payload is a snapshot of the authoritative selection: the current
+  SelectedTarget list when the pressed row/node is already selected, or the one
+  item under the pointer when it is not. No row is synthesised and no second
+  source of truth is introduced.
+- A pending changelist header carries its change number instead of a file path.
+- The preview is a tooltip-layer frame naming the payload and the cancel path.
+- Escape clears the active drag without touching the selection and without
+  sending a command.
+
+Drop dispatch
+-------------
+- Pending changelist target + open file: one `reopen -c <change> <depot>` batch.
+- Pending changelist target + pending changelist source: every open file in the
+  source change is moved with the same `reopen -c` batch.
+- File target + one file source: the existing integrated diff viewer runs
+  `user-diff2 <left> <right>` in pair mode. No second diff implementation.
+- File target + several file sources: the existing folder comparison opens with
+  the source folder and the destination's parent folder.
+- Folder target + folder source: each tracked source file is paired by relative
+  path and integrated with `user-integrate <source-depot> <target-local>`.
+- Pending changelist target + folder source: open files move, untracked local
+  files are added and then moved into the same changelist. The add is bounded
+  by the same 512-file drag cap; tracked files that are not open are left alone
+  and named in the status line.
+
+Visible refusals
+----------------
+- Submitted changelist target: refused before any command.
+- Another user's numbered pending changelist: refused and names the owner.
+- Shelved or unloaded change number: refused with refresh guidance.
+- File locked by another client: refused for the whole gesture.
+- File not open in a pending changelist: refused with Mark for Add / Check Out
+  guidance.
+- Folder/drop mismatch (mixed files and folders, files from several folders, a
+  destination without a workspace path, same folder on both sides): refused with
+  the exact boundary.
+- Every refusal is written to the notification centre and the log, not only to
+  a hover tooltip.
+
+Bounds
+------
+- One drag and one folder walk address at most 512 files.
+- Folder walks stop at TREE_MAX_DEPTH and skip VCS directories, symlinks and
+  the local settings file.
+- A truncated folder gesture operates on the first 512 files and says so in the
+  status line and the log.

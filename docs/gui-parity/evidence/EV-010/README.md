@@ -5,8 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-13): 1604 numbered records, contiguous 1-1604, and every
-record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
+Index status (2026-12-13): records run contiguously through 1634 and every
+numbered file is named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
 1457-1466 (#608), 1467-1476 (#609), 1477-1486 (#610), 1487-1496 (#611),
@@ -4543,3 +4543,26 @@ binary bodies: the base added a full body per edit (100%); the branch added
 | [`1624-651-branch-measurement.txt`](1624-651-branch-measurement.txt) | #651 | Branch: one changed chunk per overwrite and about five per insertion; total store 87.5 MB in 36 files for the 12-revision workload. |
 | [`1625-651-identity-restart-gc-backup.txt`](1625-651-identity-restart-gc-backup.txt) | #651 | Sync/print SHA-256 identity, restart, live GC keeping all 36 objects, checkpoint, backup, verify-backup and a served restore. |
 | [`1626-651-checks.txt`](1626-651-checks.txt) | #651 | Server, lib and client suites, workspace check, three parity matrices and document checks. |
+
+## Internal drag and drop (issue #672, 2026-12-13)
+
+Table rows and tree nodes now start an internal drag after a 5-point threshold,
+paint a payload preview and cancel on Escape without changing the selection.
+Drops move an open file or a whole pending changelist with `reopen -c`, compare
+one file pair with the existing `user-diff2` viewer, open the existing folder
+comparison for multi-file drops, integrate folder contents with
+`user-integrate`, and add-then-move folder contents into a changelist. Submitted
+changelists, another user's changelist, locked files and boundary mismatches are
+refused in the notification centre and the log. The Preferences page no longer
+lists the three unavailable drag rows.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1627-internal-drag-tests.txt`](1627-internal-drag-tests.txt) | #672 | 11 focused tests: threshold, selection payload, changelist payload, cancel, pair diff, folder comparison and refusal paths. |
+| [`1628-drag-preview-frame.png`](1628-drag-preview-frame.png) | #672 | Live Files frame with the payload preview "3 file(s) / Release on a target - Esc cancels". |
+| [`1629-drag-pair-diff-frame.png`](1629-drag-pair-diff-frame.png) | #672 | Live diff window opened by the drop handler for `readme.md` vs `hello.txt`, with the server's `user-diff2` body. |
+| [`1630-preferences-dragdrop-frame.png`](1630-preferences-dragdrop-frame.png) | #672 | Live Preferences -> Drag and Drop page; the three unavailable rows are gone and the working gestures and refusals are described. |
+| [`1631-internal-drag-design.txt`](1631-internal-drag-design.txt) | #672 | Gesture, payload, drop dispatch, bounds and visible-refusal design. |
+| [`1632-internal-drag-live-run.txt`](1632-internal-drag-live-run.txt) | #672 | Capture commands, isolated server/display setup and cleanup. |
+| [`1633-gui-tests.txt`](1633-gui-tests.txt) | #672 | Full `forcecraft-gui` suite: 529 passed, 1 ignored. |
+| [`1634-internal-drag-checks.txt`](1634-internal-drag-checks.txt) | #672 | GUI check, screenshot-helper tests, original-prose and diff checks. |
