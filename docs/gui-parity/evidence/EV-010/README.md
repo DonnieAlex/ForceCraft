@@ -4391,3 +4391,16 @@ table path, multi-file and folder selections are covered by focused tests only.
 The file branch of Get Latest writes no command-echo line to the Log panel.
 Other editable commands (Find File, Revision Graph, Time-lapse, and the rest)
 still show their literal chords in menus; only Get Latest reads the registry.
+
+## Empty shelve replies promptly (issue #652, 2026-12-13)
+
+`shelve -c N` on a pending changelist with no opened files opened a shelve
+transfer with zero files and sent no release, so the client waited for its
+120 s read timeout. The reply now matches the reference reply for the same
+case (start line, then the short refusal, then a release). Records 1594-1602
+belong to #638, #649 and #648 and are not on this base.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1603-652-shelve-empty.txt`](1603-652-shelve-empty.txt) | #652 | Before 122.04 s; after 0.019 s; reference reply shown for comparison. |
+| [`1604-652-checks.txt`](1604-652-checks.txt) | #652 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
