@@ -1,0 +1,31 @@
+EV-010 1649 — 1,000-session connection storm (issue #671 M2, 2026-12-13)
+
+Command (reference client on PATH only to seed the workspace):
+
+  PATH=<reference client directory>:$PATH \
+  SERVER_BIN=<release>/forcecraft FCCLOAD=<release>/fccload \
+  PARITY_TMPDIR=parity-work/tmp \
+  scripts/session-storm.sh --sessions 1000 --keep
+
+The storm opens 1,000 simultaneous protocol connections from one load process,
+holds them open at a barrier, runs one `user-files` command per session and
+closes. The server keeps the default per-address cap disabled for this
+disposable run, as the harness documents.
+
+| Measure | Value |
+|---|---:|
+| Sessions | 1,000 |
+| Commands | 1,000 |
+| Errors | 0 |
+| p50 | 0.125 ms |
+| p95 | 2.082 ms |
+| p99 | 4.606 ms |
+| max | 6.077 ms |
+| Throughput | 354.4 commands/s |
+| Server peak RSS | 51 MiB |
+| Server peak threads | 1,006 |
+| Files / changes / clients | 1 / 1 / 1 |
+
+One thread per accepted session is the measured shape, not extra work on top of
+the storm: the server reaches 1,006 threads for 1,000 connections, and every
+thread is pinned to the lane's CPU set along with the load process.

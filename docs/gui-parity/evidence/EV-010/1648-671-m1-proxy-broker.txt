@@ -1,0 +1,34 @@
+EV-010 1648 — proxy and broker under 3,000 distinct digests (issue #671 M1, 2026-12-13)
+
+Topology: clean-room client -> broker -> proxy -> server, all loopback.
+Server: release build, default flags, root under parity-work/671-m1.
+Seed: 3,000 distinct random 4 KiB bodies, one submit.
+
+Proxy flags:
+  forcecraft-proxy -p 26302 -t 127.0.0.1:26301 -r <cache> -R <root> -q \
+    -vproxy.monitor.level=1 -vproxy.monitor.interval=1 -vproxy.maxcachesize=4M
+Broker: transparent configuration, target 127.0.0.1:26302, listen 26303.
+
+Each run used a fresh client workspace and `fcc sync -f //depot/...` through
+the broker. The monitor was queried after every run with
+`forcecraft-proxy -R <root> -l -s`.
+
+| Run | Wall | Files/s | Cache hits/misses | Stored | On disk | Evicted (cumulative) |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 cold | 101.1 s | 29.7 | 0 / 3,000 | 12,288,000 B | 1,024 files / 4,194,304 B | 1,976 files / 8,093,696 B |
+| 2 cold scan | 116.9 s | 25.7 | 0 / 6,000 | 24,576,000 B | 1,024 / 4,194,304 B | 4,976 / 20,381,696 B |
+| 3 cold scan | 119.0 s | 25.2 | 0 / 9,000 | 36,864,000 B | 1,024 / 4,194,304 B | 7,976 / 32,669,696 B |
+| Warm 1,024-object subset | 37.0 s | 27.7 | 1,024 / 0 | 0 | 1,024 / 4,194,304 B | 0 |
+
+The repeated full scans are a sequential LRU thrash: the 4 MiB budget keeps
+1,024 of 3,000 objects, and each new scan evicts the cached head before it is
+reached, so the scan shows 0% hits. Re-reading the 1,024 objects the budget
+retained shows 1,024 hits and 0 misses and served all 4,194,304 bytes from
+cache. The cache never exceeded its 4 MiB budget: 1,024 files exactly.
+
+Residency and latency:
+  proxy RSS 3.4 MiB start -> 3.9 MiB peak, VmHWM 4.2 MiB, 3 threads, 11 fds
+  broker RSS 3.5 MiB start -> 3.7 MiB peak, 2 threads, 9 fds
+  metadata command through the chain: p50 80.1 ms, p95 82.0 ms, max 82.8 ms
+  (20 `files -m 10` calls; includes client process startup)
+  errors: 0 across 9,000 cold transfers and the warm run
