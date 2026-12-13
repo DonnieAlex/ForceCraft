@@ -1,7 +1,7 @@
 Issue #651 failure-path reclamation measurement, 2026-12-13.
 
-Binaries (release):
-  forcecraft sha256 5288248b60d1e2d88d0ac0e0bfb9e15dc55de129939ff3f9a3442d1b9f686e1c
+Binaries (release, final branch after merging origin/master):
+  forcecraft sha256 88db674ce28ca23d199d7af110061b0cbfaae11f5d8853513557b990fb11064d
   fcc        sha256 ae857f214e25cca5477cb526cec4a42ccf84f68ea990d5a874a9b14c3eed809d
 
 Reproduction driver (not shipped): failure_paths.py starts a disposable server
@@ -12,7 +12,7 @@ or waits for the automatic sweep.
 Command for the automatic-sweep run, including the one-second test interval:
   taskset -c 0,8,16,24 python3 failure_paths.py \
     --server-bin target/release/forcecraft --fcc-bin target/release/fcc \
-    --work <work>/fail-after3 --server-env FORCECRAFT_BLOB_GC_SECS=1 \
+    --work <work>/fail-final --server-env FORCECRAFT_BLOB_GC_SECS=1 \
     --auto-gc-wait 3 --only quota_pre --only quota_post_proxy \
     --only aborted_upload
 

@@ -1,0 +1,25 @@
+Issue #653: proxy cache size under a bounded workload, with the default budget, with the budget disabled, and with an explicit budget.
+
+Command (pinned; children inherit the CPU set):
+  taskset -c 6,14,22,30 bash scripts/proxy-cache-budget.sh \
+      --server-bin <forcecraft> --proxy-bin <forcecraft-proxy> --fcc-bin <fcc> \
+      --work <dir> --files 48 --size 4194304 --budget 64M --ports 19881,19882
+
+Workload: one upstream server, 48 files of 4 MiB (192 MiB) submitted once; each run syncs the whole
+workspace through the proxy from an empty cache root (one fresh proxy per run).
+
+run         setting                          cache bytes   cache files   sync exit
+default     none (new default: 10 GiB)       201,326,592   48            0 (48 refreshed)
+unlimited   proxy.maxcachesize=unlimited     201,326,592   48            0 (48 refreshed)
+budget      proxy.maxcachesize=64M            67,108,864   16            0
+
+Reading: for a workload below 10 GiB the new default and the disabled budget give the same cache size
+(the default changes behaviour only when the cache would exceed 10 GiB). With an explicit 64 MiB budget
+the cache is bounded at the budget and the proxy evicts the oldest objects; syncs still succeed.
+
+Not measured here: a workload above 10 GiB, which the default would evict. The eviction rule is the
+existing Cache::evict path, exercised by the explicit-budget run; the threshold itself is covered by the
+unit test (1610).
+
+Before (base commit): the default run is the same code path as the unlimited run, so the base
+cache size for this workload is 201,326,592 bytes; a base-commit proxy binary was not built in this lane.

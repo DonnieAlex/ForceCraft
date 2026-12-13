@@ -5,16 +5,17 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-12): 1572 numbered records, contiguous 1-1572, and every
+Index status (2026-12-13): 1604 numbered records, contiguous 1-1604, and every
 record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
 1457-1466 (#608), 1467-1476 (#609), 1477-1486 (#610), 1487-1496 (#611),
 1497-1502 (#622), 1503-1508 (#623), 1509-1514 (#624), 1515-1520 (#625),
 1521-1526 (#626), 1527-1532 (#627), 1533-1538 (#629), 1539-1542 (#630),
-1543-1548 (#631), 1549-1554 (#632) and 1555-1560 (#633) were added in order.
-The multiple-selection lane owns 1561-1572 and is recorded below; later lanes
-own 1573 and above.
+1543-1548 (#631), 1549-1554 (#632), 1555-1560 (#633), 1561-1572 (multiple
+selection), 1573-1582 (Get Latest chord), 1583-1593 (fstat paths), 1594-1598
+(resource analysis), 1599-1600 (#649), 1601-1602 (#648) and 1603-1604 (#652)
+were added in order. Later lanes own 1605 and above.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4392,6 +4393,19 @@ The file branch of Get Latest writes no command-echo line to the Log panel.
 Other editable commands (Find File, Revision Graph, Time-lapse, and the rest)
 still show their literal chords in menus; only Get Latest reads the registry.
 
+## Empty shelve replies promptly (issue #652, 2026-12-13)
+
+`shelve -c N` on a pending changelist with no opened files opened a shelve
+transfer with zero files and sent no release, so the client waited for its
+120 s read timeout. The reply now matches the reference reply for the same
+case (start line, then the short refusal, then a release). Records 1601-1602
+belong to #648 and are not on this base.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1603-652-shelve-empty.txt`](1603-652-shelve-empty.txt) | #652 | Before 122.04 s; after 0.019 s; reference reply shown for comparison. |
+| [`1604-652-checks.txt`](1604-652-checks.txt) | #652 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+
 ## Resource analysis of long-running deployments (issue #638, 2026-12-13)
 
 A 93-minute sustained server run (three clients, mixed writes, idle and churn
@@ -4434,20 +4448,78 @@ analysis and changes lanes (#638, #649).
 | [`1601-648-history-cache.txt`](1601-648-history-cache.txt) | #648 | Unit-level harness: 301 entries before, 64 after, selected entry kept; GUI idle-refresh soak flat. |
 | [`1602-648-checks.txt`](1602-648-checks.txt) | #648 | GUI suite 518 passed; parity 42/42 and 70/70; workspace check and prose checks. |
 
-## Reclaim of blobs published before a failed submit (issue #651, 2026-12-13)
+## No-op sync cost (issue #654, 2026-12-13)
 
-A quota re-check runs after the spooled body has been published and before the
-revision is installed. A rejection at that point left an unreferenced body.
-The existing `admin gcblobs` check already removed it after the one-hour grace,
-but only when an operator ran the command. The same check now runs hourly in a
-background sweep, with the grace, protected set and digest verification
-unchanged. The default history retention is unchanged; a `+S` type and its
-history behave as before. Records 1594-1602 belong to the analysis, changes and
-history-cache lanes.
+A no-argument `sync` copied and processed every matched file record even when
+the client was already at head, so the cost grew with the number of files. The
+copy is now skipped for depots that are already current for the client, and the
+have maps are built only for processed depots. The permission check and output
+order are unchanged. Records 1603-1604 belong to #652.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1603-651-failure-paths.txt`](1603-651-failure-paths.txt) | #651 | Pre-publish quota rejection and an aborted upload leave no body; a post-publish quota rejection leaves one 2 MiB orphan that the manual GC reclaims only after the grace. |
-| [`1604-651-reclaim-design.txt`](1604-651-reclaim-design.txt) | #651 | Automatic hourly sweep, state lock released before the walk, grace and protected set unchanged, opt-out setting, focused tests. |
-| [`1605-651-measurement.txt`](1605-651-measurement.txt) | #651 | Same failure sequence: 9 files / 2,129,920 bytes with 1 orphan before; 8 / 32,768 after the sweep. |
-| [`1606-651-checks.txt`](1606-651-checks.txt) | #651 | Server suites, workspace check, parity and prose checks for this PR. |
+| [`1605-654-sync-attribution.txt`](1605-654-sync-attribution.txt) | #654 | Phase split on the 19,850-file root: copy 32-34 ms, per-file loop 16 ms, sort 4 ms. |
+| [`1606-654-sync-before-after.txt`](1606-654-sync-before-after.txt) | #654 | No-op sync p50 79 to 39 ms; preview 75 to 39 ms; seed pattern unchanged; preview output identical. |
+| [`1607-654-checks.txt`](1607-654-checks.txt) | #654 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+| [`1608-654-review-test.txt`](1608-654-review-test.txt) | #654 | Orchestrator review fix: one focused test for the at-head skip rule (pinned, stale, lazy and label cases). |
+
+## Blob store growth (issue #651, 2026-12-13)
+
+Investigation only. No unreferenced blobs were found (`admin gcblobs` removed 0 of
+69,153 blobs). The growth is full-copy revision storage of repeatedly edited files,
+and reducing it needs a storage-format change or breaks revision history, so no
+retention change is made here. Records 1609-1610 are the investigation and decision.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1609-651-blob-investigation.txt`](1609-651-blob-investigation.txt) | #651 | 0 unreferenced blobs; growth is full copies per revision (about 574 MB estimated vs 592 MB measured). |
+| [`1610-651-decision.txt`](1610-651-decision.txt) | #651 | Not implemented: retention breaks history; the reduction is a storage-format change. |
+
+## Proxy cache default budget (issue #653, 2026-12-13)
+
+Default change: the proxy content cache had no byte budget unless one was set,
+so the disk use grew with every distinct digest. The default budget is now
+10 GiB, with the existing eviction path. `proxy.maxcachesize=unlimited` (or
+`P4PCACHEMAX=unlimited`) restores the old unbounded behaviour; an explicit size
+or `0` keeps its meaning. Records 1603-1609 belong to #652, #654 and the #651
+investigation and are not on this base.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1611-653-proxy-budget-default.txt`](1611-653-proxy-budget-default.txt) | #653 | Default, override and unit test; behaviour change stated. |
+| [`1612-653-proxy-budget-measure.txt`](1612-653-proxy-budget-measure.txt) | #653 | 192 MiB workload: default and unlimited 192 MiB, explicit 64 MiB budget bounded at 64 MiB; syncs succeed. |
+| [`1613-653-checks.txt`](1613-653-checks.txt) | #653 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+
+## Idle release of server memory (issue #650, 2026-12-13)
+
+After the server has had no connection for 60 s, it purges the metadata and
+content caches, drops pooled read connections and calls `malloc_trim` once per
+idle period. These caches are optimizations, refilled from the store on the next
+request; no stored state changes. Records 1603-1612 belong to #652, #654 and #653
+and are not on this base.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1614-650-rss-separation.txt`](1614-650-rss-separation.txt) | #650 | Loaded store 80.6 MB at startup; the remaining idle residency is caches and allocator high-water. |
+| [`1615-650-idle-release.txt`](1615-650-idle-release.txt) | #650 | Idle RSS 109.7 MB flat before; 73.8 MB after the release; load latency and throughput unchanged. |
+| [`1616-650-checks.txt`](1616-650-checks.txt) | #650 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+
+## Reclaim of blobs published before a failed submit (issue #651, 2026-12-13)
+
+The 93-minute soak root held no unreferenced bodies, but a separate probe found
+one failure path that does. A quota re-check runs after the spooled body has
+been published and before the revision is installed; a rejection at that point
+left an unreferenced body. The existing `admin gcblobs` check already removed it
+after the one-hour grace, but only when an operator ran the command. The same
+check now runs hourly in a background sweep, with the grace, protected set and
+digest verification unchanged. The default history retention is unchanged; a
+`+S` type and its history behave as before. Records 1594-1616 belong to the
+analysis and the other follow-up lanes.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1617-651-failure-paths.txt`](1617-651-failure-paths.txt) | #651 | Pre-publish quota rejection and an aborted upload leave no body; a post-publish quota rejection leaves one 2 MiB orphan that the manual GC reclaims only after the grace. |
+| [`1618-651-reclaim-design.txt`](1618-651-reclaim-design.txt) | #651 | Automatic hourly sweep, state lock released before the walk, grace and protected set unchanged, opt-out setting, focused tests. |
+| [`1619-651-measurement.txt`](1619-651-measurement.txt) | #651 | Same failure sequence: 9 files / 2,129,920 bytes with 1 orphan before; 8 / 32,768 after the sweep. |
+| [`1620-651-checks.txt`](1620-651-checks.txt) | #651 | Server suites, workspace check, parity and prose checks for this PR. |
+

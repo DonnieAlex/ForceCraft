@@ -2,16 +2,16 @@ Issue #651 checks, 2026-12-13.
 
 Server suites (four test threads, lane CPU set):
   cargo test -p forcecraft --bin forcecraft -- --test-threads=4
-    493 passed, 0 failed, 1 ignored
+    494 passed, 0 failed, 1 ignored
   cargo test -p forcecraft --lib -- --test-threads=4
-    235 passed, 0 failed
+    236 passed, 0 failed
 
 Build and static checks:
   cargo check --workspace                      finished clean
   cargo build --release -p forcecraft -p forcecraft-client
                                                finished clean
   scripts/check-original-prose.sh              passed
-  scripts/check-evidence-index.sh              passed (1..1606, all indexed)
+  scripts/check-evidence-index.sh              passed (1..1620, all indexed)
   git diff --check                             clean
 
 Parity:

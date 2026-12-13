@@ -3,10 +3,12 @@
 Issue #638. This document covers the static audit of growth paths, a measured
 93-minute sustained server run with idle and churn phases, a 30-minute desktop
 GUI idle-refresh soak, the attribution of the latency rise, and the ranked
-findings. Two findings were fixed in their own PRs (#649, #648); the rest are
-filed as issues with the reason they were not changed here.
+findings. Six findings were fixed in their own PRs (#649, #648, #652, #654, #653 and
+the bounded part of #650); the remaining one (#651) needs a storage-format
+change and is documented rather than changed.
 
-Base commit for every measurement: `cb19e74` (origin/master). Machine: one
+Base commit for the measurements in sections 2 and 3: `cb19e74` (origin/master). The
+follow-up fixes were measured on their own branches against that root. Machine: one
 host, CPU set 6,14,22,30 (four physical cores, pinned for every process), at
 most four threads. The raw CSV and JSON artefacts are in
 [`docs/resource-analysis-data/`](resource-analysis-data/).
@@ -128,8 +130,8 @@ on the 93-minute root (`scripts/resource-probe.py`):
 
 20.1 ms is the fixed cost of one client invocation. The three read commands
 that do not walk history stay at that floor, so the rise is in `changes` and
-`sync`, and it is tied to stored history. `changes` is fixed in PR #655;
-`sync` is finding #654.
+`sync`, and it is tied to stored history. `changes` is fixed in PR #655 and
+`sync` in PR #659 (79 to 39 ms on the same root).
 
 ## 3. Measured GUI soak
 
@@ -189,38 +191,41 @@ merged; the orchestrator reviews them.
    Evidence: no-op `sync` p50 20.1 → 74.9 ms on the 93-minute root; the
    floor is unchanged for `fstat`, `print`, `opened`. Anchor candidate:
    `Server/src/main.rs:15019-15022` (a full file-key scan per pattern), not
-   proven to be the cause. Issue **#654**, not implemented: the cause must be
-   attributed first (profile on the soak root), and a wrong guess would not
-   fix the rise.
+   proven to be the cause. Issue **#654**, fixed in PR #659: the record copy
+   and the have-map build are skipped for depots already at head, 79 to 39 ms;
+   the per-file permission check and the sort stay on purpose.
 4. **Server memory tracks stored state and does not return after idle** (P2,
    months). Evidence: RSS 18.8 → 487 MB; idle flat at 317 MB. Anchor: `State`
    residency, `Server/src/metadata.rs:703-830` (cache bounds do not cover
-   `State`). Issue **#650**, not implemented: whether the resident set should
-   be bounded is a design decision; the lazy-revision flag is not measured.
+   `State`). Issue **#650**, bounded fix in PR #661: after 60 s without a
+   connection the server purges its caches, closes idle read connections and
+   trims the allocator, 109.7 to 73.8 MB at the 10-minute scale. Live state
+   residency is unchanged and the lazy-revision flag is still not measured.
 5. **Blob store grows with every submitted revision** (P2, months, disk).
    Evidence: 5.7 MB → 592 MB and 1,774 → 69,153 files in 93 minutes (about
    6 MB per minute at this workload). Anchor: `Server/src/main.rs:22244`
    (obliterate refused), `:7681` (`gc_unreferenced_blobs`, unreferenced only).
-   The 93-minute root held no unreferenced bodies, so the growth is retained
-   history. A separate failure-path probe found one real residue: a submit
-   that passes the pre-ACK quota check, publishes its spooled body, and is
-   then rejected by the re-check under the write lock leaves that body
-   unreferenced. `admin gcblobs` reclaimed it after the one-hour grace, but
-   only when run manually. The same check now runs in an hourly background
-   sweep with the grace and protected set unchanged (this PR, records
-   1603-1606). The default history retention is unchanged by design; old
-   revisions remain readable history and a retention limit remains a product
-   decision.
+   Issue **#651**, documented in PR #662: `admin gcblobs` reclaimed 0 of 69,153
+   blobs on the 93-minute root, so the growth is one full copy per revision; a
+   reduction needs a storage-format change and retention would break history.
+   A separate failure-path probe found one real residue: a submit that passes
+   the pre-ACK quota check, publishes its spooled body, and is then rejected by
+   the re-check under the write lock leaves that body unreferenced.
+   `admin gcblobs` reclaimed it after the one-hour grace, but only when run
+   manually. The same check now runs in an hourly background sweep with the
+   grace and protected set unchanged (this PR, records 1617-1620). The default
+   history retention is unchanged by design; old revisions remain readable
+   history and a retention limit remains a product decision.
 6. **Shelve of an empty pending changelist waits for the client read timeout**
    (P2, latency). Evidence: 120.9 s wall clock on the smoke server (reproduced
    twice); the same command with one opened file returns in 0 s; the server
    stayed responsive. Anchor: `Server/src/main.rs:17329-17385`. Issue **#652**,
-   not implemented: the reply (refusal or empty success) is a command-semantics
-   and refusal-text decision with parity implications.
+   fixed in PR #658: the server replies with the reference's `No files to
+   shelve.` line and a release, 122 s to 0.019 s.
 7. **Proxy disk cache has no default byte budget** (P2, months, disk). Evidence:
    static (`Server/src/proxy.rs:1227-1232`, `cache.rs:664-695`); not measured.
-   Issue **#653**, not implemented: a default budget changes which objects an
-   operator's proxy keeps, so the default is an operator decision.
+   Issue **#653**, fixed in PR #660 as a stated behaviour change: the default budget is 10 GiB,
+   `proxy.maxcachesize=unlimited` keeps the old behaviour, and a 64 MiB budget bounds the cache.
 8. **GUI warm-up at idle** (no action). About 17 MB of growth over the first
    18 minutes, then flat; the cause is not attributed. Bounded in the run; no
    issue.
@@ -273,11 +278,12 @@ and their roots kept for reproduction.
 |---|---|---|---|
 | #648 | GUI file-history cache unbounded | fixed | #656 |
 | #649 | `changes` clones every record | fixed | #655 |
-| #650 | Server memory tracks stored state | filed, design needed | |
-| #651 | Blob store grows; no retention | failure-path reclaim implemented; retention default unchanged | |
-| #652 | Empty shelve waits for timeout | filed, semantics needed | |
-| #653 | Proxy disk cache no default budget | filed, policy needed | |
-| #654 | `sync` cost grows with stored state | filed, cause to be attributed | |
+| #650 | Server memory tracks stored state | bounded fix (idle release) | #661 |
+| #651 | Blob store grows; no retention | documented (no orphan on soak root; retention breaks history); failure-path reclaim in this PR | #662 |
+| #652 | Empty shelve waits for timeout | fixed | #658 |
+| #653 | Proxy disk cache no default budget | fixed (default change) | #660 |
+| #654 | `sync` cost grows with stored state | fixed | #659 |
 
-Evidence records for this lane: 1594–1598 (this PR); the PRs carry 1599–1600
-(#655) and 1601–1602 (#656).
+Evidence records for this lane: 1594–1598; the follow-up PRs carry 1599–1602 (#655, #656),
+1603–1604 (#652), 1605–1608 (#654), 1609–1610 (#651 investigation), 1611–1613 (#653),
+1614–1616 (#650) and 1617–1620 (#651 failure-path reclaim).
