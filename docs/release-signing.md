@@ -19,8 +19,13 @@ key.
 `FORCECRAFT_SIGNING_KEY` secret is configured, so the release publishes SHA-256
 files and no `.asc` assets. The v0.2.0 notes and the sign-off table in
 [`release-clean-room.md`](release-clean-room.md) state this explicitly.
-Configuring a key remains open in issue #461; until then, do not describe a
-ForceCraft release as signed.
+
+This is the accepted state, not missing work. Issue #461 is closed: its
+acceptance allowed either a working signature or an explicit checksum-only
+release, and the project chose checksum-only. The signing key is optional and
+can be added later; until a key is configured and a signed release is actually
+published, do not describe a ForceCraft release as signed. When signing is
+adopted, record that intent as a new open item rather than reopening #461.
 
 ## 0. Policy at a glance
 
@@ -66,6 +71,14 @@ A good signature proves only that the matching key signed those bytes. It does
 not prove who owns the key. The consumer must compare the signing fingerprint
 with the value published through a separate channel, such as the release notes
 or this repository. That out-of-band comparison is the actual trust decision.
+
+A checksum-only release has no `.asc` file, so there is nothing to verify with
+`gpg`. The whole check is the digest comparison, and a missing signature is
+expected rather than a failure:
+
+```sh
+sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+```
 
 ## 2. Key model
 
