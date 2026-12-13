@@ -113,6 +113,13 @@ reaches. It considers, together:
   live root;
 - a one-hour grace period measured from each blob file's modification time.
 
+The same check also runs automatically once an hour in the server process. It
+uses the same one-hour grace and the same protected set, so a body whose
+metadata save has not landed is never touched. `FORCECRAFT_BLOB_GC_SECS`
+changes the interval; `0` disables the automatic sweep and leaves only the
+manual command. A failed submit can publish a spooled body before the failure
+is known; if no live reference names it, the sweep removes it after the grace.
+
 The grace period protects a just-written upload whose metadata save has not
 landed yet. A blob that is already older than an hour becomes eligible on the
 next run after its last reference disappears. `gcblobs` has no retention option

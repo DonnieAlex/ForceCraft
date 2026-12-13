@@ -1,0 +1,44 @@
+Issue #651 failure-path blob residue, 2026-12-13.
+
+Environment: disposable loopback server, FORCECRAFT_ROOT under the issue work
+directory, FORCECRAFT_METADATA_STORE=1, one fcc workspace, eight 4 KiB seed
+files. Every process ran pinned to the lane CPU set with at most four threads.
+Server and client binaries were built from this branch.
+
+Counts: "files" is every regular file under <root>/blobs; "referenced" is the
+union of files/revisions content ids, shelved bodies and undo blobs read from
+metadata.db. A body that is not referenced is an orphan.
+
+1. Quota rejection before the final ACK (pre-publish check)
+   - set user quota max-bytes 1000, submit a 64 KiB new file
+   - result: Submit failed before any spool was published
+   - blobs before 8 files / 32,768 bytes; after 8 / 32,768; orphan delta 0
+
+2. Quota rejection after the spool was published (re-check under the write lock)
+   - a loopback proxy held the client dm-CommitSubmit frame
+   - the admin quota was lowered to 1 byte while the frame was held
+   - the commit then published the 2 MiB spool and the re-check rejected it
+   - blobs before 8 files / 32,768 bytes; after 9 / 2,129,920; orphan delta 1
+   - ageing the blob past the one-hour grace and running `admin gcblobs`
+     removed 1, leaving 8 / 32,768. This is the real residue: the failed submit
+     has no live reference, but the body is only reclaimed by a manual run.
+
+3. Archive-mirror write failure (invalid-operand/IO path after publish)
+   - a regular file blocked <root>/archive/depot/poison, then a new
+     //depot/poison/x.bin was submitted
+   - the client saw Connection reset by peer after the spool was published
+   - blobs before 8 / 32,768; after 9 / 36,900; orphan delta 1 at first
+   - after the connection unwound, the in-memory state still named the new
+     revision, so the manual GC treated the body as referenced (9 files,
+     9 referenced, removed 0). The failed submit mutates live state on this
+     path; that is separate from blob reclamation and was not changed.
+
+4. Aborted upload
+   - a 32 MiB edit was SIGKILLed 50 ms after the client started sending
+   - blobs before 8 / 32,768; after 8 / 32,768; orphan delta 0
+   - the connection drop aborted the spool before any publish.
+
+Conclusion: the only post-publish failure that leaves an unreferenced body is
+the quota re-check under the write lock. The body is reclaimable by the
+existing GC check, but only when an operator runs `admin gcblobs` after the
+one-hour grace. The same check now runs automatically.

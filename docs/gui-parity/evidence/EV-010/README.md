@@ -4433,3 +4433,21 @@ analysis and changes lanes (#638, #649).
 |---|---|---|
 | [`1601-648-history-cache.txt`](1601-648-history-cache.txt) | #648 | Unit-level harness: 301 entries before, 64 after, selected entry kept; GUI idle-refresh soak flat. |
 | [`1602-648-checks.txt`](1602-648-checks.txt) | #648 | GUI suite 518 passed; parity 42/42 and 70/70; workspace check and prose checks. |
+
+## Reclaim of blobs published before a failed submit (issue #651, 2026-12-13)
+
+A quota re-check runs after the spooled body has been published and before the
+revision is installed. A rejection at that point left an unreferenced body.
+The existing `admin gcblobs` check already removed it after the one-hour grace,
+but only when an operator ran the command. The same check now runs hourly in a
+background sweep, with the grace, protected set and digest verification
+unchanged. The default history retention is unchanged; a `+S` type and its
+history behave as before. Records 1594-1602 belong to the analysis, changes and
+history-cache lanes.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1603-651-failure-paths.txt`](1603-651-failure-paths.txt) | #651 | Pre-publish quota rejection and an aborted upload leave no body; a post-publish quota rejection leaves one 2 MiB orphan that the manual GC reclaims only after the grace. |
+| [`1604-651-reclaim-design.txt`](1604-651-reclaim-design.txt) | #651 | Automatic hourly sweep, state lock released before the walk, grace and protected set unchanged, opt-out setting, focused tests. |
+| [`1605-651-measurement.txt`](1605-651-measurement.txt) | #651 | Same failure sequence: 9 files / 2,129,920 bytes with 1 orphan before; 8 / 32,768 after the sweep. |
+| [`1606-651-checks.txt`](1606-651-checks.txt) | #651 | Server suites, workspace check, parity and prose checks for this PR. |

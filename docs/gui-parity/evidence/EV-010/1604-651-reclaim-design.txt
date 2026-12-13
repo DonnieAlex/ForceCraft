@@ -1,0 +1,42 @@
+Issue #651 unreferenced-blob reclaim design, 2026-12-13.
+
+The failure probe showed one body published by a submit that then failed the
+quota re-check under the state write lock. The state was never installed, so
+the body had no live reference. `admin gcblobs` already removed such a body
+after the one-hour grace, but nothing ran that check automatically.
+
+Change:
+
+- `gc_unreferenced_blobs` now builds the protected set from state, then calls a
+  new `gc_unreferenced_blob_files` helper for the store walk. Behaviour and the
+  one-hour grace are unchanged for the admin command.
+- A background thread named forcecraft-blob-gc repeats the same operation every
+  hour by default. It takes the state read lock only to build the protected
+  set, then releases it before walking the store, so the sweep does not pin
+  writers for the length of the scan.
+- `FORCECRAFT_BLOB_GC_SECS` changes the interval. `0` disables the sweep; a
+  missing or unparsable value keeps the hourly default. The grace period is
+  fixed at one hour, matching `admin gcblobs`, so a just-published body whose
+  metadata save has not landed is never eligible.
+- The protected set is unchanged: live files and revisions, shelves, undo
+  blobs, `state.json.prev`, `journal`, `checkpoint.*` snapshots, `metadata.db`,
+  `blobs.manifest` and every `*.blobs` manifest. Checkpoint and backup bodies
+  are never removed.
+- Referenced history is not touched. A successful submit keeps its body; a
+  post-publish failure leaves an unreferenced body that the next sweep removes
+  after the same grace the manual command already used.
+
+Tests:
+
+- `failed_post_publish_submit_leaves_only_a_collectable_blob` drives the quota
+  re-check after the spool is published, asserts the body is unreferenced, and
+  asserts a zero-grace GC removes it.
+- `successful_submit_blob_survives_gc` asserts a committed body and its
+  content id remain after a zero-grace GC.
+- `gc_grace_protects_a_fresh_unreferenced_blob` asserts a fresh orphan stays
+  and an aged orphan is removed under the one-hour grace.
+- `blob_gc_interval_defaults_to_hourly_and_can_be_disabled` covers the setting.
+
+The archive-mirror failure observed by the probe mutates in-memory state after
+publishing and is not an orphan in the GC sense; this change deliberately does
+not alter that path.

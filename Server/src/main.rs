@@ -6649,6 +6649,31 @@ fn run_server() -> std::io::Result<()> {
                 prune_stale_uploads(&root, Duration::from_secs(24 * 60 * 60));
             });
     }
+    // Collect unreferenced blobs periodically. The one-hour grace matches
+    // `admin gcblobs`: a body whose metadata save has not landed, or a
+    // concurrent publish that has not reached live state, is younger than the
+    // grace and stays put. The state lock is released before the store walk so
+    // a sweep does not pin writers for the duration of the scan.
+    if let Some(interval) = blob_gc_interval() {
+        let root = root.clone();
+        let state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("forcecraft-blob-gc".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(interval);
+                let referenced = {
+                    let st = state.read_ok();
+                    referenced_blob_ids(&root, &st)
+                };
+                match gc_unreferenced_blob_files(&root, &referenced, 3600) {
+                    Ok(removed) if removed > 0 => {
+                        println!("forcecraft: blob gc removed {removed} unreferenced blob(s)")
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("forcecraft: blob gc failed: {error}"),
+                }
+            });
+    }
     let client_cert_map = ClientCertMap::from_env()?;
     let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
     let max_connections: usize = std::env::var("FORCECRAFT_MAX_CONNECTIONS")
@@ -7684,6 +7709,17 @@ fn gc_unreferenced_blobs(
     grace_seconds: u64,
 ) -> std::io::Result<usize> {
     let referenced = referenced_blob_ids(root, state);
+    gc_unreferenced_blob_files(root, &referenced, grace_seconds)
+}
+
+/// Remove blob files that no caller-supplied reference set names. Separated
+/// from the state lookup so a periodic sweep can release the state lock before
+/// walking the store.
+fn gc_unreferenced_blob_files(
+    root: &str,
+    referenced: &std::collections::BTreeSet<String>,
+    grace_seconds: u64,
+) -> std::io::Result<usize> {
     let root_path = std::path::Path::new(root).join("blobs");
     let now = SystemTime::now();
     let mut removed = 0usize;
@@ -7723,6 +7759,29 @@ fn gc_unreferenced_blobs(
         }
     }
     Ok(removed)
+}
+
+/// Automatic unreferenced-blob sweep interval.
+///
+/// The default is one hour, matching the grace period used by
+/// `admin gcblobs`. `FORCECRAFT_BLOB_GC_SECS=0` disables the sweep; another
+/// positive value changes the interval. The grace period itself stays at one
+/// hour so a body whose metadata save has not landed is never touched.
+fn blob_gc_interval() -> Option<Duration> {
+    match std::env::var("FORCECRAFT_BLOB_GC_SECS") {
+        Ok(value) => parse_blob_gc_interval(Some(&value)),
+        Err(_) => parse_blob_gc_interval(None),
+    }
+}
+
+fn parse_blob_gc_interval(value: Option<&str>) -> Option<Duration> {
+    match value {
+        None => Some(Duration::from_secs(3600)),
+        Some(text) => {
+            let seconds = text.trim().parse::<u64>().unwrap_or(3600);
+            (seconds > 0).then(|| Duration::from_secs(seconds))
+        }
+    }
 }
 
 /// Queue every normalized entity for a full rewrite. Used when a whole `State`
@@ -37777,6 +37836,127 @@ mod stream_creation_tests {
         assert!(state.read_ok().servers.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    fn blob_files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        fn visit(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(&path, files);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        visit(&root.join("blobs"), &mut files);
+        files
+    }
+
+    #[test]
+    fn failed_post_publish_submit_leaves_only_a_collectable_blob() {
+        // Publish the spooled body, then fail the quota re-check under the
+        // write lock. The change is never installed, so the body is unreferenced
+        // and the sweep must be able to reclaim it.
+        let (root, state, workspace_s) =
+            ft_workspace("quota-post-publish-orphan", &[("a.txt", b"one\n")]);
+        let local = format!("{workspace_s}/a.txt");
+        let frames = run(
+            &root,
+            &state,
+            &[
+                cwd_args("user-add", &workspace_s, &[local.as_str()]),
+                cwd_args("user-submit", &workspace_s, &["-d", "submit"]),
+                ft_lbr(&local),
+                ft_write(b"two\n"),
+                ft_submitted(),
+                with_args(
+                    "user-admin",
+                    &["quota", "--user", "alice", "--max-bytes", "1"],
+                ),
+                ft_commit(&workspace_s),
+            ],
+        );
+        let visible: Vec<String> = frames
+            .iter()
+            .filter_map(|frame| frame.get_str("fmt0"))
+            .map(str::to_string)
+            .collect();
+        let messages: Vec<&str> = frames
+            .iter()
+            .filter_map(|frame| frame.get_str("message"))
+            .collect();
+        assert!(
+            messages.iter().any(|message| message.contains("quota is 1 bytes")),
+            "{messages:#?} {visible:#?}"
+        );
+        assert!(!state.read_ok().files.contains_key("//depot/a.txt"));
+
+        assert_eq!(blob_files_under(&root).len(), 1, "one published body remains");
+        let root_s = root.to_string_lossy().into_owned();
+        let removed = {
+            let st = state.read_ok();
+            gc_unreferenced_blobs(&root_s, &st, 0).unwrap()
+        };
+        assert_eq!(removed, 1);
+        assert!(blob_files_under(&root).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn successful_submit_blob_survives_gc() {
+        let (root, state, workspace_s) = ft_workspace("gc-keeps-submitted", &[("a.txt", b"one\n")]);
+        let local = format!("{workspace_s}/a.txt");
+        let frames = run(
+            &root,
+            &state,
+            &[
+                cwd_args("user-add", &workspace_s, &[local.as_str()]),
+                cwd_args("user-submit", &workspace_s, &["-d", "submit"]),
+                ft_lbr(&local),
+                ft_write(b"two\n"),
+                ft_submitted(),
+                ft_commit(&workspace_s),
+            ],
+        );
+        assert!(!has_fmt(&frames, "Submit failed"), "{frames:#?}");
+        let (content_id, head_rev) = {
+            let st = state.read_ok();
+            let record = st.files.get("//depot/a.txt").expect("submitted file");
+            (record.content_id.clone(), record.head_rev)
+        };
+        assert_eq!(head_rev, 1);
+        assert!(!content_id.is_empty());
+
+        let root_s = root.to_string_lossy().into_owned();
+        let removed = {
+            let st = state.read_ok();
+            gc_unreferenced_blobs(&root_s, &st, 0).unwrap()
+        };
+        assert_eq!(removed, 0);
+        assert!(blob_path(&root_s, &content_id).unwrap().is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blob_gc_interval_defaults_to_hourly_and_can_be_disabled() {
+        assert_eq!(
+            parse_blob_gc_interval(None),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(parse_blob_gc_interval(Some("0")), None);
+        assert_eq!(
+            parse_blob_gc_interval(Some("5")),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_blob_gc_interval(Some("not-a-number")),
+            Some(Duration::from_secs(3600))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -37891,6 +38071,26 @@ mod storage_blob_tests {
         write_blob_manifest(&root_s, &st).unwrap();
         let manifest = std::fs::read_to_string(root.join("blobs.manifest")).unwrap();
         assert!(manifest.contains(&kept));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_grace_protects_a_fresh_unreferenced_blob() {
+        let root = scratch("gc-grace");
+        let root_s = root.to_string_lossy().into_owned();
+        let orphan = write_blob(&root_s, b"fresh orphan").unwrap();
+        let st = default_state();
+        assert_eq!(gc_unreferenced_blobs(&root_s, &st, 3600).unwrap(), 0);
+        assert!(blob_path(&root_s, &orphan).unwrap().is_file());
+
+        let path = blob_path(&root_s, &orphan).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+        assert_eq!(gc_unreferenced_blobs(&root_s, &st, 3600).unwrap(), 1);
+        assert!(!path.is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1,0 +1,27 @@
+Issue #651 checks, 2026-12-13.
+
+Server suites (four test threads, lane CPU set):
+  cargo test -p forcecraft --bin forcecraft -- --test-threads=4
+    493 passed, 0 failed, 1 ignored
+  cargo test -p forcecraft --lib -- --test-threads=4
+    235 passed, 0 failed
+
+Build and static checks:
+  cargo check --workspace                      finished clean
+  cargo build --release -p forcecraft -p forcecraft-client
+                                               finished clean
+  scripts/check-original-prose.sh              passed
+  scripts/check-evidence-index.sh              passed (1..1606, all indexed)
+  git diff --check                             clean
+
+Parity:
+  scripts/parity.sh --fcc-only                 42 passed, 0 failed
+  scripts/parity-authz.sh --fcc-only           70 passed, 0 failed
+  P4D_BIN=<reference p4d> scripts/parity-server.sh
+                                               81 passed, 0 failed
+
+The parity-server run started a fresh reference server and a fresh ForceCraft
+server for the same write flow and compared the read matrix. No default
+behaviour changed except the automatic unreferenced-blob sweep; referenced
+history, retention, digest verification, checkpoint safety and the one-hour
+grace are unchanged.
