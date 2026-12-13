@@ -6589,6 +6589,9 @@ fn run_server() -> std::io::Result<()> {
     if !quiet {
         metadata_flags.log();
     }
+    // Report settings the active load mode overrides instead of leaving them
+    // silently inert. The lazy pass cannot run on the deferred store load.
+    metadata_flags.warn_inert();
     if strict_wal_enabled() {
         eprintln!(
             "forcecraft: strict WAL mode enabled: each mutating command commits before \

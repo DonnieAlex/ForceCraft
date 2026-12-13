@@ -5,8 +5,12 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-13): 1654 numbered records, contiguous 1-1654, and every
+Index status (2026-12-13): 1655 numbered records, contiguous 1-1655, and every
 record stays named below. The ranges 1357-1560 are listed by their owning
+
+Index status (2026-12-13): 1655 numbered records, contiguous 1-1653 plus 1654
+and 1655 from the batch 19 lanes, which become contiguous as their PRs land;
+every record stays named below. The ranges 1357-1560 are listed by their owning
 batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
 chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
@@ -4640,3 +4644,14 @@ structurally checked. Record 1654 holds the focused tests and checks.
 | Artifact | Task | Observation |
 |---|---|---|
 | [`1654-683-rotation-anchor.txt`](1654-683-rotation-anchor.txt) | #683 | Rotation moves the segment anchor to the backup name, rotated segments verify, a shortened rotated tail is rejected, and the chain continues in the new segment after a restart. |
+
+## Lazy flag is inert in store mode (issue #685, 2026-12-13)
+
+The lazy-revision pass is explicitly inert on the store-backed load: startup
+prints one notice when both flags are set, `apply_lazy_revisions` returns zero
+there, and the eager path still drops clean single-revision histories. Record
+1655 holds the live startup lines, the test and the checks.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1655-685-lazy-store-inert.txt`](1655-685-lazy-store-inert.txt) | #685 | Both flags print the inert notice, the lazy-only startup does not, the store load keeps full histories, and the flag test passes. |
