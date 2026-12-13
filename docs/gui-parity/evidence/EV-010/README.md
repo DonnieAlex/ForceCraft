@@ -4597,6 +4597,21 @@ selects +x and still syncs executable.
 | [`1642-669-measurement.txt`](1642-669-measurement.txt) | #669 | Client parity 68/69 before, 69/69 after; plain add 444 and the explicit +x type still executable. |
 | [`1643-669-checks.txt`](1643-669-checks.txt) | #669 | Client and server suites, workspace check, both parity matrices, prose, evidence index and diff check. |
 
+## Resident state, cache and allocator at soak scale (issue #670, 2026-12-13)
+
+A rebuilt root of the 93-minute soak's row scale measured the resident file
+map, the cache the idle path can drop, and the allocator that stays. Lazy
+revision mode was measured on the same root; it does not change the resident
+set because the deferred store load skips the lazy pass and the later full-map
+fallback dominates. Records 1644-1647 are the lane's evidence.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1644-670-root.txt`](1644-670-root.txt) | #670 | Rebuilt equivalent: 20,001 files, 68,001 revisions, 20,002 have rows, 46.6 MB metadata. |
+| [`1645-670-resident-table.txt`](1645-670-resident-table.txt) | #670 | Resident 62.9 MB, 13.4 MB released by idle, 29.4 MB retained allocator high-water, 105.7 MB peak. |
+| [`1646-670-lazy.txt`](1646-670-lazy.txt) | #670 | Lazy mode is inert on the deferred load; forcing it dropped 12,001 histories with no RSS gain, so it was not kept. |
+| [`1647-670-checks.txt`](1647-670-checks.txt) | #670 | Root build, four measured server lifetimes, workspace check, lazy suites, prose and diff check. |
+
 ## Measurement confidence pass (issue #671, 2026-12-13)
 
 Four confidence gaps were measured on the release build: proxy and broker

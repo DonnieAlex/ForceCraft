@@ -1,0 +1,16 @@
+EV-010 1647 — residency lane checks (issue #670, 2026-12-13)
+
+No product source changed in this lane; it records a measurement and the
+reason no bounded change was kept.
+
+- Root build: scripts/acceptance-1m.sh --files 20000 --body-bytes 4096,
+  all steps passed.
+- Measurements: four server lifetimes on the rebuilt root (resident default,
+  resident lazy, full-sync default, full-sync lazy), zero command errors and
+  zero transport errors. Raw numbers in 1645 and 1646.
+- cargo check --workspace: ok.
+- cargo test -p forcecraft --bin forcecraft lazy: 47 passed.
+- scripts/check-original-prose.sh: ok.
+- git diff --check: clean.
+
+Records 1644-1647 follow the merged 1627-1643 block.
