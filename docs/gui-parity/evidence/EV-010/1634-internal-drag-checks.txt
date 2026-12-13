@@ -1,0 +1,16 @@
+== cargo check ==
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.09s
+
+== screenshot helper tests ==
+ok - unreadable seed script is refused
+
+44 passed, 0 failed
+
+== original prose ==
+original-prose: ok
+
+== diff check ==
+diff-check rc=0
+
+== evidence index ==
+evidence-index: ok: 1634 numbered files, contiguous 1..1634, all indexed
