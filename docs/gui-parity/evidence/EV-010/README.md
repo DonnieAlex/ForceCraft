@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-13): 1656 numbered records, contiguous 1-1656, and every
+Index status (2026-12-13): 1660 numbered records, contiguous 1-1660, and every
 record stays named below. The ranges 1357-1560 are listed by their owning
 
 Index status (2026-12-13): 1655 numbered records, contiguous 1-1653 plus 1654
@@ -4668,3 +4668,19 @@ attribution, the identity check and the suite results.
 | Artifact | Task | Observation |
 |---|---|---|
 | [`1656-667-submit-latency.txt`](1656-667-submit-latency.txt) | #667 | text 6.60 s and binary 8.11 s median versus 5.54 s / 6.75 s whole-body; scan halved, archive copy replaced by a spool move, ids byte-identical, parity 42/42, 70/70 and 81/81. |
+
+## Multi-file diff and per-block revision actions (issue #673 M2, 2026-12-13)
+
+A multi-file selection now opens one Diff window with a separated section per
+file (bounded at 10). History revision actions resolve the selected row's block:
+Get Revision syncs every selected row, Diff Prev opens per-file sections,
+Diff 2 stays a same-file pair with an explicit cross-file reason, and Preview
+and Annotate follow the selected block. Records 1657-1660 hold the design, the
+two live frames and the checks.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1657-673-m2-diff-blocks.txt`](1657-673-m2-diff-blocks.txt) | #673 | Sectioned diff model, per-row revision targets, focused GUI tests and the two live frames. |
+| [`1658-673-m2-multi-diff-frame.png`](1658-673-m2-multi-diff-frame.png) | #673 | "2 files" Diff window with hello.txt (+1/-0) and main.rs (No differences) in separate sections. |
+| [`1659-673-m2-history-block-frame.png`](1659-673-m2-history-block-frame.png) | #673 | Second History block selected; Diff Prev opens hello.txt #1 vs #2. |
+| [`1660-673-m2-checks.txt`](1660-673-m2-checks.txt) | #673 | GUI suite 537 passed; live run stopped every process; prose and diff checks. |

@@ -1,0 +1,16 @@
+EV-010 1660 — M2 checks (issue #673, 2026-12-13)
+
+- GUI suite: 537 passed, 0 failed, 1 ignored.
+- GUI binary built from this branch for the live frames.
+- Live frames 1658 (multi-file diff sections) and 1659 (second-block Diff Prev)
+  written by the disposable screenshot driver on a loopback server; the helper
+  stopped its GUI and server, and a process check showed none left.
+- Single-target refusals still covered for the tools that need one row
+  (`Switch Workspace`, stream selection); Diff is no longer one of them.
+- No server, client or protocol change; the existing diff viewer, command
+  parsing and folder comparison are reused.
+- scripts/check-original-prose.sh: ok.
+- git diff --check: clean.
+
+Evidence index: 1654, 1655 and 1656 are reserved by the #683, #685 and #667
+lanes (unmerged), so this lane uses 1657-1660 by lane order.
