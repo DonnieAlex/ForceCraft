@@ -1,0 +1,30 @@
+EV-010 1654 — rotated audit segment anchor (issue #683, 2026-12-13)
+
+Rotation now moves the chain anchor with the file. The active `<log>.head`
+becomes `<log>.1.head` beside `<log>.1`; later backups shift their anchors
+through the same numbered names, and anchors for backups dropped by the backup
+cap are removed with those files. The new active file starts a fresh anchor at
+genesis. The verifier already reads `<segment>.head`, so a shortened rotated
+tail is now reported as a truncated tail instead of being only structurally
+checked. The chain format, the 256 MiB default cap, the backup count and the
+rotation names are unchanged.
+
+Focused tests (server binary, `--test-threads=4`):
+
+- rotation_moves_the_segment_anchor_to_the_backup_name ... ok
+- verifier_accepts_an_anchored_rotated_segment ... ok
+- verifier_rejects_a_shortened_rotated_segment ... ok
+- chain_continues_in_the_new_segment_after_rotation_and_restart ... ok
+- rotation_keeps_newest_records_current_and_rolls_numbered_backups ... ok
+- rotation_drops_numbered_backups_left_by_a_larger_previous_cap ... ok
+
+The stale-backup case now also asserts that a leftover `<log>.3.head` is
+removed with the `<log>.3` that the cap drops.
+
+The lock-recovery audit test now holds the audit test lock across setting its
+audit environment and the run, so the rotation tests cannot swap the log path
+under it. Filter `audit`: 26 passed, 0 failed.
+
+scripts/check-original-prose.sh: ok.
+scripts/check-evidence-index.sh: ok.
+git diff --check: clean.

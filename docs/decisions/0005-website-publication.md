@@ -160,8 +160,9 @@ Source lives and does not make the working repository readable.
 - [PENDING] No separate public site repository or publication issue exists.
 - [PENDING] The site's status values and screenshots are from December 2026 and
   must be refreshed if the site is ever published.
-- [PENDING] Release signing is checksum-only (#461); site copy must not imply
-  otherwise.
+- [PENDING] Release signing is checksum-only by policy: the signing key is
+  optional and none is configured, so no `.asc` asset is published. Site copy
+  must not imply a signature.
 
 ## 9. Conditions for revisiting
 

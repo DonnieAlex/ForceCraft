@@ -1,0 +1,51 @@
+EV-010 1655 — lazy-revision flag is explicitly inert in store mode (issue #685, 2026-12-13)
+
+Decision: make the flag explicitly inert in store mode rather than run the
+lazy pass at the end of the whole-map fallback. The forced experiment already
+measured why: 12,001 single-revision histories dropped, resident RSS unchanged
+at 62.7 MiB and post-sync idle worse at 102.4 MiB versus 92.3 MiB. A
+single-revision history is small next to the record and dropping it does not
+remove the record from the map, so a second attempt would not differ.
+
+Code:
+
+- `Flags::lazy_revisions_ignored()` is true when both flags are set, and
+  `Flags::warn_inert()` prints one notice at startup.
+- `apply_lazy_revisions` returns zero in store mode before walking the map, so
+  the pass cannot quietly drop histories on a materialized fallback map.
+- The notice: `forcecraft: FORCECRAFT_METADATA_LAZY_REVISIONS has no effect with
+  FORCECRAFT_METADATA_STORE=1: the deferred load keeps no file map, and the
+  snapshot fallback that materializes it does not re-run the pass; the flag is
+  ignored`.
+- Command semantics, ordering and access answers are unchanged; store read
+  paths are untouched.
+
+Live startup, server binary, loopback, empty root, stopped with SIGTERM:
+
+```text
+both flags:
+forcecraft: metadata flags lazy_revisions=true store=true shadow=false shadow_sample=1000 shadow_store=false shadow_store_sample=1000 stats_secs=0 cache_entries=10000 cache_bytes=67108864
+forcecraft: FORCECRAFT_METADATA_LAZY_REVISIONS has no effect with FORCECRAFT_METADATA_STORE=1: the deferred load keeps no file map, and the snapshot fallback that materializes it does not re-run the pass; the flag is ignored
+forcecraft: listening on 127.0.0.1:26855 (root /home/alessio/OpenCodeProjects/p4d/small-work/685-work/root)
+
+lazy only:
+forcecraft: metadata flags lazy_revisions=true store=false shadow=false shadow_sample=1000 shadow_store=false shadow_store_sample=1000 stats_secs=0 cache_entries=10000 cache_bytes=67108864
+(no notice)
+```
+
+Tests, server binary, `--test-threads=4`:
+
+- `metadata::tests::lazy_revisions_are_explicitly_inert_with_the_store_load`:
+  the store flag reports the lazy flag as ignored, the deferred load keeps no
+  map, the eager load keeps its one history untouched under both flags, and the
+  same flag still drops it without store mode. ok.
+- filter `lazy`: 48 passed, 0 failed.
+- `cargo check -p forcecraft`: ok.
+
+Docs: `docs/observability.md` variable table and store-mode paragraph;
+`docs/load-benchmarks.md` resident-state section.
+
+`scripts/check-original-prose.sh`: ok. `git diff --check`: clean.
+Evidence index: 1654 is reserved by the #683 lane (PR #692, unmerged), so this
+record is 1655 by lane order; the numbered set becomes contiguous 1-1655 when
+both land.

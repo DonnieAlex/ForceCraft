@@ -2143,7 +2143,8 @@ fn last_audit_record(path: &str) -> std::io::Result<Option<serde_json::Value>> {
 }
 
 /// Rotate before a write when the active file reached the size cap. A rotation
-/// starts a new chain segment and resets its anchor.
+/// starts a new chain segment; the anchor for the rotated file moves to the
+/// matching backup name and the new active file starts a fresh one.
 fn rotate_audit_if_needed(guard: &mut Option<AuditSink>, path: &str) {
     let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
         .ok()
@@ -2264,8 +2265,49 @@ fn open_audit_file(path: &str) -> std::io::Result<File> {
     Ok(file)
 }
 
+/// Move the chain anchor sidecar belonging to `from` to the sidecar name for
+/// `to`, when one exists.
+///
+/// Chaining is optional, so a missing source anchor is not a failure: the
+/// rotated file stays unanchored exactly as it was before rotation.
+fn move_anchor_with(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    failures: &mut Vec<String>,
+) {
+    let source = auditchain::anchor_path(from);
+    if !source.is_file() {
+        return;
+    }
+    let target = auditchain::anchor_path(to);
+    if let Err(error) = std::fs::rename(&source, &target) {
+        failures.push(format!(
+            "cannot move {} to {}: {error}",
+            source.display(),
+            target.display()
+        ));
+    }
+}
+
+/// Remove the anchor sidecar for `path` when one exists, without failing when
+/// it was never written.
+fn remove_anchor(path: &std::path::Path, failures: &mut Vec<String>) {
+    let anchor = auditchain::anchor_path(path);
+    if !anchor.is_file() {
+        return;
+    }
+    if let Err(error) = std::fs::remove_file(&anchor) {
+        failures.push(format!("cannot remove {}: {error}", anchor.display()));
+    }
+}
+
 /// Shift the audit log through `backups` numbered files so the active log can
 /// keep accepting records instead of going silent at the size cap.
+///
+/// A chained log has an anchor sidecar (`<log>.head`) that describes its newest
+/// record. The sidecar moves with the file through the same numbered names
+/// (`<log>.1.head` beside `<log>.1`), so a rotated segment can still be checked
+/// for a shortened tail. Backups dropped by the cap lose their sidecar too.
 ///
 /// Returns an error naming every filesystem step that failed. A caller must not
 /// report success unless the active file was renamed to a backup (or there was
@@ -2280,20 +2322,32 @@ fn rotate_audit_log(path: &str, backups: usize) -> Result<(), String> {
             continue;
         }
         let to = format!("{path}.{}", index + 1);
-        if let Err(error) = std::fs::rename(&from, &to) {
-            failures.push(format!("cannot move {from} to {to}: {error}"));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => move_anchor_with(
+                std::path::Path::new(&from),
+                std::path::Path::new(&to),
+                &mut failures,
+            ),
+            Err(error) => failures.push(format!("cannot move {from} to {to}: {error}")),
         }
     }
     if backups > 0 {
         if existed {
             let target = format!("{path}.1");
-            if let Err(error) = std::fs::rename(path, &target) {
-                failures.push(format!("cannot move {path} to {target}: {error}"));
+            match std::fs::rename(path, &target) {
+                Ok(()) => move_anchor_with(
+                    active,
+                    std::path::Path::new(&target),
+                    &mut failures,
+                ),
+                Err(error) => failures.push(format!("cannot move {path} to {target}: {error}")),
             }
         }
     } else if existed {
         if let Err(error) = std::fs::remove_file(path) {
             failures.push(format!("cannot remove {path}: {error}"));
+        } else {
+            remove_anchor(active, &mut failures);
         }
     }
     // A previous run may have used a larger cap, leaving higher-numbered files
@@ -2322,6 +2376,8 @@ fn rotate_audit_log(path: &str, backups: usize) -> Result<(), String> {
                             "cannot remove {}: {error}",
                             entry.path().display()
                         ));
+                    } else {
+                        remove_anchor(&entry.path(), &mut failures);
                     }
                 }
             }
@@ -3483,12 +3539,37 @@ struct ShelveState {
 /// A finalized content body: bytes (only when small), blob id, size and p4 MD5.
 /// Keeping this shape separate from `Vec<u8>` lets commit paths carry a lazy
 /// blob through without materializing it.
+///
+/// `source` is the spool file a chunked submit already streamed. The archive
+/// mirror can be published by moving that file instead of reassembling every
+/// chunk into a second copy of the body.
 #[derive(Clone)]
 struct ContentSnapshot {
     content: Vec<u8>,
     content_id: String,
     content_size: u64,
     content_digest: String,
+    source: Option<ArchiveSource>,
+}
+
+/// Spool file kept alive until its chunked body reaches the archive mirror.
+/// The last clone removes the file when the mirror fallback could not move it,
+/// so a rejected or failed submit does not leave a multi-GiB spool behind.
+#[derive(Clone)]
+struct ArchiveSource(Arc<PathBuf>);
+
+impl ArchiveSource {
+    fn path(&self) -> &Path {
+        self.0.as_path()
+    }
+}
+
+impl Drop for ArchiveSource {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) == 1 {
+            let _ = std::fs::remove_file(self.0.as_path());
+        }
+    }
 }
 
 impl ContentSnapshot {
@@ -3498,6 +3579,7 @@ impl ContentSnapshot {
             content_id: String::new(),
             content_size: 0,
             content_digest: md5_hex(b""),
+            source: None,
         }
     }
 
@@ -3514,7 +3596,14 @@ impl ContentSnapshot {
             content_id,
             content_size,
             content_digest,
+            source: None,
         }
+    }
+
+    /// Attach the spool file that already holds this body.
+    fn with_source(mut self, path: PathBuf) -> Self {
+        self.source = Some(ArchiveSource(Arc::new(path)));
+        self
     }
 
     fn from_memory(root: &str, mut content: Vec<u8>) -> std::io::Result<Self> {
@@ -3527,6 +3616,7 @@ impl ContentSnapshot {
             content_id: id,
             content_size: size,
             content_digest: digest,
+            source: None,
         })
     }
 
@@ -3967,7 +4057,18 @@ impl Spool {
         self.release_spool_bytes();
     }
 
-    fn commit(mut self, root: &str) -> std::io::Result<ContentSnapshot> {
+    fn commit(self, root: &str) -> std::io::Result<ContentSnapshot> {
+        self.commit_with(root, false)
+    }
+
+    /// Commit a submit spool and keep the streamed file when the body was
+    /// chunked, so the archive mirror can move it instead of rebuilding the
+    /// body from every chunk. Shelf copies still use [`Spool::commit`].
+    fn commit_with(
+        mut self,
+        root: &str,
+        keep_source: bool,
+    ) -> std::io::Result<ContentSnapshot> {
         if let Err(error) = self.finalize() {
             self.remove_info();
             return Err(error);
@@ -3989,18 +4090,20 @@ impl Spool {
         if size >= CHUNK_THRESHOLD && chunk_store_enabled() {
             match chunk_body_file(root, &self.path, &digest, &id) {
                 Ok(manifest_id) => {
+                    self.remove_info();
+                    let snapshot =
+                        ContentSnapshot::from_parts(Vec::new(), manifest_id, size, digest);
+                    if keep_source {
+                        self.committed = true;
+                        return Ok(snapshot.with_source(self.path.clone()));
+                    }
+                    // Keep `committed` false on failure so Drop retries the
+                    // unlink instead of leaving the spool for the stale sweep.
                     if let Err(error) = std::fs::remove_file(&self.path) {
-                        self.remove_info();
                         return Err(error);
                     }
-                    self.remove_info();
                     self.committed = true;
-                    return Ok(ContentSnapshot::from_parts(
-                        Vec::new(),
-                        manifest_id,
-                        size,
-                        digest,
-                    ));
+                    return Ok(snapshot);
                 }
                 Err(error) => {
                     self.remove_info();
@@ -6533,6 +6636,9 @@ fn run_server() -> std::io::Result<()> {
     if !quiet {
         metadata_flags.log();
     }
+    // Report settings the active load mode overrides instead of leaving them
+    // silently inert. The lazy pass cannot run on the deferred store load.
+    metadata_flags.warn_inert();
     if strict_wal_enabled() {
         eprintln!(
             "forcecraft: strict WAL mode enabled: each mutating command commits before \
@@ -7319,17 +7425,102 @@ fn chunk_body_bytes(root: &str, data: &[u8]) -> std::io::Result<(String, u64, St
     Ok((id, manifest.size, manifest.md5))
 }
 
+/// One chunk queued for hashing and publication by the shared worker set.
+struct ChunkJob {
+    index: usize,
+    root: String,
+    bytes: Vec<u8>,
+    reply: std::sync::mpsc::Sender<(usize, std::io::Result<(String, u64)>)>,
+}
+
+/// Fixed set of workers that hash and publish chunks for every chunked submit.
+/// A process-wide set bounds the threads and the queued chunk bytes even when
+/// several large submits overlap.
+struct ChunkWorkers {
+    senders: Vec<std::sync::mpsc::SyncSender<ChunkJob>>,
+    next: AtomicUsize,
+}
+
+/// At most four chunk workers, as a bounded change to the submit path.
+const CHUNK_WORKERS_MAX: usize = 4;
+/// Chunks queued per worker; with the largest chunk this bounds the queued
+/// bytes to a few tens of MiB instead of buffering the whole body.
+const CHUNK_QUEUE_DEPTH: usize = 2;
+
+/// Worker count from `FORCECRAFT_CHUNK_WORKERS`, clamped to 1..=4.
+fn chunk_worker_count() -> usize {
+    std::env::var("FORCECRAFT_CHUNK_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(CHUNK_WORKERS_MAX)
+        .clamp(1, CHUNK_WORKERS_MAX)
+}
+
+fn chunk_workers() -> &'static ChunkWorkers {
+    static WORKERS: OnceLock<ChunkWorkers> = OnceLock::new();
+    WORKERS.get_or_init(|| {
+        let count = chunk_worker_count();
+        let mut senders = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<ChunkJob>(CHUNK_QUEUE_DEPTH);
+            std::thread::spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    let outcome = write_blob(&job.root, &job.bytes)
+                        .map(|id| (id, job.bytes.len() as u64));
+                    let _ = job.reply.send((job.index, outcome));
+                }
+            });
+            senders.push(sender);
+        }
+        ChunkWorkers {
+            senders,
+            next: AtomicUsize::new(0),
+        }
+    })
+}
+
+/// Queue one chunk for hashing and publication. Blocks when the chosen worker
+/// is at its queue depth, which keeps the buffered bytes bounded.
+fn queue_chunk(
+    workers: &ChunkWorkers,
+    reply: &std::sync::mpsc::Sender<(usize, std::io::Result<(String, u64)>)>,
+    root: &str,
+    index: usize,
+    bytes: Vec<u8>,
+) -> std::io::Result<()> {
+    let slot = workers.next.fetch_add(1, Ordering::Relaxed) % workers.senders.len();
+    let job = ChunkJob {
+        index,
+        root: root.to_string(),
+        bytes,
+        reply: reply.clone(),
+    };
+    workers.senders[slot].send(job).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "chunk store worker stopped before the body was published",
+        )
+    })
+}
+
 /// Chunk a spooled body file without loading it whole. The caller already
 /// streamed the whole-body MD5 and SHA-256 while receiving the upload.
+///
+/// Boundaries stay a sequential content-defined scan, so ids are byte-identical
+/// to the one-worker form. Chunk hashing and publication run on the bounded
+/// worker set while the scan continues, instead of serialising every chunk
+/// digest after the body was already read once.
 fn chunk_body_file(
     root: &str,
     path: &std::path::Path,
     md5: &str,
     sha256: &str,
 ) -> std::io::Result<String> {
+    let workers = chunk_workers();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let mut file = File::open(path)?;
     let mut buffer = vec![0u8; TRANSFER_CHUNK];
-    let mut chunk: Vec<u8> = Vec::with_capacity(CHUNK_MAX);
+    let mut chunk: Vec<u8> = Vec::with_capacity(CHUNK_MIN);
     let mut chunker = BodyChunker::new();
     let mut chunks: Vec<(String, u64)> = Vec::new();
     let mut size = 0u64;
@@ -7339,19 +7530,56 @@ fn chunk_body_file(
             break;
         }
         size += read as u64;
-        for byte in &buffer[..read] {
-            chunk.push(*byte);
-            if chunker.push(*byte) {
-                let id = write_blob(root, &chunk)?;
-                chunks.push((id, chunk.len() as u64));
-                chunk.clear();
-                chunker.start_next();
+        let mut run_start = 0usize;
+        let table = gear_table();
+        let mut hash = chunker.hash;
+        let mut len = chunker.len;
+        for (index, &byte) in buffer[..read].iter().enumerate() {
+            hash = (hash << 1).wrapping_add(table[byte as usize]);
+            len += 1;
+            if (len >= CHUNK_MIN && (hash & CHUNK_MASK) == 0) || len >= CHUNK_MAX {
+                chunk.extend_from_slice(&buffer[run_start..=index]);
+                queue_chunk(workers, &reply_tx, root, chunks.len(), std::mem::take(&mut chunk))?;
+                chunks.push((String::new(), 0));
+                hash = 0;
+                len = 0;
+                run_start = index + 1;
             }
         }
+        chunker.hash = hash;
+        chunker.len = len;
+        chunk.extend_from_slice(&buffer[run_start..read]);
     }
     if !chunk.is_empty() {
-        let id = write_blob(root, &chunk)?;
-        chunks.push((id, chunk.len() as u64));
+        queue_chunk(workers, &reply_tx, root, chunks.len(), chunk)?;
+        chunks.push((String::new(), 0));
+    }
+    drop(reply_tx);
+
+    let expected = chunks.len();
+    let mut received = 0usize;
+    for (index, outcome) in reply_rx {
+        match outcome {
+            Ok((id, len)) => {
+                if index >= expected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "chunk worker returned an unknown chunk index",
+                    ));
+                }
+                chunks[index] = (id, len);
+            }
+            Err(error) => return Err(error),
+        }
+        received += 1;
+    }
+    if received != expected || chunks.iter().any(|(id, _)| id.is_empty()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!(
+                "chunk store published {received} of {expected} chunk(s); the body was not stored"
+            ),
+        ));
     }
     let manifest = BodyManifest {
         size,
@@ -25709,7 +25937,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let mut committed_spools: HashMap<String, ContentSnapshot> =
                         HashMap::with_capacity(spools.len());
                     for (depot, spool) in spools.drain() {
-                        committed_spools.insert(depot, spool.commit(root)?);
+                        committed_spools.insert(depot, spool.commit_with(root, true)?);
                     }
                     {
                         let mut st = state.write_ok();
@@ -28920,6 +29148,26 @@ fn write_archive_from_blob(root: &str, depot: &str, content_id: &str) -> std::io
 }
 
 fn write_archive_snapshot(root: &str, depot: &str, snapshot: &ContentSnapshot) -> std::io::Result<()> {
+    // A chunked submit already streamed its body to a spool file. Move that
+    // file into the mirror instead of rebuilding the body from its chunks; a
+    // cross-device move or keyword-expanded snapshot falls back below.
+    if let Some(source) = snapshot.source.as_ref() {
+        if let Some(rel) = safe_rel_path(depot) {
+            let path = format!("{}/archive/{}", root, rel);
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let _ = std::fs::remove_file(&path);
+            if std::fs::rename(source.path(), &path).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+                return Ok(());
+            }
+        }
+    }
     if !snapshot.content.is_empty() || snapshot.content_id.is_empty() {
         write_archive(root, depot, &snapshot.content)
     } else {
@@ -35013,6 +35261,16 @@ mod lock_enforcement_tests {
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        run_unlocked(root, state, messages)
+    }
+
+    /// The body of [`run`] for a caller that already holds the audit lock and
+    /// keeps it across setting the audit environment and the run.
+    fn run_unlocked(
+        root: &str,
+        state: &Arc<RwLock<State>>,
+        messages: &[Message],
+    ) -> Vec<Message> {
         let mut input = Vec::new();
         for message in messages {
             input.extend(encode(message));
@@ -35507,6 +35765,9 @@ mod lock_enforcement_tests {
 
     #[test]
     fn admin_recovers_an_orphaned_lock_and_records_the_audit() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let fixture = fixture("admin-recover", |state, _, _| {
             state.protects = super_protects();
             state.opened.insert(
@@ -35522,7 +35783,7 @@ mod lock_enforcement_tests {
             .put("", "the recorded workspace no longer exists")
             .put("", "//depot/a.bin");
 
-        let frames = run(&fixture.root_s, &fixture.state, &[recover]);
+        let frames = run_unlocked(&fixture.root_s, &fixture.state, &[recover]);
 
         assert!(saw(&frames, "lock recovered from unknown@orphan-ws"));
         let st = fixture.state.read_ok();
@@ -39782,6 +40043,85 @@ mod chunk_store_tests {
             start = *end;
         }
         assert_eq!(start, body.len());
+    }
+
+    #[test]
+    fn spooled_chunking_matches_the_in_memory_manifest() {
+        let root = scratch("spool-identical");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_binary(5 * 1024 * 1024 + 777);
+        let dir = root.join("tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("body.spool");
+        std::fs::write(&path, &body).unwrap();
+
+        let file_id = chunk_body_file(&root_s, &path, &md5_hex(&body), &sha256_hex(&body))
+            .expect("spooled chunking");
+        let (memory_id, size, digest) = chunk_body_bytes(&root_s, &body).unwrap();
+        assert_eq!(file_id, memory_id, "worker boundaries must match the in-memory scan");
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(digest, md5_hex(&body));
+        assert_eq!(read_blob(&root_s, &file_id).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_mirror_moves_a_chunked_spool_instead_of_rebuilding_it() {
+        let root = scratch("archive-source");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_text(2 * 1024 * 1024 + 3);
+        let (manifest, size, digest) = chunk_body_bytes(&root_s, &body).unwrap();
+        let dir = root.join("tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let spool = dir.join("body.spool");
+        std::fs::write(&spool, &body).unwrap();
+        let snapshot = ContentSnapshot::from_parts(Vec::new(), manifest.clone(), size, digest.clone())
+            .with_source(spool.clone());
+        let before = blob_files(&root).len();
+        write_archive_snapshot(&root_s, "//depot/big.txt", &snapshot).unwrap();
+        assert!(!spool.exists(), "the mirror move consumes the spool");
+        assert_eq!(
+            std::fs::read(root.join("archive/depot/big.txt")).unwrap(),
+            body
+        );
+        assert_eq!(
+            blob_files(&root).len(),
+            before,
+            "moving the spool must not rewrite chunks"
+        );
+        drop(snapshot);
+
+        // A source that cannot be moved falls back to reassembly.
+        let snapshot = ContentSnapshot::from_parts(Vec::new(), manifest, size, digest)
+            .with_source(dir.join("missing.spool"));
+        write_archive_snapshot(&root_s, "//depot/fallback.txt", &snapshot).unwrap();
+        assert_eq!(
+            std::fs::read(root.join("archive/depot/fallback.txt")).unwrap(),
+            body
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_submit_spool_is_kept_for_the_archive_and_dropped_for_a_shelf() {
+        let root = scratch("spool-source");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_binary(2 * 1024 * 1024 + 9);
+
+        let mut spool = Spool::create(&root_s).unwrap();
+        spool.append(&body).unwrap();
+        let kept = spool.commit_with(&root_s, true).expect("submit commit");
+        let source = kept.source.as_ref().expect("a chunked submit keeps its spool");
+        assert!(source.path().is_file(), "the spool stays until the archive move");
+        let path = source.path().to_path_buf();
+        drop(kept);
+        assert!(!path.exists(), "the last snapshot clone removes an unused spool");
+
+        let mut spool = Spool::create(&root_s).unwrap();
+        spool.append(&body).unwrap();
+        let plain = spool.commit(&root_s).expect("shelf commit");
+        assert!(plain.source.is_none(), "a shelf commit publishes only chunks");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -44183,6 +44523,11 @@ mod audit_tests {
         start_audit_limited(&log, 60, 2);
         std::fs::write(audit_backup(&log, 2), "{\"seq\":\"9998\"}\n").unwrap();
         std::fs::write(audit_backup(&log, 3), "{\"seq\":\"9999\"}\n").unwrap();
+        std::fs::write(
+            auditchain::anchor_path(&audit_backup(&log, 3)),
+            "{\"hash\":\"0\",\"records\":0}\n",
+        )
+        .unwrap();
 
         let log_text = log.to_string_lossy();
         for seq in 0..9 {
@@ -44195,6 +44540,10 @@ mod audit_tests {
         assert!(
             !audit_backup(&log, 3).exists(),
             "a stale backup beyond the cap must be removed"
+        );
+        assert!(
+            !auditchain::anchor_path(&audit_backup(&log, 3)).exists(),
+            "a stale backup anchor must be removed with its log"
         );
 
         stop_audit();
@@ -44502,6 +44851,142 @@ mod audit_tests {
         let report = auditchain::verify_path(&log).unwrap();
         assert!(report.ok(), "{report:?}");
         assert_eq!(report.records, 4);
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fill one segment, rotate it, and leave `audit.log.1` holding two
+    /// chained records with its anchor beside it and one record in the new
+    /// active segment.
+    ///
+    /// The small cap is set once: a normal record stays below it, one padded
+    /// record crosses it, and the next append therefore rotates.
+    fn rotate_a_two_record_segment(log: &std::path::Path) {
+        std::env::set_var("FORCECRAFT_AUDIT_MAX_BACKUPS", "2");
+        std::env::set_var("FORCECRAFT_AUDIT_MAX_BYTES", "2000");
+        append_chain_records(log, 1);
+        audit_record(
+            "alice",
+            "wsa",
+            "user-typemap",
+            &"p".repeat(4096),
+            None,
+            AUDIT_STATE_CHANGED,
+        );
+        append_chain_records(log, 1);
+    }
+
+    #[test]
+    fn rotation_moves_the_segment_anchor_to_the_backup_name() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate-anchor");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        rotate_a_two_record_segment(&log);
+
+        let rotated = audit_backup(&log, 1);
+        let rotated_anchor = auditchain::anchor_path(&rotated);
+        assert!(
+            rotated_anchor.is_file(),
+            "the rotated segment must keep its anchor: {}",
+            rotated_anchor.display()
+        );
+        let anchor = auditchain::read_anchor(&rotated)
+            .unwrap()
+            .expect("rotated anchor");
+        let rotated_lines = audit_lines(&rotated);
+        assert_eq!(rotated_lines.len(), 2, "{rotated_lines:#?}");
+        assert_eq!(anchor.records, 2);
+        assert_eq!(anchor.hash, rotated_lines[1]["hash"].as_str().unwrap());
+
+        // The new active segment gets its own anchor, not the rotated one.
+        let active_anchor = auditchain::read_anchor(&log)
+            .unwrap()
+            .expect("active anchor");
+        let active_lines = audit_lines(&log);
+        assert_eq!(active_lines.len(), 1, "{active_lines:#?}");
+        assert_eq!(active_anchor.records, 1);
+        assert_eq!(
+            active_anchor.hash,
+            active_lines[0]["hash"].as_str().unwrap()
+        );
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verifier_accepts_an_anchored_rotated_segment() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate-anchor-ok");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        rotate_a_two_record_segment(&log);
+
+        let report = auditchain::verify_path(audit_backup(&log, 1)).unwrap();
+        assert!(report.ok(), "{report:?}");
+        assert!(report.anchored, "the rotated anchor must be compared");
+        assert_eq!(report.records, 2);
+
+        let active = auditchain::verify_path(&log).unwrap();
+        assert!(active.ok(), "{active:?}");
+        assert!(active.anchored);
+        assert_eq!(active.records, 1);
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verifier_rejects_a_shortened_rotated_segment() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate-anchor-truncate");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        rotate_a_two_record_segment(&log);
+
+        let rotated = audit_backup(&log, 1);
+        let lines = audit_lines(&rotated);
+        rewrite_audit_lines(&rotated, &lines[..1]);
+
+        let report = auditchain::verify_path(&rotated).unwrap();
+        assert!(!report.ok(), "a shortened rotated tail must not verify");
+        let failure = report.failure.unwrap();
+        assert_eq!(failure.line, Some(2), "{failure:?}");
+        assert!(
+            failure.message.contains("truncated tail"),
+            "{failure:?}"
+        );
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chain_continues_in_the_new_segment_after_rotation_and_restart() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate-anchor-restart");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        rotate_a_two_record_segment(&log);
+        let before = audit_lines(&log);
+
+        // Simulate a process restart: drop the cached handle, keep the paths.
+        reset_audit_log_for_tests();
+        append_chain_records(&log, 1);
+
+        let after = audit_lines(&log);
+        assert_eq!(after.len(), before.len() + 1, "{after:#?}");
+        assert_eq!(after.last().unwrap()["prev"], before.last().unwrap()["hash"]);
+        assert_eq!(after.last().unwrap()["seq"], before.len() as u64 + 1);
+
+        let active = auditchain::verify_path(&log).unwrap();
+        assert!(active.ok(), "{active:?}");
+        assert!(active.anchored);
+        let rotated = auditchain::verify_path(&audit_backup(&log, 1)).unwrap();
+        assert!(rotated.ok(), "{rotated:?}");
+        assert!(rotated.anchored);
 
         stop_audit();
         let _ = std::fs::remove_dir_all(&root);
@@ -46891,7 +47376,7 @@ mod metadata_read_tests {
 
         let mut state = populated_state();
         let (root, root_s) = persisted("lazy-history", &mut state);
-        let flags = metadata::Flags {
+        let mut flags = metadata::Flags {
             lazy_revisions: true,
             store: true,
             shadow: false,
@@ -46901,7 +47386,11 @@ mod metadata_read_tests {
             stats_secs: 0,
         };
         let mut loaded = metadata::load(&root_s).expect("persisted state");
+        // The lazy pass is eager-only now; drop the histories through that
+        // path, then let the handlers read them back from the store.
+        flags.store = false;
         assert_eq!(metadata::apply_lazy_revisions(&mut loaded, &flags), 4);
+        flags.store = true;
         assert!(loaded
             .files
             .get("//depot/a.txt")
@@ -47480,7 +47969,7 @@ mod metadata_read_tests {
             );
         }
         let (root, root_s) = persisted("listing-large", &mut state);
-        let flags = metadata::Flags {
+        let mut flags = metadata::Flags {
             lazy_revisions: true,
             store: true,
             shadow: false,
@@ -47490,7 +47979,11 @@ mod metadata_read_tests {
             stats_secs: 0,
         };
         let mut loaded = metadata::load(&root_s).expect("persisted state");
+        // The lazy pass is eager-only now; drop the histories through that
+        // path, then prove the listing does not hydrate them from the store.
+        flags.store = false;
         assert_eq!(metadata::apply_lazy_revisions(&mut loaded, &flags), 1500);
+        flags.store = true;
         assert!(loaded
             .files
             .values()

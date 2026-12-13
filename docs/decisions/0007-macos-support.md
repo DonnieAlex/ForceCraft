@@ -129,8 +129,9 @@ not add macOS install steps to the server guide or the cross-machine test.
 - [PENDING] Two roadmap documents still list "macOS support" among remaining
   items. That wording is a backlog phrase, not a commitment; the next roadmap
   refresh should point it at this record.
-- [PENDING] Release signing is checksum-only (#461); a macOS build would need
-  its own signed and notarized path.
+- [PENDING] Release signing is checksum-only by policy (the signing key is
+  optional and none is configured); a macOS build would need its own signed and
+  notarized path.
 
 ## 8. Conditions for revisiting
 

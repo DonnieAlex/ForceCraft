@@ -852,6 +852,45 @@ download check used a 1 MiB asset and the print resume check a 36-byte revision
 large-transfer throughput measurement is committed; treat the 4.6 GiB table
 above as the transfer baseline.
 
+## Large-body submit with the chunk store (2026-12-13, issue #667)
+
+The default chunk store splits a new body of 1 MiB or more into content-defined
+chunks at submit time. Two reused bodies were measured on a release build with
+the client and server pinned to the same four CPUs, loopback transport, one
+fresh root per variant, and one initial submit plus five 4 KiB edits per body
+(head, middle and tail overwrite, insertion at one third, deletion at two
+thirds). Only the named file is submitted, so each figure is one body.
+
+| Submit wall time | text 1,739,461,754 B | binary 2,093,796,556 B |
+|---|---:|---:|
+| Whole-body store (`FORCECRAFT_CHUNK_STORE=0`), median of six | 5.54 s | 6.75 s |
+| Chunked before the change, median of six | 8.05 s | 9.69 s |
+| Chunked after the change, median of six | 6.60 s | 8.11 s |
+| After vs whole-body | +19% | +20% |
+
+The first chunked binary submit is 8.42 s because it writes the unique chunks
+for the body (56 MB in 22 files); the five edits stay at 7.90-8.18 s. Text edits
+stay at 6.59-6.67 s.
+
+Attribution from an instrumented build (profiling code not shipped):
+
+| Phase | text | binary |
+|---|---:|---:|
+| Content-defined scan, old per-byte loop | 1.55 s | 1.89 s |
+| Content-defined scan, hoisted loop | 0.76 s | 0.92 s |
+| Chunk SHA-256 and publication | overlapped with the scan | overlapped with the scan |
+| `chunk_body_file` total after (scan, spool read, manifest) | 0.94 s | 1.13 s |
+| Archive mirror, old (reassemble every chunk) | ~0.65 s | ~0.65 s |
+| Archive mirror, new (move the submit spool) | <0.05 s | <0.05 s |
+
+The scan is the dominant phase. Per-chunk SHA-256 and publication run on up to
+four bounded workers while the scan continues; with one worker the digest also
+overlap the scan on this host, so the worker count shortened the digest phase
+but the scan still bounded the total. Boundary decisions stay on the single
+scan, and the stored chunk ids were byte-identical to the pre-change ids for
+the same workload. The archive mirror now moves the spool file the submit
+already streamed instead of rebuilding the body from its chunks.
+
 ## Targeted sync at 200k files (2026-11-28, default)
 
 Both metadata paths are off; the 200,001 file rows are synthetic clones of one
@@ -906,6 +945,13 @@ RSS at 62.7 MiB (default 62.7 MiB) and post-sync idle RSS at 102.4 MiB
 (default 92.3 MiB), so the experiment was not kept. A single-revision history
 is small next to the rest of the record, and dropping it does not remove the
 record from the map.
+
+Since issue #685 the flag is explicitly inert in store mode rather than
+silently ignored: `apply_lazy_revisions` returns zero when both flags are set,
+and startup prints one notice that `FORCECRAFT_METADATA_LAZY_REVISIONS` has no
+effect with `FORCECRAFT_METADATA_STORE=1`. A test pins that the store-backed
+load keeps its full histories while the eager path still drops them. Keep the
+two flags separate: the eager path still uses the lazy pass.
 
 Exact commands (from the worktree; the same root is reused):
 
@@ -1005,8 +1051,10 @@ persistent sessions, 16,000 iterations each, `user-property -a -n k -v
 
 Both segments verify: `audit chain ok: 62,306 record(s)` and `audit chain ok:
 1,701 record(s)`. Only one backup exists after one rotation, as configured.
-The rotated segment has no `.1.head` anchor, so its tail shortening is only
-detectable structurally; filed as issue #683 rather than fixed here.
+That run predates the rotation-anchor fix in #683: the rotated segment had no
+`.1.head` anchor, so its tail shortening was only detectable structurally. The
+writer now moves the anchor with the rotated file (`<log>.1.head` beside
+`<log>.1`) and the verifier compares it.
 
 ### Summary
 
