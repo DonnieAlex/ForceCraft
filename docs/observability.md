@@ -20,8 +20,8 @@ forcecraft: metadata stats load_rows=... load_revisions=... load_ms=...
 
 | Variable | Default | Effect |
 |---|---|---|
-| `FORCECRAFT_METADATA_LAZY_REVISIONS` | off | Reserved for the lazy-revision workstream. |
-| `FORCECRAFT_METADATA_STORE` | off | Reserved for the store read switch. |
+| `FORCECRAFT_METADATA_LAZY_REVISIONS` | off | Drops clean single-revision histories from the eager file map. Ignored in store mode (see below). |
+| `FORCECRAFT_METADATA_STORE` | off | Answers reads from the metadata store and defers the whole-file map. |
 | `FORCECRAFT_METADATA_SHADOW` | off | Runs the legacy-map shadow comparison at startup. |
 | `FORCECRAFT_METADATA_SHADOW_SAMPLE` | 1000 | Rows sampled by the legacy shadow check. |
 | `FORCECRAFT_METADATA_SHADOW_STORE` | off | Runs the `MetadataStore` shadow comparison. |
@@ -33,6 +33,14 @@ forcecraft: metadata stats load_rows=... load_revisions=... load_ms=...
 `load_rows`/`load_revisions` describe the last load, not a running total.
 `listings` and `listing_rows` are cumulative. `shadow_mismatches` is the count
 of sampled rows that differed; it does not prove the whole database agrees.
+
+`FORCECRAFT_METADATA_LAZY_REVISIONS` has no effect with
+`FORCECRAFT_METADATA_STORE=1`. The store load defers the file map, so the eager
+lazy pass has nothing to trim; the whole-map fallback that later materializes
+the map does not re-run it. Setting both flags prints one startup notice and
+the flag is ignored; the map keeps its full histories. Forcing the pass after
+the fallback was measured with no resident gain and a worse post-sync idle
+([`load-benchmarks.md`](load-benchmarks.md#resident-state-cache-and-allocator--20001-files--68001-revisions-2026-12-13-issue-670)).
 
 ## 2. Admission and connection counters
 
@@ -174,7 +182,10 @@ The writer also maintains `<log>.head`, a `0600` JSON anchor holding the newest
 `hash` and record count. It is written after the log line is flushed and synced.
 The anchor is what makes a shortened tail detectable: without it, the records
 that remain can be internally consistent but the verifier cannot know that more
-existed. If an older, unchained log is adopted in place, the first chained
+existed. At rotation the anchor moves with the file (`<log>.1.head` beside
+`<log>.1`) and the new active file starts a fresh anchor, so each segment is
+checked against its own anchor and a shortened rotated segment is rejected too.
+If an older, unchained log is adopted in place, the first chained
 record starts a new segment; earlier lines are ignored by the verifier.
 
 Verify a log with the small standalone binary built beside the server:

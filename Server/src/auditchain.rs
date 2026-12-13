@@ -31,8 +31,11 @@
 //! includes that attacker.
 //!
 //! Rotation renames the active file and starts a new chain segment at
-//! [`GENESIS_HASH`] in the new active file. A rotated file is verified on its
-//! own; the active file's anchor is reset with the segment.
+//! [`GENESIS_HASH`] in the new active file. The rotated file's anchor moves
+//! with it to the matching backup name (`audit.log.1.head` beside
+//! `audit.log.1`), so a rotated segment is verified against its own anchor; the
+//! new active file starts a fresh anchor. Both segments are verified on their
+//! own.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
