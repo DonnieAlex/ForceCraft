@@ -1,0 +1,43 @@
+Internal drag live frame run (#672)
+===================================
+
+Binary:      gui-work/target/debug/forcecraft-gui (debug, rebuilt from this branch)
+Server:      existing forcecraft release binary, disposable loopback instance
+Client:      existing fcc release binary
+Display:     :0 (X11/Xwayland, shared; the helper owned and stopped its process)
+Sandbox:     gui-work/tmp/gui-screenshot.* (helper-owned, removed after each run)
+Isolation:   the helper created its own client spec, workspace, settings file
+             and loopback port; no hosted service was contacted.
+
+Commands (each run completed in under 30 seconds):
+
+  FORCECRAFT_GUI_SHOT_TMPDIR=gui-work/tmp \
+    scripts/gui-screenshot.sh \
+      --gui gui-work/target/debug/forcecraft-gui \
+      --server ForceCraft/target/release/forcecraft \
+      --fcc ForceCraft/target/release/fcc \
+      --view files \
+      --out gui-work/live-672/drag-preview.ppm \
+      --env FORCECRAFT_GUI_INTERNAL_DRAG=preview
+
+  ... --out gui-work/live-672/drag-pair-diff.ppm \
+      --env FORCECRAFT_GUI_INTERNAL_DRAG=diff
+
+  ... --out gui-work/live-672/preferences-dragdrop.ppm \
+      --env FORCECRAFT_GUI_DIALOG=preferences \
+      --env FORCECRAFT_GUI_PREF_PAGE=dragdrop
+
+Frames:
+  1628-drag-preview-frame.png
+    Files view with the internal payload preview: "3 file(s)" and
+    "Release on a target - Esc cancels".
+  1629-drag-pair-diff-frame.png
+    Diff window opened by the real drop handler in pair mode. Header:
+    "File pair: //depot/docs/readme.md vs //depot/src/hello.txt". The body is
+    the server's user-diff2 reply for that pair.
+  1630-preferences-dragdrop-frame.png
+    Preferences -> Drag and Drop with the new explanation. The three
+    "unavailable" rows are absent.
+
+Cleanup: the helper stopped the GUI and server it started. A process check
+afterwards showed no forcecraft-gui or forcecraft server owned by this run.

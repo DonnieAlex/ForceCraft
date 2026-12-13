@@ -1,0 +1,11 @@
+
+running 6 tests
+test multi_target_open_tests::a_multi_selection_is_no_longer_refused_for_open ... ok
+test multi_target_open_tests::opening_a_multi_selection_reports_every_file_even_when_it_cannot_launch ... ok
+test multi_target_open_tests::the_batch_bound_is_visible_and_applies_to_every_batch_action ... ok
+test multi_target_open_tests::a_browser_batch_names_the_items_beyond_the_bound ... ok
+test multi_target_open_tests::file_browser_directories_are_deduplicated_in_selection_order ... ok
+test multi_target_open_tests::selected_file_targets_keep_the_whole_file_selection_and_drop_folders ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 519 filtered out; finished in 0.05s
+
