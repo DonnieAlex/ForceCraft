@@ -4392,6 +4392,23 @@ The file branch of Get Latest writes no command-echo line to the Log panel.
 Other editable commands (Find File, Revision Graph, Time-lapse, and the rest)
 still show their literal chords in menus; only Get Latest reads the registry.
 
+## Resource analysis of long-running deployments (issue #638, 2026-12-13)
+
+A 93-minute sustained server run (three clients, mixed writes, idle and churn
+phases), a 30-minute desktop GUI idle-refresh soak, and the per-command latency
+attribution behind the findings in
+[`docs/resource-analysis-2026-12.md`](../../../resource-analysis-2026-12.md).
+Fixes for two findings are in their own PRs (#649 records 1599-1600; #648
+records 1601-1602). Records 1594-1598 belong to this analysis.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1594-638-server-soak.txt`](1594-638-server-soak.txt) | #638 | RSS 18.8 to 487 MB and tracks stored state; idle flat; churn leaves no residue; threads and descriptors flat; latency rises with history. |
+| [`1595-638-latency-attribution.txt`](1595-638-latency-attribution.txt) | #638 | Fresh root vs 93-minute root: changes and sync rise; fstat, print and opened stay at the 20 ms floor. |
+| [`1596-638-gui-soak.txt`](1596-638-gui-soak.txt) | #638 | GUI idle refresh: RSS 265 to 282 MB then flat from minute 18; 6 threads; 41 descriptors. |
+| [`1597-638-issues-filed.txt`](1597-638-issues-filed.txt) | #638 | Issues #648 to #654, one per finding, with PR mapping. |
+| [`1598-638-checks.txt`](1598-638-checks.txt) | #638 | Script syntax, prose, evidence index and whitespace checks for this PR. |
+
 ## Changes listing without a full copy (issue #649, 2026-12-13)
 
 `changes` copied every stored change record on each command and applied the

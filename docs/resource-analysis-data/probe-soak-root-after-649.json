@@ -1,0 +1,51 @@
+{
+  "fstat_seed": {
+    "reps": 15,
+    "failures": 0,
+    "p50_ms": 19.9,
+    "p95_ms": 34.3,
+    "max_ms": 37.9
+  },
+  "print_seed": {
+    "reps": 15,
+    "failures": 0,
+    "p50_ms": 20.1,
+    "p95_ms": 20.2,
+    "max_ms": 20.3
+  },
+  "opened": {
+    "reps": 15,
+    "failures": 0,
+    "p50_ms": 20.1,
+    "p95_ms": 20.2,
+    "max_ms": 20.2
+  },
+  "changes_m50_submitted": {
+    "reps": 15,
+    "failures": 0,
+    "p50_ms": 20.1,
+    "p95_ms": 23.0,
+    "max_ms": 24.3
+  },
+  "changes_m1_submitted": {
+    "reps": 15,
+    "failures": 0,
+    "p50_ms": 20.0,
+    "p95_ms": 22.1,
+    "max_ms": 22.2
+  },
+  "changes_all_submitted": {
+    "reps": 15,
+    "failures": 0,
+    "p50_ms": 149.3,
+    "p95_ms": 207.6,
+    "max_ms": 222.4
+  },
+  "sync_noop": {
+    "reps": 15,
+    "failures": 0,
+    "p50_ms": 68.2,
+    "p95_ms": 88.3,
+    "max_ms": 190.3
+  }
+}

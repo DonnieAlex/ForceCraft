@@ -1,0 +1,11 @@
+Issue #638 checks for the analysis PR (base cb19e74; CPU set 6,14,22,30; 4 threads).
+
+bash -n scripts/gui-soak.sh: passed.
+python3 -m py_compile scripts/resource-soak.py scripts/resource-probe.py: passed.
+scripts/check-original-prose.sh: ok.
+scripts/check-evidence-index.sh: numbered set 1-1598 contiguous (this PR owns 1594-1598).
+git diff --check: clean after LF line endings were set for the copied CSV and JSON
+artefacts and the harness writer (csv lineterminator="\n").
+
+No server or GUI code changed in this PR, so cargo tests and parity runs are
+run by the two fix PRs (#655, #656) against the same base.
