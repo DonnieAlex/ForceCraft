@@ -3,8 +3,9 @@ Internal drag and drop (#672): gesture, payload and refusal design
 
 Drag source
 -----------
-- Table rows (Files, Pending, Submitted) and tree nodes register a pending
-  press only while the primary button is down and the pointer is over the row.
+- Table rows (Files list, Files thumbnail grid, Pending, Submitted) and tree
+  nodes register a pending press only while the primary button is down and the
+  pointer is over the row or tile.
 - The pending press becomes an active drag after 5 points of pointer travel.
   Below that distance the release stays an ordinary click, so plain,
   Shift-click, Ctrl-click, double-click and keyboard selection are unchanged.

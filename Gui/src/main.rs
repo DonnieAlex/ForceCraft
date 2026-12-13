@@ -51386,6 +51386,8 @@ impl App {
         let mut clicked_shift = false;
         let mut opened = None;
         let mut secondary: Option<(usize, Rect)> = None;
+        let mut drag_press: Option<(DragKind, String)> = None;
+        let mut drop_hit: Option<DropTarget> = None;
         let inner = ui.allocate_new_ui(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -51427,6 +51429,32 @@ impl App {
                             );
                             if scroll_to == Some(index) {
                                 response.scroll_to_me(Some(Align::Center));
+                            }
+                            if let Some(target) = self.drop_target_for_row(tab, row) {
+                                if response.contains_pointer()
+                                    && ui.input(|input| {
+                                        input.pointer.button_down(
+                                            egui::PointerButton::Primary,
+                                        )
+                                    })
+                                    && self.internal_drag.is_none()
+                                {
+                                    if let Some(payload) =
+                                        self.drag_payload_for_row(tab, index, row)
+                                    {
+                                        drag_press = Some(payload);
+                                    }
+                                }
+                                if self.active_internal_drag().is_some()
+                                    && response.contains_pointer()
+                                    && ui.input(|input| {
+                                        input.pointer.button_released(
+                                            egui::PointerButton::Primary,
+                                        )
+                                    })
+                                {
+                                    drop_hit = Some(target);
+                                }
                             }
                             let selected = selected_set.contains(&index)
                                 || (selected_set.is_empty() && selected_row == Some(index));
@@ -51651,6 +51679,16 @@ impl App {
                 })
             },
         );
+        if let Some((kind, label)) = drag_press {
+            if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
+                self.begin_internal_drag(kind, label, pointer);
+            }
+        }
+        if let Some(target) = drop_hit {
+            if self.drop_internal_drag_on(target) {
+                return;
+            }
+        }
         let offset = inner.inner.state.offset.y.max(0.0);
         if (offset - self.thumb_scroll).abs() > 0.5 {
             self.mark_ui_dirty();

@@ -1,8 +1,13 @@
 == cargo check ==
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.09s
+    Checking forcecraft-gui v0.2.0 (/home/alessio/OpenCodeProjects/p4d/fc-wt-gui-dnd/Gui)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.28s
+
+== full GUI tests ==
+
+test result: ok. 529 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.11s
+
 
 == screenshot helper tests ==
-ok - unreadable seed script is refused
 
 44 passed, 0 failed
 
