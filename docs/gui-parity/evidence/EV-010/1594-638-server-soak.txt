@@ -1,0 +1,21 @@
+Issue #638: 93-minute sustained server run (base cb19e74, FORCECRAFT_METADATA_STORE=1).
+
+Command: taskset -c 6,14,22,30 python3 scripts/resource-soak.py --server-bin <forcecraft> --fcc-bin <fcc> --work <dir> --plan load:2400,idle:1260,churn:420,load:1500 --sample-secs 60 --churn-rounds 3 --churn-items 12 --store --seed-files 200 --file-bytes 4096
+
+Plan: load 0-40 min, idle 40-61, churn 61-68 (three rounds of twelve clients, labels and changelists; 288 operations, no errors), load 68-93.
+Samples: 93 rows, one per minute (docs/resource-analysis-data/server-soak-samples.csv).
+
+Measure            first minute   first hour        last hour         end
+RSS (kB)           18,784         avg 184,506       avg 406,619       486,860 (max 492,108)
+Threads            6              avg 6.0           avg 6.5           4 (max 8)
+Open fds           22             avg 21.7          avg 22.1          19 (max 25)
+metadata.db        2.8 MB                                             97.0 MB
+WAL / SHM          -                                                  5.2 MB max / 32 KB
+Blob store         5.7 MB/1,774                                       592.3 MB/69,153 files
+tmp/ entries       4                                                  0 (max 4)
+p50/p95/p99 ms     20.3/29.3/37.7  avg 23.8/63.7/91.4  avg 28.8/127.3/188.0
+
+First hour = load minutes 1-39; last hour = load minutes 33-39 and 68-93.
+Idle (rows 41-60): RSS 317,232 kB, changed by 4 kB; metadata unchanged.
+Churn: metadata +24,576 bytes; RSS unchanged at 317,236 kB.
+Reproduction of the per-command attribution is in 1595.

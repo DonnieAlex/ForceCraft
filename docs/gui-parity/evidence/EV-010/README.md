@@ -4397,10 +4397,40 @@ still show their literal chords in menus; only Get Latest reads the registry.
 `shelve -c N` on a pending changelist with no opened files opened a shelve
 transfer with zero files and sent no release, so the client waited for its
 120 s read timeout. The reply now matches the reference reply for the same
-case (start line, then the short refusal, then a release). Records 1594-1602
-belong to #638, #649 and #648 and are not on this base.
+case (start line, then the short refusal, then a release). Records 1601-1602
+belong to #648 and are not on this base.
 
 | Artifact | Task | Observation |
 |---|---|---|
 | [`1603-652-shelve-empty.txt`](1603-652-shelve-empty.txt) | #652 | Before 122.04 s; after 0.019 s; reference reply shown for comparison. |
 | [`1604-652-checks.txt`](1604-652-checks.txt) | #652 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+
+## Resource analysis of long-running deployments (issue #638, 2026-12-13)
+
+A 93-minute sustained server run (three clients, mixed writes, idle and churn
+phases), a 30-minute desktop GUI idle-refresh soak, and the per-command latency
+attribution behind the findings in
+[`docs/resource-analysis-2026-12.md`](../../../resource-analysis-2026-12.md).
+Fixes for two findings are in their own PRs (#649 records 1599-1600; #648
+records 1601-1602). Records 1594-1598 belong to this analysis.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1594-638-server-soak.txt`](1594-638-server-soak.txt) | #638 | RSS 18.8 to 487 MB and tracks stored state; idle flat; churn leaves no residue; threads and descriptors flat; latency rises with history. |
+| [`1595-638-latency-attribution.txt`](1595-638-latency-attribution.txt) | #638 | Fresh root vs 93-minute root: changes and sync rise; fstat, print and opened stay at the 20 ms floor. |
+| [`1596-638-gui-soak.txt`](1596-638-gui-soak.txt) | #638 | GUI idle refresh: RSS 265 to 282 MB then flat from minute 18; 6 threads; 41 descriptors. |
+| [`1597-638-issues-filed.txt`](1597-638-issues-filed.txt) | #638 | Issues #648 to #654, one per finding, with PR mapping. |
+| [`1598-638-checks.txt`](1598-638-checks.txt) | #638 | Script syntax, prose, evidence index and whitespace checks for this PR. |
+
+## Changes listing without a full copy (issue #649, 2026-12-13)
+
+`changes` copied every stored change record on each command and applied the
+`-m` limit last. The listing now filters and sorts references under the same
+read guard and clones only the rows it returns. Output, visibility checks and
+ordering are unchanged. Records 1594-1598 belong to the analysis lane (#638);
+records 1599-1600 belong to this lane.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1599-649-changes-probe.txt`](1599-649-changes-probe.txt) | #649 | On the 93-minute soak root, `changes -m 1` p50 fell from 40.7 ms to 20.0 ms and `-m 50` from 42.7 ms to 20.1 ms; seven variants give identical output. |
+| [`1600-649-checks.txt`](1600-649-checks.txt) | #649 | Server tests, workspace check, parity 42/42, parity-authz 70/70 and parity-server 81/81 with the reference server. |

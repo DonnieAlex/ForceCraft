@@ -1,0 +1,16 @@
+Issue #638: per-command latency on a fresh seed root and on the 93-minute root (base cb19e74).
+
+Command: taskset -c 6,14,22,30 python3 scripts/resource-probe.py --fcc-bin <fcc> --port <port> --work <dir>/ws/w0 --user load_w0 --client w0 --home <scratch> --reps 15
+Read-only; one client invocation at a time; p50 and p95 in ms.
+
+command                       seed root p50   93-minute root p50   93-minute root p95
+fstat_seed                    20.1            20.1                 21.0
+print_seed                    20.1            20.1                 20.3
+opened                        20.1            20.1                 20.2
+changes_m50_submitted         20.1            43.4                 56.7
+changes_m1_submitted          20.1            44.0                 56.3
+changes_all_submitted         20.1            222.1                229.9
+sync_noop                     20.1            74.9                 82.5
+
+20.1 ms is the per-invocation floor. The rise is in changes (fixed in PR for #649)
+and sync (finding #654, cause not isolated). Raw JSON: docs/resource-analysis-data/probe-*.json.
