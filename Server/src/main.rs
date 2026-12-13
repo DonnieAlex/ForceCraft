@@ -47108,7 +47108,7 @@ mod metadata_read_tests {
 
         let mut state = populated_state();
         let (root, root_s) = persisted("lazy-history", &mut state);
-        let flags = metadata::Flags {
+        let mut flags = metadata::Flags {
             lazy_revisions: true,
             store: true,
             shadow: false,
@@ -47118,7 +47118,11 @@ mod metadata_read_tests {
             stats_secs: 0,
         };
         let mut loaded = metadata::load(&root_s).expect("persisted state");
+        // The lazy pass is eager-only now; drop the histories through that
+        // path, then let the handlers read them back from the store.
+        flags.store = false;
         assert_eq!(metadata::apply_lazy_revisions(&mut loaded, &flags), 4);
+        flags.store = true;
         assert!(loaded
             .files
             .get("//depot/a.txt")
@@ -47697,7 +47701,7 @@ mod metadata_read_tests {
             );
         }
         let (root, root_s) = persisted("listing-large", &mut state);
-        let flags = metadata::Flags {
+        let mut flags = metadata::Flags {
             lazy_revisions: true,
             store: true,
             shadow: false,
@@ -47707,7 +47711,11 @@ mod metadata_read_tests {
             stats_secs: 0,
         };
         let mut loaded = metadata::load(&root_s).expect("persisted state");
+        // The lazy pass is eager-only now; drop the histories through that
+        // path, then prove the listing does not hydrate them from the store.
+        flags.store = false;
         assert_eq!(metadata::apply_lazy_revisions(&mut loaded, &flags), 1500);
+        flags.store = true;
         assert!(loaded
             .files
             .values()
