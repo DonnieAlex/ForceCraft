@@ -1,6 +1,7 @@
 # Decision 0007 — macOS is unsupported
 
 Status: accepted, 2026-12-08. Issue: #481. Supersedes no earlier record.
+Unchanged by the 2026-12-13 scope change: macOS stays unsupported.
 
 ## 1. Question
 
