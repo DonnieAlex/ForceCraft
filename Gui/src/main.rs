@@ -98769,6 +98769,7 @@ mod initial_tab_tests {
                 || app.busy == Some(Job::Opened),
             "the requested view's own query is loaded"
         );
+        drop(_tab);
         drop(settings);
     }
 
