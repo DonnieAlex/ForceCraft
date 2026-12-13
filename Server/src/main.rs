@@ -2503,6 +2503,9 @@ impl ViewCtx {
 
     fn local_to_depot(&self, arg: &str, cwd: &str) -> Option<String> {
         if arg.starts_with("//") {
+            if arg.split('/').any(|part| part == "." || part == "..") {
+                return None;
+            }
             for r in &self.rules {
                 if let Some(d) = map_pattern(&r.client, &r.depot, arg) {
                     if self.in_view(&d) {
@@ -46909,6 +46912,7 @@ mod metadata_read_tests {
         let refusal_code = "838998116";
         for pattern in [
             "//other/src/hello.txt",
+            "//proj/dev/../../hello.txt",
             "/elsewhere/src/hello.txt",
             "../../hello.txt",
             "/ws/../elsewhere/hello.txt",
