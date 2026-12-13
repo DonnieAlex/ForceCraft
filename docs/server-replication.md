@@ -4,8 +4,9 @@ Status: read-only replica mode · bounded in-server write/lock forwarding
 implemented · bounded single-file depot-content forwarding implemented ·
 signed ordered journal following for those compact commits implemented ·
 pull-only refresh announced in the success reply · post-verification save
-failures roll back · multi-frame content commands, failover and lock transfer
-out of scope
+failures roll back · failover, lock transfer and topology registration now
+accepted scope (epic #674) · multi-frame content commands not yet in the
+journal
 
 ForceCraft has a single authoritative server process. That process owns depot
 content, changelists, opens and **all lock decisions**. The journal described
@@ -553,7 +554,8 @@ and open decision on the commit server.
   success reply says so explicitly. A non-replica follower applies journal
   records, not forwarded decisions, through its own stamped path.
 - Automatic failover, promotion, lock takeover or multi-commit-server topology
-  registration. The observed topology, standby and journal-copy literals do not
+  registration. These are accepted scope in epic #674 and are not implemented
+  yet. The observed topology, standby and journal-copy literals do not
   prove a runtime path here; implementing them would need a leader election and
   a lock-ownership conflict model. Without one, promotion could create two
   authorities for the same lock. The supported boundary is an explicit follower

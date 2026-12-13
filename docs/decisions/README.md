@@ -11,7 +11,7 @@ unimplemented.
 - [0002 — No update check and no analytics by default](0002-update-analytics.md)
   — no hosted update or usage endpoint, no beacon or identifier; the GUI keeps a
   local placeholder and disabled controls until an explicit opt-in exists.
-- [0003 — Local search only; no hosted search or review service](0003-search-review-boundary.md)
+- [0003 — Local search by default; hosted search and review scheduled (#677)](0003-search-review-boundary.md)
   — Find File, `fcc grep` and the History filter are the supported search
   surfaces; hosted search and review stay disabled with no endpoint or upload.
 - [0004 — Private repository, per-release corresponding source](0004-source-distribution.md)
@@ -29,12 +29,12 @@ unimplemented.
   supported platform and Windows is build groundwork only; no macOS artifact or
   claim, and future support requires a build host, signing and notarization,
   packaging, service integration, CI and documented GUI backend assumptions.
-- [0008 — DVCS transfer stays out of scope](0008-dvcs-transfer-boundary.md) —
+- [0008 — DVCS transfer accepted as scope (#675)](0008-dvcs-transfer-boundary.md) —
   repository specs and read-only graph queries are the boundary; init, clone
   and fetch stay refusals, remote/remotes/zip/unzip are non-goals for the
   0.2.x line, and any future transport must reuse the session with
   repository-scoped permissions, atomic refs and package validation.
-- [0009 — Text stays UTF-8; no per-connection charset conversion](0009-charset-boundary.md)
+- [0009 — Character-set conversion accepted as scope (#676)](0009-charset-boundary.md)
   — the core negotiates one encoding marker; `-C`, `-Q` and configured charset
   names accept UTF-8 spellings only, every other value is refused before
   connecting, and non-UTF-8 text is reported as an error rather than replaced.

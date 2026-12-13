@@ -44,7 +44,7 @@ marked complete.
 | Proxy/broker flags | `-u`, `-e`, `-xD`, `-l/-m`, `P4BROKEROPTIONS`, TLS 1.3 strings | Observed startup tokens are accepted; option precedence, bounds and TLS scope are recorded | #595 delivered the parse matrices and TLS scope; #597 records the startup-help comparison (EV-010 1410), `[PENDING]` until gated |
 | Error wording | Quota, oversized-frame and limit literals | Shared functional tokens kept; ForceCraft sentences remain original | #597 adds focused comparisons and excludes embedded-library diagnostics (EV-010 1411-1413), `[PENDING]` until gated |
 | Shortcuts and refusals | Shortcut collision warning and 54 explicit “not supported” strings | Shortcuts and refusal states are implemented | Add a local collision check and a refusal-text coverage matrix |
-| Charset/init decisions | `init -C0/-C1`, wide-charset settings and charset failure text | Fixed UTF-8 with explicit refusals; no `init` surface | #597 records the language/encoding label pass (EV-010 1415); a bounded `init` surface is still undecided |
+| Charset/init decisions | `init -C0/-C1`, wide-charset settings and charset failure text | Fixed UTF-8 with explicit refusals; no `init` surface | Charset conversion is now accepted scope in #676; the `init` surface stays undecidedoding label pass (EV-010 1415); a bounded `init` surface is still undecided |
 | Security extensions | SASL, directory MFA and OCSP vocabulary | LDAP simple bind, local TOTP and fail-closed CRL checks exist | Record SASL/OCSP scope with a revocation-policy decision |
 
 ### Capture and documentation items (P3)
