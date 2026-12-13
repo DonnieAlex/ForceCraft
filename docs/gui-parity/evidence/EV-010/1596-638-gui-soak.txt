@@ -1,0 +1,14 @@
+Issue #638: 30-minute desktop GUI idle-refresh soak (base cb19e74, debug build of forcecraft-gui).
+
+Command: taskset -c 6,14,22,30 scripts/gui-soak.sh --gui-bin <forcecraft-gui> --server 127.0.0.1:19851 --client w0 --user load_w0 --cwd <dir>/ws/w0 --out <dir> --minutes 30 --refresh 5 --display :0
+Settings: ui.refresh.interval=5. Samples: docs/resource-analysis-data/gui-soak-samples.csv (30 rows).
+
+minute   RSS kB     VSZ kB      threads   fds
+1        265,488    1,006,744   6         41
+3        275,000    1,012,756   6         41
+7        282,004    1,019,608   6         41
+18-30    282,128    1,019,608   6         41 (42 once, minute 14)
+
+No pointer input and no history or preview views were driven (the GUI exposes no
+history hook); this soak covers the idle refresh loop only. Growth from browsing
+the history cache is measured by the unit-level harness in #648 (1601).
