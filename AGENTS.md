@@ -208,7 +208,7 @@ P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d \
   ./scripts/parity-server.sh
 ```
 
-Baseline for the 0.2.0 release: 1484 workspace tests (server 751, client 215,
+Baseline for the 0.2.0 release: 1496 workspace tests (server 763, client 215,
 GUI 518), client parity 69/69, server parity 81/81. Update the counts when the
 suites or matrix grow.
 
