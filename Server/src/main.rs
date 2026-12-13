@@ -6661,6 +6661,12 @@ fn run_server() -> std::io::Result<()> {
     let _ = SERVER_START.set(Instant::now());
     let _ = SERVER_ADMISSION.set(Arc::clone(&admission));
     let _ = SERVER_ACTIVE.set(Arc::clone(&active_connections));
+    {
+        let active = Arc::clone(&active_connections);
+        let _ = std::thread::Builder::new()
+            .name("forcecraft-idle-release".to_string())
+            .spawn(move || idle_release_loop(active));
+    }
     let admission_secs = admission_stats_secs();
     if admission_secs > 0 {
         let stats = Arc::clone(&admission);
@@ -11641,7 +11647,53 @@ struct ConnectionGuard(Arc<AtomicUsize>);
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
+        LAST_ACTIVITY.store(unix_now(), Ordering::SeqCst);
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Seconds since the Unix epoch of the most recent connection open or close.
+/// The idle release uses it to decide that the server has been quiet.
+static LAST_ACTIVITY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Quiet period, in seconds, after the last connection before the idle release
+/// runs once. The release runs again only after new connection activity.
+const IDLE_RELEASE_AFTER_SECS: u64 = 60;
+const IDLE_RELEASE_POLL: Duration = Duration::from_secs(10);
+
+fn idle_release_loop(active: Arc<AtomicUsize>) {
+    let mut released_for = 0i64;
+    loop {
+        std::thread::sleep(IDLE_RELEASE_POLL);
+        let last = LAST_ACTIVITY.load(Ordering::SeqCst);
+        if last == released_for || active.load(Ordering::SeqCst) != 0 {
+            continue;
+        }
+        if unix_now().saturating_sub(last) < IDLE_RELEASE_AFTER_SECS as i64 {
+            continue;
+        }
+        release_idle_memory();
+        released_for = last;
+    }
+}
+
+/// Give back memory that only a busy period needs. Every cache dropped here is
+/// an optimization (metadata, content, pooled read connections) and is refilled
+/// from the store on the next request; no stored state changes.
+fn release_idle_memory() {
+    metadata::purge_cache();
+    content_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+    {
+        let mut pool = store_read_pool().lock_ok();
+        pool.roots.clear();
+        pool.conns.clear();
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -12136,6 +12188,7 @@ fn acquire_connection(
         active.fetch_sub(1, Ordering::SeqCst);
         return None;
     }
+    LAST_ACTIVITY.store(unix_now(), Ordering::SeqCst);
     Some(ConnectionGuard(Arc::clone(active)))
 }
 

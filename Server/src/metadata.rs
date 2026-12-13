@@ -832,6 +832,17 @@ fn cache_lock() -> MutexGuard<'static, MetadataCache> {
     }
 }
 
+/// Drop every cached metadata record and return how many were dropped. The
+/// cache is an optimization only, so the next read falls through to the store.
+pub fn purge_cache() -> usize {
+    let mut cache = cache_lock();
+    let removed = cache.entries.len();
+    cache.entries.clear();
+    cache.order.clear();
+    cache.bytes = 0;
+    removed
+}
+
 fn file_cache_key(root: &str, depot: &str) -> String {
     format!("{root}\u{1}file\u{1}{depot}")
 }

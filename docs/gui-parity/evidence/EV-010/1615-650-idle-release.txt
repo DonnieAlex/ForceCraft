@@ -1,0 +1,21 @@
+Issue #650: idle release of caches and allocator high-water, before and after on the same workload.
+
+Command (both runs, same binary flags, same seed, same client set):
+  taskset -c 6,14,22,30 python3 scripts/resource-soak.py --server-bin <forcecraft> --fcc-bin <fcc> \
+      --work <dir> --plan load:600,idle:600 --sample-secs 30 --churn-rounds 1 --churn-items 1 --store
+Before: forcecraft from d35b7d8 (base). After: forcecraft from this branch (idle release).
+
+Load phase (10 min, 3 clients, mixed writes): mean p95 33.7 ms before, 33.8 ms after; operations 81,759 before,
+81,912 after; RSS at the end of load 109.7 MB before, 99.3 MB after (run-to-run variation is about this size).
+
+Idle phase (10 min, no client activity), RSS in kB:
+  before: 109,656 at every sample from minute 10.05 to 20.0 (no change)
+  after:  99,260 at minute 10.05-11.06, then 73,848 from minute 11.56 to 20.0
+
+The release runs once the server has had no connection for 60 s, and only after new activity.
+It recovered 25,412 kB from the pre-release idle value (about 26%) and 35,808 kB against the base idle value.
+Threads 4-5 and descriptors 16-19 in both runs; metadata.db unchanged across idle in both runs.
+
+What is released: the metadata cache (purge_cache), the content cache, the pooled read connections,
+and malloc_trim(0) (glibc, linux gnu). The share of each part of the drop is not measured separately.
+The remaining 73.8 MB is the loaded state and the caches refilled by the tail of the load phase.

@@ -4489,3 +4489,17 @@ investigation and are not on this base.
 | [`1611-653-proxy-budget-default.txt`](1611-653-proxy-budget-default.txt) | #653 | Default, override and unit test; behaviour change stated. |
 | [`1612-653-proxy-budget-measure.txt`](1612-653-proxy-budget-measure.txt) | #653 | 192 MiB workload: default and unlimited 192 MiB, explicit 64 MiB budget bounded at 64 MiB; syncs succeed. |
 | [`1613-653-checks.txt`](1613-653-checks.txt) | #653 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+
+## Idle release of server memory (issue #650, 2026-12-13)
+
+After the server has had no connection for 60 s, it purges the metadata and
+content caches, drops pooled read connections and calls `malloc_trim` once per
+idle period. These caches are optimizations, refilled from the store on the next
+request; no stored state changes. Records 1603-1612 belong to #652, #654 and #653
+and are not on this base.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1614-650-rss-separation.txt`](1614-650-rss-separation.txt) | #650 | Loaded store 80.6 MB at startup; the remaining idle residency is caches and allocator high-water. |
+| [`1615-650-idle-release.txt`](1615-650-idle-release.txt) | #650 | Idle RSS 109.7 MB flat before; 73.8 MB after the release; load latency and throughput unchanged. |
+| [`1616-650-checks.txt`](1616-650-checks.txt) | #650 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
