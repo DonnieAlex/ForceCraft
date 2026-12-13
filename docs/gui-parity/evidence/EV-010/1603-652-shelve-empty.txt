@@ -1,0 +1,26 @@
+Issue #652 (finding of #638): `shelve -c N` on an empty pending changelist waited for the client read timeout.
+
+Reference reply (black-box, reference server and official client, loopback, one client, pending changelist with no files):
+  p4 shelve -c 2
+  Shelving files for change 2.
+  No files to shelve.
+  exit 1, 4 ms.
+
+Before (base cb19e74, forcecraft release built at the base commit):
+  scripts/shelve-empty-check.sh --server-bin <base forcecraft> --fcc-bin <fcc> --work <dir> --port 19861
+  change=1 rc=1 elapsed=122.04 s
+  Shelving files for change 1.
+  fcc: read from server: Resource temporarily unavailable (os error 11)
+  The command was already sent and may have been applied ...
+
+After (this branch, forcecraft release built from this branch):
+  same command, same workload
+  change=1 rc=1 elapsed=0.019 s
+  Shelving files for change 1.
+  No files to shelve.
+
+Cause: user-shelve printed the start line, then opened a shelve transfer with zero
+files and never sent a release, so the client waited for its 120 s read timeout.
+Change: after the start line, an empty set is refused with the short functional
+line "No files to shelve." (the code already used for "No files to submit.") and a
+release. Non-empty shelves, the subset refusal and all other replies are unchanged.
