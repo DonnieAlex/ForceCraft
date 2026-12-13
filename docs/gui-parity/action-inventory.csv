@@ -91,7 +91,7 @@ VIEW-032,View,View > Show/Hide,Files in Workspace/Depot Tree,ToggleLeft,yes,cosm
 VIEW-033,View,View,Jump to Address Bar,Noop,no,stub,,,Displayed Alt+L; no handler,P0-9
 VIEW-034,View,View,Refresh '<name>',Refresh,yes,live,Active tab,,Runs the active tab command for the selected path (dynamic label),P0-10
 VIEW-035,View,View,Refresh All,RefreshAll,yes,partial,Active tab,,"Aliases refresh_active; refreshes only the active tab, not all views",P0-10
-ACTION-001,Actions,Actions,Get Latest Revision,GetLatest,yes,live,Files,,user-sync -f <target>; displayed Ctrl+Shift+G is not handled,P0-2
+ACTION-001,Actions,Actions,Get Latest Revision,GetLatest,yes,live,Files,,user-sync -f <target>; Ctrl+Shift+G dispatches GetLatest through the editable shortcut registry (EV-010 1573-1582),P0-2
 ACTION-002,Actions,Actions,Get Revision...,Noop,no,stub,,,No revision picker,P0-2
 ACTION-003,Actions,Actions,Remove from Workspace,Noop,no,disabled,,,item_disabled,P0-2
 ACTION-004,Actions,Actions,Delete Local File,Noop,no,disabled,,,Disabled in the Actions menu; context menus use CtxDeleteLocal,

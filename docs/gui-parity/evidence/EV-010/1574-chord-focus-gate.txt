@@ -1,0 +1,19 @@
+Focus gate for Ctrl+Shift+G
+
+egui 0.29 reports any focused widget as keyboard input: wants_keyboard_input is
+true whenever memory.focused() is set. A focused table body or tree would look
+like a text field, so reusing that gate would block the chord from the table.
+
+The chord yields only to a focused text edit. text_edit_has_focus reads the
+focused id and checks for stored TextEdit state (egui::TextEdit::load_state).
+The existing gates are unchanged: rename and F1 still yield to any keyboard
+focus, and rename still yields to the focused table.
+
+Focus cases (module get_latest_shortcut_tests, synthetic Ctrl+Shift+G frames):
+- tree focus with a selected file: one user-sync queued, with the same func and
+  args as the menu item run on the same state;
+- table focus with a selected row: one user-sync queued for that row's depot
+  path, and no text edit reported;
+- folder selection: loaded children of the folder, not a sibling folder;
+- a focused TextEdit: nothing queued, status unchanged, and the fixture asserts
+  that text focus was really held before the chord frame.

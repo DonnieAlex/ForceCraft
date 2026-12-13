@@ -1,0 +1,19 @@
+Revision read-back for the stale file
+
+Before the chord (workspace A, read with fcc have and a file read):
+  have: //depot/src/hello.txt#1
+  head: //depot/src/hello.txt#2
+  bytes of src/hello.txt: "hello v1"
+GUI tree: hello.txt shows "#1/2" with the out-of-date marker.
+
+Chord: the tree row //depot/src/hello.txt was selected (status bar shows that
+path), then Ctrl+Shift+G was pressed once.
+
+After the chord (same read-back):
+  have: //depot/src/hello.txt#2
+  bytes of src/hello.txt: "hello v2 from ctrl-b"
+GUI tree: hello.txt shows "#2" with no out-of-date marker; the table row shows
+#2/2 with a current marker.
+
+Only hello.txt moved. The same read-back showed notes.txt and readme.md still at
+#1 after the chord.

@@ -92,6 +92,12 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > in `evidence/EV-010/README.md`. Records 1573 onward belong to later lanes;
 > no earlier record was renumbered.
 >
+> Ctrl+Shift+G lane (2026-12-13): records 1573-1582 cover the Get Latest chord.
+> It is an editable registry command that reuses the Get Latest path and the
+> disabled-case status text, its labels read the stored chord, and it yields
+> only to a focused text edit. They are named in `evidence/EV-010/README.md`.
+> No earlier record was renumbered.
+>
 > EV-006 is deliberately a directory link. The parallel RE effort owns its file
 > names; do not invent or create files under `docs/re/`. When a file lands, add
 > one row per useful document rather than editing this record in place.

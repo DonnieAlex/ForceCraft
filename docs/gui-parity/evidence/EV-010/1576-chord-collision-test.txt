@@ -1,0 +1,16 @@
+Collision and uniqueness check
+
+get_latest_chord_is_unique_and_not_reserved asserts that:
+- the default chord for Get Latest Revision is Ctrl+Shift+G;
+- the default chords of all eleven editable commands are distinct;
+- no default chord is reported by reserved_shortcut_owner;
+- shortcut_collisions over the defaults is empty;
+- assigning Ctrl+Shift+G to Find File, or to Print, produces a warning that
+  names Get Latest Revision.
+
+the_registered_chord_dispatches_only_get_latest sends a synthetic Ctrl+Shift+G
+press and checks that shortcut_input_action resolves it to exactly one command,
+ShortcutCommand::GetLatest.
+
+The earlier test that asserted Ctrl+Shift+G was a reserved label now asserts
+that the chord has no reserved owner.

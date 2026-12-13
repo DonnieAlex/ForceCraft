@@ -1,0 +1,26 @@
+Ctrl+Shift+G routing (2026-12-13)
+
+Before: the Actions menu and the context menus declared Get Latest Revision
+with the chord as a label only. The shortcut registry had no entry for it, and
+reserved_shortcut_owner listed the chord as a reserved label, so no key handler
+ran for it.
+
+After: ShortcutCommand::GetLatest is an editable command.
+- registry key: get_latest, stored as ui.shortcut.get_latest like the others;
+- label: Get Latest Revision;
+- default chord: Ctrl+Shift+G;
+- action: Action::GetLatest.
+The reserved entry was removed. Keeping it would have refused the default as a
+collision with itself.
+
+The global dispatch moved from the update loop into
+App::dispatch_global_shortcut. It keeps the modal guard, the collision guard
+and the table gate, then calls handle_action(Action::GetLatest). That is the
+path that reads selected_file_paths and the tree and table selections, so no
+second Get Latest implementation exists.
+
+Labels: the Actions menu item and the three context menu items take their
+shortcut text from the registry. The toolbar tooltip is built from the same
+chord. MenuNode::Item.shortcut is now Cow<'static, str> so a registry string can
+be stored; the literal call sites compile unchanged. Other editable commands
+keep their literal menu labels (unchanged; see the README residual).

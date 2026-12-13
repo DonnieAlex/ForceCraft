@@ -1,0 +1,9 @@
+Menu label from the registry
+
+the_actions_menu_shows_the_registered_chord reads the Get Latest Revision item
+from the menu definitions. With the default store the item shows Ctrl+Shift+G.
+After the GetLatest entry of the shortcut store is changed to Alt+G, the same
+item shows Alt+G. The label is therefore the stored binding, not a free string.
+
+The toolbar tooltip uses the same stored chord, so the hover text follows the
+registry as well.
