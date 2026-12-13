@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-13): records run contiguously through 1634 and every
+Index status (2026-12-13): records run contiguously through 1639 and every
 numbered file is named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
@@ -4566,3 +4566,20 @@ lists the three unavailable drag rows.
 | [`1632-internal-drag-live-run.txt`](1632-internal-drag-live-run.txt) | #672 | Capture commands, isolated server/display setup and cleanup. |
 | [`1633-gui-tests.txt`](1633-gui-tests.txt) | #672 | Full `forcecraft-gui` suite: 529 passed, 1 ignored. |
 | [`1634-internal-drag-checks.txt`](1634-internal-drag-checks.txt) | #672 | GUI check, screenshot-helper tests, original-prose and diff checks. |
+
+## Multi-target Open, Show In and Show In Browser (issue #673, 2026-12-13)
+
+The first multi-target group converts Open, Show In and Show In Browser from
+single-target refusals to bounded batch actions on the existing selection.
+Open launches every selected file, Show In reveals every target and keeps the
+tree multi-selection, and Show In Browser deduplicates the selected files'
+folders. Each gesture stops at 20 targets and writes the processed, skipped and
+bounded counts to the log and the notification centre.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1635-multi-open-tests.txt`](1635-multi-open-tests.txt) | #673 | Five focused tests: bound notice, selection expansion, folder exclusion, browser deduplication and the Open batch no longer taking the single-target refusal. |
+| [`1636-multi-showin-frame.png`](1636-multi-showin-frame.png) | #673 | Live frame: two files selected in the tree, log line "Showed 2 of 2 selected item(s)", one unread notification badge. |
+| [`1637-multi-open-design.txt`](1637-multi-open-design.txt) | #673 | Selection source, per-action behaviour, bound, visible notice and the single-target views left unchanged. |
+| [`1638-multi-open-live-run.txt`](1638-multi-open-live-run.txt) | #673 | Capture command, isolated server/display setup, what the frame shows and cleanup. |
+| [`1639-multi-open-checks.txt`](1639-multi-open-checks.txt) | #673 | Full GUI suite, check, screenshot-helper tests, original-prose and diff checks. |

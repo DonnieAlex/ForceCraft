@@ -1110,6 +1110,9 @@ const HISTORY_CACHE_MAX_ENTRIES: usize = 64;
 /// server-backed file history; the bound keeps a large folder click from
 /// starting an unbounded command chain.
 const HISTORY_BLOCK_MAX: usize = 32;
+/// Upper bound for one batch Open, Show In or Show In Browser gesture. The
+/// action processes the first N targets and names the cap in a visible notice.
+const MULTI_OPEN_LIMIT: usize = 20;
 const HISTORY_DESCRIPTION_CHARS: usize = 400;
 const HISTORY_FILES_SHOWN: usize = 4;
 
@@ -33311,6 +33314,52 @@ impl App {
                 }
             }
         }
+        static MULTI_SELECT_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        // Acceptance hook: select several depot paths and optionally run the
+        // batch Show In action, so a capture can show the multi-selection and
+        // its visible notice without pointer input. Inert unless set.
+        if let Ok(paths) = std::env::var("FORCECRAFT_GUI_MULTISELECT") {
+            if !MULTI_SELECT_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.started
+                && self.connected
+                && self.busy.is_none()
+                && self.queued.is_empty()
+                && self.tree_cache.is_some()
+            {
+                let wanted: Vec<String> = paths
+                    .lines()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if wanted.len() > 1 {
+                    let mut found: Vec<TreeSelection> = Vec::new();
+                    for path in &wanted {
+                        if self.show_in_tree(LeftTab::Depot, path) {
+                            if let Some(selection) = self.selected_tree.clone() {
+                                if !found.iter().any(|existing| existing.id == selection.id) {
+                                    found.push(selection);
+                                }
+                            }
+                        }
+                    }
+                    if !found.is_empty() {
+                        self.selected_tree = found.last().cloned();
+                        self.tree_selections = found;
+                        self.selected_row[MainTab::Files.index()] = None;
+                        MULTI_SELECT_APPLIED
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        if std::env::var("FORCECRAFT_GUI_MULTI_ACTION")
+                            .map(|value| value.eq_ignore_ascii_case("showin"))
+                            .unwrap_or(false)
+                        {
+                            self.handle_action(Action::ShowIn(LeftTab::Depot));
+                        }
+                    }
+                }
+            }
+        }
         if APPLIED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -43066,7 +43115,10 @@ impl App {
                 }
             }
             Action::ShowIn(tab) => {
-                if let Some(reason) = self.single_target_reason("Show In") {
+                let targets = self.selected_tree_targets_for_show_in();
+                if targets.len() > 1 {
+                    self.show_in_tree_batch(tab, targets);
+                } else if let Some(reason) = self.single_target_reason("Show In") {
                     self.status = reason;
                 } else if let Some(selection) = self.selected_tree.clone() {
                     let target = if tab == LeftTab::Depot {
@@ -43080,7 +43132,10 @@ impl App {
                 }
             }
             Action::ShowInBrowser => {
-                if let Some(reason) = self.single_target_reason("Show In Browser") {
+                let files = self.selected_file_targets();
+                if files.len() > 1 {
+                    self.show_in_browser_batch(files);
+                } else if let Some(reason) = self.single_target_reason("Show In Browser") {
                     self.status = reason;
                 } else if let Some(selection) = self.selected_tree.clone() {
                     self.open_file_browser(&selection.workspace_path);
@@ -46217,6 +46272,13 @@ impl App {
     }
 
     fn open_selection(&mut self) {
+        // A multi-file selection opens every file, bounded. A single file and
+        // every non-file view keep the historical path below.
+        let batch = self.selected_file_targets();
+        if batch.len() > 1 {
+            self.open_files_batch(batch);
+            return;
+        }
         if let Some(reason) = self.single_target_reason("Open") {
             self.status = reason;
             return;
@@ -46239,6 +46301,214 @@ impl App {
             }
         }
         self.status = "Select a file or row to open".to_string();
+    }
+
+    /// File targets in the active selection, in selection order. Folders and
+    /// synthetic changelist rows are excluded so batch Open and Show In Browser
+    /// never try to launch a folder as a file.
+    fn selected_file_targets(&self) -> Vec<SelectedTarget> {
+        self.selected_targets(self.active_tab)
+            .into_iter()
+            .filter(|target| target.is_file && !target.path.trim().is_empty())
+            .collect()
+    }
+
+    /// Every target the tree can reveal, including folders.
+    fn selected_tree_targets_for_show_in(&self) -> Vec<SelectedTarget> {
+        self.selected_targets(self.active_tab)
+            .into_iter()
+            .filter(|target| {
+                !target.path.trim().is_empty()
+                    && (target.path.starts_with("//") || target.path.contains('/'))
+            })
+            .collect()
+    }
+
+    fn multi_open_bound_reason(action: &str, total: usize) -> Option<String> {
+        (total > MULTI_OPEN_LIMIT).then(|| {
+            format!(
+                "{action} is limited to {MULTI_OPEN_LIMIT} items; the first {MULTI_OPEN_LIMIT} of {total} were used."
+            )
+        })
+    }
+
+    /// Open each selected file through the existing OS opener. Missing local
+    /// copies are counted, not silently dropped; the bound and every skip are
+    /// written to the status line and the log.
+    fn open_files_batch(&mut self, targets: Vec<SelectedTarget>) {
+        let total = targets.len();
+        let bound = Self::multi_open_bound_reason("Open", total);
+        let mut opened = 0usize;
+        let mut skipped = 0usize;
+        for target in targets.iter().take(MULTI_OPEN_LIMIT) {
+            if self.open_external(&target.path) {
+                opened += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        let mut message = format!("Opened {opened} of {total} selected file(s).");
+        if skipped > 0 {
+            message.push_str(&format!(
+                " {skipped} had no local copy or could not be launched; see the Log."
+            ));
+        }
+        let warning = bound.is_some() || skipped > 0;
+        if let Some(bound) = bound {
+            message.push(' ');
+            message.push_str(&bound);
+        }
+        self.status = message.clone();
+        self.note_batch_result("Open", &message, warning);
+        self.mark_ui_dirty();
+    }
+
+    /// Reveal every selected tree target. The tree holds one lead plus the
+    /// multi-selection list, so each target is resolved in turn and the found
+    /// rows become the new selection. Missing rows are counted and named in the
+    /// status line.
+    fn show_in_tree_batch(&mut self, tab: LeftTab, targets: Vec<SelectedTarget>) {
+        let total = targets.len();
+        let bound = Self::multi_open_bound_reason("Show In", total);
+        let mut found = Vec::new();
+        let mut missing = 0usize;
+        for target in targets.iter().take(MULTI_OPEN_LIMIT) {
+            let path = if tab == LeftTab::Depot {
+                if !target.depot_path.is_empty() {
+                    target.depot_path.clone()
+                } else {
+                    target.path.clone()
+                }
+            } else if !target.workspace_path.is_empty() {
+                target.workspace_path.clone()
+            } else {
+                target.path.clone()
+            };
+            if self.show_in_tree(tab, &path) {
+                if let Some(selection) = self.selected_tree.clone() {
+                    if !found
+                        .iter()
+                        .any(|existing: &TreeSelection| existing.id == selection.id)
+                    {
+                        found.push(selection);
+                    }
+                }
+            } else {
+                missing += 1;
+            }
+        }
+        if !found.is_empty() {
+            self.selected_tree = found.last().cloned();
+            self.tree_selections = found;
+            self.selected_row[MainTab::Files.index()] = None;
+        }
+        let mut message = format!("Showed {} of {total} selected item(s) in the tree.", self.tree_selections.len());
+        if missing > 0 {
+            message.push_str(&format!(" {missing} were not found in that tree."));
+        }
+        let warning = bound.is_some() || missing > 0;
+        if let Some(bound) = bound {
+            message.push(' ');
+            message.push_str(&bound);
+        }
+        self.status = message.clone();
+        self.note_batch_result("Show In", &message, warning);
+        self.mark_ui_dirty();
+    }
+
+    /// Reveal the directories that hold the selected files. Repeating a
+    /// directory would open duplicate windows, so the list is deduplicated in
+    /// selection order before the bound is applied.
+    fn file_browser_directories(&self, targets: &[SelectedTarget]) -> Vec<String> {
+        let mut directories: Vec<String> = Vec::new();
+        for target in targets {
+            let Some(local) = self.open_local_target(&target.path) else {
+                continue;
+            };
+            let path = std::path::Path::new(&local);
+            let directory = if path.is_dir() {
+                path.to_path_buf()
+            } else {
+                path.parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| path.to_path_buf())
+            };
+            let directory = directory.to_string_lossy().into_owned();
+            if !directory.is_empty() && !directories.contains(&directory) {
+                directories.push(directory);
+            }
+        }
+        directories
+    }
+
+    /// Surface a completed batch through the log and the notification centre.
+    /// The status string alone is not visible on the main screen, so a bounded
+    /// or partial batch would otherwise look like a silent success.
+    fn note_batch_result(&mut self, action: &str, message: &str, warning: bool) {
+        self.push(format!("{action}: {message}"), warning);
+        let id = format!(
+            "multi-{}",
+            action
+                .trim()
+                .to_ascii_lowercase()
+                .replace(|ch: char| !ch.is_ascii_alphanumeric(), "-")
+        );
+        self.add_notification(
+            Notification::new(
+                id,
+                if warning {
+                    NotificationSeverity::Warning
+                } else {
+                    NotificationSeverity::Info
+                },
+                action.to_string(),
+                message.to_string(),
+                NotificationAction::None,
+                NotificationDismiss::Session,
+            ),
+            false,
+            false,
+        );
+    }
+
+    fn show_in_browser_batch(&mut self, targets: Vec<SelectedTarget>) {
+        let total = targets.len();
+        let bound = Self::multi_open_bound_reason("Show In Browser", total);
+        let targets: Vec<SelectedTarget> =
+            targets.into_iter().take(MULTI_OPEN_LIMIT).collect();
+        let beyond_bound = total.saturating_sub(targets.len());
+        let mapped = targets
+            .iter()
+            .filter(|target| self.open_local_target(&target.path).is_some())
+            .count();
+        let unmapped = targets.len().saturating_sub(mapped);
+        let directories = self.file_browser_directories(&targets);
+        let mut opened = 0usize;
+        for directory in directories.iter().take(MULTI_OPEN_LIMIT) {
+            self.open_file_browser(directory);
+            opened += 1;
+        }
+        let mut message = format!(
+            "Showed {mapped} of {total} selected file(s) in {opened} folder(s)."
+        );
+        if unmapped > 0 {
+            message.push_str(&format!(
+                " {unmapped} had no local path; sync the file or check the workspace mapping."
+            ));
+        }
+        if beyond_bound > 0 {
+            message.push_str(&format!(
+                " {beyond_bound} were beyond the bound and were not processed."
+            ));
+        }
+        let warning = bound.is_some() || unmapped > 0;
+        if let Some(bound) = bound {
+            message.push(' ');
+            message.push_str(&bound);
+        }
+        self.status = message.clone();
+        self.note_batch_result("Show In Browser", &message, warning);
+        self.mark_ui_dirty();
     }
 
     fn copy_selected_paths(&mut self) {
@@ -100431,8 +100701,11 @@ mod multi_selection_tests {
         let b = node("depot:b", "//depot/b.txt", "/ws/b.txt", true);
         app.tree_selections = vec![tree_selection(&a), tree_selection(&b)];
         app.selected_tree = Some(tree_selection(&b));
+        // Open is a batch action now: it attempts every selected file instead
+        // of naming a single-target refusal.
         app.handle_action(Action::OpenSelection);
-        assert!(app.status.contains("one item at a time"));
+        assert!(app.status.contains("of 2"), "{}", app.status);
+        assert!(!app.status.contains("one item at a time"), "{}", app.status);
         assert!(app.selected_file_target().is_err());
         assert!(app.single_target_reason("Diff").is_some());
     }
@@ -100982,6 +101255,164 @@ mod internal_drag_tests {
         assert!(app.internal_drag.is_none());
         assert_eq!(app.effective_tree_selections().len(), 1);
         assert!(app.status.contains("cancelled"));
+    }
+}
+
+#[cfg(test)]
+mod multi_target_open_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let mut app = App::new(egui::Context::default(), None);
+        app.connected = true;
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.cwd = "/ws".to_string();
+        (app, settings)
+    }
+
+    fn tree_node(id: &str, depot: &str, local: &str, is_file: bool) -> TreeNode {
+        TreeNode {
+            id: id.to_string(),
+            name: basename(depot).to_string(),
+            suffix: String::new(),
+            icon: if is_file { "file_text" } else { "folder" },
+            workspace_path: local.to_string(),
+            depot_path: depot.to_string(),
+            is_file,
+            status: None,
+            stale: false,
+            meta: TreeMeta {
+                tracked: is_file,
+                ..TreeMeta::default()
+            },
+            children: Vec::new(),
+        }
+    }
+
+    fn selection(node: &TreeNode) -> TreeSelection {
+        tree_selection(node)
+    }
+
+    fn select_tree(app: &mut App, nodes: &[(&str, &str, &str, bool)]) {
+        app.left_tab = LeftTab::Workspace;
+        app.active_tab = MainTab::Files;
+        app.tree_selections = nodes
+            .iter()
+            .map(|(id, depot, local, is_file)| {
+                selection(&tree_node(id, depot, local, *is_file))
+            })
+            .collect();
+        app.selected_tree = app.tree_selections.last().cloned();
+    }
+
+    #[test]
+    fn the_batch_bound_is_visible_and_applies_to_every_batch_action() {
+        assert!(App::multi_open_bound_reason("Open", MULTI_OPEN_LIMIT).is_none());
+        let reason = App::multi_open_bound_reason("Open", MULTI_OPEN_LIMIT + 3).unwrap();
+        assert!(reason.contains("limited to 20"), "{reason}");
+        assert!(reason.contains("23"), "{reason}");
+        assert!(App::multi_open_bound_reason("Show In", MULTI_OPEN_LIMIT + 1)
+            .unwrap()
+            .contains("Show In"));
+    }
+
+    #[test]
+    fn selected_file_targets_keep_the_whole_file_selection_and_drop_folders() {
+        let (mut app, _settings) = test_app("multi-open-targets");
+        select_tree(
+            &mut app,
+            &[
+                ("ws:a", "//depot/src/a.txt", "/ws/src/a.txt", true),
+                ("ws:b", "//depot/src/b.txt", "/ws/src/b.txt", true),
+                ("ws:src", "//depot/src", "/ws/src", false),
+            ],
+        );
+        let targets = app.selected_file_targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].path, "/ws/src/a.txt");
+        assert_eq!(targets[1].path, "/ws/src/b.txt");
+        assert_eq!(app.selected_tree_targets_for_show_in().len(), 3);
+    }
+
+    #[test]
+    fn opening_a_multi_selection_reports_every_file_even_when_it_cannot_launch() {
+        let (mut app, _settings) = test_app("multi-open-batch");
+        select_tree(
+            &mut app,
+            &[
+                ("ws:a", "//depot/src/a.txt", "/nonexistent/a.txt", true),
+                ("ws:b", "//depot/src/b.txt", "/nonexistent/b.txt", true),
+            ],
+        );
+        app.open_selection();
+        assert!(app.status.contains("Opened 0 of 2"), "{}", app.status);
+        assert!(app.status.contains("no local copy") || app.status.contains("could not be launched"));
+        assert!(
+            app.notifications
+                .iter()
+                .any(|notification| notification.title == "Open"),
+            "the batch result must reach the notification centre"
+        );
+    }
+
+    #[test]
+    fn file_browser_directories_are_deduplicated_in_selection_order() {
+        let (app, _settings) = test_app("multi-browser-dirs");
+        let targets = vec![
+            SelectedTarget::from_row(
+                "row:0".to_string(),
+                "/ws/src/a.txt".to_string(),
+                true,
+            ),
+            SelectedTarget::from_row(
+                "row:1".to_string(),
+                "/ws/src/b.txt".to_string(),
+                true,
+            ),
+            SelectedTarget::from_row(
+                "row:2".to_string(),
+                "/ws/docs/readme.md".to_string(),
+                true,
+            ),
+        ];
+        let directories = app.file_browser_directories(&targets);
+        assert_eq!(directories, vec!["/ws/src", "/ws/docs"]);
+    }
+
+    #[test]
+    fn a_browser_batch_names_the_items_beyond_the_bound() {
+        let (mut app, _settings) = test_app("multi-browser-bound");
+        let targets: Vec<SelectedTarget> = (0..MULTI_OPEN_LIMIT + 5)
+            .map(|index| {
+                SelectedTarget::from_row(
+                    format!("row:{index}"),
+                    format!("/nonexistent/dir{index}/f{index}.txt"),
+                    true,
+                )
+            })
+            .collect();
+        app.show_in_browser_batch(targets);
+        assert!(app.status.contains("of 25 selected file(s)"), "{}", app.status);
+        assert!(app.status.contains("5 were beyond the bound"), "{}", app.status);
+        assert!(app.status.contains("limited to 20"), "{}", app.status);
+    }
+
+    #[test]
+    fn a_multi_selection_is_no_longer_refused_for_open() {
+        let (mut app, _settings) = test_app("multi-open-no-refusal");
+        select_tree(
+            &mut app,
+            &[
+                ("ws:a", "//depot/src/a.txt", "/nonexistent/a.txt", true),
+                ("ws:b", "//depot/src/b.txt", "/nonexistent/b.txt", true),
+            ],
+        );
+        // The single-target guard would have said "works on one item at a
+        // time"; the batch path must not reach it.
+        app.open_selection();
+        assert!(!app.status.contains("one item at a time"), "{}", app.status);
     }
 }
 
