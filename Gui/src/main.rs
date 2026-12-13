@@ -39187,11 +39187,22 @@ impl App {
     fn open_diff_for_selection(&mut self, left: DiffSide, right: DiffSide) {
         let paths = self.diff_selection_paths();
         if paths.len() > 1 {
-            let skipped = paths.len().saturating_sub(DIFF_SECTION_MAX);
             let requests = self.diff_requests_for_selection(left, right);
+            let skipped = paths.len().saturating_sub(requests.len());
             if requests.len() == 1 {
                 if let Some(request) = requests.into_iter().next() {
                     self.open_diff_target(request.target, request.left, request.right);
+                }
+                if skipped > 0 {
+                    self.push(
+                        format!(
+                            "fcc: diff skipped {skipped} selected file(s) beyond the bound or without a depot path"
+                        ),
+                        false,
+                    );
+                    self.status = format!(
+                        "Diffing 1 file; {skipped} selected file(s) were beyond the {DIFF_SECTION_MAX}-file bound or had no depot path."
+                    );
                 }
                 return;
             }
@@ -39292,7 +39303,7 @@ impl App {
         self.push(format!("fcc: diff {count} selected file(s)"), false);
         self.status = if skipped > 0 {
             format!(
-                "Diffing {count} files; {skipped} more selected files are beyond the {DIFF_SECTION_MAX}-file bound."
+                "Diffing {count} files; {skipped} selected file(s) were beyond the {DIFF_SECTION_MAX}-file bound or had no depot path."
             )
         } else {
             format!("Diffing {count} files…")
