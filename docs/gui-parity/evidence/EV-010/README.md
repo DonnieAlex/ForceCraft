@@ -4356,6 +4356,7 @@ merged the in-tree index check reports the gap at 1573-1582.
 | [`1590-parity-suites.txt`](1590-parity-suites.txt) | #644 | parity 42/42, parity-authz 70/70, parity-server 81/81; parity-client 68/69 with one sync-mode case that also fails on the base commit. |
 | [`1591-checks.txt`](1591-checks.txt) | #644 | Compile, test, prose, whitespace and index checks for this lane. |
 | [`1592-summary.txt`](1592-summary.txt) | #644 | Delivered behaviour, decisions, refusals kept and the residual list. |
+| [`1593-review-dot-guard.txt`](1593-review-dot-guard.txt) | #644 | Orchestrator review fix: refuse dot components in depot operands, plus the rerun parity results. |
 
 Residual: a folder with no loaded children is shown as one folder-history block
 rather than invented file sections. Revision-row tools remain single-file by
