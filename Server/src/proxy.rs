@@ -101,8 +101,10 @@ impl Default for ProxyConfig {
                 .and_then(|value| parse_size(&value).ok())
                 .unwrap_or(0),
             max_size: None,
-            max_cache_size: relay::env_p4("P4PCACHEMAX")
-                .and_then(|value| parse_size(&value).ok()),
+            max_cache_size: match relay::env_p4("P4PCACHEMAX") {
+                Some(value) => parse_cache_budget(&value).unwrap_or(Some(DEFAULT_CACHE_BUDGET)),
+                None => Some(DEFAULT_CACHE_BUDGET),
+            },
             no_compression: false,
             compress_server: relay::env_p4("P4PCOMPRESS")
                 .map(|value| parse_bool(&value).unwrap_or(false))
@@ -384,7 +386,7 @@ impl ProxyConfig {
                     .map_err(|_| format!("invalid net.maxfaultpub '{value}'"))?;
             }
             "proxy.maxcachesize" => {
-                self.max_cache_size = Some(parse_size(value)?);
+                self.max_cache_size = parse_cache_budget(value)?;
             }
             "proxy.maxfilesize" => {
                 self.max_size = Some(parse_size(value)?);
@@ -464,6 +466,19 @@ fn parse_size(value: &str) -> Result<u64, String> {
     number
         .checked_mul(multiplier)
         .ok_or_else(|| format!("size '{value}' is too large"))
+}
+
+/// Byte budget for the proxy cache when none is configured. Eviction removes the
+/// oldest objects once the cache is over the budget. `proxy.maxcachesize` and
+/// `P4PCACHEMAX` override it; `unlimited` turns the budget off, and an explicit
+/// `0` keeps its existing meaning (evict everything beyond zero bytes).
+const DEFAULT_CACHE_BUDGET: u64 = 10 * 1024 * 1024 * 1024;
+
+fn parse_cache_budget(value: &str) -> Result<Option<u64>, String> {
+    if value.trim().eq_ignore_ascii_case("unlimited") {
+        return Ok(None);
+    }
+    parse_size(value).map(Some)
 }
 
 fn parse_bool(value: &str) -> Result<bool, String> {
@@ -2467,7 +2482,7 @@ Usage: forcecraft-proxy [options]\n\n\
 \t-v proxy.clearcachethresh=N   cache purge threshold in days (0 disables)\n\
 \t-v net.maxfaultpub=N          MB of coordinated faults per sync (default 100)\n\
 \t-v lbr.proxy.case=N           1 fold always, 2 follow server, 3 never fold\n\
-\t-v proxy.maxcachesize=SIZE    evict oldest objects beyond SIZE (extension)\n\
+\t-v proxy.maxcachesize=SIZE    evict oldest objects beyond SIZE (default 10G; unlimited disables) (extension)\n\
 \t-v proxy.maxfilesize=SIZE     largest file to store (extension)\n\n\
     Compression:\n\
 \t-v proxy.compress=1           compress the proxy <-> server link (extension;\n\
@@ -2488,6 +2503,16 @@ Usage: forcecraft-proxy [options]\n\n\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_budget_defaults_to_ten_gigabytes_and_unlimited_disables_it() {
+        assert_eq!(DEFAULT_CACHE_BUDGET, 10 * 1024 * 1024 * 1024);
+        assert_eq!(parse_cache_budget("unlimited"), Ok(None));
+        assert_eq!(parse_cache_budget(" UNLIMITED "), Ok(None));
+        assert_eq!(parse_cache_budget("64M"), Ok(Some(64 * 1024 * 1024)));
+        assert_eq!(parse_cache_budget("0"), Ok(Some(0)));
+        assert!(parse_cache_budget("ten").is_err());
+    }
 
     #[test]
     fn startup_banner_names_the_bound_endpoint_and_cache() {

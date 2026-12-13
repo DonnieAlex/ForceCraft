@@ -4448,6 +4448,48 @@ analysis and changes lanes (#638, #649).
 | [`1601-648-history-cache.txt`](1601-648-history-cache.txt) | #648 | Unit-level harness: 301 entries before, 64 after, selected entry kept; GUI idle-refresh soak flat. |
 | [`1602-648-checks.txt`](1602-648-checks.txt) | #648 | GUI suite 518 passed; parity 42/42 and 70/70; workspace check and prose checks. |
 
+## No-op sync cost (issue #654, 2026-12-13)
+
+A no-argument `sync` copied and processed every matched file record even when
+the client was already at head, so the cost grew with the number of files. The
+copy is now skipped for depots that are already current for the client, and the
+have maps are built only for processed depots. The permission check and output
+order are unchanged. Records 1603-1604 belong to #652.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1605-654-sync-attribution.txt`](1605-654-sync-attribution.txt) | #654 | Phase split on the 19,850-file root: copy 32-34 ms, per-file loop 16 ms, sort 4 ms. |
+| [`1606-654-sync-before-after.txt`](1606-654-sync-before-after.txt) | #654 | No-op sync p50 79 to 39 ms; preview 75 to 39 ms; seed pattern unchanged; preview output identical. |
+| [`1607-654-checks.txt`](1607-654-checks.txt) | #654 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+| [`1608-654-review-test.txt`](1608-654-review-test.txt) | #654 | Orchestrator review fix: one focused test for the at-head skip rule (pinned, stale, lazy and label cases). |
+
+## Blob store growth (issue #651, 2026-12-13)
+
+Investigation only. No unreferenced blobs were found (`admin gcblobs` removed 0 of
+69,153 blobs). The growth is full-copy revision storage of repeatedly edited files,
+and reducing it needs a storage-format change or breaks revision history, so no
+retention change is made here. Records 1609-1610 are the investigation and decision.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1609-651-blob-investigation.txt`](1609-651-blob-investigation.txt) | #651 | 0 unreferenced blobs; growth is full copies per revision (about 574 MB estimated vs 592 MB measured). |
+| [`1610-651-decision.txt`](1610-651-decision.txt) | #651 | Not implemented: retention breaks history; the reduction is a storage-format change. |
+
+## Proxy cache default budget (issue #653, 2026-12-13)
+
+Default change: the proxy content cache had no byte budget unless one was set,
+so the disk use grew with every distinct digest. The default budget is now
+10 GiB, with the existing eviction path. `proxy.maxcachesize=unlimited` (or
+`P4PCACHEMAX=unlimited`) restores the old unbounded behaviour; an explicit size
+or `0` keeps its meaning. Records 1603-1609 belong to #652, #654 and the #651
+investigation and are not on this base.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1611-653-proxy-budget-default.txt`](1611-653-proxy-budget-default.txt) | #653 | Default, override and unit test; behaviour change stated. |
+| [`1612-653-proxy-budget-measure.txt`](1612-653-proxy-budget-measure.txt) | #653 | 192 MiB workload: default and unlimited 192 MiB, explicit 64 MiB budget bounded at 64 MiB; syncs succeed. |
+| [`1613-653-checks.txt`](1613-653-checks.txt) | #653 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+
 ## Idle release of server memory (issue #650, 2026-12-13)
 
 After the server has had no connection for 60 s, it purges the metadata and
@@ -4458,6 +4500,6 @@ and are not on this base.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1613-650-rss-separation.txt`](1613-650-rss-separation.txt) | #650 | Loaded store 80.6 MB at startup; the remaining idle residency is caches and allocator high-water. |
-| [`1614-650-idle-release.txt`](1614-650-idle-release.txt) | #650 | Idle RSS 109.7 MB flat before; 73.8 MB after the release; load latency and throughput unchanged. |
-| [`1615-650-checks.txt`](1615-650-checks.txt) | #650 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+| [`1614-650-rss-separation.txt`](1614-650-rss-separation.txt) | #650 | Loaded store 80.6 MB at startup; the remaining idle residency is caches and allocator high-water. |
+| [`1615-650-idle-release.txt`](1615-650-idle-release.txt) | #650 | Idle RSS 109.7 MB flat before; 73.8 MB after the release; load latency and throughput unchanged. |
+| [`1616-650-checks.txt`](1616-650-checks.txt) | #650 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |

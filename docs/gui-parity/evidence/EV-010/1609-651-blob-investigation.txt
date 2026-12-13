@@ -1,0 +1,24 @@
+Issue #651 (finding of #638): blob store growth per submit (5.7 MB to 592 MB in the 93-minute soak).
+
+Question 1: are there unreferenced blobs that the existing GC misses?
+  Command on a copy of the soak root (not the soak root itself):
+    admin gcblobs   -> "Removed 0 unreferenced blob(s)."
+  Blob files on that copy: 69,153. Revisions in metadata: 69,153 (one blob per revision).
+  Answer: no unreferenced blobs on this workload. The existing GC has nothing to collect.
+
+Question 2: what makes the store grow?
+  Seed files: 200 files of 4 KiB. Each edit appended 64 bytes and submitted; the server stores the
+  whole file for every revision (no delta, no chunk sharing). At the end the seed files average
+  19,577 bytes, about 242 edits per file.
+  Estimated full-copy total: 200 x sum_k (4096 + 64k) for k = 0..242, about 574 MB, against 592 MB
+  measured in the blob store. The growth is the sum of full copies of repeatedly edited files.
+
+Question 3: can retention reduce it without breaking revision history?
+  No. Revision history needs the bytes of every retained revision; dropping the bytes of an old revision
+  makes print, sync and diff of that revision fail. An opt-in retention that keeps the metadata but drops
+  content is a history-breaking change.
+  The only reductions that keep history are a storage-format change (delta or compressed revision
+  blobs). That changes the storage format, which the performance rules exclude, so it is not implemented
+  in this lane.
+
+Decision: #651 is not fixed here. This record and 1609 document the investigation and the reason.

@@ -15329,7 +15329,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // clone every file record in a very large repository.
                 let (files, have, have_rev) = {
                     let st = state.write_ok();
-                    let files: HashMap<String, FileRecord> = st
+                    // A depot already at head for this client needs no work and
+                    // produces no output, so its record is not copied. The
+                    // access check in the loop still runs for every depot.
+                    let files: HashMap<String, Option<FileRecord>> = st
                         .files
                         .iter()
                         .filter(|(depot, _)| {
@@ -15339,11 +15342,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         || (*allow_basename && basename_eq(p, depot))
                                 })
                         })
-                        .map(|(depot, record)| (depot.clone(), record.without_content()))
+                        .map(|(depot, record)| {
+                            let current = !force
+                                && !keep
+                                && sync_current_at_head(&st, &client, depot, record, &sync_patterns);
+                            (depot.clone(), (!current).then(|| record.without_content()))
+                        })
                         .collect();
                     let mut have = DirtyMap::new();
                     let mut have_rev = DirtyMap::new();
-                    for depot in files.keys() {
+                    for depot in files.iter().filter_map(|(depot, record)| record.as_ref().map(|_| depot)) {
                         let hk = have_key(&client, depot);
                         if let Some(local) = st.have.get(&hk) {
                             have.insert(hk.clone(), local.clone());
@@ -15354,7 +15362,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     (files, have, have_rev)
                 };
-                let mut list: Vec<(String, FileRecord)> = files.into_iter().collect();
+                let mut list: Vec<(String, Option<FileRecord>)> = files.into_iter().collect();
                 list.sort_by(|a, b| a.0.cmp(&b.0));
                 if list.is_empty() && !patterns.is_empty() {
                     send_message_line(
@@ -15369,6 +15377,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if keep {
                     let mut st = state.write_ok();
                     for (depot, rec) in &list {
+                        let Some(rec) = rec else { continue };
                         if !has_read_access(&st, &user, depot) {
                             continue;
                         }
@@ -15412,6 +15421,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         )?;
                         continue;
                     }
+                    let Some(rec) = rec else { continue };
                     let Some(local) = VIEW_CTX.with(|v| v.borrow().depot_to_local(&depot)) else {
                         continue;
                     };
@@ -30714,6 +30724,31 @@ fn split_sync_rev(p: &str) -> (&str, SyncRev) {
 /// Match a sync operand path the same way the sync selection does: recursive
 /// `...`, `*` wildcards, or an exact depot path. A bare basename also matches,
 /// but only when the caller marks the original operand unqualified.
+/// True when a depot is already at head for this client and every pattern that
+/// selects it asks for the head or the synced revision, so a sync emits nothing
+/// for it. A missing or lazy head body, a `#rev` selector or a stale have row
+/// keeps the record on the full path.
+fn sync_current_at_head(
+    st: &State,
+    client: &str,
+    depot: &str,
+    record: &FileRecord,
+    sync_patterns: &[(String, SyncRev, bool)],
+) -> bool {
+    let hk = have_key(client, depot);
+    if !st.have.contains_key(&hk) || st.have_rev.get(&hk) != Some(&record.head_rev) {
+        return false;
+    }
+    if !record.history_lazy && !record.revisions.iter().any(|rv| rv.rev == record.head_rev) {
+        return false;
+    }
+    sync_patterns.iter().all(|(pattern, selector, allow_basename)| {
+        pattern.starts_with('@')
+            || !sync_pattern_matches(pattern, depot, *allow_basename)
+            || matches!(selector, SyncRev::Head | SyncRev::Have)
+    })
+}
+
 fn sync_pattern_matches(pattern: &str, depot: &str, allow_basename: bool) -> bool {
     depot_matches(pattern, depot)
         || pattern == depot
@@ -47006,6 +47041,69 @@ mod metadata_read_tests {
         }
         VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_skip_rule_holds_for_head_have_pinned_stale_and_lazy_depots() {
+        let depot = "//depot/a.txt";
+        let mut st = default_state();
+        let rec = record(3, 2, "edit", 100);
+        st.files.insert(depot.to_string(), rec.clone());
+        let hk = have_key("ws", depot);
+        st.have.insert(hk.clone(), "/ws/a.txt".to_string());
+        st.have_rev.insert(hk.clone(), 3);
+
+        let head = vec![("//depot/...".to_string(), SyncRev::Head, false)];
+        let have = vec![("//depot/...".to_string(), SyncRev::Have, false)];
+        let pinned = vec![("//depot/...".to_string(), SyncRev::Number(1), false)];
+
+        assert!(
+            sync_current_at_head(&st, "ws", depot, &rec, &head),
+            "a depot at head with the head selector needs no copy"
+        );
+        assert!(
+            sync_current_at_head(&st, "ws", depot, &rec, &have),
+            "the have selector resolves to the synced revision, which is head"
+        );
+        assert!(
+            !sync_current_at_head(&st, "ws", depot, &rec, &pinned),
+            "a pinned revision must keep the full path"
+        );
+
+        st.have_rev.insert(hk.clone(), 2);
+        assert!(
+            !sync_current_at_head(&st, "ws", depot, &rec, &head),
+            "a stale have revision must keep the full path"
+        );
+
+        st.have_rev.insert(hk.clone(), 3);
+        st.have.remove(&hk);
+        assert!(
+            !sync_current_at_head(&st, "ws", depot, &rec, &head),
+            "a missing have row must keep the full path"
+        );
+
+        st.have.insert(hk.clone(), "/ws/a.txt".to_string());
+        let mut lazy = rec.clone();
+        lazy.history_lazy = true;
+        lazy.revisions.clear();
+        assert!(
+            sync_current_at_head(&st, "ws", depot, &lazy, &head),
+            "a lazy head that is already synced needs no body"
+        );
+
+        let mut unloaded = rec.clone();
+        unloaded.revisions.clear();
+        assert!(
+            !sync_current_at_head(&st, "ws", depot, &unloaded, &head),
+            "a non-lazy record without the head revision keeps the full path"
+        );
+
+        let label = vec![("@/lab".to_string(), SyncRev::Head, false)];
+        assert!(
+            sync_current_at_head(&st, "ws", depot, &rec, &label),
+            "a label pattern does not force a copy by itself"
+        );
     }
 
     #[test]
