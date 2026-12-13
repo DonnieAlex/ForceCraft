@@ -1,0 +1,26 @@
+Issue #644: checks for this lane
+
+Run on branch issue/fstat-workspace-path, with the 4-CPU mask, CARGO_BUILD_JOBS=4,
+RUST_TEST_THREADS=4 and --test-threads=4 where a test runner was used.
+
+cargo test -p forcecraft-client -- --test-threads=4: 215 passed, 0 failed
+  (134 + 72 + 9 across the three test binaries; the client has no change here).
+cargo test -p forcecraft --bin forcecraft -- --test-threads=4: 489 passed,
+  0 failed, 1 ignored (pre-existing). This run covered the final logic; one
+  later edit changed a comment only.
+cargo test -p forcecraft-gui -- --test-threads=4: 507 passed, 0 failed,
+  1 ignored (pre-existing). No GUI file changed; the run confirms the GUI's
+  fstat consumers (folder thumbnail pass and per-file properties) still pass.
+cargo check -p forcecraft -p forcecraft-client: clean.
+scripts/parity.sh --fcc-only: 42/42.
+scripts/parity-authz.sh --fcc-only: 70/70.
+scripts/parity-server.sh: 81/81. scripts/parity-client.sh: 68/69 (the one
+  failing case also fails on the base commit; see 1590).
+scripts/check-original-prose.sh: ok.
+git diff --cached --check: clean.
+scripts/check-evidence-index.sh: reports the missing numbers 1573-1582 only.
+  Those records belong to the other lane; the check passes after both lanes
+  are merged.
+
+Live check: the server and reference server used for the live and comparison
+records were stopped after the runs (see 1589 and 1585).

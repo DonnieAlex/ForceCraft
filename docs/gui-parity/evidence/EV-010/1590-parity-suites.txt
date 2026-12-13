@@ -1,0 +1,22 @@
+Issue #644: parity harness results
+
+Binaries: debug server and fcc built from this branch (the same build that
+passed the live check in 1589). Sandboxes were created under the lane's live
+directory. Each harness starts its own server on a loopback port.
+
+| Harness | Mode | Result | Notes |
+|---|---|---|---|
+| scripts/parity.sh | --fcc-only | 42 passed, 0 failed, 42 total | fstat //depot/file.txt and fstat -T cases unchanged |
+| scripts/parity-authz.sh | --fcc-only | 70 passed, 0 failed, 70 total | list-only and excluded fstat cases unchanged |
+| scripts/parity-server.sh | reference server and this branch's server, driven by the reference client over the same write flow | 81 passed, 0 failed, 81 total | same count as the recorded baseline |
+| scripts/parity-client.sh | reference client against fcc, one fresh server | 68 passed, 1 failed, 69 total | the failing case is "sync bytes and permissions" |
+
+The parity-client failure is not fstat related. The sync case compares file
+modes after a transfer: the executable file exec.sh is 444 with the official
+client and 555 with fcc. The same case fails the same way on the base commit
+a2d82f8, built in a separate worktree with its own target directory: 68 passed,
+1 failed, with the same case. The divergence predates this change and is
+recorded as residual in 1592; it was not touched here.
+
+Not run: parity.sh and parity-authz.sh without --fcc-only (they need the
+official client and were not requested); the full workspace gate.

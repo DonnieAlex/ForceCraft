@@ -1,0 +1,39 @@
+Issue #644: a missing path must not answer with another file
+
+Before removing the fallback, the newly accepted depot form had a wrong answer.
+send_fstat matched a depot pattern with depot_matches or basename_eq, so any
+file with the same final component matched. Observed on the intermediate build
+(depot gate open, basename fallback still on):
+
+  $ fcc -c proj-dev fstat -T depotFile //proj/dev/nothing/hello.txt
+  ... depotFile //proj/dev/src/hello.txt
+  rc=0
+
+The file //proj/dev/nothing/hello.txt does not exist. The same fallback already
+made the default depot answer with another depot's file, for example
+//depot/src/hello.txt returning //proj/dev/src/hello.txt when the view mapped
+only the stream depot.
+
+The fix removes basename_eq from the three fstat sites in send_fstat: the
+snapshot fallback (fstat_snapshot_selected), the store scan filter, and the
+pending-add extras (local file basename too). Matching is now depot_matches
+only, the same matcher the exact store lookup already used.
+
+After the fix (1589):
+  fstat //proj/dev/nothing/hello.txt   no record, rc 0
+  fstat //depot/src/hello.txt          no record, rc 0
+
+The reference reports "no such file(s)" for the same request. fcc prints no
+sentence for an empty reply; that difference was already present and is kept.
+
+Behaviour change to note: a bare name whose depot path has no record (for
+example a name in another directory) no longer returns a same-named file. A
+workspace bare name is mapped through the cwd first, so bare names at the
+root match only the root path. Wildcards keep the depot matcher unchanged.
+Other commands keep their own basename rules (sync, files, where and the
+shelf matchers are untouched).
+
+Regression check in the focused test fstat_workspace_paths_reply_byte_for_byte_like_the_depot_path
+(1588): the missing depot path has no depotFile field, the workspace form of
+the same missing path matches it byte for byte, and a bare name at the root
+matches the depot form.

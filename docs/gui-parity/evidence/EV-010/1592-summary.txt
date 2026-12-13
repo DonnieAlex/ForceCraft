@@ -1,0 +1,57 @@
+Issue #644: summary
+
+Delivered
+- fcc fstat accepts a depot path in a stream depot that the client view maps.
+  //proj/dev/src/hello.txt now returns the record the depot form of the same
+  path returns (before: refused, rc 1).
+- A workspace path (relative to the cwd, or absolute under the client root)
+  resolves through the shared mapper to its depot path. The reply is byte-for-
+  byte the depot-form reply for the same options (four option sets and four
+  path spellings in the focused test; twelve comparisons live, 1589).
+- A missing depot path no longer returns another file with the same final
+  component, in the depot form or the workspace form.
+
+Owner of the refusal
+- The server (send_fstat gate and ViewCtx::local_to_depot). The client forwards
+  the operand unchanged. files has no depot-name gate; where falls back to the
+  depot operand. The gate is the fstat-specific one.
+
+Decisions
+- Server-side resolution, not client-side: the client has no view, and a
+  client-side resolution would need an extra user-where round trip and a second
+  mapper.
+- Depot paths are accepted when the view maps them (in_view), not on a fixed
+  depot list. Other depots and unmapped paths keep the refusal.
+- The basename fallback is removed from fstat's three matching sites. Keeping
+  it would let a newly accepted stream path answer with another file.
+
+Refusals kept (text unchanged: "%path% - must refer to client '%client%' or a
+depot.", message code 838998116)
+- A path outside the client root (absolute or cwd-relative, including a ..
+  that climbs above the root).
+- A depot path in a depot the view does not map (//other/..., and the stream
+  depot when the view maps only //depot/...).
+- A malformed or wider-than-the-view operand is refused as before; the new
+  rule does not accept a wildcard that reaches outside the view (for example
+  //proj/... with a //proj/dev/... view).
+
+Residual (not fixed here)
+1. Default-depot patterns outside the view (//depot/...) still skip the view
+   check (valid_depot_pattern is unchanged). They now reply with no record
+   when nothing matches, instead of another depot's file. The reference gives
+   "no such file(s)"; fcc prints no sentence for an empty fstat reply, as before.
+2. .. in a workspace path resolves lexically; the reference does not normalize
+   .. and answers no such file. The divergence is in the lenient direction.
+   The same normalization applies to add, edit, move and sync operands that
+   carry . or .. components.
+3. Bare-name fstat no longer matches a same-named file elsewhere. This is a
+   behaviour change, consistent with the reference. The other commands keep
+   their own basename rules, so the difference is local to fstat.
+4. parity-client "sync bytes and permissions" (exec.sh mode) fails on the base
+   commit as well; not fstat-related and not changed here.
+5. docs/server-usability-roadmap.md (line 68) lists fstat bare-basename
+   materialization as remaining work; that wording is now partly outdated. The
+   roadmap is left for the orchestrator's batch refresh.
+6. The live check and the parity runs used debug builds; the release profile
+   was not built for this lane.
+7. The evidence index check fails until records 1573-1582 are merged.
