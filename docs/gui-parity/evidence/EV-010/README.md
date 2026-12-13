@@ -5,6 +5,9 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
+Index status (2026-12-13): 1655 numbered records, contiguous 1-1655, and every
+record stays named below. The ranges 1357-1560 are listed by their owning
+
 Index status (2026-12-13): 1655 numbered records, contiguous 1-1653 plus 1654
 and 1655 from the batch 19 lanes, which become contiguous as their PRs land;
 every record stays named below. The ranges 1357-1560 are listed by their owning
@@ -14,7 +17,8 @@ chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
 proxy budget, 1614-1616 the idle release, 1617-1620 the blob sweep,
 1621-1626 the chunk store, 1627-1634 internal drag and drop, 1635-1639 the
-multi-target tools and 1640-1643 the executable-bit parity fix.
+multi-target tools, 1640-1643 the executable-bit parity fix and 1654 the
+rotated audit segment anchor.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4628,6 +4632,18 @@ was filed separately: the rotated audit segment has no chain anchor (#683).
 | [`1651-671-m4-audit-rotation.txt`](1651-671-m4-audit-rotation.txt) | #671 | 64,000 audited writes, rotation at 256.0 MiB, 64,007/64,007 lines, both segments chain-verified; anchor gap #683. |
 | [`1652-671-summary.txt`](1652-671-summary.txt) | #671 | One table of the four measured results and the filed defect. |
 | [`1653-671-checks.txt`](1653-671-checks.txt) | #671 | Harness outcomes, evidence index, prose and diff checks. |
+
+## Rotated audit segment anchor (issue #683, 2026-12-13)
+
+Rotation moves the chain anchor with the file (`<log>.1.head` beside
+`<log>.1`, shifted with later backups) and drops the anchor of a backup the cap
+removes. The new active file starts a fresh anchor, so each segment is checked
+against its own; a shortened rotated tail is rejected rather than only
+structurally checked. Record 1654 holds the focused tests and checks.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1654-683-rotation-anchor.txt`](1654-683-rotation-anchor.txt) | #683 | Rotation moves the segment anchor to the backup name, rotated segments verify, a shortened rotated tail is rejected, and the chain continues in the new segment after a restart. |
 
 ## Lazy flag is inert in store mode (issue #685, 2026-12-13)
 
