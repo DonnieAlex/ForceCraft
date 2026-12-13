@@ -10,8 +10,8 @@ Suites (all --test-threads=4, pinned to the assigned CPU set)
 Parity (SERVER_BIN and FCC set to the branch release binaries)
 - scripts/parity.sh --fcc-only: 42 passed, 0 failed.
 - scripts/parity-authz.sh --fcc-only: 70 passed, 0 failed.
-- P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d
-  P4BIN=/usr/bin/p4 scripts/parity-server.sh: 81 passed, 0 failed.
+- P4D_BIN=<reference p4d> P4BIN=<reference p4 client>
+  scripts/parity-server.sh: 81 passed, 0 failed.
   This matrix includes print, sync, diff, filelog and the write flow, so the
   read paths that now reassemble chunks match the reference output.
 
