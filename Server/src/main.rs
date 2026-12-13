@@ -46986,6 +46986,69 @@ mod metadata_read_tests {
     }
 
     #[test]
+    fn sync_skip_rule_holds_for_head_have_pinned_stale_and_lazy_depots() {
+        let depot = "//depot/a.txt";
+        let mut st = default_state();
+        let rec = record(3, 2, "edit", 100);
+        st.files.insert(depot.to_string(), rec.clone());
+        let hk = have_key("ws", depot);
+        st.have.insert(hk.clone(), "/ws/a.txt".to_string());
+        st.have_rev.insert(hk.clone(), 3);
+
+        let head = vec![("//depot/...".to_string(), SyncRev::Head, false)];
+        let have = vec![("//depot/...".to_string(), SyncRev::Have, false)];
+        let pinned = vec![("//depot/...".to_string(), SyncRev::Number(1), false)];
+
+        assert!(
+            sync_current_at_head(&st, "ws", depot, &rec, &head),
+            "a depot at head with the head selector needs no copy"
+        );
+        assert!(
+            sync_current_at_head(&st, "ws", depot, &rec, &have),
+            "the have selector resolves to the synced revision, which is head"
+        );
+        assert!(
+            !sync_current_at_head(&st, "ws", depot, &rec, &pinned),
+            "a pinned revision must keep the full path"
+        );
+
+        st.have_rev.insert(hk.clone(), 2);
+        assert!(
+            !sync_current_at_head(&st, "ws", depot, &rec, &head),
+            "a stale have revision must keep the full path"
+        );
+
+        st.have_rev.insert(hk.clone(), 3);
+        st.have.remove(&hk);
+        assert!(
+            !sync_current_at_head(&st, "ws", depot, &rec, &head),
+            "a missing have row must keep the full path"
+        );
+
+        st.have.insert(hk.clone(), "/ws/a.txt".to_string());
+        let mut lazy = rec.clone();
+        lazy.history_lazy = true;
+        lazy.revisions.clear();
+        assert!(
+            sync_current_at_head(&st, "ws", depot, &lazy, &head),
+            "a lazy head that is already synced needs no body"
+        );
+
+        let mut unloaded = rec.clone();
+        unloaded.revisions.clear();
+        assert!(
+            !sync_current_at_head(&st, "ws", depot, &unloaded, &head),
+            "a non-lazy record without the head revision keeps the full path"
+        );
+
+        let label = vec![("@/lab".to_string(), SyncRev::Head, false)];
+        assert!(
+            sync_current_at_head(&st, "ws", depot, &rec, &label),
+            "a label pattern does not force a copy by itself"
+        );
+    }
+
+    #[test]
     fn lexical_absolute_resolves_dot_components_and_refuses_escapes() {
         assert_eq!(
             lexical_absolute("/ws/./src//a/../b.txt").as_deref(),
