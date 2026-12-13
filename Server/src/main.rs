@@ -2143,7 +2143,8 @@ fn last_audit_record(path: &str) -> std::io::Result<Option<serde_json::Value>> {
 }
 
 /// Rotate before a write when the active file reached the size cap. A rotation
-/// starts a new chain segment and resets its anchor.
+/// starts a new chain segment; the anchor for the rotated file moves to the
+/// matching backup name and the new active file starts a fresh one.
 fn rotate_audit_if_needed(guard: &mut Option<AuditSink>, path: &str) {
     let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
         .ok()
@@ -2264,8 +2265,49 @@ fn open_audit_file(path: &str) -> std::io::Result<File> {
     Ok(file)
 }
 
+/// Move the chain anchor sidecar belonging to `from` to the sidecar name for
+/// `to`, when one exists.
+///
+/// Chaining is optional, so a missing source anchor is not a failure: the
+/// rotated file stays unanchored exactly as it was before rotation.
+fn move_anchor_with(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    failures: &mut Vec<String>,
+) {
+    let source = auditchain::anchor_path(from);
+    if !source.is_file() {
+        return;
+    }
+    let target = auditchain::anchor_path(to);
+    if let Err(error) = std::fs::rename(&source, &target) {
+        failures.push(format!(
+            "cannot move {} to {}: {error}",
+            source.display(),
+            target.display()
+        ));
+    }
+}
+
+/// Remove the anchor sidecar for `path` when one exists, without failing when
+/// it was never written.
+fn remove_anchor(path: &std::path::Path, failures: &mut Vec<String>) {
+    let anchor = auditchain::anchor_path(path);
+    if !anchor.is_file() {
+        return;
+    }
+    if let Err(error) = std::fs::remove_file(&anchor) {
+        failures.push(format!("cannot remove {}: {error}", anchor.display()));
+    }
+}
+
 /// Shift the audit log through `backups` numbered files so the active log can
 /// keep accepting records instead of going silent at the size cap.
+///
+/// A chained log has an anchor sidecar (`<log>.head`) that describes its newest
+/// record. The sidecar moves with the file through the same numbered names
+/// (`<log>.1.head` beside `<log>.1`), so a rotated segment can still be checked
+/// for a shortened tail. Backups dropped by the cap lose their sidecar too.
 ///
 /// Returns an error naming every filesystem step that failed. A caller must not
 /// report success unless the active file was renamed to a backup (or there was
@@ -2280,20 +2322,32 @@ fn rotate_audit_log(path: &str, backups: usize) -> Result<(), String> {
             continue;
         }
         let to = format!("{path}.{}", index + 1);
-        if let Err(error) = std::fs::rename(&from, &to) {
-            failures.push(format!("cannot move {from} to {to}: {error}"));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => move_anchor_with(
+                std::path::Path::new(&from),
+                std::path::Path::new(&to),
+                &mut failures,
+            ),
+            Err(error) => failures.push(format!("cannot move {from} to {to}: {error}")),
         }
     }
     if backups > 0 {
         if existed {
             let target = format!("{path}.1");
-            if let Err(error) = std::fs::rename(path, &target) {
-                failures.push(format!("cannot move {path} to {target}: {error}"));
+            match std::fs::rename(path, &target) {
+                Ok(()) => move_anchor_with(
+                    active,
+                    std::path::Path::new(&target),
+                    &mut failures,
+                ),
+                Err(error) => failures.push(format!("cannot move {path} to {target}: {error}")),
             }
         }
     } else if existed {
         if let Err(error) = std::fs::remove_file(path) {
             failures.push(format!("cannot remove {path}: {error}"));
+        } else {
+            remove_anchor(active, &mut failures);
         }
     }
     // A previous run may have used a larger cap, leaving higher-numbered files
@@ -2322,6 +2376,8 @@ fn rotate_audit_log(path: &str, backups: usize) -> Result<(), String> {
                             "cannot remove {}: {error}",
                             entry.path().display()
                         ));
+                    } else {
+                        remove_anchor(&entry.path(), &mut failures);
                     }
                 }
             }
@@ -35013,6 +35069,16 @@ mod lock_enforcement_tests {
         let _serial = super::audit_tests::AUDIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        run_unlocked(root, state, messages)
+    }
+
+    /// The body of [`run`] for a caller that already holds the audit lock and
+    /// keeps it across setting the audit environment and the run.
+    fn run_unlocked(
+        root: &str,
+        state: &Arc<RwLock<State>>,
+        messages: &[Message],
+    ) -> Vec<Message> {
         let mut input = Vec::new();
         for message in messages {
             input.extend(encode(message));
@@ -35507,6 +35573,9 @@ mod lock_enforcement_tests {
 
     #[test]
     fn admin_recovers_an_orphaned_lock_and_records_the_audit() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let fixture = fixture("admin-recover", |state, _, _| {
             state.protects = super_protects();
             state.opened.insert(
@@ -35522,7 +35591,7 @@ mod lock_enforcement_tests {
             .put("", "the recorded workspace no longer exists")
             .put("", "//depot/a.bin");
 
-        let frames = run(&fixture.root_s, &fixture.state, &[recover]);
+        let frames = run_unlocked(&fixture.root_s, &fixture.state, &[recover]);
 
         assert!(saw(&frames, "lock recovered from unknown@orphan-ws"));
         let st = fixture.state.read_ok();
@@ -44183,6 +44252,11 @@ mod audit_tests {
         start_audit_limited(&log, 60, 2);
         std::fs::write(audit_backup(&log, 2), "{\"seq\":\"9998\"}\n").unwrap();
         std::fs::write(audit_backup(&log, 3), "{\"seq\":\"9999\"}\n").unwrap();
+        std::fs::write(
+            auditchain::anchor_path(&audit_backup(&log, 3)),
+            "{\"hash\":\"0\",\"records\":0}\n",
+        )
+        .unwrap();
 
         let log_text = log.to_string_lossy();
         for seq in 0..9 {
@@ -44195,6 +44269,10 @@ mod audit_tests {
         assert!(
             !audit_backup(&log, 3).exists(),
             "a stale backup beyond the cap must be removed"
+        );
+        assert!(
+            !auditchain::anchor_path(&audit_backup(&log, 3)).exists(),
+            "a stale backup anchor must be removed with its log"
         );
 
         stop_audit();
@@ -44502,6 +44580,142 @@ mod audit_tests {
         let report = auditchain::verify_path(&log).unwrap();
         assert!(report.ok(), "{report:?}");
         assert_eq!(report.records, 4);
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fill one segment, rotate it, and leave `audit.log.1` holding two
+    /// chained records with its anchor beside it and one record in the new
+    /// active segment.
+    ///
+    /// The small cap is set once: a normal record stays below it, one padded
+    /// record crosses it, and the next append therefore rotates.
+    fn rotate_a_two_record_segment(log: &std::path::Path) {
+        std::env::set_var("FORCECRAFT_AUDIT_MAX_BACKUPS", "2");
+        std::env::set_var("FORCECRAFT_AUDIT_MAX_BYTES", "2000");
+        append_chain_records(log, 1);
+        audit_record(
+            "alice",
+            "wsa",
+            "user-typemap",
+            &"p".repeat(4096),
+            None,
+            AUDIT_STATE_CHANGED,
+        );
+        append_chain_records(log, 1);
+    }
+
+    #[test]
+    fn rotation_moves_the_segment_anchor_to_the_backup_name() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate-anchor");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        rotate_a_two_record_segment(&log);
+
+        let rotated = audit_backup(&log, 1);
+        let rotated_anchor = auditchain::anchor_path(&rotated);
+        assert!(
+            rotated_anchor.is_file(),
+            "the rotated segment must keep its anchor: {}",
+            rotated_anchor.display()
+        );
+        let anchor = auditchain::read_anchor(&rotated)
+            .unwrap()
+            .expect("rotated anchor");
+        let rotated_lines = audit_lines(&rotated);
+        assert_eq!(rotated_lines.len(), 2, "{rotated_lines:#?}");
+        assert_eq!(anchor.records, 2);
+        assert_eq!(anchor.hash, rotated_lines[1]["hash"].as_str().unwrap());
+
+        // The new active segment gets its own anchor, not the rotated one.
+        let active_anchor = auditchain::read_anchor(&log)
+            .unwrap()
+            .expect("active anchor");
+        let active_lines = audit_lines(&log);
+        assert_eq!(active_lines.len(), 1, "{active_lines:#?}");
+        assert_eq!(active_anchor.records, 1);
+        assert_eq!(
+            active_anchor.hash,
+            active_lines[0]["hash"].as_str().unwrap()
+        );
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verifier_accepts_an_anchored_rotated_segment() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate-anchor-ok");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        rotate_a_two_record_segment(&log);
+
+        let report = auditchain::verify_path(audit_backup(&log, 1)).unwrap();
+        assert!(report.ok(), "{report:?}");
+        assert!(report.anchored, "the rotated anchor must be compared");
+        assert_eq!(report.records, 2);
+
+        let active = auditchain::verify_path(&log).unwrap();
+        assert!(active.ok(), "{active:?}");
+        assert!(active.anchored);
+        assert_eq!(active.records, 1);
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verifier_rejects_a_shortened_rotated_segment() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate-anchor-truncate");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        rotate_a_two_record_segment(&log);
+
+        let rotated = audit_backup(&log, 1);
+        let lines = audit_lines(&rotated);
+        rewrite_audit_lines(&rotated, &lines[..1]);
+
+        let report = auditchain::verify_path(&rotated).unwrap();
+        assert!(!report.ok(), "a shortened rotated tail must not verify");
+        let failure = report.failure.unwrap();
+        assert_eq!(failure.line, Some(2), "{failure:?}");
+        assert!(
+            failure.message.contains("truncated tail"),
+            "{failure:?}"
+        );
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chain_continues_in_the_new_segment_after_rotation_and_restart() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate-anchor-restart");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        rotate_a_two_record_segment(&log);
+        let before = audit_lines(&log);
+
+        // Simulate a process restart: drop the cached handle, keep the paths.
+        reset_audit_log_for_tests();
+        append_chain_records(&log, 1);
+
+        let after = audit_lines(&log);
+        assert_eq!(after.len(), before.len() + 1, "{after:#?}");
+        assert_eq!(after.last().unwrap()["prev"], before.last().unwrap()["hash"]);
+        assert_eq!(after.last().unwrap()["seq"], before.len() as u64 + 1);
+
+        let active = auditchain::verify_path(&log).unwrap();
+        assert!(active.ok(), "{active:?}");
+        assert!(active.anchored);
+        let rotated = auditchain::verify_path(&audit_backup(&log, 1)).unwrap();
+        assert!(rotated.ok(), "{rotated:?}");
+        assert!(rotated.anchored);
 
         stop_audit();
         let _ = std::fs::remove_dir_all(&root);
