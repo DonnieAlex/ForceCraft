@@ -1,0 +1,32 @@
+Issue #649 (finding of #638): changes listing clones every stored change record.
+
+Workload: the 93-minute sustained server run of scripts/resource-soak.py
+(3 clients, mixed writes, FORCECRAFT_METADATA_STORE=1). The server was started
+on that run's final root, with the same flags, for both sides of the comparison.
+
+Commands, both on the same root and the same session, 15 repetitions each:
+
+  taskset -c 6,14,22,30 python3 scripts/resource-probe.py --fcc-bin <fcc> \
+      --port 19831 --work <run>/ws/w0 --user load_w0 --client w0 --reps 15
+
+Before: forcecraft built from the base commit cb19e74.
+After: forcecraft built from this branch (the send_changes filter change).
+
+p50 / p95 in milliseconds:
+
+  command                    before          after
+  fstat_seed                 20.0 / 27.5     19.9 / 34.3
+  print_seed                 20.1 / 20.2     20.1 / 20.2
+  opened                     20.1 / 20.1     20.1 / 20.2
+  changes_m50_submitted      42.7 / 50.4     20.1 / 23.0
+  changes_m1_submitted       40.7 / 49.5     20.0 / 22.1
+  changes_all_submitted     173.5 / 227.8   149.3 / 207.6
+  sync_noop                  76.4 / 85.6     68.2 / 88.3
+
+fstat, print and opened are the fixed per-invocation floor and did not move.
+sync_noop is a separate finding (#654) and is not changed by this branch; its
+small movement is run-to-run noise.
+
+Output identity: seven changes variants (-m 1, -m 50, all submitted, pending,
+-c w0, -u load_w1 -m 20, shelved -m 3) were captured with each binary and
+compared with diff: identical, 91,943 lines in total.

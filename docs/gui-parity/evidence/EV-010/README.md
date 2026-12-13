@@ -4391,3 +4391,16 @@ table path, multi-file and folder selections are covered by focused tests only.
 The file branch of Get Latest writes no command-echo line to the Log panel.
 Other editable commands (Find File, Revision Graph, Time-lapse, and the rest)
 still show their literal chords in menus; only Get Latest reads the registry.
+
+## Changes listing without a full copy (issue #649, 2026-12-13)
+
+`changes` copied every stored change record on each command and applied the
+`-m` limit last. The listing now filters and sorts references under the same
+read guard and clones only the rows it returns. Output, visibility checks and
+ordering are unchanged. Records 1594-1598 belong to the analysis lane (#638);
+records 1599-1600 belong to this lane.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1599-649-changes-probe.txt`](1599-649-changes-probe.txt) | #649 | On the 93-minute soak root, `changes -m 1` p50 fell from 40.7 ms to 20.0 ms and `-m 50` from 42.7 ms to 20.1 ms; seven variants give identical output. |
+| [`1600-649-checks.txt`](1600-649-checks.txt) | #649 | Server tests, workspace check, parity 42/42, parity-authz 70/70 and parity-server 81/81 with the reference server. |
