@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-13): 1655 numbered records, contiguous 1-1655, and every
+Index status (2026-12-13): 1656 numbered records, contiguous 1-1656, and every
 record stays named below. The ranges 1357-1560 are listed by their owning
 
 Index status (2026-12-13): 1655 numbered records, contiguous 1-1653 plus 1654
@@ -4655,3 +4655,16 @@ there, and the eager path still drops clean single-revision histories. Record
 | Artifact | Task | Observation |
 |---|---|---|
 | [`1655-685-lazy-store-inert.txt`](1655-685-lazy-store-inert.txt) | #685 | Both flags print the inert notice, the lazy-only startup does not, the store load keeps full histories, and the flag test passes. |
+
+## Chunked submit latency (issue #667, 2026-12-13)
+
+Large submits keep the content-defined boundary scan on one pass, hash and
+publish chunks on at most four bounded workers, and move the already-streamed
+spool into the archive mirror instead of rebuilding the body. Both reused
+bodies are back within about 20% of the whole-body submit time, with identical
+chunk and manifest ids. Record 1656 holds the before/after tables, the phase
+attribution, the identity check and the suite results.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1656-667-submit-latency.txt`](1656-667-submit-latency.txt) | #667 | text 6.60 s and binary 8.11 s median versus 5.54 s / 6.75 s whole-body; scan halved, archive copy replaced by a spool move, ids byte-identical, parity 42/42, 70/70 and 81/81. |

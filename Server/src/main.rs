@@ -3539,12 +3539,37 @@ struct ShelveState {
 /// A finalized content body: bytes (only when small), blob id, size and p4 MD5.
 /// Keeping this shape separate from `Vec<u8>` lets commit paths carry a lazy
 /// blob through without materializing it.
+///
+/// `source` is the spool file a chunked submit already streamed. The archive
+/// mirror can be published by moving that file instead of reassembling every
+/// chunk into a second copy of the body.
 #[derive(Clone)]
 struct ContentSnapshot {
     content: Vec<u8>,
     content_id: String,
     content_size: u64,
     content_digest: String,
+    source: Option<ArchiveSource>,
+}
+
+/// Spool file kept alive until its chunked body reaches the archive mirror.
+/// The last clone removes the file when the mirror fallback could not move it,
+/// so a rejected or failed submit does not leave a multi-GiB spool behind.
+#[derive(Clone)]
+struct ArchiveSource(Arc<PathBuf>);
+
+impl ArchiveSource {
+    fn path(&self) -> &Path {
+        self.0.as_path()
+    }
+}
+
+impl Drop for ArchiveSource {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) == 1 {
+            let _ = std::fs::remove_file(self.0.as_path());
+        }
+    }
 }
 
 impl ContentSnapshot {
@@ -3554,6 +3579,7 @@ impl ContentSnapshot {
             content_id: String::new(),
             content_size: 0,
             content_digest: md5_hex(b""),
+            source: None,
         }
     }
 
@@ -3570,7 +3596,14 @@ impl ContentSnapshot {
             content_id,
             content_size,
             content_digest,
+            source: None,
         }
+    }
+
+    /// Attach the spool file that already holds this body.
+    fn with_source(mut self, path: PathBuf) -> Self {
+        self.source = Some(ArchiveSource(Arc::new(path)));
+        self
     }
 
     fn from_memory(root: &str, mut content: Vec<u8>) -> std::io::Result<Self> {
@@ -3583,6 +3616,7 @@ impl ContentSnapshot {
             content_id: id,
             content_size: size,
             content_digest: digest,
+            source: None,
         })
     }
 
@@ -4023,7 +4057,18 @@ impl Spool {
         self.release_spool_bytes();
     }
 
-    fn commit(mut self, root: &str) -> std::io::Result<ContentSnapshot> {
+    fn commit(self, root: &str) -> std::io::Result<ContentSnapshot> {
+        self.commit_with(root, false)
+    }
+
+    /// Commit a submit spool and keep the streamed file when the body was
+    /// chunked, so the archive mirror can move it instead of rebuilding the
+    /// body from every chunk. Shelf copies still use [`Spool::commit`].
+    fn commit_with(
+        mut self,
+        root: &str,
+        keep_source: bool,
+    ) -> std::io::Result<ContentSnapshot> {
         if let Err(error) = self.finalize() {
             self.remove_info();
             return Err(error);
@@ -4045,18 +4090,20 @@ impl Spool {
         if size >= CHUNK_THRESHOLD && chunk_store_enabled() {
             match chunk_body_file(root, &self.path, &digest, &id) {
                 Ok(manifest_id) => {
+                    self.remove_info();
+                    let snapshot =
+                        ContentSnapshot::from_parts(Vec::new(), manifest_id, size, digest);
+                    if keep_source {
+                        self.committed = true;
+                        return Ok(snapshot.with_source(self.path.clone()));
+                    }
+                    // Keep `committed` false on failure so Drop retries the
+                    // unlink instead of leaving the spool for the stale sweep.
                     if let Err(error) = std::fs::remove_file(&self.path) {
-                        self.remove_info();
                         return Err(error);
                     }
-                    self.remove_info();
                     self.committed = true;
-                    return Ok(ContentSnapshot::from_parts(
-                        Vec::new(),
-                        manifest_id,
-                        size,
-                        digest,
-                    ));
+                    return Ok(snapshot);
                 }
                 Err(error) => {
                     self.remove_info();
@@ -7378,17 +7425,102 @@ fn chunk_body_bytes(root: &str, data: &[u8]) -> std::io::Result<(String, u64, St
     Ok((id, manifest.size, manifest.md5))
 }
 
+/// One chunk queued for hashing and publication by the shared worker set.
+struct ChunkJob {
+    index: usize,
+    root: String,
+    bytes: Vec<u8>,
+    reply: std::sync::mpsc::Sender<(usize, std::io::Result<(String, u64)>)>,
+}
+
+/// Fixed set of workers that hash and publish chunks for every chunked submit.
+/// A process-wide set bounds the threads and the queued chunk bytes even when
+/// several large submits overlap.
+struct ChunkWorkers {
+    senders: Vec<std::sync::mpsc::SyncSender<ChunkJob>>,
+    next: AtomicUsize,
+}
+
+/// At most four chunk workers, as a bounded change to the submit path.
+const CHUNK_WORKERS_MAX: usize = 4;
+/// Chunks queued per worker; with the largest chunk this bounds the queued
+/// bytes to a few tens of MiB instead of buffering the whole body.
+const CHUNK_QUEUE_DEPTH: usize = 2;
+
+/// Worker count from `FORCECRAFT_CHUNK_WORKERS`, clamped to 1..=4.
+fn chunk_worker_count() -> usize {
+    std::env::var("FORCECRAFT_CHUNK_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(CHUNK_WORKERS_MAX)
+        .clamp(1, CHUNK_WORKERS_MAX)
+}
+
+fn chunk_workers() -> &'static ChunkWorkers {
+    static WORKERS: OnceLock<ChunkWorkers> = OnceLock::new();
+    WORKERS.get_or_init(|| {
+        let count = chunk_worker_count();
+        let mut senders = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<ChunkJob>(CHUNK_QUEUE_DEPTH);
+            std::thread::spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    let outcome = write_blob(&job.root, &job.bytes)
+                        .map(|id| (id, job.bytes.len() as u64));
+                    let _ = job.reply.send((job.index, outcome));
+                }
+            });
+            senders.push(sender);
+        }
+        ChunkWorkers {
+            senders,
+            next: AtomicUsize::new(0),
+        }
+    })
+}
+
+/// Queue one chunk for hashing and publication. Blocks when the chosen worker
+/// is at its queue depth, which keeps the buffered bytes bounded.
+fn queue_chunk(
+    workers: &ChunkWorkers,
+    reply: &std::sync::mpsc::Sender<(usize, std::io::Result<(String, u64)>)>,
+    root: &str,
+    index: usize,
+    bytes: Vec<u8>,
+) -> std::io::Result<()> {
+    let slot = workers.next.fetch_add(1, Ordering::Relaxed) % workers.senders.len();
+    let job = ChunkJob {
+        index,
+        root: root.to_string(),
+        bytes,
+        reply: reply.clone(),
+    };
+    workers.senders[slot].send(job).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "chunk store worker stopped before the body was published",
+        )
+    })
+}
+
 /// Chunk a spooled body file without loading it whole. The caller already
 /// streamed the whole-body MD5 and SHA-256 while receiving the upload.
+///
+/// Boundaries stay a sequential content-defined scan, so ids are byte-identical
+/// to the one-worker form. Chunk hashing and publication run on the bounded
+/// worker set while the scan continues, instead of serialising every chunk
+/// digest after the body was already read once.
 fn chunk_body_file(
     root: &str,
     path: &std::path::Path,
     md5: &str,
     sha256: &str,
 ) -> std::io::Result<String> {
+    let workers = chunk_workers();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let mut file = File::open(path)?;
     let mut buffer = vec![0u8; TRANSFER_CHUNK];
-    let mut chunk: Vec<u8> = Vec::with_capacity(CHUNK_MAX);
+    let mut chunk: Vec<u8> = Vec::with_capacity(CHUNK_MIN);
     let mut chunker = BodyChunker::new();
     let mut chunks: Vec<(String, u64)> = Vec::new();
     let mut size = 0u64;
@@ -7398,19 +7530,56 @@ fn chunk_body_file(
             break;
         }
         size += read as u64;
-        for byte in &buffer[..read] {
-            chunk.push(*byte);
-            if chunker.push(*byte) {
-                let id = write_blob(root, &chunk)?;
-                chunks.push((id, chunk.len() as u64));
-                chunk.clear();
-                chunker.start_next();
+        let mut run_start = 0usize;
+        let table = gear_table();
+        let mut hash = chunker.hash;
+        let mut len = chunker.len;
+        for (index, &byte) in buffer[..read].iter().enumerate() {
+            hash = (hash << 1).wrapping_add(table[byte as usize]);
+            len += 1;
+            if (len >= CHUNK_MIN && (hash & CHUNK_MASK) == 0) || len >= CHUNK_MAX {
+                chunk.extend_from_slice(&buffer[run_start..=index]);
+                queue_chunk(workers, &reply_tx, root, chunks.len(), std::mem::take(&mut chunk))?;
+                chunks.push((String::new(), 0));
+                hash = 0;
+                len = 0;
+                run_start = index + 1;
             }
         }
+        chunker.hash = hash;
+        chunker.len = len;
+        chunk.extend_from_slice(&buffer[run_start..read]);
     }
     if !chunk.is_empty() {
-        let id = write_blob(root, &chunk)?;
-        chunks.push((id, chunk.len() as u64));
+        queue_chunk(workers, &reply_tx, root, chunks.len(), chunk)?;
+        chunks.push((String::new(), 0));
+    }
+    drop(reply_tx);
+
+    let expected = chunks.len();
+    let mut received = 0usize;
+    for (index, outcome) in reply_rx {
+        match outcome {
+            Ok((id, len)) => {
+                if index >= expected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "chunk worker returned an unknown chunk index",
+                    ));
+                }
+                chunks[index] = (id, len);
+            }
+            Err(error) => return Err(error),
+        }
+        received += 1;
+    }
+    if received != expected || chunks.iter().any(|(id, _)| id.is_empty()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!(
+                "chunk store published {received} of {expected} chunk(s); the body was not stored"
+            ),
+        ));
     }
     let manifest = BodyManifest {
         size,
@@ -25768,7 +25937,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let mut committed_spools: HashMap<String, ContentSnapshot> =
                         HashMap::with_capacity(spools.len());
                     for (depot, spool) in spools.drain() {
-                        committed_spools.insert(depot, spool.commit(root)?);
+                        committed_spools.insert(depot, spool.commit_with(root, true)?);
                     }
                     {
                         let mut st = state.write_ok();
@@ -28979,6 +29148,26 @@ fn write_archive_from_blob(root: &str, depot: &str, content_id: &str) -> std::io
 }
 
 fn write_archive_snapshot(root: &str, depot: &str, snapshot: &ContentSnapshot) -> std::io::Result<()> {
+    // A chunked submit already streamed its body to a spool file. Move that
+    // file into the mirror instead of rebuilding the body from its chunks; a
+    // cross-device move or keyword-expanded snapshot falls back below.
+    if let Some(source) = snapshot.source.as_ref() {
+        if let Some(rel) = safe_rel_path(depot) {
+            let path = format!("{}/archive/{}", root, rel);
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let _ = std::fs::remove_file(&path);
+            if std::fs::rename(source.path(), &path).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+                return Ok(());
+            }
+        }
+    }
     if !snapshot.content.is_empty() || snapshot.content_id.is_empty() {
         write_archive(root, depot, &snapshot.content)
     } else {
@@ -39854,6 +40043,85 @@ mod chunk_store_tests {
             start = *end;
         }
         assert_eq!(start, body.len());
+    }
+
+    #[test]
+    fn spooled_chunking_matches_the_in_memory_manifest() {
+        let root = scratch("spool-identical");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_binary(5 * 1024 * 1024 + 777);
+        let dir = root.join("tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("body.spool");
+        std::fs::write(&path, &body).unwrap();
+
+        let file_id = chunk_body_file(&root_s, &path, &md5_hex(&body), &sha256_hex(&body))
+            .expect("spooled chunking");
+        let (memory_id, size, digest) = chunk_body_bytes(&root_s, &body).unwrap();
+        assert_eq!(file_id, memory_id, "worker boundaries must match the in-memory scan");
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(digest, md5_hex(&body));
+        assert_eq!(read_blob(&root_s, &file_id).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_mirror_moves_a_chunked_spool_instead_of_rebuilding_it() {
+        let root = scratch("archive-source");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_text(2 * 1024 * 1024 + 3);
+        let (manifest, size, digest) = chunk_body_bytes(&root_s, &body).unwrap();
+        let dir = root.join("tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let spool = dir.join("body.spool");
+        std::fs::write(&spool, &body).unwrap();
+        let snapshot = ContentSnapshot::from_parts(Vec::new(), manifest.clone(), size, digest.clone())
+            .with_source(spool.clone());
+        let before = blob_files(&root).len();
+        write_archive_snapshot(&root_s, "//depot/big.txt", &snapshot).unwrap();
+        assert!(!spool.exists(), "the mirror move consumes the spool");
+        assert_eq!(
+            std::fs::read(root.join("archive/depot/big.txt")).unwrap(),
+            body
+        );
+        assert_eq!(
+            blob_files(&root).len(),
+            before,
+            "moving the spool must not rewrite chunks"
+        );
+        drop(snapshot);
+
+        // A source that cannot be moved falls back to reassembly.
+        let snapshot = ContentSnapshot::from_parts(Vec::new(), manifest, size, digest)
+            .with_source(dir.join("missing.spool"));
+        write_archive_snapshot(&root_s, "//depot/fallback.txt", &snapshot).unwrap();
+        assert_eq!(
+            std::fs::read(root.join("archive/depot/fallback.txt")).unwrap(),
+            body
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_submit_spool_is_kept_for_the_archive_and_dropped_for_a_shelf() {
+        let root = scratch("spool-source");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_binary(2 * 1024 * 1024 + 9);
+
+        let mut spool = Spool::create(&root_s).unwrap();
+        spool.append(&body).unwrap();
+        let kept = spool.commit_with(&root_s, true).expect("submit commit");
+        let source = kept.source.as_ref().expect("a chunked submit keeps its spool");
+        assert!(source.path().is_file(), "the spool stays until the archive move");
+        let path = source.path().to_path_buf();
+        drop(kept);
+        assert!(!path.exists(), "the last snapshot clone removes an unused spool");
+
+        let mut spool = Spool::create(&root_s).unwrap();
+        spool.append(&body).unwrap();
+        let plain = spool.commit(&root_s).expect("shelf commit");
+        assert!(plain.source.is_none(), "a shelf commit publishes only chunks");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
