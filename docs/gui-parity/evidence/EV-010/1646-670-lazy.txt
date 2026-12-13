@@ -1,6 +1,6 @@
-EV-010 1633 — lazy-revision mode on the same root and workload (issue #670, 2026-12-13)
+EV-010 1646 — lazy-revision mode on the same root and workload (issue #670, 2026-12-13)
 
-Same root, server and workload as EV-010 1632 with
+Same root, server and workload as EV-010 1645 with
 FORCECRAFT_METADATA_LAZY_REVISIONS=1.
 
   whole-repository map only:

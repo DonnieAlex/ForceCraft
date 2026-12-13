@@ -1110,6 +1110,9 @@ const HISTORY_CACHE_MAX_ENTRIES: usize = 64;
 /// server-backed file history; the bound keeps a large folder click from
 /// starting an unbounded command chain.
 const HISTORY_BLOCK_MAX: usize = 32;
+/// Upper bound for one batch Open, Show In or Show In Browser gesture. The
+/// action processes the first N targets and names the cap in a visible notice.
+const MULTI_OPEN_LIMIT: usize = 20;
 const HISTORY_DESCRIPTION_CHARS: usize = 400;
 const HISTORY_FILES_SHOWN: usize = 4;
 
@@ -2340,6 +2343,8 @@ enum Job {
     SaveChange,
     DeleteChange,
     Reopen,
+    /// Folder drag: one `user-integrate FROM TO` per mapped source file.
+    Integrate,
     Move,
     ReopenType,
     /// Server-wide TypeMap read (`user-typemap -o`) and write
@@ -5045,25 +5050,11 @@ fn update_policy_rows() -> [(bool, Option<&'static str>); 2] {
 // asserted by tests and published in the refusal matrix.
 const PREF_IP_TICKETS_REASON: &str =
     "Unavailable: the client core stores one ticket per server and user; it has no IP-specific ticket mode.";
-const DRAG_DIFF_REASON: &str =
-    "Unavailable: file-on-file drag needs a drag source, and these views use click-only hit testing.";
-const DRAG_MOVE_REASON: &str =
-    "Unavailable: moving open files onto a changelist would need internal drag routing; use the Change menu.";
-const DRAG_INTEGRATE_REASON: &str =
-    "Unavailable: directory-to-directory integration is not routed through drag; use Integrate.";
 const UNSHELVE_OVERWRITE_REASON: &str =
     "Required: the core restores the shelf over the workspace file; choose a target and review the file list.";
 
-fn pref_refusal_rows() -> [(&'static str, &'static str); 4] {
-    [
-        ("Use IP-specific tickets when logging in", PREF_IP_TICKETS_REASON),
-        ("Diff two files dropped on each other", DRAG_DIFF_REASON),
-        ("Move open files to the changelist dropped on", DRAG_MOVE_REASON),
-        (
-            "Enable integration on directory-to-directory drag and drop",
-            DRAG_INTEGRATE_REASON,
-        ),
-    ]
+fn pref_refusal_rows() -> [(&'static str, &'static str); 1] {
+    [("Use IP-specific tickets when logging in", PREF_IP_TICKETS_REASON)]
 }
 
 /// A disabled checkbox plus its visible reason. The reason is never carried
@@ -7679,6 +7670,11 @@ struct DiffWindow {
     head: Option<u32>,
     have: Option<u32>,
     selected: Option<u32>,
+    /// Two different depot paths compared with `user-diff2`. When set, the
+    /// revision-side selectors are hidden: this is a file pair, not a
+    /// revision pair of one file.
+    pair_left: Option<String>,
+    pair_right: Option<String>,
 
     raw_rows: Vec<DiffRow>,
     rows: Vec<DiffRow>,
@@ -7718,6 +7714,8 @@ impl Default for DiffWindow {
             head: None,
             have: None,
             selected: None,
+            pair_left: None,
+            pair_right: None,
             raw_rows: Vec::new(),
             rows: Vec::new(),
             chunks: Vec::new(),
@@ -19458,6 +19456,73 @@ impl SelectedTarget {
     }
 }
 
+/// Pointer travel, in points, before a press on a table row or tree node turns
+/// into an internal drag. Below it the gesture stays a click so plain,
+/// Shift/Ctrl and double-click selection are unchanged.
+const DRAG_START_THRESHOLD: f32 = 5.0;
+
+/// A single drag addresses at most this many files. The folder builders stop
+/// at the bound and report the truncation instead of silently dropping rows.
+const DRAG_MAX_TARGETS: usize = 512;
+
+/// One internal drag is bounded by the selection model itself. A drag never
+/// invents rows: the payload is the authoritative selection snapshot taken at
+/// drag start, or the one row/node under the pointer when that item was not
+/// already selected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DragKind {
+    Targets(Vec<SelectedTarget>),
+    /// A pending changelist header. Dropping it on another changelist moves
+    /// every open file it owns.
+    PendingChangelist { change: u32 },
+}
+
+#[derive(Clone, Debug)]
+struct InternalDrag {
+    kind: DragKind,
+    label: String,
+    origin: Pos2,
+    /// Fixed preview position for the acceptance hook; `None` follows the
+    /// pointer during a real gesture.
+    preview_pos: Option<Pos2>,
+    /// False while the primary button is down but the pointer has not yet
+    /// travelled `DRAG_START_THRESHOLD`; only an active drag paints a preview
+    /// and accepts a drop.
+    active: bool,
+}
+
+/// What sits under the pointer when an internal drag is released. A changelist
+/// carries the submitted flag so the refusal path does not need to guess which
+/// view produced the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DropTarget {
+    Changelist { change: u32, submitted: bool },
+    Target(SelectedTarget),
+}
+
+/// True once the pointer has travelled far enough from the press point to be a
+/// drag rather than a click. Kept as a free function so the threshold is
+/// testable without an event loop.
+fn drag_threshold_passed(origin: Pos2, current: Pos2) -> bool {
+    origin.distance(current) >= DRAG_START_THRESHOLD
+}
+
+fn drag_payload_label(targets: &[SelectedTarget]) -> String {
+    if targets.len() == 1 {
+        let target = &targets[0];
+        let kind = if target.is_file { "File" } else { "Folder" };
+        format!("{kind} {}", basename(&target.path))
+    } else {
+        let files = targets.iter().filter(|target| target.is_file).count();
+        let folders = targets.len().saturating_sub(files);
+        match (files, folders) {
+            (0, _) => format!("{folders} folder(s)"),
+            (_, 0) => format!("{files} file(s)"),
+            _ => format!("{files} file(s), {folders} folder(s)"),
+        }
+    }
+}
+
 /// A displayed History section. Multiple selected files produce one section
 /// each; the key indexes the existing server-backed history cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22170,6 +22235,14 @@ struct App {
     drag_drop_enabled: bool,
     /// One-shot acceptance hook for a synthetic local drop.
     drop_hook_done: bool,
+    /// Active internal drag from a table row or tree node. `None` when no
+    /// internal drag is in progress; a refused drop clears it and reports the
+    /// reason through the normal notification surface.
+    internal_drag: Option<InternalDrag>,
+    /// Pending reopen batch queued behind an add that a folder drop started.
+    /// The paths are depot paths captured before the add; the finish handler
+    /// issues the move once the add succeeds.
+    drag_move_after_add: Option<(Vec<String>, u32)>,
     /// Last object type selected on the Context Menus preferences page.
     pref_context_object: usize,
     new_workspace_open: bool,
@@ -24328,6 +24401,8 @@ impl App {
                 .map(|value| value != "0")
                 .unwrap_or(true),
             drop_hook_done: false,
+            internal_drag: None,
+            drag_move_after_add: None,
             pref_context_object: 0,
             new_workspace_open: false,
             nw_name: String::new(),
@@ -28352,6 +28427,7 @@ impl App {
             Job::SaveChange => "Saving changelist…",
             Job::DeleteChange => "Deleting changelist…",
             Job::Reopen => "Moving files between changelists…",
+            Job::Integrate => "Integrating folder files…",
             Job::Move => "Renaming/moving the file…",
             Job::ReopenType => "Changing the filetype…",
             Job::TypemapRead => "Reading the server typemap…",
@@ -28735,6 +28811,7 @@ impl App {
         self.begin_activity(command);
         self.status = match job {
             Job::Reopen => "Moving files between changelists…",
+            Job::Integrate => "Integrating folder files…",
             Job::Fix => "Updating changelist jobs…",
             Job::SubmitCheck => "Checking submit validation…",
             _ => "Running command…",
@@ -30738,6 +30815,7 @@ impl App {
                         | Job::Revert
                         | Job::Submit
                         | Job::Move
+                        | Job::Integrate
                         | Job::ReopenType
                         | Job::Reconcile
                         | Job::Sync
@@ -31756,6 +31834,30 @@ impl App {
                 self.refresh_status_after_sync = true;
                 self.active_tab = MainTab::Pending;
                 self.refresh_active();
+            }
+            // A folder drag that had to add untracked files finishes by moving
+            // the successfully added files into the chosen changelist. The
+            // batch is queued behind the Pending refresh so the move and the
+            // view update do not race.
+            if job == Job::Add {
+                if let Some((paths, target)) = self.drag_move_after_add.take() {
+                    if error {
+                        self.drag_refusal(
+                            "The folder drop could not add its untracked files, so nothing was moved to the changelist."
+                                .to_string(),
+                        );
+                    } else if !paths.is_empty() {
+                        let count = paths.len();
+                        self.start_or_queue_batch(
+                            Job::Reopen,
+                            "user-reopen",
+                            pending_move_args(&paths, target),
+                        );
+                        self.status = format!(
+                            "Added the folder contents; moving {count} file(s) to changelist {target}."
+                        );
+                    }
+                }
             }
             if self.busy.is_none() {
                 if let Some(number) = self.deferred_editor_spec.take() {
@@ -32929,9 +33031,93 @@ impl App {
                 self.run_folder_diff();
             }
         }
-        // Acceptance hook: dismiss the session-scoped MOTD notice without a
-        // pointer click. Inert unless FORCECRAFT_GUI_MOTD_DISMISS is set. The
-        // full text stays available through Help > Show Message of the Day.
+        // Acceptance hook: exercise the internal drag state and drop dispatch
+        // without a pointer device. `preview` paints the payload bubble;
+        // `diff` drops the first selected file on the second; `move` drops it
+        // on `FORCECRAFT_GUI_DRAG_CHANGE`. Inert unless the variable is set.
+        static INTERNAL_DRAG_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if let Ok(action) = std::env::var("FORCECRAFT_GUI_INTERNAL_DRAG") {
+            if !INTERNAL_DRAG_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.started
+                && self.busy.is_none()
+                && self.queued.is_empty()
+            {
+                let mut targets = self.selected_targets(self.active_tab);
+                targets.retain(|target| {
+                    target.is_file && target.path.starts_with("//")
+                });
+                if targets.len() < 2 {
+                    let mut extra: Vec<SelectedTarget> = self
+                        .files
+                        .iter()
+                        .map(|entry| {
+                            SelectedTarget::from_row(
+                                format!("drag-hook:{}", entry.depot),
+                                entry.depot.clone(),
+                                true,
+                            )
+                        })
+                        .collect();
+                    for target in extra.drain(..) {
+                        if !targets.iter().any(|existing| existing.path == target.path) {
+                            targets.push(target);
+                        }
+                    }
+                }
+                if !targets.is_empty() {
+                    INTERNAL_DRAG_APPLIED
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    match action.trim().to_ascii_lowercase().as_str() {
+                        "preview" => {
+                            let shown = targets.clone();
+                            self.internal_drag = Some(InternalDrag {
+                                kind: DragKind::Targets(shown.clone()),
+                                label: drag_payload_label(&shown),
+                                origin: Pos2::new(760.0, 420.0),
+                                preview_pos: Some(Pos2::new(760.0, 420.0)),
+                                active: true,
+                            });
+                        }
+                        "diff" if targets.len() >= 2 => {
+                            let source = targets[0].clone();
+                            let destination = targets[1].clone();
+                            self.finish_internal_drop(
+                                InternalDrag {
+                                    kind: DragKind::Targets(vec![source]),
+                                    label: drag_payload_label(&targets[..1]),
+                                    origin: Pos2::new(760.0, 420.0),
+                                    preview_pos: None,
+                                    active: true,
+                                },
+                                DropTarget::Target(destination),
+                            );
+                        }
+                        "move" => {
+                            let change = std::env::var("FORCECRAFT_GUI_DRAG_CHANGE")
+                                .ok()
+                                .and_then(|value| value.trim().parse::<u32>().ok())
+                                .unwrap_or(0);
+                            let source = targets[0].clone();
+                            self.finish_internal_drop(
+                                InternalDrag {
+                                    kind: DragKind::Targets(vec![source]),
+                                    label: drag_payload_label(&targets[..1]),
+                                    origin: Pos2::new(760.0, 420.0),
+                                    preview_pos: None,
+                                    active: true,
+                                },
+                                DropTarget::Changelist {
+                                    change,
+                                    submitted: false,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         static MOTD_DISMISS_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if std::env::var_os("FORCECRAFT_GUI_MOTD_DISMISS").is_some()
@@ -33125,6 +33311,52 @@ impl App {
                         self.ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
                     }
                     _ => {}
+                }
+            }
+        }
+        static MULTI_SELECT_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        // Acceptance hook: select several depot paths and optionally run the
+        // batch Show In action, so a capture can show the multi-selection and
+        // its visible notice without pointer input. Inert unless set.
+        if let Ok(paths) = std::env::var("FORCECRAFT_GUI_MULTISELECT") {
+            if !MULTI_SELECT_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.started
+                && self.connected
+                && self.busy.is_none()
+                && self.queued.is_empty()
+                && self.tree_cache.is_some()
+            {
+                let wanted: Vec<String> = paths
+                    .lines()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if wanted.len() > 1 {
+                    let mut found: Vec<TreeSelection> = Vec::new();
+                    for path in &wanted {
+                        if self.show_in_tree(LeftTab::Depot, path) {
+                            if let Some(selection) = self.selected_tree.clone() {
+                                if !found.iter().any(|existing| existing.id == selection.id) {
+                                    found.push(selection);
+                                }
+                            }
+                        }
+                    }
+                    if !found.is_empty() {
+                        self.selected_tree = found.last().cloned();
+                        self.tree_selections = found;
+                        self.selected_row[MainTab::Files.index()] = None;
+                        MULTI_SELECT_APPLIED
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        if std::env::var("FORCECRAFT_GUI_MULTI_ACTION")
+                            .map(|value| value.eq_ignore_ascii_case("showin"))
+                            .unwrap_or(false)
+                        {
+                            self.handle_action(Action::ShowIn(LeftTab::Depot));
+                        }
+                    }
                 }
             }
         }
@@ -36327,6 +36559,877 @@ impl App {
         targets
     }
 
+    /// The payload for a drag that started on one table row. A row inside the
+    /// current selection drags the whole selection; an unselected row drags
+    /// only itself and does not change the selection until the gesture ends as
+    /// a click or a drop.
+    fn drag_targets_for_row(
+        &self,
+        tab: MainTab,
+        index: usize,
+        base: SelectedTarget,
+    ) -> Vec<SelectedTarget> {
+        let in_selection = self.selected_rows[tab.index()].contains(&index)
+            || self.selected_row[tab.index()] == Some(index);
+        if !in_selection {
+            return vec![base];
+        }
+        let mut targets: Vec<SelectedTarget> = self
+            .selected_targets(tab)
+            .into_iter()
+            // A changelist header has the synthetic row path "change" and is
+            // not a file or folder target. Keep only path-shaped targets so a
+            // mixed selection never invents a folder named "change".
+            .filter(|target| target.path.starts_with("//") || target.path.contains('/'))
+            .collect();
+        if targets.is_empty() {
+            targets.push(base);
+        }
+        targets
+    }
+
+    /// The payload for a drag that started on one tree node.
+    fn drag_targets_for_tree(&self, node: &TreeNode, base: SelectedTarget) -> Vec<SelectedTarget> {
+        let in_selection = self
+            .effective_tree_selections()
+            .iter()
+            .any(|selection| selection.id == node.id);
+        if !in_selection {
+            return vec![base];
+        }
+        let depot = self.left_tab == LeftTab::Depot;
+        let mut targets: Vec<SelectedTarget> = self
+            .effective_tree_selections()
+            .iter()
+            .map(|selection| SelectedTarget::from_tree(selection, depot))
+            .filter(|target| !target.path.is_empty())
+            .collect();
+        if targets.is_empty() {
+            targets.push(base);
+        }
+        targets
+    }
+
+    fn begin_internal_drag(&mut self, kind: DragKind, label: String, origin: Pos2) {
+        self.internal_drag = Some(InternalDrag {
+            kind,
+            label,
+            origin,
+            preview_pos: None,
+            active: false,
+        });
+    }
+
+    fn active_internal_drag(&self) -> Option<&InternalDrag> {
+        self.internal_drag.as_ref().filter(|drag| drag.active)
+    }
+
+    /// What a table row can accept as a drop. Changelist headers only exist in
+    /// Pending and Submitted; every other row with a path is a file or folder
+    /// target from the same selection model.
+    fn drop_target_for_row(&self, tab: MainTab, row: &TableRow) -> Option<DropTarget> {
+        if !matches!(
+            tab,
+            MainTab::Files | MainTab::Pending | MainTab::Submitted
+        ) {
+            return None;
+        }
+        if !row.span_all {
+            if let RowToggle::Change(change) = row.toggle {
+                return Some(DropTarget::Changelist {
+                    change,
+                    submitted: tab == MainTab::Submitted,
+                });
+            }
+            if tab == MainTab::Submitted {
+                if let Some(change) = row.change {
+                    return Some(DropTarget::Changelist {
+                        change,
+                        submitted: true,
+                    });
+                }
+            }
+        }
+        let path = row.path.as_ref()?.trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        Some(DropTarget::Target(SelectedTarget::from_row(
+            format!("drag-row:{path}"),
+            path,
+            row.change.is_some() || tab == MainTab::Files || tab == MainTab::History,
+        )))
+    }
+
+    /// The payload for a drag that starts on a table row. A changelist header
+    /// carries the change number so the drop can move its open files; any
+    /// other row carries the current selection or just itself.
+    fn drag_payload_for_row(
+        &self,
+        tab: MainTab,
+        index: usize,
+        row: &TableRow,
+    ) -> Option<(DragKind, String)> {
+        if tab == MainTab::Submitted {
+            return None;
+        }
+        if !row.span_all {
+            if let RowToggle::Change(change) = row.toggle {
+                let count = self
+                    .pending
+                    .iter()
+                    .filter(|entry| entry.change == change)
+                    .count();
+                return Some((
+                    DragKind::PendingChangelist { change },
+                    format!("Changelist {change} · {count} open file(s)"),
+                ));
+            }
+        }
+        let path = row.path.as_ref()?.trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let base = SelectedTarget::from_row(
+            format!("row:{index}"),
+            path,
+            row.change.is_some() || tab == MainTab::Files || tab == MainTab::History,
+        );
+        let targets = self.drag_targets_for_row(tab, index, base);
+        let label = drag_payload_label(&targets);
+        Some((DragKind::Targets(targets), label))
+    }
+
+    /// What a tree node can accept as a drop. A file is a pair/diff target; a
+    /// folder is a comparison or integrate target.
+    fn drop_target_for_tree(&self, node: &TreeNode) -> Option<DropTarget> {
+        let depot = self.left_tab == LeftTab::Depot;
+        let target = SelectedTarget::from_tree(&tree_selection(node), depot);
+        if target.path.trim().is_empty() {
+            return None;
+        }
+        Some(DropTarget::Target(target))
+    }
+
+    fn drag_payload_for_tree(&self, node: &TreeNode) -> Option<(DragKind, String)> {
+        let depot = self.left_tab == LeftTab::Depot;
+        let base = SelectedTarget::from_tree(&tree_selection(node), depot);
+        if base.path.trim().is_empty() {
+            return None;
+        }
+        let targets = self.drag_targets_for_tree(node, base);
+        let label = drag_payload_label(&targets);
+        Some((DragKind::Targets(targets), label))
+    }
+
+    /// Cancel an in-flight drag without touching selection or server state.
+    fn cancel_internal_drag(&mut self) -> bool {
+        let active = self
+            .internal_drag
+            .as_ref()
+            .map(|drag| drag.active)
+            .unwrap_or(false);
+        if self.internal_drag.take().is_some() && active {
+            self.status = "Internal drag cancelled; no command was sent.".to_string();
+            self.mark_ui_dirty();
+            return true;
+        }
+        false
+    }
+
+    /// Promote a pending press to an active drag once the pointer has crossed
+    /// the threshold. Called once per frame before the panels draw so the row
+    /// under the pointer and the preview agree on the same state.
+    fn advance_internal_drag(&mut self, ctx: &egui::Context) {
+        let Some(pointer) = ctx.input(|input| input.pointer.interact_pos()) else {
+            return;
+        };
+        if let Some(drag) = self.internal_drag.as_mut() {
+            if !drag.active && drag_threshold_passed(drag.origin, pointer) {
+                drag.active = true;
+                self.mark_ui_dirty();
+            }
+        }
+    }
+
+    /// A drop is only accepted while a drag is active. Releasing a press that
+    /// never crossed the threshold is a click and is ignored here.
+    fn drop_internal_drag_on(&mut self, target: DropTarget) -> bool {
+        let Some(drag) = self.internal_drag.take() else {
+            return false;
+        };
+        if !drag.active {
+            return false;
+        }
+        self.finish_internal_drop(drag, target);
+        true
+    }
+
+    /// Report a refused or impossible drop. The reason reaches the notification
+    /// center and the log so it stays visible after the pointer moves away.
+    fn drag_refusal(&mut self, reason: String) {
+        self.status = reason.clone();
+        self.push(format!("drag: {reason}"), true);
+        self.record_error(&reason, "drag", true);
+        self.mark_ui_dirty();
+    }
+
+    fn finish_internal_drop(&mut self, drag: InternalDrag, target: DropTarget) {
+        match (drag.kind, target) {
+            (
+                DragKind::PendingChangelist { change: source },
+                DropTarget::Changelist {
+                    change: target,
+                    submitted,
+                },
+            ) => {
+                if let Some(reason) = self.changelist_accept_reason(target, submitted) {
+                    self.drag_refusal(reason);
+                    return;
+                }
+                self.move_pending_changelist(source, target);
+            }
+            (DragKind::PendingChangelist { change: source }, DropTarget::Target(_)) => {
+                self.drag_refusal(format!(
+                    "Changelist {source} can only be dropped on another pending changelist."
+                ));
+            }
+            (DragKind::Targets(targets), DropTarget::Changelist { change, submitted }) => {
+                if let Some(reason) = self.changelist_accept_reason(change, submitted) {
+                    self.drag_refusal(reason);
+                    return;
+                }
+                self.drop_targets_on_changelist(&targets, change);
+            }
+            (DragKind::Targets(targets), DropTarget::Target(destination)) => {
+                self.drop_targets_on_target(&targets, &destination);
+            }
+        }
+    }
+
+    /// The target changelist must be the signed-in user's own pending change.
+    /// Default (`0`) always belongs to the user; a submitted row is refused
+    /// before any command is considered.
+    fn changelist_accept_reason(&self, change: u32, submitted: bool) -> Option<String> {
+        if submitted {
+            return Some(
+                "A submitted changelist cannot receive files; drop on one of your pending changelists."
+                    .to_string(),
+            );
+        }
+        if !self.connected {
+            return Some("Connect to the server before moving files between changelists.".to_string());
+        }
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        if change == 0 {
+            return None;
+        }
+        if self.pending_changes.iter().any(|entry| entry.number == change) {
+            if self.pending_change_owned(change) {
+                None
+            } else {
+                let (owner, _, _, _) = self.pending_change_meta(change);
+                let owner = if owner.trim().is_empty() {
+                    "another user".to_string()
+                } else {
+                    owner
+                };
+                Some(format!(
+                    "Changelist {change} belongs to {owner}; only your own pending changelist can receive files."
+                ))
+            }
+        } else if self.shelves.contains_key(&change) {
+            Some(format!(
+                "Changelist {change} is shelved and has no open files; unshelve it before dropping files."
+            ))
+        } else {
+            Some(format!(
+                "Changelist {change} is not in the loaded pending list; refresh Pending and try again."
+            ))
+        }
+    }
+
+    /// Resolve the depot path a target names. A workspace-only file needs the
+    /// loaded view mapping; an unmapped path stays `None` so the drop can say
+    /// why instead of guessing.
+    fn depot_path_for_drag_target(&self, target: &SelectedTarget) -> Option<String> {
+        if !target.depot_path.is_empty() {
+            return Some(target.depot_path.clone());
+        }
+        if target.path.starts_with("//") {
+            return Some(target.path.clone());
+        }
+        let depot = self.depot_path_for_local(&target.path)?;
+        (!depot.is_empty()).then_some(depot)
+    }
+
+    fn drop_targets_on_changelist(&mut self, targets: &[SelectedTarget], change: u32) {
+        if targets.is_empty() {
+            self.drag_refusal("The drag carried no selectable files.".to_string());
+            return;
+        }
+        // A folder is expanded from the loaded rows; it is never invented.
+        let mut files: Vec<SelectedTarget> = Vec::new();
+        let mut folders: Vec<SelectedTarget> = Vec::new();
+        for target in targets {
+            if target.is_file {
+                files.push(target.clone());
+            } else {
+                folders.push(target.clone());
+            }
+        }
+        if !folders.is_empty() {
+            if !files.is_empty() {
+                self.drag_refusal(
+                    "Drop either files or folders on a changelist, not both in one gesture."
+                        .to_string(),
+                );
+                return;
+            }
+            self.drop_folders_on_changelist(&folders, change);
+            return;
+        }
+        let mut move_paths: Vec<String> = Vec::new();
+        let mut locked: Vec<String> = Vec::new();
+        let mut not_open: Vec<String> = Vec::new();
+        for target in &files {
+            let Some(depot) = self.depot_path_for_drag_target(target) else {
+                not_open.push(target.path.clone());
+                continue;
+            };
+            match self.pending.iter().find(|entry| entry.depot == depot) {
+                Some(entry) if entry.locked => locked.push(depot),
+                Some(entry) => {
+                    if entry.change != change && !move_paths.contains(&depot) {
+                        move_paths.push(depot);
+                    }
+                }
+                None => not_open.push(depot),
+            }
+        }
+        if !locked.is_empty() {
+            self.drag_refusal(format!(
+                "{} file(s) are locked by another client and cannot be moved: {}",
+                locked.len(),
+                locked
+                    .iter()
+                    .take(5)
+                    .map(|path| basename(path).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            return;
+        }
+        if !not_open.is_empty() {
+            self.drag_refusal(format!(
+                "{} selected file(s) are not open in a pending changelist: {}. Use Mark for Add or Check Out first.",
+                not_open.len(),
+                not_open
+                    .iter()
+                    .take(5)
+                    .map(|path| basename(path).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            return;
+        }
+        if move_paths.is_empty() {
+            self.status = "The selected file(s) are already in that changelist.".to_string();
+            return;
+        }
+        let count = move_paths.len();
+        self.apply_pending_move(move_paths, change);
+        self.status = format!("Moving {count} file(s) to changelist {change}.");
+    }
+
+    /// Move every open file owned by one pending changelist into another. The
+    /// payload is read from the live `pending` store, not from table text.
+    fn move_pending_changelist(&mut self, source: u32, target: u32) {
+        if source == target {
+            self.drag_refusal(
+                "The source and target are the same changelist; drop it on a different one."
+                    .to_string(),
+            );
+            return;
+        }
+        let files: Vec<&FileEntry> = self
+            .pending
+            .iter()
+            .filter(|entry| entry.change == source)
+            .collect();
+        if files.is_empty() {
+            self.drag_refusal(format!(
+                "Changelist {source} has no open files to move."
+            ));
+            return;
+        }
+        let locked: Vec<String> = files
+            .iter()
+            .filter(|entry| entry.locked)
+            .map(|entry| entry.depot.clone())
+            .collect();
+        if !locked.is_empty() {
+            self.drag_refusal(format!(
+                "{} file(s) in changelist {source} are locked by another client; unlock them before moving the changelist.",
+                locked.len()
+            ));
+            return;
+        }
+        let paths: Vec<String> = files.iter().map(|entry| entry.depot.clone()).collect();
+        let count = paths.len();
+        self.apply_pending_move(paths, target);
+        self.status = format!(
+            "Moving {count} file(s) from changelist {source} to {target}."
+        );
+    }
+
+    fn drop_targets_on_target(&mut self, targets: &[SelectedTarget], destination: &SelectedTarget) {
+        if targets.is_empty() {
+            self.drag_refusal("The drag carried no selectable files.".to_string());
+            return;
+        }
+        if !destination.is_file {
+            // Folder destinations are the M4 path: integrate a folder, or add
+            // /move file contents to a changelist.
+            self.drop_on_folder(targets, destination);
+            return;
+        }
+        if targets.iter().any(|target| !target.is_file) {
+            self.drop_on_folder(targets, destination);
+            return;
+        }
+        if targets.len() == 1 {
+            self.open_diff_for_pair(&targets[0], destination);
+            return;
+        }
+        self.open_folder_comparison_for_drop(targets, destination);
+    }
+
+    /// One file dropped on another opens the existing integrated diff viewer in
+    /// pair mode (`user-diff2`), not a second diff implementation.
+    fn open_diff_for_pair(&mut self, left: &SelectedTarget, right: &SelectedTarget) {
+        let Some(left) = self.depot_path_for_drag_target(left) else {
+            self.drag_refusal(format!(
+                "'{}' has no depot mapping, so it cannot be compared on the server.",
+                left.path
+            ));
+            return;
+        };
+        let Some(right) = self.depot_path_for_drag_target(right) else {
+            self.drag_refusal(format!(
+                "'{}' has no depot mapping, so it cannot be compared on the server.",
+                right.path
+            ));
+            return;
+        };
+        if left == right {
+            self.drag_refusal(
+                "The source and target name the same file; drop it on a different file."
+                    .to_string(),
+            );
+            return;
+        }
+        self.open_diff_pair_paths(left, right);
+    }
+
+    /// Multi-file drops reuse the folder comparison: the source files must
+    /// share one depot folder, and the destination supplies the other side
+    /// (its own folder, or the parent folder when a file was the target).
+    fn open_folder_comparison_for_drop(
+        &mut self,
+        targets: &[SelectedTarget],
+        destination: &SelectedTarget,
+    ) {
+        let mut depots: Vec<String> = Vec::new();
+        for target in targets {
+            let Some(depot) = self.depot_path_for_drag_target(target) else {
+                self.drag_refusal(format!(
+                    "'{}' has no depot mapping, so the folder comparison cannot include it.",
+                    target.path
+                ));
+                return;
+            };
+            depots.push(depot);
+        }
+        let Some(first) = depots.first() else {
+            self.drag_refusal("The drag carried no selectable files.".to_string());
+            return;
+        };
+        let Some(source_folder) = first.rsplit_once('/').map(|(folder, _)| folder.to_string())
+        else {
+            self.drag_refusal("The selected files are not under a depot folder.".to_string());
+            return;
+        };
+        if depots
+            .iter()
+            .any(|depot| depot.rsplit_once('/').map(|(folder, _)| folder) != Some(source_folder.as_str()))
+        {
+            self.drag_refusal(
+                "A multi-file drop compares one folder at a time; select files from the same folder."
+                    .to_string(),
+            );
+            return;
+        }
+        let Some(dest_depot) = self.depot_path_for_drag_target(destination) else {
+            self.drag_refusal(format!(
+                "'{}' has no depot mapping, so the folder comparison cannot start.",
+                destination.path
+            ));
+            return;
+        };
+        let dest_folder = if destination.is_file {
+            dest_depot
+                .rsplit_once('/')
+                .map(|(folder, _)| folder.to_string())
+        } else {
+            Some(dest_depot.trim_end_matches('/').to_string())
+        };
+        let Some(dest_folder) = dest_folder else {
+            self.drag_refusal("The drop target is not under a depot folder.".to_string());
+            return;
+        };
+        if source_folder == dest_folder {
+            self.drag_refusal(
+                "Both sides name the same folder; drop the files on a different folder."
+                    .to_string(),
+            );
+            return;
+        }
+        self.folder_diff.left_input = source_folder;
+        self.folder_diff.right_input = dest_folder;
+        self.folder_diff.open = true;
+        self.run_folder_diff();
+    }
+
+    /// Drop handling for folder destinations. A folder dropped on a folder
+    /// integrates its mapped files; files or folders dropped on a folder
+    /// compare folders, because a folder is not a changelist.
+    fn drop_on_folder(&mut self, targets: &[SelectedTarget], destination: &SelectedTarget) {
+        if targets.len() == 1 && !targets[0].is_file {
+            self.integrate_folder_into_folder(&targets[0], destination);
+            return;
+        }
+        self.open_folder_comparison_for_drop(targets, destination);
+    }
+
+    /// The local path a target names. Depot-only rows return `None` instead of
+    /// inventing a workspace path.
+    fn drag_local_for_target(&self, target: &SelectedTarget) -> Option<String> {
+        if !target.workspace_path.is_empty() {
+            return Some(target.workspace_path.clone());
+        }
+        if !target.path.starts_with("//") {
+            return Some(target.path.clone());
+        }
+        let depot = target
+            .depot_path
+            .is_empty()
+            .then(|| target.path.clone())
+            .unwrap_or_else(|| target.depot_path.clone());
+        self.local_path_for_depot(&depot)
+    }
+
+    /// Bounded local walk used by the folder drag builders. It is the same
+    /// depth and file cap the navigation scan uses, so a drag cannot become an
+    /// unbounded filesystem operation.
+    fn drag_folder_files(&self, folder: &str) -> (Vec<String>, bool) {
+        fn walk(
+            directory: &std::path::Path,
+            depth: usize,
+            out: &mut Vec<String>,
+            truncated: &mut bool,
+        ) {
+            if *truncated || depth > TREE_MAX_DEPTH {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                return;
+            };
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                if out.len() >= DRAG_MAX_TARGETS {
+                    *truncated = true;
+                    return;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".forcecraft_gui.conf"
+                    || matches!(name.as_str(), ".git" | ".svn" | ".hg" | ".jj" | "CVS")
+                {
+                    continue;
+                }
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
+                if file_type.is_dir() {
+                    walk(&entry.path(), depth + 1, out, truncated);
+                } else if file_type.is_file() {
+                    out.push(entry.path().to_string_lossy().into_owned());
+                }
+            }
+        }
+        let mut files = Vec::new();
+        let mut truncated = false;
+        walk(std::path::Path::new(folder), 0, &mut files, &mut truncated);
+        (files, truncated)
+    }
+
+    /// A folder dropped on a pending changelist moves every open file it
+    /// contains and adds the untracked local files, then moves those adds into
+    /// the same changelist. Tracked files that are not open are left alone and
+    /// named in the status line, never checked out implicitly.
+    fn drop_folders_on_changelist(&mut self, folders: &[SelectedTarget], change: u32) {
+        if folders.len() != 1 {
+            self.drag_refusal(
+                "Drop one folder at a time on a changelist so the destination stays unambiguous."
+                    .to_string(),
+            );
+            return;
+        }
+        let folder = &folders[0];
+        let Some(local) = self.drag_local_for_target(folder) else {
+            self.drag_refusal(
+                "This folder has no workspace path, so its contents cannot be inspected for a changelist drop."
+                    .to_string(),
+            );
+            return;
+        };
+        if !std::path::Path::new(&local).is_dir() {
+            self.drag_refusal(format!(
+                "The folder '{local}' is not present in the workspace."
+            ));
+            return;
+        }
+        let (files, truncated) = self.drag_folder_files(&local);
+        if files.is_empty() {
+            self.drag_refusal(format!("The folder '{local}' contains no files to move or add."));
+            return;
+        }
+        let mut moves: Vec<String> = Vec::new();
+        let mut adds: Vec<String> = Vec::new();
+        let mut add_depots: Vec<String> = Vec::new();
+        let mut locked: Vec<String> = Vec::new();
+        let mut not_open: Vec<String> = Vec::new();
+        let mut unmapped = 0usize;
+        for file in &files {
+            let Some(depot) = self.depot_path_for_local(file) else {
+                unmapped += 1;
+                continue;
+            };
+            match self.pending.iter().find(|entry| entry.depot == depot) {
+                Some(entry) if entry.locked => locked.push(depot),
+                Some(entry) => {
+                    if entry.change != change && !moves.contains(&depot) {
+                        moves.push(depot);
+                    }
+                }
+                None => {
+                    if self.files.iter().any(|entry| entry.depot == depot) {
+                        if !not_open.contains(&depot) {
+                            not_open.push(depot);
+                        }
+                    } else if !add_depots.contains(&depot) {
+                        add_depots.push(depot);
+                        adds.push(file.clone());
+                    }
+                }
+            }
+        }
+        if !locked.is_empty() {
+            self.drag_refusal(format!(
+                "{} file(s) in '{local}' are locked by another client and cannot be moved.",
+                locked.len()
+            ));
+            return;
+        }
+        if adds.is_empty() && moves.is_empty() {
+            let extra = if not_open.is_empty() && unmapped == 0 {
+                String::new()
+            } else {
+                format!(
+                    " {} tracked file(s) are not open and {unmapped} path(s) are unmapped.",
+                    not_open.len()
+                )
+            };
+            self.drag_refusal(format!(
+                "Nothing in '{local}' can be moved or added to changelist {change}.{extra}"
+            ));
+            return;
+        }
+        let mut queued: Vec<String> = moves.clone();
+        for depot in &add_depots {
+            if !queued.contains(depot) {
+                queued.push(depot.clone());
+            }
+        }
+        if !adds.is_empty() {
+            let count = adds.len();
+            self.drag_move_after_add = Some((queued, change));
+            let arg_sets: Vec<Vec<String>> = adds.into_iter().map(|path| vec![path]).collect();
+            self.start_batch(Job::Add, "user-add", arg_sets);
+            self.status = format!(
+                "Adding {count} untracked file(s) from '{local}', then moving them to changelist {change}."
+            );
+        } else {
+            let count = queued.len();
+            self.apply_pending_move(queued, change);
+            self.status = format!(
+                "Moving {count} file(s) from '{local}' to changelist {change}."
+            );
+        }
+        if !not_open.is_empty() {
+            let message = format!(
+                "Drag: {} tracked file(s) under '{local}' are not open and were left unchanged; check them out before moving them.",
+                not_open.len()
+            );
+            self.push(message.clone(), false);
+            self.status.push_str(&format!(" {}", message));
+        }
+        if truncated {
+            let message = format!(
+                "Drag: the folder walk stopped at {DRAG_MAX_TARGETS} files; later files were not included."
+            );
+            self.push(message.clone(), true);
+            self.status.push_str(&format!(" {message}"));
+        }
+        if unmapped > 0 {
+            self.push(
+                format!("Drag: {unmapped} file(s) under '{local}' have no depot mapping and were skipped."),
+                false,
+            );
+        }
+        self.mark_ui_dirty();
+    }
+
+    /// Integrate a source folder into a target folder by pairing each tracked
+    /// source file with the same relative path under the target. Each pair is
+    /// one `user-integrate` command, bounded by `DRAG_MAX_TARGETS`.
+    fn integrate_folder_into_folder(
+        &mut self,
+        source: &SelectedTarget,
+        destination: &SelectedTarget,
+    ) {
+        if !self.connected {
+            self.drag_refusal("Connect to the server before integrating folders.".to_string());
+            return;
+        }
+        if self.busy.is_some() {
+            self.drag_refusal("Another operation is running; wait for it to finish.".to_string());
+            return;
+        }
+        if destination.is_file {
+            self.drag_refusal(
+                "Integrate needs a destination folder; drop the folder on another folder.".to_string(),
+            );
+            return;
+        }
+        let Some(source_local) = self.drag_local_for_target(source) else {
+            self.drag_refusal(
+                "The source folder has no workspace path, so its files cannot be integrated."
+                    .to_string(),
+            );
+            return;
+        };
+        let Some(dest_local) = self.drag_local_for_target(destination) else {
+            self.drag_refusal(
+                "The destination folder has no workspace path; integrate writes into the workspace."
+                    .to_string(),
+            );
+            return;
+        };
+        if !std::path::Path::new(&source_local).is_dir()
+            || !std::path::Path::new(&dest_local).is_dir()
+        {
+            self.drag_refusal(
+                "Both sides of a folder integrate must exist in the workspace.".to_string(),
+            );
+            return;
+        }
+        let source_trim = source_local.trim_end_matches('/');
+        let dest_trim = dest_local.trim_end_matches('/');
+        let prefix = format!("{source_trim}/");
+        let mut arg_sets: Vec<Vec<String>> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut skipped = 0usize;
+        for entry in &self.files {
+            let Some(local) = self.local_path_for_depot(&entry.depot) else {
+                continue;
+            };
+            let Some(relative) = local.strip_prefix(&prefix) else {
+                continue;
+            };
+            if relative.is_empty() || seen.contains(&entry.depot) {
+                continue;
+            }
+            if arg_sets.len() >= DRAG_MAX_TARGETS {
+                skipped += 1;
+                continue;
+            }
+            seen.insert(entry.depot.clone());
+            let target_local = format!("{dest_trim}/{relative}");
+            arg_sets.push(vec![entry.depot.clone(), target_local]);
+        }
+        if arg_sets.is_empty() {
+            self.drag_refusal(format!(
+                "No tracked files under '{source_local}' can be integrated into '{dest_local}'."
+            ));
+            return;
+        }
+        let count = arg_sets.len();
+        self.start_batch(Job::Integrate, "user-integrate", arg_sets);
+        self.status = format!(
+            "Integrating {count} file(s) from '{source_local}' into '{dest_local}'."
+        );
+        if skipped > 0 {
+            let message = format!(
+                "Drag: the integrate stopped at {DRAG_MAX_TARGETS} file(s); {skipped} more were not included."
+            );
+            self.push(message.clone(), true);
+            self.status.push_str(&format!(" {message}"));
+        }
+        self.mark_ui_dirty();
+    }
+
+    /// Paint the drag payload next to the pointer. The preview is drawn in a
+    /// tooltip layer so it stays above panels without taking input.
+    fn draw_internal_drag_preview(&self, ctx: &egui::Context) {
+        let Some(drag) = self.active_internal_drag() else {
+            return;
+        };
+        let Some(pointer) = ctx.input(|input| input.pointer.interact_pos()) else {
+            return;
+        };
+        let pointer = drag.preview_pos.unwrap_or(pointer);
+        let fill = theme_bg_raised();
+        let stroke = Stroke::new(1.0_f32, theme_accent());
+        egui::Area::new(egui::Id::new("internal-drag-preview"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pointer + Vec2::new(14.0, 14.0))
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(fill)
+                    .stroke(stroke)
+                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&drag.label)
+                                .color(theme_text())
+                                .size(11.5),
+                        );
+                        ui.label(
+                            RichText::new("Release on a target · Esc cancels")
+                                .color(theme_text_dim())
+                                .size(10.0),
+                        );
+                    });
+            });
+    }
+
     /// Paths represented by the current multi-selection, falling back to the
     /// single lead row and then to the legacy selection path.
     fn selection_paths(&self, tab: MainTab) -> Vec<String> {
@@ -37945,6 +39048,47 @@ impl App {
         self.open_diff_target(target, left, right);
     }
 
+    /// Open the existing integrated diff viewer for two different depot files.
+    /// `user-diff2` is the same command the revision-pair path already uses, so
+    /// parsing, rendering, export and image fallbacks stay in one place.
+    fn open_diff_pair_paths(&mut self, left: String, right: String) {
+        self.diff.open = true;
+        self.diff.depot = left.clone();
+        self.diff.head = None;
+        self.diff.have = None;
+        self.diff.selected = None;
+        self.diff.left = DiffSide::Head;
+        self.diff.right = DiffSide::Head;
+        self.diff.pair_left = Some(left);
+        self.diff.pair_right = Some(right);
+        self.diff.error = None;
+        self.diff.note = None;
+        self.diff.binary = false;
+        self.diff.truncated = false;
+        self.diff.raw_rows.clear();
+        self.diff.rows.clear();
+        self.diff.chunks.clear();
+        self.diff.added = 0;
+        self.diff.removed = 0;
+        self.diff.chunk = 0;
+        self.diff.jump.clear();
+        self.diff.pending_reload = false;
+        self.diff.capture.clear();
+        self.diff.capture_truncated = false;
+        self.diff.export_confirm = false;
+        self.diff.export_status = None;
+        self.diff.image.reset_pair();
+        if self.diff.export_path.trim().is_empty() {
+            let stem = export_slug(basename(&self.diff.depot));
+            self.diff.export_path = self
+                .export_directory()
+                .join(format!("{stem}.diff"))
+                .display()
+                .to_string();
+        }
+        self.start_diff();
+    }
+
     fn open_diff_target(&mut self, target: DiffTarget, left: DiffSide, right: DiffSide) {
         self.diff.open = true;
         self.diff.depot = target.depot;
@@ -37953,6 +39097,8 @@ impl App {
         self.diff.selected = target.selected;
         self.diff.left = left;
         self.diff.right = right;
+        self.diff.pair_left = None;
+        self.diff.pair_right = None;
         self.diff.error = None;
         self.diff.note = None;
         self.diff.binary = false;
@@ -38062,6 +39208,12 @@ impl App {
     }
 
     fn diff_command(&self) -> Result<DiffCommand, String> {
+        if let (Some(left), Some(right)) = (&self.diff.pair_left, &self.diff.pair_right) {
+            return Ok(DiffCommand {
+                func: "user-diff2",
+                args: vec![left.clone(), right.clone()],
+            });
+        }
         if self.diff.depot.is_empty() {
             return Err("No file selected for diff.".to_string());
         }
@@ -38229,6 +39381,11 @@ impl App {
     /// The workspace side is checked too, because its local path may carry a
     /// different extension than the depot path.
     fn diff_image_extension(&self) -> Option<String> {
+        if self.diff.pair_left.is_some() || self.diff.pair_right.is_some() {
+            // A file pair is text-compared with user-diff2; the binary reply is
+            // shown as the existing "Binary file - no diff." note.
+            return None;
+        }
         let depot = self.diff.depot.trim();
         if depot.is_empty() {
             return None;
@@ -41958,7 +43115,10 @@ impl App {
                 }
             }
             Action::ShowIn(tab) => {
-                if let Some(reason) = self.single_target_reason("Show In") {
+                let targets = self.selected_tree_targets_for_show_in();
+                if targets.len() > 1 {
+                    self.show_in_tree_batch(tab, targets);
+                } else if let Some(reason) = self.single_target_reason("Show In") {
                     self.status = reason;
                 } else if let Some(selection) = self.selected_tree.clone() {
                     let target = if tab == LeftTab::Depot {
@@ -41972,7 +43132,10 @@ impl App {
                 }
             }
             Action::ShowInBrowser => {
-                if let Some(reason) = self.single_target_reason("Show In Browser") {
+                let files = self.selected_file_targets();
+                if files.len() > 1 {
+                    self.show_in_browser_batch(files);
+                } else if let Some(reason) = self.single_target_reason("Show In Browser") {
                     self.status = reason;
                 } else if let Some(selection) = self.selected_tree.clone() {
                     self.open_file_browser(&selection.workspace_path);
@@ -44741,6 +45904,8 @@ impl App {
         let mut secondary = None;
         let mut double_clicked_node = None;
         let mut click_rows: Vec<(usize, TreeNode)> = Vec::new();
+        let mut drag_press: Option<(DragKind, String)> = None;
+        let mut drop_hit: Option<DropTarget> = None;
         let selected_ids: BTreeSet<String> = self
             .effective_tree_selections()
             .iter()
@@ -44771,6 +45936,32 @@ impl App {
                                 );
                                 let response = response.interact(Sense::click());
                                 let selected = selected_ids.contains(&node.id);
+                                if let Some(target) = self.drop_target_for_tree(node) {
+                                    if response.contains_pointer()
+                                        && ui.input(|input| {
+                                            input.pointer.button_down(
+                                                egui::PointerButton::Primary,
+                                            )
+                                        })
+                                        && self.internal_drag.is_none()
+                                    {
+                                        if let Some(payload) =
+                                            self.drag_payload_for_tree(node)
+                                        {
+                                            drag_press = Some(payload);
+                                        }
+                                    }
+                                    if self.active_internal_drag().is_some()
+                                        && response.contains_pointer()
+                                        && ui.input(|input| {
+                                            input.pointer.button_released(
+                                                egui::PointerButton::Primary,
+                                            )
+                                        })
+                                    {
+                                        drop_hit = Some(target);
+                                    }
+                                }
                                 let mut tree_label = node.name.clone();
                                 if !node.suffix.is_empty() {
                                     tree_label.push_str(" · ");
@@ -44937,6 +46128,16 @@ impl App {
             );
         }
         self.draw_tree_footer(ui, rect, rows_rect.bottom());
+        if let Some((kind, label)) = drag_press {
+            if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
+                self.begin_internal_drag(kind, label, pointer);
+            }
+        }
+        if let Some(target) = drop_hit {
+            if self.drop_internal_drag_on(target) {
+                return;
+            }
+        }
         if let Some(id) = toggled {
             if !self.expanded.remove(&id) {
                 self.expanded.insert(id);
@@ -45071,6 +46272,13 @@ impl App {
     }
 
     fn open_selection(&mut self) {
+        // A multi-file selection opens every file, bounded. A single file and
+        // every non-file view keep the historical path below.
+        let batch = self.selected_file_targets();
+        if batch.len() > 1 {
+            self.open_files_batch(batch);
+            return;
+        }
         if let Some(reason) = self.single_target_reason("Open") {
             self.status = reason;
             return;
@@ -45093,6 +46301,214 @@ impl App {
             }
         }
         self.status = "Select a file or row to open".to_string();
+    }
+
+    /// File targets in the active selection, in selection order. Folders and
+    /// synthetic changelist rows are excluded so batch Open and Show In Browser
+    /// never try to launch a folder as a file.
+    fn selected_file_targets(&self) -> Vec<SelectedTarget> {
+        self.selected_targets(self.active_tab)
+            .into_iter()
+            .filter(|target| target.is_file && !target.path.trim().is_empty())
+            .collect()
+    }
+
+    /// Every target the tree can reveal, including folders.
+    fn selected_tree_targets_for_show_in(&self) -> Vec<SelectedTarget> {
+        self.selected_targets(self.active_tab)
+            .into_iter()
+            .filter(|target| {
+                !target.path.trim().is_empty()
+                    && (target.path.starts_with("//") || target.path.contains('/'))
+            })
+            .collect()
+    }
+
+    fn multi_open_bound_reason(action: &str, total: usize) -> Option<String> {
+        (total > MULTI_OPEN_LIMIT).then(|| {
+            format!(
+                "{action} is limited to {MULTI_OPEN_LIMIT} items; the first {MULTI_OPEN_LIMIT} of {total} were used."
+            )
+        })
+    }
+
+    /// Open each selected file through the existing OS opener. Missing local
+    /// copies are counted, not silently dropped; the bound and every skip are
+    /// written to the status line and the log.
+    fn open_files_batch(&mut self, targets: Vec<SelectedTarget>) {
+        let total = targets.len();
+        let bound = Self::multi_open_bound_reason("Open", total);
+        let mut opened = 0usize;
+        let mut skipped = 0usize;
+        for target in targets.iter().take(MULTI_OPEN_LIMIT) {
+            if self.open_external(&target.path) {
+                opened += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        let mut message = format!("Opened {opened} of {total} selected file(s).");
+        if skipped > 0 {
+            message.push_str(&format!(
+                " {skipped} had no local copy or could not be launched; see the Log."
+            ));
+        }
+        let warning = bound.is_some() || skipped > 0;
+        if let Some(bound) = bound {
+            message.push(' ');
+            message.push_str(&bound);
+        }
+        self.status = message.clone();
+        self.note_batch_result("Open", &message, warning);
+        self.mark_ui_dirty();
+    }
+
+    /// Reveal every selected tree target. The tree holds one lead plus the
+    /// multi-selection list, so each target is resolved in turn and the found
+    /// rows become the new selection. Missing rows are counted and named in the
+    /// status line.
+    fn show_in_tree_batch(&mut self, tab: LeftTab, targets: Vec<SelectedTarget>) {
+        let total = targets.len();
+        let bound = Self::multi_open_bound_reason("Show In", total);
+        let mut found = Vec::new();
+        let mut missing = 0usize;
+        for target in targets.iter().take(MULTI_OPEN_LIMIT) {
+            let path = if tab == LeftTab::Depot {
+                if !target.depot_path.is_empty() {
+                    target.depot_path.clone()
+                } else {
+                    target.path.clone()
+                }
+            } else if !target.workspace_path.is_empty() {
+                target.workspace_path.clone()
+            } else {
+                target.path.clone()
+            };
+            if self.show_in_tree(tab, &path) {
+                if let Some(selection) = self.selected_tree.clone() {
+                    if !found
+                        .iter()
+                        .any(|existing: &TreeSelection| existing.id == selection.id)
+                    {
+                        found.push(selection);
+                    }
+                }
+            } else {
+                missing += 1;
+            }
+        }
+        if !found.is_empty() {
+            self.selected_tree = found.last().cloned();
+            self.tree_selections = found;
+            self.selected_row[MainTab::Files.index()] = None;
+        }
+        let mut message = format!("Showed {} of {total} selected item(s) in the tree.", self.tree_selections.len());
+        if missing > 0 {
+            message.push_str(&format!(" {missing} were not found in that tree."));
+        }
+        let warning = bound.is_some() || missing > 0;
+        if let Some(bound) = bound {
+            message.push(' ');
+            message.push_str(&bound);
+        }
+        self.status = message.clone();
+        self.note_batch_result("Show In", &message, warning);
+        self.mark_ui_dirty();
+    }
+
+    /// Reveal the directories that hold the selected files. Repeating a
+    /// directory would open duplicate windows, so the list is deduplicated in
+    /// selection order before the bound is applied.
+    fn file_browser_directories(&self, targets: &[SelectedTarget]) -> Vec<String> {
+        let mut directories: Vec<String> = Vec::new();
+        for target in targets {
+            let Some(local) = self.open_local_target(&target.path) else {
+                continue;
+            };
+            let path = std::path::Path::new(&local);
+            let directory = if path.is_dir() {
+                path.to_path_buf()
+            } else {
+                path.parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| path.to_path_buf())
+            };
+            let directory = directory.to_string_lossy().into_owned();
+            if !directory.is_empty() && !directories.contains(&directory) {
+                directories.push(directory);
+            }
+        }
+        directories
+    }
+
+    /// Surface a completed batch through the log and the notification centre.
+    /// The status string alone is not visible on the main screen, so a bounded
+    /// or partial batch would otherwise look like a silent success.
+    fn note_batch_result(&mut self, action: &str, message: &str, warning: bool) {
+        self.push(format!("{action}: {message}"), warning);
+        let id = format!(
+            "multi-{}",
+            action
+                .trim()
+                .to_ascii_lowercase()
+                .replace(|ch: char| !ch.is_ascii_alphanumeric(), "-")
+        );
+        self.add_notification(
+            Notification::new(
+                id,
+                if warning {
+                    NotificationSeverity::Warning
+                } else {
+                    NotificationSeverity::Info
+                },
+                action.to_string(),
+                message.to_string(),
+                NotificationAction::None,
+                NotificationDismiss::Session,
+            ),
+            false,
+            false,
+        );
+    }
+
+    fn show_in_browser_batch(&mut self, targets: Vec<SelectedTarget>) {
+        let total = targets.len();
+        let bound = Self::multi_open_bound_reason("Show In Browser", total);
+        let targets: Vec<SelectedTarget> =
+            targets.into_iter().take(MULTI_OPEN_LIMIT).collect();
+        let beyond_bound = total.saturating_sub(targets.len());
+        let mapped = targets
+            .iter()
+            .filter(|target| self.open_local_target(&target.path).is_some())
+            .count();
+        let unmapped = targets.len().saturating_sub(mapped);
+        let directories = self.file_browser_directories(&targets);
+        let mut opened = 0usize;
+        for directory in directories.iter().take(MULTI_OPEN_LIMIT) {
+            self.open_file_browser(directory);
+            opened += 1;
+        }
+        let mut message = format!(
+            "Showed {mapped} of {total} selected file(s) in {opened} folder(s)."
+        );
+        if unmapped > 0 {
+            message.push_str(&format!(
+                " {unmapped} had no local path; sync the file or check the workspace mapping."
+            ));
+        }
+        if beyond_bound > 0 {
+            message.push_str(&format!(
+                " {beyond_bound} were beyond the bound and were not processed."
+            ));
+        }
+        let warning = bound.is_some() || unmapped > 0;
+        if let Some(bound) = bound {
+            message.push(' ');
+            message.push_str(&bound);
+        }
+        self.status = message.clone();
+        self.note_batch_result("Show In Browser", &message, warning);
+        self.mark_ui_dirty();
     }
 
     fn copy_selected_paths(&mut self) {
@@ -50240,6 +51656,8 @@ impl App {
         let mut clicked_shift = false;
         let mut opened = None;
         let mut secondary: Option<(usize, Rect)> = None;
+        let mut drag_press: Option<(DragKind, String)> = None;
+        let mut drop_hit: Option<DropTarget> = None;
         let inner = ui.allocate_new_ui(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -50281,6 +51699,32 @@ impl App {
                             );
                             if scroll_to == Some(index) {
                                 response.scroll_to_me(Some(Align::Center));
+                            }
+                            if let Some(target) = self.drop_target_for_row(tab, row) {
+                                if response.contains_pointer()
+                                    && ui.input(|input| {
+                                        input.pointer.button_down(
+                                            egui::PointerButton::Primary,
+                                        )
+                                    })
+                                    && self.internal_drag.is_none()
+                                {
+                                    if let Some(payload) =
+                                        self.drag_payload_for_row(tab, index, row)
+                                    {
+                                        drag_press = Some(payload);
+                                    }
+                                }
+                                if self.active_internal_drag().is_some()
+                                    && response.contains_pointer()
+                                    && ui.input(|input| {
+                                        input.pointer.button_released(
+                                            egui::PointerButton::Primary,
+                                        )
+                                    })
+                                {
+                                    drop_hit = Some(target);
+                                }
                             }
                             let selected = selected_set.contains(&index)
                                 || (selected_set.is_empty() && selected_row == Some(index));
@@ -50505,6 +51949,16 @@ impl App {
                 })
             },
         );
+        if let Some((kind, label)) = drag_press {
+            if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
+                self.begin_internal_drag(kind, label, pointer);
+            }
+        }
+        if let Some(target) = drop_hit {
+            if self.drop_internal_drag_on(target) {
+                return;
+            }
+        }
         let offset = inner.inner.state.offset.y.max(0.0);
         if (offset - self.thumb_scroll).abs() > 0.5 {
             self.mark_ui_dirty();
@@ -50571,6 +52025,8 @@ impl App {
         let mut opened = None;
         let mut secondary = None;
         let mut toggled = None;
+        let mut drag_press: Option<(DragKind, String)> = None;
+        let mut drop_hit: Option<DropTarget> = None;
         let child = ui.allocate_new_ui(
             egui::UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)),
             |ui| {
@@ -50592,6 +52048,32 @@ impl App {
                             let response = response.interact(Sense::click());
                             if scroll_to == Some(index) {
                                 response.scroll_to_me(Some(Align::Center));
+                            }
+                            if let Some(target) = self.drop_target_for_row(tab, row) {
+                                if response.contains_pointer()
+                                    && ui.input(|input| {
+                                        input.pointer.button_down(
+                                            egui::PointerButton::Primary,
+                                        )
+                                    })
+                                    && self.internal_drag.is_none()
+                                {
+                                    if let Some(payload) =
+                                        self.drag_payload_for_row(tab, index, row)
+                                    {
+                                        drag_press = Some(payload);
+                                    }
+                                }
+                                if self.active_internal_drag().is_some()
+                                    && response.contains_pointer()
+                                    && ui.input(|input| {
+                                        input.pointer.button_released(
+                                            egui::PointerButton::Primary,
+                                        )
+                                    })
+                                {
+                                    drop_hit = Some(target);
+                                }
                             }
                             if row.toggle == RowToggle::HistoryRoot {
                                 ui.painter().rect_filled(row_rect, 0.0, theme_bg_alt());
@@ -50782,6 +52264,16 @@ impl App {
             },
         );
         let _ = child.response;
+        if let Some((kind, label)) = drag_press {
+            if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
+                self.begin_internal_drag(kind, label, pointer);
+            }
+        }
+        if let Some(target) = drop_hit {
+            if self.drop_internal_drag_on(target) {
+                return;
+            }
+        }
         if let Some(toggle) = toggled {
             match toggle {
                 RowToggle::Change(change) => {
@@ -56041,15 +57533,34 @@ impl App {
 
         let mut pair_changed = false;
         ui.horizontal(|ui| {
-            ui.label("Left:");
-            if let Some(side) = self.diff_side_combo(ui, true) {
-                self.diff.left = side;
-                pair_changed = true;
-            }
-            ui.label("Right:");
-            if let Some(side) = self.diff_side_combo(ui, false) {
-                self.diff.right = side;
-                pair_changed = true;
+            if let (Some(left), Some(right)) =
+                (self.diff.pair_left.clone(), self.diff.pair_right.clone())
+            {
+                ui.label("File pair:");
+                ui.label(
+                    RichText::new(left)
+                        .monospace()
+                        .size(11.0)
+                        .color(theme_text_soft()),
+                );
+                ui.label("vs");
+                ui.label(
+                    RichText::new(right)
+                        .monospace()
+                        .size(11.0)
+                        .color(theme_text_soft()),
+                );
+            } else {
+                ui.label("Left:");
+                if let Some(side) = self.diff_side_combo(ui, true) {
+                    self.diff.left = side;
+                    pair_changed = true;
+                }
+                ui.label("Right:");
+                if let Some(side) = self.diff_side_combo(ui, false) {
+                    self.diff.right = side;
+                    pair_changed = true;
+                }
             }
             ui.separator();
             if !self.diff.image.available {
@@ -66835,11 +68346,12 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new("Opening and closing connections:").strong());
         ui.add_space(6.0);
+        let (ip_label, ip_reason) = pref_refusal_rows()[0];
         disabled_checkbox_with_reason(
             ui,
             &mut self.pref_ip_tickets,
-            "Use IP-specific tickets when logging in",
-            PREF_IP_TICKETS_REASON,
+            ip_label,
+            ip_reason,
         );
         ui.checkbox(
             &mut self.pref_logoff_close,
@@ -66957,18 +68469,19 @@ impl App {
         ui.add_space(12.0);
         ui.label(
             RichText::new(
-                "File-on-file drag (diff, move-to-changelist, directory integrate) is still \
-                 unavailable: the tables and tree use custom click-only hit testing, so an \
-                 internal drag source would replace that gesture. No internal drag changes \
-                 server state.",
+                "Internal drag works on the same selection model as the tables and tree. \
+                 Drag a file row or tree file onto another file to open the pairwise diff, or \
+                 onto a pending changelist to move the open file there. Drag a pending \
+                 changelist header onto another to move all of its files. Drag one folder \
+                 onto another to integrate its mapped files, or onto a pending changelist to \
+                 move its open files and add its untracked files. A folder drag and a \
+                 multi-file drop both stop at 512 files and name the bound in the status line. \
+                 Escape cancels a drag without changing the selection. Submitted changelists, \
+                 another user's changelist and files locked by another client are refused with \
+                 a visible reason.",
             )
             .color(theme_text_dim()),
         );
-        ui.add_space(10.0);
-        let mut disabled = false;
-        for (label, reason) in pref_refusal_rows().into_iter().skip(1) {
-            disabled_checkbox_with_reason(ui, &mut disabled, label, reason);
-        }
     }
 
     fn pref_double_click_page(&mut self, ui: &mut egui::Ui) {
@@ -79098,6 +80611,15 @@ impl eframe::App for App {
         }
 
         self.dispatch_global_shortcut(ctx);
+        // Escape abandons an internal drag without changing selection or
+        // sending a command. A pending press that never became a drag is left
+        // to the ordinary release path.
+        if self.internal_drag.as_ref().is_some_and(|drag| drag.active)
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.cancel_internal_drag();
+        }
+        self.advance_internal_drag(ctx);
         self.menu_bar(ctx);
         if self.show_toolbar {
             self.toolbar(ctx);
@@ -79188,6 +80710,20 @@ impl eframe::App for App {
         self.draw_combo_popups(ctx);
         self.draw_activity_popup(ctx);
         self.draw_notification_banner(ctx);
+        self.draw_internal_drag_preview(ctx);
+        // A release without a drop target ends the gesture silently; the drop
+        // itself takes the drag in `drop_internal_drag_on`. A pending press
+        // that never crossed the threshold is cleared here so the next click
+        // starts clean.
+        if !ctx.input(|input| input.pointer.button_down(egui::PointerButton::Primary)) {
+            if self
+                .internal_drag
+                .as_ref()
+                .is_some_and(|drag| drag.preview_pos.is_none())
+            {
+                self.internal_drag = None;
+            }
+        }
 
         if self.busy.is_some()
             || self.print_rx.is_some()
@@ -99165,8 +100701,11 @@ mod multi_selection_tests {
         let b = node("depot:b", "//depot/b.txt", "/ws/b.txt", true);
         app.tree_selections = vec![tree_selection(&a), tree_selection(&b)];
         app.selected_tree = Some(tree_selection(&b));
+        // Open is a batch action now: it attempts every selected file instead
+        // of naming a single-target refusal.
         app.handle_action(Action::OpenSelection);
-        assert!(app.status.contains("one item at a time"));
+        assert!(app.status.contains("of 2"), "{}", app.status);
+        assert!(!app.status.contains("one item at a time"), "{}", app.status);
         assert!(app.selected_file_target().is_err());
         assert!(app.single_target_reason("Diff").is_some());
     }
@@ -99521,5 +101060,422 @@ mod get_latest_shortcut_tests {
             .iter()
             .find_map(|(_, nodes)| item_shortcut(nodes, "Get Latest Revision"));
         assert_eq!(shown.as_deref(), Some("Alt+G"));
+    }
+}
+
+#[cfg(test)]
+mod internal_drag_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let mut app = App::new(egui::Context::default(), None);
+        app.connected = true;
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        (app, settings)
+    }
+
+    fn open_file(depot: &str, change: u32, locked: bool) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            rev: 2,
+            change,
+            action: "edit".to_string(),
+            kind: "text".to_string(),
+            locked,
+        }
+    }
+
+    fn node(id: &str, depot: &str, local: &str, is_file: bool) -> TreeNode {
+        TreeNode {
+            id: id.to_string(),
+            name: basename(depot).to_string(),
+            suffix: String::new(),
+            icon: if is_file { "file_text" } else { "folder" },
+            workspace_path: local.to_string(),
+            depot_path: depot.to_string(),
+            is_file,
+            status: None,
+            stale: false,
+            meta: TreeMeta {
+                tracked: is_file,
+                ..TreeMeta::default()
+            },
+            children: Vec::new(),
+        }
+    }
+
+    fn selection(id: &str, depot: &str, local: &str, is_file: bool) -> TreeSelection {
+        tree_selection(&node(id, depot, local, is_file))
+    }
+
+    #[test]
+    fn threshold_keeps_a_press_a_click_until_the_pointer_moves() {
+        assert!(!drag_threshold_passed(Pos2::new(10.0, 10.0), Pos2::new(10.0, 10.0)));
+        assert!(!drag_threshold_passed(Pos2::new(10.0, 10.0), Pos2::new(12.0, 12.0)));
+        assert!(drag_threshold_passed(Pos2::new(10.0, 10.0), Pos2::new(16.0, 10.0)));
+    }
+
+    #[test]
+    fn dragging_a_selected_tree_node_carries_the_whole_selection() {
+        let (mut app, _settings) = test_app("drag-tree-selection");
+        let a = node("depot:a", "//depot/src/a.txt", "/ws/src/a.txt", true);
+        app.left_tab = LeftTab::Depot;
+        app.selected_tree = Some(selection("depot:a", "//depot/src/a.txt", "/ws/src/a.txt", true));
+        app.tree_selections = vec![
+            selection("depot:a", "//depot/src/a.txt", "/ws/src/a.txt", true),
+            selection("depot:b", "//depot/src/b.txt", "/ws/src/b.txt", true),
+        ];
+        let base = SelectedTarget::from_tree(&tree_selection(&a), true);
+        let targets = app.drag_targets_for_tree(&a, base);
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().any(|target| target.path == "//depot/src/a.txt"));
+        assert!(targets.iter().any(|target| target.path == "//depot/src/b.txt"));
+
+        // A node outside the selection drags only itself and leaves the
+        // existing selection untouched.
+        let c = node("depot:c", "//depot/src/c.txt", "/ws/src/c.txt", true);
+        let base = SelectedTarget::from_tree(&tree_selection(&c), true);
+        let targets = app.drag_targets_for_tree(&c, base);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].path, "//depot/src/c.txt");
+        assert_eq!(app.effective_tree_selections().len(), 2);
+    }
+
+    #[test]
+    fn a_changelist_row_drags_its_change_number_not_a_file() {
+        let (app, _settings) = test_app("drag-change-row");
+        let row = TableRow::new(vec![cell("7")], Some("folder"))
+            .tree(0, false, RowToggle::Change(7), Some(7));
+        let (kind, label) = app.drag_payload_for_row(MainTab::Pending, 0, &row).unwrap();
+        assert_eq!(kind, DragKind::PendingChangelist { change: 7 });
+        assert!(label.contains("Changelist 7"));
+        assert!(matches!(
+            app.drop_target_for_row(MainTab::Pending, &row),
+            Some(DropTarget::Changelist { change: 7, submitted: false })
+        ));
+        assert!(matches!(
+            app.drop_target_for_row(MainTab::Submitted, &row),
+            Some(DropTarget::Changelist { change: 7, submitted: true })
+        ));
+    }
+
+    #[test]
+    fn submitted_other_user_and_locked_targets_are_refused_with_a_reason() {
+        let (mut app, _settings) = test_app("drag-refusals");
+        app.pending_changes = vec![ChangeEntry {
+            number: 7,
+            date: String::new(),
+            user: "bob".to_string(),
+            client: "other".to_string(),
+            description: String::new(),
+        }];
+        let reason = app.changelist_accept_reason(7, false).unwrap();
+        assert!(reason.contains("belongs to bob"), "{reason}");
+        let reason = app.changelist_accept_reason(7, true).unwrap();
+        assert!(reason.contains("submitted"), "{reason}");
+
+        app.pending_changes.clear();
+        app.pending = vec![open_file("//depot/src/a.txt", 7, true)];
+        let target = SelectedTarget::from_row(
+            "row:0".to_string(),
+            "//depot/src/a.txt".to_string(),
+            true,
+        );
+        app.drop_targets_on_changelist(&[target], 0);
+        assert!(app.status.contains("locked"), "{}", app.status);
+    }
+
+    #[test]
+    fn moving_an_open_file_to_a_pending_changelist_queues_reopen() {
+        let (mut app, _settings) = test_app("drag-move-open");
+        app.pending = vec![open_file("//depot/src/a.txt", 7, false)];
+        let target = SelectedTarget::from_row(
+            "row:0".to_string(),
+            "//depot/src/a.txt".to_string(),
+            true,
+        );
+        app.drop_targets_on_changelist(&[target], 9);
+        assert!(app.status.contains("Moving 1 file(s) to changelist 9"), "{}", app.status);
+    }
+
+    #[test]
+    fn a_file_pair_uses_the_existing_diff2_entry_point() {
+        let (mut app, _settings) = test_app("drag-pair-diff");
+        app.open_diff_pair_paths("//depot/src/a.txt".to_string(), "//depot/src/b.txt".to_string());
+        let command = app.diff_command().unwrap();
+        assert_eq!(command.func, "user-diff2");
+        assert_eq!(command.args, vec!["//depot/src/a.txt", "//depot/src/b.txt"]);
+        assert!(app.diff.pair_left.is_some());
+        assert_eq!(app.diff.right, DiffSide::Head);
+    }
+
+    #[test]
+    fn a_multi_file_drop_builds_a_folder_comparison() {
+        let (mut app, _settings) = test_app("drag-folder-compare");
+        let a = SelectedTarget::from_row(
+            "row:0".to_string(),
+            "//depot/src/a.txt".to_string(),
+            true,
+        );
+        let b = SelectedTarget::from_row(
+            "row:1".to_string(),
+            "//depot/src/b.txt".to_string(),
+            true,
+        );
+        let destination = SelectedTarget::from_row(
+            "row:2".to_string(),
+            "//depot/other/c.txt".to_string(),
+            true,
+        );
+        app.open_folder_comparison_for_drop(&[a, b], &destination);
+        assert_eq!(app.folder_diff.left_input, "//depot/src");
+        assert_eq!(app.folder_diff.right_input, "//depot/other");
+        assert!(app.folder_diff.open);
+    }
+
+    #[test]
+    fn escape_clears_an_active_drag_without_touching_the_selection() {
+        let (mut app, _settings) = test_app("drag-cancel");
+        app.left_tab = LeftTab::Depot;
+        app.selected_tree = Some(selection("depot:a", "//depot/a.txt", "/ws/a.txt", true));
+        app.tree_selections = vec![selection("depot:a", "//depot/a.txt", "/ws/a.txt", true)];
+        app.internal_drag = Some(InternalDrag {
+            kind: DragKind::Targets(vec![SelectedTarget::from_tree(
+                &tree_selection(&node("depot:a", "//depot/a.txt", "/ws/a.txt", true)),
+                true,
+            )]),
+            label: "File a.txt".to_string(),
+            origin: Pos2::new(5.0, 5.0),
+            preview_pos: None,
+            active: true,
+        });
+        assert!(app.cancel_internal_drag());
+        assert!(app.internal_drag.is_none());
+        assert_eq!(app.effective_tree_selections().len(), 1);
+        assert!(app.status.contains("cancelled"));
+    }
+}
+
+#[cfg(test)]
+mod multi_target_open_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let mut app = App::new(egui::Context::default(), None);
+        app.connected = true;
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.cwd = "/ws".to_string();
+        (app, settings)
+    }
+
+    fn tree_node(id: &str, depot: &str, local: &str, is_file: bool) -> TreeNode {
+        TreeNode {
+            id: id.to_string(),
+            name: basename(depot).to_string(),
+            suffix: String::new(),
+            icon: if is_file { "file_text" } else { "folder" },
+            workspace_path: local.to_string(),
+            depot_path: depot.to_string(),
+            is_file,
+            status: None,
+            stale: false,
+            meta: TreeMeta {
+                tracked: is_file,
+                ..TreeMeta::default()
+            },
+            children: Vec::new(),
+        }
+    }
+
+    fn selection(node: &TreeNode) -> TreeSelection {
+        tree_selection(node)
+    }
+
+    fn select_tree(app: &mut App, nodes: &[(&str, &str, &str, bool)]) {
+        app.left_tab = LeftTab::Workspace;
+        app.active_tab = MainTab::Files;
+        app.tree_selections = nodes
+            .iter()
+            .map(|(id, depot, local, is_file)| {
+                selection(&tree_node(id, depot, local, *is_file))
+            })
+            .collect();
+        app.selected_tree = app.tree_selections.last().cloned();
+    }
+
+    #[test]
+    fn the_batch_bound_is_visible_and_applies_to_every_batch_action() {
+        assert!(App::multi_open_bound_reason("Open", MULTI_OPEN_LIMIT).is_none());
+        let reason = App::multi_open_bound_reason("Open", MULTI_OPEN_LIMIT + 3).unwrap();
+        assert!(reason.contains("limited to 20"), "{reason}");
+        assert!(reason.contains("23"), "{reason}");
+        assert!(App::multi_open_bound_reason("Show In", MULTI_OPEN_LIMIT + 1)
+            .unwrap()
+            .contains("Show In"));
+    }
+
+    #[test]
+    fn selected_file_targets_keep_the_whole_file_selection_and_drop_folders() {
+        let (mut app, _settings) = test_app("multi-open-targets");
+        select_tree(
+            &mut app,
+            &[
+                ("ws:a", "//depot/src/a.txt", "/ws/src/a.txt", true),
+                ("ws:b", "//depot/src/b.txt", "/ws/src/b.txt", true),
+                ("ws:src", "//depot/src", "/ws/src", false),
+            ],
+        );
+        let targets = app.selected_file_targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].path, "/ws/src/a.txt");
+        assert_eq!(targets[1].path, "/ws/src/b.txt");
+        assert_eq!(app.selected_tree_targets_for_show_in().len(), 3);
+    }
+
+    #[test]
+    fn opening_a_multi_selection_reports_every_file_even_when_it_cannot_launch() {
+        let (mut app, _settings) = test_app("multi-open-batch");
+        select_tree(
+            &mut app,
+            &[
+                ("ws:a", "//depot/src/a.txt", "/nonexistent/a.txt", true),
+                ("ws:b", "//depot/src/b.txt", "/nonexistent/b.txt", true),
+            ],
+        );
+        app.open_selection();
+        assert!(app.status.contains("Opened 0 of 2"), "{}", app.status);
+        assert!(app.status.contains("no local copy") || app.status.contains("could not be launched"));
+        assert!(
+            app.notifications
+                .iter()
+                .any(|notification| notification.title == "Open"),
+            "the batch result must reach the notification centre"
+        );
+    }
+
+    #[test]
+    fn file_browser_directories_are_deduplicated_in_selection_order() {
+        let (app, _settings) = test_app("multi-browser-dirs");
+        let targets = vec![
+            SelectedTarget::from_row(
+                "row:0".to_string(),
+                "/ws/src/a.txt".to_string(),
+                true,
+            ),
+            SelectedTarget::from_row(
+                "row:1".to_string(),
+                "/ws/src/b.txt".to_string(),
+                true,
+            ),
+            SelectedTarget::from_row(
+                "row:2".to_string(),
+                "/ws/docs/readme.md".to_string(),
+                true,
+            ),
+        ];
+        let directories = app.file_browser_directories(&targets);
+        assert_eq!(directories, vec!["/ws/src", "/ws/docs"]);
+    }
+
+    #[test]
+    fn a_browser_batch_names_the_items_beyond_the_bound() {
+        let (mut app, _settings) = test_app("multi-browser-bound");
+        let targets: Vec<SelectedTarget> = (0..MULTI_OPEN_LIMIT + 5)
+            .map(|index| {
+                SelectedTarget::from_row(
+                    format!("row:{index}"),
+                    format!("/nonexistent/dir{index}/f{index}.txt"),
+                    true,
+                )
+            })
+            .collect();
+        app.show_in_browser_batch(targets);
+        assert!(app.status.contains("of 25 selected file(s)"), "{}", app.status);
+        assert!(app.status.contains("5 were beyond the bound"), "{}", app.status);
+        assert!(app.status.contains("limited to 20"), "{}", app.status);
+    }
+
+    #[test]
+    fn a_multi_selection_is_no_longer_refused_for_open() {
+        let (mut app, _settings) = test_app("multi-open-no-refusal");
+        select_tree(
+            &mut app,
+            &[
+                ("ws:a", "//depot/src/a.txt", "/nonexistent/a.txt", true),
+                ("ws:b", "//depot/src/b.txt", "/nonexistent/b.txt", true),
+            ],
+        );
+        // The single-target guard would have said "works on one item at a
+        // time"; the batch path must not reach it.
+        app.open_selection();
+        assert!(!app.status.contains("one item at a time"), "{}", app.status);
+    }
+}
+
+#[cfg(test)]
+mod internal_drag_folder_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let mut app = App::new(egui::Context::default(), None);
+        app.connected = true;
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        (app, settings)
+    }
+
+    fn folder(id: &str, depot: &str, local: &str) -> SelectedTarget {
+        SelectedTarget {
+            id: id.to_string(),
+            path: local.to_string(),
+            depot_path: depot.to_string(),
+            workspace_path: local.to_string(),
+            is_file: false,
+        }
+    }
+
+    #[test]
+    fn a_folder_onto_a_folder_without_a_workspace_side_is_refused() {
+        let (mut app, _settings) = test_app("drag-folder-refuse");
+        let source = folder("tree:src", "//depot/src", "/ws/src");
+        let destination = SelectedTarget {
+            id: "tree:other".to_string(),
+            path: "//depot/other".to_string(),
+            depot_path: "//depot/other".to_string(),
+            workspace_path: String::new(),
+            is_file: false,
+        };
+        app.integrate_folder_into_folder(&source, &destination);
+        assert!(
+            app.status.contains("must exist in the workspace")
+                || app.status.contains("no workspace path"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn a_multi_file_drop_across_folders_names_the_boundary() {
+        let (mut app, _settings) = test_app("drag-folder-across");
+        let a = SelectedTarget::from_row("row:0".to_string(), "//depot/one/a.txt".to_string(), true);
+        let b = SelectedTarget::from_row("row:1".to_string(), "//depot/two/b.txt".to_string(), true);
+        let destination =
+            SelectedTarget::from_row("row:2".to_string(), "//depot/other/c.txt".to_string(), true);
+        app.open_folder_comparison_for_drop(&[a, b], &destination);
+        assert!(app.status.contains("one folder at a time"), "{}", app.status);
+        assert!(!app.folder_diff.open);
+    }
+
+    #[test]
+    fn a_folder_drop_with_no_local_contents_reports_why() {
+        let (mut app, _settings) = test_app("drag-folder-empty");
+        let source = folder("tree:empty", "//depot/empty", "/definitely/not/here");
+        app.drop_folders_on_changelist(&[source], 7);
+        assert!(app.status.contains("not present in the workspace"), "{}", app.status);
     }
 }

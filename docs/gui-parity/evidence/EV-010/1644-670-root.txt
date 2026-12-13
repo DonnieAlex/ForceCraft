@@ -1,4 +1,4 @@
-EV-010 1631 — rebuilt root for the residency measurement (issue #670, 2026-12-13)
+EV-010 1644 — rebuilt root for the residency measurement (issue #670, 2026-12-13)
 
 The 93-minute soak root of issue #638 was not present on this host, so a root
 of the same row scale was rebuilt from the metadata acceptance harness:

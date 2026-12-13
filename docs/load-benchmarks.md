@@ -921,9 +921,9 @@ fcc sync -f //depot/...
 # sample again, then every 10 s for 90 s (the release runs after 60 s quiet)
 ```
 
-Reproduction evidence: EV-010 [`1631`](gui-parity/evidence/EV-010/1631-670-root.txt),
-[`1632`](gui-parity/evidence/EV-010/1632-670-resident-table.txt),
-[`1633`](gui-parity/evidence/EV-010/1633-670-lazy.txt).
+Reproduction evidence: EV-010 [`1644`](gui-parity/evidence/EV-010/1644-670-root.txt),
+[`1645`](gui-parity/evidence/EV-010/1645-670-resident-table.txt),
+[`1646`](gui-parity/evidence/EV-010/1646-670-lazy.txt).
 
 ## Limits of these numbers
 

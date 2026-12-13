@@ -1,0 +1,38 @@
+Multi-target Open, Show In and Show In Browser (#673 M1)
+=======================================================
+
+Selection source
+----------------
+- The batch reads the existing SelectedTarget list for the active view. Table
+  rows win when that view has a selection; otherwise the tree multi-selection
+  is used. No row is fabricated and there is no second selection store.
+- Open and Show In Browser use file targets only. Show In accepts files and
+  folders because revealing a folder in the tree is meaningful.
+- Selection order is preserved, so the bound and the status line are
+  deterministic.
+
+Behaviour
+---------
+- Open launches every selected file through the existing OS opener. A single
+  selection keeps the historical per-view path (row, tree file, spec editor).
+- Show In resolves each target in turn with the existing show_in_tree routine,
+  keeps every found row in the tree multi-selection and leaves the last one as
+  the lead. Missing targets are counted.
+- Show In Browser maps each file to its local directory, deduplicates the
+  directory list in selection order, and opens each distinct folder once.
+
+Bound and visible notice
+------------------------
+- One gesture processes at most MULTI_OPEN_LIMIT = 20 targets.
+- Every batch writes a line to the log and an Info or Warning notification:
+  the status bar alone is not a durable on-screen notice.
+- The notification names the processed count, the skipped count (no local path,
+  launch failure or missing tree row) and the bound when it applied.
+- A bound or partial result is a Warning notification; a complete batch is Info.
+
+Compatibility
+-------------
+- Non-file views (Workspaces, Streams, Branches, Labels, Jobs, Groups, Repos,
+  Submitted, History) keep their existing single-target Open behaviour.
+- Diff, Rename/Move, Filetype, Properties, Delete Local and Mark for Add keep
+  their existing single-target reasons; they are later milestones.

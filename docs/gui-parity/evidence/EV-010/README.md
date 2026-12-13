@@ -5,17 +5,15 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-13): 1604 numbered records, contiguous 1-1604, and every
-record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
-1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
-1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
-1457-1466 (#608), 1467-1476 (#609), 1477-1486 (#610), 1487-1496 (#611),
-1497-1502 (#622), 1503-1508 (#623), 1509-1514 (#624), 1515-1520 (#625),
-1521-1526 (#626), 1527-1532 (#627), 1533-1538 (#629), 1539-1542 (#630),
-1543-1548 (#631), 1549-1554 (#632), 1555-1560 (#633), 1561-1572 (multiple
-selection), 1573-1582 (Get Latest chord), 1583-1593 (fstat paths), 1594-1598
-(resource analysis), 1599-1600 (#649), 1601-1602 (#648) and 1603-1604 (#652)
-were added in order. Later lanes own 1605 and above.
+Index status (2026-12-13): 1643 numbered records, contiguous 1-1643, and every
+record stays named below. The ranges 1357-1560 are listed by their owning
+batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
+chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
+1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
+1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
+proxy budget, 1614-1616 the idle release, 1617-1620 the blob sweep,
+1621-1626 the chunk store, 1627-1634 internal drag and drop, 1635-1639 the
+multi-target tools and 1640-1643 the executable-bit parity fix.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4544,17 +4542,72 @@ binary bodies: the base added a full body per edit (100%); the branch added
 | [`1625-651-identity-restart-gc-backup.txt`](1625-651-identity-restart-gc-backup.txt) | #651 | Sync/print SHA-256 identity, restart, live GC keeping all 36 objects, checkpoint, backup, verify-backup and a served restore. |
 | [`1626-651-checks.txt`](1626-651-checks.txt) | #651 | Server, lib and client suites, workspace check, three parity matrices and document checks. |
 
+## Internal drag and drop (issue #672, 2026-12-13)
+
+Table rows and tree nodes now start an internal drag after a 5-point threshold,
+paint a payload preview and cancel on Escape without changing the selection.
+Drops move an open file or a whole pending changelist with `reopen -c`, compare
+one file pair with the existing `user-diff2` viewer, open the existing folder
+comparison for multi-file drops, integrate folder contents with
+`user-integrate`, and add-then-move folder contents into a changelist. Submitted
+changelists, another user's changelist, locked files and boundary mismatches are
+refused in the notification centre and the log. The Preferences page no longer
+lists the three unavailable drag rows.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1627-internal-drag-tests.txt`](1627-internal-drag-tests.txt) | #672 | 11 focused tests: threshold, selection payload, changelist payload, cancel, pair diff, folder comparison and refusal paths. |
+| [`1628-drag-preview-frame.png`](1628-drag-preview-frame.png) | #672 | Live Files frame with the payload preview "3 file(s) / Release on a target - Esc cancels". |
+| [`1629-drag-pair-diff-frame.png`](1629-drag-pair-diff-frame.png) | #672 | Live diff window opened by the drop handler for `readme.md` vs `hello.txt`, with the server's `user-diff2` body. |
+| [`1630-preferences-dragdrop-frame.png`](1630-preferences-dragdrop-frame.png) | #672 | Live Preferences -> Drag and Drop page; the three unavailable rows are gone and the working gestures and refusals are described. |
+| [`1631-internal-drag-design.txt`](1631-internal-drag-design.txt) | #672 | Gesture, payload, drop dispatch, bounds and visible-refusal design. |
+| [`1632-internal-drag-live-run.txt`](1632-internal-drag-live-run.txt) | #672 | Capture commands, isolated server/display setup and cleanup. |
+| [`1633-gui-tests.txt`](1633-gui-tests.txt) | #672 | Full `forcecraft-gui` suite: 529 passed, 1 ignored. |
+| [`1634-internal-drag-checks.txt`](1634-internal-drag-checks.txt) | #672 | GUI check, screenshot-helper tests, original-prose and diff checks. |
+
+## Multi-target Open, Show In and Show In Browser (issue #673, 2026-12-13)
+
+The first multi-target group converts Open, Show In and Show In Browser from
+single-target refusals to bounded batch actions on the existing selection.
+Open launches every selected file, Show In reveals every target and keeps the
+tree multi-selection, and Show In Browser deduplicates the selected files'
+folders. Each gesture stops at 20 targets and writes the processed, skipped and
+bounded counts to the log and the notification centre.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1635-multi-open-tests.txt`](1635-multi-open-tests.txt) | #673 | Five focused tests: bound notice, selection expansion, folder exclusion, browser deduplication and the Open batch no longer taking the single-target refusal. |
+| [`1636-multi-showin-frame.png`](1636-multi-showin-frame.png) | #673 | Live frame: two files selected in the tree, log line "Showed 2 of 2 selected item(s)", one unread notification badge. |
+| [`1637-multi-open-design.txt`](1637-multi-open-design.txt) | #673 | Selection source, per-action behaviour, bound, visible notice and the single-target views left unchanged. |
+| [`1638-multi-open-live-run.txt`](1638-multi-open-live-run.txt) | #673 | Capture command, isolated server/display setup, what the frame shows and cleanup. |
+| [`1639-multi-open-checks.txt`](1639-multi-open-checks.txt) | #673 | Full GUI suite, check, screenshot-helper tests, original-prose and diff checks. |
+
+## Executable-bit parity for an automatic add (issue #669, 2026-12-13)
+
+The client behaviour matrix failed only on the mode of a file added without an
+explicit type. The add reply folded the local 755 mode into the revision type,
+so the stored type was text+x and the sync path wrote 555. The automatic add
+now records only the text/binary shape; an explicit `-t` or a typemap row still
+selects +x and still syncs executable.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1640-669-attribution.txt`](1640-669-attribution.txt) | #669 | The add reply carries the local execute bit, the depot record stores text+x, and sync applies the stored type; both clients transfer identical bytes. |
+| [`1641-669-fix-design.txt`](1641-669-fix-design.txt) | #669 | Automatic add keeps only the shape; explicit and typemap types are untouched; focused client and server tests. |
+| [`1642-669-measurement.txt`](1642-669-measurement.txt) | #669 | Client parity 68/69 before, 69/69 after; plain add 444 and the explicit +x type still executable. |
+| [`1643-669-checks.txt`](1643-669-checks.txt) | #669 | Client and server suites, workspace check, both parity matrices, prose, evidence index and diff check. |
+
 ## Resident state, cache and allocator at soak scale (issue #670, 2026-12-13)
 
 A rebuilt root of the 93-minute soak's row scale measured the resident file
 map, the cache the idle path can drop, and the allocator that stays. Lazy
 revision mode was measured on the same root; it does not change the resident
 set because the deferred store load skips the lazy pass and the later full-map
-fallback dominates. Records 1631-1634 are the lane's evidence.
+fallback dominates. Records 1644-1647 are the lane's evidence.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1631-670-root.txt`](1631-670-root.txt) | #670 | Rebuilt equivalent: 20,001 files, 68,001 revisions, 20,002 have rows, 46.6 MB metadata. |
-| [`1632-670-resident-table.txt`](1632-670-resident-table.txt) | #670 | Resident 62.9 MB, 13.4 MB released by idle, 29.4 MB retained allocator high-water, 105.7 MB peak. |
-| [`1633-670-lazy.txt`](1633-670-lazy.txt) | #670 | Lazy mode is inert on the deferred load; forcing it dropped 12,001 histories with no RSS gain, so it was not kept. |
-| [`1634-670-checks.txt`](1634-670-checks.txt) | #670 | Root build, four measured server lifetimes, workspace check, lazy suites, prose and diff check. |
+| [`1644-670-root.txt`](1644-670-root.txt) | #670 | Rebuilt equivalent: 20,001 files, 68,001 revisions, 20,002 have rows, 46.6 MB metadata. |
+| [`1645-670-resident-table.txt`](1645-670-resident-table.txt) | #670 | Resident 62.9 MB, 13.4 MB released by idle, 29.4 MB retained allocator high-water, 105.7 MB peak. |
+| [`1646-670-lazy.txt`](1646-670-lazy.txt) | #670 | Lazy mode is inert on the deferred load; forcing it dropped 12,001 histories with no RSS gain, so it was not kept. |
+| [`1647-670-checks.txt`](1647-670-checks.txt) | #670 | Root build, four measured server lifetimes, workspace check, lazy suites, prose and diff check. |

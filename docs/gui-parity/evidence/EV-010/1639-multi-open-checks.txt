@@ -1,0 +1,21 @@
+== full GUI tests ==
+
+test result: ok. 524 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.03s
+
+
+== cargo check ==
+    Checking forcecraft-gui v0.2.0 (/home/alessio/OpenCodeProjects/p4d/fc-wt-673/Gui)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.11s
+
+== screenshot helper tests ==
+
+44 passed, 0 failed
+
+== original prose ==
+original-prose: ok
+
+== diff check ==
+diff-check rc=0
+
+== evidence index ==
+evidence-index: ok: 1631 numbered files, contiguous 1..1631, all indexed

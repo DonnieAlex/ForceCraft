@@ -1,0 +1,20 @@
+EV-010 1629 — executable-bit parity measurement (issue #669, 2026-12-13)
+
+scripts/parity-client.sh, same server, user, client and workspace for both
+clients.
+
+Before (base 1501b0e): 68 passed, 1 failed, 69 total.
+  FAIL sync bytes and permissions
+  expected/reference exec.sh 444
+  fcc exec.sh 555
+  all four files: bytes identical.
+
+After (branch issue/669-exec-bit): 69 passed, 0 failed, 69 total.
+  PASS sync bytes and permissions
+  PASS sync (up-to-date after transfer)
+  PASS env FCCPORT/FCCUSER/FCCCLIENT and env FCC wins over P4
+  PASS the password and ticket interop cases.
+
+The +x type path remains executable: the focused server test asserts a stored
+text+x revision advertises perms rox, and the client permission mapping turns
+rox into 555. The plain automatic add asserts perms ro and 444.

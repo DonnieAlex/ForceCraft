@@ -1,4 +1,4 @@
-EV-010 1634 — residency lane checks (issue #670, 2026-12-13)
+EV-010 1647 — residency lane checks (issue #670, 2026-12-13)
 
 No product source changed in this lane; it records a measurement and the
 reason no bounded change was kept.
@@ -7,11 +7,10 @@ reason no bounded change was kept.
   all steps passed.
 - Measurements: four server lifetimes on the rebuilt root (resident default,
   resident lazy, full-sync default, full-sync lazy), zero command errors and
-  zero transport errors. Raw numbers in 1632 and 1633.
+  zero transport errors. Raw numbers in 1645 and 1646.
 - cargo check --workspace: ok.
-- cargo test -p forcecraft --bin forcecraft lazy: existing lazy suites pass.
+- cargo test -p forcecraft --bin forcecraft lazy: 47 passed.
 - scripts/check-original-prose.sh: ok.
 - git diff --check: clean.
 
-The evidence index is contiguous only after the earlier lane records 1627-1630
-from issue #669 are merged; this branch starts at 1631 by lane order.
+Records 1644-1647 follow the merged 1627-1643 block.
