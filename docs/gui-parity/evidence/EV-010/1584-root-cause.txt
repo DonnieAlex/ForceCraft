@@ -1,0 +1,39 @@
+Issue #644: where the fstat refusal is produced
+
+Refusal text: "%path% - must refer to client '%client%' or a depot."
+Message code 838998116.
+
+Owner: the server, not the client. Client/src/main.rs forwards the fstat
+operand unchanged in user-fstat; it does not resolve or refuse paths.
+
+Gate: Server/src/main.rs, send_fstat. The operand is accepted when
+valid_depot_pattern holds (//..., //depot, //depot/...). Otherwise the server
+calls ViewCtx::local_to_depot. Before the fix that function handled a //
+operand only as client syntax (//<client>/...): it mapped the operand through
+each view rule's client side and nothing else. A depot-side path in another
+depot, such as //proj/dev/src/hello.txt in the stream depot proj, matches no
+client side and returned None, so send_fstat sent the refusal.
+
+Same namespace gate: yes. The gate is the fstat-specific depot check
+(valid_depot_pattern accepts only the default depot). Other commands do not
+share that check: files has no depot-name gate, and where falls back to the
+depot operand unchanged (depot_for). Both accepted //proj/dev/... in the
+before-state (see 1583), so the refusal is specific to fstat's gate.
+
+Not the same message: send_files also prints the "must refer to client" text,
+but only as the no-match reply for a listing (selected == 0). That is a
+no-match path, not a namespace gate, and is unchanged.
+
+Workspace operands already resolved before the fix. A relative or absolute
+workspace path reaches local_to_depot through client_path, which maps the
+client path through the view rule and then checks the view (in_view). The
+same mapper serves where and depot_for, so the fix reuses it rather than
+adding a second mapper.
+
+Two defects found while tracing the path:
+1. The depot-side gate refused a view-mapped depot path (fixed in
+   local_to_depot: a // operand that the view maps is accepted as itself).
+2. Dot components were not normalized. A ./ operand mapped to
+   //proj/dev/./src/hello.txt, and the basename fallback in fstat then
+   answered by file name, not path (fixed in client_path via lexical_absolute,
+   and the basename fallback removed; see 1587).

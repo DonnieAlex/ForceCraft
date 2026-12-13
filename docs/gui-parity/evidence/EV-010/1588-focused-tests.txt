@@ -1,0 +1,41 @@
+Issue #644: focused tests and suite results
+
+New tests (Server/src/main.rs, metadata_read_tests, next to the existing fstat
+tests). Each uses an in-memory state: client ws with View //proj/dev/... //ws/...,
+root /ws, cwd /ws unless noted.
+
+- fstat_accepts_a_depot_path_in_a_stream_depot_the_view_maps
+  //proj/dev/src/hello.txt (stream depot, mapped by the view) returns its
+  record with the -T fields.
+- fstat_workspace_paths_reply_byte_for_byte_like_the_depot_path
+  Workspace forms src/hello.txt, ./src/hello.txt, /ws/src/hello.txt and
+  /ws/src/../src/hello.txt reply with the same bytes as //proj/dev/src/hello.txt
+  for four option sets: no options; -T depotFile,headRev,haveRev; -T with
+  fileSize,digest; -Oa with -T including attr-note and openattr-note (an open
+  entry is present). A bare name from cwd /ws/src (hello.txt) matches the depot
+  reply. A missing depot path has no depotFile record, the matching workspace
+  path matches it, and a bare name at the root matches its depot form.
+- fstat_keeps_refusing_paths_outside_the_view_or_the_client_root
+  //other/src/hello.txt, /elsewhere/src/hello.txt, ../../hello.txt (from /ws)
+  and /ws/../elsewhere/hello.txt reply with message code 838998116 and the
+  path, with no record. With the view changed to //depot/... only, the stream
+  depot path //proj/dev/src/hello.txt is refused the same way.
+- lexical_absolute_resolves_dot_components_and_refuses_escapes
+  /ws/./src//a/../b.txt resolves to /ws/src/b.txt; /ws/../../x and a climb to
+  the filesystem root return None.
+
+Results (cargo test with CARGO_BUILD_JOBS=4, RUST_TEST_THREADS=4,
+--test-threads=4, every command under the 4-CPU mask):
+
+- cargo test -p forcecraft --bin forcecraft: 489 passed, 0 failed, 1 ignored
+  (the four tests above are included; the ignored test is pre-existing).
+  The fstat-filtered run shows all 12 fstat tests passing.
+- cargo test -p forcecraft-client: 215 passed, 0 failed (134 + 72 + 9 across
+  the three test binaries). The client crate has no change in this lane.
+
+The new tests were not run against the pre-fix tree. By construction the
+stream-depot test and the byte-parity oracle need //proj/dev/... to be
+accepted, which the pre-fix gate refused (see 1583). The first run of the
+refusal test failed only on its assertion text: the message is sent as a code
+with arguments and the client renders the sentence, so the test asserts the
+code and the path argument (fixed in the same change).

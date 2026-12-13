@@ -1,0 +1,40 @@
+Issue #644: how a workspace path reaches the depot path
+
+Request flow (server side, the same request the depot form takes after
+mapping):
+
+1. send_fstat: valid_depot_pattern(operand) is false for a workspace path, so
+   the operand goes to ViewCtx::local_to_depot(operand, cwd).
+2. A relative operand is joined to the session cwd; an absolute operand is used
+   as given. client_path then normalizes the result with lexical_absolute:
+   empty and . components are dropped, and each .. removes one component. A ..
+   that would climb above the filesystem root, or a path that is not under the
+   client root after normalization, returns None (refusal).
+3. The client-root prefix is replaced by //<client>/, and the client-side view
+   rule maps it to the depot side (map_pattern). in_view confirms the depot
+   path is mapped (excludes included).
+4. send_fstat then matches the mapped depot path exactly as it would match a
+   depot operand. The reply, the refusal text and the field order are the
+   depot-form ones.
+
+Depot operands in a view-mapped depot: local_to_depot now returns the operand
+itself when in_view holds (after the client-syntax rules have been tried). So
+//proj/dev/src/hello.txt is accepted, //proj/dev/... wildcards inside the view
+are accepted, and a depot path outside the view returns None (refusal kept).
+
+Where the change lives: local_to_depot and client_path, which depot_for (used
+by where and by several other commands) also calls. For a depot operand,
+depot_for receives the same string back from local_to_depot as it received
+before, so where output does not change (checked live in 1589).
+
+Why server-side: the client holds no view. Resolving on the client would need
+a user-where round trip and a second copy of the mapper. The server already
+owns the view and the matching, so the workspace operand is mapped inside
+send_fstat before any matching.
+
+Client-side change: none. The client forwards the operand unchanged.
+
+Shared effect: client_path is also used by add, edit, move, sync and other
+commands that map a workspace operand. The . and .. normalization therefore
+applies to them too, but only to operands that contain those components;
+plain operands map exactly as before. The full server suite passes (1588).

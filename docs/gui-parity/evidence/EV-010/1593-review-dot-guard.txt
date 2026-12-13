@@ -1,0 +1,20 @@
+Orchestrator review fix (issue #644, PR #646)
+
+Change: ViewCtx::local_to_depot refuses a `//` operand that contains a `.` or
+`..` component before any view mapping. Without it, the new stream-depot
+acceptance could pass an unnormalised operand such as `//proj/dev/../../x`
+through the view prefix check. Such an operand matches no record, so the
+change closes a hygiene gap rather than a data leak.
+
+Test: the refusal test in metadata_read_tests now includes
+`//proj/dev/../../hello.txt`, expecting the same "must refer to client" code
+as the other refused operands.
+
+Checks after the fix (2026-12-13, 4 threads, CPU set 2,10,18,26):
+- forcecraft server binary tests: 489 passed, 1 ignored.
+- forcecraft-client tests: passed.
+- cargo check -p forcecraft: clean.
+- scripts/parity.sh --fcc-only: 42/42.
+- scripts/parity-authz.sh --fcc-only: 70/70.
+- scripts/parity-server.sh with the reference p4d: 81/81.
+- scripts/daemons.sh and scripts/topology.sh: PASS.

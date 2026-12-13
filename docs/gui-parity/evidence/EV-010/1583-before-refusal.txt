@@ -1,0 +1,32 @@
+# Before the fix: debug server and fcc built from origin/master a2d82f8.
+# Disposable loopback server 127.0.0.1:19802, stream depot proj (mainline
+# //proj/main, development child //proj/dev), client proj-dev with
+# Stream: //proj/dev and Root <LIVE>/ws/proj-dev. Change 3 adds src/hello.txt.
+$ fcc -c proj-dev fstat -T depotFile,headRev,haveRev //proj/dev/src/hello.txt
+//proj/dev/src/hello.txt - must refer to client 'proj-dev' or a depot.
+rc=1
+$ fcc -c proj-dev fstat -T depotFile,headRev,haveRev src/hello.txt
+... depotFile //proj/dev/src/hello.txt
+... headRev 1
+... haveRev 1
+
+rc=0
+$ fcc -c proj-dev fstat -T depotFile,headRev,haveRev <LIVE>/ws/proj-dev/src/hello.txt
+... depotFile //proj/dev/src/hello.txt
+... headRev 1
+... haveRev 1
+
+rc=0
+$ fcc -c proj-dev fstat //depot/src/hello.txt
+... depotFile //proj/dev/src/hello.txt
+... clientFile <LIVE>/ws/proj-dev/src/hello.txt
+... isMapped
+... headAction add
+... headType text
+... headTime 1797125722
+... headRev 1
+... headChange 3
+... headModTime 1797125722
+... haveRev 1
+
+rc=0

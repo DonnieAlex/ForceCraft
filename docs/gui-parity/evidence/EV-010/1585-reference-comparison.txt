@@ -1,0 +1,45 @@
+Issue #644: black-box comparison with the reference client and reference server
+
+Setup: a second disposable loopback server on 127.0.0.1:19803 (reference
+server build 2025.2, rev 2882317, license none) with the same seed shape: a
+stream depot proj, mainline //proj/main, development child //proj/dev, a
+client proj-dev with Stream: //proj/dev, and change 3 adding src/hello.txt.
+Operations were run with the reference client and the same options as the
+fcc transcripts. The reference server was stopped after the comparison.
+
+Reference results (rc, text as printed):
+
+depot form     fstat -T depotFile,headRev,haveRev //proj/dev/src/hello.txt
+               depotFile //proj/dev/src/hello.txt; headRev 1; haveRev 1; rc 0
+relative       fstat -T ... src/hello.txt        same reply; rc 0
+dot-relative   fstat -T ... ./src/hello.txt      same reply; rc 0
+absolute       fstat -T ... <root>/src/hello.txt same reply; rc 0
+full form      fstat //proj/dev/src/hello.txt and the absolute form print
+               identical text (depotFile, clientFile, headAction, headType,
+               headRev, headChange, pathSource, pathType, haveRev, and the
+               rest of the record); rc 0
+dot-dot        fstat -T ... src/../src/hello.txt
+               "src/../src/hello.txt - no such file(s)."; rc 0
+other depot    fstat //depot/src/hello.txt (depot exists, not in the view)
+               "//depot/src/hello.txt - no such file(s)."; rc 0
+outside root   fstat /tmp/outside/src/hello.txt
+               "Path '/tmp/outside/src/hello.txt' is not under client's root
+               '<root>'."; rc 1
+
+Conclusions for this change:
+- The reference accepts a depot path in a stream depot that the view maps
+  (//proj/dev/...). That is the behaviour the fix now matches.
+- The reference resolves relative and absolute workspace paths, and its full
+  reply is the same for the workspace and depot forms.
+- The reference does not normalize .. (it answers no such file). This change
+  resolves .. lexically inside the shared mapper, so src/../src/hello.txt now
+  finds the file. This is a deliberate divergence in the lenient direction;
+  it is recorded as residual in 1592.
+- The reference refuses a path outside the root with its own sentence. The
+  fcc refusal for that case keeps the existing "must refer to client ... or a
+  depot" message, which is unchanged (see 1589).
+- A depot path that the view does not map is answered "no such file(s)" by the
+  reference. fcc keeps its refusal for a depot other than the default depot
+  that the view does not map (//other/..., see 1589). For the default depot,
+  valid_depot_pattern is unchanged, so fcc still answers with a reply that has
+  no record; this is recorded as residual in 1592.

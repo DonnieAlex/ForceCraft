@@ -4331,6 +4331,33 @@ owns 1561-1572; earlier ranges are unchanged and later lanes own 1573 onward.
 | [`1571-single-target-refusals.txt`](1571-single-target-refusals.txt) | GUI actions | One-target actions show a reason for a multi-selection. |
 | [`1572-checks-summary.txt`](1572-checks-summary.txt) | Checks | GUI suite 507 passed, check clean, screenshot smoke 44 passed, prose and patch checks clean. |
 
+## Workspace paths in fstat (issue #644, 2026-12-13)
+
+`fcc fstat` now accepts a depot path in a stream depot that the client view
+maps (for example `//proj/dev/src/hello.txt`), and a workspace path (relative
+to the current directory, or absolute under the client root) returns the same
+bytes as the depot form of the same file. The refusal stays for a path outside
+the client root and for a depot the view does not map. Two supporting changes
+are in the same lane: `.` and `..` components are resolved in the shared
+workspace mapper, and fstat no longer matches a depot path by file name alone,
+so a missing path cannot answer with another file of the same name. This lane
+owns 1583-1592. Records 1573-1582 belong to another lane; until both lanes are
+merged the in-tree index check reports the gap at 1573-1582.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1583-before-refusal.txt`](1583-before-refusal.txt) | #644 | Before the fix: `fstat //proj/dev/src/hello.txt` refused with the client-or-depot sentence; workspace forms of the same file answered. |
+| [`1584-root-cause.txt`](1584-root-cause.txt) | #644 | The refusal comes from the fstat gate in the server (valid_depot_pattern and the client-side-only mapper); the client forwards unchanged; files and where differ. |
+| [`1585-reference-comparison.txt`](1585-reference-comparison.txt) | #644 | Black-box reference client and server results for depot, workspace, dot-dot, other-depot and outside-root forms. |
+| [`1586-workspace-resolution.txt`](1586-workspace-resolution.txt) | #644 | How a workspace operand reaches the depot path through the shared mapper, and its shared effect on other commands. |
+| [`1587-missing-file-basename.txt`](1587-missing-file-basename.txt) | #644 | The removed basename fallback: a missing depot path no longer returns a same-named file. |
+| [`1588-focused-tests.txt`](1588-focused-tests.txt) | #644 | Four new server tests; forcecraft binary 489 passed; client 215 passed. |
+| [`1589-live-after-transcript.txt`](1589-live-after-transcript.txt) | #644 | Live check on loopback 19802: twelve workspace/depot byte comparisons identical; refusals kept; where and files unchanged. |
+| [`1590-parity-suites.txt`](1590-parity-suites.txt) | #644 | parity 42/42, parity-authz 70/70, parity-server 81/81; parity-client 68/69 with one sync-mode case that also fails on the base commit. |
+| [`1591-checks.txt`](1591-checks.txt) | #644 | Compile, test, prose, whitespace and index checks for this lane. |
+| [`1592-summary.txt`](1592-summary.txt) | #644 | Delivered behaviour, decisions, refusals kept and the residual list. |
+| [`1593-review-dot-guard.txt`](1593-review-dot-guard.txt) | #644 | Orchestrator review fix: refuse dot components in depot operands, plus the rerun parity results. |
+
 Residual: a folder with no loaded children is shown as one folder-history block
 rather than invented file sections. Revision-row tools remain single-file by
 design and refuse a multi-block selection explicitly. Live frames for the new

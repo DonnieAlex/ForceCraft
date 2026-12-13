@@ -1,0 +1,64 @@
+# after: fixed server on 127.0.0.1:19802, stream depot proj, client proj-dev (Stream //proj/dev)
+$ fcc -c proj-dev fstat -T depotFile,headRev,haveRev //proj/dev/src/hello.txt
+... depotFile //proj/dev/src/hello.txt
+... headRev 1
+... haveRev 1
+
+rc=0
+$ fcc -c proj-dev fstat -T depotFile,headRev,haveRev src/hello.txt
+... depotFile //proj/dev/src/hello.txt
+... headRev 1
+... haveRev 1
+
+rc=0
+$ fcc -c proj-dev fstat -T depotFile,headRev,haveRev ./src/hello.txt
+... depotFile //proj/dev/src/hello.txt
+... headRev 1
+... haveRev 1
+
+rc=0
+$ fcc -c proj-dev fstat -T depotFile,headRev,haveRev <LIVE>/ws/proj-dev/src/hello.txt
+... depotFile //proj/dev/src/hello.txt
+... headRev 1
+... haveRev 1
+
+rc=0
+
+# byte comparison, workspace form vs depot form, same options
+IDENTICAL  no options  form=src/hello.txt  rc=0  bytes=287
+IDENTICAL  no options  form=./src/hello.txt  rc=0  bytes=287
+IDENTICAL  no options  form=<LIVE>/ws/proj-dev/src/hello.txt  rc=0  bytes=287
+IDENTICAL  -T depotFile,headRev,haveRev  form=src/hello.txt  rc=0  bytes=68
+IDENTICAL  -T depotFile,headRev,haveRev  form=./src/hello.txt  rc=0  bytes=68
+IDENTICAL  -T depotFile,headRev,haveRev  form=<LIVE>/ws/proj-dev/src/hello.txt  rc=0  bytes=68
+IDENTICAL  -T fields with fileSize,digest  form=src/hello.txt  rc=0  bytes=114
+IDENTICAL  -T fields with fileSize,digest  form=./src/hello.txt  rc=0  bytes=114
+IDENTICAL  -T fields with fileSize,digest  form=<LIVE>/ws/proj-dev/src/hello.txt  rc=0  bytes=114
+IDENTICAL  -Oa -T with attributes  form=src/hello.txt  rc=0  bytes=73
+IDENTICAL  -Oa -T with attributes  form=./src/hello.txt  rc=0  bytes=73
+IDENTICAL  -Oa -T with attributes  form=<LIVE>/ws/proj-dev/src/hello.txt  rc=0  bytes=73
+
+# refusals that must stay
+$ fcc -c proj-dev fstat -T depotFile //other/src/hello.txt
+//other/src/hello.txt - must refer to client 'proj-dev' or a depot.
+rc=1
+$ fcc -c proj-dev fstat -T depotFile /tmp/outside-root/src/hello.txt
+/tmp/outside-root/src/hello.txt - must refer to client 'proj-dev' or a depot.
+rc=1
+$ fcc -c proj-dev fstat -T depotFile ../../hello.txt
+../../hello.txt - must refer to client 'proj-dev' or a depot.
+rc=1
+
+# no same-named file answers for another path (basename fallback removed)
+$ fcc -c proj-dev fstat -T depotFile //depot/src/hello.txt
+rc=0
+$ fcc -c proj-dev fstat -T depotFile //proj/dev/nothing/hello.txt
+rc=0
+
+# where and files still agree
+$ fcc -c proj-dev where //proj/dev/...
+//proj/dev/src/hello.txt //proj-dev/src/hello.txt <LIVE>/ws/proj-dev/src/hello.txt
+rc=0
+$ fcc -c proj-dev files //proj/dev/...
+//proj/dev/src/hello.txt#1 - add change 3 (text)
+rc=0

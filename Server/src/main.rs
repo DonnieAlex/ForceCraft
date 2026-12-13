@@ -2402,6 +2402,22 @@ fn map_pattern(src: &str, dst: &str, path: &str) -> Option<String> {
     None
 }
 
+/// `path` with empty, `.` and `..` components resolved without touching the
+/// file system. `None` when a `..` climbs above the root.
+fn lexical_absolute(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
 /// Number of path components a view pattern pins before its recursive tail.
 /// `//depot/...` is depth one, `//depot/secret/...` is depth two, and a `*`
 /// component counts because it still names one level.
@@ -2473,6 +2489,7 @@ impl ViewCtx {
         } else {
             format!("{}/{}", cwd, local)
         };
+        let abs = lexical_absolute(&abs)?;
         let prefix = format!("{}/", self.root);
         let rel = abs.strip_prefix(&prefix).or_else(|| {
             if abs == self.root {
@@ -2486,6 +2503,9 @@ impl ViewCtx {
 
     fn local_to_depot(&self, arg: &str, cwd: &str) -> Option<String> {
         if arg.starts_with("//") {
+            if arg.split('/').any(|part| part == "." || part == "..") {
+                return None;
+            }
             for r in &self.rules {
                 if let Some(d) = map_pattern(&r.client, &r.depot, arg) {
                     if self.in_view(&d) {
@@ -2493,7 +2513,9 @@ impl ViewCtx {
                     }
                 }
             }
-            return None;
+            // A depot path names itself when the view maps it, including a
+            // stream depot such as `//proj/dev/...`.
+            return self.in_view(arg).then(|| arg.to_string());
         }
         let client_path = self.client_path(arg, cwd)?;
         for r in &self.rules {
@@ -29584,7 +29606,7 @@ fn fstat_snapshot_selected(
     let mut selected: Vec<(String, FileRecord)> = st
         .files
         .iter()
-        .filter(|(depot, _)| depot_matches(pattern, depot) || basename_eq(pattern, depot))
+        .filter(|(depot, _)| depot_matches(pattern, depot))
         .filter(|(depot, _)| has_list_access(&st, user, depot))
         .map(|(depot, record)| (depot.clone(), record.without_content()))
         .collect();
@@ -29626,8 +29648,8 @@ fn send_fstat(
     let filter = fstat_field_filter(msg);
 
     // Exact paths and `...` prefixes keep the indexed lookup and the existing
-    // collection. Wildcards and bare basenames have no depot-path index: an
-    // ordered record cursor streams them, applying the same matcher and access
+    // collection. Wildcards have no depot-path index: an ordered record cursor
+    // streams them, applying the same matcher and access
     // filter per row, so no match-set vector or whole-map snapshot is built.
     let use_store = metadata_store_reads();
     let store_selected = if use_store {
@@ -29662,7 +29684,7 @@ fn send_fstat(
             root,
             std::slice::from_ref(&pattern),
             false,
-            |depot| depot_matches(&pattern, depot) || basename_eq(&pattern, depot),
+            |depot| depot_matches(&pattern, depot),
             |depot, rec| {
                 let visible = {
                     let st = state.read_ok();
@@ -29728,11 +29750,7 @@ fn send_fstat(
         .values()
         .filter(|o| o.client.is_empty() || o.client == client)
         .filter(|o| !existing.contains(&o.depot_file))
-        .filter(|o| {
-            depot_matches(&pattern, &o.depot_file)
-                || basename_eq(&pattern, &o.depot_file)
-                || basename_eq(&pattern, &o.local_file)
-        })
+        .filter(|o| depot_matches(&pattern, &o.depot_file))
         .cloned()
         .collect();
     extras.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
@@ -46731,6 +46749,215 @@ mod metadata_read_tests {
         }
         VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
         let _ = std::fs::remove_dir_all(&missing);
+    }
+
+    fn run_fstat_from(
+        state: &Arc<RwLock<State>>,
+        root: &str,
+        cwd: &str,
+        pattern: &str,
+        args: &[&str],
+    ) -> Vec<u8> {
+        refresh_view_ctx(state, "ws", cwd);
+        let msg = fstat_message(args);
+        let mut out = Vec::new();
+        send_fstat(&mut out, state, root, "ws", cwd, "alice", pattern, &msg, false).unwrap();
+        out
+    }
+
+    fn stream_view_state() -> State {
+        let mut state = default_state();
+        state.files.insert(
+            "//proj/dev/src/hello.txt".to_string(),
+            record(1, 3, "add", 1_700_000_003),
+        );
+        state.clients.insert(
+            "ws".to_string(),
+            "Client:\tws\nOwner:\talice\nRoot:\t/ws\nView:\t//proj/dev/... //ws/...\n".to_string(),
+        );
+        state.attributes.insert(
+            "//proj/dev/src/hello.txt".to_string(),
+            HashMap::from([("note".to_string(), "kept".to_string())]),
+        );
+        state.opened.insert(
+            "/ws/src/hello.txt".to_string(),
+            OpenedFile {
+                depot_file: "//proj/dev/src/hello.txt".to_string(),
+                action: "edit".to_string(),
+                local_file: "/ws/src/hello.txt".to_string(),
+                change: 0,
+                locked: false,
+                client: "ws".to_string(),
+                file_type: String::new(),
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn fstat_accepts_a_depot_path_in_a_stream_depot_the_view_maps() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        std::env::remove_var("FORCECRAFT_METADATA_STORE");
+        let root = scratch("fstat-stream-depot-path");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(stream_view_state()));
+
+        let text = String::from_utf8_lossy(&run_fstat(
+            &state,
+            &root_s,
+            "//proj/dev/src/hello.txt",
+            &["-T", "depotFile,headRev"],
+        ))
+        .into_owned();
+        assert!(text.contains("//proj/dev/src/hello.txt"), "{text}");
+        assert!(text.contains("headRev"), "{text}");
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fstat_workspace_paths_reply_byte_for_byte_like_the_depot_path() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        std::env::remove_var("FORCECRAFT_METADATA_STORE");
+        let root = scratch("fstat-workspace-parity");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(stream_view_state()));
+
+        let depot = "//proj/dev/src/hello.txt";
+        let forms = [
+            "src/hello.txt",
+            "./src/hello.txt",
+            "/ws/src/hello.txt",
+            "/ws/src/../src/hello.txt",
+        ];
+        let option_sets: [&[&str]; 4] = [
+            &[],
+            &["-T", "depotFile,headRev,haveRev"],
+            &["-T", "depotFile,headRev,fileSize,digest"],
+            &[
+                "-Oa",
+                "-T",
+                "depotFile,headAction,action,change,attr-note,openattr-note",
+            ],
+        ];
+        for args in option_sets {
+            let expected = run_fstat(&state, &root_s, depot, args);
+            assert!(!expected.is_empty(), "the depot form replied nothing for {args:?}");
+            for form in forms {
+                assert_eq!(
+                    run_fstat(&state, &root_s, form, args),
+                    expected,
+                    "{form} with {args:?} differs from the depot form"
+                );
+            }
+        }
+        let from_subdir = run_fstat_from(
+            &state,
+            &root_s,
+            "/ws/src",
+            "hello.txt",
+            &["-T", "depotFile,headRev,haveRev"],
+        );
+        let depot_reply = run_fstat(
+            &state,
+            &root_s,
+            depot,
+            &["-T", "depotFile,headRev,haveRev"],
+        );
+        assert_eq!(from_subdir, depot_reply, "a bare name from a subdirectory");
+
+        // A missing file never answers with another file of the same name.
+        let missing = run_fstat(&state, &root_s, "//proj/dev/nothing/hello.txt", &[]);
+        assert!(
+            !String::from_utf8_lossy(&missing).contains("depotFile"),
+            "a missing depot path replied with a record: {missing:?}"
+        );
+        assert_eq!(
+            run_fstat(&state, &root_s, "nothing/hello.txt", &[]),
+            missing,
+            "a missing workspace path differs from the depot form"
+        );
+        assert_eq!(
+            run_fstat(&state, &root_s, "hello.txt", &[]),
+            run_fstat(&state, &root_s, "//proj/dev/hello.txt", &[]),
+            "a bare name at the workspace root differs from its depot form"
+        );
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fstat_keeps_refusing_paths_outside_the_view_or_the_client_root() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        std::env::remove_var("FORCECRAFT_METADATA_STORE");
+        let root = scratch("fstat-refusals");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(stream_view_state()));
+
+        // The refusal is the "must refer to client" message code with the
+        // path and client arguments; the client renders the sentence.
+        let refusal_code = "838998116";
+        for pattern in [
+            "//other/src/hello.txt",
+            "//proj/dev/../../hello.txt",
+            "/elsewhere/src/hello.txt",
+            "../../hello.txt",
+            "/ws/../elsewhere/hello.txt",
+        ] {
+            let text =
+                String::from_utf8_lossy(&run_fstat(&state, &root_s, pattern, &[])).into_owned();
+            assert!(text.contains(refusal_code), "{pattern}: {text}");
+            assert!(text.contains(pattern), "{pattern}: {text}");
+            assert!(!text.contains("depotFile"), "{pattern} replied with a record: {text}");
+        }
+
+        let mut depot_view = stream_view_state();
+        depot_view.clients.insert(
+            "ws".to_string(),
+            "Client:\tws\nOwner:\talice\nRoot:\t/ws\nView:\t//depot/... //ws/...\n".to_string(),
+        );
+        let depot_view = Arc::new(RwLock::new(depot_view));
+        let text = String::from_utf8_lossy(&run_fstat(
+            &depot_view,
+            &root_s,
+            "//proj/dev/src/hello.txt",
+            &[],
+        ))
+        .into_owned();
+        assert!(
+            text.contains(refusal_code) && !text.contains("depotFile"),
+            "an unmapped stream depot must stay refused: {text}"
+        );
+
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lexical_absolute_resolves_dot_components_and_refuses_escapes() {
+        assert_eq!(
+            lexical_absolute("/ws/./src//a/../b.txt").as_deref(),
+            Some("/ws/src/b.txt")
+        );
+        assert_eq!(lexical_absolute("/ws/../../x"), None);
+        assert_eq!(lexical_absolute("/ws/src/../..").as_deref(), Some("/"));
     }
 
     #[test]
