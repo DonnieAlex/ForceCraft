@@ -4461,3 +4461,4 @@ order are unchanged. Records 1603-1604 belong to #652.
 | [`1605-654-sync-attribution.txt`](1605-654-sync-attribution.txt) | #654 | Phase split on the 19,850-file root: copy 32-34 ms, per-file loop 16 ms, sort 4 ms. |
 | [`1606-654-sync-before-after.txt`](1606-654-sync-before-after.txt) | #654 | No-op sync p50 79 to 39 ms; preview 75 to 39 ms; seed pattern unchanged; preview output identical. |
 | [`1607-654-checks.txt`](1607-654-checks.txt) | #654 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+| [`1608-654-review-test.txt`](1608-654-review-test.txt) | #654 | Orchestrator review fix: one focused test for the at-head skip rule (pinned, stale, lazy and label cases). |

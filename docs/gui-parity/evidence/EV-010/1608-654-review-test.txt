@@ -1,0 +1,16 @@
+Orchestrator review fix (issue #654, PR #659)
+
+The at-head skip rule had no focused test; parity alone does not exercise a
+pinned revision, a stale have row or a lazy head. One test was added in
+metadata_read_tests:
+
+  sync_skip_rule_holds_for_head_have_pinned_stale_and_lazy_depots
+
+It asserts that the copy is skipped for a depot at head under the head or have
+selector, and that the full path is kept for a pinned revision, a stale have
+revision, a missing have row and a non-lazy record without the head revision.
+A lazy head that is already synced stays skipped, and a label pattern does not
+force a copy by itself.
+
+  cargo test -p forcecraft --bin forcecraft sync_skip_rule -- --test-threads=4
+  1 passed, 0 failed
