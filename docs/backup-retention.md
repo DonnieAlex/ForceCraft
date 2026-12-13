@@ -105,20 +105,47 @@ The server does not automatically delete checkpoints. Each
 `checkpoint.N.blobs` (the named manifest) and refreshes `blobs.manifest`. The
 number only grows; retention is an operator decision.
 
+### 4.1 Chunked bodies and manifests
+
+Bodies of 1 MiB or more are written as content-defined chunks plus a small
+manifest, so an edit stores only the chunks it changed. Chunks are ordinary
+content-addressed files under `<root>/blobs/aa/bb/<sha256>` and are shared by
+every body that contains the same bytes. A manifest is stored in the same tree
+under an id of the form `c1.<sha256-of-the-manifest-file>`. The `c1.` marker
+cannot collide with a plain 64-character body id, and the manifest names the
+ordered chunk ids and the whole-body byte length, MD5 and SHA-256. A whole-body
+blob written by an older server has no marker and continues to read normally;
+nothing rewrites existing history.
+
+`blobs.manifest` lists every object a restore needs: whole legacy bodies, each
+chunk, and each manifest. A chunk is listed under its own digest and a manifest
+under its `c1.` id. `verify-backup.sh` checks that every chunk named by a
+manifest is present with the recorded length, that the chunk lengths add up to
+the manifest's body size, and that the manifest's body size and MD5 agree with
+the database row. Restoring the bundle into a root and serving it reproduces the
+original bytes.
+
 `fcc admin gcblobs` removes files under `<root>/blobs` that no live reference
 reaches. It considers, together:
 
 - the current `metadata.db` (files, revisions, shelved bodies and undo blobs);
 - `state.json.prev` and any `journal` or `checkpoint.*` snapshot still in the
   live root;
+- every chunk named by a manifest that any of those references reach;
 - a one-hour grace period measured from each blob file's modification time.
 
 The same check also runs automatically once an hour in the server process. It
 uses the same one-hour grace and the same protected set, so a body whose
-metadata save has not landed is never touched. `FORCECRAFT_BLOB_GC_SECS`
-changes the interval; `0` disables the automatic sweep and leaves only the
-manual command. A failed submit can publish a spooled body before the failure
-is known; if no live reference names it, the sweep removes it after the grace.
+metadata save has not landed is never touched, and a live manifest never loses a
+chunk it still names. `FORCECRAFT_BLOB_GC_SECS` changes the interval; `0`
+disables the automatic sweep and leaves only the manual command. A failed submit
+can publish chunks or a manifest before the failure is known; if no live
+reference names them, the sweep removes them after the grace.
+
+The default chunk store is on for new writes. `FORCECRAFT_CHUNK_STORE=0` keeps
+whole-body blobs for new writes without affecting existing bodies; see
+[`observability.md`](observability.md).
+
 
 The grace period protects a just-written upload whose metadata save has not
 landed yet. A blob that is already older than an hour becomes eligible on the

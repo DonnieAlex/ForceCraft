@@ -1,0 +1,43 @@
+Branch measurement: only changed chunks per edit (issue #651)
+Recorded 2026-12-13 on branch issue/651-chunked-store at the PR head.
+
+Same workload, files, edit offsets and pinning as the base measurement in
+record 1623; the only difference is the server binary.
+
+text.txt (1,739,461,754 bytes)
+-----------------------------------------------------------------------------
+edit  submit   store total  files  added bytes      added share
+0     8.01 s         11,441,442  4       11,441,442     0.658%
+1     7.99 s         15,668,682  6        4,227,240     0.243%
+2     8.02 s         19,895,922  8        4,227,240     0.243%
+3     7.95 s         22,948,756 10        3,052,834     0.176%
+4     8.14 s         42,782,902 16       19,834,146     1.140%
+5     8.03 s         47,010,142 18        4,227,240     0.243%
+
+binary.bin (2,093,796,556 bytes)
+-----------------------------------------------------------------------------
+edit  submit   store total  files  added bytes      added share
+0     9.91 s         56,277,260 22       56,277,260     2.688%
+1     9.83 s         60,511,214 24        4,233,954     0.202%
+2    10.11 s         64,745,168 26        4,233,954     0.202%
+3    11.04 s         65,623,678 28          878,510     0.042%
+4    14.36 s         83,283,500 34       17,659,822     0.843%
+5    10.37 s         87,517,454 36        4,233,954     0.202%
+
+Reading the numbers
+-------------------
+- A 4 KiB overwrite lands inside one content-defined chunk, so it adds one
+  chunk (about 4.2 MB, 0.04-0.24% of the body). The tail overwrite on the
+  binary body produced a chunk already present, so it added 878,510 bytes.
+- A 4 KiB insertion shifts the following bytes and adds about five chunks
+  (0.84-1.14%). Later chunks resynchronize on the same content.
+- The initial submit stores fewer bytes than the body because both reused
+  files contain long repeated regions; identical chunks inside one body share
+  one file. That repetition is a property of these files, not of the store
+  format. The per-edit deltas are the comparable figure.
+- The whole 12-revision workload is 87,517,454 bytes in 36 files; the base run
+  wrote 22,999,558,052 bytes in 12 files.
+- Submit wall time rises because the server now hashes and writes chunks
+  instead of renaming one spool file: text ~5.5 s to ~8.0 s, binary ~6.7 s to
+  ~10 s. The added time is bounded by the body size and does not grow with
+  history.

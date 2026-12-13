@@ -285,14 +285,15 @@ verify_checkpoint() {
     while IFS= read -r line || [[ -n $line ]]; do
         [[ -n ${line//[[:space:]]/} ]] || continue
         read -r id size digest extra <<<"$line"
-        [[ ${id:-} =~ ^[0-9a-f]{64}$ ]] || return 1
+        [[ ${id:-} =~ ^(c1\.)?([0-9a-f]{64})$ ]] || return 1
+        local hex=${BASH_REMATCH[2]}
         [[ ${size:-} =~ ^[0-9]+$ ]] || return 1
         [[ -z ${extra:-} ]] || return 1
         if [[ -n ${digest:-} ]]; then
             [[ $digest =~ ^[0-9A-Fa-f]{32}$ || $digest =~ ^[0-9A-Fa-f]{64}$ ]] || return 1
         fi
         if [[ -d $DIR/blobs ]]; then
-            blob=$DIR/blobs/${id:0:2}/${id:2:2}/$id
+            blob=$DIR/blobs/${hex:0:2}/${hex:2:2}/$id
             [[ -f $blob && ! -L $blob ]] || return 1
             actual=$(stat -c %s -- "$blob" 2>/dev/null) || return 1
             [[ $actual == "$size" ]] || return 1

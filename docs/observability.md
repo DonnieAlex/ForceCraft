@@ -28,6 +28,7 @@ forcecraft: metadata stats load_rows=... load_revisions=... load_ms=...
 | `FORCECRAFT_METADATA_SHADOW_STORE_SAMPLE` | 1000 | Rows sampled by the store shadow check. |
 | `FORCECRAFT_METADATA_STATS_SECS` | 0 (off) | Periodic metadata summary interval. |
 | `FORCECRAFT_BLOB_GC_SECS` | 3600 | Automatic unreferenced-blob sweep interval; `0` disables the sweep. The sweep keeps the one-hour grace. |
+| `FORCECRAFT_CHUNK_STORE` | on | New bodies at or above 1 MiB are stored as content-defined chunks plus a manifest; `0`/`off` keeps whole-body blobs for new writes. Existing whole blobs remain readable. |
 
 `load_rows`/`load_revisions` describe the last load, not a running total.
 `listings` and `listing_rows` are cumulative. `shadow_mismatches` is the count

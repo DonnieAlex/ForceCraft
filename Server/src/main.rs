@@ -221,6 +221,27 @@ impl<T> MutexExt<T> for Mutex<T> {
 /// text-oriented commands; larger bodies stream straight from the blob store.
 /// No body is hydrated at startup.
 const INLINE_CONTENT_LIMIT: u64 = 64 * 1024;
+
+/// Bodies at or above this size are published as content-defined chunks plus a
+/// small manifest instead of one whole-body blob. The threshold is deliberately
+/// below the chunk target so that a body only slightly larger than one chunk
+/// still gains from sharing an edited region with its predecessor.
+const CHUNK_THRESHOLD: u64 = 1024 * 1024;
+/// Smallest chunk the boundary rule will emit, so a pathological body cannot
+/// flood the store with tiny files.
+const CHUNK_MIN: usize = 256 * 1024;
+/// Largest chunk the boundary rule will emit, bounding memory during a write.
+const CHUNK_MAX: usize = 4 * 1024 * 1024;
+/// Boundary mask: a chunk ends after `CHUNK_MIN` bytes when the low 20 bits of
+/// the rolling hash are zero, giving a mean chunk near 1 MiB.
+const CHUNK_MASK: u64 = (1 << 20) - 1;
+/// Marker that distinguishes a chunked-body manifest from a plain SHA-256 blob
+/// id. A plain id is exactly 64 hex characters; this prefix plus a dot is one
+/// character longer and contains a non-hex character, so the two can never
+/// collide. Manifests are content-addressed as `c1.<sha256-of-manifest>`.
+const MANIFEST_PREFIX: &str = "c1.";
+const MANIFEST_HEADER: &str = "forcecraft-chunked-body 1";
+
 /// Default ceiling for commands that must materialize a whole text body
 /// (diff, annotate, grep, text print). Binary reads stream instead. Override
 /// with `FORCECRAFT_MAX_TEXT_MATERIALIZE_BYTES`; 0 removes the ceiling.
@@ -3497,12 +3518,7 @@ impl ContentSnapshot {
     }
 
     fn from_memory(root: &str, mut content: Vec<u8>) -> std::io::Result<Self> {
-        let digest = md5_hex(&content);
-        let size = content.len() as u64;
-        let mut id = String::new();
-        if !content.is_empty() {
-            id = write_blob(root, &content)?;
-        }
+        let (id, size, digest) = store_body(root, &content)?;
         if size > INLINE_CONTENT_LIMIT {
             content = Vec::new();
         }
@@ -3968,6 +3984,30 @@ impl Spool {
         }
         let digest = self.digest_hex();
         let id = self.sha_id();
+        // Large bodies are published as content-defined chunks plus a manifest
+        // so a later edit rewrites only the chunks it touched.
+        if size >= CHUNK_THRESHOLD && chunk_store_enabled() {
+            match chunk_body_file(root, &self.path, &digest, &id) {
+                Ok(manifest_id) => {
+                    if let Err(error) = std::fs::remove_file(&self.path) {
+                        self.remove_info();
+                        return Err(error);
+                    }
+                    self.remove_info();
+                    self.committed = true;
+                    return Ok(ContentSnapshot::from_parts(
+                        Vec::new(),
+                        manifest_id,
+                        size,
+                        digest,
+                    ));
+                }
+                Err(error) => {
+                    self.remove_info();
+                    return Err(error);
+                }
+            }
+        }
         let Some(target) = blob_path(root, &id) else {
             self.remove_info();
             return Err(std::io::Error::new(
@@ -5223,6 +5263,9 @@ General:
 An explicit option overrides the matching environment variable, and the
 environment overrides the built-in default. Starting with no options uses the
 FORCECRAFT_* and P4* environment described in the server documentation.
+New bodies of 1 MiB or more are stored as content-defined chunks; set
+FORCECRAFT_CHUNK_STORE=0 to keep whole-body blobs for new writes. Bodies
+written by older versions stay readable either way.
 
 The startup flags of the shipped compatibility surface that this server does
 not model are refused with a named reason rather than accepted and ignored:
@@ -6947,15 +6990,14 @@ fn fill_blob_metadata(root: &str, id: &str, size: &mut u64, digest: &mut String)
     if *size > 0 && !digest.is_empty() {
         return;
     }
-    let Some(path) = blob_path(root, id) else { return };
-    let Ok(metadata) = std::fs::metadata(&path) else { return };
+    let Some((stored_size, stored_digest)) = body_meta(root, id) else {
+        return;
+    };
     if *size == 0 {
-        *size = metadata.len();
+        *size = stored_size;
     }
     if digest.is_empty() {
-        if let Ok(value) = md5_file_hex(&path) {
-            *digest = value;
-        }
+        *digest = stored_digest;
     }
 }
 
@@ -7005,15 +7047,31 @@ fn prune_stale_uploads(root: &str, max_age: Duration) {
     }
 }
 
+/// True when `id` names a chunked-body manifest rather than a whole blob or a
+/// chunk. The `c1.` marker cannot collide with a plain 64-hex SHA-256 id.
+fn is_manifest_id(id: &str) -> bool {
+    match id.strip_prefix(MANIFEST_PREFIX) {
+        Some(hex) => hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        None => false,
+    }
+}
+
+/// Hex digest part of an object id: the id itself for a whole blob or chunk,
+/// the SHA-256 part for a manifest.
+fn object_hex(id: &str) -> &str {
+    id.strip_prefix(MANIFEST_PREFIX).unwrap_or(id)
+}
+
 fn blob_path(root: &str, id: &str) -> Option<std::path::PathBuf> {
-    if id.len() != 64 || !id.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if !is_manifest_id(id) && (id.len() != 64 || !id.chars().all(|ch| ch.is_ascii_hexdigit())) {
         return None;
     }
+    let hex = object_hex(id);
     Some(
         std::path::Path::new(root)
             .join("blobs")
-            .join(&id[0..2])
-            .join(&id[2..4])
+            .join(&hex[0..2])
+            .join(&hex[2..4])
             .join(id),
     )
 }
@@ -7027,17 +7085,18 @@ fn sync_blob_dir(path: &std::path::Path) {
     }
 }
 
-/// Store bytes in the content-addressed blob store; returns the SHA-256 id.
-fn write_blob(root: &str, data: &[u8]) -> std::io::Result<String> {
-    let id = sha256_hex(data);
-    let Some(path) = blob_path(root, &id) else {
+/// Store bytes under an explicit object id in the content-addressed store.
+/// Ids are either a plain 64-hex SHA-256 (whole body or chunk) or a manifest
+/// id (`c1.<hex>`); both map to `<root>/blobs/<hh>/<hh>/<id>`.
+fn write_object(root: &str, id: &str, data: &[u8]) -> std::io::Result<()> {
+    let Some(path) = blob_path(root, id) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "invalid blob id",
         ));
     };
     if path.is_file() {
-        return Ok(id);
+        return Ok(());
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -7056,7 +7115,400 @@ fn write_blob(root: &str, data: &[u8]) -> std::io::Result<String> {
     drop(file);
     std::fs::rename(&tmp, &path)?;
     sync_blob_dir(&path);
+    Ok(())
+}
+
+/// Store bytes in the content-addressed blob store; returns the SHA-256 id.
+fn write_blob(root: &str, data: &[u8]) -> std::io::Result<String> {
+    let id = sha256_hex(data);
+    write_object(root, &id, data)?;
     Ok(id)
+}
+
+/// Ordered description of one chunked body: the exact byte length, the whole
+/// body MD5 (the p4-visible digest) and SHA-256, and one entry per chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BodyManifest {
+    size: u64,
+    md5: String,
+    sha256: String,
+    chunks: Vec<(String, u64)>,
+}
+
+impl BodyManifest {
+    fn to_text(&self) -> String {
+        let mut text = String::new();
+        text.push_str(MANIFEST_HEADER);
+        text.push('\n');
+        text.push_str(&format!("size {}\n", self.size));
+        text.push_str(&format!("md5 {}\n", self.md5));
+        text.push_str(&format!("sha256 {}\n", self.sha256));
+        for (id, len) in &self.chunks {
+            text.push_str(&format!("chunk {id} {len}\n"));
+        }
+        text
+    }
+
+    fn parse(text: &str) -> std::io::Result<Self> {
+        let invalid = |detail: &str| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("chunked body manifest is invalid: {detail}"),
+            )
+        };
+        let mut lines = text.lines();
+        if lines.next() != Some(MANIFEST_HEADER) {
+            return Err(invalid("unknown header"));
+        }
+        let mut size: Option<u64> = None;
+        let mut md5 = String::new();
+        let mut sha256 = String::new();
+        let mut chunks: Vec<(String, u64)> = Vec::new();
+        let mut total = 0u64;
+        for line in lines {
+            let mut parts = line.split_whitespace();
+            match parts.next() {
+                Some("size") => {
+                    size = Some(parts.next().and_then(|v| v.parse().ok()).ok_or_else(|| invalid("size"))?);
+                }
+                Some("md5") => {
+                    md5 = parts.next().unwrap_or_default().to_string();
+                    if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(invalid("md5"));
+                    }
+                }
+                Some("sha256") => {
+                    sha256 = parts.next().unwrap_or_default().to_string();
+                    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(invalid("sha256"));
+                    }
+                }
+                Some("chunk") => {
+                    let id = parts.next().unwrap_or_default();
+                    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(invalid("chunk id"));
+                    }
+                    let len: u64 = parts.next().and_then(|v| v.parse().ok()).ok_or_else(|| invalid("chunk length"))?;
+                    if len == 0 {
+                        return Err(invalid("empty chunk"));
+                    }
+                    total = total.checked_add(len).ok_or_else(|| invalid("chunk total"))?;
+                    chunks.push((id.to_ascii_lowercase(), len));
+                }
+                Some("") | None => {}
+                Some(_) => return Err(invalid("unknown field")),
+            }
+        }
+        let size = size.ok_or_else(|| invalid("missing size"))?;
+        if size == 0 || chunks.is_empty() {
+            return Err(invalid("no chunks"));
+        }
+        if total != size {
+            return Err(invalid("chunk lengths do not add up to the body size"));
+        }
+        Ok(Self { size, md5, sha256, chunks })
+    }
+}
+
+/// Deterministic gear table for the content-defined boundary rule.
+fn gear_table() -> &'static [u64; 256] {
+    static TABLE: OnceLock<[u64; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut state = 0x243F_6A88_85A3_08D3u64;
+        let mut table = [0u64; 256];
+        for slot in table.iter_mut() {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            *slot = z ^ (z >> 31);
+        }
+        table
+    })
+}
+
+/// Rolling-hash boundary detector. Boundaries depend only on the bytes around
+/// them, so an insertion or deletion shifts at most the chunks it touches and
+/// the following chunks resynchronize.
+struct BodyChunker {
+    hash: u64,
+    len: usize,
+}
+
+impl BodyChunker {
+    fn new() -> Self {
+        Self { hash: 0, len: 0 }
+    }
+
+    /// Feed one byte; returns true when the current chunk must end here.
+    fn push(&mut self, byte: u8) -> bool {
+        self.hash = (self.hash << 1).wrapping_add(gear_table()[byte as usize]);
+        self.len += 1;
+        (self.len >= CHUNK_MIN && (self.hash & CHUNK_MASK) == 0) || self.len >= CHUNK_MAX
+    }
+
+    fn start_next(&mut self) {
+        self.len = 0;
+    }
+}
+
+/// Persist a manifest under its content-addressed `c1.` id.
+fn store_manifest(root: &str, manifest: &BodyManifest) -> std::io::Result<String> {
+    let text = manifest.to_text();
+    let id = format!("{MANIFEST_PREFIX}{}", sha256_hex(text.as_bytes()));
+    write_object(root, &id, text.as_bytes())?;
+    Ok(id)
+}
+
+/// Read and validate a manifest. The manifest id must name its own bytes; a
+/// missing, truncated or edited manifest fails closed.
+fn read_manifest(root: &str, id: &str) -> std::io::Result<BodyManifest> {
+    let Some(path) = blob_path(root, id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid manifest id",
+        ));
+    };
+    let bytes = std::fs::read(&path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("chunked body manifest {id} is unavailable: {error}"),
+        )
+    })?;
+    if format!("{MANIFEST_PREFIX}{}", sha256_hex(&bytes)) != id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("chunked body manifest {id} does not match its content address"),
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("chunked body manifest {id} is not valid UTF-8"),
+        )
+    })?;
+    BodyManifest::parse(&text)
+}
+
+/// Chunk an in-memory body and store each distinct chunk plus the manifest.
+fn chunk_body_bytes(root: &str, data: &[u8]) -> std::io::Result<(String, u64, String)> {
+    let mut chunker = BodyChunker::new();
+    let mut chunks: Vec<(String, u64)> = Vec::new();
+    let mut start = 0usize;
+    for (index, byte) in data.iter().enumerate() {
+        if chunker.push(*byte) {
+            let part = &data[start..=index];
+            let id = write_blob(root, part)?;
+            chunks.push((id, part.len() as u64));
+            start = index + 1;
+            chunker.start_next();
+        }
+    }
+    if start < data.len() {
+        let part = &data[start..];
+        let id = write_blob(root, part)?;
+        chunks.push((id, part.len() as u64));
+    }
+    let manifest = BodyManifest {
+        size: data.len() as u64,
+        md5: md5_hex(data),
+        sha256: sha256_hex(data),
+        chunks,
+    };
+    let id = store_manifest(root, &manifest)?;
+    Ok((id, manifest.size, manifest.md5))
+}
+
+/// Chunk a spooled body file without loading it whole. The caller already
+/// streamed the whole-body MD5 and SHA-256 while receiving the upload.
+fn chunk_body_file(
+    root: &str,
+    path: &std::path::Path,
+    md5: &str,
+    sha256: &str,
+) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0u8; TRANSFER_CHUNK];
+    let mut chunk: Vec<u8> = Vec::with_capacity(CHUNK_MAX);
+    let mut chunker = BodyChunker::new();
+    let mut chunks: Vec<(String, u64)> = Vec::new();
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        for byte in &buffer[..read] {
+            chunk.push(*byte);
+            if chunker.push(*byte) {
+                let id = write_blob(root, &chunk)?;
+                chunks.push((id, chunk.len() as u64));
+                chunk.clear();
+                chunker.start_next();
+            }
+        }
+    }
+    if !chunk.is_empty() {
+        let id = write_blob(root, &chunk)?;
+        chunks.push((id, chunk.len() as u64));
+    }
+    let manifest = BodyManifest {
+        size,
+        md5: md5.to_string(),
+        sha256: sha256.to_string(),
+        chunks,
+    };
+    store_manifest(root, &manifest)
+}
+
+/// Whether new bodies at or above [`CHUNK_THRESHOLD`] are chunked. On by
+/// default; `FORCECRAFT_CHUNK_STORE=0` (or `false`/`off`/`no`) keeps whole-body
+/// blobs for new writes. Existing whole blobs stay readable either way.
+fn chunk_store_enabled() -> bool {
+    match std::env::var("FORCECRAFT_CHUNK_STORE") {
+        Ok(value) => parse_chunk_store_flag(Some(&value)),
+        Err(_) => parse_chunk_store_flag(None),
+    }
+}
+
+fn parse_chunk_store_flag(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(text) => !matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
+/// Store one body, chunking it at or above the threshold. Returns the object
+/// id, exact byte length and p4-visible MD5 of the whole uncompressed body.
+fn store_body(root: &str, data: &[u8]) -> std::io::Result<(String, u64, String)> {
+    if data.is_empty() {
+        return Ok((String::new(), 0, md5_hex(b"")));
+    }
+    if chunk_store_enabled() && data.len() as u64 >= CHUNK_THRESHOLD {
+        return chunk_body_bytes(root, data);
+    }
+    Ok((write_blob(root, data)?, data.len() as u64, md5_hex(data)))
+}
+
+/// Exact byte length and p4-visible MD5 of a stored body, whole or chunked.
+/// Manifests carry both values; a manifest without an MD5 line is streamed.
+fn body_meta(root: &str, id: &str) -> Option<(u64, String)> {
+    if is_manifest_id(id) {
+        let manifest = read_manifest(root, id).ok()?;
+        if !manifest.md5.is_empty() {
+            return Some((manifest.size, manifest.md5));
+        }
+        let mut reader = BodyReader::open(root, id).ok()?;
+        let mut context = md5::Context::new();
+        let mut buffer = vec![0u8; TRANSFER_CHUNK];
+        loop {
+            let read = reader.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            context.consume(&buffer[..read]);
+        }
+        return Some((manifest.size, format!("{:X}", context.compute())));
+    }
+    let path = blob_path(root, id)?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    let digest = md5_file_hex(&path).ok()?;
+    Some((metadata.len(), digest))
+}
+
+/// Files that make up one body in order. A whole blob is one file; a manifest
+/// expands to its ordered chunks.
+fn body_segments(root: &str, id: &str) -> std::io::Result<Vec<(std::path::PathBuf, u64)>> {
+    if is_manifest_id(id) {
+        let manifest = read_manifest(root, id)?;
+        let mut segments = Vec::with_capacity(manifest.chunks.len());
+        for (chunk, len) in manifest.chunks {
+            let path = blob_path(root, &chunk).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("chunked body {id} names an invalid chunk id {chunk}"),
+                )
+            })?;
+            segments.push((path, len));
+        }
+        return Ok(segments);
+    }
+    let path = blob_path(root, id).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid blob id")
+    })?;
+    let len = std::fs::metadata(&path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    Ok(vec![(path, len)])
+}
+
+/// `Read` over a whole body, transparently walking manifest chunks. Used by
+/// every streaming read path so print, sync, diff and archive copies emit the
+/// same bytes as a whole blob.
+struct BodyReader {
+    segments: Vec<(std::path::PathBuf, u64)>,
+    index: usize,
+    offset: u64,
+    current: Option<File>,
+}
+
+impl BodyReader {
+    fn open(root: &str, id: &str) -> std::io::Result<Self> {
+        Self::open_at(root, id, 0)
+    }
+
+    fn open_at(root: &str, id: &str, offset: u64) -> std::io::Result<Self> {
+        let segments = body_segments(root, id)?;
+        let mut index = 0usize;
+        let mut remaining = offset;
+        while index < segments.len() && remaining >= segments[index].1 && segments[index].1 > 0 {
+            remaining -= segments[index].1;
+            index += 1;
+        }
+        Ok(Self {
+            segments,
+            index,
+            offset: remaining,
+            current: None,
+        })
+    }
+}
+
+impl Read for BodyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.current.is_none() {
+                if self.index >= self.segments.len() {
+                    return Ok(0);
+                }
+                let (path, _) = &self.segments[self.index];
+                let mut file = File::open(path).map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!("body segment {} is unavailable: {error}", path.display()),
+                    )
+                })?;
+                if self.offset > 0 {
+                    file.seek(SeekFrom::Start(self.offset))?;
+                    self.offset = 0;
+                }
+                self.current = Some(file);
+            }
+            let read = match self.current.as_mut() {
+                Some(file) => file.read(buf)?,
+                None => 0,
+            };
+            if read > 0 {
+                return Ok(read);
+            }
+            self.current = None;
+            self.index += 1;
+        }
+    }
 }
 
 struct CachedBody {
@@ -7198,7 +7650,47 @@ fn read_blob(root: &str, id: &str) -> std::io::Result<Vec<u8>> {
             return Ok((*data).clone());
         }
     }
-    let data = std::fs::read(path)?;
+    let data = if is_manifest_id(id) {
+        let manifest = read_manifest(root, id)?;
+        let mut body = Vec::with_capacity(manifest.size.min(usize::MAX as u64) as usize);
+        for (chunk, len) in &manifest.chunks {
+            let Some(chunk_path) = blob_path(root, chunk) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("chunked body {id} names an invalid chunk id {chunk}"),
+                ));
+            };
+            let bytes = std::fs::read(&chunk_path).map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("chunked body {id} is missing chunk {chunk}: {error}"),
+                )
+            })?;
+            if bytes.len() as u64 != *len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "chunked body {id} has a corrupt chunk {chunk}: {} bytes, expected {len}",
+                        bytes.len()
+                    ),
+                ));
+            }
+            body.extend_from_slice(&bytes);
+        }
+        if body.len() as u64 != manifest.size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "chunked body {id} reassembled to {} bytes, expected {}",
+                    body.len(),
+                    manifest.size
+                ),
+            ));
+        }
+        body
+    } else {
+        std::fs::read(path)?
+    };
     let mut cache = content_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -7217,15 +7709,19 @@ fn store_content_blob(
     content_digest: &mut String,
 ) -> std::io::Result<()> {
     if !content.is_empty() {
-        if content_id.is_empty()
+        let missing = content_id.is_empty()
             || !blob_path(root, content_id)
                 .map(|path| path.is_file())
-                .unwrap_or(false)
-        {
-            *content_id = write_blob(root, content)?;
+                .unwrap_or(false);
+        if missing {
+            let (id, size, digest) = store_body(root, content)?;
+            *content_id = id;
+            *content_size = size;
+            *content_digest = digest;
+        } else {
+            *content_size = content.len() as u64;
+            *content_digest = md5_hex(content);
         }
-        *content_size = content.len() as u64;
-        *content_digest = md5_hex(content);
         return Ok(());
     }
     if !content_id.is_empty() {
@@ -7468,18 +7964,15 @@ fn hydrate_entry(
     label: &str,
 ) {
     if content.is_empty() && !content_id.is_empty() {
-        let Some(path) = blob_path(root, content_id) else { return };
-        let Ok(metadata) = std::fs::metadata(&path) else {
+        let Some((stored_size, stored_digest)) = body_meta(root, content_id) else {
             eprintln!("forcecraft: missing blob {content_id} for {label}");
             return;
         };
         if *content_size == 0 {
-            *content_size = metadata.len();
+            *content_size = stored_size;
         }
         if content_digest.is_empty() {
-            if let Ok(value) = md5_file_hex(&path) {
-                *content_digest = value;
-            }
+            *content_digest = stored_digest;
         }
         // Bodies stay lazy regardless of size. Small bodies are served through
         // the bounded read cache, so startup memory is metadata-only.
@@ -7554,14 +8047,34 @@ fn hydrate_blobs(root: &str, state: &mut State) {
 
 /// Blob ids referenced by `state` that are absent from the local CAS.
 fn missing_blobs(root: &str, state: &State) -> Vec<String> {
-    blob_ids_in_state(state)
-        .into_iter()
+    let mut ids = blob_ids_in_state(state);
+    expand_manifest_chunks(root, &mut ids);
+    ids.into_iter()
         .filter(|id| {
             blob_path(root, id)
                 .map(|path| !path.is_file())
                 .unwrap_or(false)
         })
         .collect()
+}
+
+/// Add every chunk named by a live manifest to the protected id set. Manifests
+/// that are absent or unreadable are left out; their own id remains referenced
+/// so GC still sees the gap instead of silently dropping the body.
+fn expand_manifest_chunks(root: &str, ids: &mut std::collections::BTreeSet<String>) {
+    let manifests: Vec<String> = ids
+        .iter()
+        .filter(|id| is_manifest_id(id))
+        .cloned()
+        .collect();
+    for id in manifests {
+        let Ok(manifest) = read_manifest(root, &id) else {
+            continue;
+        };
+        for (chunk, _) in manifest.chunks {
+            ids.insert(chunk);
+        }
+    }
 }
 
 fn blob_ids_in_state(state: &State) -> std::collections::BTreeSet<String> {
@@ -7638,6 +8151,9 @@ fn referenced_blob_ids(root: &str, state: &State) -> std::collections::BTreeSet<
             ids.extend(blob_ids_in_state(&snapshot));
         }
     }
+    // Every chunk named by a manifest that any live reference reaches must
+    // survive: a manifest without one of its chunks is not a readable body.
+    expand_manifest_chunks(root, &mut ids);
     ids
 }
 
@@ -7699,7 +8215,7 @@ fn verify_blob_manifest(root: &str, manifest: &str) -> (usize, usize, usize) {
         };
         match std::fs::read(&path) {
             Ok(data) => {
-                if sha256_hex(&data) != id {
+                if sha256_hex(&data) != object_hex(id) {
                     corrupt += 1;
                 }
             }
@@ -10851,10 +11367,21 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<PulledSnapshot, String> {
                     serde_json::from_str(data).map_err(|e| e.to_string())?;
                 // Replicate content as well as metadata: every blob the
                 // snapshot references must exist locally before the pull is
-                // reported as successful.
-                let missing = missing_blobs(root, &state);
-                if !missing.is_empty() {
+                // reported as successful. A chunked body needs its manifest
+                // first and then the chunks that manifest names, so the check
+                // runs again after each fetch batch.
+                for _ in 0..4 {
+                    let missing = missing_blobs(root, &state);
+                    if missing.is_empty() {
+                        break;
+                    }
                     fetch_remote_blobs(addr, root, &missing)?;
+                    if missing_blobs(root, &state).is_empty() {
+                        break;
+                    }
+                }
+                if !missing_blobs(root, &state).is_empty() {
+                    return Err("master did not provide every body the snapshot references".to_string());
                 }
                 return Ok(PulledSnapshot {
                     state,
@@ -13302,7 +13829,27 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         } else {
                             master.to_string()
                         };
-                        if let Err(error) = fetch_remote_blobs(&master, root, &missing) {
+                        // A chunked body arrives as its manifest and then the
+                        // chunks that manifest names, so re-check up to a few
+                        // times instead of fetching only one batch.
+                        let mut failure = None;
+                        for _ in 0..4 {
+                            let missing = missing_blobs(root, &new_state);
+                            if missing.is_empty() {
+                                break;
+                            }
+                            if let Err(error) = fetch_remote_blobs(&master, root, &missing) {
+                                failure = Some(error);
+                                break;
+                            }
+                        }
+                        let failure = failure.or_else(|| {
+                            (!missing_blobs(root, &new_state).is_empty()).then(|| {
+                                "the master did not provide every body the snapshot references"
+                                    .to_string()
+                            })
+                        });
+                        if let Some(error) = failure {
                             send_message_line(
                                 &mut stream,
                                 "822220069",
@@ -27012,12 +27559,6 @@ fn write_workspace_file(local: &str, data: &[u8]) -> std::io::Result<()> {
 
 /// Copy a lazy blob into a workspace file without loading it into memory.
 fn write_workspace_from_blob(local: &str, root: &str, id: &str) -> std::io::Result<()> {
-    let Some(blob) = blob_path(root, id) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid blob id",
-        ));
-    };
     let path = std::path::Path::new(local);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -27031,7 +27572,7 @@ fn write_workspace_from_blob(local: &str, root: &str, id: &str) -> std::io::Resu
             let _ = std::fs::set_permissions(path, perms);
         }
     }
-    let mut source = File::open(blob)?;
+    let mut source = BodyReader::open(root, id)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -28339,12 +28880,6 @@ fn write_archive(root: &str, depot: &str, content: &[u8]) -> std::io::Result<()>
 
 /// Copy a blob to the archive mirror without materializing the body.
 fn write_archive_from_blob(root: &str, depot: &str, content_id: &str) -> std::io::Result<()> {
-    let Some(blob) = blob_path(root, content_id) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid blob id",
-        ));
-    };
     let rel = safe_rel_path(depot).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -28355,12 +28890,19 @@ fn write_archive_from_blob(root: &str, depot: &str, content_id: &str) -> std::io
     if let Some(parent) = std::path::Path::new(&path).parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // The archive mirror is a read-only current-content view of an immutable
-    // blob. Prefer a hardlink so multi-GiB submits do not spend time copying
-    // data while holding the state lock; fall back to a copy across devices.
+    // A whole blob can be hardlinked into the archive mirror. A chunked body
+    // has no single source file, so it is reassembled into a copy.
     let _ = std::fs::remove_file(&path);
-    if std::fs::hard_link(&blob, &path).is_err() {
-        let mut source = File::open(blob)?;
+    let linked = if is_manifest_id(content_id) {
+        false
+    } else {
+        match blob_path(root, content_id) {
+            Some(blob) => std::fs::hard_link(&blob, &path).is_ok(),
+            None => false,
+        }
+    };
+    if !linked {
+        let mut source = BodyReader::open(root, content_id)?;
         let mut target = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -30351,13 +30893,7 @@ fn send_output_text_from_blob(
     root: &str,
     content_id: &str,
 ) -> std::io::Result<()> {
-    let Some(path) = blob_path(root, content_id) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid blob id",
-        ));
-    };
-    let mut file = File::open(path)?;
+    let mut file = BodyReader::open(root, content_id)?;
     let mut buffer = vec![0u8; TRANSFER_CHUNK + 4];
     let mut pending = 0usize;
     let mut sent = false;
@@ -30877,13 +31413,7 @@ fn send_file_chunks_from_blob(
     root: &str,
     content_id: &str,
 ) -> std::io::Result<()> {
-    let Some(path) = blob_path(root, content_id) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid blob id",
-        ));
-    };
-    let mut file = File::open(path)?;
+    let mut file = BodyReader::open(root, content_id)?;
     let mut buffer = vec![0u8; TRANSFER_CHUNK];
     let mut sent = false;
     loop {
@@ -31070,14 +31600,7 @@ fn send_file_chunks_from_blob_at(
     content_id: &str,
     offset: u64,
 ) -> std::io::Result<()> {
-    let Some(path) = blob_path(root, content_id) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid blob id",
-        ));
-    };
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
+    let mut file = BodyReader::open_at(root, content_id, offset)?;
     let mut buffer = vec![0u8; TRANSFER_CHUNK];
     let mut sent = false;
     loop {
@@ -31200,13 +31723,7 @@ fn send_diff_chunks_from_blob(
     root: &str,
     content_id: &str,
 ) -> std::io::Result<()> {
-    let Some(path) = blob_path(root, content_id) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid blob id",
-        ));
-    };
-    let mut file = File::open(path)?;
+    let mut file = BodyReader::open(root, content_id)?;
     let mut buffer = vec![0u8; TRANSFER_CHUNK];
     let mut sent = false;
     loop {
@@ -31258,13 +31775,7 @@ fn send_output_binary_from_blob(
     root: &str,
     content_id: &str,
 ) -> std::io::Result<()> {
-    let Some(path) = blob_path(root, content_id) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid blob id",
-        ));
-    };
-    let mut file = File::open(path)?;
+    let mut file = BodyReader::open(root, content_id)?;
     let mut current = vec![0u8; TRANSFER_CHUNK];
     let mut next = vec![0u8; TRANSFER_CHUNK];
     let mut read = file.read(&mut current)?;
@@ -38824,6 +39335,401 @@ mod storage_blob_tests {
         let rec = st.files.get("//depot/large.bin").unwrap();
         assert!(rec.content.is_empty());
         assert_eq!(rec.content_size, large.len() as u64);
+    }
+}
+
+#[cfg(test)]
+mod chunk_store_tests {
+    use super::*;
+    use std::io::Read;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("forcecraft-chunk-{name}-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn sample_text(size: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(size + 128);
+        let mut line = 0u64;
+        while out.len() < size {
+            let text = format!(
+                "line {line}: the quick brown fox jumps over the lazy dog {}\n",
+                line.wrapping_mul(2654435761) % 9973
+            );
+            out.extend_from_slice(text.as_bytes());
+            line += 1;
+        }
+        out.truncate(size);
+        out
+    }
+
+    fn sample_binary(size: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut out = Vec::with_capacity(size);
+        while out.len() < size {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            out.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
+        out.truncate(size);
+        out
+    }
+
+    fn chunk_endpoints(data: &[u8]) -> Vec<usize> {
+        let mut chunker = BodyChunker::new();
+        let mut endpoints = Vec::new();
+        for (index, byte) in data.iter().enumerate() {
+            if chunker.push(*byte) {
+                endpoints.push(index + 1);
+                chunker.start_next();
+            }
+        }
+        if endpoints.last().copied() != Some(data.len()) {
+            endpoints.push(data.len());
+        }
+        endpoints
+    }
+
+    fn blob_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        fn visit(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(&path, files);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        visit(&root.join("blobs"), &mut files);
+        files
+    }
+
+    #[test]
+    fn manifest_ids_cannot_collide_with_plain_blob_ids() {
+        assert!(is_manifest_id(&format!("{MANIFEST_PREFIX}{}", "a".repeat(64))));
+        assert!(!is_manifest_id(&"a".repeat(64)));
+        assert!(!is_manifest_id(&format!("{MANIFEST_PREFIX}{}", "a".repeat(63))));
+        let root = "/tmp/forcecraft-chunk-path";
+        let id = format!("{MANIFEST_PREFIX}{}", "ab".repeat(32));
+        let path = blob_path(root, &id).unwrap();
+        assert_eq!(path.file_name().unwrap().to_string_lossy(), id);
+        assert!(path.to_string_lossy().contains("/blobs/ab/ab/"));
+        assert!(blob_path(root, &"a".repeat(64)).is_some());
+        assert!(blob_path(root, &format!("{MANIFEST_PREFIX}not-hex")).is_none());
+    }
+
+    #[test]
+    fn chunk_boundaries_stay_put_after_an_insertion_and_deletion() {
+        let original = sample_text(6 * 1024 * 1024);
+        let original_ends = chunk_endpoints(&original);
+        let insert_at = 3 * 1024 * 1024;
+        let inserted = b"THIS-IS-A-HEAD-EDIT-INSERTED-BETWEEN-CHUNKS\n".repeat(8);
+
+        let mut grown = original.clone();
+        grown.splice(insert_at..insert_at, inserted.iter().copied());
+        let grown_ends = chunk_endpoints(&grown);
+        let mut stable = 0usize;
+        let mut moved = 0usize;
+        for end in &grown_ends {
+            if *end <= insert_at + inserted.len() {
+                continue;
+            }
+            let shifted = end - inserted.len();
+            if original_ends.binary_search(&shifted).is_ok() {
+                stable += 1;
+            } else {
+                moved += 1;
+            }
+        }
+        assert!(stable >= original_ends.len() / 2, "stable={stable} moved={moved}");
+        assert!(moved <= 2, "an insertion disturbed {moved} boundaries: {original_ends:?} -> {grown_ends:?}");
+
+        let delete_at = 2 * 1024 * 1024;
+        let take = 32 * 1024;
+        let mut shrunk = original.clone();
+        shrunk.drain(delete_at..delete_at + take);
+        let shrunk_ends = chunk_endpoints(&shrunk);
+        let mut stable = 0usize;
+        let mut moved = 0usize;
+        for end in &shrunk_ends {
+            if *end <= delete_at {
+                continue;
+            }
+            let shifted = end + take;
+            if original_ends.binary_search(&shifted).is_ok() {
+                stable += 1;
+            } else {
+                moved += 1;
+            }
+        }
+        assert!(stable >= original_ends.len() / 2, "stable={stable} moved={moved}");
+        assert!(moved <= 2, "a deletion disturbed {moved} boundaries");
+    }
+
+    #[test]
+    fn two_identical_bodies_share_every_chunk_and_manifest() {
+        let root = scratch("share");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_text(3 * 1024 * 1024);
+        let (first, size, digest) = chunk_body_bytes(&root_s, &body).unwrap();
+        let after_first = blob_files(&root).len();
+        let (second, size2, digest2) = chunk_body_bytes(&root_s, &body).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(size, size2);
+        assert_eq!(digest, md5_hex(&body));
+        assert_eq!(digest, digest2);
+        assert_eq!(blob_files(&root).len(), after_first, "identical bodies add no files");
+        assert_eq!(read_blob(&root_s, &first).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_small_edit_of_a_large_body_stores_only_the_changed_chunks() {
+        let root = scratch("edit");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut body = sample_text(5 * 1024 * 1024);
+        let (first, _, _) = chunk_body_bytes(&root_s, &body).unwrap();
+        let before: std::collections::BTreeSet<_> = blob_files(&root)
+            .into_iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let start = body.len() / 2;
+        let replacement = b"a small edit in the middle of an otherwise unchanged body\n";
+        body.splice(start..start + replacement.len(), replacement.iter().copied());
+        let (second, _, _) = chunk_body_bytes(&root_s, &body).unwrap();
+        let after: std::collections::BTreeSet<_> = blob_files(&root)
+            .into_iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_ne!(first, second);
+        let added = after.difference(&before).count();
+        assert!(added <= 3, "a one-chunk edit added {added} files");
+        assert_eq!(read_blob(&root_s, &second).unwrap(), body);
+        assert_eq!(read_blob(&root_s, &first).unwrap(), sample_text(5 * 1024 * 1024));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_reassembly_is_byte_identical_for_text_and_binary() {
+        let root = scratch("reassemble");
+        let root_s = root.to_string_lossy().into_owned();
+        for (label, body) in [
+            ("text", sample_text(3 * 1024 * 1024 + 7)),
+            ("binary", sample_binary(3 * 1024 * 1024 + 11)),
+        ] {
+            let (id, size, digest) = chunk_body_bytes(&root_s, &body).unwrap();
+            assert!(is_manifest_id(&id), "{label}: expected a manifest id, got {id}");
+            assert_eq!(size, body.len() as u64, "{label}");
+            assert_eq!(digest, md5_hex(&body), "{label}");
+            assert_eq!(read_blob(&root_s, &id).unwrap(), body, "{label}");
+            let (meta_size, meta_digest) = body_meta(&root_s, &id).unwrap();
+            assert_eq!((meta_size, meta_digest), (size, digest), "{label}");
+            // Streaming with offsets crosses chunk boundaries the same way.
+            for offset in [0usize, 1, CHUNK_MIN, body.len() / 2, body.len() - 1, body.len()] {
+                let mut reader = BodyReader::open_at(&root_s, &id, offset as u64).unwrap();
+                let mut out = Vec::new();
+                reader.read_to_end(&mut out).unwrap();
+                assert_eq!(out, body[offset..], "{label} offset {offset}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_keeps_live_chunks_and_collects_orphans_after_grace() {
+        let root = scratch("gc-chunks");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_text(3 * 1024 * 1024);
+        let (manifest, _, _) = chunk_body_bytes(&root_s, &body).unwrap();
+        let mut st = default_state();
+        st.files.insert(
+            "//depot/large.txt".to_string(),
+            FileRecord {
+                head_rev: 1,
+                head_action: "add".to_string(),
+                head_type: "text".to_string(),
+                head_time: 1,
+                head_change: 1,
+                head_mod_time: 1,
+                client_file: String::new(),
+                content: Vec::new(),
+                content_id: manifest.clone(),
+                content_size: body.len() as u64,
+                content_digest: md5_hex(&body),
+                revisions: Vec::new(),
+                history_lazy: false,
+            },
+        );
+        let live = blob_files(&root).len();
+        assert!(live > 2, "expected manifest plus chunks");
+        assert_eq!(gc_unreferenced_blobs(&root_s, &st, 0).unwrap(), 0);
+        assert_eq!(blob_files(&root).len(), live, "every referenced chunk survives");
+
+        // Drop the reference and age every file past the grace window.
+        let orphan_body = sample_text(2 * 1024 * 1024 + 12345);
+        let (orphan_manifest, _, _) = chunk_body_bytes(&root_s, &orphan_body).unwrap();
+        assert!(is_manifest_id(&orphan_manifest));
+        st.files.clear();
+        let total = blob_files(&root).len();
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        for path in blob_files(&root) {
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+        }
+        let removed = gc_unreferenced_blobs(&root_s, &st, 3600).unwrap();
+        assert_eq!(removed, total);
+        assert!(blob_files(&root).is_empty(), "all orphans are collected: {:?}", blob_files(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_never_deletes_a_chunk_an_existing_manifest_needs() {
+        let root = scratch("gc-never");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_text(2 * 1024 * 1024);
+        let (manifest, _, _) = chunk_body_bytes(&root_s, &body).unwrap();
+        let manifest_chunks = read_manifest(&root_s, &manifest).unwrap().chunks;
+        let mut st = default_state();
+        st.archives.push(ArchiveEntry {
+            depot: "//depot/archived.txt".to_string(),
+            rev: 1,
+            action: "add".to_string(),
+            change: 1,
+            content: Vec::new(),
+            content_id: manifest.clone(),
+            content_size: body.len() as u64,
+            content_digest: md5_hex(&body),
+            archive_path: String::new(),
+        });
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        for path in blob_files(&root) {
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+        }
+        assert_eq!(gc_unreferenced_blobs(&root_s, &st, 3600).unwrap(), 0);
+        for (chunk, _) in manifest_chunks {
+            assert!(blob_path(&root_s, &chunk).unwrap().is_file(), "chunk {chunk}");
+        }
+        assert!(blob_path(&root_s, &manifest).unwrap().is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_legacy_whole_blob_still_reads_and_reports_its_metadata() {
+        let root = scratch("legacy");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_text(2 * 1024 * 1024 + 3);
+        let id = write_blob(&root_s, &body).unwrap();
+        assert!(!is_manifest_id(&id));
+        assert!(blob_path(&root_s, &id).unwrap().is_file());
+        assert_eq!(read_blob(&root_s, &id).unwrap(), body);
+        let (size, digest) = body_meta(&root_s, &id).unwrap();
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(digest, md5_hex(&body));
+        let mut reader = BodyReader::open(&root_s, &id).unwrap();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_manifest_missing_a_chunk_fails_closed() {
+        let root = scratch("missing-chunk");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_text(2 * 1024 * 1024);
+        let (manifest, _, _) = chunk_body_bytes(&root_s, &body).unwrap();
+        let chunks = read_manifest(&root_s, &manifest).unwrap().chunks;
+        let victim = chunks[chunks.len() / 2].0.clone();
+        std::fs::remove_file(blob_path(&root_s, &victim).unwrap()).unwrap();
+
+        let error = read_blob(&root_s, &manifest).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let message = error.to_string();
+        assert!(message.contains("missing chunk"), "{message}");
+
+        let mut reader = BodyReader::open(&root_s, &manifest).unwrap();
+        let mut out = Vec::new();
+        let error = reader.read_to_end(&mut out).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(out.is_empty() || out.len() < body.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hydrate_after_a_state_roundtrip_recovers_chunked_metadata() {
+        let root = scratch("restart");
+        let root_s = root.to_string_lossy().into_owned();
+        let body = sample_text(2 * 1024 * 1024 + 5);
+        let (manifest, size, digest) = chunk_body_bytes(&root_s, &body).unwrap();
+        let mut st = default_state();
+        st.files.insert(
+            "//depot/restart.txt".to_string(),
+            FileRecord {
+                head_rev: 1,
+                head_action: "add".to_string(),
+                head_type: "text".to_string(),
+                head_time: 1,
+                head_change: 1,
+                head_mod_time: 1,
+                client_file: String::new(),
+                content: Vec::new(),
+                content_id: manifest.clone(),
+                content_size: 0,
+                content_digest: String::new(),
+                revisions: Vec::new(),
+                history_lazy: false,
+            },
+        );
+        let json = serde_json::to_vec(&st).unwrap();
+        let mut reloaded: State = serde_json::from_slice(&json).unwrap();
+        hydrate_blobs(&root_s, &mut reloaded);
+        let record = reloaded.files.get("//depot/restart.txt").unwrap();
+        assert_eq!(record.content_id, manifest);
+        assert_eq!(record.content_size, size);
+        assert_eq!(record.content_digest, digest);
+        assert_eq!(read_blob(&root_s, &record.content_id).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chunk_store_can_be_turned_off_for_new_writes() {
+        assert!(parse_chunk_store_flag(None));
+        for off in ["0", "false", "FALSE", "off", "no", " 0 "] {
+            assert!(!parse_chunk_store_flag(Some(off)), "{off}");
+        }
+        for on in ["1", "true", "on", "yes", ""] {
+            assert!(parse_chunk_store_flag(Some(on)), "{on}");
+        }
+    }
+
+    #[test]
+    fn the_boundary_rule_honors_min_and_max_chunk_sizes() {
+        let body = sample_binary((2 * CHUNK_MAX) + 123);
+        let endpoints = chunk_endpoints(&body);
+        assert!(endpoints.len() >= 2);
+        let mut start = 0usize;
+        let last = endpoints.len() - 1;
+        for (index, end) in endpoints.iter().enumerate() {
+            let len = end - start;
+            if index < last {
+                assert!(len >= CHUNK_MIN, "chunk of {len} bytes is below the minimum");
+            }
+            assert!(len <= CHUNK_MAX, "chunk of {len} bytes is above the maximum");
+            start = *end;
+        }
+        assert_eq!(start, body.len());
     }
 }
 

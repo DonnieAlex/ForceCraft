@@ -1,0 +1,42 @@
+Chunk-store tests (issue #651)
+Recorded 2026-12-13 on branch issue/651-chunked-store at the PR head.
+
+Command: cargo test -p forcecraft --bin forcecraft -- --test-threads=4
+Result: 506 passed, 0 failed, 1 ignored.
+
+New focused tests (module chunk_store_tests, 12 tests, all passed):
+- manifest_ids_cannot_collide_with_plain_blob_ids: the c1. shape is accepted
+  only with 64 hex characters and maps to the sharded tree by its hex part;
+  plain ids and malformed ids are rejected.
+- chunk_boundaries_stay_put_after_an_insertion_and_deletion: on a 6 MiB text
+  body, a head-region insertion and a 32 KiB deletion leave the following
+  chunk boundaries at the same content offsets, with at most two disturbed
+  boundaries per edit.
+- two_identical_bodies_share_every_chunk_and_manifest: storing the same 3 MiB
+  body twice returns the same manifest id and adds no store files.
+- a_small_edit_of_a_large_body_stores_only_the_changed_chunks: a mid-body edit
+  of a 5 MiB body adds at most three files, and both revisions read back
+  byte-identically.
+- read_reassembly_is_byte_identical_for_text_and_binary: 3 MiB text and binary
+  bodies reassemble exactly, report the whole-body size and MD5, and stream
+  correctly from offsets 0, 1, 256 KiB, the midpoint, size-1 and size.
+- gc_keeps_live_chunks_and_collects_orphans_after_grace: with a live manifest
+  the sweep removes nothing; after the reference is removed and files age past
+  the grace, it removes every object (manifest, chunks and a second orphan body).
+- gc_never_deletes_a_chunk_an_existing_manifest_needs: an archive-only manifest
+  keeps all of its chunks and its own file after the grace elapses.
+- a_legacy_whole_blob_still_reads_and_reports_its_metadata: a 2 MiB body
+  written as one blob has no marker and reads through the old path.
+- a_manifest_missing_a_chunk_fails_closed: after removing one chunk, read_blob
+  returns NotFound with a message naming the missing chunk, and the streaming
+  reader errors instead of reporting a complete body.
+- hydrate_after_a_state_roundtrip_recovers_chunked_metadata: a JSON state
+  roundtrip followed by hydration recovers the manifest size and MD5 and reads
+  the original bytes, which stands in for a restart at the state layer.
+- chunk_store_can_be_turned_off_for_new_writes: the opt-out spellings parse as
+  off and the other values as on.
+- the_boundary_rule_honors_min_and_max_chunk_sizes: every non-final chunk is
+  between 256 KiB and 4 MiB.
+
+Existing blob tests (25) also passed unchanged, including GC grace, manifest
+verification, spool commit and state hydration.
