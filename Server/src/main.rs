@@ -17342,6 +17342,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     "Shelving files for change %change%.",
                     &[("change", &n.to_string())],
                 )?;
+                if opened.is_empty() {
+                    send_message_line(&mut stream, "805379471", "No files to shelve.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let mut files = Vec::new();
                 for of in &opened {
                     send_message_line(
