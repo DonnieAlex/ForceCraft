@@ -1,0 +1,16 @@
+Issue #648 checks for the GUI history cache bound (base cb19e74, 4 threads, CPU set 6,14,22,30).
+
+cargo test -p forcecraft-gui history_cache_is_bounded: before 301 entries (fail), after pass.
+cargo test -p forcecraft-gui -- --test-threads=4: 518 passed, 0 failed, 1 ignored.
+cargo check --workspace: passed.
+cargo build --release -p forcecraft -p forcecraft-client: passed.
+
+scripts/parity.sh --fcc-only: 42 passed, 0 failed.
+scripts/parity-authz.sh --fcc-only: 70 passed, 0 failed.
+scripts/parity-server.sh: not run; this branch does not change server code.
+
+scripts/check-original-prose.sh: ok.
+git diff --check: clean.
+scripts/check-evidence-index.sh: reports the numbers 1594-1600 as missing; those
+records belong to the analysis PR and the changes PR and close when all three
+merge.
