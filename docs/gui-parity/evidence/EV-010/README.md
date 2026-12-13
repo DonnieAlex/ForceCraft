@@ -4448,14 +4448,29 @@ analysis and changes lanes (#638, #649).
 | [`1601-648-history-cache.txt`](1601-648-history-cache.txt) | #648 | Unit-level harness: 301 entries before, 64 after, selected entry kept; GUI idle-refresh soak flat. |
 | [`1602-648-checks.txt`](1602-648-checks.txt) | #648 | GUI suite 518 passed; parity 42/42 and 70/70; workspace check and prose checks. |
 
+## No-op sync cost (issue #654, 2026-12-13)
+
+A no-argument `sync` copied and processed every matched file record even when
+the client was already at head, so the cost grew with the number of files. The
+copy is now skipped for depots that are already current for the client, and the
+have maps are built only for processed depots. The permission check and output
+order are unchanged. Records 1603-1604 belong to #652.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1605-654-sync-attribution.txt`](1605-654-sync-attribution.txt) | #654 | Phase split on the 19,850-file root: copy 32-34 ms, per-file loop 16 ms, sort 4 ms. |
+| [`1606-654-sync-before-after.txt`](1606-654-sync-before-after.txt) | #654 | No-op sync p50 79 to 39 ms; preview 75 to 39 ms; seed pattern unchanged; preview output identical. |
+| [`1607-654-checks.txt`](1607-654-checks.txt) | #654 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+| [`1608-654-review-test.txt`](1608-654-review-test.txt) | #654 | Orchestrator review fix: one focused test for the at-head skip rule (pinned, stale, lazy and label cases). |
+
 ## Blob store growth (issue #651, 2026-12-13)
 
 Investigation only. No unreferenced blobs were found (`admin gcblobs` removed 0 of
 69,153 blobs). The growth is full-copy revision storage of repeatedly edited files,
 and reducing it needs a storage-format change or breaks revision history, so no
-retention change is made here. Records 1608-1609 are the investigation and decision.
+retention change is made here. Records 1609-1610 are the investigation and decision.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1608-651-blob-investigation.txt`](1608-651-blob-investigation.txt) | #651 | 0 unreferenced blobs; growth is full copies per revision (about 574 MB estimated vs 592 MB measured). |
-| [`1609-651-decision.txt`](1609-651-decision.txt) | #651 | Not implemented: retention breaks history; the reduction is a storage-format change. |
+| [`1609-651-blob-investigation.txt`](1609-651-blob-investigation.txt) | #651 | 0 unreferenced blobs; growth is full copies per revision (about 574 MB estimated vs 592 MB measured). |
+| [`1610-651-decision.txt`](1610-651-decision.txt) | #651 | Not implemented: retention breaks history; the reduction is a storage-format change. |
