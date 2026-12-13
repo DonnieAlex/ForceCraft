@@ -61,8 +61,8 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > [`../cli-flag-matrix.md`](../cli-flag-matrix.md). No earlier record was
 > renumbered, and 1417 onward stays with later batches.
 >
-> At this head the GUI suite passes 507 tests; the full workspace total is
-> 1463 (server 741, client 215, GUI 507);
+> At this head the GUI suite passes 517 tests; the full workspace total is
+> 1477 (server 745, client 215, GUI 517);
 > `cargo check -p forcecraft-gui` is clean, and the 42/42 command, 70/70
 > authorization, daemon and topology harnesses plus 69/69 client and 81/81
 > server parity were green in the final gate.
