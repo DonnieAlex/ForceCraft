@@ -1,0 +1,54 @@
+Identity, restart, GC and restore with chunked bodies (issue #651)
+Recorded 2026-12-13 on branch issue/651-chunked-store at the PR head.
+
+Sync and print identity (branch)
+--------------------------------
+Each check compares SHA-256 of the bytes the server produced with SHA-256 of
+the workspace file at the corresponding revision. All matched.
+
+check                       seconds  result
+sync head text.txt            2.801  match
+print text.txt#1             1.158  match
+print text.txt#3             1.164  match
+print text.txt#6 (head)      1.862  match
+sync head binary.bin          3.388  match
+print binary.bin#1            0.829  match
+print binary.bin#3            0.570  match
+print binary.bin#6 (head)     0.527  match
+
+The base checks at the same points also matched (sync 2.67 s / 3.44 s, prints
+0.49-0.94 s), so the reassembled chunked body is byte-identical and the
+difference is throughput noise on this host. print was run with -q so the
+command header was not part of the compared file.
+
+GC on the live root
+-------------------
+- fcc admin gcblobs: "Removed 0 unreferenced blob(s)." in 0.035 s; the store
+  before and after is 87,517,454 bytes in 36 files.
+- fcc admin verifyblobs: "Verified 36 blob(s): 0 missing, 0 corrupt."
+- 12 of the 36 entries are c1. manifests; the other 24 are chunk files.
+  blobs.manifest lists all 36 entries, so every referenced chunk is protected.
+
+Restart
+-------
+The server was stopped and started on the same root. print of both head bodies
+matched the pre-restart SHA-256:
+text.txt 59f86ffed6d9691ab77d34e37472e267b23bc6d4dd549f4800097389727d2f5f,
+binary.bin 752c74b6700d493e7e19400988b1b17fc9a5e8e0e8071f9f0ba33b3705551a86.
+The size and MD5 of each record are read from the manifest, so no body is
+materialised during startup.
+
+Backup, verify and restore
+--------------------------
+- fcc admin checkpoint wrote checkpoint.1.db and checkpoint.1.blobs; the named
+  manifest and blobs.manifest each hold 36 entries (12 manifests, 24 chunks).
+- scripts/backup-server.sh copied 36 objects, 87,517,454 bytes, and verified
+  every copied object: "all copied blobs verified".
+- scripts/verify-backup.sh: 36 objects verified, 12 database references,
+  36 manifest entries, 0 extra warnings. For each c1. manifest it checked the
+  manifest's own SHA-256, the whole-body size and MD5 against the database row,
+  every named chunk's presence and length, and the chunk-sum against the body
+  size.
+- The bundle was started as a root. verifyblobs reported 36 objects with none
+  missing or corrupt, and print of both head bodies matched the original
+  SHA-256 at 1,739,461,754 and 2,093,796,556 bytes.

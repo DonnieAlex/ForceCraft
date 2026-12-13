@@ -1,0 +1,25 @@
+Checks for the chunk-store change (issue #651)
+Recorded 2026-12-13 on branch issue/651-chunked-store at the PR head.
+
+Suites (all --test-threads=4, pinned to the assigned CPU set)
+- cargo test -p forcecraft --bin forcecraft: 506 passed, 0 failed, 1 ignored.
+- cargo test -p forcecraft --lib: 236 passed, 0 failed.
+- cargo test -p forcecraft-client: 9 passed, 0 failed; 0 doc-tests.
+- cargo check --workspace: finished, no errors or warnings.
+
+Parity (SERVER_BIN and FCC set to the branch release binaries)
+- scripts/parity.sh --fcc-only: 42 passed, 0 failed.
+- scripts/parity-authz.sh --fcc-only: 70 passed, 0 failed.
+- P4D_BIN=<reference p4d> P4BIN=<reference p4 client>
+  scripts/parity-server.sh: 81 passed, 0 failed.
+  This matrix includes print, sync, diff, filelog and the write flow, so the
+  read paths that now reassemble chunks match the reference output.
+
+Document and tree checks
+- scripts/check-original-prose.sh: ok.
+- scripts/check-evidence-index.sh: ok, 1626 numbered files, contiguous.
+- git diff --check: clean.
+
+Live checks are in records 1623-1625: submit timing and store growth, sync and
+print SHA-256 identity, restart, live GC and verifyblobs, checkpoint, backup,
+verify-backup and a restore that served both bodies.

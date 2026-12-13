@@ -1,0 +1,65 @@
+Chunk-level deduplication for revision bodies (issue #651)
+Recorded 2026-12-13 on branch issue/651-chunked-store at the PR head.
+
+On-disk scheme
+---------------
+- Threshold: bodies of 1 MiB or more are chunked on a new write. Smaller bodies
+  keep the existing whole-body CAS file.
+- Boundary rule: a gear-hash rolling window with a 256 KiB minimum, a 1 MiB mean
+  (20-bit mask) and a 4 MiB maximum. Boundaries depend on the bytes around them,
+  so an insertion or deletion moves only the chunks it touches.
+- Chunk store: each distinct chunk is one file at
+  <root>/blobs/<aa>/<bb>/<sha256-of-chunk>, exactly the existing CAS layout.
+  Identical chunks anywhere share one file.
+- Manifest: an ordered list of chunk digests plus the whole-body byte length,
+  MD5 and SHA-256, stored as text under a content-addressed id of the form
+  c1.<sha256-of-the-manifest-file> in the same sharded tree. A plain body id is
+  exactly 64 hex characters; the c1. marker adds a non-hex character, so the two
+  id shapes cannot collide.
+- content_id in the database, state snapshots and metadata references the
+  manifest for a chunked body and stays a plain 64-hex id for an old whole body.
+  content_size and content_digest keep describing the uncompressed whole body.
+
+Read path
+---------
+- read_blob resolves a plain id to one file and a c1. id to its ordered chunks,
+  checking every chunk length and the total length before returning bytes.
+- Streaming reads for print, sync/download, binary output, diff, archive copies
+  and workspace writes use one reader that walks the ordered segments and
+  supports an offset, so no command needs a special case.
+- fill_blob_metadata and startup hydration read size and MD5 from the manifest
+  instead of the manifest file.
+- A manifest whose file is missing, whose id does not match its bytes, or whose
+  chunk is absent or the wrong length returns an error. No partial body is
+  returned as success.
+
+Write path
+----------
+- The spooled upload is chunked while it is read from the spool file, so a
+  multi-GiB body is never held in memory. Each chunk is written through the CAS
+  writer and skipped when already present; then the manifest is written and the
+  revision metadata commits.
+- In-memory bodies at or above the threshold use the same chunker; bodies
+  restored from an old whole blob keep that id and are not rewritten.
+- A failed submit that already published chunks or a manifest leaves those
+  objects unreferenced; the existing grace rule collects them.
+
+Protection and GC
+-----------------
+- The protected set starts with live state, the metadata database, state.json.prev,
+  journal, checkpoint.* and the *.blobs / blobs.manifest entries, then expands
+  every manifest in that set to its chunk digests.
+- GC walks the same tree and removes any object not in that set once it is older
+  than the one-hour grace, so a live manifest never loses a chunk it names.
+- blobs.manifest and checkpoint.N.blobs list legacy bodies, chunks and manifests.
+  backup-server.sh copies all of them; verify-backup.sh checks each chunk length,
+  the manifest body size and MD5 against the database row, and the chunk sum
+  against the manifest body size.
+
+Default and opt-out
+-------------------
+- Chunking is on for new bodies at or above the threshold. This changes the
+  on-disk layout for new writes; bodies written earlier remain readable.
+- FORCECRAFT_CHUNK_STORE=0 (or false/off/no) keeps whole-body blobs for new
+  writes. The setting is shown in the server help and in docs/observability.md
+  and docs/backup-retention.md.

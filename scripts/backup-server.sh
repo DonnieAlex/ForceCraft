@@ -141,12 +141,14 @@ copied=0
 bytes=0
 while read -r id size; do
     [[ -n ${id:-} ]] || continue
-    if [[ ! $id =~ ^[0-9a-f]{64}$ ]]; then
+    if [[ $id =~ ^(c1\.)?([0-9a-f]{64})$ ]]; then
+        hex=${BASH_REMATCH[2]}
+    else
         echo "backup-server: malformed manifest id: $id" >&2
         exit 1
     fi
-    src="$ROOT/blobs/${id:0:2}/${id:2:2}/$id"
-    dst="$DEST/blobs/${id:0:2}/${id:2:2}/$id"
+    src="$ROOT/blobs/${hex:0:2}/${hex:2:2}/$id"
+    dst="$DEST/blobs/${hex:0:2}/${hex:2:2}/$id"
     [[ -f $src ]] || { echo "backup-server: missing blob: $id" >&2; exit 1; }
     actual=$(stat -c %s "$src")
     if [[ -n ${size:-} && $actual -ne $size ]]; then
@@ -159,7 +161,7 @@ while read -r id size; do
     fi
     if [[ $VERIFY -eq 1 ]]; then
         hash=$(sha256sum "$dst" | awk '{print $1}')
-        [[ $hash == "$id" ]] || {
+        [[ $hash == "$hex" ]] || {
             echo "backup-server: checksum mismatch after copy: $id" >&2
             exit 1
         }
@@ -230,11 +232,13 @@ PY
         while read -r id; do
             [[ "$id" == "__ok__" ]] && continue
             [[ -n ${id:-} ]] || continue
-            [[ $id =~ ^[0-9a-f]{64}$ ]] || {
+            if [[ $id =~ ^(c1\.)?([0-9a-f]{64})$ ]]; then
+                hex=${BASH_REMATCH[2]}
+            else
                 echo "backup-server: malformed database blob id: $id" >&2
                 exit 1
-            }
-            [[ -f "$DEST/blobs/${id:0:2}/${id:2:2}/$id" ]] || {
+            fi
+            [[ -f "$DEST/blobs/${hex:0:2}/${hex:2:2}/$id" ]] || {
                 echo "backup-server: database references a blob missing from the bundle: $id" >&2
                 exit 1
             }

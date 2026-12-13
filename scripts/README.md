@@ -214,7 +214,10 @@ FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload fc-dumpstate
   database-referenced blob against its recorded size and digest, confirms the
   manifest covers the references, and requires private files to be owner-only.
   Missing or corrupt entries are listed and the script exits nonzero. Use
-  `--quiet` for exit status only.
+  `--quiet` for exit status only. Chunked bodies are checked through their
+  `c1.` manifest: every named chunk must be present with the recorded length,
+  the chunk lengths must add up to the body size, and the body size and MD5
+  must match the database row.
 - `upgrade-drill.sh` proves the upgrade/rollback procedure on a disposable
   install layout: seed a server, checkpoint and verify a bundle, save the
   pre-upgrade binary/environment/root, replace the staged binary and

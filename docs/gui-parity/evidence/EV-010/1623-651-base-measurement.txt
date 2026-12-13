@@ -1,0 +1,39 @@
+Base measurement: one full body per revision (issue #651)
+Recorded 2026-12-13 at base commit fe50235, release build.
+
+Workload
+--------
+- Two bodies copied read-only from the reused workspace: text.txt 1,739,461,754
+  bytes (UTF-8 line-based) and binary.bin 2,093,796,556 bytes.
+- One initial submit and five edits per body: 4 KiB head overwrite, 4 KiB
+  middle overwrite, 4 KiB tail overwrite, 4 KiB insertion at one third, 4 KiB
+  deletion at two thirds.
+- One fresh server root per variant, loopback transport, client and server
+  pinned to the assigned CPU set. The server ran with
+  FORCECRAFT_MAX_TEXT_MATERIALIZE_BYTES=0 so a text body above 256 MiB can be
+  printed for the identity check. Store bytes and file counts are measured by
+  walking <root>/blobs after each commit.
+
+text.txt (1,739,461,754 bytes)
+-----------------------------------------------------------------------------
+edit  submit   store total   files  added bytes        added share
+0     5.51 s   1,739,461,754 1      1,739,461,754      100.000%
+1     5.53 s   3,478,923,508 2      1,739,461,754      100.000%
+2     5.46 s   5,218,385,262 3      1,739,461,754      100.000%
+3     5.49 s   6,957,847,016 4      1,739,461,754      100.000%
+4     5.54 s   8,697,312,866 5      1,739,465,850      100.000%
+5     5.44 s  10,436,774,620 6      1,739,461,754      100.000%
+
+binary.bin (2,093,796,556 bytes)
+-----------------------------------------------------------------------------
+edit  submit   store total    files  added bytes       added share
+0     6.71 s   1,739,461,754->12,530,571,176 total after both bodies
+1     6.61 s  14,624,367,732 8      2,093,796,556     100.000%
+2     6.70 s  16,718,164,288 9      2,093,796,556     100.000%
+3     6.68 s  18,811,960,844 10     2,093,796,556     100.000%
+4     6.65 s  20,905,761,496 11     2,093,800,652     100.000%
+5     6.77 s  22,999,558,052 12     2,093,796,556     100.000%
+
+The initial binary submit added 2,093,796,556 bytes over the text-run total;
+files went from 6 to 7. Every later edit added exactly one whole body and one
+file: there is no chunk sharing and no deduplication between revisions.

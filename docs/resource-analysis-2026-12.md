@@ -216,6 +216,21 @@ merged; the orchestrator reviews them.
    grace and protected set unchanged (this PR, records 1617-1620). The default
    history retention is unchanged by design; old revisions remain readable
    history and a retention limit remains a product decision.
+   The chunked-store PR for **#651** (records 1621-1626) now makes that
+   storage-format change: new bodies of 1 MiB or more are stored as
+   content-defined chunks under the same CAS, deduplicated by chunk digest, with
+   a `c1.` manifest naming the ordered chunks and the whole-body length, MD5 and
+   SHA-256. Existing whole-body blobs stay readable without a rewrite. Measured
+   on a reused ~1.74 GiB text body and a ~2.09 GiB binary body, one initial
+   submit and five small edits each: the base branch added one full body per
+   edit (1,739,461,754 and 2,093,796,556 bytes, 100% each, one new file); the
+   chunked branch added 0.04-0.24% per overwrite (one changed chunk) and
+   0.84-1.14% for a mid-file insertion (about five chunks), with the whole
+   12-revision workload at 87,517,454 bytes in 36 files instead of
+   22,999,558,052 bytes in 12. Submit wall time rose from ~5.5 s to ~8.0 s for
+   text and ~6.7 s to ~10 s for binary on the same loopback workload; sync and
+   print times were unchanged within noise. The default changes the on-disk
+   layout for new writes and is on unless `FORCECRAFT_CHUNK_STORE=0`.
 6. **Shelve of an empty pending changelist waits for the client read timeout**
    (P2, latency). Evidence: 120.9 s wall clock on the smoke server (reproduced
    twice); the same command with one opened file returns in 0 s; the server

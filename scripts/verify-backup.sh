@@ -135,6 +135,26 @@ is_blob_id() {
     [[ ${1:-} =~ ^[0-9a-f]{64}$ ]]
 }
 
+is_object_id() {
+    is_blob_id "${1:-}" || [[ ${1:-} =~ ^c1\.[0-9a-f]{64}$ ]]
+}
+
+object_hex() {
+    local id=${1:-}
+    printf '%s' "${id#c1.}"
+}
+
+object_rel() {
+    local id=${1:-} hex
+    hex=$(object_hex "$id")
+    printf 'blobs/%s/%s/%s' "${hex:0:2}" "${hex:2:2}" "$id"
+}
+
+manifest_field() {
+    local path=$1 key=$2
+    awk -v key="$key" '$1 == key { print $2; exit }' "$path"
+}
+
 is_size() {
     [[ ${1:-} =~ ^[0-9]+$ ]]
 }
@@ -391,7 +411,7 @@ if (( DB_OK == 1 )); then
     while IFS=$'\t' read -r kind id size digest || [[ -n ${id:-} ]]; do
         [[ -n ${id:-} ]] || continue
         digest=${digest:-}
-        if ! is_blob_id "$id"; then
+        if ! is_object_id "$id"; then
             fail "database contains a malformed blob id: '$id' ($kind)"
             continue
         fi
@@ -447,7 +467,7 @@ else
             continue
         fi
         digest=${digest:-}
-        if ! is_blob_id "$id"; then
+        if ! is_object_id "$id"; then
             fail "blobs.manifest line $line_no: malformed blob id '$id'"
             continue
         fi
@@ -481,6 +501,10 @@ if (( DB_OK == 1 && MANIFEST_OK == 1 )); then
     for id in "${REF_IDS[@]}"; do
         if [[ -z ${MAN_SEEN[$id]+x} ]]; then
             fail "database-referenced blob $id is missing from blobs.manifest"
+        elif [[ $id =~ ^c1\. ]]; then
+            # A manifest's own file size and digest are not the body's; the
+            # body size and MD5 are checked while verifying the manifest below.
+            :
         else
             if [[ ${REF_SIZE[$id]} != "${MAN_SIZE[$id]}" ]]; then
                 fail "size disagreement for blob $id: database ${REF_SIZE[$id]}, manifest ${MAN_SIZE[$id]}"
@@ -525,7 +549,7 @@ if (( ${#ALL_IDS[@]} > 0 )); then
 fi
 
 for id in "${SORTED_IDS[@]}"; do
-    rel="blobs/${id:0:2}/${id:2:2}/$id"
+    rel=$(object_rel "$id")
     path="$BUNDLE/$rel"
     if [[ -L $path ]]; then
         fail "blob is a symbolic link: $rel"
@@ -555,12 +579,54 @@ for id in "${SORTED_IDS[@]}"; do
         fail "cannot hash blob (md5): $rel"
         continue
     fi
+    hex=$(object_hex "$id")
 
-    if [[ -n ${REF_SEEN[$id]+x} ]]; then
-        if [[ $actual_size != "${REF_SIZE[$id]}" ]]; then
-            fail "size mismatch for blob $id: database records ${REF_SIZE[$id]}, found $actual_size ($rel)"
+    if [[ $id =~ ^c1\. ]]; then
+        # A chunked-body manifest: its own bytes hash to the id's hex part,
+        # while the database records the whole-body size and MD5 that the
+        # manifest must still describe. Every named chunk must also be present
+        # in the bundle with the recorded length.
+        body_size=$(manifest_field "$path" size)
+        body_md5=$(manifest_field "$path" md5)
+        if [[ -z $body_size || -z $body_md5 ]]; then
+            fail "chunked body manifest is malformed: $rel"
         fi
-        check_digest "database" "$id" "${REF_DIGEST[$id]}" "$sha" "$md5"
+        if [[ -n ${REF_SEEN[$id]+x} ]]; then
+            if [[ $body_size != "${REF_SIZE[$id]}" ]]; then
+                fail "size mismatch for chunked body $id: database records ${REF_SIZE[$id]}, manifest describes $body_size"
+            fi
+            if [[ -n ${REF_DIGEST[$id]} && ${body_md5,,} != "${REF_DIGEST[$id],,}" ]]; then
+                fail "digest mismatch for chunked body $id: database records ${REF_DIGEST[$id]}, manifest describes $body_md5"
+            fi
+        fi
+        sum=0
+        while read -r field chunk chunk_size; do
+            [[ $field == "chunk" ]] || continue
+            chunk_rel=$(object_rel "$chunk")
+            chunk_path="$BUNDLE/$chunk_rel"
+            if [[ ! -f $chunk_path ]]; then
+                fail "chunked body $id is missing chunk $chunk ($chunk_rel)"
+                continue
+            fi
+            if ! chunk_actual=$(stat -c %s -- "$chunk_path" 2>/dev/null); then
+                fail "cannot read chunk size: $chunk_rel"
+                continue
+            fi
+            if [[ $chunk_actual != "$chunk_size" ]]; then
+                fail "chunk $chunk has $chunk_actual bytes, manifest records $chunk_size"
+            fi
+            sum=$((sum + chunk_actual))
+        done <"$path"
+        if [[ -n $body_size && $sum != "$body_size" ]]; then
+            fail "chunked body $id chunks add up to $sum bytes, manifest records $body_size"
+        fi
+    else
+        if [[ -n ${REF_SEEN[$id]+x} ]]; then
+            if [[ $actual_size != "${REF_SIZE[$id]}" ]]; then
+                fail "size mismatch for blob $id: database records ${REF_SIZE[$id]}, found $actual_size ($rel)"
+            fi
+            check_digest "database" "$id" "${REF_DIGEST[$id]}" "$sha" "$md5"
+        fi
     fi
     if [[ -n ${MAN_SEEN[$id]+x} ]]; then
         if [[ $actual_size != "${MAN_SIZE[$id]}" ]]; then
@@ -568,7 +634,7 @@ for id in "${SORTED_IDS[@]}"; do
         fi
         check_digest "manifest" "$id" "${MAN_DIGEST[$id]}" "$sha" "$md5"
     fi
-    if [[ ${sha,,} != "$id" ]]; then
+    if [[ ${sha,,} != "$hex" ]]; then
         fail "corrupt blob $id: content SHA-256 is $sha ($rel)"
     fi
 done
@@ -578,7 +644,7 @@ if [[ -d $BUNDLE/blobs ]]; then
     while IFS= read -r -d '' path; do
         rel=${path#"$BUNDLE"/}
         name=${path##*/}
-        if is_blob_id "$name"; then
+        if is_object_id "$name"; then
             if [[ -z ${REF_SEEN[$name]+x} && -z ${MAN_SEEN[$name]+x} ]]; then
                 warn "unreferenced blob file: $rel"
                 extra=$((extra + 1))

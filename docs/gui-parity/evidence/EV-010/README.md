@@ -4523,3 +4523,23 @@ analysis and the other follow-up lanes.
 | [`1619-651-measurement.txt`](1619-651-measurement.txt) | #651 | Same failure sequence: 9 files / 2,129,920 bytes with 1 orphan before; 8 / 32,768 after the sweep. |
 | [`1620-651-checks.txt`](1620-651-checks.txt) | #651 | Server suites, workspace check, parity and prose checks for this PR. |
 
+
+## Chunk-level deduplication of revision bodies (issue #651, 2026-12-13)
+
+New bodies of 1 MiB or more are stored as content-defined chunks plus a `c1.`
+manifest in the existing content-addressed store. An edit stores only the
+chunks it changed; old whole-body blobs stay readable. The default changes the
+on-disk layout for new writes and `FORCECRAFT_CHUNK_STORE=0` opts out. GC
+expands every live manifest to its chunk digests, and backup manifests list
+chunks as well as bodies. Measured on reused ~1.74 GiB text and ~2.09 GiB
+binary bodies: the base added a full body per edit (100%); the branch added
+0.04-0.24% per overwrite and 0.84-1.14% per insertion.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1621-651-chunk-design.txt`](1621-651-chunk-design.txt) | #651 | Chunk rule, `c1.` manifest format, read/write paths, GC protection, backup listing, default and opt-out. |
+| [`1622-651-chunk-unit-tests.txt`](1622-651-chunk-unit-tests.txt) | #651 | 12 focused tests for stability, sharing, edit growth, reassembly, GC, legacy bodies, a missing chunk and state roundtrip; full bin suite 506 passed. |
+| [`1623-651-base-measurement.txt`](1623-651-base-measurement.txt) | #651 | Base: every edit adds one whole body and one file (100%), at fe50235. |
+| [`1624-651-branch-measurement.txt`](1624-651-branch-measurement.txt) | #651 | Branch: one changed chunk per overwrite and about five per insertion; total store 87.5 MB in 36 files for the 12-revision workload. |
+| [`1625-651-identity-restart-gc-backup.txt`](1625-651-identity-restart-gc-backup.txt) | #651 | Sync/print SHA-256 identity, restart, live GC keeping all 36 objects, checkpoint, backup, verify-backup and a served restore. |
+| [`1626-651-checks.txt`](1626-651-checks.txt) | #651 | Server, lib and client suites, workspace check, three parity matrices and document checks. |

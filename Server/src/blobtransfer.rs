@@ -74,20 +74,56 @@ pub fn canonical_blob_id(id: &str) -> Option<String> {
     }
 }
 
+/// Marker for a chunked-body manifest id. A plain blob id is 64 hex
+/// characters; this prefix plus a dot makes the two shapes disjoint.
+pub const MANIFEST_PREFIX: &str = "c1.";
+
+/// True when `id` is a chunked-body manifest id (`c1.` plus 64 hex).
+pub fn is_valid_manifest_id(id: &str) -> bool {
+    match id.strip_prefix(MANIFEST_PREFIX) {
+        Some(hex) => hex.len() == BLOB_ID_LEN && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        None => false,
+    }
+}
+
+/// True when `id` names any stored object: a whole blob/chunk (64 hex) or a
+/// chunked-body manifest (`c1.<64 hex>`). The manifest's own SHA-256 is the
+/// hex part; the prefix only distinguishes it from a whole body.
+pub fn is_valid_object_id(id: &str) -> bool {
+    is_valid_blob_id(id) || is_valid_manifest_id(id)
+}
+
+/// Hex digest part of an object id.
+pub fn object_hex(id: &str) -> &str {
+    id.strip_prefix(MANIFEST_PREFIX).unwrap_or(id)
+}
+
+/// Canonical (lowercase) form of an object id, or `None` when invalid.
+pub fn canonical_object_id(id: &str) -> Option<String> {
+    if is_valid_manifest_id(id) {
+        return Some(format!(
+            "{MANIFEST_PREFIX}{}",
+            object_hex(id).to_ascii_lowercase()
+        ));
+    }
+    canonical_blob_id(id)
+}
+
 /// CAS path for `id`: `<root>/blobs/<aa>/<bb>/<id>`.
 ///
 /// Returns `None` for an invalid id. The returned path always uses the
 /// canonical lowercase id, matching the local blob store.
 pub fn blob_path(root: &str, id: &str) -> Option<PathBuf> {
-    let id = canonical_blob_id(id)?;
+    let id = canonical_object_id(id)?;
     Some(path_for_canonical(root, &id))
 }
 
 fn path_for_canonical(root: &str, canonical_id: &str) -> PathBuf {
+    let hex = object_hex(canonical_id);
     Path::new(root)
         .join("blobs")
-        .join(&canonical_id[0..2])
-        .join(&canonical_id[2..4])
+        .join(&hex[0..2])
+        .join(&hex[2..4])
         .join(canonical_id)
 }
 
@@ -106,7 +142,7 @@ pub fn fetch_payload(id: &str) -> String {
 /// encoding defined by [`crate::repl`]. An invalid id or an unconfigured secret
 /// is rejected before a request is produced.
 pub fn fetch_request(secret: &str, id: &str) -> io::Result<Message> {
-    let id = canonical_blob_id(id).ok_or_else(invalid_blob_id)?;
+    let id = canonical_object_id(id).ok_or_else(invalid_blob_id)?;
     if secret.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -141,7 +177,7 @@ pub fn verify_fetch_request(
     let id = request
         .get_str("id")
         .ok_or_else(|| "missing blob id".to_string())?;
-    let id = canonical_blob_id(id).ok_or_else(|| "invalid blob id".to_string())?;
+    let id = canonical_object_id(id).ok_or_else(|| "invalid blob id".to_string())?;
     let timestamp = request.get_str("ts").unwrap_or_default();
     let mac = request.get_str("mac").unwrap_or_default();
     verify_mac(secret, timestamp, &fetch_payload(&id), mac, window_seconds)?;
@@ -164,7 +200,7 @@ pub fn verify_fetch_request(
 /// truncated body and keeps no partial object). Bodies are never loaded into
 /// memory; only one [`CHUNK_SIZE`] buffer is used.
 pub fn send_blob(stream: &mut impl Write, root: &str, id: &str) -> io::Result<()> {
-    let id = canonical_blob_id(id).ok_or_else(invalid_blob_id)?;
+    let id = canonical_object_id(id).ok_or_else(invalid_blob_id)?;
     let path = path_for_canonical(root, &id);
     let mut file = File::open(&path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
@@ -220,7 +256,7 @@ pub fn send_blob(stream: &mut impl Write, root: &str, id: &str) -> io::Result<()
         ));
     }
     let digest = hex_sha256(hasher.finalize().as_slice());
-    if digest != id {
+    if digest != object_hex(&id) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("blob {id} does not match its content address"),
@@ -254,7 +290,7 @@ pub fn receive_blob(
     root: &str,
     expected_id: &str,
 ) -> io::Result<u64> {
-    let expected = canonical_blob_id(expected_id).ok_or_else(invalid_blob_id)?;
+    let expected = canonical_object_id(expected_id).ok_or_else(invalid_blob_id)?;
 
     let header = decode(stream)?.ok_or_else(|| {
         io::Error::new(
@@ -269,7 +305,7 @@ pub fn receive_blob(
     let id = header
         .get_str("id")
         .ok_or_else(|| invalid_frame("blob header is missing id"))?;
-    let id = canonical_blob_id(id)
+    let id = canonical_object_id(id)
         .ok_or_else(|| invalid_frame("blob header has an invalid id"))?;
     if id != expected {
         return Err(invalid_frame("blob id does not match the requested object"));
@@ -280,7 +316,7 @@ pub fn receive_blob(
         .ok_or_else(|| invalid_frame("blob header is missing sha256"))?;
     let sha = canonical_blob_id(sha)
         .ok_or_else(|| invalid_frame("blob header has an invalid sha256"))?;
-    if sha != id {
+    if sha != object_hex(&id) {
         return Err(invalid_frame("blob digest does not match its id"));
     }
 
@@ -345,7 +381,7 @@ pub fn receive_blob(
             }
             BLOB_END_FUNC => {
                 if let Some(end_id) = frame.get_str("id") {
-                    if canonical_blob_id(end_id).as_deref() != Some(id.as_str()) {
+                    if canonical_object_id(end_id).as_deref() != Some(id.as_str()) {
                         return Err(invalid_frame(
                             "blob end frame has a mismatched id",
                         ));
@@ -359,7 +395,7 @@ pub fn receive_blob(
                     }
                 }
                 if let Some(end_sha) = frame.get_str("sha256") {
-                    if canonical_blob_id(end_sha).as_deref() != Some(id.as_str()) {
+                    if canonical_blob_id(end_sha).as_deref() != Some(object_hex(&id)) {
                         return Err(invalid_frame(
                             "blob end frame has a mismatched digest",
                         ));
@@ -371,7 +407,7 @@ pub fn receive_blob(
                     )));
                 }
                 let digest = hex_sha256(hasher.finalize().as_slice());
-                if digest != id {
+                if digest != object_hex(&id) {
                     return Err(invalid_frame(
                         "blob content does not match its content address",
                     ));
