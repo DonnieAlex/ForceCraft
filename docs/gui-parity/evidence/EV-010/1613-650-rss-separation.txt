@@ -1,0 +1,16 @@
+Issue #650 (finding of #638): server RSS tracks stored state and does not fall after idle. Separation of live state from the rest of the residency.
+
+Startup RSS of a server on the 97 MB-metadata root of the 93-minute soak (a copy of the final root, same flags):
+  80,656 kB after 8 s, 4 threads. This is the store and state loaded from disk, with no load applied.
+
+Residency during and after the 93-minute soak (docs/resource-analysis-data/server-soak-samples.csv):
+  start 18.8 MB, end of load 487 MB (peak 492 MB), idle 21 minutes flat at 317,232 kB.
+
+Reading: the 80.6 MB loaded at startup is live state. The remaining ~237 MB of the idle figure is not
+loaded store; it is the state that load builds on top of it: the bounded metadata cache (64 MiB cap),
+the bounded content cache (8 MiB cap), pooled read connections with their SQLite page caches, and
+allocator high-water from transient buffers (spool and read buffers). These parts are not separated
+by measurement here; the idle release in this PR targets the caches and the allocator.
+
+Reduced run used for the before/after (record 1614): the same workload shape at 10 minutes of load,
+peak 109.7 MB, so the release effect is shown at this scale, not at the 93-minute scale.

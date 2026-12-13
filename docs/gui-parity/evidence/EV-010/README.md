@@ -4433,3 +4433,17 @@ analysis and changes lanes (#638, #649).
 |---|---|---|
 | [`1601-648-history-cache.txt`](1601-648-history-cache.txt) | #648 | Unit-level harness: 301 entries before, 64 after, selected entry kept; GUI idle-refresh soak flat. |
 | [`1602-648-checks.txt`](1602-648-checks.txt) | #648 | GUI suite 518 passed; parity 42/42 and 70/70; workspace check and prose checks. |
+
+## Idle release of server memory (issue #650, 2026-12-13)
+
+After the server has had no connection for 60 s, it purges the metadata and
+content caches, drops pooled read connections and calls `malloc_trim` once per
+idle period. These caches are optimizations, refilled from the store on the next
+request; no stored state changes. Records 1603-1612 belong to #652, #654 and #653
+and are not on this base.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1613-650-rss-separation.txt`](1613-650-rss-separation.txt) | #650 | Loaded store 80.6 MB at startup; the remaining idle residency is caches and allocator high-water. |
+| [`1614-650-idle-release.txt`](1614-650-idle-release.txt) | #650 | Idle RSS 109.7 MB flat before; 73.8 MB after the release; load latency and throughput unchanged. |
+| [`1615-650-checks.txt`](1615-650-checks.txt) | #650 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
