@@ -68,7 +68,7 @@ added 718–727, issue #200 added 728–737, issue #203 added 738–739 and issu
 809–818, #455 added 819–828, #454 added 829–838, #457 added 839–848, #465
 added 849–858, #463 added 859–868, #467 added 869–878, #464 added 879–888 and
 #466 added 889–898). Later records extend the same set to 1226 through the merged batches, the final reviews and the two outstanding lanes. The last full workspace run recorded
-1514 tests (server 764, client 215, GUI 535); the GUI suite is 535 tests at
+1524 tests (server 772, client 215, GUI 537); the GUI suite is 537 tests at
 this head across nine unit targets, one replication integration target and two
 doc-test targets with no doc tests. Parity was rerun on 2026-12-07 in the default and store+lazy modes:
 client 69/69 and server 81/81 in both.
@@ -95,8 +95,8 @@ association boundaries, and preference labels are published in
 [`preference-label-checks.md`](preference-label-checks.md).
 Client parity: 69/69. Server parity: 81/81
 against the local reference `p4d`; both were rerun on 2026-12-07 in the default
-and store+lazy modes. The last full workspace run recorded 1514 tests (server
-764, client 215, GUI 535); the GUI suite is 535 tests at this head, across nine
+and store+lazy modes. The last full workspace run recorded 1524 tests (server
+772, client 215, GUI 537); the GUI suite is 537 tests at this head, across nine
 unit targets, one replication integration target and two empty doc-test targets.
 
 Storage-modifier semantics are documented in
