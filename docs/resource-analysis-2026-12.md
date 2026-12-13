@@ -205,9 +205,17 @@ merged; the orchestrator reviews them.
    Evidence: 5.7 MB → 592 MB and 1,774 → 69,153 files in 93 minutes (about
    6 MB per minute at this workload). Anchor: `Server/src/main.rs:22244`
    (obliterate refused), `:7681` (`gc_unreferenced_blobs`, unreferenced only).
-   Issue **#651**, documented in PR #662: `admin gcblobs` reclaimed 0 of 69,153 blobs, so there
-   are no orphans; growth is one full copy per revision. A reduction needs a storage-format change
-   and retention would break history.
+   Issue **#651**, documented in PR #662: `admin gcblobs` reclaimed 0 of 69,153
+   blobs on the 93-minute root, so the growth is one full copy per revision; a
+   reduction needs a storage-format change and retention would break history.
+   A separate failure-path probe found one real residue: a submit that passes
+   the pre-ACK quota check, publishes its spooled body, and is then rejected by
+   the re-check under the write lock leaves that body unreferenced.
+   `admin gcblobs` reclaimed it after the one-hour grace, but only when run
+   manually. The same check now runs in an hourly background sweep with the
+   grace and protected set unchanged (this PR, records 1617-1620). The default
+   history retention is unchanged by design; old revisions remain readable
+   history and a retention limit remains a product decision.
 6. **Shelve of an empty pending changelist waits for the client read timeout**
    (P2, latency). Evidence: 120.9 s wall clock on the smoke server (reproduced
    twice); the same command with one opened file returns in 0 s; the server
@@ -271,11 +279,11 @@ and their roots kept for reproduction.
 | #648 | GUI file-history cache unbounded | fixed | #656 |
 | #649 | `changes` clones every record | fixed | #655 |
 | #650 | Server memory tracks stored state | bounded fix (idle release) | #661 |
-| #651 | Blob store grows; no retention | documented; needs a storage-format change | #662 |
+| #651 | Blob store grows; no retention | documented (no orphan on soak root; retention breaks history); failure-path reclaim in this PR | #662 |
 | #652 | Empty shelve waits for timeout | fixed | #658 |
 | #653 | Proxy disk cache no default budget | fixed (default change) | #660 |
 | #654 | `sync` cost grows with stored state | fixed | #659 |
 
 Evidence records for this lane: 1594–1598; the follow-up PRs carry 1599–1602 (#655, #656),
-1603–1604 (#652), 1605–1608 (#654), 1609–1610 (#651), 1611–1613 (#653) and
-1614–1616 (#650).
+1603–1604 (#652), 1605–1608 (#654), 1609–1610 (#651 investigation), 1611–1613 (#653),
+1614–1616 (#650) and 1617–1620 (#651 failure-path reclaim).

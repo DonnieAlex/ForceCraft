@@ -4503,3 +4503,23 @@ and are not on this base.
 | [`1614-650-rss-separation.txt`](1614-650-rss-separation.txt) | #650 | Loaded store 80.6 MB at startup; the remaining idle residency is caches and allocator high-water. |
 | [`1615-650-idle-release.txt`](1615-650-idle-release.txt) | #650 | Idle RSS 109.7 MB flat before; 73.8 MB after the release; load latency and throughput unchanged. |
 | [`1616-650-checks.txt`](1616-650-checks.txt) | #650 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
+
+## Reclaim of blobs published before a failed submit (issue #651, 2026-12-13)
+
+The 93-minute soak root held no unreferenced bodies, but a separate probe found
+one failure path that does. A quota re-check runs after the spooled body has
+been published and before the revision is installed; a rejection at that point
+left an unreferenced body. The existing `admin gcblobs` check already removed it
+after the one-hour grace, but only when an operator ran the command. The same
+check now runs hourly in a background sweep, with the grace, protected set and
+digest verification unchanged. The default history retention is unchanged; a
+`+S` type and its history behave as before. Records 1594-1616 belong to the
+analysis and the other follow-up lanes.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1617-651-failure-paths.txt`](1617-651-failure-paths.txt) | #651 | Pre-publish quota rejection and an aborted upload leave no body; a post-publish quota rejection leaves one 2 MiB orphan that the manual GC reclaims only after the grace. |
+| [`1618-651-reclaim-design.txt`](1618-651-reclaim-design.txt) | #651 | Automatic hourly sweep, state lock released before the walk, grace and protected set unchanged, opt-out setting, focused tests. |
+| [`1619-651-measurement.txt`](1619-651-measurement.txt) | #651 | Same failure sequence: 9 files / 2,129,920 bytes with 1 orphan before; 8 / 32,768 after the sweep. |
+| [`1620-651-checks.txt`](1620-651-checks.txt) | #651 | Server suites, workspace check, parity and prose checks for this PR. |
+
