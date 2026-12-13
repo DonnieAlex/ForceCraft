@@ -1002,6 +1002,9 @@ fn on_theme(color: Color32) -> Color32 {
     }
 }
 const DIFF_MAX_LINES: usize = 50_000;
+/// Largest selection diffed in one window. Each file becomes a section, so the
+/// bound keeps the combined row list and the run time predictable.
+const DIFF_SECTION_MAX: usize = 10;
 const DIFF_DEFAULT_SIZE: (f32, f32) = (1120.0, 720.0);
 const DIFF_DEFAULT_POS: (f32, f32) = (220.0, 120.0);
 
@@ -7477,6 +7480,30 @@ struct DiffTarget {
     selected: Option<u32>,
 }
 
+/// One file parsed diff inside a multi-file Diff window. The window keeps a
+/// section list so several selected files share one frame without losing the
+/// per-file header, counts, binary note or error.
+#[derive(Clone)]
+struct DiffSection {
+    depot: String,
+    left: DiffSide,
+    right: DiffSide,
+    raw_rows: Vec<DiffRow>,
+    binary: bool,
+    truncated: bool,
+    note: Option<String>,
+    error: Option<String>,
+}
+
+/// One queued per-file command for a multi-file Diff window.
+#[derive(Clone)]
+struct DiffRequest {
+    target: DiffTarget,
+    left: DiffSide,
+    right: DiffSide,
+    pair: Option<(String, String)>,
+}
+
 struct DiffCommand {
     func: &'static str,
     args: Vec<String>,
@@ -7675,6 +7702,11 @@ struct DiffWindow {
     /// revision pair of one file.
     pair_left: Option<String>,
     pair_right: Option<String>,
+    /// Several files diffed in one window, one clearly separated section each.
+    /// Empty for the ordinary single-file path.
+    sections: Vec<DiffSection>,
+    queue: std::collections::VecDeque<DiffRequest>,
+    sections_mode: bool,
 
     raw_rows: Vec<DiffRow>,
     rows: Vec<DiffRow>,
@@ -7716,6 +7748,9 @@ impl Default for DiffWindow {
             selected: None,
             pair_left: None,
             pair_right: None,
+            sections: Vec::new(),
+            queue: std::collections::VecDeque::new(),
+            sections_mode: false,
             raw_rows: Vec::new(),
             rows: Vec::new(),
             chunks: Vec::new(),
@@ -18247,6 +18282,15 @@ fn empty_diff_status(error: bool) -> (Option<&'static str>, Option<&'static str>
         )
     } else {
         (None, Some("No differences."))
+    }
+}
+
+fn diff_hunk_row(text: String) -> DiffRow {
+    DiffRow {
+        kind: DiffLineKind::Hunk,
+        left_no: None,
+        right_no: None,
+        text,
     }
 }
 
@@ -33350,14 +33394,62 @@ impl App {
                         self.selected_row[MainTab::Files.index()] = None;
                         MULTI_SELECT_APPLIED
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        if std::env::var("FORCECRAFT_GUI_MULTI_ACTION")
-                            .map(|value| value.eq_ignore_ascii_case("showin"))
-                            .unwrap_or(false)
-                        {
-                            self.handle_action(Action::ShowIn(LeftTab::Depot));
+                        let action = std::env::var("FORCECRAFT_GUI_MULTI_ACTION")
+                            .map(|value| value.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        match action.as_str() {
+                            "showin" => self.handle_action(Action::ShowIn(LeftTab::Depot)),
+                            "diff" => {
+                                self.open_diff_for_selection(
+                                    DiffSide::Head,
+                                    DiffSide::Workspace,
+                                );
+                            }
+                            "diffprev" => {
+                                self.open_diff_for_selection(
+                                    DiffSide::Previous,
+                                    DiffSide::Head,
+                                );
+                            }
+                            "historyrev" => {
+                                self.active_tab = MainTab::History;
+                            }
+                            _ => {}
                         }
                     }
                 }
+            }
+        }
+        // Acceptance hook: with several History blocks loaded, select the last
+        // revision row that has a previous revision and run the block action.
+        // This exercises the per-block resolution the multi-file viewer uses.
+        static HISTORY_MULTI_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if std::env::var("FORCECRAFT_GUI_MULTI_ACTION")
+            .map(|value| value.trim().eq_ignore_ascii_case("historyrev"))
+            .unwrap_or(false)
+            && MULTI_SELECT_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+            && !HISTORY_MULTI_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+            && self.active_tab == MainTab::History
+            && self.history.blocks.len() > 1
+            && self.busy.is_none()
+            && self.queued.is_empty()
+            && self
+                .history
+                .blocks
+                .iter()
+                .all(|block| self.history.cache.contains_key(&block.key))
+        {
+            let rows = self.history_rows();
+            if let Some(index) = rows
+                .iter()
+                .rposition(|row| row.revision.is_some_and(|revision| revision > 1))
+            {
+                self.selected_rows[MainTab::History.index()] = [index].into_iter().collect();
+                self.selected_row[MainTab::History.index()] = Some(index);
+                self.history.selected_revision = rows.get(index).and_then(|row| row.revision);
+                self.history_diff_previous();
+                HISTORY_MULTI_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if APPLIED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -35987,6 +36079,11 @@ impl App {
     }
 
     fn history_depot_path(&self) -> String {
+        if self.active_tab == MainTab::History {
+            if let Some((path, _)) = self.history_row_targets().first() {
+                return path.clone();
+            }
+        }
         if let Some(block) = self.history.blocks.first() {
             return block.depot.clone();
         }
@@ -36006,6 +36103,65 @@ impl App {
             }
         }
         self.history_file_path()
+    }
+
+    /// Every selected History revision row as `(depot, revision)`. Rows in
+    /// several file blocks carry their own depot, so a revision action does not
+    /// fall back to the first block.
+    fn history_row_targets(&self) -> Vec<(String, u32)> {
+        if self.active_tab != MainTab::History || self.history.blocks.is_empty() {
+            return Vec::new();
+        }
+        // A single block builds its rows directly: history_rows() for that case
+        // asks history_depot_path for the block path, and this helper is part of
+        // that path lookup.
+        let rows = if self.history.blocks.len() == 1 {
+            let block = &self.history.blocks[0];
+            if block.mode == HistoryMode::File {
+                self.history
+                    .cache
+                    .get(&block.key)
+                    .map(|entry| self.history_file_rows_for(&block.depot, entry))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.history_rows()
+        };
+        let mut targets: Vec<(String, u32)> = self.selected_rows[MainTab::History.index()]
+            .iter()
+            .filter_map(|index| rows.get(*index))
+            .filter(|row| !row.span_all && !row.placeholder)
+            .filter_map(|row| Some((row.path.clone()?, row.revision?)))
+            .collect();
+        targets.sort();
+        targets.dedup();
+        targets
+    }
+
+    /// Selected revision rows, or the single selected revision when no row is
+    /// individually selected. This is the target list every revision action
+    /// uses, so a multi-file History view acts on the block the row names.
+    fn history_action_targets(&self) -> Vec<(String, u32)> {
+        let targets = self.history_row_targets();
+        if !targets.is_empty() {
+            return targets;
+        }
+        if !self.history_is_file() {
+            return Vec::new();
+        }
+        match self.history.selected_revision {
+            Some(revision) => {
+                let depot = self.history_depot_path();
+                if depot.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(depot, revision)]
+                }
+            }
+            None => Vec::new(),
+        }
     }
 
     /// Depot folder shown by folder history. The selected tree folder wins;
@@ -39029,6 +39185,23 @@ impl App {
     }
 
     fn open_diff_for_selection(&mut self, left: DiffSide, right: DiffSide) {
+        let paths = self.diff_selection_paths();
+        if paths.len() > 1 {
+            let skipped = paths.len().saturating_sub(DIFF_SECTION_MAX);
+            let requests = self.diff_requests_for_selection(left, right);
+            if requests.len() == 1 {
+                if let Some(request) = requests.into_iter().next() {
+                    self.open_diff_target(request.target, request.left, request.right);
+                }
+                return;
+            }
+            if requests.is_empty() {
+                self.status = "Select a file with a known depot path to diff.".to_string();
+                return;
+            }
+            self.open_diff_sections(requests, skipped);
+            return;
+        }
         if let Some(reason) = self.single_target_reason("Diff") {
             self.status = reason;
             return;
@@ -39038,6 +39211,161 @@ impl App {
             return;
         };
         self.open_diff_target(target, left, right);
+    }
+
+    /// Depot paths of every selected file. Folders are not diffed here; the
+    /// folder comparison keeps its own window. Rows and tree selections both
+    /// resolve through the shared selection helper.
+    fn diff_selection_paths(&self) -> Vec<String> {
+        let mut paths = Vec::new();
+        for target in self.selected_targets(self.active_tab) {
+            if !target.is_file {
+                continue;
+            }
+            let depot = if !target.depot_path.is_empty() {
+                target.depot_path.clone()
+            } else if target.path.starts_with("//") {
+                target.path.clone()
+            } else {
+                self.depot_path_for_local(&target.path).unwrap_or_default()
+            };
+            if depot.starts_with("//") && !paths.contains(&depot) {
+                paths.push(depot);
+            }
+        }
+        paths
+    }
+
+    /// One request per selected file, bounded by [`DIFF_SECTION_MAX`].
+    fn diff_requests_for_selection(&self, left: DiffSide, right: DiffSide) -> Vec<DiffRequest> {
+        self.diff_selection_paths()
+            .iter()
+            .take(DIFF_SECTION_MAX)
+            .filter_map(|path| self.diff_request_for_path(path, left, right))
+            .collect()
+    }
+
+    fn diff_request_for_path(
+        &self,
+        path: &str,
+        left: DiffSide,
+        right: DiffSide,
+    ) -> Option<DiffRequest> {
+        let target = self.diff_target_for_path(path.to_string())?;
+        Some(DiffRequest {
+            target,
+            left,
+            right,
+            pair: None,
+        })
+    }
+
+    /// Open one Diff window with one separated section per selected file. The
+    /// commands run one at a time on the existing diff job so output capture
+    /// and parsing stay in the single-file code path.
+    fn open_diff_sections(&mut self, requests: Vec<DiffRequest>, skipped: usize) {
+        self.diff.open = true;
+        self.diff.sections_mode = true;
+        self.diff.sections.clear();
+        self.diff.queue = requests.into_iter().collect();
+        self.diff.depot = self
+            .diff
+            .queue
+            .front()
+            .map(|request| request.target.depot.clone())
+            .unwrap_or_default();
+        self.diff.error = None;
+        self.diff.note = None;
+        self.diff.binary = false;
+        self.diff.truncated = false;
+        self.diff.raw_rows.clear();
+        self.diff.rows.clear();
+        self.diff.chunks.clear();
+        self.diff.added = 0;
+        self.diff.removed = 0;
+        self.diff.chunk = 0;
+        self.diff.scroll_to = Some(0);
+        self.diff.capture.clear();
+        self.diff.capture_truncated = false;
+        self.diff.loading = true;
+        let count = self.diff.queue.len();
+        self.push(format!("fcc: diff {count} selected file(s)"), false);
+        self.status = if skipped > 0 {
+            format!(
+                "Diffing {count} files; {skipped} more selected files are beyond the {DIFF_SECTION_MAX}-file bound."
+            )
+        } else {
+            format!("Diffing {count} files…")
+        };
+        if !self.start_next_diff_section() {
+            self.diff.loading = false;
+        }
+    }
+
+    /// Start the next queued per-file diff. Returns false when the queue is
+    /// empty; a command that cannot start becomes an error section and the
+    /// loop moves on instead of stopping the window.
+    fn start_next_diff_section(&mut self) -> bool {
+        loop {
+            let Some(request) = self.diff.queue.pop_front() else {
+                return false;
+            };
+            self.diff.depot = request.target.depot.clone();
+            self.diff.head = request.target.head;
+            self.diff.have = request.target.have;
+            self.diff.selected = request.target.selected;
+            self.diff.left = request.left;
+            self.diff.right = request.right;
+            self.diff.pair_left = request.pair.as_ref().map(|pair| pair.0.clone());
+            self.diff.pair_right = request.pair.as_ref().map(|pair| pair.1.clone());
+            self.diff.capture.clear();
+            self.diff.capture_truncated = false;
+            self.diff.raw_rows.clear();
+            self.diff.rows.clear();
+            self.diff.chunks.clear();
+            self.diff.added = 0;
+            self.diff.removed = 0;
+            self.diff.binary = false;
+            self.diff.truncated = false;
+            self.diff.note = None;
+            self.diff.error = None;
+            let command = match self.diff_command() {
+                Ok(command) => command,
+                Err(reason) => {
+                    self.diff.sections.push(DiffSection {
+                        depot: self.diff.depot.clone(),
+                        left: self.diff.left,
+                        right: self.diff.right,
+                        raw_rows: Vec::new(),
+                        binary: false,
+                        truncated: false,
+                        note: None,
+                        error: Some(reason),
+                    });
+                    continue;
+                }
+            };
+            self.diff.loading = true;
+            let queued_before = self.queued.len();
+            self.start(Job::Diff, command.func, command.args);
+            let queued_after = self.queued.len();
+            if self.busy != Some(Job::Diff) && queued_after == queued_before {
+                self.diff.sections.push(DiffSection {
+                    depot: self.diff.depot.clone(),
+                    left: self.diff.left,
+                    right: self.diff.right,
+                    raw_rows: Vec::new(),
+                    binary: false,
+                    truncated: false,
+                    note: None,
+                    error: Some(
+                        "Could not start the diff command; see the Log pane.".to_string(),
+                    ),
+                });
+                continue;
+            }
+            return true;
+        }
     }
 
     fn open_diff_for_path(&mut self, path: &str, left: DiffSide, right: DiffSide) {
@@ -39053,6 +39381,9 @@ impl App {
     /// parsing, rendering, export and image fallbacks stay in one place.
     fn open_diff_pair_paths(&mut self, left: String, right: String) {
         self.diff.open = true;
+        self.diff.sections_mode = false;
+        self.diff.sections.clear();
+        self.diff.queue.clear();
         self.diff.depot = left.clone();
         self.diff.head = None;
         self.diff.have = None;
@@ -39091,6 +39422,9 @@ impl App {
 
     fn open_diff_target(&mut self, target: DiffTarget, left: DiffSide, right: DiffSide) {
         self.diff.open = true;
+        self.diff.sections_mode = false;
+        self.diff.sections.clear();
+        self.diff.queue.clear();
         self.diff.depot = target.depot;
         self.diff.head = target.head;
         self.diff.have = target.have;
@@ -39132,6 +39466,33 @@ impl App {
     }
 
     fn reload_diff(&mut self) {
+        if self.diff.sections_mode {
+            let requests: Vec<DiffRequest> = self
+                .diff
+                .sections
+                .iter()
+                .filter_map(|section| {
+                    let target = self.diff_target_for_path(section.depot.clone())?;
+                    Some(DiffRequest {
+                        target,
+                        left: section.left,
+                        right: section.right,
+                        pair: None,
+                    })
+                })
+                .collect();
+            if requests.is_empty() {
+                return;
+            }
+            self.diff.error = None;
+            self.diff.sections.clear();
+            self.diff.queue = requests.into_iter().collect();
+            self.diff.loading = true;
+            if !self.start_next_diff_section() {
+                self.diff.loading = false;
+            }
+            return;
+        }
         if self.diff.depot.is_empty() {
             return;
         }
@@ -40960,6 +41321,10 @@ impl App {
             return;
         }
         self.diff.loading = false;
+        if self.diff.sections_mode {
+            self.finish_diff_section(error);
+            return;
+        }
         if self.diff.capture_truncated {
             self.diff.capture.clear();
             self.diff.capture_truncated = false;
@@ -41024,7 +41389,69 @@ impl App {
         }
     }
 
+    /// Parse the finished per-file command into a section and start the next
+    /// file. After the last section the composite row list is rebuilt.
+    fn finish_diff_section(&mut self, error: bool) {
+        let (raw_rows, binary, truncated, note, error_text) = if self.diff.capture_truncated {
+            (
+                Vec::new(),
+                false,
+                true,
+                Some(format!(
+                    "The diff output is larger than {} MiB; it was not loaded.",
+                    preview_diff_max_mib()
+                )),
+                None,
+            )
+        } else if self.diff.capture.trim().is_empty() {
+            let (error, note) = empty_diff_status(error);
+            (
+                Vec::new(),
+                false,
+                false,
+                note.map(str::to_string),
+                error.map(str::to_string),
+            )
+        } else {
+            match parse_diff_text_with_limit(
+                &self.diff.capture,
+                preview_diff_max_bytes(),
+            ) {
+                Ok(parsed) => (
+                    parsed.rows,
+                    parsed.binary,
+                    parsed.truncated,
+                    parsed.note,
+                    error.then(|| {
+                        "The diff command reported an error; see the Log pane.".to_string()
+                    }),
+                ),
+                Err(reason) => (Vec::new(), false, false, None, Some(reason)),
+            }
+        };
+        self.diff.sections.push(DiffSection {
+            depot: self.diff.depot.clone(),
+            left: self.diff.left,
+            right: self.diff.right,
+            raw_rows,
+            binary,
+            truncated,
+            note,
+            error: error_text,
+        });
+        self.diff.capture.clear();
+        self.diff.capture_truncated = false;
+        if !self.start_next_diff_section() {
+            self.diff.loading = false;
+            self.rebuild_diff_view();
+        }
+    }
+
     fn rebuild_diff_view(&mut self) {
+        if self.diff.sections_mode {
+            self.rebuild_diff_sections();
+            return;
+        }
         let (rows, chunks, added, removed) =
             build_diff_view(&self.diff.raw_rows, self.diff.whitespace);
         self.diff.rows = rows;
@@ -41041,6 +41468,82 @@ impl App {
                 self.diff.scroll_to = Some(0);
             }
         }
+    }
+
+    /// Flatten every per-file section into the existing row model: a header
+    /// row names the file and its sides, then the file own rows follow. Chunk
+    /// offsets move with the rows so the chunk controls keep working.
+    fn rebuild_diff_sections(&mut self) {
+        let mut rows: Vec<DiffRow> = Vec::new();
+        let mut chunks: Vec<DiffChunk> = Vec::new();
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut truncated = false;
+        for section in &self.diff.sections {
+            let base = rows.len();
+            let (section_rows, section_chunks, section_added, section_removed) =
+                if section.binary || section.raw_rows.is_empty() {
+                    (Vec::new(), Vec::new(), 0, 0)
+                } else {
+                    build_diff_view(&section.raw_rows, self.diff.whitespace)
+                };
+            let header = format!(
+                "{}  —  {} vs {}  (+{} / −{})",
+                section.depot,
+                section.left.label(),
+                section.right.label(),
+                section_added,
+                section_removed
+            );
+            rows.push(DiffRow {
+                kind: DiffLineKind::Hunk,
+                left_no: None,
+                right_no: None,
+                text: header,
+            });
+            if let Some(error) = &section.error {
+                rows.push(diff_hunk_row(format!("Error: {error}")));
+            } else if section.binary {
+                rows.push(diff_hunk_row(
+                    section
+                        .note
+                        .clone()
+                        .unwrap_or_else(|| "Binary file: a text diff is not available.".to_string()),
+                ));
+            } else if section_rows.is_empty() {
+                rows.push(diff_hunk_row(
+                    section
+                        .note
+                        .clone()
+                        .unwrap_or_else(|| "No differences.".to_string()),
+                ));
+            } else {
+                for mut chunk in section_chunks {
+                    chunk.start += base + 1;
+                    chunks.push(chunk);
+                }
+                rows.extend(section_rows);
+            }
+            truncated |= section.truncated;
+            rows.push(DiffRow {
+                kind: DiffLineKind::Hunk,
+                left_no: None,
+                right_no: None,
+                text: String::new(),
+            });
+            added += section_added;
+            removed += section_removed;
+        }
+        self.diff.rows = rows;
+        self.diff.chunks = chunks;
+        self.diff.added = added;
+        self.diff.removed = removed;
+        self.diff.binary = false;
+        self.diff.truncated = truncated;
+        self.diff.error = None;
+        self.diff.note = None;
+        self.diff.chunk = 0;
+        self.diff.scroll_to = Some(0);
     }
 
     fn jump_to_diff_chunk(&mut self, index: usize) {
@@ -53741,29 +54244,14 @@ impl App {
         unsupported_view_row(columns, &message)
     }
 
-    fn history_selected_revisions(&self) -> Vec<u32> {
-        if self.active_tab != MainTab::History || !self.history_is_file() {
-            return Vec::new();
-        }
-        let rows = self.history_rows();
-        let mut revisions: Vec<u32> = self.selected_rows[MainTab::History.index()]
-            .iter()
-            .filter_map(|index| rows.get(*index))
-            .filter(|row| !row.span_all)
-            .filter_map(|row| row.revision)
-            .collect();
-        if revisions.is_empty() {
-            if let Some(revision) = self.history.selected_revision {
-                revisions.push(revision);
-            }
-        }
-        revisions.sort_unstable();
-        revisions.dedup();
-        revisions
-    }
-
     fn history_selected_revision(&self) -> Option<u32> {
-        if self.active_tab != MainTab::History || !self.history_is_file() {
+        if self.active_tab != MainTab::History {
+            return None;
+        }
+        if let Some((_, revision)) = self.history_action_targets().first() {
+            return Some(*revision);
+        }
+        if !self.history_is_file() {
             return None;
         }
         self.history.selected_revision
@@ -57511,8 +57999,16 @@ impl App {
     fn draw_diff_window_body(&mut self, ui: &mut egui::Ui) -> bool {
         let mut close = false;
         ui.set_min_width(620.0);
-        let file_name = basename(&self.diff.depot).to_string();
-        let depot = self.diff.depot.clone();
+        let file_name = if self.diff.sections_mode {
+            format!("{} files", self.diff.sections.len().max(self.diff.queue.len()))
+        } else {
+            basename(&self.diff.depot).to_string()
+        };
+        let depot = if self.diff.sections_mode {
+            String::new()
+        } else {
+            self.diff.depot.clone()
+        };
         ui.horizontal(|ui| {
             ui.label(RichText::new(file_name).strong().size(15.0).color(theme_text()));
             ui.label(
@@ -57533,7 +58029,14 @@ impl App {
 
         let mut pair_changed = false;
         ui.horizontal(|ui| {
-            if let (Some(left), Some(right)) =
+            if self.diff.sections_mode {
+                ui.label(
+                    RichText::new("One section per selected file; the sections share this window.")
+                        .size(11.0)
+                        .color(theme_text_soft()),
+                );
+                ui.separator();
+            } else if let (Some(left), Some(right)) =
                 (self.diff.pair_left.clone(), self.diff.pair_right.clone())
             {
                 ui.label("File pair:");
@@ -57576,7 +58079,7 @@ impl App {
                         .color(theme_text_soft()),
                 );
             }
-            if self.diff.right == DiffSide::Workspace {
+            if !self.diff.sections_mode && self.diff.right == DiffSide::Workspace {
                 if let (Some(have), Some(head)) = (self.diff.have, self.diff.head) {
                     if have != head {
                         ui.label(
@@ -58293,33 +58796,34 @@ impl App {
         if self.active_tab != MainTab::History {
             return Some("Open the History tab and select a file revision.".to_string());
         }
-        if !self.history_is_file() {
-            return Some(
-                "This action needs file history; folder history has no file revision target."
-                    .to_string(),
-            );
-        }
-        if self.history.blocks.len() > 1 {
-            return Some(
-                "Select one file history block before using a revision action; the viewer is showing several files."
-                    .to_string(),
-            );
-        }
         if !self.connected {
             return Some("Open a connection before using revision actions.".to_string());
         }
         if self.busy.is_some() {
             return Some("Another operation is running; wait for it to finish.".to_string());
         }
-        let depot = self.history_depot_path();
-        if depot.is_empty() {
-            return Some("Select a file in the depot tree or Files view first.".to_string());
+        let targets = self.history_action_targets();
+        if targets.is_empty() {
+            if !self.history_is_file() {
+                return Some(
+                    "This action needs file history; folder history has no file revision target."
+                        .to_string(),
+                );
+            }
+            if self.history.selected_revision.is_none() {
+                return Some("Select a revision row first.".to_string());
+            }
+            let depot = self.history_depot_path();
+            if depot.is_empty() {
+                return Some("Select a file in the depot tree or Files view first.".to_string());
+            }
+            if !depot.starts_with("//") {
+                return Some("The selected file is not mapped to a depot path.".to_string());
+            }
+            return None;
         }
-        if !depot.starts_with("//") {
-            return Some("The selected file is not mapped to a depot path.".to_string());
-        }
-        if self.history.selected_revision.is_none() {
-            return Some("Select a revision row first.".to_string());
+        if targets.iter().any(|(depot, _)| !depot.starts_with("//")) {
+            return Some("A selected revision is not mapped to a depot path.".to_string());
         }
         None
     }
@@ -58332,22 +58836,32 @@ impl App {
         if let Some(reason) = self.history_file_context_reason() {
             return Some(reason);
         }
-        match self.history_selected_revision() {
-            Some(rev) if rev > 1 => None,
-            Some(_) => Some("This revision has no previous revision.".to_string()),
-            None => Some("Select a revision row first.".to_string()),
+        let targets = self.history_action_targets();
+        if targets.is_empty() {
+            return Some("Select a revision row first.".to_string());
         }
+        if targets.iter().all(|(_, rev)| *rev <= 1) {
+            return Some("The selected revision has no previous revision.".to_string());
+        }
+        None
     }
 
     fn history_diff_selected_reason(&self) -> Option<String> {
         if let Some(reason) = self.history_file_context_reason() {
             return Some(reason);
         }
-        let count = self.selected_rows[MainTab::History.index()]
-            .len()
-            .max(usize::from(self.history.selected_revision.is_some()));
-        match count {
-            2 => None,
+        let targets = self.history_action_targets();
+        match targets.len() {
+            2 => {
+                if targets[0].0 != targets[1].0 {
+                    Some(
+                        "Diff 2 compares two revisions of one file; select both rows in the same file block."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
             0 | 1 => Some("Select exactly two revision rows (Ctrl+click).".to_string()),
             _ => Some("Select at most two revisions to diff.".to_string()),
         }
@@ -58357,14 +58871,8 @@ impl App {
         if self.active_tab != MainTab::History {
             return Some("Open the History tab and select a file revision.".to_string());
         }
-        if !self.history_is_file() {
+        if self.history_action_targets().is_empty() && !self.history_is_file() {
             return Some("Preview is available for file history, not folder history.".to_string());
-        }
-        if self.history.blocks.len() > 1 {
-            return Some(
-                "Select one file history block before previewing; the viewer is showing several files."
-                    .to_string(),
-            );
         }
         if !self.connected {
             return Some("Open a connection before previewing a depot revision.".to_string());
@@ -58433,24 +58941,55 @@ impl App {
         }
     }
 
+    /// One `path#rev` operand per selected revision row. Kept separate from the
+    /// handler so the per-block resolution is testable without starting a job.
+    fn history_get_revision_specs(&self) -> Vec<String> {
+        self.history_action_targets()
+            .into_iter()
+            .map(|(depot, revision)| format!("{depot}#{revision}"))
+            .collect()
+    }
+
     fn history_get_revision(&mut self) {
         if let Some(reason) = self.history_get_revision_reason() {
             self.status = reason;
             return;
         }
-        let depot = self.history_depot_path();
-        let Some(rev) = self.history_selected_revision() else {
+        let specs = self.history_get_revision_specs();
+        if specs.is_empty() {
             self.status = "Select a revision row first.".to_string();
             return;
+        }
+        let target = if specs.len() == 1 {
+            specs[0].clone()
+        } else {
+            format!("{} selected revisions", specs.len())
         };
-        let spec = format!("{depot}#{rev}");
-        self.push(format!("fcc: user-sync {spec}"), false);
-        self.start(Job::Sync, "user-sync", vec![spec.clone()]);
+        self.push(format!("fcc: user-sync {}", specs.join(" ")), false);
+        self.start(Job::Sync, "user-sync", specs);
         if self.busy == Some(Job::Sync) {
             self.refresh_after_history_sync = true;
-            self.get_revision_target = Some(spec.clone());
-            self.status = format!("Getting {depot}#{rev}…");
+            self.get_revision_target = Some(target.clone());
+            self.status = format!("Getting {target}…");
         }
+    }
+
+    /// Previous-vs-selected requests for every revision row with a previous
+    /// revision. A row at #1 is skipped, not a reason to refuse the others.
+    fn history_previous_diff_requests(&self) -> Vec<DiffRequest> {
+        self.history_action_targets()
+            .into_iter()
+            .filter(|(_, revision)| *revision > 1)
+            .filter_map(|(depot, revision)| {
+                let target = self.diff_target_for_path(depot)?;
+                Some(DiffRequest {
+                    target,
+                    left: DiffSide::Revision(revision - 1),
+                    right: DiffSide::Revision(revision),
+                    pair: None,
+                })
+            })
+            .collect()
     }
 
     fn history_diff_previous(&mut self) {
@@ -58458,11 +58997,21 @@ impl App {
             self.status = reason;
             return;
         }
-        let depot = self.history_depot_path();
-        let Some(rev) = self.history_selected_revision() else {
+        let requests = self.history_previous_diff_requests();
+        if requests.is_empty() {
+            self.status = "The selected revision has no previous revision.".to_string();
             return;
-        };
-        self.open_diff_for_path(&depot, DiffSide::Revision(rev - 1), DiffSide::Revision(rev));
+        }
+        let skipped = self
+            .history_action_targets()
+            .len()
+            .saturating_sub(requests.len());
+        if requests.len() == 1 {
+            let request = requests.into_iter().next().unwrap();
+            self.open_diff_target(request.target, request.left, request.right);
+            return;
+        }
+        self.open_diff_sections(requests, skipped);
     }
 
     fn history_diff_selected(&mut self) {
@@ -58470,16 +59019,20 @@ impl App {
             self.status = reason;
             return;
         }
-        let revisions = self.history_selected_revisions();
-        let depot = self.history_depot_path();
-        if revisions.len() == 2 {
+        let targets = self.history_action_targets();
+        if targets.len() == 2 && targets[0].0 == targets[1].0 {
+            let depot = &targets[0].0;
+            let mut revisions = [targets[0].1, targets[1].1];
+            revisions.sort_unstable();
             self.open_diff_for_path(
-                &depot,
+                depot,
                 DiffSide::Revision(revisions[0]),
                 DiffSide::Revision(revisions[1]),
             );
         } else {
-            self.status = "Select exactly two revision rows (Ctrl+click).".to_string();
+            self.status =
+                "Diff 2 compares two revisions of one file; select both rows in the same file block."
+                    .to_string();
         }
     }
 
@@ -58509,15 +59062,22 @@ impl App {
             self.status = reason;
             return;
         }
-        let depot = self.history_depot_path();
-        let Some(rev) = self.history_selected_revision() else {
+        let targets = self.history_action_targets();
+        let Some((depot, rev)) = targets.first().cloned() else {
             return;
         };
         let target = self.file_target_for_raw(&depot);
         self.open_tlv_for_target(&target);
         if self.busy == Some(Job::TlvFilelog) {
             self.tlv.pending_high = Some(rev);
-            self.status = format!("Annotating {depot}#{rev}…");
+            let extra = targets.len().saturating_sub(1);
+            self.status = if extra > 0 {
+                format!(
+                    "Annotating {depot}#{rev}… {extra} more selected revision(s) stay unannotated in one window."
+                )
+            } else {
+                format!("Annotating {depot}#{rev}…")
+            };
         }
     }
 
@@ -100613,23 +101173,147 @@ mod multi_selection_tests {
     }
 
     #[test]
-    fn revision_actions_explain_a_multi_file_history_selection() {
-        let (mut app, _settings) = test_app("multi-history-reason");
+    fn a_selected_row_in_one_block_drives_the_revision_actions() {
+        let (mut app, _settings) = test_app("multi-history-block-action");
         app.active_tab = MainTab::History;
+        let a = "//depot/a.txt".to_string();
+        let b = "//depot/b.txt".to_string();
+        let key_a = "one".to_string();
+        let key_b = "two".to_string();
         app.history.blocks = vec![
             HistoryBlock {
-                depot: "//depot/a.txt".to_string(),
+                depot: a.clone(),
+                key: key_a.clone(),
+                mode: HistoryMode::File,
+            },
+            HistoryBlock {
+                depot: b.clone(),
+                key: key_b.clone(),
+                mode: HistoryMode::File,
+            },
+        ];
+        app.history.cache.insert(
+            key_a,
+            HistoryCacheEntry {
+                file_nodes: vec![revision(&a, 2)],
+                loaded: true,
+                ..HistoryCacheEntry::default()
+            },
+        );
+        app.history.cache.insert(
+            key_b,
+            HistoryCacheEntry {
+                file_nodes: vec![revision(&b, 3)],
+                loaded: true,
+                ..HistoryCacheEntry::default()
+            },
+        );
+        let rows = app.history_rows();
+        let b_row = rows
+            .iter()
+            .position(|row| row.revision == Some(3))
+            .expect("block b revision row");
+        app.selected_rows[MainTab::History.index()] = [b_row].into_iter().collect();
+        app.selected_row[MainTab::History.index()] = Some(b_row);
+
+        app.connected = true;
+        assert!(app.history_file_context_reason().is_none());
+        assert_eq!(app.history_depot_path(), b);
+        assert_eq!(app.history_selected_revision(), Some(3));
+        assert_eq!(app.history_get_revision_specs(), vec![format!("{b}#3")]);
+    }
+
+    #[test]
+    fn revision_rows_across_blocks_sync_and_diff_each_file() {
+        let (mut app, _settings) = test_app("multi-history-block-batch");
+        app.active_tab = MainTab::History;
+        let a = "//depot/a.txt".to_string();
+        let b = "//depot/b.txt".to_string();
+        app.history.blocks = vec![
+            HistoryBlock {
+                depot: a.clone(),
                 key: "one".to_string(),
                 mode: HistoryMode::File,
             },
             HistoryBlock {
-                depot: "//depot/b.txt".to_string(),
+                depot: b.clone(),
                 key: "two".to_string(),
                 mode: HistoryMode::File,
             },
         ];
-        let reason = app.history_file_context_reason().unwrap();
-        assert!(reason.contains("several files"));
+        app.history.cache.insert(
+            "one".to_string(),
+            HistoryCacheEntry {
+                file_nodes: vec![revision(&a, 2)],
+                loaded: true,
+                ..HistoryCacheEntry::default()
+            },
+        );
+        app.history.cache.insert(
+            "two".to_string(),
+            HistoryCacheEntry {
+                file_nodes: vec![revision(&b, 3)],
+                loaded: true,
+                ..HistoryCacheEntry::default()
+            },
+        );
+        let rows = app.history_rows();
+        let a_row = rows
+            .iter()
+            .position(|row| row.revision == Some(2))
+            .expect("block a revision row");
+        let b_row = rows
+            .iter()
+            .position(|row| row.revision == Some(3))
+            .expect("block b revision row");
+        app.selected_rows[MainTab::History.index()] =
+            [a_row, b_row].into_iter().collect();
+        app.selected_row[MainTab::History.index()] = Some(b_row);
+        app.connected = true;
+
+        assert_eq!(
+            app.history_get_revision_specs(),
+            vec![format!("{a}#2"), format!("{b}#3")]
+        );
+
+        let requests = app.history_previous_diff_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].target.depot, a);
+        assert_eq!(requests[0].left, DiffSide::Revision(1));
+        assert_eq!(requests[0].right, DiffSide::Revision(2));
+        assert_eq!(requests[1].target.depot, b);
+        assert_eq!(requests[1].left, DiffSide::Revision(2));
+        assert_eq!(requests[1].right, DiffSide::Revision(3));
+    }
+
+    #[test]
+    fn a_selection_of_two_files_opens_one_section_per_file() {
+        let (mut app, _settings) = test_app("multi-diff-sections");
+        app.active_tab = MainTab::Files;
+        app.busy = Some(Job::Files);
+        app.files = vec![
+            file_entry("//depot/a.txt"),
+            file_entry("//depot/b.txt"),
+        ];
+        app.selected_rows[MainTab::Files.index()] = [0, 1].into_iter().collect();
+        app.selected_row[MainTab::Files.index()] = Some(1);
+
+        app.open_diff_for_selection(DiffSide::Head, DiffSide::Workspace);
+        assert!(app.diff.open);
+        assert!(app.diff.sections_mode);
+        assert_eq!(app.diff.queue.len(), 1);
+        let command = app.queued.pop_back().expect("first diff command");
+        assert_eq!(command.func, "user-diff");
+        assert_eq!(command.args, vec!["-du", "//depot/a.txt"]);
+
+        app.diff.capture = "1c1\n< old\n---\n> new\n".to_string();
+        app.finish_diff(false);
+        let command = app.queued.pop_back().expect("second diff command");
+        assert_eq!(command.args, vec!["-du", "//depot/b.txt"]);
+        app.diff.capture = "1c1\n< old\n---\n> new\n".to_string();
+        app.finish_diff(false);
+        assert_eq!(app.diff.sections.len(), 2);
+        assert!(!app.diff.loading);
     }
 
     #[test]
@@ -100707,7 +101391,9 @@ mod multi_selection_tests {
         assert!(app.status.contains("of 2"), "{}", app.status);
         assert!(!app.status.contains("one item at a time"), "{}", app.status);
         assert!(app.selected_file_target().is_err());
-        assert!(app.single_target_reason("Diff").is_some());
+        // Diff is a batch action now: one request per selected file.
+        let requests = app.diff_requests_for_selection(DiffSide::Head, DiffSide::Workspace);
+        assert_eq!(requests.len(), 2);
     }
 }
 

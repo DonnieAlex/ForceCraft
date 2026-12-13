@@ -1,0 +1,65 @@
+EV-010 1657 — multi-file diff and per-block revision actions (issue #673 M2, 2026-12-13)
+
+Diff
+----
+A selection of two or more files now opens one Diff window with one clearly
+separated section per file. Each section keeps its own depot header, side pair,
+added/removed counts, binary note or error. The commands run one at a time on
+the existing diff job, so capture, parsing, whitespace filtering, chunk
+navigation and text export stay in the single-file code path. Sections are
+bounded at 10; a larger selection names how many files were left out. A folder
+in the selection keeps using the folder comparison and is not diffed here.
+
+The action that used the generic single-target refusal no longer does:
+`open_diff_for_selection` resolves every selected file and opens the section
+window. The refusal remains only for the tools that still need one target.
+
+Revision actions
+----------------
+History rows carry their own depot, so revision actions now resolve the row the
+user selected instead of the first history block:
+
+- Get Revision syncs every selected revision row in one command
+  (`path#rev path#rev`).
+- Diff Prev opens a per-file section window for every selected row with a
+  previous revision; a row at #1 is skipped, not a reason to refuse the others.
+- Diff 2 accepts two rows in the same file block and names the exact reason
+  when they come from different files.
+- Preview and Annotate use the selected row's block path and revision. Annotate
+  opens one window and says how many further selected rows stay unannotated.
+- The old "select one file history block" refusal is gone from the shared
+  context check. A folder block still has no file revision target.
+
+Tests (GUI binary, `--test-threads=4`)
+--------------------------------------
+- `a_selected_row_in_one_block_drives_the_revision_actions`
+- `revision_rows_across_blocks_sync_and_diff_each_file`
+- `a_selection_of_two_files_opens_one_section_per_file`
+- `history_rows_show_separated_blocks_with_each_files_revisions`
+- `single_target_actions_name_the_multi_selection_refusal` updated: Diff is a
+  batch action now and produces two requests for two selected files.
+- full GUI suite: 537 passed, 0 failed, 1 ignored.
+
+The single-block row lookup deliberately builds its rows directly; using
+`history_rows()` there would ask `history_depot_path()` for the block path and
+recurse. That path is now a one-way lookup.
+
+Live frames
+-----------
+Frame 1658: two depot files selected, Diff opened. The window title reads
+"2 files"; the first section shows `//depot/src/hello.txt — Head Revision vs
+Workspace (+1 / −0)` with the pending line, and the second shows
+`//depot/src/main.rs — Head Revision vs Workspace (+0 / −0)` with
+"No differences.". The status/log line reads `fcc: diff 2 selected file(s)`.
+
+Frame 1659: two History blocks loaded (main.rs then hello.txt). The hook selects
+the last revision row with a previous revision (hello.txt #2, second block) and
+runs Diff Prev. The Diff window shows `Left: Revision #1`, `Right: Revision #2`
+and the single change between the two seeded hello.txt revisions; the History
+pane behind it shows the two blocks and the selected edit row. This exercises
+the per-block target rather than the first block.
+
+Both captures used the disposable screenshot driver with a loopback server and
+the acceptance hooks (`FORCECRAFT_GUI_MULTISELECT`,
+`FORCECRAFT_GUI_MULTI_ACTION=diff|historyrev`). No pointer input was used, and
+the helper stopped the GUI and server it started.

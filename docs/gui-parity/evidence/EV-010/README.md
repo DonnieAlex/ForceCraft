@@ -4627,3 +4627,19 @@ was filed separately: the rotated audit segment has no chain anchor (#683).
 | [`1651-671-m4-audit-rotation.txt`](1651-671-m4-audit-rotation.txt) | #671 | 64,000 audited writes, rotation at 256.0 MiB, 64,007/64,007 lines, both segments chain-verified; anchor gap #683. |
 | [`1652-671-summary.txt`](1652-671-summary.txt) | #671 | One table of the four measured results and the filed defect. |
 | [`1653-671-checks.txt`](1653-671-checks.txt) | #671 | Harness outcomes, evidence index, prose and diff checks. |
+
+## Multi-file diff and per-block revision actions (issue #673 M2, 2026-12-13)
+
+A multi-file selection now opens one Diff window with a separated section per
+file (bounded at 10). History revision actions resolve the selected row's block:
+Get Revision syncs every selected row, Diff Prev opens per-file sections,
+Diff 2 stays a same-file pair with an explicit cross-file reason, and Preview
+and Annotate follow the selected block. Records 1657-1660 hold the design, the
+two live frames and the checks.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1657-673-m2-diff-blocks.txt`](1657-673-m2-diff-blocks.txt) | #673 | Sectioned diff model, per-row revision targets, focused GUI tests and the two live frames. |
+| [`1658-673-m2-multi-diff-frame.png`](1658-673-m2-multi-diff-frame.png) | #673 | "2 files" Diff window with hello.txt (+1/-0) and main.rs (No differences) in separate sections. |
+| [`1659-673-m2-history-block-frame.png`](1659-673-m2-history-block-frame.png) | #673 | Second History block selected; Diff Prev opens hello.txt #1 vs #2. |
+| [`1660-673-m2-checks.txt`](1660-673-m2-checks.txt) | #673 | GUI suite 537 passed; live run stopped every process; prose and diff checks. |
