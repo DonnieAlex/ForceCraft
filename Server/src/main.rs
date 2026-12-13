@@ -37117,6 +37117,58 @@ mod stream_creation_tests {
     }
 
     #[test]
+    fn plain_auto_add_stays_text_and_syncs_read_only() {
+        let body = b"#!/bin/sh\necho hi\n";
+        let (root, state, workspace_s) =
+            ft_workspace("filetype-auto-plain", &[("run.sh", body)]);
+        let local = format!("{workspace_s}/run.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let add = cwd_args("user-add", &workspace_s, &[local.as_str()]);
+        let submit = cwd_args("user-submit", &workspace_s, &["-d", "plain add"]);
+        let mut detection = Message::new();
+        detection
+            .put("func", "dm-OpenFile")
+            .put("path", local.as_str())
+            .put("fileType", "text");
+        run(
+            &root,
+            &state,
+            &[
+                add,
+                detection,
+                submit,
+                ft_lbr(&local),
+                ft_write(body),
+                ft_submitted(),
+                ft_commit(&workspace_s),
+            ],
+        );
+        {
+            let st = state.read_ok();
+            assert_eq!(
+                st.files.get("//depot/run.sh").expect("run record").head_type,
+                "text"
+            );
+        }
+
+        let sync = cwd_args("user-sync", &workspace_s, &["-f", "//depot/run.sh"]);
+        let frames = run(&root, &state, &[sync]);
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("sync open frame");
+        assert_eq!(open.get_str("fileType"), Some("text"));
+        assert_eq!(open.get_str("perms"), Some("ro"));
+        assert_eq!(open.get_str("type"), Some("000"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn auto_type_add_uses_the_client_checkfile_detection() {
         let (root, state, workspace_s) =
             ft_workspace("filetype-auto", &[("tool.bin", b"\x00binary\x01")]);

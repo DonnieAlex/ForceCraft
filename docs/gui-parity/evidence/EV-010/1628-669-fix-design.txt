@@ -1,0 +1,25 @@
+EV-010 1628 — executable-bit parity fix (issue #669, 2026-12-13)
+
+Change: Client/src/session.rs adds detect_add_filetype, used only by the
+check-file reply for an automatic add. It keeps the text/binary shape detected
+from the bytes and drops the local execute modifier. The existing
+detect_local_filetype is unchanged for reconcile, which still reports the local
+shape with +x as before.
+
+Consequences:
+- add of a 755 local file without -t records text; sync writes 444.
+- add -t text+x (or a typemap row that selects +x) bypasses the automatic
+  detector; the revision keeps text+x and sync writes 555.
+- explicit -t binary, text, +w and other modifiers are unchanged.
+- no sync, ordering, access-check or storage semantics change.
+
+Tests:
+- Client/src/session.rs: detected_type_marks_binary_bytes_and_the_execute_bit
+  now also asserts detect_add_filetype(run.sh 755) == "text" and the same for a
+  binary file with the execute bit.
+- Server/src/main.rs: plain_auto_add_stays_text_and_syncs_read_only drives an
+  automatic add of a 755 script through submit and sync and asserts the stored
+  type is text, the download advertises fileType text and perms ro, and the
+  numeric token stays 000.
+- The existing executable_writeable_type_reports_workspace_bits_on_sync keeps
+  the explicit +x case at perms rox.

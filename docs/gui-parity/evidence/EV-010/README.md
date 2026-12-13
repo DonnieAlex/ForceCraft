@@ -4543,3 +4543,18 @@ binary bodies: the base added a full body per edit (100%); the branch added
 | [`1624-651-branch-measurement.txt`](1624-651-branch-measurement.txt) | #651 | Branch: one changed chunk per overwrite and about five per insertion; total store 87.5 MB in 36 files for the 12-revision workload. |
 | [`1625-651-identity-restart-gc-backup.txt`](1625-651-identity-restart-gc-backup.txt) | #651 | Sync/print SHA-256 identity, restart, live GC keeping all 36 objects, checkpoint, backup, verify-backup and a served restore. |
 | [`1626-651-checks.txt`](1626-651-checks.txt) | #651 | Server, lib and client suites, workspace check, three parity matrices and document checks. |
+
+## Executable-bit parity for an automatic add (issue #669, 2026-12-13)
+
+The client behaviour matrix failed only on the mode of a file added without an
+explicit type. The add reply folded the local 755 mode into the revision type,
+so the stored type was text+x and the sync path wrote 555. The automatic add
+now records only the text/binary shape; an explicit `-t` or a typemap row still
+selects +x and still syncs executable.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1627-669-attribution.txt`](1627-669-attribution.txt) | #669 | The add reply carries the local execute bit, the depot record stores text+x, and sync applies the stored type; both clients transfer identical bytes. |
+| [`1628-669-fix-design.txt`](1628-669-fix-design.txt) | #669 | Automatic add keeps only the shape; explicit and typemap types are untouched; focused client and server tests. |
+| [`1629-669-measurement.txt`](1629-669-measurement.txt) | #669 | Client parity 68/69 before, 69/69 after; plain add 444 and the explicit +x type still executable. |
+| [`1630-669-checks.txt`](1630-669-checks.txt) | #669 | Client and server suites, workspace check, both parity matrices, prose, evidence index and diff check. |
