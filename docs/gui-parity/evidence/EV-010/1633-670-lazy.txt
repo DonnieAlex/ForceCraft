@@ -1,0 +1,30 @@
+EV-010 1633 — lazy-revision mode on the same root and workload (issue #670, 2026-12-13)
+
+Same root, server and workload as EV-010 1632 with
+FORCECRAFT_METADATA_LAZY_REVISIONS=1.
+
+  whole-repository map only:
+    startup            16,040 kB
+    after `files -m 1` 62,872 kB
+    after idle         62,484 kB
+  full sync workload:
+    startup            16,236 kB
+    after files+sync  105,684 kB
+    after idle         92,160 kB
+
+Default row for comparison: 62,412 kB after the map, 92,308 kB after the sync
+workload. The difference is within run-to-run noise.
+
+Why the flag is inert on this path: startup in store mode defers the file map
+(`files_loaded=false`, zero rows) and never reaches the eager lazy pass. A
+whole-repository command later materializes the map through the snapshot
+fallback, which does not re-run the lazy pass. The store backend serves
+targeted reads, so deferral is correct; only the fallback misses the pass.
+
+Bounded experiment (not kept): applying the lazy pass at the end of the
+fallback dropped 12,001 single-revision histories. Resident-only RSS stayed at
+62,856 -> 62,872 kB (no change) and post-sync idle RSS measured 102,432 kB
+versus 92,308 kB for the default. The map still holds every file record; the
+dropped histories are small, and the extra pass did not return heap. No
+command semantics changed, but there was no memory improvement, so the change
+was reverted and this is recorded as the floor.

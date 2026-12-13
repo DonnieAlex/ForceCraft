@@ -1,0 +1,25 @@
+EV-010 1631 — rebuilt root for the residency measurement (issue #670, 2026-12-13)
+
+The 93-minute soak root of issue #638 was not present on this host, so a root
+of the same row scale was rebuilt from the metadata acceptance harness:
+
+  scripts/acceptance-1m.sh --files 20000 --body-bytes 4096 \
+    --root parity-work/670-root --timeout 600 --keep
+
+The harness seeds one real submitted file and clones synthetic file/revision
+rows from it. Offline, 8,000 of the synthetic files then received revisions 2-7
+so the root would carry the same revision density as the soak root.
+
+Final composition:
+
+  files                 20,001
+  revisions             68,001
+  have rows             20,002
+  metadata.db           46.6 MB
+  blob store            79 MB (4 KiB distinct bodies)
+  seed                   20001 files, 68001 revisions (93-minute root:
+                         19,850 files, 69,153 revisions, 97 MB metadata)
+
+The root is lean compared with the original byte size because the synthetic
+records use short JSON bodies; file, revision and have counts match the
+measured scale, which is what the resident map is made of.

@@ -865,6 +865,66 @@ and never overwrites a file the client has open: it records a resolve conflict
 against the opened base revision and advances the have record to the new head
 ([`96`](gui-parity/evidence/EV-010/96-sync-open-protection.txt)).
 
+## Resident state, cache and allocator — 20,001 files / 68,001 revisions (2026-12-13, issue #670)
+
+The 93-minute soak root from issue #638 was no longer present. A rebuilt root
+of the same row scale was used: 20,001 files, 68,001 revisions, 20,002 have
+rows, 46.6 MB `metadata.db`, 79 MB of 4 KiB blobs. The root lives under
+`parity-work/670-root`. Server flags: `FORCECRAFT_METADATA_STORE=1`, loopback,
+release build; 4 KiB bodies. RSS was sampled from `/proc/<pid>/status`
+(`VmRSS`, `VmHWM`), 8 s after the listener opened, after the workload and every
+10 s through a 90 s idle window. The server releases caches 60 s after the last
+connection.
+
+| Measurement | default | lazy revisions |
+|---|---:|---:|
+| Process before the file map is materialized | 16.0 MiB | 16.0 MiB |
+| After a whole-repository command loads the file map | 62.9 MiB | 62.9 MiB |
+| After a 20,001-file sync workload | 105.7 MiB | 105.7 MiB |
+| Idle 60-90 s after the workload (release ran) | 92.3 MiB | 92.2 MiB |
+| Peak RSS during the workload (`VmHWM`) | 105.7 MiB | 105.7 MiB |
+
+Decomposition at this scale:
+
+- **Resident state**: 46.9 MiB above the process baseline, 62.9 MiB total.
+  This is the materialized file, revision and have map that a
+  whole-repository `files`/`sync`/`archive` command must walk. It cannot be
+  dropped without changing the ordering or access answers of those commands.
+- **Droppable cache**: the idle release returned 13.4 MiB (105.7 -> 92.3 MiB),
+  which is the content cache (8 MiB cap), pooled read connections and the
+  trimmed allocator pages.
+- **Allocator high-water**: 29.4 MiB remains above the resident floor after
+  the release (92.3 - 62.9 MiB). It is retained heap from the sync buffers and
+  spool allocations, not stored state; `malloc_trim` cannot return it while the
+  arena is fragmented.
+
+Lazy-revision mode makes no measurable difference here. The idletime flag is
+applied to a full eager startup, but a store-backed load defers the file map;
+the later whole-map fallback does not re-run the lazy pass. Forcing the pass
+after the fallback dropped 12,001 single-revision histories and left resident
+RSS at 62.7 MiB (default 62.7 MiB) and post-sync idle RSS at 102.4 MiB
+(default 92.3 MiB), so the experiment was not kept. A single-revision history
+is small next to the rest of the record, and dropping it does not remove the
+record from the map.
+
+Exact commands (from the worktree; the same root is reused):
+
+```sh
+export ROOT=parity-work/670-root
+FORCECRAFT_ROOT=$ROOT FORCECRAFT_PORT=26205 FORCECRAFT_BIND=127.0.0.1 \
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_SUPERUSER=admin \
+  parity-work/target/release/forcecraft > parity-work/670-server.log 2>&1 &
+# create a client spec rooted at a fresh workspace, then force the full map:
+fcc files -m 1 //depot/...
+# sample VmRSS/VmHWM from /proc/<pid>/status after 8 s
+fcc sync -f //depot/...
+# sample again, then every 10 s for 90 s (the release runs after 60 s quiet)
+```
+
+Reproduction evidence: EV-010 [`1631`](gui-parity/evidence/EV-010/1631-670-root.txt),
+[`1632`](gui-parity/evidence/EV-010/1632-670-resident-table.txt),
+[`1633`](gui-parity/evidence/EV-010/1633-670-lazy.txt).
+
 ## Limits of these numbers
 
 - The CLI profiles cover 64 clients and 128–256 concurrent commands; the storm

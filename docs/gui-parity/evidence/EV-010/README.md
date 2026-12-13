@@ -4543,3 +4543,18 @@ binary bodies: the base added a full body per edit (100%); the branch added
 | [`1624-651-branch-measurement.txt`](1624-651-branch-measurement.txt) | #651 | Branch: one changed chunk per overwrite and about five per insertion; total store 87.5 MB in 36 files for the 12-revision workload. |
 | [`1625-651-identity-restart-gc-backup.txt`](1625-651-identity-restart-gc-backup.txt) | #651 | Sync/print SHA-256 identity, restart, live GC keeping all 36 objects, checkpoint, backup, verify-backup and a served restore. |
 | [`1626-651-checks.txt`](1626-651-checks.txt) | #651 | Server, lib and client suites, workspace check, three parity matrices and document checks. |
+
+## Resident state, cache and allocator at soak scale (issue #670, 2026-12-13)
+
+A rebuilt root of the 93-minute soak's row scale measured the resident file
+map, the cache the idle path can drop, and the allocator that stays. Lazy
+revision mode was measured on the same root; it does not change the resident
+set because the deferred store load skips the lazy pass and the later full-map
+fallback dominates. Records 1631-1634 are the lane's evidence.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1631-670-root.txt`](1631-670-root.txt) | #670 | Rebuilt equivalent: 20,001 files, 68,001 revisions, 20,002 have rows, 46.6 MB metadata. |
+| [`1632-670-resident-table.txt`](1632-670-resident-table.txt) | #670 | Resident 62.9 MB, 13.4 MB released by idle, 29.4 MB retained allocator high-water, 105.7 MB peak. |
+| [`1633-670-lazy.txt`](1633-670-lazy.txt) | #670 | Lazy mode is inert on the deferred load; forcing it dropped 12,001 histories with no RSS gain, so it was not kept. |
+| [`1634-670-checks.txt`](1634-670-checks.txt) | #670 | Root build, four measured server lifetimes, workspace check, lazy suites, prose and diff check. |
