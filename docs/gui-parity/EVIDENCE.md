@@ -92,12 +92,16 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > in `evidence/EV-010/README.md`. Records 1573 onward belong to later lanes;
 > no earlier record was renumbered.
 >
+> Ctrl+Shift+G lane (2026-12-13): records 1573-1582 cover the Get Latest chord.
+> It is an editable registry command that reuses the Get Latest path and the
+> disabled-case status text, its labels read the stored chord, and it yields
+> only to a focused text edit. They are named in `evidence/EV-010/README.md`.
+> No earlier record was renumbered.
 > Workspace fstat lane (2026-12-13, issue #644): records 1583-1592 cover the
 > stream-depot and workspace-path fstat fix, the refusal analysis, the reference
 > comparison, the removed basename fallback, focused tests, the live check, the
 > parity runs and the summary. They are named in `evidence/EV-010/README.md`.
-> Records 1573-1582 belong to another lane, so the in-tree index check reports
-> the gap until both lanes are merged. No earlier record was renumbered.
+> No earlier record was renumbered.
 >
 > EV-006 is deliberately a directory link. The parallel RE effort owns its file
 > names; do not invent or create files under `docs/re/`. When a file lands, add

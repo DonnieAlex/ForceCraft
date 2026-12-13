@@ -4362,3 +4362,31 @@ rather than invented file sections. Revision-row tools remain single-file by
 design and refuse a multi-block selection explicitly. Live frames for the new
 History blocks and Get Latest batches are owned by the acceptance run after
 this change; the records above are focused and build-level evidence.
+
+## Ctrl+Shift+G dispatches Get Latest (2026-12-13)
+
+Ctrl+Shift+G is an editable registry command, so it dispatches the same Get
+Latest path as the menu item and shows the same status text in each disabled
+case. The label in the Actions and context menus and the toolbar tooltip come
+from the stored chord. The chord yields only to a focused text edit; a focused
+table or tree does not block it. This lane owns 1573-1582; earlier ranges are
+unchanged.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1573-chord-routing-design.txt`](1573-chord-routing-design.txt) | Shortcut registry | Editable GetLatest command; dispatch moved into one method; reserved entry removed. |
+| [`1574-chord-focus-gate.txt`](1574-chord-focus-gate.txt) | Focus | Only a focused text edit blocks the chord; tree, table and folder cases tested. |
+| [`1575-chord-disabled-reasons.txt`](1575-chord-disabled-reasons.txt) | Disabled cases | No selection, outside the workspace root and no root show the menu's status text. |
+| [`1576-chord-collision-test.txt`](1576-chord-collision-test.txt) | Collisions | Default chords are unique and unreserved; a rebind to the chord is refused. |
+| [`1577-menu-label-registry.txt`](1577-menu-label-registry.txt) | Menu label | The Actions menu item shows the stored chord, so a rebind changes the label. |
+| [`1578-gui-suite-count.txt`](1578-gui-suite-count.txt) | Tests | GUI suite 517 passed, 0 failed; test-fixture fixes recorded. |
+| [`1579-live-environment.txt`](1579-live-environment.txt) | Live check | Disposable loopback server, small seed, stale workspace, input path and the compositor note. |
+| [`1580-live-have-before-after.txt`](1580-live-have-before-after.txt) | Live check | Stale hello.txt: have #1 before and #2 after, bytes changed. |
+| [`1581-live-dispatch-observations.txt`](1581-live-dispatch-observations.txt) | Live check | The job's refresh line is shown; no command echo for the file path. |
+| [`1582-checks-summary.txt`](1582-checks-summary.txt) | Checks | Check, test, prose, evidence-index and cleanup results. |
+
+Residual: the live run covered one stale file selected in the depot tree. The
+table path, multi-file and folder selections are covered by focused tests only.
+The file branch of Get Latest writes no command-echo line to the Log panel.
+Other editable commands (Find File, Revision Graph, Time-lapse, and the rest)
+still show their literal chords in menus; only Get Latest reads the registry.

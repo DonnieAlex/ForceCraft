@@ -1,0 +1,16 @@
+Dispatch observations (2026-12-13)
+
+- After the chord, the GUI Log panel shows the sync job's own line:
+  "//depot/src/hello.txt#2 - refreshing <workspace A>/src/hello.txt".
+- The Log panel did not show a command-echo line such as "user-sync -f ..." for
+  the tree path in this run. The Workspaces branch of Get Latest writes its own
+  command line; the file branch writes none. The dispatch is therefore shown by
+  the job's refresh line and by the read-back in record 1580, not by a command
+  echo. Adding that echo would be a separate change.
+- The Notification Center held only an unrelated local update notice.
+- The disposable server log holds admission counters only, with no per-command
+  entries, so it does not evidence the dispatch by itself.
+
+Checked and not run in this lane: the chord from the table, a multi-file
+selection and a folder selection in the live GUI. Those paths are covered by
+the focused tests in record 1574.

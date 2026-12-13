@@ -1,0 +1,16 @@
+GUI suite (2026-12-13)
+
+Command: cargo test -p forcecraft-gui -- --test-threads=4, with
+RUST_TEST_THREADS=4 and CARGO_BUILD_JOBS=4, under CPU set 0,8,16,24.
+Result: 517 passed, 0 failed, 1 ignored. The baseline of 507 is unchanged; the
+ten new tests are in get_latest_shortcut_tests.
+
+First run: six of the new tests failed. The fixture left the connection dialog
+open (it opens when the app is unconfigured), and the modal guard then blocked
+every chord. The text-focus test had passed only because nothing fired. The
+fixture now marks the app configured and closes that dialog. The text-focus
+test was checked again after the fix.
+
+The no-root test first started a real sync because the workspace root falls
+back to the process cwd. It now clears the cwd and sets busy, so no process is
+started.

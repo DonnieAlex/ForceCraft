@@ -1,0 +1,15 @@
+Checks and cleanup (2026-12-13)
+
+- cargo check -p forcecraft-gui (test targets included): clean.
+- cargo test -p forcecraft-gui -- --test-threads=4: 517 passed, 0 failed,
+  1 ignored (record 1578).
+- scripts/tests/test-gui-screenshot.sh: 44 passed, 0 failed, with TMPDIR set
+  to the lane's scratch directory.
+- ./scripts/check-original-prose.sh: ok.
+- scripts/check-evidence-index.sh: ok through 1582 after this lane.
+- git diff --check: clean.
+- rustfmt is not installed for this toolchain; added lines were checked by
+  hand against the 100-column limit.
+
+Cleanup: the GUI, the disposable server and the private compositor were
+stopped. A process scan afterwards found no process from the run.

@@ -23,6 +23,7 @@ use forcecraft_client::stream::{
     short_name as stream_short_name,
 };
 use forcecraft_client::ui::Ui;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
@@ -5097,10 +5098,11 @@ enum ShortcutCommand {
     Timelapse,
     TypemapEditor,
     Print,
+    GetLatest,
 }
 
 impl ShortcutCommand {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::RenameMove,
         Self::GoTo,
         Self::SystemInfo,
@@ -5111,6 +5113,7 @@ impl ShortcutCommand {
         Self::Timelapse,
         Self::TypemapEditor,
         Self::Print,
+        Self::GetLatest,
     ];
 
     fn index(self) -> usize {
@@ -5125,6 +5128,7 @@ impl ShortcutCommand {
             Self::Timelapse => 7,
             Self::TypemapEditor => 8,
             Self::Print => 9,
+            Self::GetLatest => 10,
         }
     }
 
@@ -5140,6 +5144,7 @@ impl ShortcutCommand {
             Self::Timelapse => "timelapse",
             Self::TypemapEditor => "typemap_editor",
             Self::Print => "print",
+            Self::GetLatest => "get_latest",
         }
     }
 
@@ -5155,6 +5160,7 @@ impl ShortcutCommand {
             Self::Timelapse => "Time-lapse View",
             Self::TypemapEditor => "Typemap Editor",
             Self::Print => "Print",
+            Self::GetLatest => "Get Latest Revision",
         }
     }
 
@@ -5170,6 +5176,7 @@ impl ShortcutCommand {
             Self::Timelapse => "Ctrl+Shift+T",
             Self::TypemapEditor => "Ctrl+Shift+A",
             Self::Print => "Ctrl+P",
+            Self::GetLatest => "Ctrl+Shift+G",
         }
     }
 
@@ -5185,6 +5192,7 @@ impl ShortcutCommand {
             Self::Timelapse => Action::Timelapse,
             Self::TypemapEditor => Action::TypemapEditor,
             Self::Print => Action::Print,
+            Self::GetLatest => Action::GetLatest,
         }
     }
 
@@ -5193,6 +5201,19 @@ impl ShortcutCommand {
     fn needs_text_focus_gate(self) -> bool {
         matches!(self, Self::RenameMove | Self::HelpContents)
     }
+
+    /// Get Latest yields only to a text edit. A focused table or tree is not
+    /// text input, so the chord still works from either of them.
+    fn blocked_by_text_edit(self, ctx: &egui::Context) -> bool {
+        self == Self::GetLatest && text_edit_has_focus(ctx)
+    }
+}
+
+/// egui reports any focused widget as keyboard input, so a focused table would
+/// look like a text field. Only a focused text edit has stored text state.
+fn text_edit_has_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
 /// A parsed chord is stored in canonical form so different spellings cannot
@@ -5413,7 +5434,6 @@ fn reserved_shortcut_owner(chord: &str) -> Option<&'static str> {
         "Ctrl+D" => Some("diff against have label"),
         "Ctrl+N" => Some("new changelist label"),
         "Ctrl+T" => Some("folder history label"),
-        "Ctrl+Shift+G" => Some("get latest label"),
         "Ctrl+Shift+D" => Some("diff files against label"),
         "Ctrl+Shift+X" => Some("shelve label"),
         "F5" => Some("refresh all label"),
@@ -18248,7 +18268,7 @@ fn diff_display_text(row: &DiffRow) -> &str {
 enum MenuNode {
     Item {
         label: String,
-        shortcut: &'static str,
+        shortcut: Cow<'static, str>,
         enabled: bool,
         checked: bool,
         icon: Option<&'static str>,
@@ -18271,7 +18291,7 @@ enum MenuNode {
 fn item(label: impl Into<String>, action: Action) -> MenuNode {
     MenuNode::Item {
         label: label.into(),
-        shortcut: "",
+        shortcut: "".into(),
         enabled: true,
         checked: false,
         icon: None,
@@ -18280,10 +18300,14 @@ fn item(label: impl Into<String>, action: Action) -> MenuNode {
     }
 }
 
-fn item_sc(label: impl Into<String>, shortcut: &'static str, action: Action) -> MenuNode {
+fn item_sc(
+    label: impl Into<String>,
+    shortcut: impl Into<Cow<'static, str>>,
+    action: Action,
+) -> MenuNode {
     MenuNode::Item {
         label: label.into(),
-        shortcut,
+        shortcut: shortcut.into(),
         enabled: true,
         checked: false,
         icon: None,
@@ -18294,13 +18318,13 @@ fn item_sc(label: impl Into<String>, shortcut: &'static str, action: Action) -> 
 
 fn item_sc_state(
     label: impl Into<String>,
-    shortcut: &'static str,
+    shortcut: impl Into<Cow<'static, str>>,
     enabled: bool,
     action: Action,
 ) -> MenuNode {
     MenuNode::Item {
         label: label.into(),
-        shortcut,
+        shortcut: shortcut.into(),
         enabled,
         checked: false,
         icon: None,
@@ -18311,13 +18335,13 @@ fn item_sc_state(
 
 fn item_sc_reason(
     label: impl Into<String>,
-    shortcut: &'static str,
+    shortcut: impl Into<Cow<'static, str>>,
     action: Action,
     reason: Option<String>,
 ) -> MenuNode {
     MenuNode::Item {
         label: label.into(),
-        shortcut,
+        shortcut: shortcut.into(),
         enabled: reason.is_none(),
         checked: false,
         icon: None,
@@ -18329,7 +18353,7 @@ fn item_sc_reason(
 fn item_icon(label: impl Into<String>, icon: &'static str, action: Action) -> MenuNode {
     MenuNode::Item {
         label: label.into(),
-        shortcut: "",
+        shortcut: "".into(),
         enabled: true,
         checked: false,
         icon: Some(icon),
@@ -18338,10 +18362,10 @@ fn item_icon(label: impl Into<String>, icon: &'static str, action: Action) -> Me
     }
 }
 
-fn item_disabled(label: impl Into<String>, shortcut: &'static str) -> MenuNode {
+fn item_disabled(label: impl Into<String>, shortcut: impl Into<Cow<'static, str>>) -> MenuNode {
     MenuNode::Item {
         label: label.into(),
-        shortcut,
+        shortcut: shortcut.into(),
         enabled: false,
         checked: false,
         icon: None,
@@ -18352,12 +18376,12 @@ fn item_disabled(label: impl Into<String>, shortcut: &'static str) -> MenuNode {
 
 fn item_disabled_reason(
     label: impl Into<String>,
-    shortcut: &'static str,
+    shortcut: impl Into<Cow<'static, str>>,
     reason: impl Into<String>,
 ) -> MenuNode {
     MenuNode::Item {
         label: label.into(),
-        shortcut,
+        shortcut: shortcut.into(),
         enabled: false,
         checked: false,
         icon: None,
@@ -18369,7 +18393,7 @@ fn item_disabled_reason(
 fn item_check(label: impl Into<String>, checked: bool, action: Action) -> MenuNode {
     MenuNode::Item {
         label: label.into(),
-        shortcut: "",
+        shortcut: "".into(),
         enabled: true,
         checked,
         icon: None,
@@ -18385,7 +18409,7 @@ fn item_check_disabled(
 ) -> MenuNode {
     MenuNode::Item {
         label: label.into(),
-        shortcut: "",
+        shortcut: "".into(),
         enabled: false,
         checked,
         icon: None,
@@ -18636,7 +18660,7 @@ fn paint_menu_popup(
                             painter.text(
                                 Pos2::new(row.right() - 24.0, row.center().y),
                                 Align2::RIGHT_CENTER,
-                                *shortcut,
+                                shortcut.as_ref(),
                                 app_font(13.0),
                                 if *enabled { theme_text_dim() } else { theme_text_disabled() },
                             );
@@ -41294,6 +41318,39 @@ impl App {
         None
     }
 
+    /// Runs the editable global chord for this frame. A saved overlap is refused
+    /// before it reaches this path; a hand-edited settings file with an overlap
+    /// dispatches nothing and raises a visible warning.
+    fn dispatch_global_shortcut(&mut self, ctx: &egui::Context) {
+        let table_has_focus = ctx.memory(|memory| {
+            memory.has_focus(Id::new(("fc-table-body", self.active_tab.index())))
+        });
+        let shortcut_command = (!self.modal_open())
+            .then(|| {
+                ctx.input(|input| {
+                    let invalid = shortcut_collisions(&self.shortcuts.chords);
+                    if !invalid.is_empty()
+                        && self.shortcuts.chords.iter().any(|raw| {
+                            ShortcutChord::parse(raw)
+                                .is_some_and(|chord| chord.pressed(input))
+                        })
+                    {
+                        self.shortcut_warning = Some(invalid[0].clone());
+                    }
+                    shortcut_input_action(input, &self.shortcuts)
+                })
+            })
+            .flatten();
+        if let Some(command) = shortcut_command {
+            let blocked_by_text = (command.needs_text_focus_gate() && ctx.wants_keyboard_input())
+                || command.blocked_by_text_edit(ctx);
+            let blocked_by_table = command == ShortcutCommand::RenameMove && table_has_focus;
+            if !blocked_by_text && !blocked_by_table {
+                self.handle_action(command.action());
+            }
+        }
+    }
+
     /// True while a menu, popup or dialog owns the keyboard. Table shortcuts
     /// must not run behind another surface.
     fn modal_open(&self) -> bool {
@@ -42445,7 +42502,7 @@ impl App {
             ),
             MenuNode::Item {
                 label: dynamic_edit,
-                shortcut: "",
+                shortcut: "".into(),
                 enabled: selected_spec.is_some(),
                 checked: false,
                 icon: None,
@@ -42458,7 +42515,7 @@ impl App {
             },
             MenuNode::Item {
                 label: dynamic_delete,
-                shortcut: "",
+                shortcut: "".into(),
                 enabled: selected_spec.is_some(),
                 checked: false,
                 icon: None,
@@ -42829,7 +42886,7 @@ impl App {
         let actions = vec![
             item_sc(
                 "Get Latest Revision",
-                "Ctrl+Shift+G",
+                self.shortcuts.chord(ShortcutCommand::GetLatest).to_string(),
                 Action::GetLatest,
             ),
             item_sc_reason(
@@ -43661,6 +43718,10 @@ impl App {
                     refresh_reason,
                 };
                 let refresh_tooltip = refresh_active_view_tooltip(refresh_reason);
+                let get_latest_tooltip = format!(
+                    "Get latest revision ({})",
+                    self.shortcuts.chord(ShortcutCommand::GetLatest)
+                );
                 let buttons: [(&str, &str, f32, &str, bool, Action); 11] = [
                     (
                         "Refresh",
@@ -43674,7 +43735,7 @@ impl App {
                         "Get Latest",
                         "get_latest",
                         77.0,
-                        "Get latest revision (Ctrl+Shift+G)",
+                        get_latest_tooltip.as_str(),
                         !busy && has,
                         Action::GetLatest,
                     ),
@@ -62460,7 +62521,11 @@ impl App {
         );
         match menu.kind {
             CtxKind::TreeFolder => vec![
-                item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
+                item_sc(
+                    "Get Latest Revision",
+                    self.shortcuts.chord(ShortcutCommand::GetLatest).to_string(),
+                    Action::GetLatest,
+                ),
                 item_sc_reason(
                     "Open With…",
                     "",
@@ -62619,7 +62684,11 @@ impl App {
                     openwith_context_reason.clone(),
                 ),
                 item("Manage Associations…", Action::ManageAssociations),
-                item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
+                item_sc(
+                    "Get Latest Revision",
+                    self.shortcuts.chord(ShortcutCommand::GetLatest).to_string(),
+                    Action::GetLatest,
+                ),
                 item_sc_reason(
                     "Check Out...",
                     "Ctrl+E",
@@ -62730,7 +62799,11 @@ impl App {
                     openwith_context_reason.clone(),
                 ),
                 item("Manage Associations…", Action::ManageAssociations),
-                item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
+                item_sc(
+                    "Get Latest Revision",
+                    self.shortcuts.chord(ShortcutCommand::GetLatest).to_string(),
+                    Action::GetLatest,
+                ),
                 item_sc_reason(
                     "Check Out...",
                     "Ctrl+E",
@@ -63303,7 +63376,7 @@ impl App {
                     tear_entry,
                     MenuNode::Item {
                         label: "Close Tab".to_string(),
-                        shortcut: "",
+                        shortcut: "".into(),
                         enabled: tab.is_some(),
                         checked: false,
                         icon: None,
@@ -64952,7 +65025,7 @@ impl App {
                     .iter()
                     .map(|tab| MenuNode::Item {
                         label: tab.label().to_string(),
-                        shortcut: tab_shortcut(*tab),
+                        shortcut: tab_shortcut(*tab).into(),
                         enabled: true,
                         checked: false,
                         icon: Some(tab.icon()),
@@ -76637,7 +76710,7 @@ impl App {
             let reason = self.custom_tool_reason(tool, context, detected.as_ref());
             entries.push(MenuNode::Item {
                 label: tool.name.clone(),
-                shortcut: "",
+                shortcut: "".into(),
                 enabled: reason.is_none(),
                 checked: false,
                 icon: Some("settings"),
@@ -78997,35 +79070,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
-        // The editable global chords use one dispatch path. A saved overlap is
-        // refused before it reaches this path; a hand-edited settings file with
-        // an overlap dispatches nothing and raises a visible warning.
-        let table_has_focus = ctx.memory(|memory| {
-            memory.has_focus(Id::new(("fc-table-body", self.active_tab.index())))
-        });
-        let shortcut_command = (!self.modal_open())
-            .then(|| {
-                ctx.input(|input| {
-                    let invalid = shortcut_collisions(&self.shortcuts.chords);
-                    if !invalid.is_empty()
-                        && self.shortcuts.chords.iter().any(|raw| {
-                            ShortcutChord::parse(raw)
-                                .is_some_and(|chord| chord.pressed(input))
-                        })
-                    {
-                        self.shortcut_warning = Some(invalid[0].clone());
-                    }
-                    shortcut_input_action(input, &self.shortcuts)
-                })
-            })
-            .flatten();
-        if let Some(command) = shortcut_command {
-            let blocked_by_text = command.needs_text_focus_gate() && ctx.wants_keyboard_input();
-            let blocked_by_table = command == ShortcutCommand::RenameMove && table_has_focus;
-            if !blocked_by_text && !blocked_by_table {
-                self.handle_action(command.action());
-            }
-        }
+        self.dispatch_global_shortcut(ctx);
         self.menu_bar(ctx);
         if self.show_toolbar {
             self.toolbar(ctx);
@@ -98339,10 +98384,7 @@ mod client_correctness_tests {
         );
         assert!(ShortcutChord::parse("Ctrl+ArrowUp").is_none());
         assert!(ShortcutChord::parse("Ctrl+").is_none());
-        assert_eq!(
-            reserved_shortcut_owner("Ctrl+Shift+G"),
-            Some("get latest label")
-        );
+        assert_eq!(reserved_shortcut_owner("Ctrl+Shift+G"), None);
         assert_eq!(reserved_shortcut_owner("Ctrl+F"), None);
     }
 
@@ -99131,5 +99173,299 @@ mod multi_selection_additional_tests {
         app.selected_rows[MainTab::Streams.index()] = [0, 1].into_iter().collect();
         app.selected_row[MainTab::Streams.index()] = Some(1);
         assert!(app.selected_stream_name().is_none());
+    }
+}
+
+#[cfg(test)]
+mod get_latest_shortcut_tests {
+    use super::*;
+
+    fn app(tag: &str) -> (App, SettingsTestGuard) {
+        let guard = SettingsTestGuard::new(tag);
+        let mut app = App::new(egui::Context::default(), None);
+        // An unconfigured app opens the connection dialog, which owns the keys.
+        app.configured = true;
+        app.connection_open = false;
+        app.busy = Some(Job::Files);
+        (app, guard)
+    }
+
+    fn selection(id: &str, depot: &str, local: &str, is_file: bool) -> TreeSelection {
+        TreeSelection {
+            id: id.to_string(),
+            name: basename(depot).to_string(),
+            workspace_path: local.to_string(),
+            depot_path: depot.to_string(),
+            is_file,
+            tracked: true,
+            pending_action: String::new(),
+        }
+    }
+
+    fn file(depot: &str) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            ..FileEntry::default()
+        }
+    }
+
+    fn table_focus(tab: MainTab) -> Id {
+        Id::new(("fc-table-body", tab.index()))
+    }
+
+    fn text_focus() -> Id {
+        Id::new("get-latest-test-text-field")
+    }
+
+    /// One synthetic frame. A focus target is registered before the chord is
+    /// read, because egui holds focus from the frame that requested it.
+    fn frame(ctx: &egui::Context, app: &mut App, focus: Option<(Id, bool)>, chord: bool) {
+        let modifiers = if chord {
+            egui::Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            }
+        } else {
+            egui::Modifiers::default()
+        };
+        let events = if chord {
+            vec![egui::Event::Key {
+                key: egui::Key::G,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]
+        } else {
+            Vec::new()
+        };
+        ctx.begin_pass(egui::RawInput {
+            modifiers,
+            events,
+            ..Default::default()
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some((id, text_edit)) = focus {
+                if text_edit {
+                    let mut buffer = String::new();
+                    ui.add(egui::TextEdit::singleline(&mut buffer).id(id))
+                        .request_focus();
+                } else {
+                    ui.interact(ui.max_rect(), id, egui::Sense::focusable_noninteractive())
+                        .request_focus();
+                }
+            }
+            app.dispatch_global_shortcut(ctx);
+        });
+        let _ = ctx.end_pass();
+    }
+
+    /// Holds the focus target for one frame, then presses the chord in the next.
+    fn press_chord(app: &mut App, focus: Option<(Id, bool)>) -> egui::Context {
+        let ctx = egui::Context::default();
+        frame(&ctx, app, focus, false);
+        frame(&ctx, app, focus, true);
+        ctx
+    }
+
+    #[test]
+    fn tree_focus_with_a_selected_file_runs_the_menu_command() {
+        let (mut app, _guard) = app("get-latest-chord-tree-file");
+        app.active_tab = MainTab::Files;
+        app.left_tab = LeftTab::Depot;
+        let a = selection("depot:a", "//depot/src/a.txt", "/ws/src/a.txt", true);
+        app.tree_selections = vec![a.clone()];
+        app.selected_tree = Some(a);
+
+        press_chord(&mut app, None);
+        let chord = app.queued.pop_back().expect("the chord queues one sync");
+        assert_eq!(chord.func, "user-sync");
+        assert_eq!(chord.args, vec!["-f".to_string(), "//depot/src/a.txt".to_string()]);
+
+        app.handle_action(Action::GetLatest);
+        let menu = app.queued.pop_back().expect("the menu queues one sync");
+        assert_eq!(chord.func, menu.func);
+        assert_eq!(chord.args, menu.args);
+    }
+
+    #[test]
+    fn table_focus_with_a_selected_row_runs_the_row_target() {
+        let (mut app, _guard) = app("get-latest-chord-table-row");
+        app.active_tab = MainTab::Files;
+        app.files = vec![file("//depot/src/a.txt"), file("//depot/src/b.txt")];
+        let expected = app.visible_rows(MainTab::Files)[1]
+            .path
+            .clone()
+            .expect("row path");
+        app.selected_rows[MainTab::Files.index()] = BTreeSet::from([1]);
+        app.selected_row[MainTab::Files.index()] = Some(1);
+
+        let ctx = press_chord(&mut app, Some((table_focus(MainTab::Files), false)));
+        assert!(!text_edit_has_focus(&ctx));
+        let command = app.queued.pop_back().expect("the chord queues one sync");
+        assert_eq!(command.func, "user-sync");
+        assert_eq!(command.args, vec!["-f".to_string(), expected]);
+    }
+
+    #[test]
+    fn folder_selection_expands_to_its_loaded_files() {
+        let (mut app, _guard) = app("get-latest-chord-folder");
+        app.active_tab = MainTab::Files;
+        app.left_tab = LeftTab::Depot;
+        app.files = vec![
+            file("//depot/src/a.txt"),
+            file("//depot/src/b.txt"),
+            file("//depot/other/c.txt"),
+        ];
+        let folder = selection("depot:src", "//depot/src", "/ws/src", false);
+        app.tree_selections = vec![folder.clone()];
+        app.selected_tree = Some(folder);
+
+        press_chord(&mut app, None);
+        let command = app.queued.pop_back().expect("the chord queues one sync");
+        assert_eq!(command.args[0], "-f");
+        assert!(command.args.contains(&"//depot/src/a.txt".to_string()));
+        assert!(command.args.contains(&"//depot/src/b.txt".to_string()));
+        assert!(!command.args.contains(&"//depot/other/c.txt".to_string()));
+    }
+
+    #[test]
+    fn a_focused_text_field_keeps_the_chord_from_firing() {
+        let (mut app, _guard) = app("get-latest-chord-text");
+        app.active_tab = MainTab::Files;
+        app.left_tab = LeftTab::Depot;
+        let a = selection("depot:a", "//depot/src/a.txt", "/ws/src/a.txt", true);
+        app.tree_selections = vec![a.clone()];
+        app.selected_tree = Some(a);
+        let status = app.status.clone();
+
+        let ctx = press_chord(&mut app, Some((text_focus(), true)));
+        assert!(text_edit_has_focus(&ctx), "the fixture must hold text focus");
+        assert!(app.queued.is_empty());
+        assert_eq!(app.status, status);
+    }
+
+    #[test]
+    fn no_selection_shows_the_menu_reason() {
+        let (mut app, _guard) = app("get-latest-chord-no-selection");
+        app.active_tab = MainTab::Files;
+        app.busy = None;
+
+        press_chord(&mut app, None);
+        assert_eq!(app.status, "No file or folder selected for Get Latest.");
+        assert!(app.queued.is_empty());
+        assert!(app.busy.is_none(), "a refused chord must not start a sync");
+    }
+
+    #[test]
+    fn a_path_outside_the_workspace_root_shows_the_menu_reason() {
+        let (mut app, _guard) = app("get-latest-chord-outside-root");
+        app.active_tab = MainTab::Files;
+        app.left_tab = LeftTab::Workspace;
+        app.client_root = Some("/ws".to_string());
+        let outside = selection("ws:o", "", "/other/a.txt", true);
+        app.tree_selections = vec![outside.clone()];
+        app.selected_tree = Some(outside);
+
+        press_chord(&mut app, None);
+        assert!(app.status.contains("/other/a.txt is outside the current workspace root /ws."));
+        assert!(app.queued.is_empty());
+    }
+
+    #[test]
+    fn a_missing_workspace_root_shows_the_menu_reason() {
+        let (mut app, _guard) = app("get-latest-chord-no-root");
+        app.active_tab = MainTab::Workspaces;
+        app.cwd = String::new();
+
+        press_chord(&mut app, None);
+        assert_eq!(
+            app.status,
+            "No workspace root; open or create a workspace first."
+        );
+        assert!(app.queued.is_empty());
+    }
+
+    #[test]
+    fn get_latest_chord_is_unique_and_not_reserved() {
+        let defaults = ShortcutBindings::default();
+        let chord = defaults.chord(ShortcutCommand::GetLatest);
+        assert_eq!(chord, "Ctrl+Shift+G");
+
+        let mut seen = BTreeSet::new();
+        for command in ShortcutCommand::ALL {
+            let text = defaults.chord(command);
+            assert!(seen.insert(text.to_string()), "{text} is assigned twice");
+            assert_eq!(reserved_shortcut_owner(text), None, "{text} is reserved");
+        }
+        assert!(shortcut_collisions(&defaults.chords).is_empty());
+
+        let mut draft = defaults.chords.clone();
+        draft[ShortcutCommand::FindFile.index()] = chord.to_string();
+        let warnings = shortcut_collisions(&draft);
+        assert!(warnings.iter().any(|warning| warning.contains("Get Latest Revision")
+            && warning.contains("Find File")
+            && warning.contains(chord)));
+
+        let mut draft = defaults.chords.clone();
+        draft[ShortcutCommand::Print.index()] = chord.to_string();
+        assert!(shortcut_collisions(&draft)
+            .iter()
+            .any(|warning| warning.contains("Get Latest Revision") && warning.contains("Print")));
+    }
+
+    #[test]
+    fn the_registered_chord_dispatches_only_get_latest() {
+        let ctx = egui::Context::default();
+        let bindings = ShortcutBindings::default();
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        ctx.begin_pass(egui::RawInput {
+            modifiers,
+            events: vec![egui::Event::Key {
+                key: egui::Key::G,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        });
+        let found = ctx.input(|input| shortcut_input_action(input, &bindings));
+        let _ = ctx.end_pass();
+        assert_eq!(found, Some(ShortcutCommand::GetLatest));
+    }
+
+    #[test]
+    fn the_actions_menu_shows_the_registered_chord() {
+        fn item_shortcut(nodes: &[MenuNode], label: &str) -> Option<String> {
+            nodes.iter().find_map(|node| match node {
+                MenuNode::Item {
+                    label: text,
+                    shortcut,
+                    ..
+                } if text == label => Some(shortcut.to_string()),
+                MenuNode::Submenu { children, .. } => item_shortcut(children, label),
+                _ => None,
+            })
+        }
+
+        let (mut app, _guard) = app("get-latest-chord-menu-label");
+        let menus = app.menu_defs();
+        let shown = menus
+            .iter()
+            .find_map(|(_, nodes)| item_shortcut(nodes, "Get Latest Revision"));
+        assert_eq!(shown.as_deref(), Some("Ctrl+Shift+G"));
+
+        app.shortcuts.chords[ShortcutCommand::GetLatest.index()] = "Alt+G".to_string();
+        let menus = app.menu_defs();
+        let shown = menus
+            .iter()
+            .find_map(|(_, nodes)| item_shortcut(nodes, "Get Latest Revision"));
+        assert_eq!(shown.as_deref(), Some("Alt+G"));
     }
 }
