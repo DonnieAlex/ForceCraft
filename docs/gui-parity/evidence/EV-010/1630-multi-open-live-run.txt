@@ -1,0 +1,35 @@
+Multi-target Show In live frame (#673)
+======================================
+
+Binary:      gui-work/target/debug/forcecraft-gui (debug, rebuilt from this branch)
+Server:      existing forcecraft release binary, disposable loopback instance
+Client:      existing fcc release binary
+Display:     :0 (X11/Xwayland, shared; the helper owned and stopped its process)
+Sandbox:     gui-work/tmp/gui-screenshot.* (helper-owned, removed after the run)
+
+The capture hook selects two depot files and runs the batch Show In action
+through the same handler as the menu item:
+
+  FORCECRAFT_GUI_SHOT_TMPDIR=gui-work/tmp \
+    scripts/gui-screenshot.sh \
+      --gui gui-work/target/debug/forcecraft-gui \
+      --server ForceCraft/target/release/forcecraft \
+      --fcc ForceCraft/target/release/fcc \
+      --view files \
+      --out gui-work/live-673/multi-showin.ppm \
+      --env $'FORCECRAFT_GUI_MULTISELECT=//depot/src/hello.txt\n//depot/src/main.rs' \
+      --env FORCECRAFT_GUI_MULTI_ACTION=showin
+
+Frame 1628-multi-showin-frame.png shows:
+- both `hello.txt` and `main.rs` selected in the depot tree;
+- the log line `Show In: Showed 2 of 2 selected item(s) in the tree.`;
+- one unread notification badge, because every batch result also reaches the
+  notification centre rather than only the status string.
+
+Open was not driven in the live run because a batch launch would start external
+desktop programs on the shared display. Its selection expansion, bound and
+visible failure count are covered by 1627-multi-open-tests.txt; the launch
+itself reuses the existing single-file opener.
+
+Cleanup: the helper stopped the GUI and server it started; a process check
+afterwards showed no forcecraft-gui or forcecraft server owned by this run.

@@ -5,8 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-13): 1604 numbered records, contiguous 1-1604, and every
-record stays named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
+Index status (2026-12-13): records run contiguously through 1631 on this branch, and every
+numbered file is named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
 1457-1466 (#608), 1467-1476 (#609), 1477-1486 (#610), 1487-1496 (#611),
@@ -4543,3 +4543,20 @@ binary bodies: the base added a full body per edit (100%); the branch added
 | [`1624-651-branch-measurement.txt`](1624-651-branch-measurement.txt) | #651 | Branch: one changed chunk per overwrite and about five per insertion; total store 87.5 MB in 36 files for the 12-revision workload. |
 | [`1625-651-identity-restart-gc-backup.txt`](1625-651-identity-restart-gc-backup.txt) | #651 | Sync/print SHA-256 identity, restart, live GC keeping all 36 objects, checkpoint, backup, verify-backup and a served restore. |
 | [`1626-651-checks.txt`](1626-651-checks.txt) | #651 | Server, lib and client suites, workspace check, three parity matrices and document checks. |
+
+## Multi-target Open, Show In and Show In Browser (issue #673, 2026-12-13)
+
+The first multi-target group converts Open, Show In and Show In Browser from
+single-target refusals to bounded batch actions on the existing selection.
+Open launches every selected file, Show In reveals every target and keeps the
+tree multi-selection, and Show In Browser deduplicates the selected files'
+folders. Each gesture stops at 20 targets and writes the processed, skipped and
+bounded counts to the log and the notification centre.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1627-multi-open-tests.txt`](1627-multi-open-tests.txt) | #673 | Five focused tests: bound notice, selection expansion, folder exclusion, browser deduplication and the Open batch no longer taking the single-target refusal. |
+| [`1628-multi-showin-frame.png`](1628-multi-showin-frame.png) | #673 | Live frame: two files selected in the tree, log line "Showed 2 of 2 selected item(s)", one unread notification badge. |
+| [`1629-multi-open-design.txt`](1629-multi-open-design.txt) | #673 | Selection source, per-action behaviour, bound, visible notice and the single-target views left unchanged. |
+| [`1630-multi-open-live-run.txt`](1630-multi-open-live-run.txt) | #673 | Capture command, isolated server/display setup, what the frame shows and cleanup. |
+| [`1631-multi-open-checks.txt`](1631-multi-open-checks.txt) | #673 | Full GUI suite, check, screenshot-helper tests, original-prose and diff checks. |
