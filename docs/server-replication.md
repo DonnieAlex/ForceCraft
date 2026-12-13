@@ -4,9 +4,10 @@ Status: read-only replica mode · bounded in-server write/lock forwarding
 implemented · bounded single-file depot-content forwarding implemented ·
 signed ordered journal following for those compact commits implemented ·
 pull-only refresh announced in the success reply · post-verification save
-failures roll back · failover, lock transfer and topology registration now
-accepted scope (epic #674) · multi-frame content commands not yet in the
-journal
+failures roll back · failover, lock transfer and topology registration are
+operator-driven scope (epic #674 split into #687, #688 and #689; automatic
+election is out of scope under decision 0013) · multi-frame content commands
+not yet in the journal
 
 ForceCraft has a single authoritative server process. That process owns depot
 content, changelists, opens and **all lock decisions**. The journal described
