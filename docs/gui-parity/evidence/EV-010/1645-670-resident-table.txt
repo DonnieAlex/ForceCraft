@@ -1,0 +1,26 @@
+EV-010 1645 — resident, cache and allocator split (issue #670, 2026-12-13)
+
+Root: EV-010 1644. Server: release build, loopback, FORCECRAFT_METADATA_STORE=1,
+4 KiB bodies, default cache budgets. RSS sampled from /proc/<pid>/status.
+
+Default flags, whole-repository map only:
+  startup (8 s after listen)          VmRSS 16,040 kB   VmHWM 16,040 kB
+  after `fcc files -m 1 //depot/...`  VmRSS 62,856 kB   VmHWM 69,424 kB
+  after 90 s idle (release ran)       VmRSS 62,412 kB   VmHWM 69,424 kB
+
+Default flags, full sync workload:
+  startup                             VmRSS 16,176 kB   VmHWM 16,176 kB
+  after `fcc files` + `fcc sync -f`   VmRSS 105,680 kB  VmHWM 105,680 kB
+  after 60 s idle                     VmRSS 105,680 kB
+  after 70 s idle (release ran)       VmRSS 92,308 kB
+  after 90 s idle                     VmRSS 92,308 kB
+
+Reading:
+  resident state above process base   46.8 MB (62.9 MB total)
+  released by the idle path           13.4 MB (content cache, pool, trim)
+  retained allocator high-water       29.4 MB (92.3 - 62.9 MB)
+  peak during the workload           105.7 MB
+
+The 20,001-file sync also writes have rows; those rows are part of the loaded
+map in the resident figures, so the retained 29.4 MB is heap, not a missing
+cache flush. The release lowers RSS by 13.4 MB and is flat afterwards.
