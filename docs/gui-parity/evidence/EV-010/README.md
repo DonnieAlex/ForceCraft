@@ -5,17 +5,15 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-13): records run contiguously through 1639 and every
-numbered file is named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
-1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
-1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
-1457-1466 (#608), 1467-1476 (#609), 1477-1486 (#610), 1487-1496 (#611),
-1497-1502 (#622), 1503-1508 (#623), 1509-1514 (#624), 1515-1520 (#625),
-1521-1526 (#626), 1527-1532 (#627), 1533-1538 (#629), 1539-1542 (#630),
-1543-1548 (#631), 1549-1554 (#632), 1555-1560 (#633), 1561-1572 (multiple
-selection), 1573-1582 (Get Latest chord), 1583-1593 (fstat paths), 1594-1598
-(resource analysis), 1599-1600 (#649), 1601-1602 (#648) and 1603-1604 (#652)
-were added in order. Later lanes own 1605 and above.
+Index status (2026-12-13): 1643 numbered records, contiguous 1-1643, and every
+record stays named below. The ranges 1357-1560 are listed by their owning
+batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
+chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
+1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
+1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
+proxy budget, 1614-1616 the idle release, 1617-1620 the blob sweep,
+1621-1626 the chunk store, 1627-1634 internal drag and drop, 1635-1639 the
+multi-target tools and 1640-1643 the executable-bit parity fix.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4583,3 +4581,18 @@ bounded counts to the log and the notification centre.
 | [`1637-multi-open-design.txt`](1637-multi-open-design.txt) | #673 | Selection source, per-action behaviour, bound, visible notice and the single-target views left unchanged. |
 | [`1638-multi-open-live-run.txt`](1638-multi-open-live-run.txt) | #673 | Capture command, isolated server/display setup, what the frame shows and cleanup. |
 | [`1639-multi-open-checks.txt`](1639-multi-open-checks.txt) | #673 | Full GUI suite, check, screenshot-helper tests, original-prose and diff checks. |
+
+## Executable-bit parity for an automatic add (issue #669, 2026-12-13)
+
+The client behaviour matrix failed only on the mode of a file added without an
+explicit type. The add reply folded the local 755 mode into the revision type,
+so the stored type was text+x and the sync path wrote 555. The automatic add
+now records only the text/binary shape; an explicit `-t` or a typemap row still
+selects +x and still syncs executable.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1640-669-attribution.txt`](1640-669-attribution.txt) | #669 | The add reply carries the local execute bit, the depot record stores text+x, and sync applies the stored type; both clients transfer identical bytes. |
+| [`1641-669-fix-design.txt`](1641-669-fix-design.txt) | #669 | Automatic add keeps only the shape; explicit and typemap types are untouched; focused client and server tests. |
+| [`1642-669-measurement.txt`](1642-669-measurement.txt) | #669 | Client parity 68/69 before, 69/69 after; plain add 444 and the explicit +x type still executable. |
+| [`1643-669-checks.txt`](1643-669-checks.txt) | #669 | Client and server suites, workspace check, both parity matrices, prose, evidence index and diff check. |

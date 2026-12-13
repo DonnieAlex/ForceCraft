@@ -1,0 +1,22 @@
+EV-010 1630 — executable-bit parity checks (issue #669, 2026-12-13)
+
+All commands run from the issue/669-exec-bit worktree.
+
+- cargo build --release -p forcecraft -p forcecraft-client: ok.
+- scripts/parity-client.sh: 69 passed, 0 failed, 69 total.
+- scripts/parity.sh --fcc-only: 42 passed, 0 failed, 42 total.
+- scripts/parity-authz.sh: 70 passed, 0 failed, 70 total.
+- cargo test -p forcecraft-client: 134 + 72 + 9 passed, 0 failed.
+- cargo test -p forcecraft: 236 + 507 passed (1 ignored) + 16 + 5, 0 failed.
+- cargo check --workspace: ok.
+- scripts/check-original-prose.sh: ok.
+- scripts/check-evidence-index.sh: ok.
+- git diff --check: clean.
+
+Focused tests for this change:
+  cargo test -p forcecraft-client --lib detected_type
+  cargo test -p forcecraft --bin forcecraft plain_auto_add
+
+The release build and both parity harnesses used the shared build directory and
+the sandbox parent under parity-work; no other server or load process was left
+running.

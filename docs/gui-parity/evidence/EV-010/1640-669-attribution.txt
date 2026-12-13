@@ -1,0 +1,31 @@
+EV-010 1627 — executable-bit parity attribution (issue #669, 2026-12-13)
+
+Seed: exec.sh is written, chmod 755, added with file.txt and the other text
+files without -t, and submitted. A fresh workspace then syncs all files.
+
+Observed before the change (scripts/parity-client.sh):
+
+  file.txt        6c7831c26f0d0a5f807006854aa682f4 444
+  bin.dat         501cd77f3a3ba08f7229448fb16d78e0 444
+  exec.sh         d604a220708aa59433ba410986cd4ffa 444  (reference client)
+  exec.sh         d604a220708aa59433ba410986cd4ffa 555  (fcc)
+  src/nested.txt  6983b4cd210aab338877de6d3b33c926 444
+
+Bytes and every other file agree; only the mode of the autodetected add
+differs.
+
+Attribution, in the order the issue asked:
+
+1. Add request. The add itself leaves the type open. The client then answers
+   the server's check-file request with the file shape.
+2. Depot record at add. The fcc reply carried text+x because the local mode was
+   755, so the submitted revision head type became text+x. The server stores
+   exactly what the open-file record says.
+3. Sync mode. The server derives workspace permissions from the stored type:
+   text+x -> rox, text -> ro. fcc applies rox as 555. The reference client
+   derives its workspace mode from the numeric type token on the download
+   (000 here) and applies the read-only permission, so it writes 444.
+
+The depot type recorded at add is therefore the source of the divergence; sync
+applies the stored type faithfully in both clients. The fix belongs in the
+automatic add detector, not in the sync path.

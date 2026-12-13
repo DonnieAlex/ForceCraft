@@ -1588,7 +1588,7 @@ impl<'a> Session<'a> {
             let safe = self.safe_workspace_path(&path);
             let detected = safe
                 .as_deref()
-                .map(detect_local_filetype)
+                .map(detect_add_filetype)
                 .unwrap_or_else(|| "text".to_string());
             let meta = safe.and_then(|safe| fs::metadata(safe).ok());
             let status = if meta.is_some() { "exists" } else { "missing" };
@@ -2169,6 +2169,18 @@ fn detect_local_filetype(path: &Path) -> String {
         }
     }
     kind
+}
+
+/// Type reported for an automatic add. The text/binary shape is detected from
+/// the bytes, but the local executable bit is not folded into the revision
+/// type: a plain add keeps the file read-only after sync, and only an explicit
+/// type request (`-t`) or a typemap row can make the depot copy executable.
+fn detect_add_filetype(path: &Path) -> String {
+    let detected = detect_local_filetype(path);
+    match detected.split_once('+') {
+        Some((base, _)) => base.to_string(),
+        None => detected,
+    }
 }
 
 /// Find an opening `%'` that begins a quoted literal block. A `%'` that is
@@ -5273,6 +5285,13 @@ mod tests {
             fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(detect_local_filetype(&script), "text+x");
+            // A plain add never folds the local mode into the depot type.
+            assert_eq!(detect_add_filetype(&script), "text");
+
+            let tool = dir.join("tool.bin");
+            fs::write(&tool, b"\x00\x01").unwrap();
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(detect_add_filetype(&tool), "binary");
         }
 
         let _ = fs::remove_dir_all(&dir);
