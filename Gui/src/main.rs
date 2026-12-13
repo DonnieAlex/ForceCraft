@@ -45330,10 +45330,12 @@ impl App {
         let bound = Self::multi_open_bound_reason("Show In Browser", total);
         let targets: Vec<SelectedTarget> =
             targets.into_iter().take(MULTI_OPEN_LIMIT).collect();
+        let beyond_bound = total.saturating_sub(targets.len());
         let mapped = targets
             .iter()
             .filter(|target| self.open_local_target(&target.path).is_some())
             .count();
+        let unmapped = targets.len().saturating_sub(mapped);
         let directories = self.file_browser_directories(&targets);
         let mut opened = 0usize;
         for directory in directories.iter().take(MULTI_OPEN_LIMIT) {
@@ -45341,16 +45343,19 @@ impl App {
             opened += 1;
         }
         let mut message = format!(
-            "Showed {} of {total} selected file(s) in {opened} folder(s).",
-            mapped
+            "Showed {mapped} of {total} selected file(s) in {opened} folder(s)."
         );
-        if mapped < total {
+        if unmapped > 0 {
             message.push_str(&format!(
-                " {} had no local path; sync the file or check the workspace mapping.",
-                total - mapped
+                " {unmapped} had no local path; sync the file or check the workspace mapping."
             ));
         }
-        let warning = bound.is_some() || mapped < total;
+        if beyond_bound > 0 {
+            message.push_str(&format!(
+                " {beyond_bound} were beyond the bound and were not processed."
+            ));
+        }
+        let warning = bound.is_some() || unmapped > 0;
         if let Some(bound) = bound {
             message.push(' ');
             message.push_str(&bound);
@@ -99913,6 +99918,24 @@ mod multi_target_open_tests {
         ];
         let directories = app.file_browser_directories(&targets);
         assert_eq!(directories, vec!["/ws/src", "/ws/docs"]);
+    }
+
+    #[test]
+    fn a_browser_batch_names_the_items_beyond_the_bound() {
+        let (mut app, _settings) = test_app("multi-browser-bound");
+        let targets: Vec<SelectedTarget> = (0..MULTI_OPEN_LIMIT + 5)
+            .map(|index| {
+                SelectedTarget::from_row(
+                    format!("row:{index}"),
+                    format!("/nonexistent/dir{index}/f{index}.txt"),
+                    true,
+                )
+            })
+            .collect();
+        app.show_in_browser_batch(targets);
+        assert!(app.status.contains("of 25 selected file(s)"), "{}", app.status);
+        assert!(app.status.contains("5 were beyond the bound"), "{}", app.status);
+        assert!(app.status.contains("limited to 20"), "{}", app.status);
     }
 
     #[test]
