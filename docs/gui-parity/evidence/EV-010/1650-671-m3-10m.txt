@@ -1,0 +1,32 @@
+EV-010 1650 — metadata at 10,000,000 files (issue #671 M3, 2026-12-13)
+
+Command:
+
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  scripts/acceptance-1m.sh --files 10000000 --timeout 1800 \
+    --first-write --root parity-work/671-m3-root --keep
+
+The harness seeds one real submitted file, clones 10,000,000 synthetic
+file/revision rows from it, then measures the release server with store+lazy
+flags.
+
+| Measure | Value |
+|---|---:|
+| Seeded files / revisions | 10,000,001 / 10,000,001 |
+| Seed metadata | 128,175 ms |
+| Root size | 9.1 GiB |
+| Startup | 3,976 ms |
+| Startup RSS / HWM | 9.0 / 9.0 MiB |
+| Full `files //depot/...` | 35,423 ms, 10,000,001 lines, HWM 11.2 MiB |
+| `files -m 1000` | 9 ms, 1,000 lines |
+| `fstat` 20 spread rows | 375 ms total, 18.8 ms average, 20/20 |
+| First add | 30 ms, RSS 11.6 MiB |
+| First submit | 27 ms, RSS 11.7 MiB, HWM 11.8 MiB |
+| Restart | 5,550 ms, RSS 8.7 MiB |
+| Durable first write after restart | print exact, 18 ms |
+| Backup copy | 123 ms |
+| Restore `files -m 1` | ok, 18 ms |
+
+All steps passed. The deferred store plus lazy flag keeps the resident set
+near 9-12 MiB; the 10M-line listing streams instead of materializing the map,
+and the write path stays at tens of milliseconds.

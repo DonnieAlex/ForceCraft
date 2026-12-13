@@ -1,0 +1,42 @@
+EV-010 1651 — audit rotation past 256 MiB under load (issue #671 M4, 2026-12-13)
+
+Server flags: FORCECRAFT_AUDIT_LOG=parity-work/671-m4/audit.log,
+FORCECRAFT_AUDIT_CHAIN=1, default 256 MiB cap and 4 backups. Load: four
+persistent sessions, 16,000 iterations each, `user-property -a -n k -v <4,000
+byte value>` through fccload. The 4,000-byte value makes each audited request
+about 4.3 KiB while keeping the stored state small.
+
+  forcecraft-audit-verify parity-work/671-m4/audit.log.1
+
+| Measure | Value |
+|---|---:|
+| Audited requests | 64,000 |
+| Errors | 0 |
+| Wall | 322 s |
+| Throughput | 198.9 requests/s |
+| p50 / p95 / p99 | 3.11 / 3.31 / 5.26 ms |
+| max | 16.27 ms |
+| Server peak RSS / HWM | 10.8 / 10.8 MiB |
+| Server peak threads / fds | 11 / 15 |
+
+Rotation:
+
+| File | Bytes | Lines |
+|---|---:|---:|
+| `audit.log.1` (rotated) | 268,437,295 (256.0 MiB) | 62,306 |
+| `audit.log` (active) | 7,326,801 | 1,701 |
+| `audit.log.head` | 91 | anchor |
+
+The active file reached 257,061,535 bytes at t=300 s; by t=320 s it had rotated
+to `audit.log.1` and the new active file held 5,754,381 bytes. The 7 seed lines
+plus 64,000 load requests produced 64,007 chain lines: no drops. Both segments
+verify:
+
+  audit.log.1: audit chain ok: 62,306 record(s)
+  audit.log:   audit chain ok: 1,701 record(s)
+
+Backups: only `audit.log.1` exists because one rotation occurred; the default
+retains up to four. The rotated segment has no `.1.head` anchor. The verifier
+prints "no .head anchor beside audit.log.1; a shortened tail cannot be ruled
+out", so a shortened rotated segment is structurally verifiable but not
+anchor-checked. Filed as issue #683 rather than fixed in this measurement lane.

@@ -4596,3 +4596,19 @@ selects +x and still syncs executable.
 | [`1641-669-fix-design.txt`](1641-669-fix-design.txt) | #669 | Automatic add keeps only the shape; explicit and typemap types are untouched; focused client and server tests. |
 | [`1642-669-measurement.txt`](1642-669-measurement.txt) | #669 | Client parity 68/69 before, 69/69 after; plain add 444 and the explicit +x type still executable. |
 | [`1643-669-checks.txt`](1643-669-checks.txt) | #669 | Client and server suites, workspace check, both parity matrices, prose, evidence index and diff check. |
+
+## Measurement confidence pass (issue #671, 2026-12-13)
+
+Four confidence gaps were measured on the release build: proxy and broker
+under thousands of distinct digests, a 1,000-session connection storm, the
+10M-file metadata path, and audit rotation past 256 MiB under load. One defect
+was filed separately: the rotated audit segment has no chain anchor (#683).
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1648-671-m1-proxy-broker.txt`](1648-671-m1-proxy-broker.txt) | #671 | 3,000 distinct 4 KiB digests through broker -> proxy -> server; 4 MiB budget, eviction, 100% hits on the retained subset, 0 errors. |
+| [`1649-671-m2-storm.txt`](1649-671-m2-storm.txt) | #671 | 1,000 simultaneous sessions, p99 4.606 ms, 354.4/s, 0 errors, 51 MiB and 1,006 threads. |
+| [`1650-671-m3-10m.txt`](1650-671-m3-10m.txt) | #671 | 10,000,001 files/revisions: listing 35.4 s, `files -m 1000` 9 ms, add/submit 30/27 ms, restart 5.55 s, 9-12 MiB. |
+| [`1651-671-m4-audit-rotation.txt`](1651-671-m4-audit-rotation.txt) | #671 | 64,000 audited writes, rotation at 256.0 MiB, 64,007/64,007 lines, both segments chain-verified; anchor gap #683. |
+| [`1652-671-summary.txt`](1652-671-summary.txt) | #671 | One table of the four measured results and the filed defect. |
+| [`1653-671-checks.txt`](1653-671-checks.txt) | #671 | Harness outcomes, evidence index, prose and diff checks. |

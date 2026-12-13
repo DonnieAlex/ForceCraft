@@ -865,6 +865,99 @@ and never overwrites a file the client has open: it records a resolve conflict
 against the opened base revision and advances the have record to the new head
 ([`96`](gui-parity/evidence/EV-010/96-sync-open-protection.txt)).
 
+## Measurement confidence pass — proxy, storm, 10M and audit (2026-12-13, issue #671)
+
+Four gaps left after the 2026-12-12 analysis were re-measured on the current
+release build. All runs were pinned to one CPU set; every harness wrote under
+`parity-work`; no product source changed.
+
+### M1 — proxy and broker under 3,000 distinct digests
+
+Topology: clean-room client -> broker -> proxy -> server, loopback. Seed:
+3,000 distinct random 4 KiB bodies. The proxy ran with
+`proxy.monitor.level=1`, `proxy.monitor.interval=1` and
+`proxy.maxcachesize=4M`; the broker was a transparent pass-through. Each run
+used a fresh workspace and `fcc sync -f //depot/...`.
+
+| Run | Wall | Files/s | Hits/misses | On disk | Evicted (cumulative) |
+|---|---:|---:|---:|---:|---:|
+| 1 cold | 101.1 s | 29.7 | 0 / 3,000 | 1,024 files / 4,194,304 B | 1,976 files / 8,093,696 B |
+| 2 full scan | 116.9 s | 25.7 | 0 / 6,000 | 1,024 / 4,194,304 B | 4,976 / 20,381,696 B |
+| 3 full scan | 119.0 s | 25.2 | 0 / 9,000 | 1,024 / 4,194,304 B | 7,976 / 32,669,696 B |
+| Warm 1,024-object subset | 37.0 s | 27.7 | 1,024 / 0 | 1,024 / 4,194,304 B | 0 |
+
+A full scan smaller than the cache does not thrash; a 3,000-object scan over a
+1,024-object budget does: the head is evicted before the scan returns to it, so
+the repeated scans show 0% hits. Re-reading the retained 1,024 objects shows
+100% hits. Proxy HWM 4.2 MiB, broker HWM 3.7 MiB, 0 errors.
+
+### M2 — 1,000-session connection storm
+
+`scripts/session-storm.sh --sessions 1000 --keep` opens 1,000 simultaneous
+protocol connections, holds them at a barrier and runs one `user-files` command
+per session.
+
+| Measure | Value |
+|---|---:|
+| Sessions / commands / errors | 1,000 / 1,000 / 0 |
+| p50 / p95 / p99 / max | 0.125 / 2.082 / 4.606 / 6.077 ms |
+| Throughput | 354.4 commands/s |
+| Server peak RSS / threads | 51 MiB / 1,006 |
+
+### M3 — 10,000,000-file metadata re-run
+
+`FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1
+scripts/acceptance-1m.sh --files 10000000 --timeout 1800 --first-write --root
+parity-work/671-m3-root --keep`.
+
+| Measure | Value |
+|---|---:|
+| Seeded files / revisions | 10,000,001 / 10,000,001 |
+| Seed metadata | 128,175 ms |
+| Root size | 9.1 GiB |
+| Startup | 3,976 ms, RSS 9.0 MiB |
+| Full `files //depot/...` | 35,423 ms, 10,000,001 lines, HWM 11.2 MiB |
+| `files -m 1000` | 9 ms |
+| `fstat` 20 spread rows | 18.8 ms average, 20/20 |
+| First add / submit | 30 ms / 27 ms, RSS 11.7 MiB |
+| Restart | 5,550 ms, RSS 8.7 MiB |
+| Backup copy / restore read | 123 ms / 18 ms |
+
+The first write stays durable across the restart and the restore read is
+exact.
+
+### M4 — audit rotation past 256 MiB under load
+
+Server: `FORCECRAFT_AUDIT_LOG=parity-work/671-m4/audit.log`,
+`FORCECRAFT_AUDIT_CHAIN=1`, default 256 MiB cap and 4 backups. Load: four
+persistent sessions, 16,000 iterations each, `user-property -a -n k -v
+<4,000-byte value>` so each audited request is about 4.3 KiB.
+
+| Measure | Value |
+|---|---:|
+| Audited requests / errors | 64,000 / 0 |
+| Wall / throughput | 322 s / 198.9 per s |
+| p50 / p95 / p99 / max | 3.11 / 3.31 / 5.26 / 16.27 ms |
+| Server peak RSS / threads | 10.8 MiB / 11 |
+| Rotated `audit.log.1` | 268,437,295 B, 62,306 lines |
+| Active `audit.log` | 7,326,801 B, 1,701 lines |
+| Lines expected / observed | 64,007 / 64,007 |
+
+Both segments verify: `audit chain ok: 62,306 record(s)` and `audit chain ok:
+1,701 record(s)`. Only one backup exists after one rotation, as configured.
+The rotated segment has no `.1.head` anchor, so its tail shortening is only
+detectable structurally; filed as issue #683 rather than fixed here.
+
+### Summary
+
+| Milestone | Result | Evidence |
+|---|---|---|
+| M1 | 3,000 digests, 100% hits on the retained 1,024-object set, 0 errors | [`1648`](gui-parity/evidence/EV-010/1648-671-m1-proxy-broker.txt) |
+| M2 | 1,000 sessions, p99 4.606 ms, 0 errors, 51 MiB | [`1649`](gui-parity/evidence/EV-010/1649-671-m2-storm.txt) |
+| M3 | 10M rows, listing 35.4 s, write 27-30 ms, 9-12 MiB | [`1650`](gui-parity/evidence/EV-010/1650-671-m3-10m.txt) |
+| M4 | 64,000 audited writes, rotation at 256.0 MiB, no drops | [`1651`](gui-parity/evidence/EV-010/1651-671-m4-audit-rotation.txt) |
+| M5 | One table above; defect #683 filed | [`1652`](gui-parity/evidence/EV-010/1652-671-summary.txt) |
+
 ## Limits of these numbers
 
 - The CLI profiles cover 64 clients and 128–256 concurrent commands; the storm

@@ -1,0 +1,20 @@
+EV-010 1653 — measurement lane checks (issue #671, 2026-12-13)
+
+No product source changed in this lane. The four milestones ran clean release
+binaries already in the shared build directory.
+
+- M1: 3,000 digest seed and four client lifetimes through broker -> proxy ->
+  server; 0 command errors, 0 cache errors; cache never exceeded 4 MiB.
+- M2: 1,000-session storm, 1,000/1,000 commands, 0 errors.
+- M3: 10,000,000-row acceptance run, all steps passed including restart,
+  durable first write, backup and restore.
+- M4: 64,000/64,000 audited requests, one rotation at 256.0 MiB, both chain
+  segments verified, no dropped lines. Anchor gap filed as #683.
+- scripts/check-original-prose.sh: ok.
+- scripts/check-evidence-index.sh: contiguous only after the preceding lane
+  records 1644-1647 from issue #670 are merged; this branch continues at 1648
+  by lane order.
+- git diff --check: clean.
+
+Every harness wrote under parity-work; no sandbox was left outside it, and all
+servers, proxies, brokers and load processes were stopped.
