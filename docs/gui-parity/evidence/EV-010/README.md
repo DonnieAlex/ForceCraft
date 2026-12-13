@@ -4408,3 +4408,16 @@ records 1601-1602). Records 1594-1598 belong to this analysis.
 | [`1596-638-gui-soak.txt`](1596-638-gui-soak.txt) | #638 | GUI idle refresh: RSS 265 to 282 MB then flat from minute 18; 6 threads; 41 descriptors. |
 | [`1597-638-issues-filed.txt`](1597-638-issues-filed.txt) | #638 | Issues #648 to #654, one per finding, with PR mapping. |
 | [`1598-638-checks.txt`](1598-638-checks.txt) | #638 | Script syntax, prose, evidence index and whitespace checks for this PR. |
+
+## Changes listing without a full copy (issue #649, 2026-12-13)
+
+`changes` copied every stored change record on each command and applied the
+`-m` limit last. The listing now filters and sorts references under the same
+read guard and clones only the rows it returns. Output, visibility checks and
+ordering are unchanged. Records 1594-1598 belong to the analysis lane (#638);
+records 1599-1600 belong to this lane.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1599-649-changes-probe.txt`](1599-649-changes-probe.txt) | #649 | On the 93-minute soak root, `changes -m 1` p50 fell from 40.7 ms to 20.0 ms and `-m 50` from 42.7 ms to 20.1 ms; seven variants give identical output. |
+| [`1600-649-checks.txt`](1600-649-checks.txt) | #649 | Server tests, workspace check, parity 42/42, parity-authz 70/70 and parity-server 81/81 with the reference server. |
