@@ -61,8 +61,8 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > [`../cli-flag-matrix.md`](../cli-flag-matrix.md). No earlier record was
 > renumbered, and 1417 onward stays with later batches.
 >
-> At this head the GUI suite passes 497 tests; the full workspace total is
-> 1453 (server 741, client 215, GUI 497);
+> At this head the GUI suite passes 507 tests; the full workspace total is
+> 1463 (server 741, client 215, GUI 507);
 > `cargo check -p forcecraft-gui` is clean, and the 42/42 command, 70/70
 > authorization, daemon and topology harnesses plus 69/69 client and 81/81
 > server parity were green in the final gate.
@@ -72,7 +72,10 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > 1497-1560 cover the large-data stress fixes and by-design boundaries, and
 > 1561-1572 cover multiple selection across both trees, separated History
 > blocks and batched actions; all are named in `evidence/EV-010/README.md`,
-> and no earlier number was renumbered.
+> and no earlier number was renumbered. The later three-user acceptance
+> records 1573-1587 are held in
+> `/home/alessio/OpenCodeProjects/p4d/stress3-report/verify-report.md`; they
+> are not repository files, so the in-tree index check still reports 1572.
 >
 > GUI stress-fix lane (2026-12-12): records 1515-1532 cover Find File pattern
 > qualification, the startup-tab capture hook and the informational no-conflict
