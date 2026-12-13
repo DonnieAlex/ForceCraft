@@ -4391,3 +4391,15 @@ table path, multi-file and folder selections are covered by focused tests only.
 The file branch of Get Latest writes no command-echo line to the Log panel.
 Other editable commands (Find File, Revision Graph, Time-lapse, and the rest)
 still show their literal chords in menus; only Get Latest reads the registry.
+
+## File-history cache bound (issue #648, 2026-12-13)
+
+The history viewer cached one entry per distinct file, folder and limit it had
+loaded and never evicted any. Entries are now capped at 64; the selection and
+the entry just stored are never dropped. Records 1594-1600 belong to the
+analysis and changes lanes (#638, #649).
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1601-648-history-cache.txt`](1601-648-history-cache.txt) | #648 | Unit-level harness: 301 entries before, 64 after, selected entry kept; GUI idle-refresh soak flat. |
+| [`1602-648-checks.txt`](1602-648-checks.txt) | #648 | GUI suite 518 passed; parity 42/42 and 70/70; workspace check and prose checks. |
