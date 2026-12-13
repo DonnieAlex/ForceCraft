@@ -174,7 +174,10 @@ The writer also maintains `<log>.head`, a `0600` JSON anchor holding the newest
 `hash` and record count. It is written after the log line is flushed and synced.
 The anchor is what makes a shortened tail detectable: without it, the records
 that remain can be internally consistent but the verifier cannot know that more
-existed. If an older, unchained log is adopted in place, the first chained
+existed. At rotation the anchor moves with the file (`<log>.1.head` beside
+`<log>.1`) and the new active file starts a fresh anchor, so each segment is
+checked against its own anchor and a shortened rotated segment is rejected too.
+If an older, unchained log is adopted in place, the first chained
 record starts a new segment; earlier lines are ignored by the verifier.
 
 Verify a log with the small standalone binary built beside the server:

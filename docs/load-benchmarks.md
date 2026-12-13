@@ -1005,8 +1005,10 @@ persistent sessions, 16,000 iterations each, `user-property -a -n k -v
 
 Both segments verify: `audit chain ok: 62,306 record(s)` and `audit chain ok:
 1,701 record(s)`. Only one backup exists after one rotation, as configured.
-The rotated segment has no `.1.head` anchor, so its tail shortening is only
-detectable structurally; filed as issue #683 rather than fixed here.
+That run predates the rotation-anchor fix in #683: the rotated segment had no
+`.1.head` anchor, so its tail shortening was only detectable structurally. The
+writer now moves the anchor with the rotated file (`<log>.1.head` beside
+`<log>.1`) and the verifier compares it.
 
 ### Summary
 
