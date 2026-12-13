@@ -1,0 +1,7 @@
+Issue #651 decision (follow-up to 1608).
+
+Not implemented: no unreferenced blobs were found, and every retention option either breaks revision
+history or changes the storage format. The remaining reduction is a storage-format change (delta or
+compressed revision blobs) that needs its own design, a migration for existing blobs, and an explicit
+decision from the maintainer. Filed as #651 with this record; the blob-store growth is measured at
+592 MB in 93 minutes at the soak workload (see 1594 on the analysis branch).

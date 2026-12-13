@@ -1,0 +1,22 @@
+Issue #654 (finding of #638): no-op `sync` cost grows with stored state. Phase attribution on the same root.
+
+Root: the 93-minute soak root (19,850 files, 69,153 revisions, 59,549 have rows), client w0 fully current.
+Build for the timers: base logic (cb19e74 sync path) plus temporary eprintln timers, not committed.
+Command shape: `fcc sync` (no arguments), five runs; the server log lines are `SYNCPROF`.
+
+Server phase, ms, base logic (five runs):
+  copy of matched records (filter, record clone, have/have_rev build)   32.3 - 34.3  (one run 57.3)
+  collect and sort of the matched list                                    4.2 - 4.8
+  per-file loop (permission check, targets, current check)              15.6 - 17.0
+  sum of server phases                                                    ~52 - 56
+
+Split of the copy phase on a second build (current-skip applied, have build still for every depot):
+  copy total 20.5 - 25.9; of which have/have_rev build 11.9 - 13.3
+  so the record clones and filter cost about 33 - 23 = ~10 ms of the copy phase, and the have build is ~12 ms.
+
+Client and process time: the remainder of the ~79 ms end-to-end p50 (process start, protocol, client work).
+A preview of a seed-only pattern (no matched records) costs 17-18 ms end-to-end, which is the floor.
+
+Dominant terms, in order: the per-depot have/have_rev build and record copies (both O(matched files) and
+allocation-heavy), then the per-file permission check and loop, then the sort. Pattern matching itself is
+not the cost: a pattern that matches nothing takes the floor.

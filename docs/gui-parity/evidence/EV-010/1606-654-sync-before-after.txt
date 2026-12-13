@@ -1,0 +1,27 @@
+Issue #654: no-op sync before and after, same root, same client, same session (10 runs each, end-to-end ms).
+
+Before: forcecraft from cb19e74 (bin-before). After: forcecraft from this branch.
+Server: FORCECRAFT_METADATA_STORE=1, loopback, client w0 on the 93-minute soak root.
+
+shape                       before p50 (min-max)     after p50 (min-max)
+sync (no arguments)         79 (74-84)               39 (27-46)
+sync -n (preview)           75 (69-89)               39 (29-50)
+sync //depot/seed/...       18 (17-20)               19 (17-21)
+
+The seed-only pattern matches 200 files and is unchanged. The change removes the
+record copy for depots already at head for this client, and builds have/have_rev
+only for depots that are processed. The per-file permission check and the sort
+remain (about 20 ms) because they produce the permission messages and the order
+of output; they are unchanged.
+
+Output identity (not timing): a seed root with one submit by a second client
+(file f0001 changed, so w0 is stale). Preview output for the same five shapes:
+  sync -n
+  sync -n //depot/seed/...
+  sync -n //depot/seed/f0001.bin#1
+  sync -n //depot/seed/f0001.bin#have
+  sync -n //depot/seed/f0002.bin
+The base and the fixed server print identical output (12 lines in total; the stale
+file is reported as refreshing with the same path and revision). The non-preview
+path is not compared by output here; for current depots it emits nothing on either
+path, and force and keep are excluded from the change.
