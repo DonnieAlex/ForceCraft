@@ -4433,3 +4433,18 @@ analysis and changes lanes (#638, #649).
 |---|---|---|
 | [`1601-648-history-cache.txt`](1601-648-history-cache.txt) | #648 | Unit-level harness: 301 entries before, 64 after, selected entry kept; GUI idle-refresh soak flat. |
 | [`1602-648-checks.txt`](1602-648-checks.txt) | #648 | GUI suite 518 passed; parity 42/42 and 70/70; workspace check and prose checks. |
+
+## Proxy cache default budget (issue #653, 2026-12-13)
+
+Default change: the proxy content cache had no byte budget unless one was set,
+so the disk use grew with every distinct digest. The default budget is now
+10 GiB, with the existing eviction path. `proxy.maxcachesize=unlimited` (or
+`P4PCACHEMAX=unlimited`) restores the old unbounded behaviour; an explicit size
+or `0` keeps its meaning. Records 1603-1609 belong to #652, #654 and the #651
+investigation and are not on this base.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1610-653-proxy-budget-default.txt`](1610-653-proxy-budget-default.txt) | #653 | Default, override and unit test; behaviour change stated. |
+| [`1611-653-proxy-budget-measure.txt`](1611-653-proxy-budget-measure.txt) | #653 | 192 MiB workload: default and unlimited 192 MiB, explicit 64 MiB budget bounded at 64 MiB; syncs succeed. |
+| [`1612-653-checks.txt`](1612-653-checks.txt) | #653 | Server tests, parity 42/42, 70/70 and 81/81, workspace check and prose checks. |
