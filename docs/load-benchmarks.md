@@ -907,6 +907,13 @@ RSS at 62.7 MiB (default 62.7 MiB) and post-sync idle RSS at 102.4 MiB
 is small next to the rest of the record, and dropping it does not remove the
 record from the map.
 
+Since issue #685 the flag is explicitly inert in store mode rather than
+silently ignored: `apply_lazy_revisions` returns zero when both flags are set,
+and startup prints one notice that `FORCECRAFT_METADATA_LAZY_REVISIONS` has no
+effect with `FORCECRAFT_METADATA_STORE=1`. A test pins that the store-backed
+load keeps its full histories while the eager path still drops them. Keep the
+two flags separate: the eager path still uses the lazy pass.
+
 Exact commands (from the worktree; the same root is reused):
 
 ```sh
