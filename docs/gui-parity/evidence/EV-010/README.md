@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-13): records run contiguously through 1631 on this branch, and every
+Index status (2026-12-13): records run contiguously through 1639 and every
 numbered file is named below. The ranges 1357-1366 (#588), 1367-1376 (#589),
 1377-1386 (#594), 1387-1396 (#595), 1397-1406 (#596), 1407-1416 (#597),
 1417-1426 (#598), 1427-1436 (#606), 1437-1446 (#607), 1447-1456 (#612),
@@ -4544,6 +4544,29 @@ binary bodies: the base added a full body per edit (100%); the branch added
 | [`1625-651-identity-restart-gc-backup.txt`](1625-651-identity-restart-gc-backup.txt) | #651 | Sync/print SHA-256 identity, restart, live GC keeping all 36 objects, checkpoint, backup, verify-backup and a served restore. |
 | [`1626-651-checks.txt`](1626-651-checks.txt) | #651 | Server, lib and client suites, workspace check, three parity matrices and document checks. |
 
+## Internal drag and drop (issue #672, 2026-12-13)
+
+Table rows and tree nodes now start an internal drag after a 5-point threshold,
+paint a payload preview and cancel on Escape without changing the selection.
+Drops move an open file or a whole pending changelist with `reopen -c`, compare
+one file pair with the existing `user-diff2` viewer, open the existing folder
+comparison for multi-file drops, integrate folder contents with
+`user-integrate`, and add-then-move folder contents into a changelist. Submitted
+changelists, another user's changelist, locked files and boundary mismatches are
+refused in the notification centre and the log. The Preferences page no longer
+lists the three unavailable drag rows.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1627-internal-drag-tests.txt`](1627-internal-drag-tests.txt) | #672 | 11 focused tests: threshold, selection payload, changelist payload, cancel, pair diff, folder comparison and refusal paths. |
+| [`1628-drag-preview-frame.png`](1628-drag-preview-frame.png) | #672 | Live Files frame with the payload preview "3 file(s) / Release on a target - Esc cancels". |
+| [`1629-drag-pair-diff-frame.png`](1629-drag-pair-diff-frame.png) | #672 | Live diff window opened by the drop handler for `readme.md` vs `hello.txt`, with the server's `user-diff2` body. |
+| [`1630-preferences-dragdrop-frame.png`](1630-preferences-dragdrop-frame.png) | #672 | Live Preferences -> Drag and Drop page; the three unavailable rows are gone and the working gestures and refusals are described. |
+| [`1631-internal-drag-design.txt`](1631-internal-drag-design.txt) | #672 | Gesture, payload, drop dispatch, bounds and visible-refusal design. |
+| [`1632-internal-drag-live-run.txt`](1632-internal-drag-live-run.txt) | #672 | Capture commands, isolated server/display setup and cleanup. |
+| [`1633-gui-tests.txt`](1633-gui-tests.txt) | #672 | Full `forcecraft-gui` suite: 529 passed, 1 ignored. |
+| [`1634-internal-drag-checks.txt`](1634-internal-drag-checks.txt) | #672 | GUI check, screenshot-helper tests, original-prose and diff checks. |
+
 ## Multi-target Open, Show In and Show In Browser (issue #673, 2026-12-13)
 
 The first multi-target group converts Open, Show In and Show In Browser from
@@ -4555,8 +4578,8 @@ bounded counts to the log and the notification centre.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1627-multi-open-tests.txt`](1627-multi-open-tests.txt) | #673 | Five focused tests: bound notice, selection expansion, folder exclusion, browser deduplication and the Open batch no longer taking the single-target refusal. |
-| [`1628-multi-showin-frame.png`](1628-multi-showin-frame.png) | #673 | Live frame: two files selected in the tree, log line "Showed 2 of 2 selected item(s)", one unread notification badge. |
-| [`1629-multi-open-design.txt`](1629-multi-open-design.txt) | #673 | Selection source, per-action behaviour, bound, visible notice and the single-target views left unchanged. |
-| [`1630-multi-open-live-run.txt`](1630-multi-open-live-run.txt) | #673 | Capture command, isolated server/display setup, what the frame shows and cleanup. |
-| [`1631-multi-open-checks.txt`](1631-multi-open-checks.txt) | #673 | Full GUI suite, check, screenshot-helper tests, original-prose and diff checks. |
+| [`1635-multi-open-tests.txt`](1635-multi-open-tests.txt) | #673 | Five focused tests: bound notice, selection expansion, folder exclusion, browser deduplication and the Open batch no longer taking the single-target refusal. |
+| [`1636-multi-showin-frame.png`](1636-multi-showin-frame.png) | #673 | Live frame: two files selected in the tree, log line "Showed 2 of 2 selected item(s)", one unread notification badge. |
+| [`1637-multi-open-design.txt`](1637-multi-open-design.txt) | #673 | Selection source, per-action behaviour, bound, visible notice and the single-target views left unchanged. |
+| [`1638-multi-open-live-run.txt`](1638-multi-open-live-run.txt) | #673 | Capture command, isolated server/display setup, what the frame shows and cleanup. |
+| [`1639-multi-open-checks.txt`](1639-multi-open-checks.txt) | #673 | Full GUI suite, check, screenshot-helper tests, original-prose and diff checks. |

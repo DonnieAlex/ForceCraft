@@ -20,7 +20,7 @@ through the same handler as the menu item:
       --env $'FORCECRAFT_GUI_MULTISELECT=//depot/src/hello.txt\n//depot/src/main.rs' \
       --env FORCECRAFT_GUI_MULTI_ACTION=showin
 
-Frame 1628-multi-showin-frame.png shows:
+Frame 1636-multi-showin-frame.png shows:
 - both `hello.txt` and `main.rs` selected in the depot tree;
 - the log line `Show In: Showed 2 of 2 selected item(s) in the tree.`;
 - one unread notification badge, because every batch result also reaches the
@@ -28,7 +28,7 @@ Frame 1628-multi-showin-frame.png shows:
 
 Open was not driven in the live run because a batch launch would start external
 desktop programs on the shared display. Its selection expansion, bound and
-visible failure count are covered by 1627-multi-open-tests.txt; the launch
+visible failure count are covered by 1635-multi-open-tests.txt; the launch
 itself reuses the existing single-file opener.
 
 Cleanup: the helper stopped the GUI and server it started; a process check

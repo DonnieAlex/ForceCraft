@@ -1,0 +1,18 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running unittests src/main.rs (/home/alessio/OpenCodeProjects/p4d/gui-work/target/debug/build/forcecraft-gui/01d50b88d5b5da97/out/forcecraft_gui-01d50b88d5b5da97)
+
+running 11 tests
+test internal_drag_folder_tests::a_multi_file_drop_across_folders_names_the_boundary ... ok
+test internal_drag_folder_tests::a_folder_onto_a_folder_without_a_workspace_side_is_refused ... ok
+test internal_drag_folder_tests::a_folder_drop_with_no_local_contents_reports_why ... ok
+test internal_drag_tests::a_changelist_row_drags_its_change_number_not_a_file ... ok
+test internal_drag_tests::a_file_pair_uses_the_existing_diff2_entry_point ... ok
+test internal_drag_tests::a_multi_file_drop_builds_a_folder_comparison ... ok
+test internal_drag_tests::dragging_a_selected_tree_node_carries_the_whole_selection ... ok
+test internal_drag_tests::threshold_keeps_a_press_a_click_until_the_pointer_moves ... ok
+test internal_drag_tests::escape_clears_an_active_drag_without_touching_the_selection ... ok
+test internal_drag_tests::moving_an_open_file_to_a_pending_changelist_queues_reopen ... ok
+test internal_drag_tests::submitted_other_user_and_locked_targets_are_refused_with_a_reason ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 519 filtered out; finished in 0.09s
+
