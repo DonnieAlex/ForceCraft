@@ -1,0 +1,12 @@
+Issue #654 checks (this branch, base origin/master d35b7d8; CPU set 6,14,22,30; 4 threads).
+
+cargo test -p forcecraft -- --test-threads=4: server 235 + 489 passed (1 ignored); integration tests passed.
+cargo check --workspace: passed.
+scripts/parity.sh --fcc-only: 42 passed, 0 failed.
+scripts/parity-authz.sh --fcc-only: 70 passed, 0 failed.
+scripts/parity-server.sh with the reference server (P4D_BIN): 81 passed, 0 failed.
+Timing and identity: records 1605 and 1606.
+scripts/check-original-prose.sh: ok.
+git diff --check: clean.
+scripts/check-evidence-index.sh: numbers 1603-1604 (#652) are not on this base; this PR's records
+depend on #652 merging first for a contiguous index.
