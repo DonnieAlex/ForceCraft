@@ -1,7 +1,19 @@
-# Decision 0008 — DVCS transfer stays out of scope
+# Decision 0008 — DVCS transfer accepted as scope
 
-Status: accepted, 2026-12-08. Issue: #476. Extends the boundary recorded by
-#303; supersedes no earlier record.
+Status: accepted 2026-12-08, superseded in part 2026-12-13. Issue: #476.
+Scope change: #675. Extends the boundary recorded by #303; supersedes no
+earlier record.
+
+## 0. Scope change (2026-12-13)
+
+DVCS transfer is now accepted scope and tracked as epic #675: repository init
+and clone, fetch and push with atomic refs, remote administration, the
+zip/unzip package boundary where the reference exposes it, tests and
+documentation. It is actionable and queued behind the current batch; the
+refusals stay in place until each milestone lands.
+
+The reasoning below records why the 0.2.x boundary was drawn where it was and
+stays historically accurate.
 
 ## 1. Question
 

@@ -29,11 +29,11 @@ marked complete.
 
 | Area | Observed surface | Current status | Work item |
 |---|---|---|---|
-| Replication and topology | Journal-copy, standby, replica journal transfer and topology registration literals across the four server artifacts | Bounded metadata/lock relay and CAS pull/push exist; a signed ordered journal now follows compact content commits; failover, lock transfer and topology registration remain unimplemented | #594 implements one bounded journal-follow flow with a rollback case and dated non-goals (EV-010 1377–1386), `[PENDING]` until gated; multi-commit-server failover is not implemented |
+| Replication and topology | Journal-copy, standby, replica journal transfer and topology registration literals across the four server artifacts | Bounded metadata/lock relay, CAS pull/push and signed journal following exist; failover, lock transfer and topology registration are accepted scope | #674 tracks failover, lock transfer, topology registration and reverse resync as milestones |
 | Broker identity and policy | `service-user`, `checkauth`, `ticket-file`, external `trapProg` handlers and trigger-timeout strings in the broker configuration surface | Rule engine, filters and pass/reject/redirect actions exist; these identity and trigger paths are absent | Implement broker-side identity enforcement and trigger handling with negative tests |
 | Proxy content cache | `Cache-on-submit`, gzip upstream handling and cache-scan settings | Digest-addressed cache and single-flight faults exist; gzip cache-on-submit and size-based eviction are missing | Close the gzip cache-on-submit gap and add bounded cache eviction |
 | Shelf workflow | Shelf file actions, pending-shelved stream types and refusal text for checked-out stream unshelve | Shelve/unshelve/subset/stream-spec paths are live; revision-conflict preview remains unsupported | Add a bounded shelf-revision conflict preview and keep other refusals explicit |
-| GUI topology surface | Embedded web markup, CSS, bridge shape and a server-topology node model in the desktop artifact | Native read-only administration panel exists; no topology view | Decide and record topology-view scope; implement if in scope |
+| GUI topology surface | Embedded web markup, CSS, bridge shape and a server-topology node model in the desktop artifact | Native read-only administration panel exists; no topology view | The topology view lands with #674 M1 once registration exists |
 
 ### Correctness and fidelity items (P1/P2)
 
@@ -44,7 +44,7 @@ marked complete.
 | Proxy/broker flags | `-u`, `-e`, `-xD`, `-l/-m`, `P4BROKEROPTIONS`, TLS 1.3 strings | Observed startup tokens are accepted; option precedence, bounds and TLS scope are recorded | #595 delivered the parse matrices and TLS scope; #597 records the startup-help comparison (EV-010 1410), `[PENDING]` until gated |
 | Error wording | Quota, oversized-frame and limit literals | Shared functional tokens kept; ForceCraft sentences remain original | #597 adds focused comparisons and excludes embedded-library diagnostics (EV-010 1411-1413), `[PENDING]` until gated |
 | Shortcuts and refusals | Shortcut collision warning and 54 explicit “not supported” strings | Shortcuts and refusal states are implemented | Add a local collision check and a refusal-text coverage matrix |
-| Charset/init decisions | `init -C0/-C1`, wide-charset settings and charset failure text | Fixed UTF-8 with explicit refusals; no `init` surface | #597 records the language/encoding label pass (EV-010 1415); a bounded `init` surface is still undecided |
+| Charset/init decisions | `init -C0/-C1`, wide-charset settings and charset failure text | Fixed UTF-8 with explicit refusals; no `init` surface | Charset conversion is now accepted scope in #676; the `init` surface stays undecidedoding label pass (EV-010 1415); a bounded `init` surface is still undecided |
 | Security extensions | SASL, directory MFA and OCSP vocabulary | LDAP simple bind, local TOTP and fail-closed CRL checks exist | Record SASL/OCSP scope with a revocation-policy decision |
 
 ### Capture and documentation items (P3)

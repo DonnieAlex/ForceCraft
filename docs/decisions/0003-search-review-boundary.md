@@ -1,6 +1,21 @@
-# Decision 0003 — Local search only; no hosted search or review service
+# Decision 0003 — Local search by default; hosted search and review scheduled
 
-Status: accepted, 2026-12-06. Issue: #304. Supersedes no earlier record.
+Status: accepted 2026-12-06, superseded in part 2026-12-13. Issue: #304.
+Scope change: #677. Supersedes no earlier record.
+
+## 0. Scope change (2026-12-13)
+
+Hosted search and review are now accepted scope. They are tracked as epic
+#677 with milestones M1-M7: index service, query API, desktop integration,
+review workflow, notifications and audit, operations, and the compatibility
+and security gate. The epic is parked in the backlog and no work starts until
+it is prioritised.
+
+The local surfaces stay the default until milestone M7 passes: Find File,
+`fcc grep` and the History filter remain the supported search paths, and the
+hosted controls stay disabled with a visible reason. Everything below records
+the reasoning that produced the original boundary and stays historically
+accurate.
 
 ## 1. Question
 

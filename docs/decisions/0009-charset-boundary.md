@@ -1,7 +1,18 @@
-# Decision 0009 — Text stays UTF-8; no per-connection charset conversion
+# Decision 0009 — Character-set conversion accepted as scope
 
-Status: accepted, 2026-12-08. Issue: #473. Related: #513. Supersedes no earlier
-record.
+Status: accepted 2026-12-08, superseded in part 2026-12-13. Issue: #473.
+Related: #513. Scope change: #676. Supersedes no earlier record.
+
+## 0. Scope change (2026-12-13)
+
+Per-connection character-set conversion is now accepted scope and tracked as
+#676: choose and document the supported set, convert text bodies on read and
+write with an explicit failure for unmappable bytes, wire `-C`/`-Q` and the
+configured charset to the negotiated marker, test each set, and keep binary
+content untouched.
+
+Until that lands, fixed UTF-8 with explicit refusals stays the behaviour, and
+the reasoning below stays historically accurate.
 
 ## 1. Question
 
