@@ -74,4 +74,5 @@ repository is publicly readable.
   keep the site local for now, carry the dark-forge design forward, and publish
   from a separate public site repository when its copy gate is met. The draft
   variants remain parked.
-- Release signing is checksum-only until a release key is configured (#461).
+- Release signing is checksum-only by policy: the signing key is optional and
+  none is configured. A signature may be added later; it is not missing work.

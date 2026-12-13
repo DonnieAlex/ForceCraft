@@ -555,12 +555,20 @@ pub struct Flags {
     pub stats_secs: u64,
 }
 
+/// Environment names for the two flags reported together in the store-mode
+/// lazy notice.
+pub const LAZY_REVISIONS_ENV: &str = "FORCECRAFT_METADATA_LAZY_REVISIONS";
+pub const STORE_ENV: &str = "FORCECRAFT_METADATA_STORE";
+
+/// Notice printed once at startup when the lazy pass cannot take effect.
+pub const LAZY_STORE_NOTICE: &str = "forcecraft: FORCECRAFT_METADATA_LAZY_REVISIONS has no effect with FORCECRAFT_METADATA_STORE=1: the deferred load keeps no file map, and the snapshot fallback that materializes it does not re-run the pass; the flag is ignored";
+
 impl Flags {
     pub fn from_env() -> Self {
         let flag = |name: &str| flag_value(std::env::var(name).ok().as_deref());
         Self {
-            lazy_revisions: flag("FORCECRAFT_METADATA_LAZY_REVISIONS"),
-            store: flag("FORCECRAFT_METADATA_STORE"),
+            lazy_revisions: flag(LAZY_REVISIONS_ENV),
+            store: flag(STORE_ENV),
             shadow: flag("FORCECRAFT_METADATA_SHADOW"),
             shadow_sample: sample_value(
                 std::env::var("FORCECRAFT_METADATA_SHADOW_SAMPLE")
@@ -579,6 +587,25 @@ impl Flags {
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0),
+        }
+    }
+
+    /// True when the lazy history pass cannot take effect.
+    ///
+    /// Store mode defers the file map: the eager pass at startup has no map to
+    /// trim, and the whole-map fallback that later materializes it does not
+    /// re-run the pass. Forcing the pass after the fallback was measured with
+    /// no resident gain and a worse post-sync idle (see
+    /// `docs/load-benchmarks.md`), so the flag is reported as ignored rather
+    /// than silently inert.
+    pub fn lazy_revisions_ignored(&self) -> bool {
+        self.lazy_revisions && self.store
+    }
+
+    /// Report settings the active load mode overrides.
+    pub fn warn_inert(&self) {
+        if self.lazy_revisions_ignored() {
+            eprintln!("{LAZY_STORE_NOTICE}");
         }
     }
 
@@ -1030,8 +1057,12 @@ fn head_reconstructs_single_revision(record: &FileRecord) -> bool {
 /// The `revisions` table still owns the durable row and the record is not
 /// marked dirty, so the next save leaves the database untouched. Consumers of
 /// history call [`hydrate_histories`] before looking at `record.revisions`.
+///
+/// In store mode the pass is explicitly inert: the deferred load keeps no file
+/// map here, and the whole-map fallback does not re-run the pass. Startup
+/// reports that with [`Flags::warn_inert`] instead of leaving the flag silent.
 pub fn apply_lazy_revisions(state: &mut State, flags: &Flags) -> usize {
-    if !flags.lazy_revisions {
+    if !flags.lazy_revisions || flags.store {
         return 0;
     }
     let dirty = state.files.dirty_keys().clone();
@@ -4212,6 +4243,51 @@ mod tests {
         let rec = loaded.files.get("//depot/a.txt").unwrap();
         assert_eq!(rec.revisions.len(), 1);
         assert!(!rec.history_lazy);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_revisions_are_explicitly_inert_with_the_store_load() {
+        let root = scratch("lazy-store-inert");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.txt".to_string(),
+            record(1, &"a".repeat(64), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        );
+        save(&root_s, &mut state).unwrap();
+
+        let mut store_flags = flags(true);
+        store_flags.store = true;
+        assert!(
+            store_flags.lazy_revisions_ignored(),
+            "store mode must report the lazy flag as ignored"
+        );
+        assert!(LAZY_STORE_NOTICE.contains(LAZY_REVISIONS_ENV));
+        assert!(LAZY_STORE_NOTICE.contains(STORE_ENV));
+
+        // Startup defers the map, so the eager pass has nothing to trim.
+        let deferred = load_with(&root_s, &store_flags).expect("deferred state");
+        assert!(!deferred.files_loaded);
+        assert!(deferred.files.is_empty());
+
+        // A full eager load still keeps its histories when the store flag is
+        // on: the pass is inert rather than quietly dropping them.
+        let mut loaded = load(&root_s).expect("full state");
+        assert_eq!(apply_lazy_revisions(&mut loaded, &store_flags), 0);
+        let rec = loaded.files.get("//depot/a.txt").unwrap();
+        assert_eq!(rec.revisions.len(), 1);
+        assert!(!rec.history_lazy);
+
+        // Without store mode the same flag still drops the history.
+        let mut eager = load(&root_s).expect("full state");
+        assert_eq!(apply_lazy_revisions(&mut eager, &flags(true)), 1);
+        assert!(eager
+            .files
+            .get("//depot/a.txt")
+            .unwrap()
+            .history_lazy);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
