@@ -170,7 +170,7 @@ completion.
 | 13 | 2026-12-13 | 4 (#643–#646) | #647 | `9bc14ff` |
 | 14 | 2026-12-13 | 7 (#648–#654) | #663, #664 | pending |
 | 15 | 2026-12-13 | 2 (#651 chunk store, #667) | #668 | pending |
-| 17 | 2026-12-13 | 5 (#669–#673) | #678–#682, #684 | pending |
+| 17 | 2026-12-13 | 5 (#669–#673) | #678–#682, #684 | #686 |
 
 The commit column records the refresh branch head; the PR column links its
 merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448;
