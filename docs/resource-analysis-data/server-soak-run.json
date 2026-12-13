@@ -1,0 +1,21 @@
+{
+  "workers": 3,
+  "seed_files": 200,
+  "file_bytes": 4096,
+  "churn_rounds": 3,
+  "churn_items": 12,
+  "sample_secs": 60,
+  "plan": "load:2400,idle:1260,churn:420,load:1500",
+  "server_bin": "/home/alessio/OpenCodeProjects/p4d/resource-analysis-work/target/release/forcecraft",
+  "fcc_bin": "/home/alessio/OpenCodeProjects/p4d/resource-analysis-work/target/release/fcc",
+  "port": 19831,
+  "env": {
+    "HOME": "/home/alessio/OpenCodeProjects/p4d/resource-analysis-work/soak-server/home",
+    "TMPDIR": "/home/alessio/OpenCodeProjects/p4d/resource-analysis-work/soak-server/tmp",
+    "FORCECRAFT_ROOT": "/home/alessio/OpenCodeProjects/p4d/resource-analysis-work/soak-server/root",
+    "FORCECRAFT_PORT": "19831",
+    "FORCECRAFT_BIND": "127.0.0.1",
+    "FORCECRAFT_SUPERUSER": "admin",
+    "FORCECRAFT_METADATA_STORE": "1"
+  }
+}
