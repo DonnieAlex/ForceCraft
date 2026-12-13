@@ -4627,3 +4627,16 @@ was filed separately: the rotated audit segment has no chain anchor (#683).
 | [`1651-671-m4-audit-rotation.txt`](1651-671-m4-audit-rotation.txt) | #671 | 64,000 audited writes, rotation at 256.0 MiB, 64,007/64,007 lines, both segments chain-verified; anchor gap #683. |
 | [`1652-671-summary.txt`](1652-671-summary.txt) | #671 | One table of the four measured results and the filed defect. |
 | [`1653-671-checks.txt`](1653-671-checks.txt) | #671 | Harness outcomes, evidence index, prose and diff checks. |
+
+## Chunked submit latency (issue #667, 2026-12-13)
+
+Large submits keep the content-defined boundary scan on one pass, hash and
+publish chunks on at most four bounded workers, and move the already-streamed
+spool into the archive mirror instead of rebuilding the body. Both reused
+bodies are back within about 20% of the whole-body submit time, with identical
+chunk and manifest ids. Record 1656 holds the before/after tables, the phase
+attribution, the identity check and the suite results.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1656-667-submit-latency.txt`](1656-667-submit-latency.txt) | #667 | text 6.60 s and binary 8.11 s median versus 5.54 s / 6.75 s whole-body; scan halved, archive copy replaced by a spool move, ids byte-identical, parity 42/42, 70/70 and 81/81. |
