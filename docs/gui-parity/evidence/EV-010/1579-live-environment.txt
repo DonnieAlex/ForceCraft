@@ -1,0 +1,26 @@
+Live check environment (2026-12-13)
+
+Build: debug forcecraft-gui, debug fcc and debug forcecraft built from the
+branch head into the lane's scratch target directory, under CPU set
+0,8,16,24 with CARGO_BUILD_JOBS=4.
+
+Server: a disposable server on 127.0.0.1:19801, with its data root and home
+in the lane's scratch directory, superuser ctrladmin. It was stopped at the end.
+
+Seed (small, three text files, change 1): //depot/src/hello.txt,
+//depot/src/notes.txt and //depot/docs/readme.md. Workspace A (client ctrl-a)
+synced them. Workspace B (client ctrl-b) then submitted change 2 for
+hello.txt. Workspace A is stale for that file: have #1, head #2.
+
+GUI: the debug build with an isolated settings file (server, user ctrladmin,
+client ctrl-a, workspace A as cwd, insecure loopback), a private socket and a
+ready file. It ran on the shared display used by the stress run, with the GUI
+window raised and focused before the keys were sent.
+
+Input: the XTest helper from the stress run. Ctrl+Shift+G was sent as a combo
+(Control_L and Shift_L held while g is tapped). Pointer clicks selected the
+tree rows.
+
+Note: a private nested compositor with its own Xwayland display was tried
+first. Its pointer and keyboard events did not reach the GUI (a Ctrl+Shift+F
+probe did not open its dialog), so the run moved to the shared display.

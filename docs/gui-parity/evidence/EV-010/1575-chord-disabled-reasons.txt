@@ -1,0 +1,17 @@
+Disabled cases through the chord
+
+The chord calls handle_action(Action::GetLatest), so it shows the same status
+text as the menu item and queues nothing in these cases:
+- no selection: "No file or folder selected for Get Latest."
+- a path outside the workspace root: "<path> is outside the current workspace
+  root <root>."
+- no workspace root on the Workspaces tab: "No workspace root; open or create a
+  workspace first."
+
+Busy: the menu item has no disabled state. While a job runs, handle_action
+queues the sync, and the chord does the same, so the sync never runs beside
+another job. The toolbar keeps its own busy reason text ("A command is running.
+Wait for it to finish or cancel it."). The chord adds no second busy refusal.
+
+Test note: the no-root case clears the workspace cwd and sets busy, so the test
+cannot start a real sync.
