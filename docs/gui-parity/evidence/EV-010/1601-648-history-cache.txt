@@ -1,0 +1,23 @@
+Issue #648 (finding of #638): the file-history cache has no bound.
+
+What was measured: a unit-level harness (cargo test -p forcecraft-gui
+history_cache_is_bounded_and_keeps_the_selection). It stores 300 distinct
+history entries, one per file, with one entry for the selected file, and
+checks the cache size and that the selected entry survives.
+
+The GUI idle-refresh soak (scripts/gui-soak.sh, 30 minutes, 5 s refresh)
+showed RSS flat after warm-up (265 MB at minute 1, 282 MB from minute 18 to 30,
+6 threads, 41 to 42 descriptors). It does not drive history views: the GUI
+exposes no history hook and no pointer input was sent, so the growth is
+measured by the harness above, not by a live run.
+
+Before (base cb19e74, the test inserts directly as the base code does):
+  cache holds 301 entries (assertion <= 64 fails).
+
+After (this branch):
+  test passes; cache holds 64 entries; the selected entry is kept.
+
+The production insert sites (folder and file history replies) now call
+store_history_entry. Entries are dropped in key order beyond the cap; the key
+just stored, the current selection key, the fetch key and every block key are
+never dropped. A dropped entry is reloaded when it is selected again.

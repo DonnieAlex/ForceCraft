@@ -4434,3 +4434,15 @@ records 1599-1600 belong to this lane.
 |---|---|---|
 | [`1599-649-changes-probe.txt`](1599-649-changes-probe.txt) | #649 | On the 93-minute soak root, `changes -m 1` p50 fell from 40.7 ms to 20.0 ms and `-m 50` from 42.7 ms to 20.1 ms; seven variants give identical output. |
 | [`1600-649-checks.txt`](1600-649-checks.txt) | #649 | Server tests, workspace check, parity 42/42, parity-authz 70/70 and parity-server 81/81 with the reference server. |
+
+## File-history cache bound (issue #648, 2026-12-13)
+
+The history viewer cached one entry per distinct file, folder and limit it had
+loaded and never evicted any. Entries are now capped at 64; the selection and
+the entry just stored are never dropped. Records 1594-1600 belong to the
+analysis and changes lanes (#638, #649).
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1601-648-history-cache.txt`](1601-648-history-cache.txt) | #648 | Unit-level harness: 301 entries before, 64 after, selected entry kept; GUI idle-refresh soak flat. |
+| [`1602-648-checks.txt`](1602-648-checks.txt) | #648 | GUI suite 518 passed; parity 42/42 and 70/70; workspace check and prose checks. |

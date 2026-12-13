@@ -1102,6 +1102,10 @@ const REVGRAPH_MOVE: Color32 = Color32::from_rgb(0xB4, 0x8E, 0xDE);
 const HISTORY_DEFAULT_LIMIT: u32 = 200;
 const HISTORY_MAX_LIMIT: u32 = 5_000;
 const HISTORY_MAX_ROWS: usize = 5_000;
+/// Loaded history entries kept at once. Entries the current selection shows
+/// are never evicted, so the cap can be exceeded only by a folder selection
+/// that shows more blocks than this.
+const HISTORY_CACHE_MAX_ENTRIES: usize = 64;
 /// Bounded fan-out for a multi-file History selection. Each block is a real
 /// server-backed file history; the bound keeps a large folder click from
 /// starting an unbounded command chain.
@@ -52111,6 +52115,29 @@ impl App {
         })
     }
 
+    /// Store one loaded history entry. Beyond the cap, unused entries are
+    /// dropped in key order; the stored entry and the keys the selection shows
+    /// are kept, and a dropped entry is reloaded when it is next selected.
+    fn store_history_entry(&mut self, key: String, entry: HistoryCacheEntry) {
+        self.history.cache.insert(key.clone(), entry);
+        while self.history.cache.len() > HISTORY_CACHE_MAX_ENTRIES {
+            let victim = self
+                .history
+                .cache
+                .keys()
+                .find(|candidate| candidate.as_str() != key && !self.history_key_in_use(candidate))
+                .cloned();
+            let Some(victim) = victim else { break };
+            self.history.cache.remove(&victim);
+        }
+    }
+
+    fn history_key_in_use(&self, key: &str) -> bool {
+        self.history.key.as_deref() == Some(key)
+            || self.history.fetch_key.as_deref() == Some(key)
+            || self.history.blocks.iter().any(|block| block.key == key)
+    }
+
     fn history_rows(&self) -> Vec<TableRow> {
         if self.history.blocks.len() <= 1 {
             return if self.history_is_file() {
@@ -56601,7 +56628,7 @@ impl App {
             entry.note = Some("The server returned no changes for this folder.".to_string());
         }
         if !key.is_empty() {
-            self.history.cache.insert(key.clone(), entry);
+            self.store_history_entry(key.clone(), entry);
         }
         if self.history.refresh_pending && self.history.key.as_deref() == Some(key.as_str()) {
             self.history.refresh_pending = false;
@@ -56715,7 +56742,7 @@ impl App {
                 }
             }
         }
-        self.history.cache.insert(key.clone(), entry);
+        self.store_history_entry(key.clone(), entry);
         self.history.filelog_error = None;
         if self.history.refresh_pending && self.history.key.as_deref() == Some(key.as_str()) {
             self.history.refresh_pending = false;
@@ -98971,6 +98998,33 @@ mod multi_selection_tests {
         app.files.clear();
         assert_eq!(app.history_blocks().len(), 1);
         assert_eq!(app.history_blocks()[0].mode, HistoryMode::Folder);
+    }
+
+    #[test]
+    fn history_cache_is_bounded_and_keeps_the_selection() {
+        let (mut app, _settings) = test_app("history-cache-bounded");
+        let limit = app.history.limit;
+        let shown = "//depot/shown.txt".to_string();
+        let shown_key = history_cache_key(HistoryMode::File, &shown, limit);
+        app.history.blocks = vec![HistoryBlock {
+            depot: shown.clone(),
+            key: shown_key.clone(),
+            mode: HistoryMode::File,
+        }];
+        app.store_history_entry(
+            shown_key.clone(),
+            HistoryCacheEntry { loaded: true, ..HistoryCacheEntry::default() },
+        );
+        for index in 0..300 {
+            let depot = format!("//depot/many/f{index:03}.txt");
+            let key = history_cache_key(HistoryMode::File, &depot, limit);
+            app.store_history_entry(
+                key,
+                HistoryCacheEntry { loaded: true, ..HistoryCacheEntry::default() },
+            );
+        }
+        assert_eq!(app.history.cache.len(), HISTORY_CACHE_MAX_ENTRIES);
+        assert!(app.history.cache.contains_key(&shown_key));
     }
 
     #[test]
