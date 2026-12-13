@@ -49,3 +49,4 @@ unimplemented.
 - [0012 — TLS 1.3 stays out of scope for this batch](0012-tls13-scope.md) —
   direct listeners negotiate TLS 1.2; TLS 1.3-only peers use an external
   terminator, and credential handling stays pass-through.
+- [0013 — Replication failover is operator-driven, not automatic](0013-replication-failover-scope.md) — fenced promotion with a write freeze, lock transfer under a new epoch and reverse resync; automatic election and synchronous replication stay out of scope (#674, #687-#689).
