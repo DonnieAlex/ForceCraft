@@ -4,10 +4,13 @@
 Stage and package the ForceCraft Windows x86_64 release archive.
 
 .DESCRIPTION
-Builds the flat `forcecraft-windows-x86_64.zip` archive from an existing
-release build of `forcecraft.exe` and `fcc.exe`, the Windows installer scripts,
-the installation and service checklist documents, the generated SBOM and the
-complete notice set. The archive contains only those files at its root.
+Builds the flat 16-entry `forcecraft-windows-x86_64.zip` archive from an
+existing release build of `forcecraft.exe`, `forcecraft-proxy.exe`,
+`forcecraft-broker.exe`, `fcc.exe` and `forcecraft-gui.exe`, the Windows
+installer scripts, the installation and service checklist documents, the
+generated SBOM and the complete notice set. The five PE binaries give the
+Windows archive 1:1 binary/package parity with the Linux release archive. The
+archive contains only those files at its root.
 
 The zip is deterministic: entries are written in ordinal name order with a
 fixed timestamp, fixed permissions and no extra fields. A standard `sha256sum`
@@ -15,7 +18,9 @@ checksum file is written beside the archive. The staging directory is left in
 place for inspection and is never packed into the archive.
 
 Prerequisites (normally produced by the Windows CI job):
-  - release build: target/release/forcecraft.exe and target/release/fcc.exe
+  - release build: target/release/forcecraft.exe,
+    target/release/forcecraft-proxy.exe, target/release/forcecraft-broker.exe,
+    target/release/fcc.exe and target/release/forcecraft-gui.exe
   - SBOM: forcecraft-sbom.cdx.json
   - generated notices: THIRD-PARTY-LICENSES.txt
 
@@ -87,9 +92,18 @@ if ($stagePath -eq $repoRoot -or $outputPath -eq $repoRoot) {
     throw 'package-release-windows: refusing to use the repository root as staging directory or output file'
 }
 
+$peBinaries = @(
+    'forcecraft.exe',
+    'forcecraft-proxy.exe',
+    'forcecraft-broker.exe',
+    'fcc.exe',
+    'forcecraft-gui.exe'
+)
+
 $sources = [System.Collections.Generic.SortedDictionary[string, string]]::new([System.StringComparer]::Ordinal)
-$sources['forcecraft.exe'] = Join-Path $binPath 'forcecraft.exe'
-$sources['fcc.exe'] = Join-Path $binPath 'fcc.exe'
+foreach ($binary in $peBinaries) {
+    $sources[$binary] = Join-Path $binPath $binary
+}
 $sources['install-server-windows.ps1'] = Join-Path (Join-Path $repoRoot 'scripts') 'install-server-windows.ps1'
 $sources['install-server-windows.cmd'] = Join-Path (Join-Path $repoRoot 'scripts') 'install-server-windows.cmd'
 $sources['INSTALLATION_INSTRUCTIONS.md'] = Join-Path (Join-Path $repoRoot 'Server') 'INSTALLATION_INSTRUCTIONS.md'
@@ -105,8 +119,9 @@ $sources['THIRD-PARTY-LICENSES.txt'] = $noticesFile
 foreach ($item in $sources.GetEnumerator()) {
     Assert-File -Path $item.Value -Label "release input $($item.Key)"
 }
-Assert-PeX64 -Path $sources['forcecraft.exe']
-Assert-PeX64 -Path $sources['fcc.exe']
+foreach ($binary in $peBinaries) {
+    Assert-PeX64 -Path $sources[$binary]
+}
 
 try {
     $sbom = Get-Content -LiteralPath $sbomFile -Raw | ConvertFrom-Json

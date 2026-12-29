@@ -9,12 +9,17 @@
   creates a native `ForceCraft` service. Run it from an elevated PowerShell;
   use `-WhatIf` to preview. `install-server-windows.cmd` is a double-click /
   elevated-prompt wrapper. Both files ship in the flat
-  `forcecraft-windows-x86_64.zip` release archive beside `forcecraft.exe`,
-  `fcc.exe`, the installation guide, the service checklist, the SBOM and the
-  notice set; `-Source` defaults to `forcecraft.exe` beside the script. The
-  archive is built, content-checked and live-smoke tested from its unpacked
-  files on `windows-latest`; its checksum is checksum-only and there is no
-  Windows GUI, desktop association or packaged GUI. The live smoke script is
+  the flat 16-entry `forcecraft-windows-x86_64.zip` release archive beside all
+  five Windows x86_64 PE executables (`forcecraft.exe`, `forcecraft-proxy.exe`,
+  `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`), the installation
+  guide, the service checklist, the SBOM and the notice set; `-Source` defaults
+  to `forcecraft.exe` beside the script. All five binaries are release-built,
+  PE-checked and string-scanned; only the `forcecraft.exe`/`fcc.exe` service
+  path is live-smoke tested from the unpacked files on `windows-latest`. The
+  checksum is checksum-only, Windows desktop association and the
+  single-instance listener remain unsupported, and the runtime behaviour of
+  the proxy, broker and GUI binaries on Windows is not live-smoke tested. The
+  live smoke script is
   `scripts/tests/test-windows-service-smoke.ps1` (it accepts `-ServerExe`,
   `-ClientExe` and `-InstallerPath`) and the checklist is
   [`docs/windows-service-smoke.md`](../docs/windows-service-smoke.md).
@@ -549,13 +554,16 @@ the surrounding release gate are in
 
 # Windows release archive packaging and inspection
 
-`package-release-windows.ps1` stages the flat 13-entry Windows archive layout
-(`forcecraft.exe`, `fcc.exe`, both installer scripts, installation guide,
-service checklist, SBOM and notice set) under `target/windows-release` and
-writes deterministic `forcecraft-windows-x86_64.zip` plus a standard
-`sha256sum` checksum file. It validates the x86_64 PE headers of both binaries
-and refuses a non-PE input. It does not build Rust or generate the SBOM/licence
-texts; run `cargo build --release -p forcecraft -p forcecraft-client`,
+`package-release-windows.ps1` stages the flat 16-entry Windows archive layout
+(the five Windows x86_64 PE executables `forcecraft.exe`,
+`forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe` and
+`forcecraft-gui.exe`, matching the Linux release binary set, plus both installer
+scripts, installation guide, service checklist, SBOM and notice set) under
+`target/windows-release` and writes deterministic
+`forcecraft-windows-x86_64.zip` plus a standard `sha256sum` checksum file. It
+validates the x86_64 PE headers of all five binaries and refuses a non-PE
+input. It does not build Rust or generate the SBOM/licence texts; run
+`cargo build --release -p forcecraft -p forcecraft-client -p forcecraft-gui`,
 `generate-sbom.sh` and `generate-third-party-notices.py` first.
 
 ```powershell
@@ -565,13 +573,14 @@ pwsh -NoLogo -NoProfile -File scripts/check-release-windows-zip.ps1 `
 pwsh -NoLogo -NoProfile -File scripts/tests/test-release-windows-zip.ps1
 ```
 
-`check-release-windows-zip.ps1` verifies the flat layout, required entries and
-content markers, the PowerShell parser result and installer options, the
-cmd wrapper, SBOM structure, PE x86_64 headers, checksum format/digest and the
-absence of forbidden entries (nested paths, build output, caches, editor
-files, images, icons, registry fragments, keys and environment files). The
-throwaway-archive test covers good, missing, forbidden, unexpected, bad
-checksum, non-PE, broken-installer and deterministic-packaging cases. The
+`check-release-windows-zip.ps1` verifies the flat 16-entry layout, required
+entries and content markers, the PowerShell parser result and installer
+options, the cmd wrapper, SBOM structure, PE x86_64 headers for all five
+binaries, checksum format/digest and the absence of forbidden entries (nested
+paths, build output, caches, editor files, images, icons, registry fragments,
+keys and environment files). The throwaway-archive test covers good, missing
+and non-PE cases for every executable, forbidden, unexpected, bad checksum,
+broken-installer and deterministic-packaging cases. The
 workflow `.github/workflows/windows.yaml` runs the packaging, gate, scan and
 live service smoke from the unpacked archive; `.github/workflows/build.yaml`
 publishes the archive and checksum in the `windows-package` job without

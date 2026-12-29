@@ -26,10 +26,16 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 4
         run: cargo fetch --locked
-      - name: Build server and CLI client (release)
+      - name: Build release binaries for the Windows archive
         env:
           CARGO_BUILD_JOBS: 4
-        run: cargo build --release -p forcecraft -p forcecraft-client
+        run: cargo build --release -p forcecraft -p forcecraft-client -p forcecraft-gui
+      - name: Verify all five release binaries exist
+        shell: bash
+        run: |
+          for exe in forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui; do
+            test -s "target/release/$exe.exe" || { echo "missing target/release/$exe.exe" >&2; exit 1; }
+          done
       - name: Generate third-party licence texts
         shell: pwsh
         run: |
@@ -65,7 +71,12 @@ jobs:
         shell: bash
         run: |
           bash -n scripts/scan-release-strings.sh
-          bash scripts/scan-release-strings.sh target/release/forcecraft.exe target/release/fcc.exe
+          bash scripts/scan-release-strings.sh \
+            target/release/forcecraft.exe \
+            target/release/forcecraft-proxy.exe \
+            target/release/forcecraft-broker.exe \
+            target/release/fcc.exe \
+            target/release/forcecraft-gui.exe
       - name: Extract release archive for live smoke
         shell: pwsh
         run: |

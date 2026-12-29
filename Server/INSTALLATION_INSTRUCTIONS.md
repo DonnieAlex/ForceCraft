@@ -13,7 +13,7 @@ This guide takes a clean server host to a ForceCraft server that is:
 | Target | Status |
 |---|---|
 | Linux x86_64 | **Supported.** The primary deployment target; `forcecraft-linux-x86_64.tar.gz` is the only release archive with the desktop GUI and platform-integration helper. |
-| Windows x86_64 | **Server and CLI release archive.** The flat `forcecraft-windows-x86_64.zip` is published beside the Linux tarball with `forcecraft.exe`, `fcc.exe`, `install-server-windows.ps1`, `install-server-windows.cmd`, `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md`, the SBOM and notice set. The archive is built, content-checked and live-smoke tested from its unpacked files in GitHub Actions on `windows-latest`; its checksum is published without a detached signature. There is no Windows GUI, desktop association or single-instance listener. |
+| Windows x86_64 | **Release archive with five PE binaries.** The flat 16-entry `forcecraft-windows-x86_64.zip` is published beside the Linux tarball with `forcecraft.exe`, `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`, `install-server-windows.ps1`, `install-server-windows.cmd`, `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md`, the SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; only the `forcecraft.exe`/`fcc.exe` service path is live-smoke tested from the unpacked files in GitHub Actions on `windows-latest`, and the checksum is published without a detached signature. Windows desktop association and the single-instance listener remain unsupported, and the proxy, broker and GUI runtime behaviour on Windows is not live-smoke tested. |
 | macOS | **Not supported.** There is no build, package, installer or service integration. See [decision 0007](../docs/decisions/0007-macos-support.md). |
 
 The Windows release archive is flat: every file sits at the archive root beside
@@ -35,10 +35,14 @@ The release ships the supported Linux systemd installer in
 installer creates the service account, directories, environment file and
 autostart service. Both installers support a dry-run mode that changes
 nothing. The Linux tarball includes the server, proxy, broker, client and
-desktop GUI; the Windows archive includes the server, CLI client, installer,
-installation guide, service checklist, SBOM and notice set, with no Windows
-GUI. Build from source with `cargo build --release -p forcecraft` for the
-server, adding `-p forcecraft-client` for `fcc.exe` on Windows.
+desktop GUI; the Windows archive ships the same five executables as
+Windows x86_64 PE binaries, plus the installer, installation guide, service
+checklist, SBOM and notice set. All five Windows binaries are release-built,
+PE-checked and string-scanned, but only the server/CLI service path is
+live-smoke tested on Windows; desktop association and the single-instance
+listener remain unsupported. Build from source with
+`cargo build --release -p forcecraft -p forcecraft-client -p forcecraft-gui`
+for all five Windows executables.
 
 ### Verify the release download
 
@@ -141,7 +145,7 @@ where you prefer to install the unit/service by hand.
 | Component | Notes |
 |---|---|
 | Linux | x86_64, supported target. CI builds and tests in a Rocky Linux 9 container; the released tarball targets Rocky 9 / glibc 2.34 or newer. |
-| Windows | x86_64. The flat `forcecraft-windows-x86_64.zip` release archive ships the server, CLI client, `install-server-windows.ps1`, `install-server-windows.cmd`, installation guide, service checklist, SBOM and notice set. Its packaged service install/start/stop/protocol/uninstall path is live-smoke tested from the unpacked archive on `windows-latest`; the checksum is checksum-only. No Windows GUI, desktop association or single-instance listener is published. |
+| Windows | x86_64. The flat 16-entry `forcecraft-windows-x86_64.zip` release archive ships the server, proxy, broker, CLI client and desktop client as Windows x86_64 PE executables, plus `install-server-windows.ps1`, `install-server-windows.cmd`, installation guide, service checklist, SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; the packaged `forcecraft.exe`/`fcc.exe` service install/start/stop/protocol/uninstall path is live-smoke tested from the unpacked archive on `windows-latest`, and the checksum is checksum-only. Windows desktop association and the single-instance listener remain unsupported, and the proxy, broker and GUI runtime behaviour on Windows is not live-smoke tested. |
 | macOS | Not supported: no build, package, installer or service integration ([decision 0007](../docs/decisions/0007-macos-support.md)). |
 | Rust toolchain | Only when building from source (`cargo`, `rustc`). |
 | Official `p4` client | Needed on the admin workstation for every administrative command. |
@@ -386,13 +390,16 @@ or, in proxy-terminates-TLS mode, without `, TLS`.
 
 The Windows server (`forcecraft.exe`), CLI client (`fcc.exe`) and native
 service install/start/stop/protocol/uninstall path are published in the flat
-`forcecraft-windows-x86_64.zip` and live-smoke tested from its unpacked files
-on `windows-latest` in GitHub Actions. The archive checksum is published
-without a detached signature; there is no Windows GUI, desktop association or
-single-instance listener, and the Linux tarball remains the only archive with
-the desktop client. Unpack the archive and run the installer from the flat
-directory in an elevated PowerShell (`-Source` defaults to `forcecraft.exe`
-beside the script):
+16-entry `forcecraft-windows-x86_64.zip` and live-smoke tested from its unpacked
+files on `windows-latest` in GitHub Actions. The archive also ships
+`forcecraft-proxy.exe`, `forcecraft-broker.exe` and `forcecraft-gui.exe` for
+binary/package parity with the Linux tarball; all five executables are
+release-built, PE-checked and string-scanned, but the runtime behaviour of the
+three added binaries on Windows is not live-smoke tested. The archive checksum
+is published without a detached signature; Windows desktop association and the
+single-instance listener remain unsupported. Unpack the archive and run the
+installer from the flat directory in an elevated PowerShell (`-Source` defaults
+to `forcecraft.exe` beside the script):
 
 ```powershell
 Expand-Archive .\forcecraft-windows-x86_64.zip -DestinationPath .\forcecraft-windows
@@ -402,8 +409,8 @@ cd .\forcecraft-windows
     -SuperUser admin -OpenFirewall
 ```
 
-From a source checkout with both release binaries built
-(`cargo build --release -p forcecraft -p forcecraft-client`), use the
+From a source checkout with the release binaries built
+(`cargo build --release -p forcecraft -p forcecraft-client -p forcecraft-gui`), use the
 repository paths instead:
 
 ```powershell
@@ -466,7 +473,8 @@ occupied startup port and reboot persistence), is in the archive as
 [`docs/windows-service-smoke.md`](../docs/windows-service-smoke.md)). The
 default LocalSystem loopback service path is live-verified from source and
 from the unpacked release archive in GitHub Actions; the Windows archive is
-checksum-only and contains no GUI or desktop association.
+checksum-only, has no desktop association, and does not live-smoke test the
+proxy, broker or GUI runtime on Windows.
 
 ## 6. First super user
 

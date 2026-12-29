@@ -5,8 +5,9 @@ Inspect a ForceCraft Windows x86_64 release archive.
 
 .DESCRIPTION
 Read-only packaging gate for `forcecraft-windows-x86_64.zip`. It verifies the
-flat archive layout, the required binaries, installer scripts, documentation,
-SBOM and notice set, the PE headers of the two Windows x86_64 binaries, the
+flat 16-entry archive layout, the five Windows x86_64 PE binaries (1:1 binary
+and package parity with the Linux release archive), installer scripts,
+documentation, SBOM and notice set, the PE headers of all five binaries, the
 installer PowerShell syntax and expected markers, the checksum file format and
 digest, and rejects non-release entries such as nested paths, build output,
 caches, editor files, images, registry fragments and key material.
@@ -48,9 +49,20 @@ if ([string]::IsNullOrWhiteSpace($Checksum)) {
     $checksumPath = [System.IO.Path]::GetFullPath($Checksum)
 }
 
+$peBinaries = @(
+    'forcecraft.exe',
+    'forcecraft-proxy.exe',
+    'forcecraft-broker.exe',
+    'fcc.exe',
+    'forcecraft-gui.exe'
+)
+
 $requiredEntries = @(
     'forcecraft.exe',
+    'forcecraft-proxy.exe',
+    'forcecraft-broker.exe',
     'fcc.exe',
+    'forcecraft-gui.exe',
     'install-server-windows.ps1',
     'install-server-windows.cmd',
     'INSTALLATION_INSTRUCTIONS.md',
@@ -244,7 +256,7 @@ function Add-TextMarkerProblems {
 
 function Test-EntryContent {
     param([string]$Name, [string]$Text, [byte[]]$Bytes)
-    if ($Name -eq 'forcecraft.exe' -or $Name -eq 'fcc.exe') {
+    if ($peBinaries -ccontains $Name) {
         $peProblem = Get-PeProblem -Bytes $Bytes -Label $Name
         if ($peProblem) {
             Add-Problem $peProblem
