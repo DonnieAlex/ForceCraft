@@ -49,10 +49,14 @@ Step 8:
   package-release-windows: wrote D:\a\ForceCraft\ForceCraft\forcecraft-windows-x86_64.zip.sha256
   (sha256 08a58247129166bc78b83f9d7320fd8c836086b1d2a505b44069d2298e89ce13)
 
-Checksum (standard sha256sum line, LF):
+Checksum line written by the packaging script (two spaces, LF):
   08a58247129166bc78b83f9d7320fd8c836086b1d2a505b44069d2298e89ce13  forcecraft-windows-x86_64.zip
-Step 10 recreated the file with sha256sum and verified it:
+Step 10 recreated the file with Git Bash sha256sum (which adds its standard
+binary-mode '*' marker on Windows) and verified it:
   forcecraft-windows-x86_64.zip: OK
+The follow-up workflow change normalizes that sha256sum output to the
+documented two-space line before printing and verifying it, so the published
+checksum matches the archive gate format.
 
 Archive gate and test transcript
 --------------------------------

@@ -5,13 +5,22 @@ Delivery state
 Branch: issue/723-windows-package
 PR: #724 (https://github.com/DonnieAlex/ForceCraft/pull/724)
 Tested code commit: 0c0f69024c07e00d03dec62a09eb039fc6da1e15
-Windows run on tested code: 52583833359 (Windows smoke, pull_request,
-success; full transcript in EV-010 1740)
-Follow-up commit contains records 1739-1743, the EV-010 index update,
-docs/release-signing.md refinements, .gitattributes LF pins for scripts, and
-workflow print/exit-code refinements. It changes no build or packaging
-behaviour; its Windows workflow run is the final-head check recorded in
-PROGRESS.md and the PR report.
+Windows runs:
+- 52583833359 on 0c0f69024c07e00d03dec62a09eb039fc6da1e15: success; full
+  transcript in EV-010 1740.
+- 52587358046 on f4713d8688145bc4c7a9a22b632cffe90f6c05b2: success (Windows
+  smoke, pull_request; all steps success, job 18:36:26Z-18:53:04Z). Zip
+  6417258 bytes, 13 flat entries, checksum
+  dc3800357ea2c45b1034b21e1166694164481b6e82537f67b3986c7b96f538e5;
+  gate 34 passed and 13 entries checksum verified; scan clean; packaged
+  smoke RESULT PASS.
+Follow-up commits contain records 1739-1743, the EV-010 index update,
+docs/release-signing.md refinements, .gitattributes LF pins for scripts,
+workflow print/exit-code refinements and checksum-line normalization (the
+Git Bash binary-mode '*' marker is rewritten to the documented two-space
+line before verification). They change no build or packaging binary
+behaviour; the final-head Windows run is recorded in PROGRESS.md and the PR
+report.
 
 Local checks after the final edits
 ----------------------------------

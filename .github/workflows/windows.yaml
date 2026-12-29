@@ -56,7 +56,9 @@ jobs:
       - name: Create and verify SHA-256 checksum
         shell: bash
         run: |
-          sha256sum forcecraft-windows-x86_64.zip > forcecraft-windows-x86_64.zip.sha256
+          raw=$(sha256sum forcecraft-windows-x86_64.zip)
+          digest=${raw%% *}
+          printf '%s  forcecraft-windows-x86_64.zip\n' "$digest" > forcecraft-windows-x86_64.zip.sha256
           cat forcecraft-windows-x86_64.zip.sha256
           sha256sum -c forcecraft-windows-x86_64.zip.sha256
       - name: Scan release binaries for vendor prose
