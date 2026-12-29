@@ -16,7 +16,7 @@ All hosted state lives inside the configured server root:
 
 | Path | Purpose |
 |---|---|
-| `search-index/index.json` | Hosted search index snapshot (`INDEX_DIR` + `index.json`) |
+| `search-index/index.dat` | Hosted search index snapshot (`INDEX_DIR` + `index.dat`) |
 | `reviews.json` | Hosted review records (`REVIEWS_FILE`) |
 | `hosted-backups/<id>/` | Numbered local backup directory (`BACKUP_DIR`) |
 | `hosted-backups/<id>/manifest.json` | File names, byte sizes and SHA-256 digests |

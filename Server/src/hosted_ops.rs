@@ -27,7 +27,7 @@ pub const DEFAULT_MAX_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
 
 const SEARCH_OPT_IN_ENV: &str = "FORCECRAFT_SEARCH_INDEX";
 const REVIEW_OPT_IN_ENV: &str = "FORCECRAFT_REVIEW_SERVICE";
-const INDEX_FILE: &str = "index.json";
+const INDEX_FILE: &str = "index.dat";
 const MANIFEST_FILE: &str = "manifest.json";
 const VERSION_FILE: &str = "hosted-state-version";
 
@@ -1226,7 +1226,7 @@ mod tests {
         }
 
         fn make_backup(&self, tag: &str) -> BackupRecord {
-            self.write("search-index/index.json", format!("{{\"tag\":\"{tag}\"}}").as_bytes());
+            self.write("search-index/index.dat", format!("{{\"tag\":\"{tag}\"}}").as_bytes());
             self.write(REVIEWS_FILE, format!("reviews:{tag}").as_bytes());
             create_backup(self.path()).expect("create backup")
         }
@@ -1308,7 +1308,7 @@ mod tests {
         assert_eq!(first.dir_name(), "1");
         assert!(!first.is_empty());
 
-        let copied = root.read("hosted-backups/1/search-index/index.json");
+        let copied = root.read("hosted-backups/1/search-index/index.dat");
         assert_eq!(copied, b"{\"tag\":\"one\"}");
         let manifest = String::from_utf8(root.read("hosted-backups/1/manifest.json")).unwrap();
         assert!(manifest.contains("\"version\":1"));
@@ -1329,7 +1329,7 @@ mod tests {
         root.make_backup("mode");
         for rel in [
             "hosted-backups/1/manifest.json",
-            "hosted-backups/1/search-index/index.json",
+            "hosted-backups/1/search-index/index.dat",
             "hosted-backups/1/reviews.json",
         ] {
             let meta = fs::metadata(root.0.join(rel)).unwrap();
@@ -1345,13 +1345,13 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(verify_backup(root.path(), 1), Ok(true));
 
-        root.write("search-index/index.json", b"only-index");
+        root.write("search-index/index.dat", b"only-index");
         let index_only = create_backup(root.path()).unwrap();
         assert_eq!(index_only.id, 2);
         assert_eq!(index_only.files, vec![format!("{INDEX_DIR}/{INDEX_FILE}")]);
         assert_eq!(verify_backup(root.path(), 2), Ok(true));
 
-        fs::remove_file(root.0.join("search-index/index.json")).unwrap();
+        fs::remove_file(root.0.join("search-index/index.dat")).unwrap();
         root.write(REVIEWS_FILE, b"only-reviews");
         let reviews_only = create_backup(root.path()).unwrap();
         assert_eq!(reviews_only.id, 3);
@@ -1440,7 +1440,7 @@ mod tests {
             root.make_backup(&format!("live{i}"));
         }
         assert_eq!(prune(root.path(), 1, DEFAULT_MAX_BACKUP_BYTES), Ok(3));
-        assert_eq!(root.read("search-index/index.json"), b"{\"tag\":\"live4\"}");
+        assert_eq!(root.read("search-index/index.dat"), b"{\"tag\":\"live4\"}");
         assert_eq!(root.read(REVIEWS_FILE), b"reviews:live4");
         assert_eq!(list_backups(root.path()).unwrap()[0].id, 4);
         assert_eq!(verify_backup(root.path(), 4), Ok(true));
@@ -1464,7 +1464,7 @@ mod tests {
         for i in 1..=5 {
             root.make_backup(&format!("status{i}"));
         }
-        root.write("search-index/index.json", b"abc");
+        root.write("search-index/index.dat", b"abc");
         root.write("search-index/nested/child.bin", b"12345");
         root.write(REVIEWS_FILE, b"review-bytes");
         let st = status(root.path());
@@ -1480,28 +1480,28 @@ mod tests {
     #[test]
     fn check_upgrade_accepts_fresh_and_version_one_without_deleting_state() {
         let root = TempRoot::new();
-        root.write("search-index/index.json", b"keep-index");
+        root.write("search-index/index.dat", b"keep-index");
         root.write(REVIEWS_FILE, b"keep-reviews");
         assert_eq!(check_upgrade(root.path()), Ok("version 1 ok".to_string()));
         root.write(VERSION_FILE, b"1\n");
         assert_eq!(check_upgrade(root.path()), Ok("version 1 ok".to_string()));
         root.write(VERSION_FILE, b"{\"version\": 1}\n");
         assert_eq!(check_upgrade(root.path()), Ok("version 1 ok".to_string()));
-        assert_eq!(root.read("search-index/index.json"), b"keep-index");
+        assert_eq!(root.read("search-index/index.dat"), b"keep-index");
         assert_eq!(root.read(REVIEWS_FILE), b"keep-reviews");
     }
 
     #[test]
     fn check_upgrade_refuses_higher_unknown_and_malformed_versions() {
         let root = TempRoot::new();
-        root.write("search-index/index.json", b"still-here");
+        root.write("search-index/index.dat", b"still-here");
         for content in [b"2\n".as_slice(), b"{\"version\": 7}\n", b"unknown", b"{\"version\": \"1\"}"] {
             root.write(VERSION_FILE, content);
             let err = check_upgrade(root.path()).unwrap_err();
             assert!(err.contains("expected integer version 1"), "{err}");
             assert!(err.contains("no migration or deletion") || err.contains("no data was changed"), "{err}");
             assert!(err.contains(LOCAL_FALLBACK), "{err}");
-            assert_eq!(root.read("search-index/index.json"), b"still-here");
+            assert_eq!(root.read("search-index/index.dat"), b"still-here");
         }
     }
 
