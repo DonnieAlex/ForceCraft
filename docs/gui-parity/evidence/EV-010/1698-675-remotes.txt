@@ -1,0 +1,37 @@
+#675 remote and remotes administration
+
+Clone wrote the local origin record:
+$ fcc remote -o origin
+Remote: origin
+Address: 127.0.0.1:39575
+Repo: //depot/repo/alpha
+Branch: refs/heads/main
+
+A user-level record pointing at server 2 was saved with remote -i:
+$ printf 'Remote: second\nAddress:\t127.0.0.1:39576\nRepo:\t//depot/repo/gamma\nBranch:\trefs/heads/main\n' | fcc remote -i
+Remote second saved.
+$ fcc remotes
+origin 127.0.0.1:39575 //depot/repo/alpha refs/heads/main
+second 127.0.0.1:39576 //depot/repo/gamma refs/heads/main
+
+Push through the named remote populated gamma on server 2:
+$ fcc push second
+Ref refs/heads/main updated from (new) to 4315e802... .
+Pushed 1 ref(s) to //depot/repo/gamma; 0 unchanged.
+
+Clone through the named remote produced a second working copy:
+$ fcc clone second clone2
+Cloned //depot/repo/gamma into .../clone2 (branch main, client ws1).
+clone2/a.txt contains "one".
+
+Deletion:
+$ fcc remote -d second
+Remote second deleted.
+No server connection was opened by remote -o, remote -i, remotes or remote -d.
+
+Unit test remote_record_shape_is_validated_and_stored_locally covers:
+- stored Remote/Address/Repo/Branch fields and printed form;
+- missing fields, invalid Repo, address userinfo, credential-like Password
+  field, invalid Branch, unknown field and invalid name refused;
+- unknown name error names the missing remote and available remotes;
+- deletion removes the local record; no network address is contacted.

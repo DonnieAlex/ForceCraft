@@ -1,0 +1,38 @@
+#675 live zip/unzip offline package
+
+From a clone of //depot/repo/alpha:
+$ fcc zip package.fcc
+Wrote repository package .../ws/package.fcc (//depot/repo/alpha, 1 ref(s), 8 object(s), 509 bytes).
+The first lines of the file:
+forcecraft-repo-package 1
+repo //depot/repo/alpha
+default-branch refs/heads/main
+ref 50c2e969d8b50ec9bd729c6148fd448d36f1a5ba refs/heads/main
+
+Import into an absent target:
+$ fcc unzip package.fcc imported
+Imported //depot/repo/alpha into .../ws/imported (branch main, client ws1).
+$ cat imported/a.txt
+one
+two
+The target contains .fcc/client.spec, .fcc/config and .fcc/repo.git with the
+package refs and checked-out files. No connection is opened by zip or unzip.
+
+Unknown marker:
+$ fcc unzip bad.fcc badout
+fcc: unsupported repository package marker 'forcecraft-repo-package 99'; expected 'forcecraft-repo-package 1'
+exit status 1; badout was not created.
+
+Existing clone fast-forward:
+After the clone fetched a new commit and wrote package2.fcc, unzip into the
+existing imported clone updated refs/remotes/origin/main and refs/heads/main
+from 4b3a8ac... to 50c2e969..., checked out the new file content ("one", "two"),
+and reported 1 updated, 0 unchanged.
+A divergent package into an existing clone is refused by
+offline_import_accepts_only_fast_forwards with "would not fast-forward;
+conflicting refs: ...; nothing was changed", leaving refs and files unchanged.
+
+Non-empty non-clone target:
+$ fcc unzip pkg2.fcc occupied
+fcc: unzip target '.../occupied' is not empty and is not a cloned working copy; nothing was changed
+exit status 1; keep.txt was unchanged.

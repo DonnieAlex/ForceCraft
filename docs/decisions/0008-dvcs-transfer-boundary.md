@@ -12,8 +12,20 @@ zip/unzip package boundary where the reference exposes it, tests and
 documentation. It is actionable and queued behind the current batch; the
 refusals stay in place until each milestone lands.
 
-The reasoning below records why the 0.2.x boundary was drawn where it was and
-stays historically accurate.
+Scope note (2026-12-29, delivery update): milestones M1-M4 are implemented in
+the #675 lane. The supported surface is recorded in
+[`docs/dvcs-surface.md`](../dvcs-surface.md): init and clone over the existing
+session with repository-scoped read/write protections, fetch and fast-forward
+only push with one atomic ref transaction and package validation, client-side
+remote/remotes records, and offline `zip`/`unzip` over the internal
+`forcecraft-repo-package 1` manifest-plus-pack format. The internal package
+format is integrity-checked by SHA-256 and is not encrypted; it is not a
+standard ZIP container or a reference-archive compatibility claim, and unknown
+markers are refused. Forced updates, deletes, GUI transfer dialogs, progress
+and cancellation surfaces, a graph ref listing, and reference archive
+compatibility remain outside this delivery and keep explicit refusals. The
+reasoning below records why the earlier 0.2.x boundary was drawn where it was
+and stays historically accurate.
 
 ## 1. Question
 
