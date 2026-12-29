@@ -1,0 +1,55 @@
+EV-010 1704 — aggregate File Properties window (issue #673 M4, 2026-12-29)
+
+Design
+------
+File Properties accepts a multi-file selection in one aggregate window. The
+left list names every selected file with a status (loading, rows count,
+unavailable or no data), and selecting a row shows that file's own detail rows
+on the right. The selection is bounded at 20 files; a larger selection names
+the bound and how many files were left out. Single-file behaviour and layout
+are unchanged.
+
+Each file builds its own detail entry from the existing rules: untracked,
+pending-only or non-//depot files show local workspace metadata with the
+existing explicit note; depot files run one fstat per file through the
+existing worker and are matched back by depotFile. A missing record is shown
+as an explicit error for that file (or the server error text), never as
+another file's values and never as invented zeroes or sizes. Refresh re-runs
+the fstat pass for every listed depot file, Copy Selected copies the selected
+file's rows, and Copy on a row copies only that value. Rows remain read-only.
+
+Context menus on a multi-row selection now offer File Properties instead of
+refusing it. Folders and changelist rows are still refused by name.
+
+Focused tests (GUI binary, --test-threads=4)
+--------------------------------------------
+- properties_batch_keeps_local_rows_and_names_every_file
+- properties_batch_reports_each_fstat_record_and_refuses_missing_ones
+- properties_batch_bound_is_named_in_the_notice
+- multi_file_context_actions_allow_the_batch_instead_of_refusing (extended)
+- full GUI suite: 547 passed, 0 failed, 1 ignored.
+
+Live frame
+----------
+Frame 1705: two depot files selected (hello.txt and main.rs), File Properties
+opened. The title reads "File Properties: 2 files". The left list shows
+hello.txt (20 rows) and main.rs (20 rows); hello.txt is selected and its
+detail pane shows the live read-only fstat values (depot/client/local path,
+head revision #2, have revision #2, head action edit, and the rest through
+the scroll area). The Refresh, Copy Selected and Close controls are visible.
+
+The frame used the disposable screenshot driver with a loopback server and
+the acceptance hook selecting the two depot files and invoking File
+Properties. The helper stopped the GUI and server it started.
+
+Checks
+------
+- cargo test -p forcecraft-gui -- --test-threads=4: 547 passed, 0 failed, 1 ignored.
+- cargo check -p forcecraft-gui: clean.
+- scripts/tests/test-gui-screenshot.sh: 44 passed, 0 failed.
+- scripts/check-original-prose.sh: ok.
+- git diff --check: clean.
+- No server, client or wire change; single-file File Properties preserved.
+
+Evidence index: 1681-1690 landed with the failover lane, 1691-1700 remain
+reserved for another lane, and this lane continues with 1701-1705.

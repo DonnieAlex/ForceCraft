@@ -6833,6 +6833,23 @@ struct PropertiesDialog {
     loading: bool,
     error: Option<String>,
     note: Option<String>,
+    /// Non-empty for an aggregate window over several selected files; each
+    /// entry keeps its own rows or explicit error so no value is borrowed from
+    /// another file.
+    entries: Vec<PropertyEntry>,
+    selected: usize,
+    notice: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct PropertyEntry {
+    depot: String,
+    label: String,
+    rows: Vec<(String, String)>,
+    loading: bool,
+    needs_fstat: bool,
+    error: Option<String>,
+    note: Option<String>,
 }
 
 /// A working copy of the submit window. It is deliberately independent of the
@@ -33596,6 +33613,9 @@ impl App {
                                     dialog.modifiers.insert("x".to_string());
                                 }
                             }
+                            "properties" | "file-properties" => {
+                                self.open_properties_dialog()
+                            }
                             _ => {}
                         }
                     }
@@ -38256,13 +38276,21 @@ impl App {
     fn properties_context_reason(&self, menu: &CtxMenu) -> Option<String> {
         match menu.kind {
             CtxKind::TreeFolder | CtxKind::PendingRow => {
-                Some("Select a single file.".to_string())
-            }
-            CtxKind::FileRow | CtxKind::PendingFile if menu.paths.len() > 1 => {
-                Some("Select exactly one file.".to_string())
+                Some("Select a file, not a folder or changelist.".to_string())
             }
             CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile => {
-                self.properties_reason_for(&self.file_target_from_menu(menu))
+                if self.busy.is_some() {
+                    return Some(
+                        "Another operation is running; wait for it to finish.".to_string(),
+                    );
+                }
+                match self.context_file_targets(menu) {
+                    Err(reason) => Some(reason),
+                    Ok(targets) if targets.len() == 1 => {
+                        self.properties_reason_for(&targets[0])
+                    }
+                    Ok(_) => None,
+                }
             }
             _ => self.properties_reason(),
         }
@@ -39607,10 +39635,10 @@ impl App {
     }
 
     fn open_properties_dialog(&mut self) {
-        let target = match self.action_target.take() {
-            Some(target) => target,
-            None => match self.selected_file_target() {
-                Ok(target) => target,
+        let targets = match self.take_action_file_targets() {
+            Some(targets) => targets,
+            None => match self.selected_file_target_batch("File Properties") {
+                Ok(targets) => targets,
                 Err(reason) => {
                     self.status = reason;
                     return;
@@ -39621,6 +39649,25 @@ impl App {
             self.status = "Another operation is running; wait for it to finish.".to_string();
             return;
         }
+        if targets.len() > 1 {
+            let (entries, notice) = self.properties_batch_entries(targets);
+            let loading = entries.iter().any(|entry| entry.needs_fstat);
+            self.properties_dialog = Some(PropertiesDialog {
+                entries,
+                selected: 0,
+                notice,
+                loading,
+                ..PropertiesDialog::default()
+            });
+            if loading {
+                self.start_properties_batch_fetch();
+            }
+            return;
+        }
+        let target = targets
+            .into_iter()
+            .next()
+            .expect("one properties target");
         if let Some(reason) = self.properties_reason_for(&target) {
             self.status = reason;
             return;
@@ -39632,6 +39679,7 @@ impl App {
             loading: false,
             error: None,
             note: None,
+            ..PropertiesDialog::default()
         };
         if target.depot.is_empty() || !target.tracked {
             dialog.rows = self.local_property_rows(&target);
@@ -39690,6 +39738,147 @@ impl App {
         }
     }
 
+    fn property_entry_for_target(&self, target: &FileTarget) -> PropertyEntry {
+        let mut entry = PropertyEntry {
+            depot: target.depot.clone(),
+            label: target.label.clone(),
+            ..PropertyEntry::default()
+        };
+        if target.depot.is_empty() || !target.tracked {
+            entry.rows = self.local_property_rows(target);
+            entry.note = Some(
+                "This file is not tracked in the depot; only local workspace properties are shown."
+                    .to_string(),
+            );
+            return entry;
+        }
+        let pending_add = self
+            .pending
+            .iter()
+            .any(|file| file.depot == target.depot);
+        if !pending_add
+            && !self
+                .files
+                .iter()
+                .any(|file| file.depot == target.depot)
+        {
+            entry.rows = self.local_property_rows(target);
+            entry.note = Some(
+                "This file has no depot revision yet (open add/move); fstat returns a record only after submit."
+                    .to_string(),
+            );
+            return entry;
+        }
+        if !target.depot.starts_with("//depot/") {
+            entry.rows = self.local_property_rows(target);
+            entry.note = Some(
+                "The client core's fstat accepts only //depot paths; local workspace properties are shown."
+                    .to_string(),
+            );
+            return entry;
+        }
+        entry.needs_fstat = true;
+        entry.loading = true;
+        entry
+    }
+
+    fn properties_batch_entries(
+        &self,
+        targets: Vec<FileTarget>,
+    ) -> (Vec<PropertyEntry>, Option<String>) {
+        let total = targets.len();
+        let notice = (total > MULTI_FILE_LIMIT).then(|| {
+            format!(
+                "File Properties is limited to {MULTI_FILE_LIMIT} files; the first {MULTI_FILE_LIMIT} of {total} are listed."
+            )
+        });
+        let entries = targets
+            .into_iter()
+            .take(MULTI_FILE_LIMIT)
+            .map(|target| self.property_entry_for_target(&target))
+            .collect();
+        (entries, notice)
+    }
+
+    fn start_properties_batch_fetch(&mut self) {
+        let Some(dialog) = self.properties_dialog.as_mut() else {
+            return;
+        };
+        let arg_sets: Vec<Vec<String>> = dialog
+            .entries
+            .iter_mut()
+            .filter(|entry| entry.needs_fstat)
+            .map(|entry| {
+                entry.loading = true;
+                entry.error = None;
+                entry.note = None;
+                entry.rows.clear();
+                vec![
+                    "-T".to_string(),
+                    FSTAT_FIELDS.to_string(),
+                    entry.depot.clone(),
+                ]
+            })
+            .collect();
+        if arg_sets.is_empty() {
+            dialog.loading = false;
+            return;
+        }
+        dialog.loading = true;
+        self.fstat_buf.clear();
+        self.fstat_records.clear();
+        self.file_op_errors.clear();
+        self.start_batch(Job::FstatProps, "user-fstat", arg_sets);
+        if self.busy.is_none() {
+            let error = self.take_file_op_errors(
+                "The fstat command could not be started; see the Log.",
+            );
+            if let Some(dialog) = self.properties_dialog.as_mut() {
+                dialog.loading = false;
+                for entry in &mut dialog.entries {
+                    if entry.needs_fstat && entry.loading {
+                        entry.loading = false;
+                        entry.error = Some(error.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_fstat_props_batch(&mut self, mut dialog: PropertiesDialog, error: bool) {
+        dialog.loading = false;
+        let batch_error = if error {
+            Some(self.take_file_op_errors(
+                "The file properties could not be read; the server message is shown in the Log.",
+            ))
+        } else {
+            None
+        };
+        let records = std::mem::take(&mut self.fstat_records);
+        for entry in dialog.entries.iter_mut() {
+            if !entry.needs_fstat {
+                continue;
+            }
+            entry.loading = false;
+            let record = records
+                .iter()
+                .find(|fields| fields.get("depotFile") == Some(&entry.depot))
+                .cloned();
+            if let Some(fields) = record {
+                entry.rows = self.property_rows(&fields);
+                entry.note = Some(
+                    "Read-only values from fstat plus local workspace metadata.".to_string(),
+                );
+                entry.error = None;
+            } else {
+                entry.error = Some(batch_error.clone().unwrap_or_else(|| {
+                    "The server returned no fstat record for this file.".to_string()
+                }));
+            }
+        }
+        self.properties_dialog = Some(dialog);
+    }
+
     fn flush_fstat_record(&mut self) {
         if self.fstat_buf.is_empty() {
             return;
@@ -39704,6 +39893,10 @@ impl App {
             self.file_op_errors.clear();
             return;
         };
+        if !dialog.entries.is_empty() {
+            self.finish_fstat_props_batch(dialog, error);
+            return;
+        }
         dialog.loading = false;
         if error {
             dialog.error = Some(self.take_file_op_errors(
@@ -74283,10 +74476,233 @@ impl App {
         }
     }
 
+    fn file_properties_multi_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        mut dialog: PropertiesDialog,
+    ) {
+        let idle = self.busy.is_none();
+        let refreshable = dialog.entries.iter().any(|entry| entry.needs_fstat);
+        let geometry = self.properties_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(PROPERTIES_DEFAULT_POS.0, PROPERTIES_DEFAULT_POS.1),
+                Vec2::new(PROPERTIES_DEFAULT_SIZE.0, PROPERTIES_DEFAULT_SIZE.1),
+            )
+        });
+        let title = format!("File Properties: {} files", dialog.entries.len());
+        let mut open = true;
+        let mut close = false;
+        let mut refresh = false;
+        let mut copy_selected: Option<String> = None;
+        let response = egui::Window::new(title)
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([
+                geometry.width().max(780.0),
+                geometry.height().max(520.0),
+            ])
+            .min_size([720.0, 520.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                if let Some(notice) = &dialog.notice {
+                    ui.label(RichText::new(notice).color(theme_warning()));
+                }
+                ui.horizontal(|ui| {
+                    let can_refresh = idle && refreshable && !dialog.loading;
+                    if ui
+                        .add_enabled(can_refresh, egui::Button::new("Refresh"))
+                        .on_disabled_hover_text(
+                            "Only depot files have fstat properties to refresh.",
+                        )
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                    if ui.button("Copy Selected").clicked() {
+                        dialog.selected = dialog
+                            .selected
+                            .min(dialog.entries.len().saturating_sub(1));
+                        copy_selected = dialog.entries.get(dialog.selected).map(
+                            |entry| {
+                                entry
+                                    .rows
+                                    .iter()
+                                    .map(|(label, value)| {
+                                        format!("{label}: {value}")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            },
+                        );
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                ui.separator();
+                let labels: Vec<(String, String, String)> = dialog
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        let status = if entry.loading {
+                            "loading…".to_string()
+                        } else if entry.error.is_some() {
+                            "unavailable".to_string()
+                        } else if entry.rows.is_empty() {
+                            "no data".to_string()
+                        } else {
+                            format!("{} rows", entry.rows.len())
+                        };
+                        (entry.label.clone(), entry.depot.clone(), status)
+                    })
+                    .collect();
+                let body_height = 360.0;
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(235.0, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("file-properties-list")
+                                .auto_shrink([false, false])
+                                .max_height(body_height)
+                                .show(ui, |ui| {
+                                    for (index, (label, depot, status)) in
+                                        labels.iter().enumerate()
+                                    {
+                                        let text = format!(
+                                            "{label}\n{status}\n{depot}"
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                dialog.selected == index,
+                                                text,
+                                            )
+                                            .clicked()
+                                        {
+                                            dialog.selected = index;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        dialog.selected = dialog
+                            .selected
+                            .min(dialog.entries.len().saturating_sub(1));
+                        let entry = &dialog.entries[dialog.selected];
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&entry.label)
+                                    .strong()
+                                    .size(14.0)
+                                    .color(theme_text()),
+                            );
+                            ui.label(
+                                RichText::new(&entry.depot)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme_text_dim()),
+                            );
+                        });
+                        if entry.loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Reading fstat…")
+                                        .color(theme_text_dim()),
+                                );
+                            });
+                        }
+                        if let Some(note) = entry.note.as_ref() {
+                            ui.label(RichText::new(note).color(theme_text_dim()));
+                            ui.add_space(4.0);
+                        }
+                        if let Some(error) = entry.error.as_ref() {
+                            ui.label(RichText::new(error).color(theme_error()));
+                            ui.add_space(4.0);
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("file-properties-batch-rows")
+                            .auto_shrink([false, false])
+                            .max_height((body_height - 48.0).max(80.0))
+                            .show(ui, |ui| {
+                                for (label, value) in &entry.rows {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(label.as_str())
+                                                .strong()
+                                                .color(theme_text_soft()),
+                                        );
+                                        if ui.small_button("Copy").clicked() {
+                                            ui.ctx().copy_text(value.clone());
+                                        }
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(value.as_str())
+                                                .monospace()
+                                                .color(theme_text()),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(4.0);
+                                }
+                                if entry.rows.is_empty()
+                                    && !entry.loading
+                                    && entry.error.is_none()
+                                {
+                                    ui.label(
+                                        RichText::new("No properties are available.")
+                                            .color(theme_text_dim()),
+                                    );
+                                }
+                            });
+                    });
+                });
+            });
+        if let Some(text) = copy_selected {
+            ctx.copy_text(text);
+        }
+        if refresh {
+            self.properties_dialog = Some(dialog);
+            self.refresh_properties();
+            return;
+        }
+        if close || !open {
+            self.properties_dialog = None;
+            return;
+        }
+        self.properties_dialog = Some(dialog);
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if rect.width() > 1.0
+                && rect.height() > 1.0
+                && self
+                    .properties_geometry
+                    .map(|saved| {
+                        (saved.min - rect.min).length() > 0.5
+                            || (saved.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true)
+            {
+                self.properties_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+    }
+
     fn file_properties_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.properties_dialog.take() else {
             return;
         };
+        if !dialog.entries.is_empty() {
+            self.file_properties_multi_dialog(ctx, dialog);
+            return;
+        }
         let idle = self.busy.is_none();
         let refreshable = !dialog.depot.is_empty()
             && dialog.depot.starts_with("//depot/")
@@ -74422,6 +74838,17 @@ impl App {
 
     /// Re-run fstat for the currently displayed properties dialog.
     fn refresh_properties(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        if self
+            .properties_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.entries.is_empty())
+        {
+            self.start_properties_batch_fetch();
+            return;
+        }
         let Some(depot) = self
             .properties_dialog
             .as_ref()
@@ -74430,9 +74857,6 @@ impl App {
         else {
             return;
         };
-        if self.busy.is_some() {
-            return;
-        }
         self.fstat_buf.clear();
         self.fstat_records.clear();
         self.file_op_errors.clear();
@@ -96245,6 +96669,137 @@ mod file_ops_tests {
         };
         assert!(app.rename_context_reason(&menu).is_none());
         assert!(app.filetype_context_reason(&menu).is_none());
+        assert!(app.properties_context_reason(&menu).is_none());
+    }
+
+    #[test]
+    fn properties_batch_keeps_local_rows_and_names_every_file() {
+        let dir = TestDir::new("properties-batch-local");
+        let tracked = dir.join("a.txt");
+        let local_only = dir.join("scratch.txt");
+        std::fs::write(&tracked, b"abc").unwrap();
+        std::fs::write(&local_only, b"scratch").unwrap();
+        let (mut app, _settings) = test_app("properties-batch-local");
+        app.cwd = dir.path().display().to_string();
+        app.client_root = Some(dir.path().display().to_string());
+        app.files.push(entry("//depot/a.txt", "text"));
+        app.have_local
+            .insert("//depot/a.txt".to_string(), tracked.display().to_string());
+
+        let a = FileTarget {
+            depot: "//depot/a.txt".to_string(),
+            local: tracked.display().to_string(),
+            tracked: true,
+            label: "a.txt".to_string(),
+            ..FileTarget::default()
+        };
+        let scratch = FileTarget {
+            depot: String::new(),
+            local: local_only.display().to_string(),
+            tracked: false,
+            label: "scratch.txt".to_string(),
+            ..FileTarget::default()
+        };
+        let (entries, notice) = app.properties_batch_entries(vec![a, scratch]);
+        assert!(notice.is_none());
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].needs_fstat);
+        assert!(entries[0].rows.is_empty());
+        assert!(!entries[1].needs_fstat);
+        assert_eq!(
+            row_value(&entries[1].rows, "Size"),
+            format!("{} bytes", b"scratch".len())
+        );
+        assert_eq!(
+            row_value(&entries[1].rows, "Depot path"),
+            "not tracked in the depot"
+        );
+        assert!(entries[1]
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("not tracked"));
+    }
+
+    #[test]
+    fn properties_batch_reports_each_fstat_record_and_refuses_missing_ones() {
+        let dir = TestDir::new("properties-batch-finish");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"abc").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let (mut app, _settings) = test_app("properties-batch-finish");
+        app.cwd = dir.path().display().to_string();
+        app.client_root = Some(dir.path().display().to_string());
+        app.files.push(entry("//depot/a.txt", "text"));
+        app.files.push(entry("//depot/b.txt", "text"));
+        let target = |depot: &str, local: &std::path::Path| FileTarget {
+            depot: depot.to_string(),
+            local: local.display().to_string(),
+            tracked: true,
+            label: basename(depot).to_string(),
+            ..FileTarget::default()
+        };
+        let (entries, _) = app.properties_batch_entries(vec![
+            target("//depot/a.txt", &a),
+            target("//depot/b.txt", &b),
+        ]);
+        app.properties_dialog = Some(PropertiesDialog {
+            entries,
+            selected: 0,
+            loading: true,
+            ..PropertiesDialog::default()
+        });
+        let mut fields = BTreeMap::new();
+        fields.insert("depotFile".to_string(), "//depot/a.txt".to_string());
+        fields.insert("clientFile".to_string(), a.display().to_string());
+        fields.insert("headRev".to_string(), "4".to_string());
+        fields.insert("headType".to_string(), "text".to_string());
+        app.fstat_records.push(fields);
+
+        app.finish_fstat_props(false);
+        let dialog = app.properties_dialog.as_ref().expect("properties stays open");
+        assert_eq!(dialog.entries.len(), 2);
+        assert_eq!(
+            row_value(&dialog.entries[0].rows, "Head revision"),
+            "#4"
+        );
+        assert_eq!(
+            row_value(&dialog.entries[0].rows, "Digest"),
+            "not reported by fstat"
+        );
+        assert!(dialog.entries[0].error.is_none());
+        let missing = dialog.entries[1]
+            .error
+            .as_deref()
+            .unwrap_or_default();
+        assert!(missing.contains("no fstat record"), "{missing}");
+        assert!(dialog.entries[1].needs_fstat);
+        assert!(dialog.entries[1].rows.is_empty());
+    }
+
+    #[test]
+    fn properties_batch_bound_is_named_in_the_notice() {
+        let dir = TestDir::new("properties-batch-bound");
+        let (app, _settings) = test_app("properties-batch-bound");
+        let targets: Vec<FileTarget> = (0..MULTI_FILE_LIMIT + 3)
+            .map(|index| {
+                let local = dir.join(&format!("f{index}.txt"));
+                std::fs::write(&local, b"x").unwrap();
+                FileTarget {
+                    depot: format!("//depot/f{index}.txt"),
+                    local: local.display().to_string(),
+                    tracked: true,
+                    label: format!("f{index}.txt"),
+                    ..FileTarget::default()
+                }
+            })
+            .collect();
+        let (entries, notice) = app.properties_batch_entries(targets);
+        assert_eq!(entries.len(), MULTI_FILE_LIMIT);
+        let notice = notice.expect("bound notice");
+        assert!(notice.contains("limited to 20"), "{notice}");
+        assert!(notice.contains("23"), "{notice}");
     }
 }
 
