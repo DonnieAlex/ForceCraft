@@ -121,18 +121,29 @@ jobs:
       - name: Integrated topology smoke
         run: scripts/topology.sh
 
-  gui:
+  # One job tests the desktop client, builds everything, packages the tarball
+  # and its source archive, and publishes the release on master. It uses no
+  # upload-artifact or download-artifact steps on purpose: the account's
+  # Actions artifact storage quota blocked every release once old artifacts
+  # accumulated (#699), and these files only ever need to move between steps
+  # of the same run.
+  package:
+    needs: [gate, parity]
     runs-on: ubuntu-24.04
     container:
       image: rockylinux:9
       env:
         PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-    timeout-minutes: 30
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
     steps:
-      - name: Install Rocky 9 prerequisites and GUI build dependencies
+      - name: Install Rocky 9 prerequisites
         run: |
           dnf install -y --setopt=install_weak_deps=False --nobest \
-            ca-certificates git tar gzip xz \
+            ca-certificates git tar gzip xz gnupg2 \
             gcc gcc-c++ make pkgconf-pkg-config perl python3 diffutils \
             libX11-devel libXcursor-devel libXrandr-devel libXi-devel \
             libXinerama-devel libXext-devel libXrender-devel libxcb-devel \
@@ -140,56 +151,12 @@ jobs:
             mesa-libGL-devel mesa-libEGL-devel fontconfig-devel
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
       - name: Test desktop client
         run: cargo test -p forcecraft-gui
       - name: Build desktop client
         run: cargo build --release -p forcecraft-gui
-      - name: Stage desktop binary
-        run: |
-          mkdir -p gui-dist
-          cp target/release/forcecraft-gui gui-dist/
-          tar -czf gui-bin.tar.gz -C gui-dist forcecraft-gui
-      # Intermediate build artifacts are consumed later in the same run. Keep
-      # them for one day only: the default 90-day retention accumulated
-      # weekly builds past the account's Actions storage quota and made the
-      # artifact upload fail (issue #699).
-      - uses: actions/upload-artifact@v4
-        with:
-          name: gui-binary
-          path: gui-bin.tar.gz
-          retention-days: 1
-
-  # One portable tarball plus the matching AGPL source drop.
-  #
-  # The tarball carries the server, proxy, broker, fcc, the desktop client, the
-  # SBOM, the complete notice set and the opt-in desktop registration script.
-  # Unpacking does not register an association; running the helper is a separate
-  # per-user step. The source archive is the git tree at the released commit,
-  # rooted in forcecraft-<version>/, so the Corresponding Source travels with
-  # every release.
-  #
-  # The non-GUI binaries are built here; the GUI binary is built in the gui job,
-  # also on Rocky Linux 9, and combined in.
-  portable:
-    needs: [gate, gui]
-    runs-on: ubuntu-24.04
-    container:
-      image: rockylinux:9
-      env:
-        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-    timeout-minutes: 30
-    env:
-      VERSION: ${{ needs.gate.outputs.version }}
-    steps:
-      - name: Install Rocky 9 prerequisites
-        run: |
-          dnf install -y --setopt=install_weak_deps=False --nobest \
-            ca-certificates git tar gzip xz \
-            gcc gcc-c++ make pkgconf-pkg-config perl python3 diffutils
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Fetch locked dependencies
-        run: cargo fetch --locked
       # The generator reads the locked Cargo cache populated above. Run it twice:
       # the first pass writes the file, the second verifies that the output is
       # deterministic and carries the required licence markers.
@@ -199,7 +166,7 @@ jobs:
             --output THIRD-PARTY-LICENSES.txt
           python3 scripts/generate-third-party-notices.py --check \
             --output THIRD-PARTY-LICENSES.txt
-      - name: Build
+      - name: Build server tools and client
         run: cargo build --release
       # The SBOM reads the local Cargo cache only. Fetching the full locked
       # graph first keeps the generator offline even when the build target did
@@ -210,19 +177,13 @@ jobs:
           scripts/generate-sbom.sh --check
           scripts/generate-sbom.sh --output forcecraft-sbom.cdx.json
           python3 -c 'import json; document = json.load(open("forcecraft-sbom.cdx.json", encoding="utf-8")); assert document["bomFormat"] == "CycloneDX"; assert document["components"]; print("sbom ok", len(document["components"]), "components")'
-      - name: Download desktop client
-        uses: actions/download-artifact@v4
-        with:
-          name: gui-binary
-          path: dist
       - name: Stage release binaries
         run: |
-          tar -xzf dist/gui-bin.tar.gz -C dist
-          rm -f dist/gui-bin.tar.gz
+          mkdir -p dist
           cp target/release/forcecraft target/release/forcecraft-proxy target/release/forcecraft-broker target/release/fcc dist/
+          cp target/release/forcecraft-gui dist/
           chmod +x dist/forcecraft dist/forcecraft-proxy dist/forcecraft-broker dist/fcc dist/forcecraft-gui
-      # Release gate: scan every binary that ships, including the desktop
-      # client from the gui job.
+      # Release gate: scan every binary that ships.
       - name: Scan release binaries for vendor prose
         run: |
           bash -n scripts/scan-release-strings.sh
@@ -249,7 +210,7 @@ jobs:
           bash -n scripts/check-release-tarball.sh
           scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz
       # The AGPL Corresponding Source for this build: the tracked tree at the
-      # commit the release job publishes, with a versioned top-level directory.
+      # commit this job publishes, with a versioned top-level directory.
       # git archive emits a deterministic snapshot with no target/, .git/ or
       # untracked local files.
       - name: Create and verify the source archive
@@ -262,72 +223,14 @@ jobs:
           scripts/check-source-archive.sh "$archive"
       # Integrity data published beside the archives. Each checksum line uses
       # the archive name exactly as uploaded, so `sha256sum -c` works from the
-      # directory holding both downloaded files. The optional release signature
-      # (see the release job) covers these checksum files, not the archives.
+      # directory holding both downloaded files. The optional signature below
+      # covers these checksum files, not the archives.
       - name: Generate SHA-256 checksums
         run: |
           sha256sum forcecraft-linux-x86_64.tar.gz \
             > forcecraft-linux-x86_64.tar.gz.sha256
           sha256sum "forcecraft-${VERSION}-source.tar.gz" \
             > "forcecraft-${VERSION}-source.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: forcecraft-linux-x86_64
-          path: |
-            forcecraft-linux-x86_64.tar.gz
-            forcecraft-linux-x86_64.tar.gz.sha256
-            forcecraft-sbom.cdx.json
-            THIRD-PARTY-LICENSES.txt
-            forcecraft-*-source.tar.gz
-            forcecraft-*-source.tar.gz.sha256
-          retention-days: 1
-
-  # Scheduled and manual runs both publish. The gate reuses the current number
-  # when HEAD matches the latest release tag, so a rerun refreshes that release
-  # in place; a different commit publishes the next number in the series.
-  #
-  # This job runs only after the gate, parity, gui and portable jobs all
-  # succeeded. Integrity: the packaging job publishes each archive together
-  # with its `sha256` file. Consumers verify both downloads with
-  #   sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
-  #   sha256sum -c forcecraft-<version>-source.tar.gz.sha256
-  #
-  # The same job generates `forcecraft-sbom.cdx.json` from the locked Cargo
-  # graph, puts it inside the tarball and uploads it as a separate asset. The
-  # generated `THIRD-PARTY-LICENSES.txt` ships both inside the binary tarball
-  # and beside it. The source archive is the AGPL Corresponding Source.
-  #
-  # Signing is OPT-IN. Set the repository secret FORCECRAFT_SIGNING_KEY to an
-  # ASCII-armored private release key (a dedicated, unprotected CI key is
-  # simplest) and this job also publishes a detached `.asc` signature over each
-  # checksum file. Never commit a private key. With the secret unset the job
-  # skips signing and only the checksums are published.
-  release:
-    needs: [gate, parity, gui, portable]
-    if: >-
-      always() && needs.gate.result == 'success'
-      && needs.parity.result == 'success'
-      && needs.gui.result == 'success'
-      && needs.portable.result == 'success'
-      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-24.04
-    container:
-      image: rockylinux:9
-      env:
-        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.gate.outputs.version }}
-    steps:
-      - name: Install Rocky 9 prerequisites
-        run: |
-          dnf install -y --setopt=install_weak_deps=False --nobest \
-            ca-certificates gnupg2
-      - uses: actions/download-artifact@v4
-        with:
-          merge-multiple: true
       # Optional detached signatures over both checksum files. The key exists
       # only in this step's environment and this runner's GNUPGHOME; both are
       # discarded with the runner. Enable by setting FORCECRAFT_SIGNING_KEY; the
@@ -335,6 +238,7 @@ jobs:
       # docs/release-clean-room.md. With the secret unset the step exits before
       # signing, so the default release stays checksum-only.
       - name: Sign checksums (optional)
+        if: github.ref == 'refs/heads/master'
         env:
           FORCECRAFT_SIGNING_KEY: ${{ secrets.FORCECRAFT_SIGNING_KEY }}
         run: |
@@ -352,13 +256,18 @@ jobs:
               --output "${checksum}.asc" "$checksum"
             gpg --batch --verify "${checksum}.asc" "$checksum"
           done
+      # Scheduled and manual runs on master both publish. The gate reuses the
+      # current number when HEAD matches the latest release tag, so a rerun
+      # refreshes that release in place; a different commit publishes the next
+      # number in the series.
       - name: Publish release
+        if: github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ needs.gate.outputs.version }}
-          name: ForceCraft ${{ needs.gate.outputs.version }}
+          tag_name: v${{ env.VERSION }}
+          name: ForceCraft ${{ env.VERSION }}
           body: |
-            ForceCraft ${{ needs.gate.outputs.version }} from commit
+            ForceCraft ${{ env.VERSION }} from commit
             ${{ github.sha }}, built and tested in Rocky Linux 9.
 
             The binary tarball contains the server, proxy, broker, fcc and the
@@ -383,7 +292,7 @@ jobs:
 
             ForceCraft is licensed under AGPL-3.0-only. The AGPL Corresponding
             Source for this build is attached as
-            `forcecraft-${{ needs.gate.outputs.version }}-source.tar.gz`, the
+            `forcecraft-${{ env.VERSION }}-source.tar.gz`, the
             tracked tree at commit ${{ github.sha }}; it is also available at
             that commit in the repository. See `LICENSE` and
             `docs/licensing.md` for the distribution and network-service
@@ -393,19 +302,19 @@ jobs:
             files and, when signing is enabled, their `.asc` files:
 
                 sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
-                sha256sum -c forcecraft-${{ needs.gate.outputs.version }}-source.tar.gz.sha256
+                sha256sum -c forcecraft-${{ env.VERSION }}-source.tar.gz.sha256
 
             With a signing key configured, verify each detached signature over
             its checksum file first:
 
                 gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc forcecraft-linux-x86_64.tar.gz.sha256
-                gpg --verify forcecraft-${{ needs.gate.outputs.version }}-source.tar.gz.sha256.asc forcecraft-${{ needs.gate.outputs.version }}-source.tar.gz.sha256
+                gpg --verify forcecraft-${{ env.VERSION }}-source.tar.gz.sha256.asc forcecraft-${{ env.VERSION }}-source.tar.gz.sha256
 
             Compare the signing fingerprint with the value published through a
             separate channel before trusting either signature.
           # forcecraft-* matches both archives, their checksums and optional
           # .asc signatures, and the SBOM. The generated licence file is
-          # uploaded explicitly. gui-bin.tar.gz is deliberately excluded.
+          # uploaded explicitly.
           files: |
             forcecraft-*
             THIRD-PARTY-LICENSES.txt
