@@ -1,0 +1,204 @@
+EV-010 1735 — live Windows service smoke run (issue #235, 2026-12-29)
+
+Run
+---
+Workflow: Windows smoke (.github/workflows/windows.yaml)
+Run ID: 52569376538
+URL: https://github.com/DonnieAlex/ForceCraft/actions/runs/52569376538
+PR: #722 (issue/235-windows-support)
+Commit tested: 60aed71694aa8cdab65694373176356ba272f225
+Event: pull_request; run_number 2, attempt 1
+Job: windows-smoke (job 162657128488), runner windows-latest /
+     GitHub Actions 1000002636, host Windows NT 10.0.26100.0, pwsh 7.6.11
+Result: success (all steps success)
+
+Steps:
+  1 Set up job                             success  16:58:10-16:58:11Z
+  2 Checkout                               success  16:58:11-16:58:29Z
+  3 Install Rust toolchain                 success  16:58:29-16:58:55Z
+  4 Build server and CLI client (release)  success  16:58:55-17:14:10Z
+    Finished `release` profile [optimized] target(s) in 15m 13s
+  5 Run Windows service smoke              success  17:14:10-17:14:31Z
+ 10 Post Checkout                          success  17:14:31-17:14:33Z
+ 11 Complete job                           success  17:14:33-17:14:34Z
+
+Earlier run 52566199416 (commit e8bdf94) built successfully but the smoke
+script failed before its checks on a StrictMode `.Count` access to an empty
+listener query; the `@(...)` fix was committed as 60aed71 and this run passed.
+
+Transcript excerpt (timestamps removed; lines are from the job log)
+------------------------------------------------------------------
+[PASS] release server and client binaries exist
+[PASS] host is fresh: no install/data/config dirs, service, firewall rule or listener on port 1666
+[smoke] parser check on scripts/install-server-windows.ps1
+[PASS] installer parser reported 0 errors
+[smoke] dry run: install-server-windows.ps1 -WhatIf -OpenFirewall
+--- WhatIf dry run (exit 0) ---
+  install-server-windows: source=D:\a\ForceCraft\ForceCraft\target\release\forcecraft.exe
+  install-server-windows: service=ForceCraft account=NT AUTHORITY\LocalSystem
+  install-server-windows: data=C:\ProgramData\ForceCraft\data config=C:\ProgramData\ForceCraft\config
+  What if: Performing the operation "Create directory" on target "C:\Program Files\ForceCraft".
+  What if: Performing the operation "Create directory" on target "C:\ProgramData\ForceCraft\data".
+  What if: Performing the operation "Create directory" on target "C:\ProgramData\ForceCraft\config".
+  What if: Performing the operation "Restrict data directory permissions" on target "C:\ProgramData\ForceCraft\data".
+  What if: Performing the operation "Restrict configuration directory permissions" on target "C:\ProgramData\ForceCraft\config".
+  What if: Performing the operation "Install forcecraft.exe" on target "C:\Program Files\ForceCraft\forcecraft.exe".
+  What if: Performing the operation "Write the environment file" on target "C:\ProgramData\ForceCraft\config\forcecraft.env".
+  What if: Performing the operation "Create or replace the Windows service" on target "ForceCraft".
+  What if: Performing the operation "Allow TCP port 1666" on target "ForceCraft (1666)".
+  What if: Performing the operation "Start the service" on target "ForceCraft".
+  install-server-windows: installed.
+[PASS] WhatIf dry run exited 0
+[PASS] WhatIf names the source binary
+[PASS] WhatIf names the service and LocalSystem account
+[PASS] WhatIf plans directory creation
+[PASS] WhatIf plans data ACL restriction
+[PASS] WhatIf plans config ACL restriction
+[PASS] WhatIf plans binary install
+[PASS] WhatIf plans environment file write
+[PASS] WhatIf plans service creation
+[PASS] WhatIf plans the firewall rule for the configured port
+[PASS] WhatIf plans service start
+[PASS] WhatIf prints the install summary
+[PASS] WhatIf left no install directory
+[PASS] WhatIf left no data directory
+[PASS] WhatIf left no config directory
+[PASS] WhatIf left no service
+[PASS] WhatIf left no service registry key
+[PASS] WhatIf left no firewall rule
+[smoke] real install: install-server-windows.ps1 -Bind 127.0.0.1 -SuperUser admin -OpenFirewall
+--- real install (exit 0) ---
+  [installer step lines and Running service table]
+[PASS] real install exited 0
+[PASS] service ForceCraft is Running after install
+[PASS] install directory exists
+[PASS] installed forcecraft.exe exists
+[PASS] environment file exists
+[PASS] data directory exists
+[PASS] config directory exists
+[PASS] firewall rule 'ForceCraft (1666)' exists
+--- sc.exe qc ForceCraft (exit 0) ---
+  SERVICE_NAME: ForceCraft
+          TYPE               : 10  WIN32_OWN_PROCESS
+          START_TYPE         : 2   AUTO_START
+          BINARY_PATH_NAME   : "C:\Program Files\ForceCraft\forcecraft.exe" --service
+          DISPLAY_NAME       : ForceCraft version-control server
+          SERVICE_START_NAME : LocalSystem
+[PASS] sc.exe qc exited 0
+[PASS] qc reports SERVICE_NAME ForceCraft
+[PASS] qc reports TYPE 10 WIN32_OWN_PROCESS
+[PASS] qc reports START_TYPE 2 AUTO_START
+[PASS] qc reports BINARY_PATH_NAME "C:\Program Files\ForceCraft\forcecraft.exe" --service
+[PASS] qc reports the ForceCraft display name
+[PASS] qc reports the LocalSystem service account
+--- sc.exe qfailure ForceCraft (exit 0) ---
+  SERVICE_NAME: ForceCraft
+          RESET_PERIOD (in seconds)    : 86400
+          FAILURE_ACTIONS              : RESTART -- Delay = 5000 milliseconds.
+                                         RESTART -- Delay = 5000 milliseconds.
+                                         RESTART -- Delay = 5000 milliseconds.
+[PASS] sc.exe qfailure exited 0
+[PASS] qfailure reports reset period 86400
+[PASS] qfailure reports three restart actions with 5000 ms delay
+--- sc.exe queryex ForceCraft (exit 0) ---
+  SERVICE_NAME: ForceCraft
+          TYPE               : 10  WIN32_OWN_PROCESS
+          STATE              : 4  RUNNING
+          WIN32_EXIT_CODE    : 0  (0x0)
+          PID                : 7480
+[PASS] queryex reports STATE 4 RUNNING
+[PASS] queryex reports WIN32_EXIT_CODE 0
+[PASS] queryex reports a positive PID (7480)
+  forcecraft.env and registry Environment:
+    FORCECRAFT_PORT=1666
+    FORCECRAFT_BIND=127.0.0.1
+    FORCECRAFT_ROOT=C:\ProgramData\ForceCraft\data
+    FORCECRAFT_SUPERUSER=admin
+    FORCECRAFT_SERVICE_NAME=ForceCraft
+[PASS] environment file has the expected ordered FORCECRAFT_* lines
+[PASS] registry Environment matches the environment file
+  ACLs on C:\ProgramData\ForceCraft\data, config and config\forcecraft.env:
+    NT AUTHORITY\SYSTEM | FullControl | Allow | inherited=False
+    BUILTIN\Administrators | FullControl | Allow | inherited=False
+[PASS] ACL on C:\ProgramData\ForceCraft\data has no inherited entries
+[PASS] ACL on C:\ProgramData\ForceCraft\config has no inherited entries
+[PASS] ACL on C:\ProgramData\ForceCraft\config\forcecraft.env has no inherited entries
+  listener: local=127.0.0.1:1666 state=Listen owningPid=7480
+[PASS] listener is bound to 127.0.0.1:1666 and owned by service PID 7480
+[PASS] TCP connect to 127.0.0.1:1666 succeeds
+--- fcc.exe -p 127.0.0.1:1666 -u admin info (exit 0) ---
+  User name: admin
+  Server address: 127.0.0.1:1666
+  Server root: C:\ProgramData\ForceCraft\data
+  Server version: ForceCraft/LINUX26X86_64/0.2.0 (2026/11/22)
+[PASS] fcc info exited 0
+[PASS] fcc info names the admin user
+[PASS] fcc info reports the loopback server address
+[PASS] fcc info reports the configured data root
+--- fcc.exe -p 127.0.0.1:1666 -u admin protect -o (exit 0) ---
+  # A ForceCraft Protections Specification.
+  ...
+  Protections:
+[PASS] fcc protect -o exited 0
+[PASS] fcc protect -o returns the protections specification
+[PASS] fcc protect -o returns the full specification form
+[PASS] service created metadata.db under the configured data root
+[smoke] stop/start service and verify a new PID
+[PASS] service reaches Stopped after Stop-Service
+  stop elapsed: 0.28s
+[PASS] port 1666 stops listening while the service is stopped
+[PASS] service reaches Running after Start-Service
+--- sc.exe queryex ForceCraft (after restart) (exit 0) ---
+  SERVICE_NAME: ForceCraft
+          STATE              : 4  RUNNING
+          WIN32_EXIT_CODE    : 0  (0x0)
+          PID                : 4676
+[PASS] queryex reports a positive PID after restart
+[PASS] restart changed the PID from 7480 to 4676
+[PASS] listener is owned by the new service PID 4676
+[PASS] fcc info after restart exited 0
+[PASS] fcc info still names admin after restart
+--- install-server-windows.ps1 -Uninstall (exit 0) ---
+  install-server-windows: state kept in C:\ProgramData\ForceCraft\data and C:\ProgramData\ForceCraft\config
+  install-server-windows: uninstalled ForceCraft
+[PASS] plain uninstall exited 0
+[PASS] plain uninstall prints the state-retained message
+[PASS] plain uninstall prints the uninstalled summary
+[PASS] plain uninstall removed the service
+[PASS] plain uninstall removed the service registry key
+[PASS] plain uninstall removed the install directory
+[PASS] plain uninstall removed the firewall rule
+[PASS] plain uninstall kept the data directory
+[PASS] plain uninstall kept the config directory
+[PASS] plain uninstall kept the environment file
+[PASS] no listener remains on port 1666 after uninstall
+--- install-server-windows.ps1 -Uninstall -Purge (exit 0) ---
+  install-server-windows: uninstalled ForceCraft
+[PASS] purge uninstall exited 0
+[PASS] purge uninstall prints the uninstalled summary
+[PASS] purge uninstall removed the data directory
+[PASS] purge uninstall removed the config directory
+[PASS] purge uninstall left no service
+--- install-server-windows.ps1 -Purge (exit 1) ---
+  Exception ... -Purge is only valid with -Uninstall.
+[PASS] -Purge without -Uninstall exits non-zero
+[PASS] -Purge without -Uninstall reports the expected error
+[PASS] -Purge failure created no install directory
+[PASS] -Purge failure created no data directory
+--- install-server-windows.ps1 -WhatIf -Source <missing> (exit 1) ---
+  Exception ... forcecraft.exe not found; pass -Source with the release binary.
+[PASS] missing -Source exits non-zero
+[PASS] missing -Source reports the expected error
+[PASS] missing -Source created no install directory
+[smoke] cleanup of any remaining smoke artifacts
+[smoke] cleanup finished
+RESULT: PASS
+
+Notes
+-----
+- `protect -o` is super-user-only on the server. The fresh server keeps an
+  empty protections table; admin is super because FORCECRAFT_SUPERUSER=admin is
+  in the service environment. The command returned exit 0 and the specification
+  form with an empty Protections list, not a seeded `super user admin` rule.
+- The job log was captured from the run's Actions log bundle; no secrets are
+  present.

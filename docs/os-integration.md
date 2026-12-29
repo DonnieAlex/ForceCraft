@@ -1,9 +1,12 @@
 # OS integration and platform support
 
-Status: **Linux x86_64 is the supported target.** Windows has build groundwork
-but no supported artifact. macOS is not supported; the scope and the
-prerequisites for any future support are recorded in
-[decision 0007](decisions/0007-macos-support.md).
+Status: **Linux x86_64 is the supported deployment target and the only
+published artifact.** On Windows x86_64, the server+CLI release build and the
+native service install/start/stop/protocol/uninstall path are CI-verified from
+source on `windows-latest` (run 52569376538); there is no Windows release
+archive, packaged installer, signing, desktop GUI or desktop association yet.
+macOS is not supported; the scope and the prerequisites for any future support
+are recorded in [decision 0007](decisions/0007-macos-support.md).
 
 This page records what the desktop client and the installers actually do with
 the operating system: file associations, launch paths, the in-app Open With
@@ -16,13 +19,13 @@ cannot do.
 | Target | Status | What ships |
 |---|---|---|
 | Linux x86_64 | Supported | The only published artifact: `forcecraft-linux-x86_64.tar.gz` with the server, proxy, broker, `fcc`, `forcecraft-gui` and the Linux systemd installer. CI builds and tests on Rocky Linux 9. |
-| Windows x86_64 | Build groundwork only, not a supported target | A native-service PowerShell installer and Windows-specific source branches exist in the tree. No release archive is published, the Windows installer is not in the tarball, and no CI job builds or runs it. Treat any Windows result as unverified work in progress. |
+| Windows x86_64 | Server+CLI build and native service CI-verified from source; no packaged target yet | The release build of `forcecraft.exe` and `fcc.exe` and the native service install/start/stop/protocol/uninstall path run on `windows-latest` in the `Windows smoke` workflow (run 52569376538). No Windows release archive is published, the installer is not in the Linux tarball, and the GUI, desktop association and signing remain unsupported or unpublished. |
 | macOS | Not supported | No build, package, installer, service definition, association metadata or CI target. The few platform branches in the source are unmaintained fallbacks, not a support claim. See [decision 0007](decisions/0007-macos-support.md). |
 
 The server guide states the same support boundary for service installation:
 [`Server/INSTALLATION_INSTRUCTIONS.md`](../Server/INSTALLATION_INSTRUCTIONS.md).
-The operator-run Windows service smoke checklist, with its current
-`[PENDING]` live status, is [`windows-service-smoke.md`](windows-service-smoke.md).
+The Windows service checklist, including the live CI validation record, is
+[`windows-service-smoke.md`](windows-service-smoke.md).
 Release packaging and the notice set are described in
 [`docs/release-clean-room.md`](release-clean-room.md).
 
@@ -204,12 +207,16 @@ local, ignored or not-yet-added file. Opening a folder selects it in the
 workspace tree. A path outside the workspace is never opened, added, moved or
 deleted by this route.
 
-### Windows (groundwork only)
+### Windows (server+CLI service CI-verified; GUI not supported)
 
-Windows has no socket listener, so each launch is a separate process and
-window. A launch path is applied in that new process. The native-service
-installer does not ship, and no Windows desktop association file, registry
-fragment or CI target exists. This is build groundwork, not a support claim.
+Windows has no socket listener, so each GUI launch is a separate process and
+window. A launch path is applied in that new process. The desktop GUI is not
+built, packaged or supported on Windows, and no Windows desktop association
+file or registry fragment exists. The server and CLI client are separate: their
+release build and native service install/start/stop/protocol/uninstall path are
+CI-verified from source (see the table above and
+[`windows-service-smoke.md`](windows-service-smoke.md)), with no Windows release
+archive or packaged GUI yet.
 
 ### macOS (unsupported)
 
@@ -273,7 +280,8 @@ Still open:
 - automatic registration on unpack, which is deliberately not done: a desktop
   database change stays an explicit per-user action;
 - provide a Windows registry/installer association fragment, which would need
-  a supported Windows artifact first;
+  a packaged Windows GUI artifact first (the server+CLI service path is
+  CI-verified without a release archive);
 - provide a macOS document type or UTI, which is out of scope because macOS is
   unsupported;
 - ship an icon in the flat tarball, for the packaging reason in section 4 —
@@ -298,8 +306,12 @@ under `instance_socket_tests` and `os_integration_tests` in `Gui/src/main.rs`:
 - a sibling directory, a missing file and an unmapped depot path are refused
   with distinct reasons.
 
-Windows and macOS single-instance behaviour is not tested because those targets
-are not supported. The desktop entry generator has its own shell check,
+Windows and macOS GUI single-instance behaviour is not tested because the
+Windows desktop GUI is not supported and macOS is unsupported. The Windows
+server+CLI service path has its own live check,
+`scripts/tests/test-windows-service-smoke.ps1`, run by
+`.github/workflows/windows.yaml`; it does not claim desktop behaviour. The
+desktop entry generator has its own shell check,
 `scripts/tests/test-install-gui-desktop.sh`: dry run, install, every registered
 type, a narrow subset, invalid MIME, a refusal for each unsupported category,
 a missing binary, uninstall, a headless install, an existing default kept in

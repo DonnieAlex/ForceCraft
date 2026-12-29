@@ -3,6 +3,12 @@
 Status: accepted, 2026-12-08. Issue: #481. Supersedes no earlier record.
 Unchanged by the 2026-12-13 scope change: macOS stays unsupported.
 
+> Status update 2026-12-29: the macOS decision below is unchanged. The Windows
+> server+CLI release build and native service install smoke are now CI-verified
+> from source (GitHub Actions run 52569376538) with no Windows release archive,
+> packaging, signing, GUI or desktop association yet. References below to
+> Windows as build groundwork record the 2026-12-08 context of this decision.
+
 ## 1. Question
 
 ForceCraft publishes one release artifact for Linux x86_64. Windows has build

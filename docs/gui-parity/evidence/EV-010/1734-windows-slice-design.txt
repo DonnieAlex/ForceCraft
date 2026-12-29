@@ -1,0 +1,68 @@
+EV-010 1734 — Windows server+CLI build and native service smoke slice (issue #235, 2026-12-29)
+
+Scope
+-----
+First Windows support slice for the native server (`forcecraft.exe`) and CLI
+client (`fcc.exe`). Linux x86_64 remains the only published release artifact;
+no Windows archive, installer package, signing, GUI build or desktop
+association is added.
+
+Compile fix (Client/src/main.rs)
+--------------------------------
+`move_workspace_file` matched `libc::EXDEV` unconditionally. On Windows the
+client did not compile because `EXDEV` is not defined there. A small helper
+`is_cross_device_rename` now selects the platform code: `EXDEV` on Unix and
+`ERROR_NOT_SAME_DEVICE` (17) on Windows, with a false fallback elsewhere. The
+copy+remove fallback and Unix behaviour are unchanged. No test was added and
+no test count changed.
+
+Workflow (.github/workflows/windows.yaml)
+-----------------------------------------
+- Name: Windows smoke. Independent of `.github/workflows/build.yaml`: it never
+  publishes a release and never uploads Actions artifacts.
+- Triggers: `workflow_dispatch`, `pull_request`, and `push` on `master`.
+- Top-level `permissions: contents: read`; single job `windows-smoke` on
+  `windows-latest`, timeout 60 minutes.
+- Steps: checkout, `dtolnay/rust-toolchain@stable`, release build with
+  `CARGO_BUILD_JOBS: 4` of `forcecraft` and `forcecraft-client`, then
+  `./scripts/tests/test-windows-service-smoke.ps1` under `pwsh`.
+
+Smoke script (scripts/tests/test-windows-service-smoke.ps1)
+-----------------------------------------------------------
+All checks assert and print `[PASS]` lines with the relevant command output:
+1. parser 0 errors for `scripts/install-server-windows.ps1`;
+2. fresh `-WhatIf -OpenFirewall` run plans every action including
+   `Allow TCP port 1666`, prints the summary, and leaves no install, data or
+   config directory, service, service registry key or firewall rule;
+3. elevated real install from `target\release\forcecraft.exe` with default
+   LocalSystem, `-Bind 127.0.0.1`, port 1666, `-SuperUser admin` and
+   `-OpenFirewall`; verifies Running, install layout and firewall rule;
+4. `sc.exe qc` (own-process type, auto start, binary path with `--service`,
+   display name, LocalSystem), `sc.exe qfailure` (86400 reset, three 5000 ms
+   restarts) and `sc.exe queryex` (RUNNING, exit code 0, PID);
+5. environment file lines and registry `Environment` match exactly;
+6. data, config and `forcecraft.env` ACLs have SYSTEM and Administrators
+   FullControl and no inherited entries;
+7. listener on 127.0.0.1:1666 owned by the service PID and TCP connect;
+8. `fcc.exe -p 127.0.0.1:1666 -u admin info` names admin, loopback address and
+   configured root; `fcc.exe ... protect -o` succeeds with the protections
+   specification as a super-user-only command;
+9. `metadata.db` exists under the configured data root;
+10. Stop-Service/Start-Service reaches Stopped then Running, the port stops
+    listening, the PID changes, the listener is owned by the new PID and
+    `fcc info` still succeeds;
+11. plain `-Uninstall` removes service, registry key, install directory and
+    firewall rule, keeps data/config/env and prints `state kept in ...`;
+12. `-Uninstall -Purge` removes data and config;
+13. `-Purge` without `-Uninstall` and a missing `-Source` both fail closed
+    with the expected messages and no directories;
+14. a `finally` block stops and deletes any leftover service, removes the
+    firewall rule and directories, and clears an empty state parent so the
+    runner is clean.
+
+Files changed
+-------------
+- Client/src/main.rs
+- .github/workflows/windows.yaml
+- scripts/tests/test-windows-service-smoke.ps1
+- documentation and EV-010 records 1734-1738

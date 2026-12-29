@@ -214,7 +214,7 @@ completion.
 The commit column records the refresh branch head; the PR column links its
 merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448;
 batch 2 deliveries are #460–#467, batch 3 #468–#475, batch 4 #476–#482, and the
-compatibility batch #506–#518, backlog batches #554–#562, #574–#579, #588–#589, #594–#598, the stress batch #622–#633 and the selection batch #639–#641. #235 remains blocked (no Windows host).
+compatibility batch #506–#518, backlog batches #554–#562, #574–#579, #588–#589, #594–#598, the stress batch #622–#633 and the selection batch #639–#641. #235 moved in progress with a Windows CI host; its first slice is PR #722.
 
 Issue and PR templates: `.github/ISSUE_TEMPLATE/agent-task.yml`,
 `.github/pull_request_template.md`.

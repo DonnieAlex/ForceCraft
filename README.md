@@ -34,11 +34,13 @@ cargo build --release -p forcecraft-gui
 
 ## Platform support
 
-Linux x86_64 is the supported target and the only platform with a published
-release artifact. Windows has build groundwork (a native-service installer and
-platform source branches) but no supported artifact and no release archive.
-macOS is not supported. The scope is recorded in
-[decision 0007](docs/decisions/0007-macos-support.md). See
+Linux x86_64 is the supported deployment target and the only platform with a
+published release artifact. On Windows x86_64, the server (`forcecraft.exe`),
+CLI client (`fcc.exe`) and native service install/start/stop/protocol/uninstall
+path are CI-verified from a source checkout on `windows-latest`; no Windows
+release archive, packaged installer, signing, desktop GUI or desktop
+association is published or claimed yet. macOS is not supported. The scope is
+recorded in [decision 0007](docs/decisions/0007-macos-support.md). See
 [OS integration and platform support](docs/os-integration.md) for the desktop
 client's Open With, file-association and single-instance behaviour.
 
@@ -71,8 +73,9 @@ Documentation:
 - [Server broker](Server/SERVER_BROKER.md) — `forcecraft-broker` policies, filters, redirection.
 - [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — the supported
   Linux systemd installer, production setup, first super user, users,
-  protections, reverse proxy; the Windows service script is unsupported build
-  groundwork.
+  protections, reverse proxy; the Windows source-checkout service script is
+  CI-verified for the server and CLI, with no Windows release archive, GUI or
+  desktop association yet.
 - [Fresh-server stream operator runbook](docs/streams-runbook.md) — create a
   stream depot, mainline and child, associate a workspace, set permissions,
   back up and upgrade a stream server, and recover from validation failures.

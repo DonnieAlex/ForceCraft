@@ -1,23 +1,28 @@
 # Windows service install smoke checklist
 
-Status: **Windows is unsupported build groundwork with no shipped artifact.**
-Linux x86_64 is the supported deployment target. This page is an operator-run
-checklist for the native Windows service script in the tree; it is not a
-support promise and it does not describe a published Windows package.
+Status: **Server+CLI Windows build and native service install smoke are
+CI-verified from source (GitHub Actions run 52569376538, 2026-12-29). No
+Windows release archive, packaged installer, signing, desktop GUI or desktop
+association is published yet.** Linux x86_64 remains the supported deployment
+target and the only published artifact. This page records the repeatable
+checklist and separates what the live run verified from what remains open.
 
-The live Windows run is **`[PENDING]`**. The validation recorded at the bottom
-of this page was performed on Linux with PowerShell 7.4.6 and does not touch
-the Windows Service Control Manager, ACLs, the registry, the firewall or the
-Windows service dispatcher. Do not report a Windows install as working until a
-Windows operator has run the steps below and attached the output.
+The live Windows smoke is in section 14: GitHub Actions `windows-latest` run
+52569376538, job `windows-smoke`, success. It ran
+`scripts/tests/test-windows-service-smoke.ps1` after building release
+`forcecraft.exe` and `fcc.exe`. The off-Windows validation record in section 13
+is kept as history; it ran on Linux with PowerShell 7.4.6 and could not touch
+the Service Control Manager, ACLs, the registry, the firewall or the service
+dispatcher.
 
 macOS is not supported: there is no build, package, installer or service
 integration. Do not use this checklist there.
 
 ## 1. What the script actually does
 
-`scripts/install-server-windows.ps1` is source material, not a release
-installer. On an elevated Windows host it:
+`scripts/install-server-windows.ps1` installs from a source checkout; it is not
+a release installer and no Windows release archive is published. On an elevated
+Windows host it:
 
 - copies `forcecraft.exe` to `C:\Program Files\ForceCraft\forcecraft.exe`;
 - creates `C:\ProgramData\ForceCraft\data` and
@@ -44,11 +49,11 @@ does not create directories, copy files, write the registry or start a service.
 
 | Item | Requirement |
 |---|---|
-| Host | Windows 10/11 or Windows Server 2019 or newer, x86_64. No version is CI-tested. |
-| Shell | Windows PowerShell 5.1 or PowerShell 7, elevated for a real install. `-WhatIf` does not require elevation. |
-| Build | Rust toolchain with the MSVC target; `cargo build --release -p forcecraft` from the checkout. |
-| Binary | `target\release\forcecraft.exe`, or another path passed with `-Source`. |
-| Client | The official `p4` client (or a locally built `fcc`) for the protocol check. A Windows client build is not supported. |
+| Host | Windows 10/11 or Windows Server 2019 or newer, x86_64. The default server+CLI smoke is CI-tested on the `windows-latest` image (Windows NT 10.0.26100.0). |
+| Shell | Windows PowerShell 5.1 or PowerShell 7, elevated for a real install. `-WhatIf` does not require elevation. CI runs the smoke under PowerShell 7.6.11. |
+| Build | Rust toolchain with the Windows MSVC target; `cargo build --release -p forcecraft -p forcecraft-client` from the checkout. CI uses the stable toolchain. |
+| Binary | `target\release\forcecraft.exe` and `target\release\fcc.exe`, or another server path passed with `-Source`. |
+| Client | The built `fcc.exe` (CI-verified) or the `p4` compatibility client for the protocol check. The desktop GUI is not built or supported on Windows. |
 | Network | Loopback is enough for the service smoke. A remote-client check needs a non-loopback bind and a firewall rule. |
 | Optional | A TLS certificate and key if the service should terminate TLS. |
 
@@ -60,12 +65,16 @@ directory or a service named `ForceCraft`.
 From the repository root in a normal PowerShell window:
 
 ```powershell
-cargo build --release -p forcecraft
-Get-Item .\target\release\forcecraft.exe | Select-Object FullName,Length,LastWriteTime
+cargo build --release -p forcecraft -p forcecraft-client
+Get-Item .\target\release\forcecraft.exe, .\target\release\fcc.exe |
+    Select-Object FullName,Length,LastWriteTime
 ```
 
-Expected: the build finishes and `Get-Item` shows a non-zero `Length` for
-`target\release\forcecraft.exe`. A missing file stops the smoke here.
+Expected: the build finishes and `Get-Item` shows non-zero `Length` values for
+both `target\release\forcecraft.exe` and `target\release\fcc.exe`. A missing
+file stops the smoke here. The committed script
+`scripts/tests/test-windows-service-smoke.ps1` runs this check together with
+the rest of sections 3-11 (see section 14).
 
 Parse the installer without running it:
 
@@ -140,6 +149,8 @@ Open an elevated PowerShell in the repository root and run:
     -Bind 127.0.0.1 `
     -SuperUser admin
 ```
+
+The live CI run used the same command with `-Port 1666 -OpenFirewall` added.
 
 Expected: the same step lines, `install-server-windows: installed.`, the summary,
 and a service table with `Status=Running`, `Name=ForceCraft`,
@@ -283,18 +294,22 @@ remote client is part of the test; then repeat the TCP check from the client.
 
 ## 7. Protocol bootstrap
 
-The service is a custom binary TCP protocol, not HTTP. Use the official client
-(or `fcc`) on the same host for the loopback smoke:
+The service is a custom binary TCP protocol, not HTTP. Use the built `fcc.exe`
+(or the `p4` compatibility client) on the same host for the loopback smoke:
 
 ```powershell
-p4 -p 127.0.0.1:1666 -u admin info
-p4 -p 127.0.0.1:1666 -u admin protect -o
+.\target\release\fcc.exe -p 127.0.0.1:1666 -u admin info
+.\target\release\fcc.exe -p 127.0.0.1:1666 -u admin protect -o
 ```
 
-Expected: `p4 info` names the user `admin` and the server address
-`127.0.0.1:1666`; `p4 protect -o` contains a `super user admin * //...` rule
-because the installer set `FORCECRAFT_SUPERUSER=admin`. If TLS was configured,
-use `p4 -p ssl:127.0.0.1:1666 trust -y` first and then `ssl:` in both commands.
+Expected: `info` names the user `admin`, the server address `127.0.0.1:1666`
+and the server root `C:\ProgramData\ForceCraft\data`; `protect -o` exits 0 and
+prints the protections specification. A fresh server keeps the protections
+table empty; `admin` is a super user because the installer sets
+`FORCECRAFT_SUPERUSER=admin` in the service environment, so do not expect a
+seeded `super user admin * //...` rule line. The `protect` command is
+super-user-only, so a successful specification is the super-user check. If TLS
+was configured, trust the endpoint first and use `ssl:` in both commands.
 
 Set the super-user password before raising `security`:
 
@@ -470,8 +485,8 @@ write `[PENDING] <reason>` in `residual.txt` and leave the issue open.
 
 ## 13. Off-Windows validation record (2026-12-06)
 
-This is the only validation that exists in this tree. It was run on Linux, not
-on Windows.
+This was the only validation before the live CI run on 2026-12-29. It was run
+on Linux, not on Windows, and is kept as the off-Windows record.
 
 | Check | Command | Result |
 |---|---|---|
@@ -486,13 +501,83 @@ on Windows.
 | Relative links | Link scan over this page and the changed pages | Pass (see the PR/issue evidence). |
 | Shell syntax | `bash -n` on changed shell files | No shell files changed. |
 
-Not validated: `sc.exe`, the Service Control Manager, Windows ACLs, the
-registry, Windows Firewall, the service dispatcher, a native Windows build and
-link, the `p4` handshake from a Windows service, reboot persistence and
-uninstall cleanup. All of those remain `[PENDING]` until a Windows operator
-runs sections 3–11 and attaches the artifacts.
+Not validated at that time: `sc.exe`, the Service Control Manager, Windows
+ACLs, the registry, Windows Firewall, the service dispatcher, a native Windows
+build and link, the protocol handshake from a Windows service, reboot
+persistence and uninstall cleanup. Section 14 now records the live CI pass for
+the default LocalSystem loopback path; the remaining operator paths stay open.
 
-## 14. Related documents
+## 14. Live CI validation record (2026-12-29)
+
+The first live Windows run is GitHub Actions workflow `Windows smoke`
+(`.github/workflows/windows.yaml`):
+
+| Item | Value |
+|---|---|
+| Run | [52569376538](https://github.com/DonnieAlex/ForceCraft/actions/runs/52569376538), event `pull_request`, PR #722, branch `issue/235-windows-support` |
+| Tested code commit | `60aed71694aa8cdab65694373176356ba272f225` (functional slice; docs/evidence commit follows on the same branch) |
+| Job | `windows-smoke` (162657128488), runner `windows-latest` / `GitHub Actions 1000002636`, host Windows NT 10.0.26100.0, PowerShell 7.6.11 |
+| Result | **success**; all steps green |
+| Build step | `cargo build --release -p forcecraft -p forcecraft-client`, `CARGO_BUILD_JOBS=4`; `Finished release profile [optimized] target(s) in 15m 13s` |
+| Smoke step | `./scripts/tests/test-windows-service-smoke.ps1`, 21 seconds, `RESULT: PASS` |
+
+An earlier run 52566199416 on commit `e8bdf94` built the release binaries but
+the smoke script failed before its checks on a StrictMode `.Count` access to an
+empty listener query; commit `60aed71` wrapped the listener calls in `@(...)`
+and the rerun passed. The script and installer outputs are recorded in EV-010
+records 1734-1738.
+
+### Verified live
+
+- release build of `forcecraft.exe` and `fcc.exe`;
+- installer parser 0 errors;
+- fresh `-WhatIf -OpenFirewall` planned all ten actions including
+  `Allow TCP port 1666` on `ForceCraft (1666)`, printed the summary, and left
+  no install/data/config directory, service, service registry key or firewall
+  rule;
+- elevated install with default LocalSystem, `-Bind 127.0.0.1`, `-Port 1666`,
+  `-SuperUser admin`, `-OpenFirewall`, using `target\release\forcecraft.exe`;
+  service Running, install layout and firewall rule present;
+- `sc.exe qc`: own-process type, auto start, binary path
+  `"C:\Program Files\ForceCraft\forcecraft.exe" --service`, display name,
+  LocalSystem; `sc.exe qfailure`: reset period 86400 and three 5000 ms restart
+  actions; `sc.exe queryex`: RUNNING, exit code 0, PID 7480;
+- `forcecraft.env` and registry `Environment` match exactly for port, bind,
+  root, super user and service name;
+- data, config and `forcecraft.env` ACLs contain only SYSTEM and
+  Administrators FullControl with no inherited entries;
+- listener `127.0.0.1:1666` owned by the service PID, TCP connect succeeds,
+  `metadata.db` created under the configured root;
+- `fcc info` reports admin/`127.0.0.1:1666`/`C:\ProgramData\ForceCraft\data`;
+  `fcc protect -o` exits 0 with the protections specification (empty table on
+  the fresh server; admin is super through `FORCECRAFT_SUPERUSER`);
+- stop/start changes the PID from 7480 to 4676 in 0.28 s, the port stops
+  listening while stopped, the listener follows the new PID and `fcc info`
+  still succeeds;
+- plain `-Uninstall` removes service, registry key, install directory and
+  firewall rule, keeps data/config/env and prints `state kept in ...`;
+  `-Uninstall -Purge` removes data and config;
+- `-Purge` without `-Uninstall` and a missing `-Source` fail closed with the
+  expected messages and no directories; the `finally` cleanup left no service,
+  rule or directories.
+
+### Still missing or not exercised
+
+- **Packaging:** no Windows release archive, installer package, checksums,
+  signing or SBOM publication; the Windows installer is not in the Linux
+  tarball and no Windows artifact is published.
+- **GUI and desktop integration:** no Windows GUI build or support, no desktop
+  association file or registry fragment, and no Windows single-instance
+  listener.
+- **Operator paths not in the CI smoke:** custom service accounts, TLS
+  certificate/key installation, non-loopback bind with remote firewall
+  reachability, starting with an occupied port, durable service log capture,
+  and reboot persistence. Use sections 2-11 on a disposable host to check
+  those.
+- **Version label:** the server still prints
+  `ForceCraft/LINUX26X86_64/0.2.0` in `info` on Windows; not changed here.
+
+## 15. Related documents
 
 - [`../Server/INSTALLATION_INSTRUCTIONS.md`](../Server/INSTALLATION_INSTRUCTIONS.md)
   — the installation guide, including the Windows status and manual steps.

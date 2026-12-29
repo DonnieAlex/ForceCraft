@@ -161,8 +161,10 @@ workspace graph already contains elsewhere. The `keyring` crate also names
 per-target backends through `security-framework` and `windows-sys`; both are
 permissive and are only pulled in on the targets that select them. They are
 dependency metadata, not a platform support claim: Linux x86_64 is the
-supported target, Windows is build groundwork only, and macOS is unsupported
-(see [decision 0007](decisions/0007-macos-support.md)).
+supported deployment target and the only published artifact; the Windows
+server+CLI build and native service smoke are CI-verified from source with no
+Windows release archive or GUI support; macOS is unsupported (see
+[decision 0007](decisions/0007-macos-support.md)).
 
 Remaining transitive crates are MIT, Apache-2.0, dual MIT/Apache-2.0, BSD-2/3,
 0BSD, Zlib or ISC. The audit script recomputes the set from the lockfile and

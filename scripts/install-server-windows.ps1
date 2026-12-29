@@ -4,9 +4,11 @@
 Install the ForceCraft server as a native Windows service.
 
 .DESCRIPTION
-Status: unsupported build groundwork. Linux x86_64 is the supported deployment
-target and the only platform with a published artifact. This script is source
-material for Windows work and is not covered by release packaging or CI.
+Status: CI-verified from a source checkout on windows-latest (run 52569376538,
+2026-12-29) for the Windows server and CLI client. Linux x86_64 remains the
+supported deployment target and the only platform with a published release
+artifact; no Windows archive, packaged installer, signing, GUI or desktop
+association is published yet.
 
 Copies forcecraft.exe, creates the data/config directories, writes the service
 environment, installs the service with automatic start and restart-on-failure,

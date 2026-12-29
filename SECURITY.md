@@ -12,11 +12,12 @@ vulnerability privately, what to expect after a report, and what is in scope.
 | 0.1.x and earlier internal builds | **No.** Upgrade to 0.2.x before reporting. |
 
 Linux x86_64 is the supported platform and the only one with a published release
-artifact. Windows is build groundwork without a supported installer or release
-archive; macOS is not supported. The platform scope is recorded in
-[decision 0007](docs/decisions/0007-macos-support.md). A report about shared
-code on an unsupported platform is still useful, but the maintainers may treat
-support for that platform as out of scope.
+artifact. On Windows x86_64 the server+CLI release build and native service
+smoke are CI-verified from source, but there is no Windows release archive,
+packaged installer, signing or GUI support yet; macOS is not supported. The
+platform scope is recorded in [decision 0007](docs/decisions/0007-macos-support.md).
+A report about shared code on an unsupported platform is still useful, but the
+maintainers may treat support for that platform as out of scope.
 
 Security fixes are released on the current 0.2.x line. There is no long-term
 support branch and no backport promise for older releases.
