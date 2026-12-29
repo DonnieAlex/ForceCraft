@@ -58,19 +58,20 @@ later.
       `docs/third-party.md` records why they are compatible and what notice the
       release must carry.
 - [ ] The release material includes the MPL-2.0 and font notices described in
-      `docs/third-party.md` when the GUI binary ships. The tarball carries the
-      project text as `THIRD-PARTY-NOTICES.md`; it identifies the MPL-covered
-      crates, the embedded fonts and their licences, and points at the upstream
-      crate distributions.
-- [ ] The tarball also carries the third-party index as `THIRD-PARTY.md` (the
-      release copy of `docs/third-party.md`).
-- [ ] The tarball carries the generated `THIRD-PARTY-LICENSES.txt`: the
+      `docs/third-party.md` when the GUI binary ships. Both release archives
+      carry the project text as `THIRD-PARTY-NOTICES.md`; it identifies the
+      MPL-covered crates, the embedded fonts and their licences, and points at
+      the upstream crate distributions.
+- [ ] Both release archives also carry the third-party index as
+      `THIRD-PARTY.md` (the release copy of `docs/third-party.md`).
+- [ ] Both release archives carry the generated `THIRD-PARTY-LICENSES.txt`: the
       deterministic index of resolved registry packages and the full licence
       texts. It is generated from the locked graph with
       `scripts/generate-third-party-notices.py`, verified with `--check`, and
-      published beside the tarball as well. A package without a shipped licence
-      file uses the canonical fallback under `third-party/licence-texts/`;
-      `--check` fails if any declared licence has neither source.
+      published beside the Linux tarball as well. A package without a shipped
+      licence file uses the canonical fallback under
+      `third-party/licence-texts/`; `--check` fails if any declared licence has
+      neither source.
 
 ## 4. Build and package contents
 
@@ -78,6 +79,7 @@ later.
 
       cargo build --release -p forcecraft --bins
       cargo build --release -p forcecraft-gui
+      cargo build --release -p forcecraft -p forcecraft-client   # Windows runner
 
 - [ ] The packaged tarball contains the expected binaries, installer/runbook
       material, the SBOM, `NOTICE`, `ASSETS.md`, the licence and the release
@@ -108,6 +110,48 @@ later.
       before the archive is uploaded. The archive is flat: the helper is run
       from the directory the user unpacks, as described in
       [`os-integration.md`](os-integration.md).
+- [ ] The Windows x86_64 server+CLI archive contains only the verified Windows
+      binaries, the Windows service installer scripts, the flat installation
+      and checklist documents, the SBOM and the complete notice set. The layout
+      is flat and fixed:
+
+      ```
+      forcecraft-windows-x86_64.zip
+      ├── forcecraft.exe                 server (Windows x86_64 PE)
+      ├── fcc.exe                        command-line client (Windows x86_64 PE)
+      ├── install-server-windows.ps1     native service installer
+      ├── install-server-windows.cmd     elevated-prompt wrapper
+      ├── INSTALLATION_INSTRUCTIONS.md   release copy of Server/INSTALLATION_INSTRUCTIONS.md
+      ├── WINDOWS-SERVICE-SMOKE.md       release copy of docs/windows-service-smoke.md
+      ├── forcecraft-sbom.cdx.json       CycloneDX SBOM
+      ├── NOTICE
+      ├── LICENSE                        project licence text
+      ├── ASSETS.md
+      ├── THIRD-PARTY.md                 release copy of docs/third-party.md
+      ├── THIRD-PARTY-NOTICES.md         MPL-2.0 and embedded-font notices
+      └── THIRD-PARTY-LICENSES.txt       generated dependency licence texts
+      ```
+
+      `scripts/package-release-windows.ps1` stages this flat layout and writes
+      the deterministic zip together with its checksum file. It requires the
+      release build of `forcecraft.exe` and `fcc.exe`, the generated SBOM and
+      `THIRD-PARTY-LICENSES.txt`, and rejects non-PE inputs. The Windows
+      archive carries only those 13 entries: no proxy, broker, desktop GUI,
+      desktop registration helper, images, icons, registry fragment, nested
+      path, build output, cache, editor file or key material. The Linux tarball
+      remains the only artifact with the desktop GUI and platform-integration
+      helper.
+- [ ] `scripts/check-release-windows-zip.ps1 forcecraft-windows-x86_64.zip`
+      verifies every required entry and its content, the checksum file format
+      and digest, the PE headers and x86_64 machine type of both binaries, the
+      PowerShell parser result and expected options in the installer, the cmd
+      wrapper markers, the flat document references, the SBOM structure and the
+      notice markers, and rejects forbidden or unexpected entries. The
+      throwaway-archive tests in `scripts/tests/test-release-windows-zip.ps1`
+      cover acceptance, missing and forbidden entries, bad checksums, non-PE
+      binaries, broken installer syntax and deterministic packaging output. The
+      Windows CI workflow runs both the tests and the gate before extracting the
+      archive and live-smoking the packaged service.
 - [ ] The matching source drop is built from the same commit with
       `git archive --format=tar.gz --prefix=forcecraft-<version>/ HEAD` and is
       published beside the binary tarball. It contains the tracked tree —
@@ -136,27 +180,32 @@ later.
 - [ ] `forcecraft-sbom.cdx.json` was generated from the frozen lockfile with
       `scripts/generate-sbom.sh`, parses as JSON, names a positive number of
       packages and is byte-identical on a second run
-      (`scripts/generate-sbom.sh --check`). It ships inside the tarball and is
-      published beside it.
-- [ ] The installer still stages everything the package promises; a clean
-      install and a first start were checked.
-- [ ] A checksum accompanies the published artifact and matches the uploaded
+      (`scripts/generate-sbom.sh --check`). It ships inside both the Linux
+      tarball and the Windows archive and is published beside the Linux tarball.
+- [ ] The installers still stage everything their packages promise; a clean
+      Linux install and first start were checked, and the Windows service smoke
+      runs from the unpacked Windows archive in CI.
+- [ ] A checksum accompanies every published archive and matches the uploaded
       bytes. The release publishes `forcecraft-linux-x86_64.tar.gz.sha256`
-      beside the tarball; verify it as described in section 5.
+      beside the tarball, `forcecraft-windows-x86_64.zip.sha256` beside the
+      Windows archive and `forcecraft-<version>-source.tar.gz.sha256` beside the
+      source archive; verify them as described in section 5.
 
 ## 5. Checksums and optional signing
 
-Every published archive — the binary tarball and the source drop — ships beside
-a SHA-256 checksum file. The packaging job writes each pair in the same
-directory and the release publishes both, so the file name in the checksum line
-matches the name the download saves.
+Every published archive — the Linux binary tarball, the Windows binary archive
+and the source drop — ships beside a SHA-256 checksum file. The packaging jobs
+write each pair in the same directory and the release publishes both, so the
+file name in the checksum line matches the name the download saves.
 
 ### 5a. Naming
 
 | Artifact | File name |
 |---|---|
-| Portable tarball | `forcecraft-linux-x86_64.tar.gz` |
-| SHA-256 checksum | `forcecraft-linux-x86_64.tar.gz.sha256` |
+| Portable Linux tarball | `forcecraft-linux-x86_64.tar.gz` |
+| Linux SHA-256 checksum | `forcecraft-linux-x86_64.tar.gz.sha256` |
+| Windows server+CLI archive | `forcecraft-windows-x86_64.zip` |
+| Windows SHA-256 checksum | `forcecraft-windows-x86_64.zip.sha256` |
 | Source archive | `forcecraft-<version>-source.tar.gz` |
 | Source SHA-256 checksum | `forcecraft-<version>-source.tar.gz.sha256` |
 | CycloneDX SBOM | `forcecraft-sbom.cdx.json` |
@@ -165,34 +214,46 @@ matches the name the download saves.
 
 Each checksum file is a standard `sha256sum` line: digest, two spaces and the
 archive name. `sha256sum -c` accepts it with no extra options. The optional
-signatures are detached and cover the checksum files, so one signature protects
-both the digest and the archive name for each archive.
+signatures are detached and cover the Linux and source checksum files only, so
+one signature protects both the digest and the archive name for each of those
+archives. The Windows checksum file is published without a detached signature
+(checksum-only) unless signing coverage is explicitly extended to it; do not
+expect `forcecraft-windows-x86_64.zip.sha256.asc` in a release.
 
 ### 5b. Verification
 
 Download each archive and its checksum into the same directory, then run:
 
     sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+    sha256sum -c forcecraft-windows-x86_64.zip.sha256
     sha256sum -c forcecraft-<version>-source.tar.gz.sha256
 
-The commands print `forcecraft-linux-x86_64.tar.gz: OK` and
-`forcecraft-<version>-source.tar.gz: OK`. Any other result means the download is
-incomplete or altered; delete it and fetch it again before unpacking. When a
-signature is published, check it too:
+The commands print `forcecraft-linux-x86_64.tar.gz: OK`,
+`forcecraft-windows-x86_64.zip: OK` and
+`forcecraft-<version>-source.tar.gz: OK`. On Windows without `sha256sum`,
+compare the published Windows digest with
+`Get-FileHash .\forcecraft-windows-x86_64.zip -Algorithm SHA256`. Any other
+result means the download is incomplete or altered; delete it and fetch it
+again before unpacking. When a signature is published for a Linux or source
+checksum, check it too:
 
     gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc \
       forcecraft-linux-x86_64.tar.gz.sha256
     gpg --verify forcecraft-<version>-source.tar.gz.sha256.asc \
       forcecraft-<version>-source.tar.gz.sha256
 
+The Windows archive has no `.asc` file; verifying its checksum does not
+authenticate the publisher, only the bytes against the published digest.
+
 A good signature only proves that the key which made it signed the checksum.
 Compare the signing key fingerprint with the value published in the release
 notes or project documentation, obtained through a separate channel. Import the
 release public key first if it is not in the local keyring.
 
-A release without a `.asc` file is a normal checksum-only release; the absent
-signature is not a verification failure by itself, only a missing optional
-assurance.
+A Linux or source checksum without a `.asc` file is a normal checksum-only
+release; the absent signature is not a verification failure by itself, only a
+missing optional assurance. The Windows checksum never has a `.asc` file under
+the current policy.
 
 ### 5c. Optional signing and key handling
 
@@ -216,7 +277,9 @@ Enabling it is a deliberate repository setting, not a per-release step:
    both `forcecraft-linux-x86_64.tar.gz.sha256` and
    `forcecraft-<version>-source.tar.gz.sha256`, verifies each signature locally
    and publishes the `.asc` files beside the other assets. The keyring and the
-   secret are discarded with the runner.
+   secret are discarded with the runner. The Windows archive checksum is not
+   signed by this step and remains checksum-only until signing coverage is
+   extended and documented.
 
 Key handling rules:
 
@@ -299,12 +362,14 @@ Record the release version, commit, reviewer, date and any accepted exception:
 | Signing key fingerprint | Not applicable: no release key is configured |
 
 The counts above record the 0.2.0 sign-off, when the tarball had 14 entries. The
-next release stages `install-gui-desktop-linux.sh` as well (15 entries); the
-sign-off row must record the count from the artifact built for that release.
-The notice generator now includes canonical fallback texts for crates that ship
-no licence file: as of 2026-12-08 it reports 477 registry packages, 250 unique
-texts and 838,050 bytes. Regenerate the artifact for the next release and
-record the then-current counts in that sign-off.
+next release stages `install-gui-desktop-linux.sh` as well (15 entries) and also
+publishes the flat Windows archive `forcecraft-windows-x86_64.zip` (13 entries)
+with its checksum-only `.sha256` file; the sign-off row must record the counts
+and checksums from the artifacts built for that release. The notice generator
+now includes canonical fallback texts for crates that ship no licence file: as
+of 2026-12-08 it reports 477 registry packages, 250 unique texts and 838,050
+bytes. Regenerate the artifact for the next release and record the then-current
+counts in that sign-off.
 
 ## 9. Where the policy lives
 
@@ -320,6 +385,13 @@ record the then-current counts in that sign-off.
 - `scripts/audit-third-party.sh` — locked dependency licence audit.
 - `scripts/check-release-tarball.sh` — required file, notice, desktop helper,
   registered MIME types and path inspection for a packaged release tarball.
+- `scripts/check-release-windows-zip.ps1` — required entries, PE headers,
+  installer syntax/markers, SBOM, notices, checksum and forbidden-entry
+  inspection for the published Windows archive.
+- `scripts/package-release-windows.ps1` — flat Windows archive staging and
+  deterministic zip/checksum creation.
+- `scripts/tests/test-release-windows-zip.ps1` — throwaway-archive cases for
+  the Windows gate and deterministic packaging.
 - `scripts/tests/test-release-tarball-desktop.sh` — throwaway-archive check for
   the packaged registration path.
 - `scripts/check-source-archive.sh` — required tree and forbidden-path
@@ -329,8 +401,11 @@ record the then-current counts in that sign-off.
 - `scripts/generate-sbom.sh` — deterministic CycloneDX SBOM from the locked
   graph.
 - `scripts/scan-release-strings.sh` — shipped-binary marker scan.
-- `.github/workflows/build.yaml` — checksum generation and optional signing
-  step; the release comment block names the opt-in secret.
+- `.github/workflows/build.yaml` — Linux package, Windows package job, checksum
+  generation and optional signing step for the Linux/source checksums; the
+  release comment block names the opt-in secret.
+- `.github/workflows/windows.yaml` — Windows release packaging, archive gate,
+  binary scan, checksum and packaged service smoke on `windows-latest`.
 - [`release-signing.md`](release-signing.md) — full release-key runbook:
   creation, storage, publication, rotation, revocation, old-signature
   verification and incident response.

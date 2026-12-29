@@ -11,13 +11,17 @@ vulnerability privately, what to expect after a report, and what is in scope.
 | 0.2.x | **Yes.** The first public release line. |
 | 0.1.x and earlier internal builds | **No.** Upgrade to 0.2.x before reporting. |
 
-Linux x86_64 is the supported platform and the only one with a published release
-artifact. On Windows x86_64 the server+CLI release build and native service
-smoke are CI-verified from source, but there is no Windows release archive,
-packaged installer, signing or GUI support yet; macOS is not supported. The
-platform scope is recorded in [decision 0007](docs/decisions/0007-macos-support.md).
-A report about shared code on an unsupported platform is still useful, but the
-maintainers may treat support for that platform as out of scope.
+Linux x86_64 is the supported deployment target and remains the only platform
+with the full desktop GUI and platform-integration artifact. The Windows x86_64
+server, CLI client and native service installer are published in
+`forcecraft-windows-x86_64.zip`; the archive is built, content-checked and
+live-smoke tested from its unpacked files on `windows-latest` in CI, and its
+checksum is published without a detached signature. The Windows desktop GUI,
+desktop associations and single-instance listener remain unsupported and are
+not in the archive. macOS is not supported. The platform scope is recorded in
+[decision 0007](docs/decisions/0007-macos-support.md). A report about shared
+code on an unsupported platform is still useful, but the maintainers may treat
+support for that platform as out of scope.
 
 Security fixes are released on the current 0.2.x line. There is no long-term
 support branch and no backport promise for older releases.

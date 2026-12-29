@@ -6,15 +6,41 @@ Live smoke test for the ForceCraft server and CLI client on Windows.
 .DESCRIPTION
 Runs on a fresh, elevated Windows host (the CI runner provides both). It parses
 the installer, checks a -WhatIf dry run for side effects, installs the native
-service against target\release\forcecraft.exe, verifies the service
+service against the selected forcecraft.exe, verifies the service
 configuration, environment, ACLs, listener and protocol, restarts the service
 and checks the PID changes, then verifies -Uninstall and -Uninstall -Purge.
 Failure-path checks and a finally cleanup keep the runner clean.
 
-The script exits 0 only when every check passes. Run from the repository root:
+The script exits 0 only when every check passes. Run from a source checkout:
 
   pwsh -NoLogo -NoProfile -File scripts/tests/test-windows-service-smoke.ps1
+
+Or from an unpacked release archive, passing the flat archive files:
+
+  pwsh -NoLogo -NoProfile -File scripts/tests/test-windows-service-smoke.ps1 `
+    -ServerExe C:\path\to\forcecraft.exe `
+    -ClientExe C:\path\to\fcc.exe `
+    -InstallerPath C:\path\to\install-server-windows.ps1
+
+.PARAMETER ServerExe
+Path to forcecraft.exe. Defaults to FORCECRAFT_WINDOWS_SERVER_EXE, then
+target\release\forcecraft.exe relative to the repository root.
+
+.PARAMETER ClientExe
+Path to fcc.exe. Defaults to FORCECRAFT_WINDOWS_CLIENT_EXE, then
+target\release\fcc.exe relative to the repository root.
+
+.PARAMETER InstallerPath
+Path to install-server-windows.ps1. Defaults to
+FORCECRAFT_WINDOWS_INSTALLER_PATH, then scripts\install-server-windows.ps1
+relative to the repository root.
 #>
+param(
+    [string]$ServerExe = $env:FORCECRAFT_WINDOWS_SERVER_EXE,
+    [string]$ClientExe = $env:FORCECRAFT_WINDOWS_CLIENT_EXE,
+    [string]$InstallerPath = $env:FORCECRAFT_WINDOWS_INSTALLER_PATH
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -23,9 +49,18 @@ if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction Sile
 }
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$installerPath = Join-Path $repoRoot 'scripts\install-server-windows.ps1'
-$sourceExe = Join-Path $repoRoot 'target\release\forcecraft.exe'
-$fccExe = Join-Path $repoRoot 'target\release\fcc.exe'
+if ([string]::IsNullOrWhiteSpace($InstallerPath)) {
+    $InstallerPath = Join-Path $repoRoot 'scripts\install-server-windows.ps1'
+}
+if ([string]::IsNullOrWhiteSpace($ServerExe)) {
+    $ServerExe = Join-Path $repoRoot 'target\release\forcecraft.exe'
+}
+if ([string]::IsNullOrWhiteSpace($ClientExe)) {
+    $ClientExe = Join-Path $repoRoot 'target\release\fcc.exe'
+}
+$installerPath = [System.IO.Path]::GetFullPath($InstallerPath)
+$sourceExe = [System.IO.Path]::GetFullPath($ServerExe)
+$fccExe = [System.IO.Path]::GetFullPath($ClientExe)
 
 $serviceName = 'ForceCraft'
 $port = 1666
@@ -180,6 +215,11 @@ if (-not (Test-Path -LiteralPath $fccExe -PathType Leaf)) {
     Write-Host 'RESULT: FAIL'
     exit 1
 }
+if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+    Write-Host "[FAIL] missing installer script: $installerPath"
+    Write-Host 'RESULT: FAIL'
+    exit 1
+}
 Write-Pass 'release server and client binaries exist'
 
 $preexisting = @()
@@ -201,7 +241,7 @@ Write-Pass "host is fresh: no install/data/config dirs, service, firewall rule o
 $failure = $null
 try {
     # 1. Parser check.
-    Write-Step 'parser check on scripts/install-server-windows.ps1'
+    Write-Step "parser check on $installerPath"
     $tokens = $null
     $parseErrors = $null
     [System.Management.Automation.Language.Parser]::ParseFile(

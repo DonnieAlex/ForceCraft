@@ -12,9 +12,15 @@ This guide takes a clean server host to a ForceCraft server that is:
 
 | Target | Status |
 |---|---|
-| Linux x86_64 | **Supported.** The only platform with a published artifact and a supported installer. |
-| Windows x86_64 | **CI-verified server and CLI from source.** The release build of `forcecraft.exe` and `fcc.exe` and the native service install/start/stop/protocol/uninstall path are verified in GitHub Actions on `windows-latest` (run 52569376538, 2026-12-29). No Windows release archive, packaged installer, signing, desktop GUI or desktop association is published or supported yet. |
+| Linux x86_64 | **Supported.** The primary deployment target; `forcecraft-linux-x86_64.tar.gz` is the only release archive with the desktop GUI and platform-integration helper. |
+| Windows x86_64 | **Server and CLI release archive.** The flat `forcecraft-windows-x86_64.zip` is published beside the Linux tarball with `forcecraft.exe`, `fcc.exe`, `install-server-windows.ps1`, `install-server-windows.cmd`, `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md`, the SBOM and notice set. The archive is built, content-checked and live-smoke tested from its unpacked files in GitHub Actions on `windows-latest`; its checksum is published without a detached signature. There is no Windows GUI, desktop association or single-instance listener. |
 | macOS | **Not supported.** There is no build, package, installer or service integration. See [decision 0007](../docs/decisions/0007-macos-support.md). |
+
+The Windows release archive is flat: every file sits at the archive root beside
+`INSTALLATION_INSTRUCTIONS.md`; the service checklist is named
+`WINDOWS-SERVICE-SMOKE.md`. In this guide, repository paths such as
+`docs/...`, `scripts/...` and `target\release\...` describe a source checkout;
+the archive contains the matching flat files listed above.
 
 The desktop client follows the same boundary. Its launch paths, per-user Linux
 desktop registration, Open With and single-instance behaviour are documented in
@@ -23,35 +29,47 @@ remains server-only and does not write a desktop entry.
 
 ## Automated installation
 
-The repository ships the supported Linux systemd installer and a Windows
-PowerShell service installer verified from source on `windows-latest`; no
-Windows release archive is published. The Linux installer creates the service
-account, directories, environment file and autostart service. Both scripts
-support a dry-run mode that changes nothing. They expect the release binary:
-build it with `cargo build --release -p forcecraft` for the server (add
-`-p forcecraft-client` for `fcc.exe` on Windows; the Linux release tarball also
-includes the server, client and GUI; Windows releases are not published).
+The release ships the supported Linux systemd installer in
+`forcecraft-linux-x86_64.tar.gz` and the Windows PowerShell service installer
+(plus its `.cmd` wrapper) in `forcecraft-windows-x86_64.zip`. The Linux
+installer creates the service account, directories, environment file and
+autostart service. Both installers support a dry-run mode that changes
+nothing. The Linux tarball includes the server, proxy, broker, client and
+desktop GUI; the Windows archive includes the server, CLI client, installer,
+installation guide, service checklist, SBOM and notice set, with no Windows
+GUI. Build from source with `cargo build --release -p forcecraft` for the
+server, adding `-p forcecraft-client` for `fcc.exe` on Windows.
 
 ### Verify the release download
 
-Every published Linux tarball has a SHA-256 checksum file beside it. Download
-both into the same directory and check the archive before unpacking:
+Every published Linux tarball and Windows archive has a SHA-256 checksum file
+beside it. Download the archive and its checksum into the same directory and
+check the archive before unpacking:
 
 ```sh
 sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+sha256sum -c forcecraft-windows-x86_64.zip.sha256
 ```
 
-An `OK` line means the bytes match the published digest. If the release also
-publishes `forcecraft-linux-x86_64.tar.gz.sha256.asc`, verify it and compare the
-key fingerprint with the value in the release notes:
+An `OK` line means the bytes match the published digest. On Windows without
+`sha256sum`, compare the published digest with:
+
+```powershell
+Get-FileHash .\forcecraft-windows-x86_64.zip -Algorithm SHA256
+```
+
+If the release also publishes `forcecraft-linux-x86_64.tar.gz.sha256.asc`,
+verify it and compare the key fingerprint with the value in the release notes:
 
 ```sh
 gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc \
   forcecraft-linux-x86_64.tar.gz.sha256
 ```
 
-Do not unpack or install a tarball whose checksum fails. The release checklist
-in [`docs/release-clean-room.md`](../docs/release-clean-room.md) explains the
+The Windows checksum file is published without a detached signature
+(checksum-only) until signing coverage is extended to it. Do not unpack or
+install an archive whose checksum fails. The release checklist in
+[`docs/release-clean-room.md`](../docs/release-clean-room.md) explains the
 optional signing and key handling. The full procedure for obtaining the public
 key, checking a fingerprint across a key rotation and re-verifying an older
 release is in
@@ -78,14 +96,29 @@ share one host.
 `--open-firewall` adds the TCP port through firewalld or ufw when available.
 Omit it if another firewall manager owns the host.
 
-Windows (CI-verified server and CLI from a source checkout; no Windows release
-archive is published; use an elevated PowerShell):
+Windows (release archive or source checkout; use an elevated PowerShell). From
+`forcecraft-windows-x86_64.zip`, unpack the flat archive and run the installer
+from that directory; `-Source` defaults to `forcecraft.exe` beside the script:
+
+```powershell
+Expand-Archive .\forcecraft-windows-x86_64.zip -DestinationPath .\forcecraft-windows
+cd .\forcecraft-windows
+.\install-server-windows.ps1 -WhatIf
+.\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
+```
+
+From a source checkout, build the binaries and pass the server binary
+explicitly:
 
 ```powershell
 cargo build --release -p forcecraft -p forcecraft-client
-.\scripts\install-server-windows.ps1 -WhatIf
-.\scripts\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
+.\scripts\install-server-windows.ps1 -Source .\target\release\forcecraft.exe -WhatIf
+.\scripts\install-server-windows.ps1 -Source .\target\release\forcecraft.exe `
+    -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
 ```
+
+`install-server-windows.cmd` is the elevated-prompt wrapper for the same
+PowerShell installer.
 
 The Linux installer writes `/etc/systemd/system/forcecraft.service`; the
 Windows installer creates a native service named `ForceCraft`. Both default to
@@ -108,7 +141,7 @@ where you prefer to install the unit/service by hand.
 | Component | Notes |
 |---|---|
 | Linux | x86_64, supported target. CI builds and tests in a Rocky Linux 9 container; the released tarball targets Rocky 9 / glibc 2.34 or newer. |
-| Windows | x86_64. The server+CLI release build and native service install/start/stop/protocol/uninstall path are CI-verified from source on `windows-latest` (run 52569376538). No release archive, packaged installer, signing, GUI or desktop association is published yet. |
+| Windows | x86_64. The flat `forcecraft-windows-x86_64.zip` release archive ships the server, CLI client, `install-server-windows.ps1`, `install-server-windows.cmd`, installation guide, service checklist, SBOM and notice set. Its packaged service install/start/stop/protocol/uninstall path is live-smoke tested from the unpacked archive on `windows-latest`; the checksum is checksum-only. No Windows GUI, desktop association or single-instance listener is published. |
 | macOS | Not supported: no build, package, installer or service integration ([decision 0007](../docs/decisions/0007-macos-support.md)). |
 | Rust toolchain | Only when building from source (`cargo`, `rustc`). |
 | Official `p4` client | Needed on the admin workstation for every administrative command. |
@@ -349,24 +382,42 @@ or, in proxy-terminates-TLS mode, without `, TLS`.
 
 ---
 
-### 5a. Windows native service (server and CLI CI-verified from source)
+### 5a. Windows native service (release archive and source checkout)
 
 The Windows server (`forcecraft.exe`), CLI client (`fcc.exe`) and native
-service install/start/stop/protocol/uninstall path are verified on
-`windows-latest` in GitHub Actions (run 52569376538, 2026-12-29). No Windows
-release archive, packaged installer, signing, desktop GUI or desktop
-association is published; Linux x86_64 remains the only published artifact.
-From a source checkout with both release binaries built
-(`cargo build --release -p forcecraft -p forcecraft-client`), open an elevated
-PowerShell and run the installer from the repository:
+service install/start/stop/protocol/uninstall path are published in the flat
+`forcecraft-windows-x86_64.zip` and live-smoke tested from its unpacked files
+on `windows-latest` in GitHub Actions. The archive checksum is published
+without a detached signature; there is no Windows GUI, desktop association or
+single-instance listener, and the Linux tarball remains the only archive with
+the desktop client. Unpack the archive and run the installer from the flat
+directory in an elevated PowerShell (`-Source` defaults to `forcecraft.exe`
+beside the script):
 
 ```powershell
-.\scripts\install-server-windows.ps1 -WhatIf                 # inspect actions only
-.\scripts\install-server-windows.ps1 -Bind 0.0.0.0 `
+Expand-Archive .\forcecraft-windows-x86_64.zip -DestinationPath .\forcecraft-windows
+cd .\forcecraft-windows
+.\install-server-windows.ps1 -WhatIf                 # inspect actions only
+.\install-server-windows.ps1 -Bind 0.0.0.0 `
     -SuperUser admin -OpenFirewall
-# repeatable default LocalSystem loopback smoke:
-pwsh -NoLogo -NoProfile -File .\scripts\tests\test-windows-service-smoke.ps1
 ```
+
+From a source checkout with both release binaries built
+(`cargo build --release -p forcecraft -p forcecraft-client`), use the
+repository paths instead:
+
+```powershell
+.\scripts\install-server-windows.ps1 -Source .\target\release\forcecraft.exe -WhatIf
+.\scripts\install-server-windows.ps1 -Source .\target\release\forcecraft.exe `
+    -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
+pwsh -NoLogo -NoProfile -File .\scripts\tests\test-windows-service-smoke.ps1 `
+    -ServerExe .\target\release\forcecraft.exe `
+    -ClientExe .\target\release\fcc.exe `
+    -InstallerPath .\scripts\install-server-windows.ps1
+```
+
+`install-server-windows.cmd` in the archive is the elevated-prompt wrapper for
+the same PowerShell installer.
 
 Defaults:
 
@@ -394,10 +445,13 @@ Operate it with `Get-Service ForceCraft`, `Restart-Service ForceCraft`, and
 `Stop-Service ForceCraft`. Remove it with:
 
 ```powershell
-.\scripts\install-server-windows.ps1 -Uninstall
+.\install-server-windows.ps1 -Uninstall
 # also delete state and config:
-.\scripts\install-server-windows.ps1 -Uninstall -Purge
+.\install-server-windows.ps1 -Uninstall -Purge
 ```
+
+From a source checkout, use `.\scripts\install-server-windows.ps1` for the same
+commands.
 
 A native Windows service has no console attached to it. For startup
 diagnostics, run `forcecraft.exe` with the same environment from an elevated
@@ -407,10 +461,12 @@ service logs.
 The install/start/stop/uninstall checklist, including exact commands, expected
 output, the live CI validation record and the remaining unverified operator
 paths (custom service account, TLS, non-loopback firewall reachability, an
-occupied startup port and reboot persistence), is in
-[`docs/windows-service-smoke.md`](../docs/windows-service-smoke.md). The default
-LocalSystem loopback service path is live-verified by GitHub Actions run
-52569376538; no Windows release artifact is claimed.
+occupied startup port and reboot persistence), is in the archive as
+`WINDOWS-SERVICE-SMOKE.md` (source repository:
+[`docs/windows-service-smoke.md`](../docs/windows-service-smoke.md)). The
+default LocalSystem loopback service path is live-verified from source and
+from the unpacked release archive in GitHub Actions; the Windows archive is
+checksum-only and contains no GUI or desktop association.
 
 ## 6. First super user
 

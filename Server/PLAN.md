@@ -7,9 +7,11 @@
 > [`README.md`](../README.md), [`PARITY.md`](../PARITY.md),
 > [`Server/PARITY.md`](PARITY.md), [`Client/PARITY.md`](../Client/PARITY.md) and
 > [`docs/gui-parity/README.md`](../docs/gui-parity/README.md). Release 0.2.0 is
-> the first public release; Linux x86_64 is the only published platform, the
-> Windows server+CLI build and native service smoke are CI-verified from source
-> with no Windows release archive or GUI support yet, and macOS is unsupported.
+> the first public release; Linux x86_64 remains the only platform with the
+> desktop GUI and platform-integration artifact, the Windows server+CLI+installer
+> archive `forcecraft-windows-x86_64.zip` is published alongside the Linux
+> tarball and live-smoked from its unpacked files in CI, Windows has no GUI or
+> desktop association, and macOS is unsupported.
 
 Reimplement the version-control server, feature-complete against the official
 `p4` client. Clean-room: black-box protocol observation, with decompilation

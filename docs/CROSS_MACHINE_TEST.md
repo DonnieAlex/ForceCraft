@@ -24,18 +24,34 @@ sudo scripts/install-server-linux.sh \
 servers share a host (for example a container series). `--config-dir` likewise
 defaults to `/etc/forcecraft`.
 
-On Windows the server (`forcecraft.exe`) and CLI client (`fcc.exe`) release
-build and the native service install/start/stop/protocol/uninstall path are
-CI-verified from a source checkout on `windows-latest`; no Windows release
-archive, packaged installer, signing or GUI is published or supported. Run the
-following in an elevated PowerShell. The full service checklist, including
-expected results, the live CI validation record and remaining unverified
-operator paths, is [`windows-service-smoke.md`](windows-service-smoke.md).
+On Windows the server (`forcecraft.exe`), CLI client (`fcc.exe`) and native
+service installer are published in the flat
+`forcecraft-windows-x86_64.zip` release archive; the packaged archive's
+install/start/stop/protocol/uninstall path is live-smoke tested from its
+unpacked files on `windows-latest`. The checksum is published without a
+detached signature, and there is no Windows GUI or desktop association. Run the
+following in an elevated PowerShell after unpacking the archive (the installer
+defaults `-Source` to `forcecraft.exe` beside the script):
+
+```powershell
+Expand-Archive .\forcecraft-windows-x86_64.zip -DestinationPath .\forcecraft-windows
+cd .\forcecraft-windows
+.\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
+```
+
+From a source checkout, build and point the script at the built binaries
+instead:
 
 ```powershell
 cargo build --release -p forcecraft -p forcecraft-client
-.\scripts\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
+.\scripts\install-server-windows.ps1 -Source .\target\release\forcecraft.exe `
+    -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
 ```
+
+The full service checklist, including expected results, the live CI validation
+record and remaining unverified operator paths, is in the archive as
+`WINDOWS-SERVICE-SMOKE.md` and in the repository as
+[`docs/windows-service-smoke.md`](windows-service-smoke.md).
 
 Verify the service and make a note of the server address:
 
@@ -56,12 +72,15 @@ The default depot named `depot` is created by the server on first use.
 
 ## 2. First client machine
 
-The single `forcecraft-linux-x86_64.tar.gz` release contains the server,
+The Linux release archive `forcecraft-linux-x86_64.tar.gz` contains the server,
 proxy, broker, fcc and `forcecraft-gui`, plus the installer and installation
-guide. Unpack it on each machine and use the binaries for that host. To build
-the desktop client from source instead (the desktop GUI is supported only on
-Linux; a Windows GUI source build is not supported, while the Windows server
-and CLI client build is CI-verified):
+guide. The Windows release archive `forcecraft-windows-x86_64.zip` contains the
+server (`forcecraft.exe`), CLI client (`fcc.exe`) and service installer for a
+Windows server host; it has no GUI. Unpack the archive for the host and use
+its flat binaries. To build the desktop client from source instead (the
+desktop GUI is supported only on Linux; a Windows GUI source build is not
+supported, while the Windows server and CLI client archive is published and
+validated in CI):
 
 ```sh
 cargo build --release -p forcecraft-gui

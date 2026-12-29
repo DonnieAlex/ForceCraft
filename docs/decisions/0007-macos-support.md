@@ -4,10 +4,13 @@ Status: accepted, 2026-12-08. Issue: #481. Supersedes no earlier record.
 Unchanged by the 2026-12-13 scope change: macOS stays unsupported.
 
 > Status update 2026-12-29: the macOS decision below is unchanged. The Windows
-> server+CLI release build and native service install smoke are now CI-verified
-> from source (GitHub Actions run 52569376538) with no Windows release archive,
-> packaging, signing, GUI or desktop association yet. References below to
-> Windows as build groundwork record the 2026-12-08 context of this decision.
+> server+CLI release build and native service install smoke were verified from
+> source in GitHub Actions run 52569376538, and the release now also publishes
+> the flat Windows server+CLI+installer archive
+> `forcecraft-windows-x86_64.zip` (checksum-only, no GUI or desktop
+> association), validated from its unpacked files in CI. References below to
+> Windows as build groundwork and to the Linux tarball as the only published
+> archive record the 2026-12-08 context of this decision.
 
 ## 1. Question
 
@@ -20,8 +23,10 @@ the website drafts from suggesting a capability that is not shipped.
 ## 2. What exists today
 
 - No macOS artifact, archive, package, application bundle, installer, service
-  definition, document type or release download. The only published archive is
-  `forcecraft-linux-x86_64.tar.gz`.
+  definition, document type or release download. At the time of this decision
+  the only published archive was `forcecraft-linux-x86_64.tar.gz`; the Windows
+  server+CLI archive added later is recorded in the status update above and is
+  not a macOS artifact.
 - No macOS build host, signing identity, notarization step, packaging job or CI
   runner. No maintainer has recorded a macOS build or a macOS acceptance run.
 - A small number of conditional source branches exist for keyring selection,

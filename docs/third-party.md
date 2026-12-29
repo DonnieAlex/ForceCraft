@@ -45,8 +45,9 @@ scripts/generate-sbom.sh --output forcecraft-sbom.cdx.json
 scripts/generate-sbom.sh --check
 ```
 
-The release publishes `forcecraft-sbom.cdx.json` beside the tarball and also
-places it inside the tarball. Regenerate it whenever `Cargo.lock` changes.
+The release publishes `forcecraft-sbom.cdx.json` beside the Linux tarball and
+also places it inside both the Linux tarball and the Windows release archive.
+Regenerate it whenever `Cargo.lock` changes.
 
 `scripts/generate-third-party-notices.py` turns the same locked graph into a
 deterministic combined `THIRD-PARTY-LICENSES.txt`. For each resolved registry
@@ -160,10 +161,12 @@ The optional client keyring store adds `linux-keyutils` 0.2.6
 workspace graph already contains elsewhere. The `keyring` crate also names
 per-target backends through `security-framework` and `windows-sys`; both are
 permissive and are only pulled in on the targets that select them. They are
-dependency metadata, not a platform support claim: Linux x86_64 is the
-supported deployment target and the only published artifact; the Windows
-server+CLI build and native service smoke are CI-verified from source with no
-Windows release archive or GUI support; macOS is unsupported (see
+dependency metadata, not a platform support claim: Linux x86_64 remains the
+supported deployment target and the only platform with the desktop GUI
+artifact; the Windows server+CLI+installer archive
+`forcecraft-windows-x86_64.zip` is published alongside the Linux tarball and
+validated from its unpacked files in CI, with no Windows GUI or desktop
+association; macOS is unsupported (see
 [decision 0007](decisions/0007-macos-support.md)).
 
 Remaining transitive crates are MIT, Apache-2.0, dual MIT/Apache-2.0, BSD-2/3,
@@ -212,16 +215,18 @@ Before publishing a binary or source snapshot:
    ```
 
 4. Include `NOTICE`, `LICENSE`, this page, `THIRD-PARTY-LICENSES.txt` and
-   `forcecraft-sbom.cdx.json` in the release material. In the tarball this page
-   is copied as `THIRD-PARTY.md`. Publish the matching source at the same
-   version: ForceCraft is AGPL-3.0-only, and `docs/licensing.md` records the
-   distribution and network-service obligations.
+   `forcecraft-sbom.cdx.json` in the release material. In the Linux tarball and
+   the Windows release archive this page is copied as `THIRD-PARTY.md`. Publish
+   the matching source at the same version: ForceCraft is AGPL-3.0-only, and
+   `docs/licensing.md` records the distribution and network-service
+   obligations.
 5. Add the MPL-2.0 and font notices to `THIRD-PARTY-NOTICES.md` when the GUI
    binary ships, with links to the corresponding crate sources, and include
-   that file in the tarball. `THIRD-PARTY-NOTICES.md` is the reviewable project
-   text; it does not copy the upstream licence bodies.
+   that file in both release archives. `THIRD-PARTY-NOTICES.md` is the
+   reviewable project text; it does not copy the upstream licence bodies.
 6. Run `scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz` and
-   confirm it reports every required entry and notice as present, including
+   `scripts/check-release-windows-zip.ps1 forcecraft-windows-x86_64.zip` and
+   confirm they report every required entry and notice as present, including
    the generated `THIRD-PARTY-LICENSES.txt` markers.
 7. Re-run the audit, the SBOM generator and the notices generator after any
    `Cargo.lock` or manifest change.

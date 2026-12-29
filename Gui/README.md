@@ -17,10 +17,12 @@ usual Wayland/X11 client libraries.
 
 ## Platform support and OS integration
 
-Linux x86_64 is the supported target for the desktop GUI. The Windows server
-and CLI client are built and service-smoke tested from source in CI, but the
-desktop GUI is not built, packaged or supported on Windows and no Windows
-release artifact exists. macOS is not supported. See
+Linux x86_64 is the supported target for the desktop GUI, and
+`forcecraft-linux-x86_64.tar.gz` is the only release archive that includes it.
+The Windows release archive (`forcecraft-windows-x86_64.zip`) ships the server,
+CLI client and service installer only; the desktop GUI is not built, packaged
+or supported on Windows, and no Windows GUI artifact or desktop association
+exists. macOS is not supported. See
 [decision 0007](../docs/decisions/0007-macos-support.md) for the scope and the
 prerequisites for any future macOS support.
 

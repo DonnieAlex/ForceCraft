@@ -7,7 +7,9 @@
 Clean-room version-control tooling for the p4 wire protocol, in Rust.
 
 **Release 0.2.0 is the first public release.** It ships the Linux x86_64
-server, `fcc` command-line client and `forcecraft-gui` desktop client.
+server, `fcc` command-line client and `forcecraft-gui` desktop client, plus a
+Windows x86_64 archive (`forcecraft-windows-x86_64.zip`) with the server, CLI
+client and service installer.
 
 | Directory | Contents |
 |---|---|
@@ -34,13 +36,16 @@ cargo build --release -p forcecraft-gui
 
 ## Platform support
 
-Linux x86_64 is the supported deployment target and the only platform with a
-published release artifact. On Windows x86_64, the server (`forcecraft.exe`),
-CLI client (`fcc.exe`) and native service install/start/stop/protocol/uninstall
-path are CI-verified from a source checkout on `windows-latest`; no Windows
-release archive, packaged installer, signing, desktop GUI or desktop
-association is published or claimed yet. macOS is not supported. The scope is
-recorded in [decision 0007](docs/decisions/0007-macos-support.md). See
+Linux x86_64 is the supported deployment target and the only platform with the
+full desktop GUI and platform-integration artifact. The release also publishes
+`forcecraft-windows-x86_64.zip` for Windows x86_64: the server
+(`forcecraft.exe`), CLI client (`fcc.exe`), native service installer and
+checklists, SBOM and notice set. The Windows archive is built, content-checked
+and live-smoke tested from its unpacked files on `windows-latest` in CI; its
+checksum is published without a detached signature. The Windows desktop GUI,
+desktop associations and single-instance listener remain unsupported and are
+not in the archive. macOS is not supported. The scope is recorded in
+[decision 0007](docs/decisions/0007-macos-support.md). See
 [OS integration and platform support](docs/os-integration.md) for the desktop
 client's Open With, file-association and single-instance behaviour.
 
@@ -73,9 +78,9 @@ Documentation:
 - [Server broker](Server/SERVER_BROKER.md) — `forcecraft-broker` policies, filters, redirection.
 - [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — the supported
   Linux systemd installer, production setup, first super user, users,
-  protections, reverse proxy; the Windows source-checkout service script is
-  CI-verified for the server and CLI, with no Windows release archive, GUI or
-  desktop association yet.
+  protections, reverse proxy, and the published Windows server+CLI archive
+  (`forcecraft-windows-x86_64.zip`) with its service installer and checklist;
+  no Windows GUI or desktop association ships.
 - [Fresh-server stream operator runbook](docs/streams-runbook.md) — create a
   stream depot, mainline and child, associate a workspace, set permissions,
   back up and upgrade a stream server, and recover from validation failures.
