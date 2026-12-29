@@ -1,0 +1,24 @@
+#688 server test results
+
+Commands (four-thread cap):
+  cargo test -p forcecraft --lib
+  cargo test -p forcecraft --bin forcecraft
+  cargo test -p forcecraft --test replication_forward --test server_cli -- --test-threads=4
+
+Results:
+- library: 246 passed, 0 failed
+- server binary: 523 passed, 0 failed, 1 ignored
+- replication_forward integration: 19 passed, 0 failed
+- server_cli integration: 5 passed, 0 failed
+
+New integration coverage in Server/tests/replication_forward.rs:
+- replication_fencing_raises_epoch_refuses_writes_and_survives_restart:
+  epoch 1, fenced status, read availability, refused property and lock
+  decisions, repeated fence refusal, persistence across restart;
+- replication_failover_promotion_transfers_opens_and_refuses_second_promotion:
+  catch-up refused before fence, forwarded lock refused by fenced master,
+  verified final snapshot with one open and one lock, standby restart with
+  persisted catch-up, promotion to epoch 2, second promotion refused, unlock and
+  relock under epoch 2, promoted pull refusal, two-client lock contention
+  refused with owner and epoch, old-master notice and registry roles/epoch,
+  promoted restart, old-master restart.

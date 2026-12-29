@@ -1,0 +1,14 @@
+#688 documentation updates
+
+- docs/server-replication.md: top status; journal follower boundary; topology
+  identity/roles/epoch; new operator-driven failover section covering fencing,
+  signed fence-state and final catch-up, promotion and epoch 2, open/lock
+  transfer and refusal list, lock contention, old-master notice, restart
+  durability, client/broker reconnect guidance, repeatable drill and remaining
+  reverse resync.
+- docs/plans/README.md: replication/topology inventory row and #688 batch item.
+- docs/decisions/0013-replication-failover-scope.md: status line records that
+  fencing, verified final catch-up, promotion and open/lock transfer are
+  implemented in #688; reverse resync remains #689.
+- Client/src/main.rs: failover and administration help prose.
+- docs/gui-parity/evidence/EV-010/README.md: records 1681-1690.

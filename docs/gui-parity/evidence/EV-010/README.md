@@ -5,10 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): 1680 numbered records before this batch, contiguous
-1-1680, and every record stays named below. Records 1701-1703 add the multi-target
-Rename/Move and Change Filetype batch; 1681-1700 stay reserved for other lanes,
-so the contiguous check reports that gap until those records land. The ranges 1357-1560 are listed by their owning
+Index status (2026-12-29): 1690 numbered records are present, contiguous
+1-1690, and every record stays named below. Records 1681-1690 cover replication
+failover (#688) and 1701-1703 add the multi-target Rename/Move and Change
+Filetype batch (#673 M3); 1691-1700 stay reserved for another lane, so the
+contiguous check reports that gap until those records land. The ranges 1357-1560 are listed by their owning
 batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
 chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
@@ -18,8 +19,9 @@ proxy budget, 1614-1616 the idle release, 1617-1620 the blob sweep,
 multi-target tools, 1640-1643 the executable-bit parity fix, 1644-1647 the
 resident-state measurement, 1648-1653 the measurement confidence pass,
 1654-1660 the batch 19 fixes, 1661-1670 replication topology and status
-(#687), 1671-1680 character-set conversion (#676), and 1701-1703 the multi-target
-Rename/Move and Change Filetype batch (#673 M3).
+(#687), 1671-1680 character-set conversion (#676), 1681-1690 replication
+failover (#688), and 1701-1703 the multi-target Rename/Move and Change Filetype
+batch (#673 M3).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4744,3 +4746,25 @@ rows are refused by name, and single-file behaviour is unchanged. Records
 | [`1701-673-m3-batch-rename-filetype.txt`](1701-673-m3-batch-rename-filetype.txt) | #673 | Batch dialog design, explicit per-file refusals and summaries, focused tests, frames and checks. |
 | [`1702-673-m3-rename-batch.png`](1702-673-m3-rename-batch.png) | #673 | "Rename/Move: 2 files" listing hello.txt (existing destination refusal) and main.rs (valid), confirmation "Rename/Move 1 file(s)". |
 | [`1703-673-m3-filetype-batch.png`](1703-673-m3-filetype-batch.png) | #673 | "Change Filetype: 2 files" listing both files with main.rs explicitly refused as not open and "Apply to 1 file(s)". |
+## Replication B: operator-driven failover, fencing and lock transfer (issue #688, 2026-12-29)
+
+Operator-driven failover adds epoch fencing of the old master, verified final
+signed catch-up on the standby, explicit promotion with a second-promotion
+refusal, open/lock transfer under the new epoch with refusal listing, signed
+old-master reconnect notice, client/broker guidance, and a repeatable two-server
+drill. Reverse resync remains #689. Records 1681-1690 hold the design, tests,
+promotion/lock transfer, drill transcript, client/broker behaviour, checks,
+docs, boundary and summary.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1681-688-failover-design.txt`](1681-688-failover-design.txt) | #688 | Durable fence/promotion/epoch semantics, signed fence-state and notice frames, settled docs. |
+| [`1682-688-server-tests.txt`](1682-688-server-tests.txt) | #688 | 246 library, 523 binary, 19 replication_forward and 5 server_cli tests passed; new fence and failover coverage. |
+| [`1683-688-signed-fence-catchup.txt`](1683-688-signed-fence-catchup.txt) | #688 | Signed fence-state/notice tests, catch-up verification and refusals before fence or without catch-up. |
+| [`1684-688-promotion-lock-transfer.txt`](1684-688-promotion-lock-transfer.txt) | #688 | Promotion epoch 2, reconnect guidance, open/lock transfer, lock contention and second-promotion refusal. |
+| [`1685-688-live-drill.txt`](1685-688-live-drill.txt) | #688 | 11-step two-server drill transcript: fence, restarts, catch-up, promote, contention, old-master guidance. |
+| [`1686-688-client-broker-behaviour.txt`](1686-688-client-broker-behaviour.txt) | #688 | Error-severity stale-master refusals, reconnect text, broker log notice, client help/74 tests. |
+| [`1687-688-checks.txt`](1687-688-checks.txt) | #688 | Workspace check, server/client suites, three parity harnesses, drill, prose, evidence and diff checks. |
+| [`1688-688-docs.txt`](1688-688-docs.txt) | #688 | Updates to replication docs, plans index, decision 0013 status, client help and this evidence index. |
+| [`1689-688-boundary.txt`](1689-688-boundary.txt) | #688 | Existing snapshot, journal, forwarding, replay, topology and failback behaviour unchanged; #689 remains. |
+| [`1690-688-summary.txt`](1690-688-summary.txt) | #688 | Summary of B1-B6 and remaining reverse resync. |

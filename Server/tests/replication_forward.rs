@@ -127,7 +127,7 @@ fn wait_ready(addr: &str) {
     panic!("server on {addr} did not start listening");
 }
 
-fn command_as_client(func: &str, args: &[&str], user: &str, client: &str) -> Message {
+fn command_in(func: &str, args: &[&str], user: &str, client: &str, cwd: &str) -> Message {
     let mut message = Message::new();
     for arg in args {
         message.put("", *arg);
@@ -136,9 +136,13 @@ fn command_as_client(func: &str, args: &[&str], user: &str, client: &str) -> Mes
         .put("func", func)
         .put("user", user)
         .put("client", client)
-        .put("cwd", "/ws")
+        .put("cwd", cwd)
         .put("host", "loopback-test");
     message
+}
+
+fn command_as_client(func: &str, args: &[&str], user: &str, client: &str) -> Message {
+    command_in(func, args, user, client, "/ws")
 }
 
 fn command_as(func: &str, args: &[&str], user: &str) -> Message {
@@ -1987,5 +1991,332 @@ fn replication_topology_registers_refreshes_marks_stale_and_survives_restart() {
         text.contains("name=standby-node role=standby")
             && text.contains("cursor=1 lag=0"),
         "restarted standby did not refresh its registry row: {text}"
+    );
+}
+
+/// Open a tracked file through the multi-frame open exchange. The open record
+/// is inserted before the flush; dropping the connection completes the test
+/// setup without waiting for the later `dm-OpenFile` release.
+fn open_file_as(server: &Server, user: &str, client: &str, path: &str) -> String {
+    let mut stream = server.connect();
+    let cwd = if client == "ws1" { "/ws" } else { "/ws-bob" };
+    send(
+        &mut stream,
+        &command_in("user-edit", &[path], user, client, cwd),
+    );
+    let mut frames = Vec::new();
+    loop {
+        let frame = read_frame(&mut stream);
+        let done = frame.func() == Some("flush1");
+        frames.push(frame);
+        if done {
+            break;
+        }
+    }
+    message_text(&frames)
+}
+
+fn failover_text(server: &Server, args: &[&str]) -> String {
+    message_text(&request(server, &command("user-failover", args)))
+}
+
+/// Fencing raises the epoch once, keeps reads available, refuses writes and
+/// lock decisions with an explicit stale-master reason, and survives restart.
+#[test]
+fn replication_fencing_raises_epoch_refuses_writes_and_survives_restart() {
+    let env: &[(&str, &str)] = &[
+        ("FORCECRAFT_SERVER_NAME", "old-master"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+    ];
+    let mut master = Server::start(env, "fencing-master");
+    seed_open_and_change(&master);
+    let before_files = depot_files(&master);
+    let before_opened = opened_text(&master);
+
+    let fenced = failover_text(&master, &["fence"]);
+    assert!(
+        fenced.contains("Fenced old-master at epoch 1")
+            && fenced.contains("writes and lock decisions are now refused")
+            && fenced.contains("reads remain available"),
+        "fence did not report the epoch and explicit refusal scope: {fenced:?}"
+    );
+    let status = failover_text(&master, &["status"]);
+    assert!(
+        status.contains("role=fenced epoch=1 fenced=true promoted=false")
+            && status.contains("stale master")
+            && status.contains("Reconnect clients and brokers to the promoted commit server"),
+        "fenced status did not name the role, epoch and reconnect guidance: {status:?}"
+    );
+
+    // Reads still work while writes and lock decisions refuse with the reason.
+    assert_eq!(depot_files(&master), before_files);
+    assert_eq!(opened_text(&master), before_opened);
+    let write = message_text(&request(
+        &master,
+        &command("user-property", &["-a", "-n", "fenced.write", "-v", "1"]),
+    ));
+    assert!(
+        write.contains("Server is fenced at epoch 1")
+            && write.contains("writes and lock decisions are refused")
+            && write.contains("stale master")
+            && write.contains("Reconnect clients and brokers"),
+        "fenced write was not refused with explicit guidance: {write:?}"
+    );
+    assert!(!property_text(&master, "fenced.write").contains("fenced.write"));
+    let lock = message_text(&request(&master, &command("user-lock", &["a.txt"])));
+    assert!(
+        lock.contains("Server is fenced at epoch 1") && lock.contains("lock decisions are refused"),
+        "fenced lock decision was not refused with the reason: {lock:?}"
+    );
+
+    // Fencing again does not silently advance the epoch.
+    let second = failover_text(&master, &["fence"]);
+    assert!(
+        second.contains("already fenced at epoch 1") && second.contains("no epoch change"),
+        "a repeated fence changed the epoch: {second:?}"
+    );
+
+    master.restart(env);
+    let status = failover_text(&master, &["status"]);
+    assert!(
+        status.contains("role=fenced epoch=1 fenced=true")
+            && status.contains("Reconnect clients and brokers"),
+        "fencing did not survive restart: {status:?}"
+    );
+    assert_eq!(depot_files(&master), before_files);
+    let write = message_text(&request(
+        &master,
+        &command("user-property", &["-a", "-n", "fenced.after", "-v", "1"]),
+    ));
+    assert!(
+        write.contains("Server is fenced at epoch 1")
+            && write.contains("writes and lock decisions are refused"),
+        "restarted fenced master accepted a write: {write:?}"
+    );
+    assert!(!property_text(&master, "fenced.after").contains("fenced.after"));
+}
+
+/// Two-server failover: catch-up requires a fenced source, promotion advances
+/// the epoch, transfers opens and locks, refuses a second promotion without an
+/// epoch change, notifies the old master, and survives restarts at each step.
+#[test]
+fn replication_failover_promotion_transfers_opens_and_refuses_second_promotion() {
+    let master_env: &[(&str, &str)] = &[
+        ("FORCECRAFT_SERVER_NAME", "old-master"),
+        ("FORCECRAFT_JOURNAL_ID", "failover-journal"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+    ];
+    let mut master = Server::start(master_env, "failover-master");
+    seed_open_and_change(&master);
+    seed_submitted_file(&master, "//depot/lock.txt", "contention body");
+    let locked = message_text(&request(&master, &command("user-lock", &["a.txt"])));
+    assert!(locked.contains("locking"), "seed lock failed: {locked:?}");
+    assert!(
+        opened_text(&master).contains("*locked*"),
+        "seed open was not locked: {:?}",
+        opened_text(&master)
+    );
+    let master_addr = master.addr.clone();
+
+    let standby_env: Vec<(&str, &str)> = vec![
+        ("FORCECRAFT_SERVER_NAME", "new-master"),
+        ("FORCECRAFT_REPLICA", "1"),
+        ("FORCECRAFT_MASTER", master_addr.as_str()),
+        ("FORCECRAFT_COMMIT_SERVER", master_addr.as_str()),
+    ];
+    let mut standby = Server::start(&standby_env, "failover-standby");
+
+    // Catch-up and promotion are both refused before the old master is fenced.
+    let early = failover_text(&standby, &["catchup"]);
+    assert!(
+        early.contains("not fenced") && early.contains("fence the old master"),
+        "catch-up ran before the freeze: {early:?}"
+    );
+    let early_promote = failover_text(&standby, &["promote"]);
+    assert!(
+        early_promote.contains("no verified final catch-up"),
+        "promotion ran without catch-up: {early_promote:?}"
+    );
+
+    let fenced = failover_text(&master, &["fence"]);
+    assert!(fenced.contains("Fenced old-master at epoch 1"), "{fenced:?}");
+
+    // A write or lock forwarded through the replica is refused by the fenced
+    // old master with the stale-master text and leaves the replica snapshot
+    // unchanged.
+    let forwarded_lock = message_text(&request(&standby, &command("user-lock", &["a.txt"])));
+    assert!(
+        forwarded_lock.contains("Server is fenced at epoch 1")
+            && forwarded_lock.contains("writes and lock decisions are refused")
+            && forwarded_lock.contains("Reconnect clients and brokers"),
+        "forwarded lock did not report the fenced master: {forwarded_lock:?}"
+    );
+    assert!(
+        !opened_text(&standby).contains("a.txt"),
+        "a refused forwarded lock changed the standby snapshot"
+    );
+
+    let catchup = failover_text(&standby, &["catchup"]);
+    assert!(
+        catchup.contains("Final catch-up verified from old-master at fenced epoch 1")
+            && catchup.contains("1 open(s) and 1 lock(s) are ready for transfer"),
+        "final catch-up did not verify the signed snapshot and locks: {catchup:?}"
+    );
+    let status = failover_text(&standby, &["status"]);
+    assert!(
+        status.contains("role=standby epoch=0")
+            && status.contains("Catch-up: source=old-master")
+            && status.contains("fence_epoch=1"),
+        "catch-up was not recorded durably: {status:?}"
+    );
+
+    // Restart the standby after catch-up: it stays a standby and keeps the
+    // verified catch-up record, then promotes.
+    standby.restart(&standby_env);
+    let status = failover_text(&standby, &["status"]);
+    assert!(
+        status.contains("role=standby epoch=0")
+            && status.contains("Catch-up: source=old-master"),
+        "standby did not remain a standby with its catch-up after restart: {status:?}"
+    );
+    let promoted = failover_text(&standby, &["promote"]);
+    assert!(
+        promoted.contains("Promoted new-master to commit server at new epoch 2")
+            && promoted.contains("Reconnect: clients and brokers must reconnect to")
+            && promoted.contains("old master old-master is fenced at epoch 1")
+            && promoted.contains("Transferred 1 open(s) and 1 lock(s) under epoch 2")
+            && promoted.contains("Old master at "),
+        "promotion did not report epoch, reconnect guidance, transfer and notice: {promoted:?}"
+    );
+
+    // A second promotion without an epoch change is refused.
+    let second = failover_text(&standby, &["promote"]);
+    assert!(
+        second.contains("already promoted at epoch 2")
+            && second.contains("second promotion without an epoch change is refused"),
+        "a second promotion without an epoch change was not refused: {second:?}"
+    );
+
+    // The transferred open and lock are now under the new epoch: unlock and
+    // lock decisions succeed instead of reporting a stale open epoch.
+    let unlocked = message_text(&request(&standby, &command("user-unlock", &["a.txt"])));
+    assert!(unlocked.contains("unlocking"), "transferred unlock failed: {unlocked:?}");
+    let relocked = message_text(&request(&standby, &command("user-lock", &["a.txt"])));
+    assert!(relocked.contains("locking"), "transferred re-lock failed: {relocked:?}");
+    let write = message_text(&request(
+        &standby,
+        &command("user-property", &["-a", "-n", "promoted.write", "-v", "7"]),
+    ));
+    assert!(
+        write.contains("Property promoted.write added."),
+        "promoted commit refused a write: {write:?}"
+    );
+    let pull = message_text(&request(&standby, &command("user-pull", &[])));
+    assert!(
+        pull.contains("does not pull from the old master"),
+        "promoted commit was allowed to pull the old snapshot: {pull:?}"
+    );
+
+    // Lock contention on the promoted commit: two opens, one lock wins and the
+    // other is refused with the owner and epoch.
+    let alice_edit = open_file_as(&standby, "alice", "ws1", "lock.txt");
+    assert!(alice_edit.contains("opened for edit"), "{alice_edit:?}");
+    let bob_edit = open_file_as(&standby, "bob", "bob-ws", "lock.txt");
+    assert!(bob_edit.contains("opened for edit"), "{bob_edit:?}");
+    let after_opens = opened_text(&standby);
+    assert!(
+        after_opens.contains("lock.txt"),
+        "open was not recorded before lock: {after_opens:?}"
+    );
+    let alice_lock = message_text(&request(
+        &standby,
+        &command("user-lock", &["lock.txt"]),
+    ));
+    assert!(alice_lock.contains("locking"), "{alice_lock:?} opened={after_opens:?}");
+    let bob_lock = message_text(&request(
+        &standby,
+        &command_in("user-lock", &["lock.txt"], "bob", "bob-ws", "/ws-bob"),
+    ));
+    assert!(
+        bob_lock.contains("exclusive lock refused")
+            && bob_lock.contains("already held by alice@ws1")
+            && bob_lock.contains("epoch 2"),
+        "second exclusive lock was not refused with owner and epoch: {bob_lock:?}"
+    );
+
+    // The old master was told to reconnect clients and brokers and shows the
+    // new roles and epoch in the registry; it still refuses the same lock.
+    let master_status = failover_text(&master, &["status"]);
+    assert!(
+        master_status.contains("role=fenced epoch=1")
+            && master_status.contains("Reconnect clients and brokers to the promoted commit server at")
+            && master_status.contains("(epoch 2)"),
+        "old master did not receive reconnect guidance: {master_status:?}"
+    );
+    let old_lock = message_text(&request(&master, &command("user-lock", &["lock.txt"])));
+    assert!(
+        old_lock.contains("Server is fenced at epoch 1")
+            && old_lock.contains("writes and lock decisions are refused"),
+        "fenced old master granted a lock: {old_lock:?}"
+    );
+    let master_topology = topology_text(&master);
+    assert!(
+        master_topology.contains("name=old-master role=fenced")
+            && master_topology.contains("epoch=1")
+            && master_topology.contains("name=new-master role=commit")
+            && master_topology.contains("epoch=2"),
+        "old master registry did not show new roles and epoch: {master_topology}"
+    );
+    let new_topology = topology_text(&standby);
+    assert!(
+        new_topology.contains("name=new-master role=commit")
+            && new_topology.contains("epoch=2")
+            && new_topology.contains("name=old-master role=fenced")
+            && new_topology.contains("epoch=1"),
+        "promoted registry did not show new roles and epoch: {new_topology}"
+    );
+
+    // Restart the promoted commit: it stays commit at epoch 2, keeps the
+    // transferred opens/locks and keeps refusing pull from the old master.
+    standby.restart(&standby_env);
+    let status = failover_text(&standby, &["status"]);
+    assert!(
+        status.contains("role=commit epoch=2 fenced=false promoted=true")
+            && status.contains("Transfer: epoch=2 source=old-master source_epoch=1 opens=1 locks=1 refused=0"),
+        "promotion did not survive restart: {status:?}"
+    );
+    let write = message_text(&request(
+        &standby,
+        &command("user-property", &["-a", "-n", "promoted.afterrestart", "-v", "8"]),
+    ));
+    assert!(
+        write.contains("Property promoted.afterrestart added."),
+        "restarted promoted commit refused a write: {write:?}"
+    );
+    let relocked = message_text(&request(&standby, &command("user-unlock", &["a.txt"])));
+    assert!(relocked.contains("unlocking"), "transferred open was lost on restart: {relocked:?}");
+    let pull = message_text(&request(&standby, &command("user-pull", &[])));
+    assert!(
+        pull.contains("does not pull from the old master"),
+        "restarted promoted commit pulled the old snapshot: {pull:?}"
+    );
+
+    // Restart the fenced old master: it stays fenced with the same guidance.
+    master.restart(master_env);
+    let status = failover_text(&master, &["status"]);
+    assert!(
+        status.contains("role=fenced epoch=1")
+            && status.contains("Reconnect clients and brokers to the promoted commit server at")
+            && status.contains("(epoch 2)"),
+        "fenced old master lost its guidance on restart: {status:?}"
+    );
+    let old_write = message_text(&request(
+        &master,
+        &command("user-property", &["-a", "-n", "old.afterrestart", "-v", "1"]),
+    ));
+    assert!(
+        old_write.contains("Server is fenced at epoch 1")
+            && !property_text(&master, "old.afterrestart").contains("old.afterrestart"),
+        "restarted fenced old master accepted a write: {old_write:?}"
     );
 }

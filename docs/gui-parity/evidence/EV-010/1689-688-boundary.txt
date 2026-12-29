@@ -1,0 +1,18 @@
+#688 boundary and unchanged behaviour
+
+- Existing signed snapshot path, signed journal records, bounded forwarded
+  write/lock subset, replay counters, topology registration format, stale
+  registry rows, future pull-only refresh and post-verification rollback
+  behaviour are unchanged; their original tests still pass (19 integration
+  tests include all previous forwarding, content-write, journal and topology
+  cases; server parity 81/81).
+- Failback refusal text is unchanged.
+- Unknown failover subcommands return a usage refusal; automatic election,
+  quorum, leases, self-promotion and zero-freeze promotion remain refused or
+  out of scope under decision 0013.
+- Reverse resync is deferred to #689: a returning old master stays fenced and
+  readable, refuses writes and locks, and does not auto-rejoin as standby or
+  merge divergent local commits.
+- Every promotion failure path refuses explicitly: no catch-up, unfenced
+  source, stale catch-up digest, state save failure, second promotion without a
+  newer epoch. No committed write is dropped silently.

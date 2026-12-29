@@ -425,6 +425,21 @@ pub struct ServerIdentity {
     pub epoch: u64,
     #[serde(default)]
     pub cursor: u64,
+    /// The old master marks itself fenced after the operator raises the epoch.
+    #[serde(default)]
+    pub fenced: bool,
+    /// A standby records that an operator promoted it to the commit role.
+    #[serde(default)]
+    pub promoted: bool,
+    /// Highest epoch this server was promoted to; a second promotion without a
+    /// newer epoch is refused.
+    #[serde(default)]
+    pub promoted_epoch: u64,
+    /// New commit address/epoch learned from a signed failover notice.
+    #[serde(default)]
+    pub reconnect_to: String,
+    #[serde(default)]
+    pub reconnect_epoch: u64,
 }
 
 /// One standby registration in the commit server's topology registry.
@@ -438,8 +453,37 @@ pub struct TopologyRegistration {
     pub last_seen: u64,
 }
 
+/// Verified final catch-up from a fenced commit server. It is local metadata
+/// and is never carried in a replicated snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailoverCatchup {
+    pub source_name: String,
+    pub source_address: String,
+    pub fence_epoch: u64,
+    pub snapshot_timestamp: u64,
+    pub snapshot_digest: String,
+    pub verified_at: u64,
+}
+
+/// Record of an operator-driven promotion and the open/lock transfer under the
+/// new epoch. Refused entries are listed for re-establishment.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailoverTransfer {
+    pub epoch: u64,
+    pub source_epoch: u64,
+    pub source_name: String,
+    pub source_address: String,
+    pub snapshot_digest: String,
+    pub transferred_opens: Vec<String>,
+    pub transferred_locks: Vec<String>,
+    pub refused: Vec<String>,
+    pub promoted_at: u64,
+}
+
 const SERVER_IDENTITY_KEY: &str = "server-identity";
 const TOPOLOGY_REGISTRY_KEY: &str = "topology-registry";
+const FAILOVER_CATCHUP_KEY: &str = "failover-catchup";
+const FAILOVER_TRANSFER_KEY: &str = "failover-transfer";
 
 fn read_meta_text(conn: &Connection, key: &str) -> io::Result<Option<String>> {
     conn.query_row(
@@ -521,12 +565,46 @@ pub fn ensure_server_identity(
         },
     };
     let epoch = existing.as_ref().map(|identity| identity.epoch).unwrap_or(0);
+    // Fenced and promoted roles are durable operator decisions, not startup
+    // defaults. A restart keeps them even when the environment still names the
+    // old master or replica mode.
+    let (
+        role,
+        fenced,
+        promoted,
+        promoted_epoch,
+        reconnect_to,
+        reconnect_epoch,
+    ) = match existing.as_ref() {
+        Some(identity) if identity.fenced || identity.role == "fenced" => (
+            "fenced".to_string(),
+            true,
+            identity.promoted,
+            identity.promoted_epoch,
+            identity.reconnect_to.clone(),
+            identity.reconnect_epoch,
+        ),
+        Some(identity) if identity.promoted && identity.role == "commit" => (
+            "commit".to_string(),
+            false,
+            true,
+            identity.promoted_epoch.max(identity.epoch),
+            identity.reconnect_to.clone(),
+            identity.reconnect_epoch,
+        ),
+        _ => (role.to_string(), false, false, 0, String::new(), 0),
+    };
     let identity = ServerIdentity {
         name,
-        role: role.to_string(),
+        role,
         address: address.to_string(),
         epoch,
         cursor,
+        fenced,
+        promoted,
+        promoted_epoch,
+        reconnect_to,
+        reconnect_epoch,
     };
     let body = serde_json::to_string(&identity)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
@@ -562,6 +640,317 @@ pub fn update_server_identity_cursor(root: &str, cursor: u64) -> io::Result<()> 
     )
     .map_err(io_err)?;
     Ok(())
+}
+
+/// Raise the epoch and fence this commit server. A fenced server keeps serving
+/// reads but the request gate refuses writes and lock decisions with an
+/// explicit reason. Repeated fencing is refused rather than silently advancing
+/// the epoch again.
+pub fn fence_server_identity(root: &str) -> io::Result<ServerIdentity> {
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io_err)?;
+    let text: Option<String> = tx
+        .query_row(
+            "SELECT body FROM meta WHERE key = ?1",
+            params![SERVER_IDENTITY_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    let Some(text) = text else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "server identity is missing; start the server once before fencing it",
+        ));
+    };
+    let mut identity = parse_stored_identity(&text)?;
+    if identity.fenced || identity.role == "fenced" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "server is already fenced at epoch {}; no epoch change was made",
+                identity.epoch
+            ),
+        ));
+    }
+    if identity.role != "commit" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only a commit server can be fenced; this server has the standby role",
+        ));
+    }
+    identity.epoch = identity
+        .epoch
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "epoch is exhausted"))?;
+    identity.fenced = true;
+    identity.role = "fenced".to_string();
+    identity.reconnect_to.clear();
+    identity.reconnect_epoch = 0;
+    let body = serde_json::to_string(&identity)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![SERVER_IDENTITY_KEY, body],
+    )
+    .map_err(io_err)?;
+    tx.commit().map_err(io_err)?;
+    Ok(identity)
+}
+
+/// Apply a signed failover notice to a fenced server: record where clients and
+/// brokers must reconnect and update the promoted server's registry row. Old
+/// notices never overwrite a newer reconnect epoch.
+pub fn notify_fenced_server(
+    root: &str,
+    new_name: &str,
+    new_address: &str,
+    new_epoch: u64,
+    now: u64,
+) -> io::Result<ServerIdentity> {
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io_err)?;
+    let text: Option<String> = tx
+        .query_row(
+            "SELECT body FROM meta WHERE key = ?1",
+            params![SERVER_IDENTITY_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    let Some(text) = text else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "server identity is missing",
+        ));
+    };
+    let mut identity = parse_stored_identity(&text)?;
+    if !identity.fenced && identity.role != "fenced" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only a fenced server accepts a failover notice",
+        ));
+    }
+    if new_epoch < identity.reconnect_epoch {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "failover notice epoch {new_epoch} is older than the recorded reconnect epoch {}",
+                identity.reconnect_epoch
+            ),
+        ));
+    }
+    identity.reconnect_to = new_address.to_string();
+    identity.reconnect_epoch = new_epoch;
+    let body = serde_json::to_string(&identity)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![SERVER_IDENTITY_KEY, body],
+    )
+    .map_err(io_err)?;
+
+    if new_name != identity.name {
+        let registry_text: Option<String> = tx
+            .query_row(
+                "SELECT body FROM meta WHERE key = ?1",
+                params![TOPOLOGY_REGISTRY_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io_err)?;
+        let mut entries = match registry_text {
+            Some(text) => parse_stored_registry(&text)?,
+            None => Vec::new(),
+        };
+        let promoted = TopologyRegistration {
+            name: new_name.to_string(),
+            address: new_address.to_string(),
+            role: "commit".to_string(),
+            epoch: new_epoch,
+            cursor: 0,
+            last_seen: now,
+        };
+        if let Some(slot) = entries.iter_mut().find(|entry| entry.name == new_name) {
+            let cursor = slot.cursor;
+            *slot = TopologyRegistration { cursor, ..promoted };
+        } else {
+            entries.push(promoted);
+        }
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        let registry =
+            serde_json::to_string(&entries).map_err(|error| {
+                io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+            })?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+            params![TOPOLOGY_REGISTRY_KEY, registry],
+        )
+        .map_err(io_err)?;
+    }
+    tx.commit().map_err(io_err)?;
+    Ok(identity)
+}
+
+/// Promote a standby to the commit role at `new_epoch`, updating its identity,
+/// the topology registry entry for the fenced source and the transfer record in
+/// one metadata transaction. A second promotion without a newer epoch fails.
+pub fn promote_server_identity(
+    root: &str,
+    new_epoch: u64,
+    transfer: &FailoverTransfer,
+    source_entry: Option<&TopologyRegistration>,
+) -> io::Result<ServerIdentity> {
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io_err)?;
+    let text: Option<String> = tx
+        .query_row(
+            "SELECT body FROM meta WHERE key = ?1",
+            params![SERVER_IDENTITY_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    let Some(text) = text else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "server identity is missing; run the server before promotion",
+        ));
+    };
+    let mut identity = parse_stored_identity(&text)?;
+    if identity.fenced || identity.role == "fenced" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a fenced server cannot be promoted; promote the standby",
+        ));
+    }
+    if identity.promoted && new_epoch <= identity.promoted_epoch.max(identity.epoch) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "this server was already promoted at epoch {}; a second promotion without an epoch change is refused",
+                identity.promoted_epoch.max(identity.epoch)
+            ),
+        ));
+    }
+    if identity.role != "standby" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "this server is already a {} server at epoch {}; only a standby can be promoted",
+                identity.role, identity.epoch
+            ),
+        ));
+    }
+    identity.role = "commit".to_string();
+    identity.fenced = false;
+    identity.promoted = true;
+    identity.promoted_epoch = new_epoch;
+    identity.epoch = new_epoch;
+    identity.reconnect_to.clear();
+    identity.reconnect_epoch = 0;
+    let body = serde_json::to_string(&identity)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![SERVER_IDENTITY_KEY, body],
+    )
+    .map_err(io_err)?;
+
+    let transfer_body = serde_json::to_string(transfer)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![FAILOVER_TRANSFER_KEY, transfer_body],
+    )
+    .map_err(io_err)?;
+
+    if let Some(source) = source_entry {
+        if source.name != identity.name {
+            let registry_text: Option<String> = tx
+                .query_row(
+                    "SELECT body FROM meta WHERE key = ?1",
+                    params![TOPOLOGY_REGISTRY_KEY],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(io_err)?;
+            let mut entries = match registry_text {
+                Some(text) => parse_stored_registry(&text)?,
+                None => Vec::new(),
+            };
+            if let Some(slot) = entries.iter_mut().find(|entry| entry.name == source.name) {
+                *slot = source.clone();
+            } else {
+                entries.push(source.clone());
+            }
+            entries.sort_by(|left, right| left.name.cmp(&right.name));
+            let registry =
+                serde_json::to_string(&entries).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+                })?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+                params![TOPOLOGY_REGISTRY_KEY, registry],
+            )
+            .map_err(io_err)?;
+        }
+    }
+    tx.commit().map_err(io_err)?;
+    Ok(identity)
+}
+
+/// Persist the verified final catch-up record.
+pub fn record_failover_catchup(root: &str, catchup: &FailoverCatchup) -> io::Result<()> {
+    let conn = open(root)?;
+    let body = serde_json::to_string(catchup)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![FAILOVER_CATCHUP_KEY, body],
+    )
+    .map_err(io_err)?;
+    Ok(())
+}
+
+/// Load the verified final catch-up record, if one exists.
+pub fn load_failover_catchup(root: &str) -> io::Result<Option<FailoverCatchup>> {
+    if !exists(root) {
+        return Ok(None);
+    }
+    let conn = open(root)?;
+    let Some(text) = read_meta_text(&conn, FAILOVER_CATCHUP_KEY)? else {
+        return Ok(None);
+    };
+    serde_json::from_str(&text).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored failover catch-up record is malformed",
+        )
+    })
+}
+
+/// Load the promotion/open-transfer record, if one exists.
+pub fn load_failover_transfer(root: &str) -> io::Result<Option<FailoverTransfer>> {
+    if !exists(root) {
+        return Ok(None);
+    }
+    let conn = open(root)?;
+    let Some(text) = read_meta_text(&conn, FAILOVER_TRANSFER_KEY)? else {
+        return Ok(None);
+    };
+    serde_json::from_str(&text).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored failover transfer record is malformed",
+        )
+    })
 }
 
 /// Read the registered standby entries, sorted by name.
@@ -1833,6 +2222,7 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
                     locked: false,
                     client: String::new(),
                     file_type: String::new(),
+                    epoch: 0,
                 }
             } else {
                 serde_json::from_str(&body).map_err(io_err)?
@@ -3085,6 +3475,7 @@ mod tests {
             locked: true,
             client: "ws".to_string(),
             file_type: "text".to_string(),
+            epoch: 0,
         }
     }
 
@@ -4871,6 +5262,101 @@ mod tests {
         // state still yields the untouched default when none was saved.
         assert!(load(&root_s).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fence_promotion_catchup_and_notice_are_durable_metadata() {
+        let old_root = scratch("failover-old");
+        std::fs::create_dir_all(&old_root).unwrap();
+        let old_s = old_root.to_string_lossy().into_owned();
+        ensure_server_identity(&old_s, "commit", "127.0.0.1:1666", Some("old-node"), 0)
+            .unwrap();
+        let fenced = fence_server_identity(&old_s).unwrap();
+        assert!(fenced.fenced);
+        assert_eq!(fenced.role, "fenced");
+        assert_eq!(fenced.epoch, 1);
+        let error = fence_server_identity(&old_s).unwrap_err().to_string();
+        assert!(error.contains("already fenced at epoch 1"), "{error}");
+        // A restart with the old role argument stays fenced with its epoch.
+        let restarted =
+            ensure_server_identity(&old_s, "commit", "127.0.0.1:1777", None, 0).unwrap();
+        assert!(restarted.fenced);
+        assert_eq!(restarted.role, "fenced");
+        assert_eq!(restarted.epoch, 1);
+
+        let new_root = scratch("failover-new");
+        std::fs::create_dir_all(&new_root).unwrap();
+        let new_s = new_root.to_string_lossy().into_owned();
+        ensure_server_identity(&new_s, "standby", "127.0.0.1:1667", Some("new-node"), 0)
+            .unwrap();
+        let catchup = FailoverCatchup {
+            source_name: "old-node".to_string(),
+            source_address: "127.0.0.1:1666".to_string(),
+            fence_epoch: 1,
+            snapshot_timestamp: 123,
+            snapshot_digest: "a".repeat(64),
+            verified_at: 124,
+        };
+        record_failover_catchup(&new_s, &catchup).unwrap();
+        assert_eq!(load_failover_catchup(&new_s).unwrap(), Some(catchup.clone()));
+        let transfer = FailoverTransfer {
+            epoch: 2,
+            source_epoch: 1,
+            source_name: "old-node".to_string(),
+            source_address: "127.0.0.1:1666".to_string(),
+            snapshot_digest: catchup.snapshot_digest.clone(),
+            transferred_opens: vec!["/ws/a.txt -> //depot/a.txt (add)".to_string()],
+            transferred_locks: vec!["//depot/a.txt (/ws/a.txt)".to_string()],
+            refused: Vec::new(),
+            promoted_at: 125,
+        };
+        let source = TopologyRegistration {
+            name: "old-node".to_string(),
+            address: "127.0.0.1:1666".to_string(),
+            role: "fenced".to_string(),
+            epoch: 1,
+            cursor: 0,
+            last_seen: 125,
+        };
+        let promoted =
+            promote_server_identity(&new_s, 2, &transfer, Some(&source)).unwrap();
+        assert_eq!(promoted.role, "commit");
+        assert_eq!(promoted.epoch, 2);
+        assert!(promoted.promoted);
+        assert_eq!(promoted.promoted_epoch, 2);
+        assert_eq!(load_failover_transfer(&new_s).unwrap(), Some(transfer.clone()));
+        let error = promote_server_identity(&new_s, 2, &transfer, Some(&source))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("second promotion without an epoch change is refused"),
+            "{error}"
+        );
+        // Restart with the original standby environment keeps the promotion.
+        let restarted =
+            ensure_server_identity(&new_s, "standby", "127.0.0.1:1778", None, 0).unwrap();
+        assert_eq!(restarted.role, "commit");
+        assert_eq!(restarted.epoch, 2);
+        assert!(restarted.promoted);
+        let registry = load_topology_registry(&new_s).unwrap();
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry[0].name, "old-node");
+        assert_eq!(registry[0].role, "fenced");
+        assert_eq!(registry[0].epoch, 1);
+
+        // A signed-notice apply records the reconnect target and updates the
+        // old master's registry row to the new commit role and epoch.
+        let notified = notify_fenced_server(&old_s, "new-node", "127.0.0.1:1667", 2, 130).unwrap();
+        assert_eq!(notified.reconnect_to, "127.0.0.1:1667");
+        assert_eq!(notified.reconnect_epoch, 2);
+        let old_registry = load_topology_registry(&old_s).unwrap();
+        assert_eq!(old_registry.len(), 1);
+        assert_eq!(old_registry[0].name, "new-node");
+        assert_eq!(old_registry[0].role, "commit");
+        assert_eq!(old_registry[0].epoch, 2);
+        assert_eq!(old_registry[0].address, "127.0.0.1:1667");
+        let _ = std::fs::remove_dir_all(&old_root);
+        let _ = std::fs::remove_dir_all(&new_root);
     }
 
     #[test]

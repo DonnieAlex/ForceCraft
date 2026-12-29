@@ -1,0 +1,33 @@
+#688 B1/B2/B3/B4 failover design and settled details
+
+Decision 0013 remains operator-driven: no election, quorum, lease or
+self-promotion. The local identity record now carries the durable fence flag,
+promotion flag, promoted epoch and reconnect target alongside name, role, epoch,
+address and journal cursor. Fence and promotion roles survive restart even when
+the startup environment still names replica mode or the old master.
+
+Epoch sequence:
+- commit server starts at epoch 0, role commit;
+- `fcc failover fence` raises it to epoch 1, role fenced, keeps reads available
+  and refuses writes and lock decisions with an explicit stale-master reason;
+- the standby runs `fcc failover catchup`, which verifies a signed
+  `fc-fencestate` statement (fenced=1, epoch 1) and then one final signed
+  snapshot through the existing HMAC/replay/blob path, recording source,
+  fenced epoch, snapshot timestamp, digest and verification time;
+- `fcc failover promote` requires that record and a matching durable replica
+  stamp, computes the new epoch as fence_epoch + 1 (2), moves opens and locks
+  under epoch 2 (or removes and lists invalid/duplicate entries), saves state
+  durably, switches the identity/registry/transfer record atomically, and
+  refuses a second promotion without a newer epoch.
+
+New signed replication helpers:
+- `fc-fencestate` request signs the literal payload; response MAC covers
+  name, role, address, epoch, fenced flag and timestamp with newline fields;
+- `fc-failover-notice` MAC covers new commit name, address, epoch and
+  timestamp; a fenced old master records the reconnect target and updates the
+  registry row for the promoted commit server;
+- existing snapshot, journal, forwarding, replay and topology registration
+  formats are unchanged.
+
+Settled docs: docs/server-replication.md, docs/plans/README.md and the status
+line of docs/decisions/0013-replication-failover-scope.md.

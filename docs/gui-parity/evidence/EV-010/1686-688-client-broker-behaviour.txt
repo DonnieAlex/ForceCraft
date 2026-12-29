@@ -1,0 +1,20 @@
+#688 client behaviour, stale-master refusals and broker reconnect notice
+
+- Fenced refusals use an error-severity record (code prefix 8), so the client
+  prints the reason and exits non-zero rather than accepting a write silently.
+  Text: "Server is fenced at epoch 1 (stale master): writes and lock decisions
+  are refused; reads remain available. Reconnect clients and brokers to the
+  promoted commit server at <address> (epoch 2)."
+- The fenced server denies before user/client registration or handler dispatch;
+  property, lock and forwarded lock tests confirmed no state change.
+- A client write through a broker receives the same record; the broker now logs
+  a "failover: target returned a fenced/stale-master refusal; reconnect
+  required: ..." line while relaying the server guidance unchanged.
+- Standby role outside replica mode also refuses client writes and lock
+  decisions with an explicit standby-at-epoch reason.
+- Client help updated: fcc help failover documents fence/catchup/promote/status,
+  epoch, stale-master reason, snapshot verification, second-promotion refusal
+  and reconnect guidance for clients and brokers. Administration help lists
+  failover and keeps failback's unchanged refusal text.
+- Client binary tests: 74 passed, 0 failed, including
+  failover_help_names_operator_steps_and_reconnect_guidance.

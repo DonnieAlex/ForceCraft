@@ -29,7 +29,7 @@ marked complete.
 
 | Area | Observed surface | Current status | Work item |
 |---|---|---|---|
-| Replication and topology | Journal-copy, standby, replica journal transfer and topology registration literals across the four server artifacts | Bounded metadata/lock relay, CAS pull/push, signed journal following and metadata-only topology registration/status exist; operator-driven failover, fencing, lock transfer and reverse resync remain accepted scope | #687 (674A topology registration and replica status) is implemented in the batch 20 tree, `[PENDING]` until gated; #688 (operator-driven failover, fencing, lock transfer) and #689 (reverse resync) remain; automatic election is out of scope under decision 0013 |
+| Replication and topology | Journal-copy, standby, replica journal transfer and topology registration literals across the four server artifacts | Bounded metadata/lock relay, CAS pull/push, signed journal following, metadata-only topology registration/status and operator-driven failover with fencing, verified final catch-up, promotion and open/lock transfer exist; reverse resync remains accepted scope | #687 (674A topology registration and replica status) is implemented in the batch 20 tree, `[PENDING]` until gated; #688 (operator-driven failover, fencing, lock transfer) is implemented in the batch 20 tree, `[PENDING]` until gated; #689 (reverse resync) remains; automatic election is out of scope under decision 0013 |
 | Broker identity and policy | `service-user`, `checkauth`, `ticket-file`, external `trapProg` handlers and trigger-timeout strings in the broker configuration surface | Rule engine, filters and pass/reject/redirect actions exist; these identity and trigger paths are absent | Implement broker-side identity enforcement and trigger handling with negative tests |
 | Proxy content cache | `Cache-on-submit`, gzip upstream handling and cache-scan settings | Digest-addressed cache and single-flight faults exist; gzip cache-on-submit and size-based eviction are missing | Close the gzip cache-on-submit gap and add bounded cache eviction |
 | Shelf workflow | Shelf file actions, pending-shelved stream types and refusal text for checked-out stream unshelve | Shelve/unshelve/subset/stream-spec paths are live; revision-conflict preview remains unsupported | Add a bounded shelf-revision conflict preview and keep other refusals explicit |
@@ -69,6 +69,16 @@ verified defect is found.
   entries with an explicit reason, `fcc topology`, and a read-only desktop
   Topology panel over the same live registry. Metadata only: no promotion,
   fencing or lock movement, which remain #688/#689. `[PENDING]` until gated.
+- **#688 (P2, batch 20)** — replication B: operator-driven failover. `fcc
+  failover fence` raises the epoch and fences the old master with an explicit
+  stale-master refusal while keeping reads; `catchup` verifies a signed
+  fenced-source statement and one final signed snapshot; `promote` moves every
+  open and lock under the next epoch (or lists refused entries for
+  re-establishment), rejects a second promotion without an epoch change,
+  notifies the old master and prints reconnect guidance for clients and brokers;
+  `status` and the registry show roles and epoch. `scripts/replication-failover-drill.sh`
+  is the repeatable two-server drill. Reverse resync remains #689; automatic
+  election stays out of scope. `[PENDING]` until gated.
 - **#595 (P1, batch 10)** — broker/proxy trust, cache and flag parity.
 - **#596 (P1, batch 11)** — client shortcuts, shelf conflict preview and refusal coverage.
 - **#597 (P2, batch 12)** — CLI defaults, help, error text and startup banners.
