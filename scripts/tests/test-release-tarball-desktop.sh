@@ -67,6 +67,7 @@ cp "$REPO_ROOT/scripts/install-server-linux.sh" "$DIST/"
 cp "$REPO_ROOT/Server/INSTALLATION_INSTRUCTIONS.md" "$DIST/"
 printf '{}\n' >"$DIST/forcecraft-sbom.cdx.json"
 cp "$REPO_ROOT/scripts/install-gui-desktop-linux.sh" "$DIST/"
+cp "$REPO_ROOT/scripts/install-client-linux.sh" "$DIST/"
 cp "$REPO_ROOT/NOTICE" "$REPO_ROOT/LICENSE" "$REPO_ROOT/ASSETS.md" \
     "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$DIST/"
 cp "$REPO_ROOT/docs/third-party.md" "$DIST/THIRD-PARTY.md"
@@ -83,6 +84,7 @@ MEMBERS=(
     forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui
     install-server-linux.sh INSTALLATION_INSTRUCTIONS.md
     forcecraft-sbom.cdx.json install-gui-desktop-linux.sh
+    install-client-linux.sh
     NOTICE LICENSE ASSETS.md THIRD-PARTY.md THIRD-PARTY-NOTICES.md
     THIRD-PARTY-LICENSES.txt
 )
@@ -93,7 +95,7 @@ tar -czf "$TARBALL" -C "$DIST" "${MEMBERS[@]}"
 expect_contains "tarball gate passes with the script" "$SANDBOX/check.txt" \
     "check-release-tarball: ok"
 expect_contains "tarball gate counts the new entry" "$SANDBOX/check.txt" \
-    "15 entries"
+    "16 entries"
 
 tar -xOzf "$TARBALL" install-gui-desktop-linux.sh >"$SANDBOX/packaged-script.sh"
 for type in "${EXPECTED_TYPES[@]}"; do

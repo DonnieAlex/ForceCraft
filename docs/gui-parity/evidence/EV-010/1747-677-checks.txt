@@ -1,0 +1,26 @@
+EV-010 1747 — Focused test results for the #677 close-out (2026-12-29)
+
+Rust suites (targeted, 4 test threads):
+- `cargo test -p forcecraft --bin forcecraft`: 576 passed, 0 failed, 1 ignored.
+  Includes 12 hosted_index tests, 16 hosted_review tests, 17 hosted_ops tests
+  and 4 hosted_service_wiring_tests; shared crate-level test env lock keeps
+  default-off assertions deterministic under parallel execution.
+- `cargo test -p forcecraft --lib`: 256 passed, 0 failed.
+- `cargo test -p forcecraft-client`: 231 passed, 0 failed (includes the new
+  hosted-ops alias and #728 contract tests).
+- `cargo test -p forcecraft-gui`: 570 passed, 0 failed, 1 ignored
+  (`search_boundary_tests`: 12 passed, 0 failed).
+
+Installer, packaging and helper suites:
+- `scripts/tests/test-gui-screenshot.sh`: 51 passed, 0 failed.
+- `scripts/tests/test-install-client-linux.sh`: 121 passed, 0 failed.
+- `scripts/tests/test-install-server-linux.sh`: 44 passed, 0 failed.
+- `scripts/tests/test-install-gui-desktop.sh`: 78 passed, 0 failed (#730 lane).
+- `scripts/tests/test-release-tarball-desktop.sh`: 39 passed, 0 failed
+  (Linux tarball now requires 16 entries including `install-client-linux.sh`).
+- `scripts/tests/test-release-windows-zip.ps1`: 62 passed, 0 failed (#729 lane).
+- `scripts/tests/test-user-installer-windows.ps1`: 56 passed, 0 failed
+  (#729 lane, Windows CI on unpacked archive).
+
+Live loopback disabled and opt-in checks are recorded in 1745 and 1746; the
+final full workspace gate and document checks are recorded in 1748.

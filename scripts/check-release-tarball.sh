@@ -81,6 +81,7 @@ required=(
     forcecraft-gui
     install-server-linux.sh
     install-gui-desktop-linux.sh
+    install-client-linux.sh
     INSTALLATION_INSTRUCTIONS.md
     forcecraft-sbom.cdx.json
 )
@@ -150,6 +151,9 @@ for type in "${desktop_types[@]}"; do
 done
 check_content install-gui-desktop-linux.sh 'unsupported MIME type'
 check_content install-gui-desktop-linux.sh '--uninstall'
+check_content install-client-linux.sh '--no-gui'
+check_content install-client-linux.sh '--no-cli'
+check_content install-client-linux.sh '--uninstall'
 check_content NOTICE 'ForceCraft'
 check_content LICENSE 'licen[cs]e'
 check_content ASSETS.md 'Asset provenance'

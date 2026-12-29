@@ -1,0 +1,56 @@
+EV-010 1744 — Hosted search and review implementation design (#677, 2026-12-29)
+
+Scope
+-----
+Maintainer prioritised the final private-repository epic #677. All work stayed
+under that epic (PRs #725-#728 plus this integration). Local-only search stays
+the default until M7; hosted desktop controls stay disabled unless explicitly
+opted in, and no external endpoint or default host exists.
+
+Parallel modules merged before integration
+-------------------------------------------
+- #725 Server/src/hosted_review.rs: opt-in review store
+  (FORCECRAFT_REVIEW_SERVICE=1), bounded JSON persistence, owner/reviewer
+  roles, comments, approval states, submit gate hook, audit events.
+- #726 Server/src/hosted_index.rs: opt-in bounded index store
+  (FORCECRAFT_SEARCH_INDEX=1), atomic snapshot search-index/index.dat,
+  incremental revision ingestion, binary exclusion, authorization-first
+  query/ranking/paging, rebuild recovery.
+- #727 Server/src/hosted_ops.rs + docs/hosted-search-operations.md: bounded
+  status, numbered backups with SHA-256 manifest, verification, retention,
+  version-1 upgrade check and local-fallback failure text.
+- #728 Client/src/main.rs + Gui/src/main.rs: seven custom command aliases for
+  search/review, bounded hosted search and review GUI states/parsers gated by
+  explicit acceptance hooks, disabled-by-default reasons, local fallback and
+  negative-path tests. Existing grep/review/reviews local commands unchanged.
+
+Server wiring (this integration)
+--------------------------------
+- Declares the three std-only modules in Server/src/main.rs.
+- Classifies user-search, user-searchstatus and user-reviewlist read-only;
+  user-searchrebuild, user-reviewcreate/comment/state and user-hostedops
+  mutating-classified.
+- Adds user-hostedops client alias, docs and admin topic.
+- Emits tab-separated search-hit/search-summary/search-status/search-rebuild/
+  search-error, review-record/review-comment/review-error and
+  hosted-ops/hosted-ops-error replies. Informational codes start with 3;
+  error codes start with 8 so the client sets its error flag only on refusal.
+- Enforces depot read authorization before index counting/limiting; checks
+  review roles and security level; refuses submit when a gated review covering
+  the change is not approved; ingests committed revisions into the index;
+  writes review events to the existing JSON audit surface (wire review-event
+  lines only when a client explicitly requests them).
+- Adds six wiring unit tests: argument parsing, disabled fallback/read-only
+  classification, submit gate pending/approved, commit ingestion and ops bounds.
+
+README face-value audit and M7 boundary
+---------------------------------------
+README.md was rewritten conservatively: explicitly testing/evaluation only,
+not for production or important data; every capability described as partial,
+narrow or experimental; parity numbers and percentage claims removed in favour
+of a pointer to small scripted matrices; Windows described as a checksum-only
+test archive with no GUI; hosted search/review described as opt-in local
+experiments. Decision 0003 records the prioritisation while keeping the
+local-only default and section 7 conditions in force. M7 is a limited local
+compatibility/privacy check under the testing-only caveat, not a production
+security certification.

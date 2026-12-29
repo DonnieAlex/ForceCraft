@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): 1743 numbered records, contiguous 1-1743, and every
+Index status (2026-12-29): 1758 numbered records, contiguous 1-1758, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -22,7 +22,10 @@ batch (#673 M3), 1704-1705 aggregate File Properties (#673 M4), and
 1721-1733 the internal drag and drop live follow-up (#672),
 1734-1738 the Windows server+CLI build and service smoke slice (#235), and
 1739-1743 the Windows x86_64 release archive packaging, CI validation and
-publication slice (#723).
+publication slice (#723), 1744-1749 the opt-in hosted search/review close-out
+and conservative README audit (#677), 1750-1754 Windows release archive binary
+parity and user installer (#723/#729), and 1755-1758 the Linux end-user
+installer and full uninstall cleanup (#730).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4927,3 +4930,30 @@ final checks.
 | [`1741-windows-archive-local-checks.txt`](1741-windows-archive-local-checks.txt) | #723 | Local PowerShell parse, 34 archive-gate cases, synthetic packaging/checksum check, SBOM/licence generation, YAML, prose, evidence-index, diff and link checks. |
 | [`1742-windows-archive-summary.txt`](1742-windows-archive-summary.txt) | #723 | Verified items and residual gaps: build.yaml release publication left for master validation, Windows checksum checksum-only, no Windows GUI/desktop association, operator paths untested. |
 | [`1743-windows-archive-final-checks.txt`](1743-windows-archive-final-checks.txt) | #723 | Final parser, 34-case archive test, bash/YAML/prose/evidence-index 1..1743 contiguous, link and diff checks; tested-head run 52583833359 green. |
+
+## Hosted search/review close-out, Windows parity and end-user installers (issues #677, #723, #729, #730, 2026-12-29)
+
+Opt-in local-server search and review state, a bounded client/GUI contract, a
+conservative README face-value audit, 1:1 Windows binary parity, and Linux and
+Windows end-user GUI+CLI installers with full uninstall cleanup. Local-only
+search stays the default; hosted controls stay disabled unless explicitly
+opted in; every release tag remains a testing-only build not for production or
+important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1744-677-hosted-design.txt`](1744-677-hosted-design.txt) | #677 | Module contracts, server wiring, wire codes, README conservative audit and M7 boundary. |
+| [`1745-677-live-disabled.txt`](1745-677-live-disabled.txt) | #677 | Live loopback default-off refusals with local fallback and no hosted state files. |
+| [`1746-677-live-enabled.txt`](1746-677-live-enabled.txt) | #677 | Live loopback opt-in search, rebuild, ops backup/verify/upgrade, gated review and commit ingestion with audit events. |
+| [`1747-677-checks.txt`](1747-677-checks.txt) | #677 | Focused server, client, GUI, installer, archive and helper test results. |
+| [`1748-677-final-checks.txt`](1748-677-final-checks.txt) | #677 | Full workspace gate, parity matrices, daemons/topology, prose and evidence index checks. |
+| [`1749-677-summary.txt`](1749-677-summary.txt) | #677 | Close-out summary of M1-M7, README caveat and residual boundaries. |
+| [`1750-windows-parity-design.txt`](1750-windows-parity-design.txt) | #723 | Five-binary Windows parity layout, packager, gate and workflow changes. |
+| [`1751-windows-parity-live.txt`](1751-windows-parity-live.txt) | #723 | Green Windows CI package build, 17-entry listing, checksum and packed smoke. |
+| [`1752-windows-parity-local-checks.txt`](1752-windows-parity-local-checks.txt) | #723 | Local parser, zip gate tests, prose and link checks. |
+| [`1753-windows-parity-summary.txt`](1753-windows-parity-summary.txt) | #723 | Windows parity delivery and residual runtime boundaries. |
+| [`1754-windows-user-installer.txt`](1754-windows-user-installer.txt) | #729 | Windows user installer Path/Start Menu/icon/uninstall design and live checks. |
+| [`1755-linux-user-installer-design.txt`](1755-linux-user-installer-design.txt) | #730 | Linux end-user installer and full server uninstall design. |
+| [`1756-linux-user-installer-tests.txt`](1756-linux-user-installer-tests.txt) | #730 | Local client/server/desktop/tarball test suite results. |
+| [`1757-linux-user-installer-checks.txt`](1757-linux-user-installer-checks.txt) | #730 | Syntax, prose, diff and link checks. |
+| [`1758-linux-user-installer-summary.txt`](1758-linux-user-installer-summary.txt) | #730 | Linux installer delivery, options and residual notes. |

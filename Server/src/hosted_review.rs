@@ -1165,10 +1165,8 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// Environment variables are process-wide; serialize tests that read or
-    /// change the opt-in flag.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
+    /// Environment variables are process-wide; share the crate-level lock with
+    /// the index module and wiring tests so default-off assertions stay stable.
     struct EnvGuard {
         previous: Option<String>,
     }
@@ -1225,7 +1223,7 @@ mod tests {
 
     #[test]
     fn disabled_by_default_and_for_other_values() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for value in [None, Some(""), Some("0"), Some("true"), Some("1 "), Some("2")] {
             let _env = EnvGuard::set(value);
             assert!(!enabled_from_env(), "value {value:?} must not enable");
@@ -1243,7 +1241,7 @@ mod tests {
 
     #[test]
     fn opt_in_env_enables_store() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = EnvGuard::set(Some("1"));
         assert!(enabled_from_env());
         let dir = scratch("opt_in");
@@ -1256,7 +1254,7 @@ mod tests {
 
     #[test]
     fn create_list_get_and_by_change() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, _) = open_store("create_list_get", true);
         let r1 = store
             .create(10, "alice", vec!["bob".into(), "carol".into()], false)
@@ -1278,7 +1276,7 @@ mod tests {
 
     #[test]
     fn create_validation_rejects_bad_roles_and_sizes() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, _) = open_store("create_validation", true);
         assert!(store.create(1, "", vec!["bob".into()], false).is_err());
         assert!(store.create(1, "  ", vec!["bob".into()], false).is_err());
@@ -1292,7 +1290,7 @@ mod tests {
 
     #[test]
     fn comment_bounds_and_authorization() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, _) = open_store("comment_bounds", true);
         let review = store
             .create(5, "alice", vec!["bob".into()], false)
@@ -1331,7 +1329,7 @@ mod tests {
 
     #[test]
     fn approval_state_and_submit_gate_refusal() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, _) = open_store("approval_gate", true);
         let review = store.create(20, "alice", vec!["bob".into()], true).unwrap();
         let reason = store.submit_gate_reason(20, "alice").unwrap();
@@ -1359,7 +1357,7 @@ mod tests {
 
     #[test]
     fn rejected_state_blocks_and_can_be_reopened() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, _) = open_store("rejected_state", true);
         let review = store.create(30, "alice", vec!["bob".into()], true).unwrap();
         let rejected = store
@@ -1383,7 +1381,7 @@ mod tests {
 
     #[test]
     fn add_change_bounds_and_duplicates() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, _) = open_store("add_change", true);
         let review = store.create(100, "alice", vec!["bob".into()], false).unwrap();
         assert!(store.add_change(review.id, 100, "bob").is_err());
@@ -1402,7 +1400,7 @@ mod tests {
 
     #[test]
     fn review_limit_is_enforced() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, _) = open_store("review_limit", true);
         for i in 0..MAX_REVIEWS {
             store
@@ -1415,7 +1413,7 @@ mod tests {
 
     #[test]
     fn persistence_round_trip_and_permissions() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, dir) = open_store("round_trip", true);
         let review = store
             .create(40, "alice", vec!["bob".into()], true)
@@ -1453,7 +1451,7 @@ mod tests {
 
     #[test]
     fn corrupt_or_unreadable_state_fails_closed() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, dir) = open_store("corrupt", true);
         store.create(1, "alice", vec!["bob".into()], false).unwrap();
         drop(store);
@@ -1487,7 +1485,7 @@ mod tests {
 
     #[test]
     fn event_draining_is_deterministic_and_ordered() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, dir) = open_store("events", true);
         assert!(store.drain_events().is_empty());
         let review = store.create(7, "alice", vec!["bob".into()], false).unwrap();
@@ -1515,7 +1513,7 @@ mod tests {
 
     #[test]
     fn disabled_store_never_reports_false_success() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, dir) = open_store("disabled_refusal", false);
         let err = store.create(1, "alice", vec!["bob".into()], true).unwrap_err();
         assert!(err.contains(REVIEW_SERVICE_ENV));
@@ -1536,7 +1534,7 @@ mod tests {
 
     #[test]
     fn persistence_failure_does_not_report_success() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, dir) = open_store("write_failure", true);
         // A directory at the temporary path prevents the atomic write on any
         // platform, independent of user permissions.
@@ -1551,7 +1549,7 @@ mod tests {
 
     #[test]
     fn multiple_gated_reviews_block_until_all_approved() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_env, mut store, _) = open_store("multiple_gates", true);
         let first = store.create(50, "alice", vec!["bob".into()], true).unwrap();
         let second = store.create(50, "carol", vec!["dave".into()], true).unwrap();
@@ -1566,7 +1564,7 @@ mod tests {
 
     #[test]
     fn json_reader_round_trips_escapes_and_rejects_duplicates() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = EnvGuard::set(Some("1"));
         let dir = scratch("json_escapes");
         let mut store = ReviewStore::open(dir.to_str().unwrap()).unwrap();

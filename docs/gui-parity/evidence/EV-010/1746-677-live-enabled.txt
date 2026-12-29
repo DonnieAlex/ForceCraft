@@ -1,0 +1,79 @@
+EV-010 1746 — Live loopback opt-in hosted path (#677, 2026-12-29)
+
+Script: w677-work/live-hosted-enabled.sh (debug server and fcc built from
+this integration worktree; disposable server root; FORCECRAFT_SEARCH_INDEX=1,
+FORCECRAFT_REVIEW_SERVICE=1, FORCECRAFT_AUDIT_LOG set).
+Expected: bounded local index/review/ops state, review gate refusal then
+approval, commit ingestion and audit events. No external host contacted.
+
+=== server listening (opt-in flags set) ===
+forcecraft: listening on 127.0.0.1:55553 (root /home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server)
+=== seed admin, bob and files ===
+//depot/file.txt#1 - opened for add
+Submitting change 1.
+Locking 1 files ...
+add //depot/file.txt#1
+Change 1 submitted.
+User bob saved.
+Client bob-ws saved.
+=== fcc search-status ===
+search-status	1	1	228	0
+=== fcc search content/name/paged ===
+search-hit	//depot/file.txt	100	alpha needle beta
+search-summary	1	0	1	0
+search-hit	//depot/file.txt	500	alpha needle beta
+search-summary	1	0	1	0
+search-hit	//depot/file.txt	100	alpha needle beta
+search-summary	1	0	1	0
+=== fcc search-rebuild (admin) ===
+search-rebuild	1	228
+=== fcc hosted-ops status/backup/verify/upgrade ===
+hosted-ops	status	1	1	298	1	0	0	0	0	version 1 ok
+hosted-ops	backup	1	462	search-index/index.dat
+hosted-ops	verify	1	1
+hosted-ops	upgrade	version 1 ok
+=== numbered pending change and gated review ===
+change=2
+//depot/file.txt#1 - opened for edit
+//depot/file.txt#1 - reopened; change 2
+review-record	1	2	pending	admin	bob	1
+=== fcc submit while review pending (must refuse) ===
+Submit refused: submission by 'admin' of change 2 is blocked by gated review 1 in state pending
+=== bob comments and approves ===
+review-comment	1	1	bob	looks good
+review-record	1	2	approved	admin	bob	1
+=== fcc review-list as bob ===
+review-record	1	2	approved	admin	bob	1
+=== fcc submit after approval ===
+Submitting change 2.
+Locking 1 files ...
+edit //depot/file.txt#2
+Change 2 submitted.
+=== fcc search after commit ingestion ===
+search-hit	//depot/file.txt	100	gamma needle delta
+search-summary	1	0	1	0
+=== review audit events ===
+{"action":"create","actor":"admin","change":2,"detail":"created review","result":"state-changed","review_id":1,"time":1798577171,"type":"review-event"}
+{"action":"comment","actor":"bob","change":2,"detail":"added comment 1","result":"state-changed","review_id":1,"time":1798577171,"type":"review-event"}
+{"action":"state","actor":"bob","change":2,"detail":"state=approved","result":"state-changed","review_id":1,"time":1798577171,"type":"review-event"}
+=== state files ===
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/archive
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/archive/depot
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/archive/depot/file.txt
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/blobs
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/blobs/40
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/blobs/40/99
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/blobs/d1
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/blobs/d1/de
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/hosted-backups
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/hosted-backups/1
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/hosted-backups/1/manifest.json
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/hosted-backups/1/search-index
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/metadata.db
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/metadata.db-shm
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/metadata.db-wal
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/reviews.json
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/search-index
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/search-index/index.dat
+/home/alessio/OpenCodeProjects/p4d/w677-work/live-enabled/server/tmp

@@ -868,7 +868,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
     static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
     struct TestEnv {
@@ -879,7 +878,7 @@ mod tests {
 
     impl TestEnv {
         fn new(enable: bool) -> Self {
-            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let keys = [
                 "FORCECRAFT_SEARCH_INDEX",
                 "FORCECRAFT_SEARCH_INDEX_MAX_DOCS",

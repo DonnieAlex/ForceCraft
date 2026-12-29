@@ -210,11 +210,12 @@ completion.
 | 20 | 2026-12-29 | 3 (#699, #687, #676) | #700–#705 | #706 |
 | 21 | 2026-12-29 | 4 (#673 M3–M6, #675, #688, #689) | #707–#716 | #717 |
 | 22 | 2026-12-29 | 1 (#672) | #718, #720 | #719, #721 |
+| 23 | 2026-12-29 | 1 (#677, final private-repo epic) | #725–#730 | pending |
 
 The commit column records the refresh branch head; the PR column links its
 merge. Batch 1 deliveries are #450–#459 plus the build prerequisite #448;
 batch 2 deliveries are #460–#467, batch 3 #468–#475, batch 4 #476–#482, and the
-compatibility batch #506–#518, backlog batches #554–#562, #574–#579, #588–#589, #594–#598, the stress batch #622–#633 and the selection batch #639–#641. #235 is closed after PR #722; #723 tracks the Windows release archive and packaging workflow.
+compatibility batch #506–#518, backlog batches #554–#562, #574–#579, #588–#589, #594–#598, the stress batch #622–#633 and the selection batch #639–#641. #235, #723 and the private-repository epic #677 are closed; #677 delivered opt-in local hosted search/review, conservative README audit, Windows archive parity and Linux/Windows end-user installers.
 
 Issue and PR templates: `.github/ISSUE_TEMPLATE/agent-task.yml`,
 `.github/pull_request_template.md`.

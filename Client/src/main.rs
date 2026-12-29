@@ -3735,6 +3735,7 @@ const COMMAND_FUNCS: &[(&str, &str)] = &[
     ("review-comment", "user-reviewcomment"),
     ("review-state", "user-reviewstate"),
     ("review-list", "user-reviewlist"),
+    ("hosted-ops", "user-hostedops"),
     ("lock", "user-lock"),
     ("unlock", "user-unlock"),
     ("move", "user-move"),
@@ -4374,6 +4375,12 @@ const COMMAND_DOCS: &[CommandDoc] = &[
         detail: "Lists hosted review records visible to the current user.",
     },
     CommandDoc {
+        topic: "hosted-ops",
+        summary: "inspect or maintain opt-in hosted state",
+        usage: "hosted-ops status|backup|verify <id>|prune [MAX] [BYTES]|upgrade",
+        detail: "Administrator-only local state status, backup, verification, bounded retention and version check for the opt-in hosted index and review state.",
+    },
+    CommandDoc {
         topic: "list",
         summary: "build an in-memory file list",
         usage: "list [-l LABEL] [-C] [-M] FILE ...",
@@ -5006,7 +5013,7 @@ const ADMIN_TOPICS: &[&str] = &[
     "logappend", "logrotate", "diskspace", "dbverify", "dbschema", "lockstat",
     "storage", "upgrades", "ping", "heartbeat", "topology", "bgtask",
     "cachepurge", "renameclient", "renameuser", "jobspec", "license",
-    "search-rebuild",
+    "search-rebuild", "hosted-ops",
     "obliterate", "extension", "ldap", "ldaps", "ldapsync", "failover",
     "failback", "broker",
 ];
@@ -6131,6 +6138,7 @@ mod tests {
             ("review-comment", "user-reviewcomment"),
             ("review-state", "user-reviewstate"),
             ("review-list", "user-reviewlist"),
+            ("hosted-ops", "user-hostedops"),
         ] {
             assert_eq!(command_func(alias), Some(wire), "alias {alias}");
             let help = help_text(Some(alias));

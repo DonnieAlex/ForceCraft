@@ -1,0 +1,47 @@
+EV-010 1748 — Final workspace gate and document checks (#677, 2026-12-29)
+
+Environment
+-----------
+Integration worktree fc-wt-677w (branch issue/677-wiring, base master bcb06f0),
+cargo targets under w677-work/target, 4 build/test threads, script env overrides
+SERVER_BIN/FCC/PROXY_BIN/BROKER_BIN pointing at the debug binaries built from
+this tree. Cargo tests and script binary overrides were run in separate steps.
+
+Workspace Rust suites (unique counts)
+-------------------------------------
+- `cargo test --workspace --exclude forcecraft-gui`: 1091 passed, 0 failed.
+  Server lib 256, server bin 576 (including 12 hosted_index, 16 hosted_review,
+  17 hosted_ops and 4 hosted_service_wiring_tests), server integration 23 + 5,
+  client lib 145, client bin 76, client golden 10.
+- `cargo test -p forcecraft-gui`: 570 passed, 0 failed, 1 ignored.
+- Workspace total: 1661 passed (server 860 = 832 unit + 28 integration,
+  client 231, GUI 570), 0 failed.
+
+Installer, package and helper suites
+------------------------------------
+- scripts/tests/test-gui-screenshot.sh: 51 passed, 0 failed.
+- scripts/tests/test-install-client-linux.sh: 121 passed, 0 failed.
+- scripts/tests/test-install-server-linux.sh: 44 passed, 0 failed.
+- scripts/tests/test-install-gui-desktop.sh: 78 passed, 0 failed (#730 lane).
+- scripts/tests/test-release-tarball-desktop.sh: 39 passed, 0 failed.
+- scripts/tests/test-release-windows-zip.ps1: 62 passed, 0 failed.
+- scripts/tests/test-user-installer-windows.ps1: 56 passed, 0 failed (#729 lane).
+
+Parity, smoke and document checks
+---------------------------------
+- scripts/audit-third-party.sh: ok (484 registry packages, 4 review, 0 incompatible).
+- scripts/parity.sh --fcc-only: 42 passed, 0 failed, 42 total.
+- scripts/parity-authz.sh --fcc-only: 70 passed, 0 failed, 70 total.
+- scripts/daemons.sh: PASS server, proxy, and broker pass-through.
+- scripts/topology.sh: PASS client -> broker -> proxy -> server.
+- ./scripts/check-original-prose.sh: original-prose: ok.
+- scripts/check-evidence-index.sh: 1758 numbered files, contiguous 1..1758,
+  all indexed (after writing this record).
+- git diff --check: clean; relative links on changed docs checked.
+
+Parallel-test note
+------------------
+The first full-gate attempts exposed an env-flag race between hosted_index,
+hosted_review, hosted_ops and wiring tests. All four now use one shared
+crate-level test mutex with poison recovery; repeated 4-thread runs and the
+TMPDIR-override run are green.

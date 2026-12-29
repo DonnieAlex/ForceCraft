@@ -8,8 +8,11 @@ Scope change: #677. Supersedes no earlier record.
 Hosted search and review are now accepted scope. They are tracked as epic
 #677 with milestones M1-M7: index service, query API, desktop integration,
 review workflow, notifications and audit, operations, and the compatibility
-and security gate. The epic is parked in the backlog and no work starts until
-it is prioritised.
+and security gate. The epic was parked in the backlog until the maintainer
+prioritised it on 2026-12-29. M1-M4 and M6 landed as narrow, opt-in local
+server state plus a client/GUI contract under #677; M7 was reviewed only as a
+limited local compatibility/privacy check under the testing-only caveat in
+README.md, not as a production security certification.
 
 The local surfaces stay the default until milestone M7 passes: Find File,
 `fcc grep` and the History filter remain the supported search paths, and the
@@ -148,10 +151,19 @@ No hosted service, credential or endpoint is invented by this record.
   endpoint.
 - [PENDING] Any remote review state cache or notification path.
 
-None of these may be described as available. A future slice must add the code,
-a disabled/unset test, a local fixture that does not use the public network,
-and documentation of what the endpoint receives before the feature can be
-called supported.
+None of these were available on 2026-12-06. A future slice had to add the
+code, a disabled/unset test, a local fixture that does not use the public
+network, and documentation of what the endpoint receives before the feature
+could be called supported.
+
+Status update (2026-12-29, #677): M1-M4 and M6 are now implemented as opt-in
+local-server state (`FORCECRAFT_SEARCH_INDEX=1`, `FORCECRAFT_REVIEW_SERVICE=1`)
+with a client/GUI contract gated by explicit acceptance hooks. No external
+endpoint, default host, background indexer or upload path exists; hosted
+desktop controls remain off by default and local search remains the default.
+The live checks use disposable loopback servers only. These are experimental
+building blocks under the README testing-only caveat, not a production search
+or review service.
 
 ## 7. Conditions for revisiting
 

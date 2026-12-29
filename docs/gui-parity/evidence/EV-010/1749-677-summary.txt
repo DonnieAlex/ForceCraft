@@ -1,0 +1,47 @@
+EV-010 1749 — Final private-repository epic close-out summary (#677, 2026-12-29)
+
+Milestones M1-M6 are implemented as opt-in, narrow local-server building blocks
+under #677; M7 is a limited local compatibility/privacy review, not a production
+security certification. Local-only search stays the default and hosted desktop
+controls stay disabled unless explicitly opted in.
+
+Delivered in the #677 close-out and the parallel release-installer work:
+- M1/M2 #726, #728: opt-in bounded index store with commit ingestion,
+  authorization-first query/ranking/paging, rebuild recovery, custom
+  client/GUI wire contract and disabled-by-default desktop states.
+- M4/M5 #725: opt-in bounded review store with owner/reviewer roles, comments,
+  approval states, submit-gate refusal, and review events on the existing JSON
+  audit surface.
+- M6 #727: bounded local status, numbered backups with SHA-256 manifest,
+  verification, retention, version-1 upgrade check and local-fallback messages.
+- Server wiring: module declarations, read-only/mutating classification,
+  search/review/ops handlers, informational 3... vs error 8... reply codes,
+  depot authorization, submit gate, commit ingestion and six wiring tests.
+- README face-value audit: explicitly testing/evaluation only, not production or
+  important data; every capability described as partial, narrow or experimental;
+  headline parity percentages removed from README in favour of a pointer to
+  small scripted matrices; Windows checksum-only caveat retained.
+- Windows package parity and user installer (#729): five PE x86_64 binaries,
+  three Windows installers, flat docs, SBOM and notices; release-built and
+  PE/string checked, live service and user-installer smoke from unpacked files.
+- Linux end-user installer (#730): installs fcc and forcecraft-gui by default
+  with --no-gui/--no-cli, bounded PATH block, XDG entry with embedded original
+  icon and full --uninstall cleanup; server --uninstall now cleans everything
+  by default with --keep-state opt-in.
+- Release package wiring: Linux tarball and Windows zip share the same five
+  executables, SBOM and notice set; check-release-tarball.sh and
+  check-release-windows-zip.ps1 enforce their platform layouts.
+
+Residual boundaries (all understated in README):
+- No external search/review endpoint, default host, automatic indexer, upload
+  path, or hosted desktop control enabled by default.
+- Windows proxy/broker/GUI binaries are release-built, PE-checked and
+  string-scanned but their Windows runtime is not live-smoke tested; Windows
+  desktop association and single-instance listener remain unsupported.
+- Windows archive checksum is checksum-only; optional GPG signatures cover
+  Linux and source checksum files only.
+- Operator-only paths (custom service accounts, TLS install, non-loopback
+  firewall reachability, occupied-port failure, durable service logs, reboot
+  persistence) remain checklist items.
+- This is a testing-stage private-repository close-out: no production
+  readiness, durability, security or broad parity claim is made.

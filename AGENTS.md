@@ -208,8 +208,8 @@ P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d \
   ./scripts/parity-server.sh
 ```
 
-Baseline for the 0.2.0 release: 1602 workspace tests (server 811, client 230,
-GUI 561), client parity 69/69, server parity 81/81. Update the counts when the
+Baseline for the 0.2.0 release: 1661 workspace tests (server 860, client 231,
+GUI 570), client parity 69/69, server parity 81/81. Update the counts when the
 suites or matrix grow.
 
 The orchestrator dispatches the round build on the integration branch:
