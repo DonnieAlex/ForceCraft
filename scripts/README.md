@@ -4,7 +4,10 @@
 
 - `install-server-linux.sh` installs the server, service account, directories,
   environment file, and systemd unit. Run `--help` for options and `--dry-run`
-  to preview without changing the host.
+  to preview without changing the host. `--uninstall` now removes the unit,
+  firewall rule, binary, config/env and data by default; `--keep-state` opts
+  into retaining state and the service account (`--purge` stays accepted as a
+  compatibility no-op).
 - `install-server-windows.ps1` performs the equivalent Windows installation and
   creates a native `ForceCraft` service. Run it from an elevated PowerShell;
   use `-WhatIf` to preview. `install-server-windows.cmd` is a double-click /
@@ -61,6 +64,15 @@ scripts/tests/test-install-gui-desktop.sh
 The Linux release tarball ships the script as an opt-in post-install step and
 does not run a package association hook; see
 [`docs/os-integration.md`](../docs/os-integration.md).
+
+## Linux end-user installer
+
+`scripts/install-client-linux.sh` installs `fcc` and `forcecraft-gui` for a
+normal user (no root) into `$HOME/.local/bin`, adds a bounded idempotent PATH
+block to shell profiles, writes a XDG `.desktop` entry with an original embedded
+ForceCraft SVG icon, and supports `--no-gui`, `--no-cli`, `--dry-run` and full
+`--uninstall` cleanup. See [`docs/linux-user-installer.md`](../docs/linux-user-installer.md)
+and `scripts/tests/test-install-client-linux.sh`.
 
 # Load harness
 

@@ -1192,7 +1192,6 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct TempRoot(PathBuf);
 
@@ -1252,7 +1251,7 @@ mod tests {
 
     #[test]
     fn status_with_no_files_is_zeroed_and_fail_closed() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var(SEARCH_OPT_IN_ENV);
         std::env::remove_var(REVIEW_OPT_IN_ENV);
         let root = TempRoot::new();
@@ -1276,7 +1275,7 @@ mod tests {
 
     #[test]
     fn enabled_from_env_requires_explicit_opt_in() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var(SEARCH_OPT_IN_ENV);
         std::env::remove_var(REVIEW_OPT_IN_ENV);
         assert!(!enabled_from_env());

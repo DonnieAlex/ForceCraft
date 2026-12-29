@@ -26,6 +26,15 @@ use std::sync::{
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+pub(crate) static HOSTED_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[allow(dead_code)]
+mod hosted_index;
+#[allow(dead_code)]
+mod hosted_ops;
+#[allow(dead_code)]
+mod hosted_review;
 mod lockstat;
 mod metadata;
 mod mfa;
@@ -23604,6 +23613,46 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
+            "user-search" => {
+                hosted_search_query(&mut stream, state, root, &user, &msg)?;
+                send_release(&mut stream)?;
+            }
+
+            "user-searchstatus" => {
+                hosted_search_status(&mut stream, root)?;
+                send_release(&mut stream)?;
+            }
+
+            "user-searchrebuild" => {
+                hosted_search_rebuild(&mut stream, state, root, &user)?;
+                send_release(&mut stream)?;
+            }
+
+            "user-reviewcreate"
+            | "user-reviewcomment"
+            | "user-reviewstate"
+            | "user-reviewlist" => {
+                let review_actor_ok = auth_ok || {
+                    let st = state.read_ok();
+                    configured_security(&st) == 0
+                };
+                hosted_review_command(
+                    &mut stream,
+                    root,
+                    &user,
+                    &client,
+                    peer,
+                    review_actor_ok,
+                    &msg,
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-hostedops" => {
+                hosted_ops_command(&mut stream, state, root, &user, &msg)?;
+                send_release(&mut stream)?;
+            }
+
             "user-populate" => {
                 let args: Vec<String> = msg
                     .args()
@@ -28770,6 +28819,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                if let Some(reason) = hosted_review_gate_reason(root, &user, &opened) {
+                    send_message_line(
+                        &mut stream,
+                        "805379471",
+                        "Submit refused: %reason%",
+                        &[("reason", &reason)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 if let Some(n) = requested_change {
                     let allowed = {
                         let st = state.write_ok();
@@ -29753,6 +29812,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         std::process::exit(1);
                     }
                     clear_persist_dirty();
+                    hosted_index_ingest_committed(root, state, &files);
                     let committed: Vec<String> = files.iter().map(|(d, _)| d.clone()).collect();
                     let _ = run_triggers(state, change, &user, &client, &committed, "change-commit");
                     let change_str = format!("Change {}", change);
@@ -30291,6 +30351,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "user-streams" | "user-jobs" | "user-fixes" | "user-users" | "user-groups"
         | "user-servers" | "user-repos" | "user-protects" | "user-counters"
         | "user-spec" | "user-list" | "user-review" | "user-reviews"
+        | "user-search" | "user-searchstatus" | "user-reviewlist"
         | "user-logger" | "user-unloaded" | "user-streamspec"
         | "fc-dumpstate" | "fc-fencestate" | "fc-resyncstate" | "fc-fetchblob" | "fc-journal" | "fc-register"
         | "user-journals" | "user-logtail" | "user-logstat" | "user-logschema"
@@ -30435,6 +30496,424 @@ fn send_message_line(
     }
     m.put("func", "client-Message");
     send(stream, &m)
+}
+
+// ---------------------------------------------------------------------------
+// Optional hosted search and review services (#677, decision 0003)
+//
+// Both services are off by default and never contact an external endpoint.
+// They use only the configured server root and the authenticated session;
+// failure always reports a bounded reason and leaves local search working.
+// ---------------------------------------------------------------------------
+
+const HOSTED_SEARCH_ERROR_CODE: &str = "890100001";
+const HOSTED_SEARCH_HIT_CODE: &str = "390100002";
+const HOSTED_SEARCH_SUMMARY_CODE: &str = "390100003";
+const HOSTED_REVIEW_ERROR_CODE: &str = "890200001";
+const HOSTED_REVIEW_RECORD_CODE: &str = "390200002";
+const HOSTED_REVIEW_COMMENT_CODE: &str = "390200003";
+const HOSTED_REVIEW_EVENT_CODE: &str = "390200004";
+const HOSTED_OPS_ERROR_CODE: &str = "890300001";
+const HOSTED_OPS_CODE: &str = "390300002";
+
+fn hosted_error_line(stream: &mut impl Write, code: &str, prefix: &str, reason: &str) -> std::io::Result<()> {
+    let clean: String = reason.chars().take(512).map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c }).collect();
+    send_message_line(stream, code, &format!("{prefix}\t%reason%"), &[("reason", &clean)])
+}
+
+fn hosted_search_query_args(msg: &Message) -> Result<hosted_index::SearchQuery, String> {
+    let args: Vec<String> = msg.args().iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    let mut limit = hosted_index::MAX_HITS;
+    let mut offset = 0usize;
+    let mut kind = hosted_index::SearchKind::Content;
+    let mut pattern = String::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].trim();
+        match arg {
+            "-m" => {
+                let value = args.get(index + 1).ok_or_else(|| "search -m needs a count".to_string())?;
+                limit = value.trim().parse::<usize>().map_err(|_| "invalid search limit".to_string())?;
+                index += 2;
+            }
+            "-o" => {
+                let value = args.get(index + 1).ok_or_else(|| "search -o needs an offset".to_string())?;
+                offset = value.trim().parse::<usize>().map_err(|_| "invalid search offset".to_string())?;
+                index += 2;
+            }
+            "-s" => {
+                let value = args.get(index + 1).ok_or_else(|| "search -s needs a field".to_string())?;
+                kind = hosted_index::SearchKind::parse(value)?;
+                index += 2;
+            }
+            other if other.starts_with('-') => return Err(format!("unknown search flag: {other}")),
+            _ => {
+                if !pattern.is_empty() {
+                    return Err("search accepts one pattern".to_string());
+                }
+                pattern = args[index].clone();
+                index += 1;
+            }
+        }
+    }
+    if pattern.is_empty() {
+        return Err("search needs a pattern".to_string());
+    }
+    Ok(hosted_index::SearchQuery { kind, pattern, limit, offset })
+}
+
+fn hosted_search_query(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    msg: &Message,
+) -> std::io::Result<()> {
+    if !hosted_index::enabled_from_env() {
+        return hosted_error_line(stream, HOSTED_SEARCH_ERROR_CODE, "search-error",
+            &hosted_ops::failure_mode_message("hosted search", "disabled (set FORCECRAFT_SEARCH_INDEX=1 to enable)"));
+    }
+    let query = match hosted_search_query_args(msg) {
+        Ok(query) => query,
+        Err(reason) => return hosted_error_line(stream, HOSTED_SEARCH_ERROR_CODE, "search-error", &reason),
+    };
+    let store = match hosted_index::IndexStore::open(root) {
+        Ok(store) => store,
+        Err(error) => return hosted_error_line(stream, HOSTED_SEARCH_ERROR_CODE, "search-error",
+            &hosted_ops::failure_mode_message("hosted search", &error.to_string())),
+    };
+    let allowed = |depot: &str| {
+        let st = state.read_ok();
+        has_read_access(&st, user, depot)
+    };
+    let results = match store.query(&query, &allowed) {
+        Ok(results) => results,
+        Err(reason) => return hosted_error_line(stream, HOSTED_SEARCH_ERROR_CODE, "search-error", &reason),
+    };
+    for hit in &results.hits {
+        let snippet: String = hit.snippet.chars().filter(|c| *c != '\t' && *c != '\n' && *c != '\r').collect();
+        send_message_line(
+            stream,
+            HOSTED_SEARCH_HIT_CODE,
+            "search-hit\t%depot%\t%score%\t%snippet%",
+            &[
+                ("depot", &hit.depot),
+                ("score", &hit.score.to_string()),
+                ("snippet", &snippet),
+            ],
+        )?;
+    }
+    send_message_line(
+        stream,
+        HOSTED_SEARCH_SUMMARY_CODE,
+        "search-summary\t%hits%\t%offset%\t%total%\t%truncated%",
+        &[
+            ("hits", &results.hits.len().to_string()),
+            ("offset", &query.offset.to_string()),
+            ("total", &results.total.to_string()),
+            ("truncated", if results.truncated { "1" } else { "0" }),
+        ],
+    )
+}
+
+fn hosted_search_status(stream: &mut impl Write, root: &str) -> std::io::Result<()> {
+    if !hosted_index::enabled_from_env() {
+        return send_message_line(
+            stream,
+            HOSTED_SEARCH_SUMMARY_CODE,
+            "search-status\t0\t0\t0\t0",
+            &[],
+        );
+    }
+    match hosted_index::IndexStore::open(root) {
+        Ok(store) => {
+            let stats = store.stats();
+            send_message_line(
+                stream,
+                HOSTED_SEARCH_SUMMARY_CODE,
+                "search-status\t%enabled%\t%documents%\t%bytes%\t%stale%",
+                &[
+                    ("enabled", "1"),
+                    ("documents", &stats.documents.to_string()),
+                    ("bytes", &stats.bytes.to_string()),
+                    ("stale", &stats.stale.to_string()),
+                ],
+            )
+        }
+        Err(error) => hosted_error_line(stream, HOSTED_SEARCH_ERROR_CODE, "search-error",
+            &hosted_ops::failure_mode_message("hosted search", &error.to_string())),
+    }
+}
+
+fn hosted_search_rebuild(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+) -> std::io::Result<()> {
+    {
+        let st = state.read_ok();
+        if !is_super_user(&st, user) {
+            return send_message_line(stream, "805705769", "You don't have permission for this operation.", &[]);
+        }
+    }
+    if !hosted_index::enabled_from_env() {
+        return hosted_error_line(stream, HOSTED_SEARCH_ERROR_CODE, "search-error",
+            &hosted_ops::failure_mode_message("hosted search", "disabled"));
+    }
+    let docs: Vec<(String, u32, Vec<u8>, String)> = {
+        let st = state.read_ok();
+        st.files.iter().map(|(depot, rec)| {
+            let binary = wire_binary_type(&rec.head_type);
+            let body = load_text_content(root, &rec.content, rec.content_size, &rec.content_id, binary)
+                .unwrap_or_default();
+            (depot.clone(), rec.head_rev, body.into_bytes(), rec.head_type.clone())
+        }).collect()
+    };
+    match hosted_index::IndexStore::rebuild(root, docs) {
+        Ok(store) => {
+            let stats = store.stats();
+            send_message_line(
+                stream,
+                HOSTED_SEARCH_SUMMARY_CODE,
+                "search-rebuild\t%documents%\t%bytes%",
+                &[("documents", &stats.documents.to_string()), ("bytes", &stats.bytes.to_string())],
+            )
+        }
+        Err(error) => hosted_error_line(stream, HOSTED_SEARCH_ERROR_CODE, "search-error",
+            &hosted_ops::failure_mode_message("hosted search", &error.to_string())),
+    }
+}
+
+fn hosted_review_record_line(record: &hosted_review::ReviewRecord) -> String {
+    format!(
+        "review-record\t{}\t{}\t{}\t{}\t{}\t{}",
+        record.id,
+        record.change,
+        record.state.as_str(),
+        sanitize_hosted_field(&record.owner),
+        sanitize_hosted_field(&record.reviewers.join(",")),
+        if record.gate { 1 } else { 0 }
+    )
+}
+
+fn sanitize_hosted_field(value: &str) -> String {
+    value.chars().take(2048).map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c }).collect()
+}
+
+fn hosted_review_emit_events(
+    stream: &mut impl Write,
+    events: Vec<hosted_review::ReviewEvent>,
+    send_wire_events: bool,
+) -> std::io::Result<()> {
+    for event in events {
+        audit_value(serde_json::json!({
+            "time": unix_now(),
+            "type": "review-event",
+            "action": event.action,
+            "review_id": event.review_id,
+            "change": event.change,
+            "actor": event.actor,
+            "detail": event.detail,
+            "result": AUDIT_STATE_CHANGED,
+        }));
+        if send_wire_events {
+            send_message_line(
+                stream,
+                HOSTED_REVIEW_EVENT_CODE,
+                "review-event\t%action%\t%id%\t%change%\t%actor%\t%detail%",
+                &[
+                    ("action", &sanitize_hosted_field(&event.action)),
+                    ("id", &event.review_id.to_string()),
+                    ("change", &event.change.to_string()),
+                    ("actor", &sanitize_hosted_field(&event.actor)),
+                    ("detail", &sanitize_hosted_field(&event.detail)),
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn hosted_review_command(
+    stream: &mut impl Write,
+    root: &str,
+    user: &str,
+    client: &str,
+    peer: Option<std::net::SocketAddr>,
+    auth_ok: bool,
+    msg: &Message,
+) -> std::io::Result<()> {
+    let func = msg.func().unwrap_or("");
+    if func == "user-reviewlist" {
+        if !hosted_review::enabled_from_env() {
+            return Ok(());
+        }
+        let store = match hosted_review::ReviewStore::open(root) {
+            Ok(store) => store,
+            Err(error) => return hosted_error_line(stream, HOSTED_REVIEW_ERROR_CODE, "review-error",
+                &hosted_ops::failure_mode_message("hosted review", &error.to_string())),
+        };
+        for record in store.list(user) {
+            let line = hosted_review_record_line(&record);
+            send_message_line(stream, HOSTED_REVIEW_RECORD_CODE, "%line%", &[("line", &line)])?;
+        }
+        return Ok(());
+    }
+    if !hosted_review::enabled_from_env() {
+        return hosted_error_line(stream, HOSTED_REVIEW_ERROR_CODE, "review-error",
+            &hosted_ops::failure_mode_message("hosted review", "disabled (set FORCECRAFT_REVIEW_SERVICE=1 to enable)"));
+    }
+    if !auth_ok {
+        return hosted_error_line(stream, HOSTED_REVIEW_ERROR_CODE, "review-error", "Authenticate before using hosted reviews.");
+    }
+    let args: Vec<String> = msg.args().iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    let mut store = match hosted_review::ReviewStore::open(root) {
+        Ok(store) => store,
+        Err(error) => return hosted_error_line(stream, HOSTED_REVIEW_ERROR_CODE, "review-error",
+            &hosted_ops::failure_mode_message("hosted review", &error.to_string())),
+    };
+    let result: Result<String, String> = match func {
+        "user-reviewcreate" => (|| -> Result<String, String> {
+            if args.len() < 2 {
+                return Err("usage: review-create <change> <reviewer[,reviewer...]> [gate|nogate]".to_string());
+            }
+            let change = args[0].trim().parse::<u32>().map_err(|_| "invalid change number".to_string())?;
+            let reviewers = args[1].split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+            let gate = args.get(2).map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| "gate".to_string()) != "nogate";
+            store.create(change, user, reviewers, gate).map(|rec| hosted_review_record_line(&rec))
+        })(),
+        "user-reviewcomment" => (|| -> Result<String, String> {
+            if args.len() < 2 {
+                return Err("usage: review-comment <id> <text>".to_string());
+            }
+            let id = args[0].trim().parse::<u64>().map_err(|_| "invalid review id".to_string())?;
+            let text = args[1..].join(" ");
+            store.comment(id, user, &text).map(|c| format!("review-comment\t{}\t{}\t{}\t{}",
+                id, c.seq, sanitize_hosted_field(&c.author), sanitize_hosted_field(&c.text)))
+        })(),
+        "user-reviewstate" => (|| -> Result<String, String> {
+            if args.len() < 2 {
+                return Err("usage: review-state <id> <pending|approved|rejected>".to_string());
+            }
+            let id = args[0].trim().parse::<u64>().map_err(|_| "invalid review id".to_string())?;
+            let state = match args[1].trim().to_ascii_lowercase().as_str() {
+                "pending" => hosted_review::ReviewState::Pending,
+                "approved" => hosted_review::ReviewState::Approved,
+                "rejected" => hosted_review::ReviewState::Rejected,
+                other => return Err(format!("unknown review state: {other}")),
+            };
+            store.set_state(id, user, state).map(|rec| hosted_review_record_line(&rec))
+        })(),
+        _ => Err("unknown review command".to_string()),
+    };
+    let line = match result {
+        Ok(line) => line,
+        Err(reason) => return hosted_error_line(stream, HOSTED_REVIEW_ERROR_CODE, "review-error", &reason),
+    };
+    let _ = (client, peer);
+    let send_wire_events = msg.get_str("events") == Some("1");
+    hosted_review_emit_events(stream, store.drain_events(), send_wire_events)?;
+    let code = if line.starts_with("review-comment\t") {
+        HOSTED_REVIEW_COMMENT_CODE
+    } else {
+        HOSTED_REVIEW_RECORD_CODE
+    };
+    send_message_line(stream, code, "%line%", &[("line", &line)])
+}
+
+fn hosted_ops_command(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    msg: &Message,
+) -> std::io::Result<()> {
+    {
+        let st = state.read_ok();
+        if !is_super_user(&st, user) {
+            return send_message_line(stream, "805705769", "You don't have permission for this operation.", &[]);
+        }
+    }
+    let args: Vec<String> = msg.args().iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    hosted_ops_from_args(stream, root, &args)
+}
+
+fn hosted_ops_from_args(stream: &mut impl Write, root: &str, args: &[String]) -> std::io::Result<()> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let outcome: Result<String, String> = match sub {
+        "status" => {
+            let ops = hosted_ops::status(root);
+            let upgrade = hosted_ops::check_upgrade(root).unwrap_or_else(|e| e);
+            Ok(format!(
+                "hosted-ops\tstatus\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                if ops.search_enabled { 1 } else { 0 },
+                if ops.review_enabled { 1 } else { 0 },
+                ops.index_bytes, ops.index_files, ops.reviews_bytes,
+                ops.backups, ops.backup_bytes, ops.retention_removed,
+                sanitize_hosted_field(&ops.last_error.unwrap_or_else(|| upgrade))
+            ))
+        }
+        "backup" => hosted_ops::create_backup(root).map(|b| format!(
+            "hosted-ops\tbackup\t{}\t{}\t{}", b.id, b.bytes, sanitize_hosted_field(&b.files.join(",")))),
+        "verify" => match args.get(1).and_then(|v| v.parse::<u64>().ok()) {
+            Some(id) => hosted_ops::verify_backup(root, id)
+                .map(|ok| format!("hosted-ops\tverify\t{id}\t{}", if ok { 1 } else { 0 })),
+            None => Err("usage: hostedops verify <id>".to_string()),
+        },
+        "prune" => {
+            let max_backups = args.get(1).and_then(|v| v.parse::<usize>().ok()).unwrap_or(hosted_ops::DEFAULT_MAX_BACKUPS);
+            let max_bytes = args.get(2).and_then(|v| v.parse::<u64>().ok()).unwrap_or(hosted_ops::DEFAULT_MAX_BACKUP_BYTES);
+            hosted_ops::prune(root, max_backups, max_bytes).map(|removed| format!("hosted-ops\tprune\t{removed}"))
+        }
+        "upgrade" => hosted_ops::check_upgrade(root).map(|status| format!("hosted-ops\tupgrade\t{}", sanitize_hosted_field(&status))),
+        other => Err(format!("unknown hostedops command: {other}")),
+    };
+    match outcome {
+        Ok(line) => send_message_line(stream, HOSTED_OPS_CODE, "%line%", &[("line", &line)]),
+        Err(reason) => hosted_error_line(stream, HOSTED_OPS_ERROR_CODE, "hosted-ops-error", &reason),
+    }
+}
+
+fn hosted_review_gate_reason(root: &str, user: &str, opened: &[OpenedFile]) -> Option<String> {
+    if !hosted_review::enabled_from_env() {
+        return None;
+    }
+    let store = match hosted_review::ReviewStore::open(root) {
+        Ok(store) => store,
+        Err(error) => return Some(hosted_ops::failure_mode_message("hosted review", &error.to_string())),
+    };
+    opened.iter().find_map(|o| store.submit_gate_reason(o.change, user))
+}
+
+fn hosted_index_ingest_committed(root: &str, state: &Arc<RwLock<State>>, files: &[(String, String)]) {
+    if !hosted_index::enabled_from_env() {
+        return;
+    }
+    let mut store = match hosted_index::IndexStore::open(root) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("forcecraft: hosted search index unavailable; revision not indexed: {error}");
+            return;
+        }
+    };
+    for (depot, _) in files {
+        let Some((rev, head_type, content, content_id, content_size)) = ({
+            let st = state.read_ok();
+            st.files.get(depot).map(|rec| {
+                (rec.head_rev, rec.head_type.clone(), rec.content.clone(), rec.content_id.clone(), rec.content_size)
+            })
+        }) else {
+            continue;
+        };
+        let binary = wire_binary_type(&head_type);
+        let Some(text) = load_text_content(root, &content, content_size, &content_id, binary) else {
+            continue;
+        };
+        if let Err(error) = store.ingest_revision(depot, rev, text.as_bytes(), &head_type) {
+            eprintln!("forcecraft: hosted search could not index {depot}#{rev}: {error}");
+        }
+    }
 }
 
 fn send_protocol_reply(stream: &mut impl Write, req: &Message, security: u32) -> std::io::Result<()> {
@@ -59695,5 +60174,144 @@ mod replication_resync_tests {
             message.put("func", "user-failover").put("", "quarantine").put("", "keep").put("", "id");
             message
         }));
+    }
+}
+
+
+#[cfg(test)]
+mod hosted_service_wiring_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn framed_text(bytes: &[u8]) -> String {
+        let mut reader = Cursor::new(bytes);
+        let mut out = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            if let Some(fmt) = message.get_str("fmt0") {
+                let mut rendered = fmt.to_string();
+                for (key, value) in &message.fields {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    rendered = rendered.replace(
+                        &format!("%{}%", String::from_utf8_lossy(key)),
+                        &String::from_utf8_lossy(value),
+                    );
+                }
+                out.push(rendered);
+            }
+        }
+        out.join("\n")
+    }
+
+    fn message(func: &str, args: &[&str]) -> Message {
+        let mut m = Message::new();
+        m.put("func", func).put("user", "alice").put("client", "ws1").put("cwd", "/ws");
+        for arg in args {
+            m.put("", *arg);
+        }
+        m
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-hosted-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // No test in this module mutates FORCECRAFT_SEARCH_INDEX or
+    // FORCECRAFT_REVIEW_SERVICE: the module tests assert the default-off state
+    // and run concurrently in the same process.
+    fn default_hosted_state<R>(f: impl FnOnce() -> R) -> R {
+        let _guard = HOSTED_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
+    #[test]
+    fn hosted_search_args_parse_defaults_flags_and_reject_bad_input() {
+        let q = hosted_search_query_args(&message("user-search", &["needle"])).unwrap();
+        assert_eq!(q.kind, hosted_index::SearchKind::Content);
+        assert_eq!(q.pattern, "needle");
+        assert_eq!(q.limit, hosted_index::MAX_HITS);
+        assert_eq!(q.offset, 0);
+
+        let q = hosted_search_query_args(&message("user-search", &["-m", "10", "-o", "3", "-s", "NAME", "hello"])).unwrap();
+        assert_eq!(q.kind, hosted_index::SearchKind::Name);
+        assert_eq!(q.limit, 10);
+        assert_eq!(q.offset, 3);
+        assert_eq!(q.pattern, "hello");
+
+        assert!(hosted_search_query_args(&message("user-search", &[])).is_err());
+        assert!(hosted_search_query_args(&message("user-search", &["-s", "bogus", "x"])).is_err());
+        assert!(hosted_search_query_args(&message("user-search", &["-z", "x"])).is_err());
+    }
+
+    #[test]
+    fn disabled_hosted_handlers_are_explicit_and_keep_local_fallback() {
+        default_hosted_state(|| {
+            let root = temp_root("disabled");
+            let state = Arc::new(RwLock::new(load_state(root.to_str().unwrap())));
+            let mut out = Vec::new();
+            hosted_search_query(&mut out, &state, root.to_str().unwrap(), "alice", &message("user-search", &["needle"])).unwrap();
+            let text = framed_text(&out);
+            assert!(text.contains("search-error\t"), "{text}");
+            assert!(text.contains("FORCECRAFT_SEARCH_INDEX=1"), "{text}");
+            assert!(text.contains("fcc grep"), "{text}");
+            assert!(!root.join("search-index").exists());
+
+            let mut out = Vec::new();
+            hosted_review_command(&mut out, root.to_str().unwrap(), "alice", "ws1", None, true,
+                &message("user-reviewcreate", &["1", "bob"])).unwrap();
+            let text = framed_text(&out);
+            assert!(text.contains("review-error\t"), "{text}");
+            assert!(text.contains("FORCECRAFT_REVIEW_SERVICE=1"), "{text}");
+            assert!(!root.join("reviews.json").exists());
+
+            let mut out = Vec::new();
+            hosted_review_command(&mut out, root.to_str().unwrap(), "alice", "ws1", None, true,
+                &message("user-reviewlist", &[])).unwrap();
+            assert!(out.is_empty(), "disabled review listing must not emit hosted records");
+        });
+    }
+
+    #[test]
+    fn hosted_read_only_classification_matches_mutation_boundary() {
+        for func in ["user-search", "user-searchstatus", "user-reviewlist"] {
+            assert!(command_is_read_only(func, &[]), "{func} should be read-only");
+        }
+        for func in ["user-searchrebuild", "user-reviewcreate", "user-reviewcomment", "user-reviewstate", "user-hostedops"] {
+            assert!(!command_is_read_only(func, &[]), "{func} should be mutating-classified");
+        }
+    }
+
+    #[test]
+    fn hosted_ops_status_and_backup_are_bounded() {
+        let root = temp_root("ops");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut out = Vec::new();
+        hosted_ops_from_args(&mut out, &root_s, &["status".to_string()]).unwrap();
+        let text = framed_text(&out);
+        assert!(text.contains("hosted-ops\tstatus\t"), "{text}");
+        assert!(text.contains("version 1 ok"), "{text}");
+
+        let mut out = Vec::new();
+        hosted_ops_from_args(&mut out, &root_s, &["backup".to_string()]).unwrap();
+        assert!(framed_text(&out).contains("hosted-ops\tbackup\t1\t"));
+
+        let mut out = Vec::new();
+        hosted_ops_from_args(&mut out, &root_s, &["verify".to_string(), "1".to_string()]).unwrap();
+        assert!(framed_text(&out).contains("hosted-ops\tverify\t1\t1"));
+
+        let mut out = Vec::new();
+        hosted_ops_from_args(&mut out, &root_s, &["prune".to_string(), "0".to_string()]).unwrap();
+        assert!(framed_text(&out).contains("hosted-ops-error\t"));
     }
 }
