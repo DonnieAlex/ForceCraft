@@ -4,13 +4,14 @@
 Test the Windows release archive gate and packaging script with throwaway zips.
 
 .DESCRIPTION
-Builds synthetic ForceCraft Windows release archives in a temporary directory,
-then checks that `scripts/check-release-windows-zip.ps1` accepts a complete
-archive and rejects missing entries, forbidden entries, unexpected entries,
-bad or missing checksums, non-Windows binaries and broken installer syntax.
-It also runs `scripts/package-release-windows.ps1` twice on throwaway inputs
-and verifies the output archive is accepted, deterministic and refuses a
-non-PE binary.
+Builds synthetic 17-entry ForceCraft Windows release archives in a temporary
+directory, then checks that `scripts/check-release-windows-zip.ps1` accepts a
+complete archive and rejects missing entries, forbidden entries, unexpected
+entries, bad or missing checksums, non-Windows binaries and broken installer
+syntax (including the user installer). It also runs
+`scripts/package-release-windows.ps1` twice on throwaway
+inputs and verifies the output archive is accepted, deterministic and refuses
+a non-PE binary for each of the five shipped executables.
 
 The test needs PowerShell 7 and never downloads a release, builds Rust or
 changes the host. Run from any directory:
@@ -27,6 +28,13 @@ if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction Sile
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $checker = Join-Path (Join-Path $repoRoot 'scripts') 'check-release-windows-zip.ps1'
 $packager = Join-Path (Join-Path $repoRoot 'scripts') 'package-release-windows.ps1'
+$peBinaries = @(
+    'forcecraft.exe',
+    'forcecraft-proxy.exe',
+    'forcecraft-broker.exe',
+    'fcc.exe',
+    'forcecraft-gui.exe'
+)
 
 $pwshPath = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
 if (-not (Test-Path -LiteralPath $pwshPath)) {
@@ -163,8 +171,9 @@ function New-PackagingInputs {
     param([string]$Root)
     $bin = Join-Path $Root 'bin'
     New-Item -ItemType Directory -Path $bin -Force | Out-Null
-    [System.IO.File]::WriteAllBytes((Join-Path $bin 'forcecraft.exe'), (New-FakePe))
-    [System.IO.File]::WriteAllBytes((Join-Path $bin 'fcc.exe'), (New-FakePe))
+    foreach ($binary in @('forcecraft.exe', 'forcecraft-proxy.exe', 'forcecraft-broker.exe', 'fcc.exe', 'forcecraft-gui.exe')) {
+        [System.IO.File]::WriteAllBytes((Join-Path $bin $binary), (New-FakePe))
+    }
     $sbom = Join-Path $Root 'forcecraft-sbom.cdx.json'
     [System.IO.File]::WriteAllText(
         $sbom,
@@ -195,12 +204,15 @@ function New-BaseEntries {
         [string]$NoticesPath
     )
     $entries = @{}
-    $entries['forcecraft.exe'] = New-FakePe
-    $entries['fcc.exe'] = New-FakePe
+    foreach ($binary in @('forcecraft.exe', 'forcecraft-proxy.exe', 'forcecraft-broker.exe', 'fcc.exe', 'forcecraft-gui.exe')) {
+        $entries[$binary] = New-FakePe
+    }
     $entries['install-server-windows.ps1'] = [System.IO.File]::ReadAllText(
         (Join-Path (Join-Path $repoRoot 'scripts') 'install-server-windows.ps1'))
     $entries['install-server-windows.cmd'] = [System.IO.File]::ReadAllText(
         (Join-Path (Join-Path $repoRoot 'scripts') 'install-server-windows.cmd'))
+    $entries['install-user-windows.ps1'] = [System.IO.File]::ReadAllText(
+        (Join-Path (Join-Path $repoRoot 'scripts') 'install-user-windows.ps1'))
     $entries['INSTALLATION_INSTRUCTIONS.md'] = [System.IO.File]::ReadAllText(
         (Join-Path (Join-Path $repoRoot 'Server') 'INSTALLATION_INSTRUCTIONS.md'))
     $entries['WINDOWS-SERVICE-SMOKE.md'] = [System.IO.File]::ReadAllText(
@@ -238,15 +250,17 @@ try {
     $result = Invoke-Script -ScriptPath $checker -Arguments @($good)
     Assert-True ($result.ExitCode -eq 0) 'complete archive passes the gate'
     Assert-Matches $result.Text 'check-release-windows-zip: ok' 'gate prints ok summary'
-    Assert-Matches $result.Text '13 entries' 'gate reports 13 entries'
+    Assert-Matches $result.Text '17 entries' 'gate reports 17 entries'
     Assert-Matches $result.Text 'checksum verified' 'gate reports checksum verified'
 
-    $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
-    $entries.Remove('fcc.exe')
-    $missing = New-ZipCase -Name 'missing' -Entries $entries
-    $result = Invoke-Script -ScriptPath $checker -Arguments @($missing)
-    Assert-True ($result.ExitCode -ne 0) 'archive missing fcc.exe is refused'
-    Assert-Matches $result.Text 'missing required entry: fcc\.exe' 'gate names the missing fcc.exe'
+    foreach ($binary in $peBinaries) {
+        $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
+        $entries.Remove($binary)
+        $missing = New-ZipCase -Name "missing-$binary" -Entries $entries
+        $result = Invoke-Script -ScriptPath $checker -Arguments @($missing)
+        Assert-True ($result.ExitCode -ne 0) "archive missing $binary is refused"
+        Assert-Matches $result.Text "missing required entry: $([regex]::Escape($binary))" "gate names the missing $binary"
+    }
 
     $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
     $entries['forcecraft.ico'] = 'icon placeholder'
@@ -276,12 +290,14 @@ try {
     Assert-True ($result.ExitCode -ne 0) 'archive with an unexpected entry is refused'
     Assert-Matches $result.Text 'unexpected entry: extra\.txt' 'gate names the unexpected entry'
 
-    $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
-    $entries['forcecraft.exe'] = 'not a PE file'
-    $nonpe = New-ZipCase -Name 'nonpe' -Entries $entries
-    $result = Invoke-Script -ScriptPath $checker -Arguments @($nonpe)
-    Assert-True ($result.ExitCode -ne 0) 'archive with a non-PE server binary is refused'
-    Assert-Matches $result.Text 'forcecraft\.exe is not a Windows x86_64 PE binary' 'gate names the non-PE binary'
+    foreach ($binary in $peBinaries) {
+        $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
+        $entries[$binary] = 'not a PE file'
+        $nonpe = New-ZipCase -Name "nonpe-$binary" -Entries $entries
+        $result = Invoke-Script -ScriptPath $checker -Arguments @($nonpe)
+        Assert-True ($result.ExitCode -ne 0) "archive with a non-PE $binary is refused"
+        Assert-Matches $result.Text "$([regex]::Escape($binary)) is not a Windows x86_64 PE binary" "gate names the non-PE $binary"
+    }
 
     $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
     $entries['install-server-windows.ps1'] = "param(`n`$broken = `nfunction {"
@@ -289,6 +305,20 @@ try {
     $result = Invoke-Script -ScriptPath $checker -Arguments @($badps)
     Assert-True ($result.ExitCode -ne 0) 'archive with broken installer PowerShell syntax is refused'
     Assert-Matches $result.Text 'install-server-windows\.ps1 parser reported' 'gate reports the installer parser error'
+
+    $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
+    $entries.Remove('install-user-windows.ps1')
+    $missingUser = New-ZipCase -Name 'missing-user-installer' -Entries $entries
+    $result = Invoke-Script -ScriptPath $checker -Arguments @($missingUser)
+    Assert-True ($result.ExitCode -ne 0) 'archive missing install-user-windows.ps1 is refused'
+    Assert-Matches $result.Text 'missing required entry: install-user-windows\.ps1' 'gate names the missing user installer'
+
+    $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
+    $entries['install-user-windows.ps1'] = "param(`n`$broken = `nfunction {"
+    $badUserPs = New-ZipCase -Name 'bad-user-ps' -Entries $entries
+    $result = Invoke-Script -ScriptPath $checker -Arguments @($badUserPs)
+    Assert-True ($result.ExitCode -ne 0) 'archive with broken user installer PowerShell syntax is refused'
+    Assert-Matches $result.Text 'install-user-windows\.ps1 parser reported' 'gate reports the user installer parser error'
 
     $badDigest = Join-Path (Join-Path $sandbox 'cases') 'bad-digest.zip'
     Copy-Item -LiteralPath $good -Destination $badDigest -Force
@@ -343,20 +373,28 @@ try {
         Assert-Matches $result.Text 'check-release-windows-zip: ok' 'packaged synthetic archive prints the gate ok summary'
     }
 
-    $badBin = Join-Path $sandbox 'bad-bin'
-    New-Item -ItemType Directory -Path $badBin -Force | Out-Null
-    [System.IO.File]::WriteAllText((Join-Path $badBin 'forcecraft.exe'), "not a PE`n")
-    [System.IO.File]::WriteAllBytes((Join-Path $badBin 'fcc.exe'), (New-FakePe))
-    $badOut = Join-Path $sandbox 'bad-out.zip'
-    $bad = Invoke-Script -ScriptPath $packager -Arguments @(
-        '-Output', $badOut,
-        '-StageDir', (Join-Path $sandbox 'bad-stage'),
-        '-BinDir', $badBin,
-        '-SbomPath', $inputs.SbomPath,
-        '-NoticesPath', $inputs.NoticesPath
-    )
-    Assert-True ($bad.ExitCode -ne 0) 'packaging script refuses a non-PE server binary'
-    Assert-Matches $bad.Text 'not a Windows x86_64 PE binary' 'packaging script reports the non-PE binary'
+    foreach ($binary in $peBinaries) {
+        $badBin = Join-Path $sandbox "bad-bin-$binary"
+        New-Item -ItemType Directory -Path $badBin -Force | Out-Null
+        foreach ($candidate in $peBinaries) {
+            $content = if ($candidate -eq $binary) { "not a PE`n" } else { New-FakePe }
+            if ($content -is [string]) {
+                [System.IO.File]::WriteAllText((Join-Path $badBin $candidate), $content)
+            } else {
+                [System.IO.File]::WriteAllBytes((Join-Path $badBin $candidate), $content)
+            }
+        }
+        $badOut = Join-Path $sandbox "bad-out-$binary.zip"
+        $bad = Invoke-Script -ScriptPath $packager -Arguments @(
+            '-Output', $badOut,
+            '-StageDir', (Join-Path $sandbox "bad-stage-$binary"),
+            '-BinDir', $badBin,
+            '-SbomPath', $inputs.SbomPath,
+            '-NoticesPath', $inputs.NoticesPath
+        )
+        Assert-True ($bad.ExitCode -ne 0) "packaging script refuses a non-PE $binary"
+        Assert-Matches $bad.Text 'not a Windows x86_64 PE binary' "packaging script reports the non-PE $binary"
+    }
 } finally {
     if (Test-Path -LiteralPath $sandbox) {
         Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue

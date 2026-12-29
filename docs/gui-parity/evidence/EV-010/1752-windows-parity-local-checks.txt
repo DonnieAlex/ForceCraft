@@ -1,0 +1,39 @@
+EV-010 1752 — Local checks for Windows parity, user installer and complete uninstall (direct fix PR, 2026-12-29)
+
+Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-winpar (branch
+fix/windows-package-parity). Scratch under
+/home/alessio/OpenCodeProjects/p4d/winpar-work. Every shell command used
+taskset -c 0,16,20,23.
+
+PowerShell 7 parser (ParseFile, 0 errors each):
+- scripts/install-user-windows.ps1
+- scripts/install-server-windows.ps1
+- scripts/package-release-windows.ps1
+- scripts/check-release-windows-zip.ps1
+- scripts/tests/test-release-windows-zip.ps1
+- scripts/tests/test-windows-service-smoke.ps1
+- scripts/tests/test-user-installer-windows.ps1
+
+scripts/tests/test-release-windows-zip.ps1: 62 passed, 0 failed (17 flat
+entries, five PE x86_64 checks, missing/non-PE cases for every executable,
+user installer markers and parser checks, forbidden/unexpected/checksum cases,
+deterministic packaging round-trip).
+
+scripts/install-user-windows.ps1 -WhatIf on Linux (side-effect free preview):
+- default: planned bin directory, Start Menu directory, both binaries,
+  embedded icon, shortcut and user Path entry; no files created.
+- --no-gui -WhatIf / -no-gui -WhatIf: mode=install gui=False cli=True.
+- --no-cli -WhatIf / -no-cli -WhatIf: mode=install gui=True cli=False.
+- --uninstall -WhatIf / -Uninstall -WhatIf: mode=uninstall gui=True cli=True.
+- --uninstall --no-gui -WhatIf: mode=uninstall gui=False cli=True.
+- unknown option -KeepState on the user installer fails closed.
+
+bash -n scripts/scan-release-strings.sh: exit 0.
+./scripts/check-original-prose.sh: original-prose: ok.
+git diff --check: clean.
+Relative link check on changed docs: 48 links, 0 broken.
+
+Verified with pwsh locally that [Alias('no-gui')] and [Alias('no-cli')] accept
+-no-gui / -no-cli, and that ValueFromRemainingArguments captures --no-gui,
+--no-cli and --uninstall for normalization. [Alias('uninstall')] is not used
+because it conflicts case-insensitively with the -Uninstall parameter.

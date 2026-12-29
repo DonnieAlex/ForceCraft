@@ -20,7 +20,7 @@ key.
 `FORCECRAFT_SIGNING_KEY` secret is configured, so the release publishes SHA-256
 files and no `.asc` assets. The v0.2.0 notes and the sign-off table in
 [`release-clean-room.md`](release-clean-room.md) state this explicitly. The
-Windows server+CLI archive `forcecraft-windows-x86_64.zip` publishes a SHA-256
+Windows x86_64 release archive `forcecraft-windows-x86_64.zip` publishes a SHA-256
 checksum file only; the optional signature step covers the Linux tarball and
 source archive checksum files, not the Windows checksum. Do not describe a
 Windows archive as signed while this is the case.
@@ -64,7 +64,7 @@ The release job publishes these files:
 | `forcecraft-linux-x86_64.tar.gz` | Portable Linux release archive |
 | `forcecraft-linux-x86_64.tar.gz.sha256` | Digest and archive name |
 | `forcecraft-linux-x86_64.tar.gz.sha256.asc` | Optional detached signature over the Linux checksum file |
-| `forcecraft-windows-x86_64.zip` | Flat Windows server+CLI+installer archive |
+| `forcecraft-windows-x86_64.zip` | Flat Windows x86_64 release archive (five PE binaries, installer scripts, documents, SBOM and notices) |
 | `forcecraft-windows-x86_64.zip.sha256` | Digest and archive name; checksum-only, no `.asc` file |
 | `forcecraft-<version>-source.tar.gz` | AGPL Corresponding Source archive |
 | `forcecraft-<version>-source.tar.gz.sha256` | Digest and archive name |
@@ -247,7 +247,8 @@ contains:
 
 - the release version (`0.2.0` for the first public release), the date and the
   platform scope (`Linux x86_64` with the full GUI and platform-integration
-  artifact; `Windows x86_64` server+CLI archive with no GUI);
+  artifact; `Windows x86_64` release archive with five PE binaries, service
+  path smoke-tested and desktop association unsupported);
 - the published archive names, including
   `forcecraft-linux-x86_64.tar.gz`, `forcecraft-windows-x86_64.zip`,
   `forcecraft-<version>-source.tar.gz` and their `.sha256` files;

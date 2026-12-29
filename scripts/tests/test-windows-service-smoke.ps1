@@ -8,7 +8,8 @@ Runs on a fresh, elevated Windows host (the CI runner provides both). It parses
 the installer, checks a -WhatIf dry run for side effects, installs the native
 service against the selected forcecraft.exe, verifies the service
 configuration, environment, ACLs, listener and protocol, restarts the service
-and checks the PID changes, then verifies -Uninstall and -Uninstall -Purge.
+and checks the PID changes, then verifies -Uninstall -KeepState, plain -Uninstall
+(complete cleanup) and the -Uninstall -Purge compatibility path.
 Failure-path checks and a finally cleanup keep the runner clean.
 
 The script exits 0 only when every check passes. Run from a source checkout:
@@ -438,30 +439,48 @@ try {
     Assert-ExitZero $fccInfo2 'fcc info after restart'
     Assert-True ($fccInfo2.Text -match '(?m)^User name:\s*admin\s*$') 'fcc info still names admin after restart'
 
-    # 10. Plain -Uninstall keeps state and removes service/install/firewall.
-    Write-Step 'uninstall without purge: keeps data and config'
+    # 10. -Uninstall -KeepState keeps data/config/env but removes the service,
+    # firewall rule and installed binary.
+    Write-Step 'uninstall with -KeepState: keeps data and config'
+    $keep = Invoke-Installer @('-Uninstall', '-KeepState')
+    Show-Output 'install-server-windows.ps1 -Uninstall -KeepState' $keep
+    Assert-ExitZero $keep 'uninstall with -KeepState'
+    Assert-True ($keep.Text -match "state kept in .*ForceCraft\\data and .*ForceCraft\\config") '-KeepState prints the state-retained message'
+    Assert-True ($keep.Text -match 'install-server-windows: uninstalled ForceCraft') '-KeepState prints the uninstalled summary'
+    Assert-True (-not (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) '-KeepState removed the service'
+    Assert-True (-not (Test-Path -LiteralPath $serviceKey)) '-KeepState removed the service registry key'
+    Assert-True (-not (Test-Path -LiteralPath $installDir)) '-KeepState removed the install directory'
+    Assert-True (@(Get-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue).Count -eq 0) '-KeepState removed the firewall rule'
+    Assert-True (Test-Path -LiteralPath $dataDir -PathType Container) '-KeepState kept the data directory'
+    Assert-True (Test-Path -LiteralPath $configDir -PathType Container) '-KeepState kept the config directory'
+    Assert-True (Test-Path -LiteralPath $envFile -PathType Leaf) '-KeepState kept the environment file'
+    Assert-True (@(Get-Listeners -Port $port).Count -eq 0) "no listener remains on port $port after -KeepState"
+
+    # 11. Plain -Uninstall performs complete cleanup by default.
+    Write-Step 'plain uninstall: removes service, firewall, install and state'
     $uninstall = Invoke-Installer @('-Uninstall')
     Show-Output 'install-server-windows.ps1 -Uninstall' $uninstall
     Assert-ExitZero $uninstall 'plain uninstall'
-    Assert-True ($uninstall.Text -match "state kept in .*ForceCraft\\data and .*ForceCraft\\config") 'plain uninstall prints the state-retained message'
+    Assert-True ($uninstall.Text -match 'removed server state and configuration') 'plain uninstall prints the state-removal message'
     Assert-True ($uninstall.Text -match 'install-server-windows: uninstalled ForceCraft') 'plain uninstall prints the uninstalled summary'
     Assert-True (-not (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) 'plain uninstall removed the service'
     Assert-True (-not (Test-Path -LiteralPath $serviceKey)) 'plain uninstall removed the service registry key'
     Assert-True (-not (Test-Path -LiteralPath $installDir)) 'plain uninstall removed the install directory'
     Assert-True (@(Get-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue).Count -eq 0) 'plain uninstall removed the firewall rule'
-    Assert-True (Test-Path -LiteralPath $dataDir -PathType Container) 'plain uninstall kept the data directory'
-    Assert-True (Test-Path -LiteralPath $configDir -PathType Container) 'plain uninstall kept the config directory'
-    Assert-True (Test-Path -LiteralPath $envFile -PathType Leaf) 'plain uninstall kept the environment file'
+    Assert-True (-not (Test-Path -LiteralPath $dataDir)) 'plain uninstall removed the data directory'
+    Assert-True (-not (Test-Path -LiteralPath $configDir)) 'plain uninstall removed the config directory'
+    Assert-True (-not (Test-Path -LiteralPath $envFile)) 'plain uninstall removed the environment file'
     Assert-True (@(Get-Listeners -Port $port).Count -eq 0) "no listener remains on port $port after uninstall"
 
-    # 11. -Uninstall -Purge removes state and config.
-    Write-Step 'uninstall with purge: removes data and config'
+    # 12. -Purge remains accepted for compatibility (redundant with default full cleanup).
+    Write-Step 'compatibility: -Uninstall -Purge'
     $purge = Invoke-Installer @('-Uninstall', '-Purge')
     Show-Output 'install-server-windows.ps1 -Uninstall -Purge' $purge
     Assert-ExitZero $purge 'purge uninstall'
+    Assert-True ($purge.Text -match '-Purge is accepted for compatibility; full cleanup is now the default\.') 'purge uninstall prints the compatibility message'
     Assert-True ($purge.Text -match 'install-server-windows: uninstalled ForceCraft') 'purge uninstall prints the uninstalled summary'
-    Assert-True (-not (Test-Path -LiteralPath $dataDir)) 'purge uninstall removed the data directory'
-    Assert-True (-not (Test-Path -LiteralPath $configDir)) 'purge uninstall removed the config directory'
+    Assert-True (-not (Test-Path -LiteralPath $dataDir)) 'purge uninstall left no data directory'
+    Assert-True (-not (Test-Path -LiteralPath $configDir)) 'purge uninstall left no config directory'
     Assert-True (-not (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) 'purge uninstall left no service'
 
     # 12. Fast failure paths.

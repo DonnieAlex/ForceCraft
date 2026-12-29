@@ -1,22 +1,27 @@
 # Windows service install smoke checklist
 
-Status: **The flat Windows x86_64 release archive
-`forcecraft-windows-x86_64.zip` is published beside the Linux tarball and its
-server+CLI service path is live-smoke tested from the unpacked archive on
-`windows-latest` in CI. The archive checksum is published without a detached
-signature; there is no Windows desktop GUI, desktop association or
-single-instance listener.** Linux x86_64 remains the supported deployment
-target and the only archive with the desktop client and platform-integration
-helper. This page records the repeatable checklist and separates what the live
-runs verified from what remains open.
+Status: **The flat 17-entry Windows x86_64 release archive
+`forcecraft-windows-x86_64.zip` is published beside the Linux tarball with the
+same five release executables, SBOM and notice set, PE-checked and
+string-scanned. Its `forcecraft.exe`/`fcc.exe` service path and the per-user
+`install-user-windows.ps1` install/uninstall path are live-smoke tested from
+the unpacked archive on `windows-latest` in CI. The archive checksum is
+published without a detached signature. Windows desktop association and the
+single-instance listener remain unsupported, and the runtime behaviour of the
+proxy, broker and GUI executables on Windows is not live-smoke tested.** Linux x86_64 remains the
+supported deployment target and the only archive with the desktop
+platform-integration helper. This page records the repeatable checklist and
+separates what the live runs verified from what remains open.
 
 In the release archive the files are flat at the root: `forcecraft.exe`,
-`fcc.exe`, `install-server-windows.ps1`, `install-server-windows.cmd`,
+`forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`,
+`forcecraft-gui.exe`, `install-server-windows.ps1`,
+`install-server-windows.cmd`, `install-user-windows.ps1`,
 `INSTALLATION_INSTRUCTIONS.md`, this checklist as `WINDOWS-SERVICE-SMOKE.md`,
-the SBOM and the notice set. Paths such as `scripts/...`, `target\release\...`
-and `docs/...` in this page describe a source checkout; the archive contains
-the matching flat files. The installer defaults `-Source` to `forcecraft.exe`
-beside the script.
+the SBOM and the notice set (17 entries). Paths such as
+`scripts/...`, `target\release\...` and `docs/...` in this page describe a
+source checkout; the archive contains the matching flat files. The installer
+defaults `-Source` to `forcecraft.exe` beside the script.
 
 The source-checkout live Windows smoke is in section 14: GitHub Actions
 `windows-latest` run 52569376538, job `windows-smoke`, success. It ran
@@ -66,9 +71,9 @@ does not create directories, copy files, write the registry or start a service.
 |---|---|
 | Host | Windows 10/11 or Windows Server 2019 or newer, x86_64. The packaged archive and source-checkout smoke are CI-tested on the `windows-latest` image (Windows NT 10.0.26100.0). |
 | Shell | Windows PowerShell 5.1 or PowerShell 7, elevated for a real install. `-WhatIf` does not require elevation. CI runs the smoke under PowerShell 7.6.11. |
-| Build | Release archive: none, unpack `forcecraft-windows-x86_64.zip`. Source checkout: Rust toolchain with the Windows MSVC target and `cargo build --release -p forcecraft -p forcecraft-client`; CI uses the stable toolchain. |
+| Build | Release archive: none, unpack `forcecraft-windows-x86_64.zip`. Source checkout: Rust toolchain with the Windows MSVC target and `cargo build --release -p forcecraft -p forcecraft-client -p forcecraft-gui`; CI uses the stable toolchain. |
 | Binary | Archive: `forcecraft.exe` and `fcc.exe` at the unpacked root, or another server path passed with `-Source`. Source checkout: `target\release\forcecraft.exe` and `target\release\fcc.exe`. |
-| Client | The packaged `fcc.exe` (CI-verified) or a compatibility client for the protocol check. The desktop GUI is not built, packaged or supported on Windows. |
+| Client | The packaged `fcc.exe` (CI-verified) or a compatibility client for the protocol check. `forcecraft-gui.exe` ships for binary parity but its Windows runtime is not live-smoke tested. |
 | Network | Loopback is enough for the service smoke. A remote-client check needs a non-loopback bind and a firewall rule. |
 | Optional | A TLS certificate and key if the service should terminate TLS. |
 
@@ -87,24 +92,30 @@ Set-Location .\forcecraft-windows
 Get-ChildItem | Select-Object Name,Length
 ```
 
-Expected: the flat archive contains `forcecraft.exe`, `fcc.exe`,
+Expected: the flat archive contains `forcecraft.exe`, `forcecraft-proxy.exe`,
+`forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`,
 `install-server-windows.ps1`, `install-server-windows.cmd`,
 `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md`,
-`forcecraft-sbom.cdx.json` and the notice files. `forcecraft.exe` and `fcc.exe`
-are the only binaries; the archive has no subdirectories, GUI, desktop
-association, image, icon or registry fragment.
+`forcecraft-sbom.cdx.json` and the notice files (17 entries). All five
+executables are release-built x86_64 PE binaries; the archive has no
+subdirectories, desktop association, image, icon or registry fragment.
+
+The service smoke below uses only `forcecraft.exe` and `fcc.exe`; the proxy,
+broker and GUI executables are PE-checked and string-scanned in CI, but their
+runtime behaviour on Windows is not live-smoke tested.
 
 Source checkout route, from the repository root in a normal PowerShell window:
 
 ```powershell
-cargo build --release -p forcecraft -p forcecraft-client
-Get-Item .\target\release\forcecraft.exe, .\target\release\fcc.exe |
-    Select-Object FullName,Length,LastWriteTime
+cargo build --release -p forcecraft -p forcecraft-client -p forcecraft-gui
+Get-Item .\target\release\forcecraft.exe, .\target\release\forcecraft-proxy.exe, `
+    .\target\release\forcecraft-broker.exe, .\target\release\fcc.exe, `
+    .\target\release\forcecraft-gui.exe | Select-Object FullName,Length,LastWriteTime
 ```
 
 Expected: the build finishes and `Get-Item` shows non-zero `Length` values for
-both `target\release\forcecraft.exe` and `target\release\fcc.exe`. A missing
-file stops the smoke here. The committed script
+all five `target\release\*.exe` executables. A missing file stops the smoke
+here. The committed script
 `scripts/tests/test-windows-service-smoke.ps1` runs these checks together with
 the rest of sections 3-11 (see section 14).
 
@@ -481,8 +492,10 @@ the requested change took effect.
 ```
 
 Expected: the service is stopped and deleted, the firewall rule for the
-recorded port is removed, `C:\Program Files\ForceCraft` is removed, and the data
-and config directories are kept with the message `state kept in ...`.
+recorded port is removed, `C:\Program Files\ForceCraft` is removed, and the
+environment file, data and configuration directories are removed with the
+message `removed server state and configuration`. Plain `-Uninstall` now undoes
+the whole install by default.
 
 Verify:
 
@@ -491,23 +504,26 @@ Get-Service ForceCraft -ErrorAction SilentlyContinue
 Get-NetFirewallRule -DisplayName 'ForceCraft (1666)' -ErrorAction SilentlyContinue
 Test-Path 'C:\Program Files\ForceCraft'
 Test-Path 'C:\ProgramData\ForceCraft\data'
+Test-Path 'C:\ProgramData\ForceCraft\config\forcecraft.env'
 ```
 
-Expected: no service, no firewall rule, `False` for the install directory, and
-`True` for the kept data directory. The uninstall reads `FORCECRAFT_PORT` from
+Expected: no service, no firewall rule, and `False` for the install directory,
+data directory and environment file. The uninstall reads `FORCECRAFT_PORT` from
 the environment file in the configured `-ConfigDir`; with the default config
 path it removes the rule without repeating `-Port`. Repeat `-ServiceName`,
 `-InstallDir`, `-DataDir` and `-ConfigDir` if they were changed at install time.
 
-To remove state and configuration as well:
+To retain data and configuration, pass `-KeepState`:
 
 ```powershell
-.\install-server-windows.ps1 -Uninstall -Purge
+.\install-server-windows.ps1 -Uninstall -KeepState
 ```
 
-Expected: the data and config directories are also removed. The parent
-`C:\ProgramData\ForceCraft` may remain as an empty directory. Confirm the port
-is no longer listening with `Get-NetTCPConnection -LocalPort 1666`.
+Expected: the service, firewall rule and install directory are removed, while
+the data/config directories and environment file stay with the message
+`state kept in ...`. `-Purge` is accepted with `-Uninstall` for compatibility
+and is redundant with the default full cleanup. Confirm the port is no longer
+listening with `Get-NetTCPConnection -LocalPort 1666`.
 
 ## 12. Acceptance record
 
@@ -572,20 +588,24 @@ empty listener query; commit `60aed71` wrapped the listener calls in `@(...)`
 and the rerun passed. The script and installer outputs are recorded in EV-010
 records 1734-1738.
 
-The release-archive validation in the same workflow builds the release
+The release-archive validation in the same workflow builds all five release
 binaries, generates the notices and SBOM, runs
-`scripts/package-release-windows.ps1`, verifies the zip with
-`scripts/check-release-windows-zip.ps1` and its test script, scans
-`forcecraft.exe` and `fcc.exe`, extracts `forcecraft-windows-x86_64.zip` to a
-temporary directory and runs `scripts/tests/test-windows-service-smoke.ps1`
-with `-ServerExe`, `-ClientExe` and `-InstallerPath` pointing at the unpacked
-archive. EV-010 records 1739-1743 hold the layout, workflow, live transcript,
-local checks and summary. The archive and its checksum are checksum-only; no
-detached signature is published for the Windows archive.
+`scripts/package-release-windows.ps1`, verifies the 17-entry zip with
+`scripts/check-release-windows-zip.ps1` and its test script, scans all five
+`.exe` files, extracts `forcecraft-windows-x86_64.zip` to a temporary directory
+and runs `scripts/tests/test-windows-service-smoke.ps1` with `-ServerExe`,
+`-ClientExe` and `-InstallerPath` pointing at the unpacked archive, followed by
+`scripts/tests/test-user-installer-windows.ps1` against
+`install-user-windows.ps1`. EV-010 records 1739-1743 hold the earlier archive
+layout, workflow, live transcript, local checks and summary; records 1750-1754
+cover binary/package parity and the user installer. The archive and its
+checksum are checksum-only; no detached signature is published for the Windows
+archive.
 
-### Verified live
+### Verified live in the baseline archive run (before complete-cleanup default)
 
-- release build of `forcecraft.exe` and `fcc.exe`;
+- release build of all five `.exe` binaries, PE x86_64 checks and string scans
+  for all five;
 - installer parser 0 errors;
 - fresh `-WhatIf -OpenFirewall` planned all ten actions including
   `Allow TCP port 1666` on `ForceCraft (1666)`, printed the summary, and left
@@ -617,16 +637,37 @@ detached signature is published for the Windows archive.
   expected messages and no directories; the `finally` cleanup left no service,
   rule or directories.
 
+### Verified live in the parity run (2026-12-29)
+
+Windows run 52619327276 on commit `0bc362e70933` in
+`.github/workflows/windows.yaml` built all five `.exe` binaries, packaged the
+17-entry archive, passed the 62-case archive test suite, the read-only gate,
+the checksum check and the five-binary string scan, and ran both packed
+installer smokes:
+
+- `scripts/tests/test-windows-service-smoke.ps1`: RESULT PASS (including
+  `-Uninstall -KeepState` retaining data/config/env, plain `-Uninstall`
+  removing service, firewall rule, install dir, env file, data and config,
+  and `-Uninstall -Purge` compatibility).
+- `scripts/tests/test-user-installer-windows.ps1`: 56 passed, 0 failed
+  (`-WhatIf`, default install, single user Path entry with `REG_EXPAND_SZ`,
+  Start Menu shortcut and icon, default uninstall, `-NoGui`/`-NoCli` scoped
+  paths, and fail-closed path guards).
+
+See EV-010 records 1750-1754 for the design, live transcript, local checks
+and summary.
+
 ### Still missing or not exercised
 
 - **Signing and platform scope:** the Windows archive checksum is published
   without a detached signature; signing covers only the Linux tarball and
   source archive checksum files. The Windows installer is not in the Linux
-  tarball, and the Linux tarball remains the only archive with the proxy,
-  broker and desktop GUI.
-- **GUI and desktop integration:** no Windows GUI build or support, no desktop
-  association file or registry fragment, and no Windows single-instance
-  listener.
+  tarball. All five Windows binaries are release-built, PE-checked and
+  string-scanned for binary/package parity with the Linux archive.
+- **GUI and desktop integration:** `forcecraft-gui.exe` ships for binary
+  parity, but Windows desktop association, a registry fragment and a
+  single-instance listener remain unsupported, and the proxy, broker and GUI
+  runtime behaviour on Windows is not live-smoke tested.
 - **Operator paths not in the CI smoke:** custom service accounts, TLS
   certificate/key installation, non-loopback bind with remote firewall
   reachability, starting with an occupied port, durable service log capture,

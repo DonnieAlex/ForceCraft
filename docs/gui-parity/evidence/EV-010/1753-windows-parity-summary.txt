@@ -1,0 +1,46 @@
+EV-010 1753 — Windows release package parity and user installer summary (direct fix PR, 2026-12-29)
+
+PR: #729 https://github.com/DonnieAlex/ForceCraft/pull/729
+Head commit: 0bc362e709330b5767f03631d807ed3e4c0c88ad
+Green Windows run: 52619327276 (.github/workflows/windows.yaml, success)
+Archive: forcecraft-windows-x86_64.zip (17 flat entries, 16393307 bytes)
+SHA-256: dc6ae3372e062d2803c3c44238a3ec161cdba07a3ab5fcddf908fc0e230d148c
+
+Result
+------
+The published Windows archive now carries the same five release-built
+executables as the Linux tarball (server, proxy, broker, command-line client
+and desktop client), all as x86_64 PE binaries checked by both the packager
+and the read-only gate and scanned for vendor prose. The 17 flat entries also
+include three platform-specific Windows installer scripts (service ps1/cmd
+and per-user ps1), two flat documents, the CycloneDX SBOM and the six
+notice/licence texts. Binary, SBOM and notice parity with Linux is 1:1; the
+installer scripts are platform-specific.
+
+The new install-user-windows.ps1 installs fcc.exe and forcecraft-gui.exe into
+%LOCALAPPDATA%\ForceCraft\bin without elevation, adds that directory once to
+the user Path while preserving REG_EXPAND_SZ and broadcasting WM_SETTINGCHANGE,
+writes an embedded icon derived from the original ForceCraft mark (no separate
+icon file in the release zip), and creates a Start Menu shortcut. It supports
+-NoGui/--no-gui, -NoCli/--no-cli, -Uninstall/--uninstall and -WhatIf, removes
+only its managed files and exact Path entry, and refuses paths outside the
+expected ForceCraft user directories.
+
+install-server-windows.ps1 -Uninstall now performs complete cleanup by default
+(service, firewall rule, install dir, env file, data and config); -KeepState
+opts into retaining data/config and -Purge remains accepted for compatibility.
+
+Evidence chain
+--------------
+- 1750: design and archive layout.
+- 1751: live Windows CI transcript and exact zip entries/checksum.
+- 1752: local checks and test counts.
+- 1754: user installer and complete uninstall design and verification notes.
+
+Honest boundary
+---------------
+All five PE binaries are release-built, PE-checked and string-scanned. Only
+forcecraft.exe/fcc.exe service behaviour and the user install/uninstall flow
+are live-smoke tested from the packed archive. The proxy, broker and GUI
+runtime behaviour on Windows is not live-smoke tested; Windows desktop
+association and the single-instance listener remain unsupported.

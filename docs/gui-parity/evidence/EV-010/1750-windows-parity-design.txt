@@ -1,0 +1,71 @@
+EV-010 1750 — Windows release package binary parity design (direct fix PR, 2026-12-29)
+
+Gap
+---
+The published Linux tarball ships five release executables (server, proxy,
+broker, command-line client, desktop client), while the published Windows zip
+shipped only the server and command-line client beside the two installer
+scripts, installation guide, service checklist, SBOM and notice set. The
+Windows archive therefore lacked binary/package parity with the Linux archive.
+
+Target layout (flat, 16 entries)
+--------------------------------
+forcecraft-windows-x86_64.zip
+  forcecraft.exe                 server, Windows x86_64 PE
+  forcecraft-proxy.exe           proxy, Windows x86_64 PE
+  forcecraft-broker.exe          broker, Windows x86_64 PE
+  fcc.exe                        command-line client, Windows x86_64 PE
+  forcecraft-gui.exe             desktop client, Windows x86_64 PE
+  install-server-windows.ps1     native service installer
+  install-server-windows.cmd     elevated-prompt wrapper
+  INSTALLATION_INSTRUCTIONS.md   release copy of the server guide
+  WINDOWS-SERVICE-SMOKE.md       release copy of the service checklist
+  forcecraft-sbom.cdx.json       CycloneDX 1.5 SBOM
+  NOTICE
+  LICENSE
+  ASSETS.md
+  THIRD-PARTY.md                 release copy of docs/third-party.md
+  THIRD-PARTY-NOTICES.md
+  THIRD-PARTY-LICENSES.txt       generated dependency licence texts
+
+No desktop association, registry fragment, image, icon, nested path, build
+output, cache, editor file or key material is allowed in the archive.
+
+Implementation
+--------------
+- .github/workflows/windows.yaml and .github/workflows/build.yaml
+  (windows-package job): build with `cargo build --release -p forcecraft
+  -p forcecraft-client -p forcecraft-gui`, assert that all five `.exe` files
+  exist and are non-empty under target/release, generate the licence texts and
+  SBOM as before, package the 16-entry zip, run the archive gate and tests,
+  write and verify the SHA-256 checksum, scan all five `.exe` files with
+  scripts/scan-release-strings.sh, extract the archive and run the packed
+  service smoke with forcecraft.exe and fcc.exe. No artifact upload/download
+  steps; on master the windows-package job still appends only the zip and its
+  checksum to the existing release.
+- scripts/package-release-windows.ps1: adds forcecraft-proxy.exe,
+  forcecraft-broker.exe and forcecraft-gui.exe to the ordinal-sorted source
+  map and asserts PE x86_64 headers (MZ, PE\0\0, machine 0x8664) for all five
+  binaries. Keeps deterministic ordinal entry order, fixed 1980-01-01
+  timestamps and 0644 external attributes, plus the lowercase sha256sum
+  checksum line.
+- scripts/check-release-windows-zip.ps1: requires all 16 flat entries and
+  checks PE x86_64 headers for all five binaries; updates help to describe the
+  one-to-one binary parity with the Linux release archive.
+- scripts/tests/test-release-windows-zip.ps1: synthetic inputs now contain all
+  five PE binaries; expects 16 entries; adds gate missing-binary and non-PE
+  cases plus packaging-script non-PE cases for all three added executables
+  while keeping the existing negative and deterministic round-trip cases.
+- Owned docs updated: docs/release-clean-room.md (sections 4, 6 and 8),
+  docs/release-signing.md, docs/os-integration.md,
+  docs/windows-service-smoke.md, scripts/README.md and
+  Server/INSTALLATION_INSTRUCTIONS.md.
+
+Honest testing boundary
+-----------------------
+All five Windows executables are release-built, PE x86_64 checked and scanned
+for vendor prose. Only the forcecraft.exe/fcc.exe service path is live-smoke
+tested on Windows from the unpacked archive; the runtime behaviour of the
+proxy, broker and desktop client executables on Windows is not live-smoke
+tested. Windows desktop association and the single-instance listener remain
+unsupported. No new GitHub issue was opened; this is a direct fix PR.

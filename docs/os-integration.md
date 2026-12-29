@@ -1,14 +1,17 @@
 # OS integration and platform support
 
 Status: **Linux x86_64 is the supported deployment target and the only
-platform with the desktop GUI and platform-integration artifact.** The release
-also publishes the flat Windows x86_64 server+CLI+installer archive
-`forcecraft-windows-x86_64.zip`, validated from its unpacked files in CI on
-`windows-latest`; its checksum is published without a detached signature.
-There is no Windows desktop GUI, desktop association or single-instance
-listener, and the Windows installer is not in the Linux tarball. macOS is not
-supported; the scope and the prerequisites for any future support are recorded
-in [decision 0007](decisions/0007-macos-support.md).
+platform with the desktop integration artifact.** The release also publishes
+the flat 17-entry Windows x86_64 archive `forcecraft-windows-x86_64.zip` with
+the same five release executables, SBOM and notice set as the Linux tarball,
+built as x86_64 PE binaries. All five are PE-checked and string-scanned; the
+`forcecraft.exe`/`fcc.exe` service path and the per-user
+`install-user-windows.ps1` install/uninstall path are live-smoke tested from
+the unpacked archive in CI on `windows-latest`, and the checksum is published
+without a detached signature. Windows desktop association and the
+single-instance listener remain unsupported, and the Windows installers are not
+in the Linux tarball. macOS is not supported; the scope and the prerequisites for any future
+support are recorded in [decision 0007](decisions/0007-macos-support.md).
 
 This page records what the desktop client and the installers actually do with
 the operating system: file associations, launch paths, the in-app Open With
@@ -20,8 +23,8 @@ cannot do.
 
 | Target | Status | What ships |
 |---|---|---|
-| Linux x86_64 | Supported | The only archive with the full platform set: `forcecraft-linux-x86_64.tar.gz` with the server, proxy, broker, `fcc`, `forcecraft-gui` and the Linux systemd installer. CI builds and tests on Rocky Linux 9. |
-| Windows x86_64 | Server+CLI+installer release archive; no GUI | `forcecraft-windows-x86_64.zip` is published beside the Linux tarball with `forcecraft.exe`, `fcc.exe`, `install-server-windows.ps1`, `install-server-windows.cmd`, the installation guide and service checklist, SBOM and notice set. The archive is built, content-checked and live-smoke tested from its unpacked files on `windows-latest`; its checksum is checksum-only. The Windows GUI, desktop association and single-instance listener remain unsupported, and the Windows installer is not in the Linux tarball. |
+| Linux x86_64 | Supported | `forcecraft-linux-x86_64.tar.gz` with the server, proxy, broker, `fcc`, `forcecraft-gui`, both Linux installers and the notice set; the only archive with the desktop registration helper. CI builds and tests on Rocky Linux 9. |
+| Windows x86_64 | Release archive with five PE binaries; service path live-smoke tested | `forcecraft-windows-x86_64.zip` is published beside the Linux tarball with `forcecraft.exe`, `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`, `install-server-windows.ps1`, `install-server-windows.cmd`, the installation guide and service checklist, SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; only the `forcecraft.exe`/`fcc.exe` service path is live-smoke tested from the unpacked archive on `windows-latest`, and the checksum is checksum-only. Windows desktop association and the single-instance listener remain unsupported, and the Windows installer is not in the Linux tarball. |
 | macOS | Not supported | No build, package, installer, service definition, association metadata or CI target. The few platform branches in the source are unmaintained fallbacks, not a support claim. See [decision 0007](decisions/0007-macos-support.md). |
 
 The server guide states the same support boundary for service installation:
@@ -209,18 +212,28 @@ local, ignored or not-yet-added file. Opening a folder selects it in the
 workspace tree. A path outside the workspace is never opened, added, moved or
 deleted by this route.
 
-### Windows (server+CLI release archive; GUI not supported)
+### Windows (release archive; desktop integration unsupported)
 
-Windows has no socket listener, so each GUI launch is a separate process and
-window. A launch path is applied in that new process. The desktop GUI is not
-built, packaged or supported on Windows, and no Windows desktop association
-file or registry fragment exists. The server and CLI client are separate: the
-flat `forcecraft-windows-x86_64.zip` release archive ships `forcecraft.exe`,
-`fcc.exe` and the native service installer scripts, and the packaged archive's
-service install/start/stop/protocol/uninstall path is live-smoke tested from
-its unpacked files in CI (see the table above and
+Windows has no socket listener, so each GUI launch would be a separate process
+and window, and a launch path would be applied in that new process. No Windows
+desktop association file or registry fragment exists, and Windows
+single-instance focus is not supported. For binary/package parity with the
+Linux archive, the flat 17-entry `forcecraft-windows-x86_64.zip` release archive
+ships all five Windows x86_64 PE executables — `forcecraft.exe`,
+`forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe` and
+`forcecraft-gui.exe` — beside the native service installer scripts, the
+per-user `install-user-windows.ps1` installer (CLI in the user bin directory on
+Path, desktop client with a Start Menu shortcut and an embedded original icon;
+no desktop association), the installation guide, the service checklist, the
+SBOM and the notice set. Every
+binary is release-built, PE-checked and string-scanned, but the runtime
+behaviour of `forcecraft-proxy.exe`, `forcecraft-broker.exe` and
+`forcecraft-gui.exe` on Windows is not live-smoke tested; the packaged
+`forcecraft.exe`/`fcc.exe` service install/start/stop/protocol/uninstall path is
+live-smoke tested from the unpacked archive in CI (see the table above and
 [`windows-service-smoke.md`](windows-service-smoke.md)). The archive has no
-packaged GUI, desktop association or detached signature.
+desktop association and its checksum is not accompanied by a detached
+signature.
 
 ### macOS (unsupported)
 
@@ -284,8 +297,8 @@ Still open:
 - automatic registration on unpack, which is deliberately not done: a desktop
   database change stays an explicit per-user action;
 - provide a Windows registry/installer association fragment, which would need
-  a packaged Windows GUI artifact first (the server+CLI service path is
-  CI-verified without a release archive);
+  Windows GUI runtime support and testing first (the packaged server/CLI
+  service path is CI-verified from the unpacked archive);
 - provide a macOS document type or UTI, which is out of scope because macOS is
   unsupported;
 - ship an icon in the flat tarball, for the packaging reason in section 4 —
@@ -310,11 +323,12 @@ under `instance_socket_tests` and `os_integration_tests` in `Gui/src/main.rs`:
 - a sibling directory, a missing file and an unmapped depot path are refused
   with distinct reasons.
 
-Windows and macOS GUI single-instance behaviour is not tested because the
-Windows desktop GUI is not supported and macOS is unsupported. The Windows
-server+CLI service path has its own live check,
+Windows and macOS GUI single-instance behaviour is not tested: Windows desktop
+association and the single-instance listener remain unsupported, and macOS is
+unsupported. The packaged Windows service path has its own live check,
 `scripts/tests/test-windows-service-smoke.ps1`, run by
-`.github/workflows/windows.yaml`; it does not claim desktop behaviour. The
+`.github/workflows/windows.yaml`; it uses only `forcecraft.exe` and `fcc.exe`
+and does not claim desktop or proxy/broker runtime behaviour. The
 desktop entry generator has its own shell check,
 `scripts/tests/test-install-gui-desktop.sh`: dry run, install, every registered
 type, a narrow subset, invalid MIME, a refusal for each unsupported category,
