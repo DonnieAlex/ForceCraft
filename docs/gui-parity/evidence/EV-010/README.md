@@ -10,7 +10,8 @@ Index status (2026-12-29): 1690 numbered records are present, contiguous
 failover (#688), 1701-1703 add the multi-target Rename/Move and Change Filetype
 batch (#673 M3), and 1704-1705 add the aggregate File Properties window
 (#673 M4), and 1706-1708 add batched Delete Local File and Mark for Add
-(#673 M5); 1691-1700 stay reserved for another lane, so the contiguous check
+(#673 M5), and 1709-1710 add multi-file Revision Graph and Time-lapse input
+(#673 M6); 1691-1700 stay reserved for another lane, so the contiguous check
 reports that gap until those records land. The ranges 1357-1560 are listed by their owning
 batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
 chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
@@ -24,7 +25,8 @@ resident-state measurement, 1648-1653 the measurement confidence pass,
 (#687), 1671-1680 character-set conversion (#676), 1681-1690 replication
 failover (#688), 1701-1703 the multi-target Rename/Move and Change Filetype
 batch (#673 M3), 1704-1705 aggregate File Properties (#673 M4), and
-1706-1708 batched Delete Local File and Mark for Add (#673 M5).
+1706-1708 batched Delete Local File and Mark for Add (#673 M5), and
+1709-1710 multi-file Revision Graph and Time-lapse input (#673 M6).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4799,3 +4801,17 @@ two live frames.
 | [`1706-673-m5-delete-add.txt`](1706-673-m5-delete-add.txt) | #673 | Batch confirmation and summary design, per-row refusals and bounds, focused tests, frames and checks. |
 | [`1707-673-m5-mark-add-batch.png`](1707-673-m5-mark-add-batch.png) | #673 | "Mark for Add: 3 files" with two ready files, hello.txt refused as already tracked, confirmation "Mark for Add 2 file(s)". |
 | [`1708-673-m5-delete-local-batch.png`](1708-673-m5-delete-local-batch.png) | #673 | "Delete Local Files: 3 files" with two files to delete, hello.txt refused as tracked, confirmation "Delete 2 file(s)". |
+
+## Multi-file Revision Graph and Time-lapse input (issue #673 M6, 2026-12-29)
+
+Revision Graph and Time-lapse View accept a bounded file list (20 files with a
+visible bound notice) and reuse the existing viewers with a file selector; the
+current file is shown unchanged and switching resets and reloads that file.
+Unmapped files and unsupported Time-lapse types are refused per file with the
+exact reason. Records 1709-1710 hold the design, focused tests, checks and the
+Revision Graph live frame.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1709-673-m6-viewers.txt`](1709-673-m6-viewers.txt) | #673 | Viewer selector design, bound and per-file refusals, focused tests, frame and checks. |
+| [`1710-673-m6-revgraph-multi.png`](1710-673-m6-revgraph-multi.png) | #673 | "Revision Graph: 2 files" with hello.txt/main.rs selector and hello.txt's two revisions rendered in the existing graph. |

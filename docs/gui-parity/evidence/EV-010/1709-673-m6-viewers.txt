@@ -1,0 +1,59 @@
+EV-010 1709 — multi-file Revision Graph and Time-lapse input (issue #673 M6, 2026-12-29)
+
+Design
+------
+Revision Graph and Time-lapse View accept a multi-file selection and keep
+using the existing viewers. The viewer state stores the bounded list of
+selected files and a selector row at the top of the existing window; the
+current file's graph or line provenance is rendered unchanged. Choosing
+another file in the selector clears the previous file's nodes/content, sets
+its depot (and PNG/text mode for Time-lapse) and starts the same filelog read.
+No second rendering path or merged graph is invented: the viewer honestly
+shows one file at a time from the selected list.
+
+Both viewers are bounded at 20 files. A larger selection opens with a visible
+warning naming how many files were beyond the bound and how many of the
+selection were listed. Revision Graph lists selected files that have no
+depot path in its warning instead of dropping them silently. Time-lapse lists
+each unsupported file with its exact reason (binary files have no line
+provenance; image formats other than PNG are not supported by the local
+decoder; a file with no depot path is named) and opens the remaining
+supported files in the selector. If no selected file can open, the status
+line carries the same per-file reasons and no window opens.
+
+The toolbar, main menu and multi-row context menus route through the same
+batch helpers; context menus on a multi-selection no longer refuse the viewer
+or act on the clicked row. Single-file opening, viewer geometry, filters,
+zoom, export, time-lapse bounds and attribution are unchanged.
+
+Focused tests (GUI binary, --test-threads=4)
+--------------------------------------------
+- revision_graph_batch_lists_files_and_names_unmapped_and_bound
+- time_lapse_batch_keeps_text_and_png_and_refuses_binary_and_unmapped
+- multi_file_viewers_are_enabled_for_a_file_selection
+- full GUI suite: 557 passed, 0 failed, 1 ignored.
+
+Live frame
+----------
+Frame 1710: two depot files selected (hello.txt and main.rs), Revision Graph
+opened. The window title reads "Revision Graph: 2 files"; the selector row
+reads "File: hello.txt — //depot/src/hello.txt" with "1 of 2 selected", and
+the existing graph renders hello.txt's two live revisions (#2 edit, #1 add)
+with the Revision details pane. The log shows the filelog read for
+hello.txt; main.rs is available in the selector.
+
+The frame used the disposable screenshot driver with a loopback server and
+the acceptance hook selecting the two depot files and invoking Revision
+Graph. The helper stopped the GUI and server it started.
+
+Checks
+------
+- cargo test -p forcecraft-gui -- --test-threads=4: 557 passed, 0 failed, 1 ignored.
+- cargo check -p forcecraft-gui: clean.
+- scripts/tests/test-gui-screenshot.sh: 44 passed, 0 failed.
+- scripts/check-original-prose.sh: ok.
+- git diff --check: clean.
+- No server, client or wire change; existing viewer rendering reused.
+
+Evidence index: 1681-1690 landed with the failover lane, 1691-1700 remain
+reserved for another lane, and this lane ends at 1710 (1701-1710).

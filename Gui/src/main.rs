@@ -8971,12 +8971,24 @@ struct RevisionNode {
     lane: usize,
 }
 
+#[derive(Clone, Default)]
+struct ViewerTarget {
+    depot: String,
+    label: String,
+    current_type: String,
+}
+
 struct RevisionGraphWindow {
     open: bool,
     loading: bool,
     error: Option<String>,
     note: Option<String>,
     depot: String,
+    /// More than one entry when the viewer was opened for a multi-file input;
+    /// the selector switches between these targets.
+    targets: Vec<ViewerTarget>,
+    selected_target: usize,
+    notice: Option<String>,
     nodes: Vec<RevisionNode>,
     /// Header currently being captured. A basename pattern can match several
     /// files; only the requested depot path is kept.
@@ -9008,6 +9020,9 @@ impl Default for RevisionGraphWindow {
             error: None,
             note: None,
             depot: String::new(),
+            targets: Vec::new(),
+            selected_target: 0,
+            notice: None,
             nodes: Vec::new(),
             capture_file: String::new(),
             capture_active: false,
@@ -9585,6 +9600,11 @@ struct TlvWindow {
     depot: String,
     label: String,
     is_png: bool,
+    /// More than one entry when Time-lapse was opened for a multi-file input;
+    /// the selector switches between these targets.
+    targets: Vec<ViewerTarget>,
+    selected_target: usize,
+    notice: Option<String>,
 
     nodes: Vec<RevisionNode>,
     filelog_loaded: bool,
@@ -9636,6 +9656,9 @@ impl Default for TlvWindow {
             depot: String::new(),
             label: String::new(),
             is_png: false,
+            targets: Vec::new(),
+            selected_target: 0,
+            notice: None,
             nodes: Vec::new(),
             filelog_loaded: false,
             capture_file: String::new(),
@@ -33689,6 +33712,10 @@ impl App {
                             "markadd" | "mark-add" => {
                                 self.handle_action(Action::Add)
                             }
+                            "revgraph" | "revisiongraph" | "revision-graph" => {
+                                self.open_revision_graph()
+                            }
+                            "timelapse" | "tlv" => self.open_tlv(),
                             _ => {}
                         }
                     }
@@ -38057,49 +38084,6 @@ impl App {
         local
             .strip_prefix(&prefix)
             .map(|rest| format!("//depot/{rest}"))
-    }
-
-    fn selected_file_target(&self) -> Result<FileTarget, String> {
-        if self.busy.is_some() {
-            return Err("Another operation is running; wait for it to finish.".to_string());
-        }
-        let tab = self.active_tab;
-        let file_context = matches!(tab, MainTab::Files | MainTab::Pending);
-        if file_context && self.selected_row[tab.index()].is_some() {
-            if self.selected_rows[tab.index()].len() > 1 {
-                return Err(
-                    "Select exactly one file; multi-file rename/move/filetype is not supported."
-                        .to_string(),
-                );
-            }
-            let rows = self.visible_rows(tab);
-            if let Some(path) = self.selected_row[tab.index()]
-                .and_then(|index| rows.get(index))
-                .and_then(|row| row.path.clone())
-                .filter(|path| !path.is_empty())
-            {
-                return Ok(self.file_target_for_raw(&path));
-            }
-            return Err("Select an open file, not a changelist.".to_string());
-        }
-        if let Some(reason) = self.single_target_reason("Rename/move, filetype and properties") {
-            return Err(reason);
-        }
-        if let Some(selection) = &self.selected_tree {
-            if selection.is_file {
-                let raw = if !selection.depot_path.is_empty() {
-                    selection.depot_path.clone()
-                } else {
-                    selection.workspace_path.clone()
-                };
-                if !raw.is_empty() {
-                    return Ok(self.file_target_for_raw(&raw));
-                }
-            } else {
-                return Err("Select a single file, not a folder.".to_string());
-            }
-        }
-        Err("Select a file first.".to_string())
     }
 
     fn file_target_from_menu(&self, menu: &CtxMenu) -> FileTarget {
@@ -60708,27 +60692,55 @@ impl App {
     }
 
     fn revision_graph_reason(&self) -> Option<String> {
-        match self.selected_file_target() {
-            Ok(target) if target.depot.is_empty() => {
-                Some("The selected file has no depot path in this workspace.".to_string())
-            }
-            Ok(_) => None,
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        match self.selected_file_target_batch("Revision Graph") {
             Err(reason) => Some(reason),
+            Ok(targets) => {
+                if targets.iter().all(|target| target.depot.is_empty()) {
+                    Some(
+                        "The selected file has no depot path in this workspace.".to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
         }
     }
 
     fn revision_graph_context_reason(&self, menu: &CtxMenu) -> Option<String> {
-        if !matches!(menu.kind, CtxKind::TreeFile | CtxKind::FileRow) {
+        if !matches!(
+            menu.kind,
+            CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile
+        ) {
             return Some("Select a file to open the revision graph.".to_string());
         }
         if self.busy.is_some() {
             return Some("Another operation is running; wait for it to finish.".to_string());
         }
-        let target = self.file_target_from_menu(menu);
-        if target.depot.is_empty() {
-            Some("The file's depot path could not be resolved in this workspace.".to_string())
-        } else {
-            None
+        match self.context_file_targets(menu) {
+            Err(reason) => Some(reason),
+            Ok(targets) if targets.len() == 1 => {
+                if targets[0].depot.is_empty() {
+                    Some(
+                        "The file's depot path could not be resolved in this workspace."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
+            Ok(targets) => {
+                if targets.iter().all(|target| target.depot.is_empty()) {
+                    Some(
+                        "None of the selected files has a depot path in this workspace."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -60751,12 +60763,31 @@ impl App {
         if self.busy.is_some() {
             return Some("Another operation is running; wait for it to finish.".to_string());
         }
-        match self.selected_file_target() {
-            Ok(target) if target.depot.is_empty() => {
-                Some("The selected file has no depot path in this workspace.".to_string())
-            }
-            Ok(target) => Self::tlv_target_reason(&target),
+        match self.selected_file_target_batch("Time-lapse") {
             Err(reason) => Some(reason),
+            Ok(targets) if targets.len() == 1 => {
+                if targets[0].depot.is_empty() {
+                    Some(
+                        "The selected file has no depot path in this workspace.".to_string(),
+                    )
+                } else {
+                    Self::tlv_target_reason(&targets[0])
+                }
+            }
+            Ok(targets) => {
+                let supported = targets.iter().any(|target| {
+                    !target.depot.trim().is_empty()
+                        && Self::tlv_target_reason(target).is_none()
+                });
+                if supported {
+                    None
+                } else {
+                    Some(
+                        "None of the selected files can open in the time-lapse view; select a text or PNG file."
+                            .to_string(),
+                    )
+                }
+            }
         }
     }
 
@@ -60767,27 +60798,61 @@ impl App {
         ) {
             return Some("Select a file to open the time-lapse view.".to_string());
         }
-        if menu.paths.len() > 1 {
-            return Some("Select exactly one file for the time-lapse view.".to_string());
-        }
         if !self.connected {
             return Some("Open a connection before using the time-lapse view.".to_string());
         }
         if self.busy.is_some() {
             return Some("Another operation is running; wait for it to finish.".to_string());
         }
-        let target = self.file_target_from_menu(menu);
-        if target.depot.is_empty() {
-            Some("The file's depot path could not be resolved in this workspace.".to_string())
-        } else {
-            Self::tlv_target_reason(&target)
+        match self.context_file_targets(menu) {
+            Err(reason) => Some(reason),
+            Ok(targets) if targets.len() == 1 => {
+                if targets[0].depot.is_empty() {
+                    Some(
+                        "The file's depot path could not be resolved in this workspace."
+                            .to_string(),
+                    )
+                } else {
+                    Self::tlv_target_reason(&targets[0])
+                }
+            }
+            Ok(targets) => {
+                let supported = targets.iter().any(|target| {
+                    !target.depot.trim().is_empty()
+                        && Self::tlv_target_reason(target).is_none()
+                });
+                if supported {
+                    None
+                } else {
+                    Some(
+                        "None of the selected files can open in the time-lapse view; select a text or PNG file."
+                            .to_string(),
+                    )
+                }
+            }
         }
     }
 
     fn open_tlv(&mut self) {
-        match self.selected_file_target() {
-            Ok(target) => self.open_tlv_for_target(&target),
-            Err(reason) => self.status = reason,
+        if self.busy.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        let targets = match self.take_action_file_targets() {
+            Some(targets) => targets,
+            None => match self.selected_file_target_batch("Time-lapse") {
+                Ok(targets) => targets,
+                Err(reason) => {
+                    self.status = reason;
+                    return;
+                }
+            },
+        };
+        if targets.len() == 1 {
+            let target = targets.into_iter().next().expect("one target");
+            self.open_tlv_for_target(&target);
+        } else {
+            self.open_tlv_batch(targets);
         }
     }
 
@@ -60816,14 +60881,20 @@ impl App {
                 return;
             }
         };
+        self.tlv.targets.clear();
+        self.tlv.selected_target = 0;
+        self.tlv.notice = None;
+        self.reset_tlv_for_target(&target.depot, &target.label, is_png);
+    }
 
+    fn reset_tlv_for_target(&mut self, depot: &str, label: &str, is_png: bool) {
         self.tlv.open = true;
         self.tlv.loading = true;
         self.tlv.error = None;
         self.tlv.note = None;
         self.tlv.stopped = false;
-        self.tlv.depot = target.depot.clone();
-        self.tlv.label = target.label.clone();
+        self.tlv.depot = depot.to_string();
+        self.tlv.label = label.to_string();
         self.tlv.is_png = is_png;
         self.tlv.nodes.clear();
         self.tlv.filelog_loaded = false;
@@ -60865,6 +60936,107 @@ impl App {
             self.tlv.error =
                 Some("Could not start the history command; see the Log pane.".to_string());
         }
+    }
+
+    fn time_lapse_batch_targets(
+        &self,
+        targets: Vec<FileTarget>,
+    ) -> (Vec<ViewerTarget>, Option<String>) {
+        let total = targets.len();
+        let mut valid: Vec<ViewerTarget> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for target in targets {
+            let depot = target.depot.trim();
+            let label = if target.label.trim().is_empty() {
+                if depot.is_empty() {
+                    target.local.clone()
+                } else {
+                    basename(depot).to_string()
+                }
+            } else {
+                target.label.clone()
+            };
+            if depot.is_empty() {
+                skipped.push(format!("{label} (no depot path in this workspace)"));
+                continue;
+            }
+            let ext = extension(depot).to_ascii_lowercase();
+            match tlv_kind(&ext, &target.current_type) {
+                TlvKind::Unsupported(reason) => {
+                    skipped.push(format!("{label} ({reason})"));
+                }
+                _ => {
+                    if !valid.iter().any(|existing| existing.depot == depot) {
+                        valid.push(ViewerTarget {
+                            depot: depot.to_string(),
+                            label,
+                            current_type: target.current_type,
+                        });
+                    }
+                }
+            }
+        }
+        let mut notices: Vec<String> = Vec::new();
+        if !skipped.is_empty() {
+            notices.push(format!(
+                "{} selected file(s) cannot open in the time-lapse view: {}.",
+                skipped.len(),
+                skipped.join("; ")
+            ));
+        }
+        if valid.len() > MULTI_FILE_LIMIT {
+            let beyond = valid.len() - MULTI_FILE_LIMIT;
+            valid.truncate(MULTI_FILE_LIMIT);
+            notices.push(format!(
+                "Time-lapse accepts at most {MULTI_FILE_LIMIT} files; {beyond} beyond the bound were not included ({} of {total} listed).",
+                valid.len()
+            ));
+        }
+        let notice = if notices.is_empty() {
+            None
+        } else {
+            Some(notices.join(" "))
+        };
+        (valid, notice)
+    }
+
+    fn tlv_viewer_is_png(target: &ViewerTarget) -> Result<bool, String> {
+        let ext = extension(&target.depot).to_ascii_lowercase();
+        match tlv_kind(&ext, &target.current_type) {
+            TlvKind::PngImage => Ok(true),
+            TlvKind::Text => Ok(false),
+            TlvKind::Unsupported(reason) => Err(reason),
+        }
+    }
+
+    fn open_tlv_batch(&mut self, targets: Vec<FileTarget>) {
+        if !self.connected {
+            self.status = "Open a connection before using the time-lapse view.".to_string();
+            return;
+        }
+        if self.busy.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        let (valid, notice) = self.time_lapse_batch_targets(targets);
+        if valid.is_empty() {
+            self.status = notice.unwrap_or_else(|| {
+                "No selected file can open in the time-lapse view.".to_string()
+            });
+            return;
+        }
+        let first = valid[0].clone();
+        let is_png = match Self::tlv_viewer_is_png(&first) {
+            Ok(value) => value,
+            Err(reason) => {
+                self.status = reason;
+                return;
+            }
+        };
+        self.tlv.targets = valid;
+        self.tlv.selected_target = 0;
+        self.tlv.notice = notice;
+        self.reset_tlv_for_target(&first.depot, &first.label, is_png);
     }
 
     fn finish_tlv_filelog(&mut self, error: bool) {
@@ -61184,15 +61356,115 @@ impl App {
     }
 
     fn open_revision_graph(&mut self) {
-        match self.selected_file_target() {
-            Ok(target) if !target.depot.is_empty() => {
-                self.open_revision_graph_for_path(&target.depot)
-            }
-            Ok(_) => {
-                self.status = "The selected file has no depot path in this workspace.".to_string()
-            }
-            Err(reason) => self.status = reason,
+        if self.busy.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
         }
+        let targets = match self.take_action_file_targets() {
+            Some(targets) => targets,
+            None => match self.selected_file_target_batch("Revision Graph") {
+                Ok(targets) => targets,
+                Err(reason) => {
+                    self.status = reason;
+                    return;
+                }
+            },
+        };
+        if targets.len() > 1 {
+            self.open_revision_graph_batch(targets);
+            return;
+        }
+        let Some(target) = targets.into_iter().next() else {
+            self.status = "Select a file first.".to_string();
+            return;
+        };
+        if target.depot.is_empty() {
+            self.status = "The selected file has no depot path in this workspace.".to_string();
+        } else {
+            self.open_revision_graph_for_path(&target.depot);
+        }
+    }
+
+    fn revision_graph_batch_targets(
+        &self,
+        targets: Vec<FileTarget>,
+    ) -> (Vec<ViewerTarget>, Option<String>) {
+        let total = targets.len();
+        let mut valid: Vec<ViewerTarget> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for target in targets {
+            let depot = target.depot.trim();
+            if depot.is_empty() {
+                let label = if target.label.trim().is_empty() {
+                    target.local.clone()
+                } else {
+                    target.label.clone()
+                };
+                skipped.push(if label.trim().is_empty() {
+                    "a selected file".to_string()
+                } else {
+                    label
+                });
+                continue;
+            }
+            if !valid.iter().any(|existing| existing.depot == depot) {
+                valid.push(ViewerTarget {
+                    depot: depot.to_string(),
+                    label: if target.label.trim().is_empty() {
+                        basename(depot).to_string()
+                    } else {
+                        target.label
+                    },
+                    current_type: target.current_type,
+                });
+            }
+        }
+        let mut notices: Vec<String> = Vec::new();
+        if !skipped.is_empty() {
+            notices.push(format!(
+                "{} selected file(s) have no depot path and were not listed: {}.",
+                skipped.len(),
+                skipped.join(", ")
+            ));
+        }
+        if valid.len() > MULTI_FILE_LIMIT {
+            let beyond = valid.len() - MULTI_FILE_LIMIT;
+            valid.truncate(MULTI_FILE_LIMIT);
+            notices.push(format!(
+                "Revision Graph accepts at most {MULTI_FILE_LIMIT} files; {beyond} beyond the bound were not included ({} of {total} listed).",
+                valid.len()
+            ));
+        }
+        let notice = if notices.is_empty() {
+            None
+        } else {
+            Some(notices.join(" "))
+        };
+        (valid, notice)
+    }
+
+    fn open_revision_graph_batch(&mut self, targets: Vec<FileTarget>) {
+        if self.busy.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        let (valid, notice) = self.revision_graph_batch_targets(targets);
+        if valid.is_empty() {
+            self.status = notice.unwrap_or_else(|| {
+                "No selected file has a depot path for the revision graph.".to_string()
+            });
+            return;
+        }
+        let first = valid[0].depot.clone();
+        self.revision_graph.open = true;
+        self.revision_graph.targets = valid;
+        self.revision_graph.selected_target = 0;
+        self.revision_graph.notice = notice;
+        self.revision_graph.depot = first;
+        self.revision_graph.selected_rev = None;
+        self.revision_graph.pan = Vec2::ZERO;
+        self.revision_graph.export_status = None;
+        self.start_revision_graph_fetch();
     }
 
     fn open_revision_graph_for_path(&mut self, path: &str) {
@@ -61214,6 +61486,9 @@ impl App {
         }
         self.revision_graph.open = true;
         self.revision_graph.depot = depot;
+        self.revision_graph.targets.clear();
+        self.revision_graph.selected_target = 0;
+        self.revision_graph.notice = None;
         self.revision_graph.selected_rev = None;
         self.revision_graph.pan = Vec2::ZERO;
         self.revision_graph.export_status = None;
@@ -61494,7 +61769,9 @@ impl App {
         }
         let mut open = self.revision_graph.open;
         let mut close_requested = false;
-        let title = if self.revision_graph.depot.is_empty() {
+        let title = if self.revision_graph.targets.len() > 1 {
+            format!("Revision Graph: {} files", self.revision_graph.targets.len())
+        } else if self.revision_graph.depot.is_empty() {
             "Revision Graph".to_string()
         } else {
             format!(
@@ -61538,6 +61815,53 @@ impl App {
     fn draw_revision_graph_body(&mut self, ui: &mut egui::Ui) -> bool {
         let mut close = false;
         ui.set_min_width(780.0);
+        if let Some(notice) = self.revision_graph.notice.clone() {
+            ui.label(RichText::new(notice).color(theme_warning()));
+        }
+        if self.revision_graph.targets.len() > 1 {
+            let targets = self.revision_graph.targets.clone();
+            let selected = self
+                .revision_graph
+                .selected_target
+                .min(targets.len().saturating_sub(1));
+            let selected_text = targets
+                .get(selected)
+                .map(|target| format!("{} — {}", target.label, target.depot))
+                .unwrap_or_default();
+            let mut switch_to: Option<usize> = None;
+            ui.horizontal(|ui| {
+                ui.label("File:");
+                egui::ComboBox::from_id_salt("revgraph-file-target")
+                    .selected_text(selected_text)
+                    .width(430.0)
+                    .show_ui(ui, |ui| {
+                        for (index, target) in targets.iter().enumerate() {
+                            if ui
+                                .selectable_label(
+                                    selected == index,
+                                    format!("{} — {}", target.label, target.depot),
+                                )
+                                .clicked()
+                            {
+                                switch_to = Some(index);
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new(format!("{} of {} selected", selected + 1, targets.len()))
+                        .color(theme_text_dim()),
+                );
+            });
+            if let Some(index) = switch_to {
+                self.revision_graph.selected_target = index;
+                let depot = targets[index].depot.clone();
+                self.revision_graph.depot = depot;
+                self.revision_graph.selected_rev = None;
+                self.revision_graph.pan = Vec2::ZERO;
+                self.revision_graph.export_status = None;
+                self.start_revision_graph_fetch();
+            }
+        }
         let mut nodes = self.revision_graph_filtered();
         let total = self.revision_graph.nodes.len();
         let file_name = basename(&self.revision_graph.depot).to_string();
@@ -62271,7 +62595,9 @@ impl App {
         }
         let mut open = self.tlv.open;
         let mut close_requested = false;
-        let title = if self.tlv.label.is_empty() {
+        let title = if self.tlv.targets.len() > 1 {
+            format!("Time-lapse View: {} files", self.tlv.targets.len())
+        } else if self.tlv.label.is_empty() {
             "Time-lapse View".to_string()
         } else {
             format!("Time-lapse View — {}", self.tlv.label)
@@ -62325,6 +62651,51 @@ impl App {
     fn draw_tlv_window_body(&mut self, ui: &mut egui::Ui) -> bool {
         let mut close = false;
         ui.set_min_width(760.0);
+        if let Some(notice) = self.tlv.notice.clone() {
+            ui.label(RichText::new(notice).color(theme_warning()));
+        }
+        if self.tlv.targets.len() > 1 {
+            let targets = self.tlv.targets.clone();
+            let selected = self
+                .tlv
+                .selected_target
+                .min(targets.len().saturating_sub(1));
+            let selected_text = targets
+                .get(selected)
+                .map(|target| format!("{} — {}", target.label, target.depot))
+                .unwrap_or_default();
+            let mut switch_to: Option<usize> = None;
+            ui.horizontal(|ui| {
+                ui.label("File:");
+                egui::ComboBox::from_id_salt("tlv-file-target")
+                    .selected_text(selected_text)
+                    .width(430.0)
+                    .show_ui(ui, |ui| {
+                        for (index, target) in targets.iter().enumerate() {
+                            if ui
+                                .selectable_label(
+                                    selected == index,
+                                    format!("{} — {}", target.label, target.depot),
+                                )
+                                .clicked()
+                            {
+                                switch_to = Some(index);
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new(format!("{} of {} selected", selected + 1, targets.len()))
+                        .color(theme_text_dim()),
+                );
+            });
+            if let Some(index) = switch_to {
+                let target = targets[index].clone();
+                if let Ok(is_png) = Self::tlv_viewer_is_png(&target) {
+                    self.tlv.selected_target = index;
+                    self.reset_tlv_for_target(&target.depot, &target.label, is_png);
+                }
+            }
+        }
         let file_name = if self.tlv.label.is_empty() {
             basename(&self.tlv.depot).to_string()
         } else {
@@ -67547,21 +67918,51 @@ impl App {
                 }
             }
             Action::RevisionGraph => {
-                let target = self.file_target_from_menu(menu);
-                if target.depot.is_empty() {
-                    self.status =
-                        "The file's depot path could not be resolved in this workspace.".to_string();
+                let targets = match self.context_file_targets(menu) {
+                    Ok(targets) => targets,
+                    Err(reason) => {
+                        self.status = reason;
+                        return;
+                    }
+                };
+                if targets.len() > 1 {
+                    self.open_revision_graph_batch(targets);
                 } else {
-                    self.open_revision_graph_for_path(&target.depot);
+                    let target = targets
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| self.file_target_from_menu(menu));
+                    if target.depot.is_empty() {
+                        self.status =
+                            "The file's depot path could not be resolved in this workspace."
+                                .to_string();
+                    } else {
+                        self.open_revision_graph_for_path(&target.depot);
+                    }
                 }
             }
             Action::Timelapse => {
-                let target = self.file_target_from_menu(menu);
-                if target.depot.is_empty() {
-                    self.status =
-                        "The file's depot path could not be resolved in this workspace.".to_string();
+                let targets = match self.context_file_targets(menu) {
+                    Ok(targets) => targets,
+                    Err(reason) => {
+                        self.status = reason;
+                        return;
+                    }
+                };
+                if targets.len() > 1 {
+                    self.open_tlv_batch(targets);
                 } else {
-                    self.open_tlv_for_target(&target);
+                    let target = targets
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| self.file_target_from_menu(menu));
+                    if target.depot.is_empty() {
+                        self.status =
+                            "The file's depot path could not be resolved in this workspace."
+                                .to_string();
+                    } else {
+                        self.open_tlv_for_target(&target);
+                    }
                 }
             }
             Action::RunCustomTool(index) => {
@@ -97879,6 +98280,99 @@ mod file_ops_tests {
         assert!(add_notice.contains("limited to 20"), "{add_notice}");
         assert!(add_notice.contains("5 beyond the bound"), "{add_notice}");
     }
+
+    fn viewer_target(depot: &str, local: &str, kind: &str) -> FileTarget {
+        FileTarget {
+            depot: depot.to_string(),
+            local: local.to_string(),
+            tracked: !depot.is_empty(),
+            current_type: kind.to_string(),
+            label: if depot.is_empty() {
+                basename(local).to_string()
+            } else {
+                basename(depot).to_string()
+            },
+            ..FileTarget::default()
+        }
+    }
+
+    #[test]
+    fn revision_graph_batch_lists_files_and_names_unmapped_and_bound() {
+        let (app, _settings) = test_app("revgraph-batch-targets");
+        let targets = vec![
+            viewer_target("//depot/a.txt", "/ws/a.txt", "text"),
+            viewer_target("//depot/b.txt", "/ws/b.txt", "text"),
+            viewer_target("", "/ws/untracked.txt", "text"),
+        ];
+        let (valid, notice) = app.revision_graph_batch_targets(targets);
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[0].depot, "//depot/a.txt");
+        assert_eq!(valid[1].label, "b.txt");
+        let notice = notice.expect("unmapped notice");
+        assert!(notice.contains("1 selected file(s) have no depot path"), "{notice}");
+        assert!(notice.contains("untracked.txt"), "{notice}");
+
+        let many: Vec<FileTarget> = (0..MULTI_FILE_LIMIT + 2)
+            .map(|index| {
+                viewer_target(
+                    &format!("//depot/f{index}.txt"),
+                    &format!("/ws/f{index}.txt"),
+                    "text",
+                )
+            })
+            .collect();
+        let (valid, notice) = app.revision_graph_batch_targets(many);
+        assert_eq!(valid.len(), MULTI_FILE_LIMIT);
+        let notice = notice.expect("bound notice");
+        assert!(notice.contains("accepts at most 20 files"), "{notice}");
+        assert!(notice.contains("2 beyond the bound"), "{notice}");
+    }
+
+    #[test]
+    fn time_lapse_batch_keeps_text_and_png_and_refuses_binary_and_unmapped() {
+        let (app, _settings) = test_app("tlv-batch-targets");
+        let targets = vec![
+            viewer_target("//depot/a.txt", "/ws/a.txt", "text"),
+            viewer_target("//depot/raw.bin", "/ws/raw.bin", "binary"),
+            viewer_target("//depot/pic.png", "/ws/pic.png", "binary"),
+            viewer_target("", "/ws/local.txt", "text"),
+        ];
+        let (valid, notice) = app.time_lapse_batch_targets(targets);
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[0].depot, "//depot/a.txt");
+        assert_eq!(valid[1].depot, "//depot/pic.png");
+        let notice = notice.expect("refusal notice");
+        assert!(notice.contains("raw.bin"), "{notice}");
+        assert!(notice.contains("Binary files have no line provenance"), "{notice}");
+        assert!(notice.contains("local.txt"), "{notice}");
+        assert!(notice.contains("no depot path"), "{notice}");
+    }
+
+    #[test]
+    fn multi_file_viewers_are_enabled_for_a_file_selection() {
+        let (mut app, _settings) = test_app("viewer-batch-reason");
+        app.connected = true;
+        app.active_tab = MainTab::Files;
+        app.files.push(entry("//depot/a.txt", "text"));
+        app.files.push(entry("//depot/b.txt", "text"));
+        select_file_rows(&mut app, &[0, 1]);
+        assert!(app.revision_graph_reason().is_none());
+        assert!(app.tlv_reason().is_none());
+        let menu = CtxMenu {
+            pos: Pos2::ZERO,
+            kind: CtxKind::FileRow,
+            target: "//depot/a.txt".to_string(),
+            name: "a.txt".to_string(),
+            workspace_path: "//depot/a.txt".to_string(),
+            depot_path: "//depot/a.txt".to_string(),
+            tracked: true,
+            paths: vec!["//depot/a.txt".to_string(), "//depot/b.txt".to_string()],
+            change: None,
+            submenu: Vec::new(),
+        };
+        assert!(app.revision_graph_context_reason(&menu).is_none());
+        assert!(app.tlv_context_reason(&menu).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -104841,7 +105335,12 @@ mod multi_selection_tests {
         app.handle_action(Action::OpenSelection);
         assert!(app.status.contains("of 2"), "{}", app.status);
         assert!(!app.status.contains("one item at a time"), "{}", app.status);
-        assert!(app.selected_file_target().is_err());
+        assert_eq!(
+            app.selected_file_target_batch("Rename/move")
+                .map(|targets| targets.len())
+                .ok(),
+            Some(2)
+        );
         // Diff is a batch action now: one request per selected file.
         let requests = app.diff_requests_for_selection(DiffSide::Head, DiffSide::Workspace);
         assert_eq!(requests.len(), 2);
