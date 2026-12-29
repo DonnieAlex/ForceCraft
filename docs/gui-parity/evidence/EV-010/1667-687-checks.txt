@@ -13,8 +13,8 @@ threads and build jobs were capped at 4.
   538 passed, 1 ignored.
 - scripts/parity.sh --fcc-only: 42 passed, 0 failed, 42 total.
 - scripts/parity-authz.sh --fcc-only: 70 passed, 0 failed, 70 total.
-- scripts/parity-server.sh with P4D_BIN set as requested: 81 passed, 0 failed,
-  81 total.
+- scripts/parity-server.sh with the requested server path configured: 81
+  passed, 0 failed, 81 total.
 - scripts/check-original-prose.sh: ok.
 - scripts/check-evidence-index.sh: ok, numbered set contiguous through 1670 and
   all records indexed.
