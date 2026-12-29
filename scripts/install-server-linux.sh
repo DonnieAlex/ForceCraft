@@ -12,6 +12,15 @@
 # is preserved unless --force is given. Use --dry-run to inspect every action
 # without changing the host.
 #
+# --uninstall performs complete cleanup of what the install created: it stops
+# and disables the service, removes the systemd unit, removes the firewall port
+# rule when one is present, deletes the installed binary, environment file,
+# installed TLS material, configuration directory and data directory, and
+# removes the service user and group. --keep-state opts into retaining the
+# state directories, their files and the service account for a later reinstall.
+# --purge remains accepted for compatibility but is redundant. Uninstall refuses
+# obviously unsafe directory roots such as /, /etc, /usr or /var/lib.
+#
 # Usage: scripts/install-server-linux.sh [options]
 #
 # Run with sudo (or as root) unless --dry-run is used.
@@ -26,6 +35,7 @@ SERVICE_USER=forcecraft
 SERVICE_GROUP=
 DATA_DIR=/var/lib/forcecraft
 CONFIG_DIR=/etc/forcecraft
+UNIT_DIR=/etc/systemd/system
 PREFIX=/usr/local
 SOURCE=
 PORT=1666
@@ -42,6 +52,7 @@ FORCE=0
 DRY_RUN=0
 UNINSTALL=0
 PURGE=0
+KEEP_STATE=0
 
 usage() {
     cat <<'EOF'
@@ -57,6 +68,7 @@ Options:
   --group NAME         service group (default: same as --user)
   --data-dir PATH      state root (default: /var/lib/forcecraft)
   --config-dir PATH    configuration directory (default: /etc/forcecraft)
+  --unit-dir PATH      systemd unit directory (default: /etc/systemd/system)
   --port PORT          TCP port (default: 1666)
   --bind ADDR          bind address (default: 127.0.0.1)
   --superuser NAME     initial super user (default: admin)
@@ -68,8 +80,12 @@ Options:
   --no-start           enable the service but do not start it now
   --no-enable          write the unit but do not enable or start it
   --force              overwrite an existing environment file
-  --uninstall          stop/disable and remove the unit (data is kept)
-  --purge              with --uninstall, also remove user, group, data, config
+  --uninstall          stop/disable and remove the unit, firewall port, binary,
+                       config/env/TLS files, data dir, service user and group
+  --keep-state         with --uninstall, keep data, config/env, TLS files and
+                       the service account/group for a later reinstall
+  --purge              accepted for compatibility; --uninstall already removes
+                       everything (only valid with --uninstall)
   --dry-run            print actions without changing the host
   -h, --help           show this help
 
@@ -77,6 +93,9 @@ Examples:
   sudo scripts/install-server-linux.sh --bind 0.0.0.0 --superuser admin
   sudo scripts/install-server-linux.sh --ssl-cert fullchain.pem --ssl-key privkey.pem
   scripts/install-server-linux.sh --dry-run --bind 0.0.0.0
+  sudo scripts/install-server-linux.sh --uninstall
+  sudo scripts/install-server-linux.sh --uninstall --keep-state
+  scripts/install-server-linux.sh --dry-run --uninstall
 EOF
 }
 
@@ -121,6 +140,7 @@ while (($#)); do
         --group) need_value "$@"; SERVICE_GROUP=$2; shift 2 ;;
         --data-dir) need_value "$@"; DATA_DIR=$2; shift 2 ;;
         --config-dir) need_value "$@"; CONFIG_DIR=$2; shift 2 ;;
+        --unit-dir) need_value "$@"; UNIT_DIR=$2; shift 2 ;;
         --port) need_value "$@"; PORT=$2; shift 2 ;;
         --bind) need_value "$@"; BIND_ADDR=$2; shift 2 ;;
         --superuser) need_value "$@"; SUPERUSER=$2; shift 2 ;;
@@ -133,6 +153,7 @@ while (($#)); do
         --no-enable) NO_ENABLE=1; shift ;;
         --force) FORCE=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
+        --keep-state) KEEP_STATE=1; shift ;;
         --purge) PURGE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -153,34 +174,131 @@ fi
 if ((PURGE && !UNINSTALL)); then
     die "--purge is only valid with --uninstall"
 fi
+if ((KEEP_STATE && !UNINSTALL)); then
+    die "--keep-state is only valid with --uninstall"
+fi
 if [[ -z $SERVICE_GROUP ]]; then
     SERVICE_GROUP=$SERVICE_USER
 fi
+
+# Fail closed on directory roots that must never be removed or overwritten by
+# a mistyped option.
+assert_safe_root() {
+    local label=$1 raw=$2 canonical
+    [[ $raw == /* ]] || die "$label must be an absolute path: $raw"
+    [[ $raw != *$'\n'* && $raw != *$'\r'* ]] || die "$label contains a line break"
+    [[ $raw != *'/..' && $raw != *'/../'* ]] || die "$label must not contain '..': $raw"
+    canonical=$(realpath -m -- "$raw")
+    case $canonical in
+        /|/bin|/sbin|/lib|/lib64|/etc|/usr|/var|/var/lib|/home|/root|/opt|/tmp)
+            die "refusing to use $label=$raw (unsafe root)" ;;
+    esac
+    printf '%s' "$canonical"
+}
+
+PREFIX=$(assert_safe_root '--prefix' "$PREFIX")
+DATA_DIR=$(assert_safe_root '--data-dir' "$DATA_DIR")
+CONFIG_DIR=$(assert_safe_root '--config-dir' "$CONFIG_DIR")
+UNIT_DIR=$(assert_safe_root '--unit-dir' "$UNIT_DIR")
 BIN_PATH=$PREFIX/bin/forcecraft
-UNIT_PATH=/etc/systemd/system/$SERVICE_NAME.service
+UNIT_PATH=$UNIT_DIR/$SERVICE_NAME.service
 ENV_PATH=$CONFIG_DIR/forcecraft.env
 
+firewall_remove_list() {
+    local port=$1
+    if command -v firewall-cmd >/dev/null 2>&1; then
+        printf 'firewall-cmd --permanent --query-port=%s/tcp\n' "$port"
+        printf 'firewall-cmd --permanent --remove-port=%s/tcp\n' "$port"
+        printf 'firewall-cmd --reload\n'
+    elif command -v ufw >/dev/null 2>&1; then
+        printf 'ufw delete allow %s/tcp\n' "$port"
+    fi
+}
+
+firewall_remove_port() {
+    local port=$1 cmd
+    if ((DRY_RUN)); then
+        while IFS= read -r cmd; do
+            [[ -n $cmd ]] && printf '+ %s\n' "$cmd"
+        done < <(firewall_remove_list "$port")
+        return 0
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1; then
+        if firewall-cmd --permanent --query-port="$port/tcp" >/dev/null 2>&1; then
+            run firewall-cmd --permanent --remove-port="$port/tcp"
+            run firewall-cmd --reload
+        else
+            echo "install-server-linux: no firewalld rule for $port/tcp"
+        fi
+    elif command -v ufw >/dev/null 2>&1; then
+        if ufw status 2>/dev/null | grep -Fq "${port}/tcp"; then
+            run ufw delete allow "$port/tcp"
+        else
+            echo "install-server-linux: no ufw rule for $port/tcp"
+        fi
+    fi
+}
+
 if ((UNINSTALL)); then
+    # Inspect the environment file before deleting it so the firewall port and
+    # installed TLS material are known even when --uninstall is run alone.
+    FIREWALL_PORT=$PORT
+    TLS_FILES=()
+    if [[ -f $ENV_PATH ]]; then
+        local_env_port=$(sed -n 's/^FORCECRAFT_PORT=//p' "$ENV_PATH" | tail -n 1)
+        if [[ $local_env_port =~ ^[0-9]+$ ]] && ((local_env_port >= 1 && local_env_port <= 65535)); then
+            FIREWALL_PORT=$local_env_port
+        fi
+        for key in FORCECRAFT_SSL_CERT FORCECRAFT_SSL_KEY; do
+            value=$(sed -n "s/^${key}=//p" "$ENV_PATH" | tail -n 1)
+            case $value in
+                "$CONFIG_DIR"/*)
+                    if [[ $value != *'/..'* ]]; then
+                        TLS_FILES+=("$value")
+                    fi ;;
+                '') ;;
+                *)
+                    echo "install-server-linux: warning: ignoring $key outside $CONFIG_DIR: $value" >&2 ;;
+            esac
+        done
+    fi
+    echo "install-server-linux: uninstall unit=$SERVICE_NAME port=$FIREWALL_PORT keep-state=$KEEP_STATE dry-run=$DRY_RUN"
     if command -v systemctl >/dev/null 2>&1; then
         run systemctl disable --now "$SERVICE_NAME" || true
-    fi
-    if ((!DRY_RUN)); then
-        rm -f "$UNIT_PATH"
-        if command -v systemctl >/dev/null 2>&1; then
+        if ((DRY_RUN)); then
+            echo '+ systemctl daemon-reload'
+            echo "+ systemctl reset-failed $SERVICE_NAME"
+        else
             systemctl daemon-reload
+            systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
         fi
+    fi
+    if ((DRY_RUN)); then
+        printf '+ rm -f %q\n' "$UNIT_PATH"
     else
-        echo "+ rm -f $UNIT_PATH"
-        echo '+ systemctl daemon-reload'
+        rm -f -- "$UNIT_PATH"
+    fi
+    firewall_remove_port "$FIREWALL_PORT"
+    run rm -f -- "$BIN_PATH"
+    if ((KEEP_STATE)); then
+        echo "install-server-linux: kept state in $DATA_DIR and $CONFIG_DIR"
+        echo "install-server-linux: kept service account $SERVICE_USER:$SERVICE_GROUP"
+    else
+        for tls_file in "${TLS_FILES[@]:-}"; do
+            [[ -n $tls_file ]] && run rm -f -- "$tls_file"
+        done
+        run rm -rf -- "$CONFIG_DIR" "$DATA_DIR"
+        if ! run userdel "$SERVICE_USER"; then
+            echo "install-server-linux: warning: userdel $SERVICE_USER failed" >&2
+        fi
+        if ! run groupdel "$SERVICE_GROUP"; then
+            echo "install-server-linux: warning: groupdel $SERVICE_GROUP failed" >&2
+        fi
     fi
     if ((PURGE)); then
-        run rm -rf -- "$DATA_DIR" "$CONFIG_DIR"
-        run userdel "$SERVICE_USER" || true
-        run groupdel "$SERVICE_GROUP" || true
-    else
-        echo "install-server-linux: state kept in $DATA_DIR and $CONFIG_DIR"
+        echo "install-server-linux: --purge is redundant; --uninstall already performs full cleanup" >&2
     fi
-    echo "install-server-linux: uninstalled $SERVICE_NAME"
+    echo "install-server-linux: uninstalled $SERVICE_NAME (dry-run=$DRY_RUN)"
     exit 0
 fi
 

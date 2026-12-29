@@ -1,0 +1,35 @@
+EV-010 1758 — Linux user installer slice summary and residual notes (2026-12-29)
+
+Implemented
+-----------
+- New scripts/install-client-linux.sh installs fcc and forcecraft-gui for a
+  normal Linux user with no root privileges, bounded and idempotent PATH
+  blocks, an XDG desktop entry matching the supported MIME set and an embedded
+  original ForceCraft SVG icon. Scoped --no-gui/--no-cli, --dry-run and
+  complete fail-closed uninstall cleanup restore the prior shell and directory
+  state.
+- scripts/install-server-linux.sh --uninstall now performs complete cleanup of
+  the unit, firewall port rule, binary, config/env/TLS files, data directory
+  and service user/group. --keep-state opts into retaining state and the
+  service account; --purge remains accepted as a compatibility no-op with a
+  note. --unit-dir allows namespaced testing without touching host systemd
+  paths, and unsafe directory roots are refused.
+- New tests cover 121 client cases and 44 server cases; the existing desktop
+  helper suites remain green at 78 and 39 cases.
+- docs/linux-user-installer.md documents the end-user flow, options, defaults,
+  PATH/desktop/icon behaviour, server cleanup semantics and safety boundaries,
+  and states that both installers are test-stage scripts.
+
+Residual notes for the orchestrator
+-----------------------------------
+- Packaging wiring is not in this slice: scripts/check-release-tarball.sh and
+  scripts/tests/test-release-tarball-desktop.sh still expect the existing
+  15-entry tarball and do not require install-client-linux.sh. Adding the new
+  client installer to the release tarball requires updating those files and
+  the release packaging command, plus the expected entry count in the desktop
+  tarball test.
+- The EV-010 README index is left to the orchestrator; records 1755-1758 are
+  numbered for the batch that also fills 1744-1754 from the parallel lane so
+  ./scripts/check-evidence-index.sh stays contiguous after indexing.
+- The Windows parallel lane owns the corresponding user-installer work and
+  shared documentation; no files outside this slice's ownership were edited.

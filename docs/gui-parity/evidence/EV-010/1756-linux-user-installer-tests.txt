@@ -1,0 +1,63 @@
+EV-010 1756 — Linux user installer local test transcript (2026-12-29)
+
+Commands ran in /home/alessio/OpenCodeProjects/p4d/fc-wt-lininst with CPU
+affinity taskset -c 6,7,12,17 and TMPDIR pointed at
+/home/alessio/OpenCodeProjects/p4d/lininst-work/scratch. All test directories
+were throwaway directories removed by exit traps; no host account, service,
+firewall rule, desktop session or shell startup file was modified.
+
+bash scripts/tests/test-install-client-linux.sh
+-----------------------------------------------
+121 passed, 0 failed.
+Coverage:
+- install --dry-run prints directory, binary, PATH block, desktop Exec,
+  MimeType and SVG actions and leaves HOME byte-identical;
+- default install copies fcc and forcecraft-gui, writes a marked desktop entry
+  with Name=ForceCraft, quoted Exec with %f, Terminal=false,
+  Categories=Utility;Development;, Icon=forcecraft and all ten supported MIME
+  types, installs an SVG byte-identical to the original mark, and updates
+  .profile and .bashrc with a syntactically valid bounded PATH block;
+- sourcing .profile twice activates the bin directory once;
+- reinstall is byte-idempotent for .profile and .bashrc with one marker block
+  and one PATH assignment;
+- uninstall --dry-run reports binary, PATH, desktop, icon, cache and rmdir
+  actions without changing files;
+- full uninstall restores .profile and .bashrc byte-for-byte and removes all
+  created files, generated mimeinfo.cache and empty managed directories;
+- --no-gui installs CLI and PATH only without desktop or icon directories;
+- --no-cli installs GUI, desktop and icon without touching shell files;
+- scoped uninstalls (--uninstall --no-gui and --uninstall --no-cli) remove only
+  their half and preserve the other;
+- unknown options, missing values, --no-cli --no-gui, paths outside HOME,
+  HOME itself, '..' paths, ':' and glob characters in --bin-dir and unsafe
+  uninstall targets are refused with no side effects;
+- a modified icon and an unmarked desktop entry are refused on uninstall and
+  left intact;
+- beside-script source lookup works without --source-dir, including a --bin-dir
+  containing spaces;
+- a .bashrc absent at install time is never created, and a .profile created
+  solely by the installer is removed on uninstall.
+
+bash scripts/tests/test-install-server-linux.sh
+-----------------------------------------------
+44 passed, 0 failed.
+Coverage:
+- --dry-run --uninstall lists stop/disable, unit removal, firewall query and
+  removal, binary removal, config and data removal, userdel and groupdel,
+  without calling any mutating stub;
+- --keep-state or --purge without --uninstall and unsafe path roots are
+  refused;
+- namespaced install with TLS and --open-firewall creates the unit, binary,
+  env, TLS files, data dir and firewall rule;
+- --uninstall --purge performs complete cleanup, warns that --purge is
+  redundant, removes unit, binary, config/env/TLS, data, firewall rule and
+  service user/group;
+- --uninstall --keep-state removes unit, binary and firewall rule while
+  retaining env, TLS files, data dir and service account/group;
+- a following plain --uninstall completes cleanup.
+
+Existing desktop suites
+-----------------------
+bash scripts/tests/test-install-gui-desktop.sh -> 78 passed, 0 failed.
+bash scripts/tests/test-release-tarball-desktop.sh -> 39 passed, 0 failed.
+The existing desktop helper was left untouched.

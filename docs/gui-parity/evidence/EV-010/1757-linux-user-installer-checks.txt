@@ -1,0 +1,26 @@
+EV-010 1757 — Linux user installer static, prose, index and link checks (2026-12-29)
+
+All commands ran in /home/alessio/OpenCodeProjects/p4d/fc-wt-lininst with CPU
+affinity taskset -c 6,7,12,17.
+
+- bash -n on scripts/install-client-linux.sh, scripts/install-server-linux.sh,
+  scripts/tests/test-install-client-linux.sh and
+  scripts/tests/test-install-server-linux.sh -> ok, 4 scripts, 0 errors.
+- bash scripts/tests/test-install-client-linux.sh -> 121 passed, 0 failed.
+- bash scripts/tests/test-install-server-linux.sh -> 44 passed, 0 failed.
+- bash scripts/tests/test-install-gui-desktop.sh -> 78 passed, 0 failed.
+- bash scripts/tests/test-release-tarball-desktop.sh -> 39 passed, 0 failed.
+- ./scripts/check-original-prose.sh -> original-prose: ok.
+- git diff --check -> clean.
+- Relative Markdown link check over docs/linux-user-installer.md -> 7 links
+  checked, 0 missing.
+- ./scripts/check-evidence-index.sh on this branch before cross-lane evidence
+  numbering -> reports the expected gap between 1743 and this slice's
+  1755-1758 because other lanes own 1744-1754 and the EV-010 README index is
+  owned by the orchestrator. This slice does not edit the index.
+
+Verification boundary
+---------------------
+Live server checks used stubbed systemd, account and firewall commands inside
+a user namespace; no real systemd unit, service account or firewall rule was
+created or removed. No release tarball was rebuilt or published by this slice.

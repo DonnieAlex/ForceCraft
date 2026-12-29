@@ -1,0 +1,73 @@
+EV-010 1755 — Linux user installer and complete uninstall design (2026-12-29)
+
+Scope
+-----
+Branch: fix/linux-user-installer (base master 58e6101).
+Owned files: scripts/install-client-linux.sh, scripts/tests/test-install-client-linux.sh,
+scripts/install-server-linux.sh, scripts/tests/test-install-server-linux.sh,
+docs/linux-user-installer.md and records 1755-1758. No workflow, packaging gate,
+README or EV-010 index edits are in this change.
+
+Client installer design
+-----------------------
+- Runs as a normal user; all managed directories are canonicalised with
+  realpath -m and must be absolute descendants of $HOME without '..' traversal
+  or symlinks that leave $HOME. --bin-dir also rejects ':' (PATH separator) and
+  glob metacharacters (*, ?, [) so the generated PATH case pattern is exact.
+- Binary lookup order: --source-dir when supplied, then the directory beside
+  the script (the unpacked release layout), then target/release in a checkout.
+  A missing requested binary aborts before any host change.
+- Default installs both fcc and forcecraft-gui. --no-gui and --no-cli scope
+  either half; combining them fails closed.
+- CLI PATH integration writes a bounded block delimited by
+  '# >>> ForceCraft user installer >>>' and '# <<< ForceCraft user installer <<<'.
+  The block checks whether the canonical bin dir is already on PATH and
+  prepends it only when absent, then exports PATH. It is applied to
+  $HOME/.profile and to $HOME/.bashrc only when .bashrc already exists.
+  Installation strips any previous marked block before appending one current
+  block, so re-install is byte-idempotent and unrelated lines are preserved.
+  Uninstall strips only that block and removes a shell file when the block was
+  its sole content.
+- GUI integration writes forcecraft.desktop in the XDG applications directory
+  with Name=ForceCraft, quoted Exec="<bin-dir>/forcecraft-gui" %f,
+  Terminal=false, Categories=Utility;Development;, Icon=forcecraft and the same
+  ten MIME types as scripts/install-gui-desktop-linux.sh. It does not set any
+  default handler. The original ForceCraft SVG mark is embedded as a heredoc
+  so the release tarball keeps its no-icon and no-desktop-file policy.
+- Uninstall verifies the desktop entry's installer comment and compares the
+  installed SVG byte for byte before deletion, refusing to remove a modified
+  icon or an unmarked desktop entry of the same name. It refreshes or removes
+  the generated mimeinfo.cache and prunes empty managed directories down to
+  $HOME/.local/share and $HOME/.local/bin, never removing $HOME/.local itself.
+- --dry-run validates arguments and sources, then prints every copy, write,
+  rewrite, removal and rmdir without changing the host; planned rmdir output
+  treats the known managed filenames as already removed.
+
+Server installer design
+-----------------------
+- --uninstall defaults to full cleanup: systemctl disable --now, unit removal,
+  daemon-reload and reset-failed, firewall port query/removal/reload for the
+  port from the environment file (or --port), installed binary, environment
+  file, installed TLS files recorded there, config and data directories,
+  service user and service group.
+- --keep-state opts into retaining data, config/env, TLS files and the service
+  account/group for a later reinstall while still removing the unit, binary
+  and firewall rule.
+- --purge stays accepted with --uninstall for compatibility and prints a note
+  that it is redundant; misuse without --uninstall still fails closed.
+- --unit-dir was added (default /etc/systemd/system) so the unit path is
+  testable without touching host systemd directories.
+- Path options refuse unsafe roots (/, /bin, /sbin, /lib, /lib64, /etc, /usr,
+  /var, /var/lib, /home, /root, /opt, /tmp). Firewall removal queries live
+  rules first so unrelated rules are never deleted.
+- --dry-run --uninstall prints the entire cleanup plan without changing the
+  host, including firewall query/removal and account deletion.
+
+Test design
+-----------
+- scripts/tests/test-install-client-linux.sh uses throwaway HOME/source/bin/
+  desktop/icon directories and derives the expected MIME list from the
+  existing desktop helper so the two scripts cannot drift apart.
+- scripts/tests/test-install-server-linux.sh uses stubbed systemctl, account,
+  install, chown and firewall commands inside a user namespace for live install
+  and uninstall cases, plus dry-run and fail-closed path checks.
