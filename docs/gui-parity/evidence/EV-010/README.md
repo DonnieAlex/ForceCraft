@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): 1738 numbered records, contiguous 1-1738, and every
+Index status (2026-12-29): 1743 numbered records, contiguous 1-1743, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -19,8 +19,10 @@ failover (#688), 1701-1703 the multi-target Rename/Move and Change Filetype
 batch (#673 M3), 1704-1705 aggregate File Properties (#673 M4), and
 1706-1708 batched Delete Local File and Mark for Add (#673 M5),
 1709-1710 multi-file Revision Graph and Time-lapse input (#673 M6),
-1721-1733 the internal drag and drop live follow-up (#672), and
-1734-1738 the Windows server+CLI build and service smoke slice (#235).
+1721-1733 the internal drag and drop live follow-up (#672),
+1734-1738 the Windows server+CLI build and service smoke slice (#235), and
+1739-1743 the Windows x86_64 release archive packaging, CI validation and
+publication slice (#723).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4904,3 +4906,24 @@ first CI failure, summary and final checks.
 | [`1736-windows-local-checks.txt`](1736-windows-local-checks.txt) | #235 | Local PowerShell parse 0 errors, temp-path WhatIf no leftover dirs, client cargo check, YAML/prose/evidence/diff checks, and the first CI failure fixed by 60aed71. |
 | [`1737-windows-slice-summary.txt`](1737-windows-slice-summary.txt) | #235 | Verified items and remaining gaps: no Windows release archive/packaging/signing, no Windows GUI or desktop association, untested operator checklist paths. |
 | [`1738-windows-evidence-checks.txt`](1738-windows-evidence-checks.txt) | #235 | Final parser, original-prose, evidence-index 1..1738 contiguous and diff checks for the docs/evidence update. |
+
+## Windows x86_64 release archive packaging and publication slice (issue #723, 2026-12-29)
+
+The flat `forcecraft-windows-x86_64.zip` release archive is built, gated and
+live-smoke tested from its unpacked files on `windows-latest` by
+`.github/workflows/windows.yaml`, and the `windows-package` job in
+`.github/workflows/build.yaml` publishes the zip and its standard sha256sum
+file to the same `v<version>` release beside the Linux tarball and source
+archive. The archive contains the server, CLI client, service installer,
+installation/checklist documents, SBOM and notice set; it has no proxy, broker,
+desktop GUI, desktop association or detached signature. Records 1739-1743 hold
+the design/scripts/workflows, live run transcript, local checks, summary and
+final checks.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1739-windows-archive-design.txt`](1739-windows-archive-design.txt) | #723 | Flat 13-entry layout, deterministic packaging script, archive gate/tests, smoke script parameters, Windows CI workflow, build.yaml windows-package job, checksum-only signing policy and docs updates. |
+| [`1740-windows-archive-live.txt`](1740-windows-archive-live.txt) | #723 | GitHub Actions Windows run: job/steps, archive listing, checksum, archive gate output and packaged service smoke RESULT PASS. |
+| [`1741-windows-archive-local-checks.txt`](1741-windows-archive-local-checks.txt) | #723 | Local PowerShell parse, 34 archive-gate cases, synthetic packaging/checksum check, SBOM/licence generation, YAML, prose, evidence-index, diff and link checks. |
+| [`1742-windows-archive-summary.txt`](1742-windows-archive-summary.txt) | #723 | Verified items and residual gaps: build.yaml release publication left for master validation, Windows checksum checksum-only, no Windows GUI/desktop association, operator paths untested. |
+| [`1743-windows-archive-final-checks.txt`](1743-windows-archive-final-checks.txt) | #723 | Final parser, 34-case archive test, bash/YAML/prose/evidence-index 1..1743 contiguous, link and diff checks; tested-head run 52583833359 green. |

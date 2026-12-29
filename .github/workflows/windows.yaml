@@ -50,11 +50,14 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/tests/test-release-windows-zip.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/check-release-windows-zip.ps1 -Archive ./forcecraft-windows-x86_64.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Create and verify SHA-256 checksum
         shell: bash
         run: |
           sha256sum forcecraft-windows-x86_64.zip > forcecraft-windows-x86_64.zip.sha256
+          cat forcecraft-windows-x86_64.zip.sha256
           sha256sum -c forcecraft-windows-x86_64.zip.sha256
       - name: Scan release binaries for vendor prose
         shell: bash
@@ -64,6 +67,16 @@ jobs:
       - name: Extract release archive for live smoke
         shell: pwsh
         run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archivePath = (Resolve-Path ./forcecraft-windows-x86_64.zip).Path
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
+          try {
+            $archive.Entries | Sort-Object FullName | ForEach-Object {
+              "{0} ({1} bytes)" -f $_.FullName, $_.Length
+            }
+          } finally {
+            $archive.Dispose()
+          }
           $dest = Join-Path $env:RUNNER_TEMP 'forcecraft-windows-release'
           if (Test-Path -LiteralPath $dest) {
             Remove-Item -LiteralPath $dest -Recurse -Force

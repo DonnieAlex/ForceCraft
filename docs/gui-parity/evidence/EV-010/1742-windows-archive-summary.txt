@@ -1,0 +1,59 @@
+EV-010 1742 — Windows release archive slice summary and remaining gaps (issue #723)
+
+Verified on Windows CI (see EV-010 1740 for the live run transcript)
+-------------------------------------------------------------------
+- Release build of forcecraft.exe and fcc.exe for Windows x86_64 succeeded
+  from the locked dependency graph after cargo fetch --locked.
+- THIRD-PARTY-LICENSES.txt was generated and verified deterministically with
+  scripts/generate-third-party-notices.py --check on windows-latest.
+- forcecraft-sbom.cdx.json was generated and checked with
+  scripts/generate-sbom.sh --check and --output under Git Bash on
+  windows-latest (CycloneDX 1.5 JSON with components and dependencies).
+- scripts/package-release-windows.ps1 staged the flat 13-entry archive and
+  wrote forcecraft-windows-x86_64.zip plus a standard LF sha256sum checksum
+  file from the built binaries, installer scripts, flat documents, SBOM and
+  notice set.
+- scripts/tests/test-release-windows-zip.ps1 passed all throwaway cases and
+  scripts/check-release-windows-zip.ps1 accepted the real archive with
+  checksum verified, 13 entries and notices present.
+- sha256sum -c forcecraft-windows-x86_64.zip.sha256 printed OK for the
+  archive; the checksum line uses the exact archive file name.
+- scripts/scan-release-strings.sh scanned target/release/forcecraft.exe and
+  target/release/fcc.exe and reported clean.
+- The zip was extracted to a temporary directory and
+  scripts/tests/test-windows-service-smoke.ps1 ran with -ServerExe,
+  -ClientExe and -InstallerPath pointing at the unpacked archive:
+  installer parser 0 errors, fresh -WhatIf -OpenFirewall planned every action
+  and changed nothing, elevated LocalSystem install and running service,
+  sc.exe qc/qfailure/queryex checks, environment file/registry match, ACLs,
+  loopback listener ownership, TCP connect, fcc info/protect -o, metadata.db,
+  stop/start PID change, plain uninstall with retained state, purge,
+  failure paths and finally cleanup all passed, ending in RESULT: PASS.
+- The release workflow changes in .github/workflows/build.yaml (Linux package
+  release body update and the windows-package job that appends the zip and
+  checksum to the same tag on master) were reviewed locally and parsed with
+  YAML; they were not dispatched on the feature branch, because build.yaml
+  publishes releases. Final publication on master is left to the
+  orchestrator.
+
+Residual gaps and boundaries
+----------------------------
+- The Windows archive checksum is checksum-only. Optional GPG signing remains
+  limited to the Linux tarball and source archive checksum files; no
+  forcecraft-windows-x86_64.zip.sha256.asc is created or claimed.
+- The Windows archive ships server+CLI+service installer only. It has no
+  proxy, broker, desktop GUI, desktop association, registry fragment,
+  single-instance listener, icon or image. Linux remains the only archive
+  with the full GUI and platform-integration helper.
+- Windows GUI/desktop integration and Windows single-instance socket reuse
+  remain unsupported. The server version line in fcc info still uses the
+  existing non-Windows label.
+- Operator paths not exercised by the automated smoke remain untested live:
+  custom service accounts, TLS certificate/key installation, non-loopback bind
+  with remote firewall reachability, occupied-port startup failure, durable
+  service log capture and reboot persistence.
+- Source-checkout live service smoke (run 52569376538) and its historical
+  records 1734-1738 remain valid; the updated smoke parameters keep the old
+  source-checkout defaults while adding the packaged-archive path.
+- Release publication of both archives on master, including the final
+  release body and appended Windows assets, awaits orchestrator validation.

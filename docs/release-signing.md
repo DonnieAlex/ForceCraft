@@ -7,9 +7,10 @@ verification gap, revoking it, verifying archives signed by an older key, and
 responding to a suspected key compromise.
 
 The signature is optional and off by default. Every release always publishes a
-SHA-256 checksum; a release without a `.asc` file is checksum-only, not broken.
-The packaging and release steps live in `.github/workflows/build.yaml`; the
-release gate and sign-off table live in
+SHA-256 checksum for each archive; a checksum without a `.asc` file is
+checksum-only, not broken, and the Windows archive checksum never has a `.asc`
+file under the current policy. The packaging and release steps live in
+`.github/workflows/build.yaml`; the release gate and sign-off table live in
 [`release-clean-room.md`](release-clean-room.md). Read both before changing a
 key.
 
@@ -208,7 +209,8 @@ discarded after the job. A pull request from a fork does not receive secrets,
 and the release job runs only from `master` on a schedule or manual dispatch.
 
 If the secret is unset, the step exits before signing and the release publishes
-only the checksum. That is the expected default state.
+only the checksum files (the Windows checksum is checksum-only either way).
+That is the expected default state.
 
 ## 5. Publish the public key
 
@@ -227,8 +229,9 @@ again before every rotation. Distribution channels, in order of preference:
 Publish at least the long fingerprint. Short key IDs are not a security
 boundary and must not be used for comparison.
 
-Consumers import the public key once, then verify each release and compare the
-fingerprint printed by `gpg` with the published value:
+Consumers import the public key once, then verify each signed Linux or source
+checksum file and compare the fingerprint printed by `gpg` with the published
+value:
 
 ```sh
 gpg --import forcecraft-release-signing.pub.asc
