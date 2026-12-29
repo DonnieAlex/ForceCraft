@@ -30285,7 +30285,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "user-streams" | "user-jobs" | "user-fixes" | "user-users" | "user-groups"
         | "user-servers" | "user-repos" | "user-protects" | "user-counters"
         | "user-spec" | "user-list" | "user-review" | "user-reviews"
-        | "user-logger" | "user-graph" | "user-unloaded" | "user-streamspec"
+        | "user-logger" | "user-unloaded" | "user-streamspec"
         | "fc-dumpstate" | "fc-fencestate" | "fc-resyncstate" | "fc-fetchblob" | "fc-journal" | "fc-register"
         | "user-journals" | "user-logtail" | "user-logstat" | "user-logschema"
         | "user-logparse" | "user-diskspace" | "user-dbverify" | "user-dbschema"
