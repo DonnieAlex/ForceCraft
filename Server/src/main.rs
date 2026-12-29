@@ -1191,6 +1191,10 @@ struct OpenedFile {
     client: String,
     #[serde(default)]
     file_type: String,
+    /// Epoch under which this open and its lock were granted. Promotion moves
+    /// them to the new epoch or lists them for re-establishment.
+    #[serde(default)]
+    epoch: u64,
 }
 
 /// Server-owned merge/integrate conflict awaiting a resolve decision.
@@ -6704,6 +6708,12 @@ fn run_server() -> std::io::Result<()> {
             println!("forcecraft: lockstats {}", lockstat::snapshot());
         });
     }
+    let startup_identity = metadata::load_server_identity(&root).ok().flatten();
+    let replica_banner = replica
+        && startup_identity
+            .as_ref()
+            .map(|identity| identity.role == "standby" && !identity.fenced)
+            .unwrap_or(true);
     if !quiet {
         eprintln!(
             "forcecraft: listening on {}:{} (root {}{}{})",
@@ -6711,10 +6721,10 @@ fn run_server() -> std::io::Result<()> {
             port,
             root,
             if tls_config.is_some() { ", TLS" } else { "" },
-            if replica { ", read-only replica" } else { "" }
+            if replica_banner { ", read-only replica" } else { "" }
         );
     }
-    if replica {
+    if replica_banner {
         match forward_target() {
             Some(target) => eprintln!(
                 "forcecraft: replica mode: supported writes and lock decisions are \
@@ -6758,11 +6768,21 @@ fn run_server() -> std::io::Result<()> {
     )?;
     if !quiet {
         eprintln!(
-            "forcecraft: topology identity {} ({}) at {}",
-            identity.name, identity.role, identity.address
+            "forcecraft: topology identity {} ({}, epoch {}{}) at {}",
+            identity.name,
+            identity.role,
+            identity.epoch,
+            if identity.fenced {
+                ", fenced; reads remain available, writes and lock decisions refused"
+            } else if identity.promoted {
+                ", promoted commit server"
+            } else {
+                ""
+            },
+            identity.address
         );
     }
-    if role == "standby" {
+    if identity.role == "standby" && !identity.fenced {
         if let Some(target) = forward_target() {
             let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
             if !secret.is_empty() {
@@ -11598,6 +11618,7 @@ fn relay_forwarded_command(
 struct PulledSnapshot {
     state: State,
     frame_stamp: Option<metadata::ReplicationStamp>,
+    payload_digest: String,
 }
 
 /// Pull a state snapshot from a master ForceCraft server.
@@ -11668,6 +11689,7 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<PulledSnapshot, String> {
                         }
                     }
                 };
+                let payload_digest = forcecraft::repl::payload_digest(data);
                 let state: State =
                     serde_json::from_str(data).map_err(|e| e.to_string())?;
                 // Replicate content as well as metadata: every blob the
@@ -11691,9 +11713,140 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<PulledSnapshot, String> {
                 return Ok(PulledSnapshot {
                     state,
                     frame_stamp,
+                    payload_digest,
                 });
             }
             "release" => return Err("master did not return state".to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// Ask a peer for its signed fence-state statement. Used by final catch-up to
+/// prove the old master was fenced at a newer epoch before pulling the final
+/// snapshot.
+fn fetch_fence_state(target: &str) -> Result<forcecraft::repl::FenceStateClaims, String> {
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    let mut stream = peer_stream(target)?;
+    let mut hello = Message::new();
+    hello.put("func", "protocol");
+    stream
+        .write_all(&encode(&hello))
+        .map_err(|error| error.to_string())?;
+    loop {
+        let Some(frame) = decode(&mut stream).map_err(|error| error.to_string())? else {
+            return Err("commit server closed during protocol setup".to_string());
+        };
+        if frame.func() == Some("protocol") {
+            break;
+        }
+    }
+    let request = forcecraft::repl::fence_state_request(&secret);
+    stream
+        .write_all(&encode(&request))
+        .and_then(|()| stream.flush())
+        .map_err(|error| error.to_string())?;
+    loop {
+        let Some(frame) = decode(&mut stream).map_err(|error| error.to_string())? else {
+            return Err("commit server closed before a fence-state reply".to_string());
+        };
+        match frame.func().unwrap_or("") {
+            "fc-fencestate" => {
+                return forcecraft::repl::verify_fence_state(
+                    &secret,
+                    frame.get_str("name").unwrap_or_default(),
+                    frame.get_str("role").unwrap_or_default(),
+                    frame.get_str("address").unwrap_or_default(),
+                    frame.get_str("epoch").unwrap_or_default(),
+                    frame.get_str("fenced").unwrap_or_default(),
+                    frame.get_str("ts").unwrap_or_default(),
+                    frame.get_str("mac").unwrap_or_default(),
+                    forcecraft::repl::window_seconds_from_env(),
+                );
+            }
+            "client-Message" => {
+                let line = frame
+                    .get_str("fmt0")
+                    .or_else(|| frame.get_str("line"))
+                    .unwrap_or("fence-state query refused");
+                return Err(line.to_string());
+            }
+            "release" | "release2" => {
+                return Err("commit server returned no fence-state statement".to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Send a signed failover notice to the fenced old master so it can point
+/// clients and brokers at the promoted commit server. A failure is reported to
+/// the caller and never rolls back an already durable promotion.
+fn send_failover_notice(
+    target: &str,
+    new_name: &str,
+    new_address: &str,
+    new_epoch: u64,
+) -> Result<String, String> {
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    let mut stream = peer_stream(target)?;
+    let mut hello = Message::new();
+    hello.put("func", "protocol");
+    stream
+        .write_all(&encode(&hello))
+        .map_err(|error| error.to_string())?;
+    loop {
+        let Some(frame) = decode(&mut stream).map_err(|error| error.to_string())? else {
+            return Err("old master closed during protocol setup".to_string());
+        };
+        if frame.func() == Some("protocol") {
+            break;
+        }
+    }
+    let timestamp = forcecraft::repl::now_unix();
+    let mac = forcecraft::repl::failover_notice_mac(
+        &secret,
+        new_name,
+        new_address,
+        new_epoch,
+        timestamp,
+    );
+    let mut request = Message::new();
+    request
+        .put("func", "fc-failover-notice")
+        .put("newName", new_name)
+        .put("newAddress", new_address)
+        .put("newEpoch", new_epoch.to_string())
+        .put("ts", timestamp.to_string())
+        .put("mac", mac);
+    stream
+        .write_all(&encode(&request))
+        .and_then(|()| stream.flush())
+        .map_err(|error| error.to_string())?;
+    let mut replies = Vec::new();
+    loop {
+        let Some(frame) = decode(&mut stream).map_err(|error| error.to_string())? else {
+            return Err("old master closed before a failover-notice reply".to_string());
+        };
+        match frame.func().unwrap_or("") {
+            "client-Message" => {
+                let line = frame
+                    .get_str("fmt0")
+                    .or_else(|| frame.get_str("line"))
+                    .unwrap_or("failover notice refused")
+                    .to_string();
+                if line.contains("refused") || line.contains("failed") {
+                    return Err(line);
+                }
+                replies.push(line);
+            }
+            "release" | "release2" => return Ok(replies.join("\n")),
             _ => {}
         }
     }
@@ -12544,6 +12697,145 @@ fn topology_role(replica: bool) -> &'static str {
     }
 }
 
+
+/// Current persisted epoch of this server, or zero for a fresh root.
+fn server_epoch(root: &str) -> u64 {
+    metadata::load_server_identity(root)
+        .ok()
+        .flatten()
+        .map(|identity| identity.epoch)
+        .unwrap_or(0)
+}
+
+/// Effective role after operator fencing/promotion. The durable identity wins
+/// over the startup environment so a promoted standby stays a commit server
+/// and a restarted fenced master stays fenced.
+fn effective_server_identity(root: &str, replica: bool) -> metadata::ServerIdentity {
+    if let Ok(Some(identity)) = metadata::load_server_identity(root) {
+        if !identity.role.is_empty() {
+            return identity;
+        }
+    }
+    metadata::ServerIdentity {
+        name: String::new(),
+        role: topology_role(replica).to_string(),
+        address: String::new(),
+        epoch: 0,
+        cursor: 0,
+        fenced: false,
+        promoted: false,
+        promoted_epoch: 0,
+        reconnect_to: String::new(),
+        reconnect_epoch: 0,
+    }
+}
+
+/// Whether this process serves the read-only replica role right now. A
+/// promoted server leaves replica mode even when FORCECRAFT_REPLICA remains set.
+fn effective_replica(root: &str, env_replica: bool) -> bool {
+    let identity = effective_server_identity(root, env_replica);
+    if identity.fenced || identity.role == "fenced" {
+        return false;
+    }
+    if identity.promoted && identity.role == "commit" {
+        return false;
+    }
+    env_replica
+}
+
+/// Read the persisted role for topology and registration decisions.
+fn effective_role(root: &str, replica: bool) -> String {
+    let identity = effective_server_identity(root, replica);
+    if identity.fenced || identity.role == "fenced" {
+        "fenced".to_string()
+    } else if identity.role.is_empty() {
+        topology_role(replica).to_string()
+    } else {
+        identity.role
+    }
+}
+
+/// Explicit refusal for a fenced master. It stays readable, but every write
+/// and lock decision names the fence and, when known, the promoted commit
+/// server clients and brokers must reconnect to.
+fn fenced_refusal_text(identity: &metadata::ServerIdentity) -> String {
+    let mut text = format!(
+        "Server is fenced at epoch {} (stale master): writes and lock decisions are refused; reads remain available.",
+        identity.epoch
+    );
+    if !identity.reconnect_to.is_empty() {
+        if identity.reconnect_epoch > 0 {
+            text.push_str(&format!(
+                " Reconnect clients and brokers to the promoted commit server at {} (epoch {}).",
+                identity.reconnect_to, identity.reconnect_epoch
+            ));
+        } else {
+            text.push_str(&format!(
+                " Reconnect clients and brokers to the promoted commit server at {}.",
+                identity.reconnect_to
+            ));
+        }
+    } else {
+        text.push_str(
+            " Reconnect clients and brokers to the promoted commit server after operator-driven failover.",
+        );
+    }
+    text
+}
+
+/// Commands a fenced server still answers: reads, authentication, signed
+/// replication reads and the explicit operator failover/failback commands.
+fn fenced_command_allowed(fname: &str, read_only: bool) -> bool {
+    read_only
+        || matches!(
+            fname,
+            "protocol"
+                | "crypto"
+                | "client-Crypto"
+                | "client-Stats"
+                | "user-login"
+                | "dm-Login"
+                | "dm-Mfa"
+                | "user-logout"
+                | "fc-dumpstate"
+                | "fc-fencestate"
+                | "fc-fetchblob"
+                | "fc-journal"
+                | "fc-register"
+                | "fc-failover-notice"
+                | "user-failover"
+                | "user-failback"
+        )
+}
+
+/// Commands a standby answers before promotion. Local snapshot refreshes and
+/// the explicit failover commands remain available; client writes and lock
+/// decisions are refused instead of becoming a second authority.
+fn standby_command_allowed(fname: &str, read_only: bool) -> bool {
+    read_only
+        || matches!(
+            fname,
+            "protocol"
+                | "crypto"
+                | "client-Crypto"
+                | "client-Stats"
+                | "user-login"
+                | "dm-Login"
+                | "dm-Mfa"
+                | "user-logout"
+                | "fc-loadstate"
+                | "fc-fetchblob"
+                | "fc-journal"
+                | "fc-register"
+                | "fc-dumpstate"
+                | "fc-fencestate"
+                | "user-pull"
+                | "user-journalfollow"
+                | "user-failover"
+                | "user-failback"
+        )
+}
+
 fn topology_stale_seconds() -> u64 {
     std::env::var("FORCECRAFT_TOPOLOGY_STALE_SECONDS")
         .ok()
@@ -12620,7 +12912,18 @@ fn topology_server_lines(
     clients: usize,
 ) -> Result<Vec<String>, String> {
     let stored = metadata::load_server_identity(root).map_err(|error| error.to_string())?;
-    let role = topology_role(replica);
+    let role = stored
+        .as_ref()
+        .map(|identity| {
+            if identity.fenced || identity.role == "fenced" {
+                "fenced".to_string()
+            } else if !identity.role.is_empty() {
+                identity.role.clone()
+            } else {
+                topology_role(replica).to_string()
+            }
+        })
+        .unwrap_or_else(|| topology_role(replica).to_string());
     let head = journal_head_cursor(root);
     let cursor = if role == "standby" {
         read_journal_cursor(root).1
@@ -12680,7 +12983,7 @@ fn topology_server_lines(
     }
     let mut lines = Vec::with_capacity(rows.len() + 3);
     lines.push(format!(
-        "Topology: {} server(s) registered; metadata only (no promotion, fencing or lock movement).",
+        "Topology: {} server(s) registered; read-only status (fencing and promotion are explicit operator commands).",
         rows.len()
     ));
     for row in &rows {
@@ -12689,10 +12992,571 @@ fn topology_server_lines(
     lines.push(format!("State: files={files} clients={clients}."));
     lines.push(
         "Replication: signed snapshot, signed journal and bounded metadata/lock relay; no \
-         automatic promotion or failback."
+         automatic election or failback; fencing, catch-up and promotion are explicit operator commands."
             .to_string(),
     );
     Ok(lines)
+}
+
+/// Move every open and lock in the final snapshot under `epoch`. Valid opens
+/// and the single exclusive lock per depot are transferred; corrupt or
+/// duplicate entries are removed and listed for re-establishment instead of
+/// being silently accepted under two owners.
+fn transfer_opens_to_epoch(
+    state: &mut State,
+    epoch: u64,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut keys: Vec<String> = state.opened.keys().cloned().collect();
+    keys.sort();
+    let mut transferred_opens = Vec::new();
+    let mut transferred_locks = Vec::new();
+    let mut refused = Vec::new();
+    let mut held_locks: HashMap<String, String> = HashMap::new();
+    let mut remove_keys = Vec::new();
+    for key in keys {
+        let Some(entry) = state.opened.get(&key).cloned() else {
+            continue;
+        };
+        if entry.depot_file.is_empty() || entry.local_file.is_empty() {
+            refused.push(format!(
+                "open {key}: missing depot or local path; re-establish under epoch {epoch}"
+            ));
+            remove_keys.push(key);
+            continue;
+        }
+        let holds_lock = opened_record_holds_lock(state, &entry);
+        if holds_lock {
+            if let Some(owner) = held_locks.get(&entry.depot_file) {
+                refused.push(format!(
+                    "open {} ({}) and its lock: duplicate exclusive lock already held by {}; re-establish under epoch {}",
+                    key, entry.depot_file, owner, epoch
+                ));
+                remove_keys.push(key);
+                continue;
+            }
+            held_locks.insert(entry.depot_file.clone(), key.clone());
+            transferred_locks.push(format!("{} ({})", entry.depot_file, key));
+        }
+        let mut moved = entry;
+        moved.epoch = epoch;
+        transferred_opens.push(format!(
+            "{} -> {} ({})",
+            key, moved.depot_file, moved.action
+        ));
+        state.opened.insert(key, moved);
+    }
+    for key in remove_keys {
+        state.opened.remove(&key);
+    }
+    (transferred_opens, transferred_locks, refused)
+}
+
+fn failover_status_lines(root: &str) -> Vec<String> {
+    let identity = metadata::load_server_identity(root)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let role = if identity.fenced || identity.role == "fenced" {
+        "fenced".to_string()
+    } else if identity.role.is_empty() {
+        "commit".to_string()
+    } else {
+        identity.role.clone()
+    };
+    let mut lines = vec![format!(
+        "Failover: name={} role={} epoch={} fenced={} promoted={} address={}.",
+        identity.name,
+        role,
+        identity.epoch,
+        identity.fenced || identity.role == "fenced",
+        identity.promoted,
+        identity.address
+    )];
+    if identity.fenced || identity.role == "fenced" {
+        lines.push(fenced_refusal_text(&identity));
+    } else if role == "standby" {
+        lines.push(format!(
+            "Standby at epoch {}: writes and lock decisions are refused until operator-driven promotion.",
+            identity.epoch
+        ));
+    } else {
+        lines.push(format!(
+            "Commit server at epoch {}: writes and lock decisions are enabled.",
+            identity.epoch
+        ));
+    }
+    if let Ok(Some(catchup)) = metadata::load_failover_catchup(root) {
+        lines.push(format!(
+            "Catch-up: source={} source_addr={} fence_epoch={} snapshot_ts={} digest={} verified_at={}.",
+            catchup.source_name,
+            catchup.source_address,
+            catchup.fence_epoch,
+            catchup.snapshot_timestamp,
+            catchup.snapshot_digest,
+            catchup.verified_at
+        ));
+    }
+    if let Ok(Some(transfer)) = metadata::load_failover_transfer(root) {
+        lines.push(format!(
+            "Transfer: epoch={} source={} source_epoch={} opens={} locks={} refused={} snapshot_digest={} promoted_at={}.",
+            transfer.epoch,
+            transfer.source_name,
+            transfer.source_epoch,
+            transfer.transferred_opens.len(),
+            transfer.transferred_locks.len(),
+            transfer.refused.len(),
+            transfer.snapshot_digest,
+            transfer.promoted_at
+        ));
+        for refused in &transfer.refused {
+            lines.push(format!("Refused for re-establishment: {refused}"));
+        }
+    }
+    lines
+}
+
+/// Operator-driven failover command. `fence` runs on the old commit server;
+/// `catchup` and `promote` run on the standby.
+fn handle_failover_command<S: ClientIo>(
+    stream: &mut S,
+    msg: &Message,
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    _user: &str,
+    local: &Option<std::net::SocketAddr>,
+) -> std::io::Result<()> {
+    let args: Vec<String> = msg
+        .args()
+        .iter()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let extra: Vec<&String> = args.iter().skip(1).collect();
+    let usage = "Usage: failover fence | catchup | promote | status";
+    match sub {
+        "status" => {
+            if !extra.is_empty() {
+                send_message_line(stream, "805379883", "%message%", &[("message", usage)])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            for line in failover_status_lines(root) {
+                send_message_line(stream, "301998065", "%line%", &[("line", &line)])?;
+            }
+            send_release(stream)?;
+            Ok(())
+        }
+        "fence" => {
+            if !extra.is_empty() {
+                send_message_line(stream, "805379883", "%message%", &[("message", usage)])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            match metadata::fence_server_identity(root) {
+                Ok(identity) => {
+                    send_message_line(
+                        stream,
+                        "301998066",
+                        "Fenced %name% at epoch %epoch%; writes and lock decisions are now refused and reads remain available. Run final catch-up on the standby, then promote it.",
+                        &[
+                            ("name", &identity.name),
+                            ("epoch", &identity.epoch.to_string()),
+                        ],
+                    )?;
+                }
+                Err(error) => {
+                    send_message_line(
+                        stream,
+                        "805379882",
+                        "Fencing refused: %error%",
+                        &[("error", &error.to_string())],
+                    )?;
+                }
+            }
+            send_release(stream)?;
+            Ok(())
+        }
+        "catchup" => {
+            if !extra.is_empty() {
+                send_message_line(stream, "805379883", "%message%", &[("message", usage)])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let identity = match metadata::load_server_identity(root) {
+                Ok(Some(identity)) => identity,
+                Ok(None) => {
+                    send_message_line(stream, "805379882", "Final catch-up refused: server identity is missing.", &[])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    send_message_line(stream, "805379882", "Final catch-up failed: %error%", &[("error", &error.to_string())])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            if identity.fenced || identity.role == "fenced" {
+                send_message_line(stream, "805379882", "Final catch-up refused: this server is fenced; run catch-up on the standby.", &[])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            if identity.promoted || identity.role == "commit" {
+                send_message_line(stream, "805379882", "Final catch-up refused: this server is already a commit server at epoch %epoch%; catch-up is for a standby.", &[("epoch", &identity.epoch.to_string())])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let Some(target) = forward_target() else {
+                send_message_line(stream, "805379882", "Final catch-up refused: set FORCECRAFT_COMMIT_SERVER or FORCECRAFT_MASTER to the fenced commit server.", &[])?;
+                send_release(stream)?;
+                return Ok(());
+            };
+            let claims = match fetch_fence_state(&target) {
+                Ok(claims) => claims,
+                Err(error) => {
+                    send_message_line(stream, "805379882", "Final catch-up failed: %error%", &[("error", &error)])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            if !claims.fenced {
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Final catch-up refused: commit server %name% at epoch %epoch% is not fenced; fence the old master before catch-up. Nothing was changed.",
+                    &[("name", &claims.name), ("epoch", &claims.epoch.to_string())],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            if claims.name == identity.name {
+                send_message_line(stream, "805379882", "Final catch-up refused: the source names this same server (%name%).", &[("name", &claims.name)])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            if claims.epoch <= identity.epoch {
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Final catch-up refused: fenced source epoch %source% does not advance this server's epoch %local%.",
+                    &[("source", &claims.epoch.to_string()), ("local", &identity.epoch.to_string())],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let pulled = match pull_remote_state(&target, root) {
+                Ok(pulled) => pulled,
+                Err(error) => {
+                    send_message_line(stream, "805379882", "Final catch-up failed: %error%", &[("error", &error)])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            let open_count = pulled.state.opened.len();
+            let lock_count = pulled
+                .state
+                .opened
+                .values()
+                .filter(|entry| opened_record_holds_lock(&pulled.state, entry))
+                .count();
+            let pulled_digest = pulled.payload_digest.clone();
+            if let Err(error) = install_replicated_state(root, state, pulled.state, pulled.frame_stamp) {
+                send_message_line(stream, "805379882", "Final catch-up failed: %error%", &[("error", &error.to_string())])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let stamp = match metadata::replication_stamp(root) {
+                Ok(Some(stamp)) => stamp,
+                Ok(None) => {
+                    send_message_line(stream, "805379882", "Final catch-up failed: the verified snapshot left no durable replication stamp.", &[])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    send_message_line(stream, "805379882", "Final catch-up failed: %error%", &[("error", &error.to_string())])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            if stamp.payload_digest != pulled_digest {
+                send_message_line(stream, "805379882", "Final catch-up failed: the durable replication stamp does not match the verified snapshot digest.", &[])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let source_address = if claims.address.is_empty() {
+                target.clone()
+            } else {
+                claims.address.clone()
+            };
+            let catchup = metadata::FailoverCatchup {
+                source_name: claims.name.clone(),
+                source_address,
+                fence_epoch: claims.epoch,
+                snapshot_timestamp: stamp.timestamp,
+                snapshot_digest: stamp.payload_digest.clone(),
+                verified_at: unix_now().max(0) as u64,
+            };
+            if let Err(error) = metadata::record_failover_catchup(root, &catchup) {
+                send_message_line(stream, "805379882", "Final catch-up failed to record verification: %error%", &[("error", &error.to_string())])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            send_message_line(
+                stream,
+                "301998069",
+                "Final catch-up verified from %source% at fenced epoch %epoch%: snapshot %ts% digest %digest%; %opens% open(s) and %locks% lock(s) are ready for transfer under the next epoch. The standby may now be promoted.",
+                &[
+                    ("source", &claims.name),
+                    ("epoch", &claims.epoch.to_string()),
+                    ("ts", &stamp.timestamp.to_string()),
+                    ("digest", &stamp.payload_digest),
+                    ("opens", &open_count.to_string()),
+                    ("locks", &lock_count.to_string()),
+                ],
+            )?;
+            send_release(stream)?;
+            Ok(())
+        }
+        "promote" => {
+            if !extra.is_empty() {
+                send_message_line(stream, "805379883", "%message%", &[("message", usage)])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let identity = match metadata::load_server_identity(root) {
+                Ok(Some(identity)) => identity,
+                Ok(None) => {
+                    send_message_line(stream, "805379882", "Promotion refused: server identity is missing.", &[])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    send_message_line(stream, "805379882", "Promotion failed: %error%", &[("error", &error.to_string())])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            if identity.fenced || identity.role == "fenced" {
+                send_message_line(stream, "805379882", "Promotion refused: a fenced server cannot be promoted; promote the standby.", &[])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let catchup = match metadata::load_failover_catchup(root) {
+                Ok(Some(catchup)) => catchup,
+                Ok(None) => {
+                    send_message_line(stream, "805379882", "Promotion refused: no verified final catch-up is recorded; run 'failover catchup' after fencing the old master.", &[])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    send_message_line(stream, "805379882", "Promotion failed: %error%", &[("error", &error.to_string())])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            let Some(new_epoch) = catchup.fence_epoch.checked_add(1) else {
+                send_message_line(stream, "805379882", "Promotion refused: the source epoch is exhausted.", &[])?;
+                send_release(stream)?;
+                return Ok(());
+            };
+            if identity.promoted && new_epoch <= identity.promoted_epoch.max(identity.epoch) {
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Promotion refused: this server was already promoted at epoch %epoch%; a second promotion without an epoch change is refused.",
+                    &[("epoch", &identity.promoted_epoch.max(identity.epoch).to_string())],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            if identity.role != "standby" {
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Promotion refused: this server is already a %role% server at epoch %epoch%; only a standby can be promoted.",
+                    &[("role", &identity.role), ("epoch", &identity.epoch.to_string())],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let stamp = match metadata::replication_stamp(root) {
+                Ok(Some(stamp)) => stamp,
+                Ok(None) => {
+                    send_message_line(stream, "805379882", "Promotion refused: no verified final snapshot is present; run 'failover catchup' first.", &[])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    send_message_line(stream, "805379882", "Promotion failed: %error%", &[("error", &error.to_string())])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            if stamp.payload_digest != catchup.snapshot_digest {
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Promotion refused: state changed after final catch-up (digest %current% != verified %verified%); run 'failover catchup' again.",
+                    &[("current", &stamp.payload_digest), ("verified", &catchup.snapshot_digest)],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let now = unix_now().max(0) as u64;
+            let original_opens: Vec<(String, OpenedFile)> = {
+                let st = state.read_ok();
+                st.opened
+                    .iter()
+                    .map(|(key, entry)| (key.clone(), entry.clone()))
+                    .collect()
+            };
+            let (transferred_opens, transferred_locks, refused) = {
+                let mut st = state.write_ok();
+                let result = transfer_opens_to_epoch(&mut st, new_epoch);
+                if let Err(error) = persist_locked(root, "state.json", &mut st) {
+                    for (key, entry) in &original_opens {
+                        st.opened.insert(key.clone(), entry.clone());
+                    }
+                    drop(st);
+                    send_message_line(
+                        stream,
+                        "805379882",
+                        "Promotion failed: open/lock transfer could not be saved: %error%",
+                        &[("error", &error.to_string())],
+                    )?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+                result
+            };
+            let transfer = metadata::FailoverTransfer {
+                epoch: new_epoch,
+                source_epoch: catchup.fence_epoch,
+                source_name: catchup.source_name.clone(),
+                source_address: catchup.source_address.clone(),
+                snapshot_digest: catchup.snapshot_digest.clone(),
+                transferred_opens: transferred_opens.clone(),
+                transferred_locks: transferred_locks.clone(),
+                refused: refused.clone(),
+                promoted_at: now,
+            };
+            let source_entry = metadata::TopologyRegistration {
+                name: catchup.source_name.clone(),
+                address: catchup.source_address.clone(),
+                role: "fenced".to_string(),
+                epoch: catchup.fence_epoch,
+                cursor: 0,
+                last_seen: now,
+            };
+            let promoted = match metadata::promote_server_identity(
+                root,
+                new_epoch,
+                &transfer,
+                Some(&source_entry),
+            ) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    // Restore the previous opens and durable state before
+                    // reporting failure; the identity was not switched.
+                    let mut st = state.write_ok();
+                    for (key, entry) in &original_opens {
+                        st.opened.insert(key.clone(), entry.clone());
+                    }
+                    if let Err(rollback) = persist_locked(root, "state.json", &mut st) {
+                        eprintln!(
+                            "forcecraft: failed to roll back open epoch after refused promotion: {rollback}"
+                        );
+                    }
+                    drop(st);
+                    send_message_line(
+                        stream,
+                        "805379882",
+                        "Promotion failed: %error%",
+                        &[("error", &error.to_string())],
+                    )?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            let address = if promoted.address.is_empty() {
+                advertised_addr(local)
+            } else {
+                promoted.address.clone()
+            };
+            send_message_line(
+                stream,
+                "301998071",
+                "Promoted %name% to commit server at new epoch %epoch%.",
+                &[("name", &promoted.name), ("epoch", &new_epoch.to_string())],
+            )?;
+            send_message_line(
+                stream,
+                "301998072",
+                "Reconnect: clients and brokers must reconnect to %address% at epoch %epoch%; the old master %source% is fenced at epoch %source_epoch%.",
+                &[
+                    ("address", &address),
+                    ("epoch", &new_epoch.to_string()),
+                    ("source", &catchup.source_name),
+                    ("source_epoch", &catchup.fence_epoch.to_string()),
+                ],
+            )?;
+            send_message_line(
+                stream,
+                "301998073",
+                "Transferred %opens% open(s) and %locks% lock(s) under epoch %epoch%; %refused% refused for re-establishment.",
+                &[
+                    ("opens", &transferred_opens.len().to_string()),
+                    ("locks", &transferred_locks.len().to_string()),
+                    ("epoch", &new_epoch.to_string()),
+                    ("refused", &refused.len().to_string()),
+                ],
+            )?;
+            for entry in &refused {
+                send_message_line(
+                    stream,
+                    "501998074",
+                    "Refused for re-establishment: %entry%",
+                    &[("entry", entry)],
+                )?;
+            }
+            if !catchup.source_address.is_empty() {
+                match send_failover_notice(
+                    &catchup.source_address,
+                    &promoted.name,
+                    &address,
+                    new_epoch,
+                ) {
+                    Ok(_) => {
+                        send_message_line(
+                            stream,
+                            "301998075",
+                            "Old master at %address% was told to send clients and brokers to the new commit server.",
+                            &[("address", &catchup.source_address)],
+                        )?;
+                    }
+                    Err(error) => {
+                        eprintln!("forcecraft: failover notice to old master failed: {error}");
+                        send_message_line(
+                            stream,
+                            "301998075",
+                            "Old master notice at %address% was not delivered: %error%. Clients and brokers must reconnect manually to %new_address%.",
+                            &[
+                                ("address", &catchup.source_address),
+                                ("error", &error),
+                                ("new_address", &address),
+                            ],
+                        )?;
+                    }
+                }
+            }
+            send_release(stream)?;
+            Ok(())
+        }
+        _ => {
+            send_message_line(stream, "805379883", "%message%", &[("message", usage)])?;
+            send_release(stream)?;
+            Ok(())
+        }
+    }
 }
 
 fn registration_refusal(stream: &mut impl Write, error: &str) -> std::io::Result<()> {
@@ -12719,7 +13583,7 @@ fn serve_registration<S: ClientIo>(
         send_release(stream)?;
         return Ok(());
     }
-    if topology_role(replica) != "commit" {
+    if effective_role(root, replica) != "commit" {
         registration_refusal(stream, "registration is accepted only by a commit server")?;
         send_release(stream)?;
         return Ok(());
@@ -12880,7 +13744,8 @@ fn spawn_standby_registration(root: String, target: String, name: String, addres
         .spawn(move || loop {
             // The first attempt waits one interval so a freshly started
             // standby settles before touching the commit server; every later
-            // attempt repeats at the same cadence.
+            // attempt repeats at the same cadence. Promotion stops the thread
+            // so a commit server does not keep announcing itself as a standby.
             let deadline = Instant::now() + interval;
             while Instant::now() < deadline {
                 if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
@@ -12890,6 +13755,13 @@ fn spawn_standby_registration(root: String, target: String, name: String, addres
                 std::thread::sleep(remaining.min(Duration::from_millis(200)));
             }
             if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                return;
+            }
+            if metadata::load_server_identity(&root)
+                .ok()
+                .flatten()
+                .is_some_and(|identity| identity.role != "standby" || identity.fenced)
+            {
                 return;
             }
             let _ = send_standby_registration(&target, &root, &name, &address);
@@ -13885,6 +14757,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     | "user-pull"
                     | "user-sync"
                     | "user-update"
+                    // Failover is an operator-local command on the standby;
+                    // it is never forwarded as a client write.
+                    | "user-failover"
             );
 
         // Maintenance mode keeps authentication and read-only inspection
@@ -13910,12 +14785,44 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             continue;
         }
 
+        // A fenced old master and an unpromoted standby refuse writes and
+        // lock decisions before any user/client registration or handler can
+        // run. Reads, authentication and signed replication reads stay open.
+        if !read_only {
+            if let Ok(Some(identity)) = metadata::load_server_identity(root) {
+                if identity.fenced || identity.role == "fenced" {
+                    if !fenced_command_allowed(&fname, read_only) {
+                        let text = fenced_refusal_text(&identity);
+                        send_message_line(&mut stream, "805379880", "%message%", &[("message", &text)])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                } else if identity.role == "standby"
+                    && !replica
+                    && !standby_command_allowed(&fname, read_only)
+                {
+                    let text = format!(
+                        "This server is a standby at epoch {}: writes and lock decisions are refused until operator-driven promotion.",
+                        identity.epoch
+                    );
+                    send_message_line(&mut stream, "805379881", "%message%", &[("message", &text)])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+            }
+        }
+        let replica_now = if !replica_allowed {
+            effective_replica(root, replica)
+        } else {
+            replica
+        };
+
         // Register the user and client the first time they speak. The common
         // case (already registered) needs only a read guard so concurrent
         // read-only commands do not serialise here. A command that will be
         // forwarded to the commit server or rejected by the replica policy
         // must not create local user/client state first.
-        if !user.is_empty() && !(replica && !replica_allowed) {
+        if !user.is_empty() && !(replica_now && !replica_allowed) {
             let workspace_func = matches!(
                 msg.func().unwrap_or(""),
                 "user-add"
@@ -14021,6 +14928,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // Internal replication endpoints authenticate with the
                 // configured shared secret inside their handler.
                 | "fc-dumpstate"
+                | "fc-fencestate"
+                | "fc-failover-notice"
                 | "fc-fetchblob"
                 | "fc-journal"
                 | "fc-register"
@@ -14126,7 +15035,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             continue;
         }
 
-        if replica && !replica_allowed {
+        if replica_now && !replica_allowed {
             // A supported write or lock decision is sent to the commit server
             // after the end user has authenticated here. Everything else gets
             // an explicit routing error. The replica never runs the local
@@ -14268,6 +15177,137 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     &user,
                     &client,
                 )?;
+                send_release(&mut stream)?;
+            }
+
+            "fc-fencestate" => {
+                if !stream.is_tls() && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
+                    send_message_line(&mut stream, "805379872", "Replication requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1).", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+                if expected.is_empty() {
+                    send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                match forcecraft::repl::verify_frame(
+                    &expected,
+                    msg.get_str("ts").unwrap_or_default(),
+                    msg.get_str("mac").unwrap_or_default(),
+                    forcecraft::repl::FENCE_STATE_REQUEST_PAYLOAD,
+                    forcecraft::repl::window_seconds_from_env(),
+                    false,
+                ) {
+                    Ok(forcecraft::repl::FrameAuth::Signed) => {}
+                    _ => {
+                        eprintln!("forcecraft: rejected fc-fencestate: invalid request signature");
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
+                let identity = match metadata::load_server_identity(root) {
+                    Ok(Some(identity)) => identity,
+                    Ok(None) => {
+                        send_message_line(&mut stream, "822220069", "%path% - fence state failed: %error%", &[("path", "fencestate"), ("error", "server identity is missing")])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    Err(error) => {
+                        send_message_line(&mut stream, "822220069", "%path% - fence state failed: %error%", &[("path", "fencestate"), ("error", &error.to_string())])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                };
+                let address = if identity.address.is_empty() {
+                    advertised_addr(&local)
+                } else {
+                    identity.address.clone()
+                };
+                let ts = forcecraft::repl::now_unix();
+                let fenced = identity.fenced || identity.role == "fenced";
+                let mac = forcecraft::repl::fence_state_mac(
+                    &expected,
+                    &identity.name,
+                    &identity.role,
+                    &address,
+                    identity.epoch,
+                    fenced,
+                    ts,
+                );
+                let mut reply = Message::new();
+                reply
+                    .put("func", "fc-fencestate")
+                    .put("name", identity.name.as_str())
+                    .put("role", identity.role.as_str())
+                    .put("address", address.as_str())
+                    .put("epoch", identity.epoch.to_string())
+                    .put("fenced", if fenced { "1" } else { "0" })
+                    .put("ts", ts.to_string())
+                    .put("mac", mac);
+                send(&mut stream, &reply)?;
+                send_release(&mut stream)?;
+            }
+
+            "fc-failover-notice" => {
+                if !stream.is_tls() && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
+                    send_message_line(&mut stream, "805379872", "Replication requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1).", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+                if expected.is_empty() {
+                    send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let claims = match forcecraft::repl::verify_failover_notice(
+                    &expected,
+                    msg.get_str("newName").unwrap_or_default(),
+                    msg.get_str("newAddress").unwrap_or_default(),
+                    msg.get_str("newEpoch").unwrap_or_default(),
+                    msg.get_str("ts").unwrap_or_default(),
+                    msg.get_str("mac").unwrap_or_default(),
+                    forcecraft::repl::window_seconds_from_env(),
+                ) {
+                    Ok(claims) => claims,
+                    Err(error) => {
+                        eprintln!("forcecraft: rejected fc-failover-notice: {error}");
+                        send_message_line(&mut stream, "805379883", "Failover notice refused: %error%", &[("error", &error)])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                };
+                let now = unix_now().max(0) as u64;
+                match metadata::notify_fenced_server(
+                    root,
+                    &claims.new_name,
+                    &claims.new_address,
+                    claims.new_epoch,
+                    now,
+                ) {
+                    Ok(_) => {
+                        send_message_line(
+                            &mut stream,
+                            "301998063",
+                            "Failover notice accepted: reconnect clients and brokers to %address% at epoch %epoch%.",
+                            &[
+                                ("address", &claims.new_address),
+                                ("epoch", &claims.new_epoch.to_string()),
+                            ],
+                        )?;
+                    }
+                    Err(error) => {
+                        send_message_line(
+                            &mut stream,
+                            "805379883",
+                            "Failover notice refused: %error%",
+                            &[("error", &error.to_string())],
+                        )?;
+                    }
+                }
                 send_release(&mut stream)?;
             }
 
@@ -17154,6 +18194,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         st.opened.insert(
                             local.clone(),
                             OpenedFile {
+                                epoch: server_epoch(root),
                                 depot_file: depot.clone(),
                                 action: "add".to_string(),
                                 local_file: local.clone(),
@@ -17338,6 +18379,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         st.opened.insert(
                             local.clone(),
                             OpenedFile {
+                                epoch: server_epoch(root),
                                 depot_file: depot.clone(),
                                 action: action.to_string(),
                                 local_file: local.clone(),
@@ -17613,6 +18655,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     st.opened.insert(
                         to_local.clone(),
                         OpenedFile {
+                            epoch: server_epoch(root),
                             depot_file: to_depot.clone(),
                             action: "move/add".to_string(),
                             local_file: to_local.clone(),
@@ -18100,6 +19143,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             st.opened.insert(
                                 local.clone(),
                                 OpenedFile {
+                                    epoch: server_epoch(root),
                                     depot_file: depot,
                                     action: action.to_string(),
                                     local_file: local.clone(),
@@ -18140,6 +19184,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         st.opened.insert(
                             path.clone(),
                             OpenedFile {
+                                epoch: server_epoch(root),
                                 depot_file: depot,
                                 action: "add".to_string(),
                                 local_file: path.clone(),
@@ -18468,6 +19513,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     st.opened.insert(
                         local.clone(),
                         OpenedFile {
+                            epoch: server_epoch(root),
                             depot_file: to_depot.clone(),
                             action: "branch".to_string(),
                             local_file: local,
@@ -19050,6 +20096,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             state.write_ok().opened.insert(
                                 local.clone(),
                                 OpenedFile {
+                                    epoch: server_epoch(root),
                                     depot_file: f.depot_file.clone(),
                                     action: f.action.clone(),
                                     local_file: local.clone(),
@@ -19798,30 +20845,108 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             continue 'session;
                         }
                     }
-                    let opened = {
+                    let authority_epoch = server_epoch(root);
+                    let outcome = {
                         let mut st = state.write_ok();
-                        match st.opened.get_mut(&local) {
-                            Some(o)
-                                if (o.client.is_empty() || o.client == client)
-                                    && o.depot_file == depot =>
-                            {
-                                o.locked = lock;
-                                true
+                        let matches_open = st
+                            .opened
+                            .get(&local)
+                            .map(|o| {
+                                (o.client.is_empty() || o.client == client)
+                                    && o.depot_file == depot
+                            })
+                            .unwrap_or(false);
+                        if !matches_open {
+                            Err(("not-open".to_string(), 0u64, String::new(), String::new()))
+                        } else {
+                            let open_epoch = st
+                                .opened
+                                .get(&local)
+                                .map(|o| o.epoch)
+                                .unwrap_or(0);
+                            if open_epoch != authority_epoch {
+                                Err((
+                                    "stale-epoch".to_string(),
+                                    open_epoch,
+                                    String::new(),
+                                    String::new(),
+                                ))
+                            } else {
+                                let mut conflict = None;
+                                if lock {
+                                    for (other_key, other) in st.opened.iter() {
+                                        if other_key == &local
+                                            || other.depot_file != depot
+                                            || (!other.client.is_empty()
+                                                && other.client == client)
+                                        {
+                                            continue;
+                                        }
+                                        if opened_record_holds_lock(&st, other) {
+                                            conflict = Some((
+                                                lock_owner_name(&st, &other.client),
+                                                other.client.clone(),
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some((owner, other_client)) = conflict {
+                                    Err((
+                                        "lock-conflict".to_string(),
+                                        authority_epoch,
+                                        owner,
+                                        other_client,
+                                    ))
+                                } else if let Some(o) = st.opened.get_mut(&local) {
+                                    o.locked = lock;
+                                    Ok(())
+                                } else {
+                                    Err(("not-open".to_string(), 0u64, String::new(), String::new()))
+                                }
                             }
-                            _ => false,
                         }
                     };
-                    if !opened {
-                        send_message_line(
-                            &mut stream,
-                            "554768766",
-                            "[%argc% - file(s)|File(s)] not opened on this client.",
-                            &[("argc", &arg)],
-                        )?;
-                    } else if lock {
-                        send_message_line(&mut stream, "285219092", "%depotFile% - locking", &[("depotFile", &depot)])?;
-                    } else {
-                        send_message_line(&mut stream, "285219096", "%depotFile% - unlocking", &[("depotFile", &depot)])?;
+                    match outcome {
+                        Ok(()) if lock => {
+                            send_message_line(&mut stream, "285219092", "%depotFile% - locking", &[("depotFile", &depot)])?;
+                        }
+                        Ok(()) => {
+                            send_message_line(&mut stream, "285219096", "%depotFile% - unlocking", &[("depotFile", &depot)])?;
+                        }
+                        Err((kind, open_epoch, _owner, _other_client)) if kind == "stale-epoch" => {
+                            send_message_line(
+                                &mut stream,
+                                "805379884",
+                                "%depotFile% - lock decision refused: open is at stale epoch %openEpoch%, this commit server is at epoch %epoch%; re-establish the open and lock under the current epoch.",
+                                &[
+                                    ("depotFile", &depot),
+                                    ("openEpoch", &open_epoch.to_string()),
+                                    ("epoch", &authority_epoch.to_string()),
+                                ],
+                            )?;
+                        }
+                        Err((kind, _, owner, other_client)) if kind == "lock-conflict" => {
+                            send_message_line(
+                                &mut stream,
+                                "805379885",
+                                "%depotFile% - exclusive lock refused: already held by %user%@%client% at epoch %epoch%.",
+                                &[
+                                    ("depotFile", &depot),
+                                    ("user", &owner),
+                                    ("client", &other_client),
+                                    ("epoch", &authority_epoch.to_string()),
+                                ],
+                            )?;
+                        }
+                        Err(_) => {
+                            send_message_line(
+                                &mut stream,
+                                "554768766",
+                                "[%argc% - file(s)|File(s)] not opened on this client.",
+                                &[("argc", &arg)],
+                            )?;
+                        }
                     }
                 }
                 send_release(&mut stream)?;
@@ -20110,6 +21235,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             st.opened.insert(
                                 local.clone(),
                                 OpenedFile {
+                                    epoch: server_epoch(root),
                                     depot_file: to_depot.clone(),
                                     action: "branch".to_string(),
                                     local_file: local.clone(),
@@ -20985,6 +22111,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         st.opened.insert(
                             local.clone(),
                             OpenedFile {
+                                epoch: server_epoch(root),
                                 depot_file: depot.clone(),
                                 action: "integrate".to_string(),
                                 local_file: local.clone(),
@@ -21963,6 +23090,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if !require_super(&mut stream, state, &user)? {
                     continue;
                 }
+                if let Ok(Some(identity)) = metadata::load_server_identity(root) {
+                    if identity.promoted && identity.role == "commit" {
+                        send_message_line(
+                            &mut stream,
+                            "805379886",
+                            "Pull refused: this server was promoted to the commit role at epoch %epoch%; a promoted commit server does not pull from the old master.",
+                            &[("epoch", &identity.epoch.to_string())],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 if let Ok(master) = std::env::var("FORCECRAFT_MASTER") {
                     if !master.is_empty() && !msg.args().iter().any(|a| *a == b"-l".as_slice()) {
                         match pull_remote_state(&master, root) {
@@ -22031,6 +23170,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             "user-journalfollow" => {
                 if !require_super(&mut stream, state, &user)? {
                     continue;
+                }
+                if let Ok(Some(identity)) = metadata::load_server_identity(root) {
+                    if identity.promoted && identity.role == "commit" {
+                        send_message_line(
+                            &mut stream,
+                            "805379886",
+                            "Journal follow refused: this server was promoted to the commit role at epoch %epoch%; a promoted commit server does not follow the old master.",
+                            &[("epoch", &identity.epoch.to_string())],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                 }
                 let master = std::env::var("FORCECRAFT_MASTER").unwrap_or_default();
                 if master.trim().is_empty() {
@@ -23929,15 +25080,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
-            "user-failover" | "user-failback" => {
+            "user-failover" => {
                 if !require_admin(&mut stream, state, &user)? {
                     continue;
                 }
-                let detail = if msg.func() == Some("user-failover") {
-                    "failover is not supported: this server is single-node and has no standby, promotion or failover-group state machine. Replica mode serves reads only and never promotes. Nothing was changed."
-                } else {
-                    "failback is not supported: this server is single-node and has no demotion or return-to-primary workflow. Nothing was changed."
-                };
+                handle_failover_command(&mut stream, &msg, root, state, &user, &local)?;
+            }
+
+            "user-failback" => {
+                if !require_admin(&mut stream, state, &user)? {
+                    continue;
+                }
+                let detail = "failback is not supported: this server is single-node and has no demotion or return-to-primary workflow. Nothing was changed.";
                 send_message_line(&mut stream, "301998051", detail, &[])?;
                 send_release(&mut stream)?;
             }
@@ -26858,6 +28012,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 st.opened.insert(
                                     local.clone(),
                                     OpenedFile {
+                                        epoch: server_epoch(root),
                                         depot_file: depot.clone(),
                                         action: "edit".to_string(),
                                         local_file: local.clone(),
@@ -27472,13 +28627,13 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "user-servers" | "user-repos" | "user-protects" | "user-counters"
         | "user-spec" | "user-list" | "user-review" | "user-reviews"
         | "user-logger" | "user-graph" | "user-unloaded" | "user-streamspec"
-        | "fc-dumpstate" | "fc-fetchblob" | "fc-journal" | "fc-register"
+        | "fc-dumpstate" | "fc-fencestate" | "fc-fetchblob" | "fc-journal" | "fc-register"
         | "user-journals" | "user-logtail" | "user-logstat" | "user-logschema"
         | "user-logparse" | "user-diskspace" | "user-dbverify" | "user-dbschema"
         | "user-lockstat" | "user-storage" | "user-upgrades" | "user-ping"
         | "user-heartbeat" | "user-topology" | "user-bgtask" | "user-license"
         | "user-extension" | "user-ldap" | "user-ldaps" | "user-ldapsync"
-        | "user-obliterate" | "user-failover" | "user-failback" | "user-zip"
+        | "user-obliterate" | "user-failback" | "user-zip"
         | "user-unzip" => true,
         // The template read is side-effect free; `-i` asks the server for the
         // input form and the follow-up save is a separate mutating request.
@@ -27505,6 +28660,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         }
         "user-property" => has("-l") && !has("-a") && !has("-d"),
         "user-motd" => !has("-i") && !has("-d"),
+        "user-failover" => args.first().map(String::as_str) == Some("status"),
         _ => false,
     }
 }
@@ -36163,6 +37319,7 @@ mod type_lock_tests {
         st.opened.insert(
             "/ws1/a.bin".to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: "//depot/a.bin".to_string(),
                 action: "edit".to_string(),
                 local_file: "/ws1/a.bin".to_string(),
@@ -36192,6 +37349,7 @@ mod type_lock_tests {
         st.opened.insert(
             "/ws1/a.bin".to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: "//depot/a.bin".to_string(),
                 action: "edit".to_string(),
                 local_file: "/ws1/a.bin".to_string(),
@@ -36265,6 +37423,7 @@ mod lock_enforcement_tests {
         kind: &str,
     ) -> OpenedFile {
         OpenedFile {
+            epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
             local_file: local.to_string(),
@@ -38763,6 +39922,7 @@ mod stream_creation_tests {
         st.opened.insert(
             format!("{workspace_s}/second.txt"),
             OpenedFile {
+                epoch: 0,
                 depot_file: "//depot/keep.txt".to_string(),
                 action: "edit".to_string(),
                 local_file: format!("{workspace_s}/second.txt"),
@@ -38820,6 +39980,7 @@ mod stream_creation_tests {
             st.opened.insert(
                 pending.clone(),
                 OpenedFile {
+                    epoch: 0,
                     depot_file: "//depot/pending.txt".to_string(),
                     action: "add".to_string(),
                     local_file: pending.clone(),
@@ -41548,6 +42709,7 @@ mod stability_tests {
         st.opened.insert(
             "/ws/a".to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: "//depot/a".to_string(),
                 action: "edit".to_string(),
                 local_file: "/ws/a".to_string(),
@@ -41560,6 +42722,7 @@ mod stability_tests {
         st.opened.insert(
             "/orphan/b".to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: "//depot/b".to_string(),
                 action: "edit".to_string(),
                 local_file: "/orphan/b".to_string(),
@@ -42210,6 +43373,7 @@ mod quota_tests {
 
     fn opened(depot: &str, local: &str, action: &str) -> OpenedFile {
         OpenedFile {
+            epoch: 0,
             depot_file: depot.to_string(),
             action: action.to_string(),
             local_file: local.to_string(),
@@ -42933,6 +44097,7 @@ mod resolve_tests {
         st.opened.insert(
             local.clone(),
             OpenedFile {
+                epoch: 0,
                 depot_file: depot.to_string(),
                 action: "edit".to_string(),
                 local_file: local.clone(),
@@ -43022,6 +44187,7 @@ mod resolve_tests {
         st.opened.insert(
             local.clone(),
             OpenedFile {
+                epoch: 0,
                 depot_file: depot.to_string(),
                 action: "edit".to_string(),
                 local_file: local.clone(),
@@ -43093,6 +44259,7 @@ mod resolve_tests {
         st.opened.insert(
             local.clone(),
             OpenedFile {
+                epoch: 0,
                 depot_file: depot.to_string(),
                 action: "edit".to_string(),
                 local_file: local.clone(),
@@ -43680,6 +44847,7 @@ mod resolve_tests {
         );
         assert_eq!(lines[2], "//ws1/file.txt - resolve skipped.");
         let opened = vec![OpenedFile {
+            epoch: 0,
             depot_file: "//depot/target.txt".to_string(),
             action: "branch".to_string(),
             local_file: local,
@@ -43790,6 +44958,7 @@ mod resolve_tests {
             format!("{local} - edit from //depot/source.txt#2")
         );
         let opened = vec![OpenedFile {
+            epoch: 0,
             depot_file: "//depot/target.txt".to_string(),
             action: "branch".to_string(),
             local_file: local,
@@ -43944,6 +45113,7 @@ mod resolve_tests {
     fn submit_is_blocked_while_unresolved_and_allowed_after_accept() {
         let (mut st, local) = conflicted_state("local edit");
         let opened = vec![OpenedFile {
+            epoch: 0,
             depot_file: "//depot/target.txt".to_string(),
             action: "branch".to_string(),
             local_file: local,
@@ -43976,6 +45146,7 @@ mod resolve_tests {
     fn revert_and_submit_cleanup_remove_records() {
         let (mut st, local) = conflicted_state("local edit");
         let opened = vec![OpenedFile {
+            epoch: 0,
             depot_file: "//depot/target.txt".to_string(),
             action: "branch".to_string(),
             local_file: local,
@@ -44008,6 +45179,7 @@ mod legacy_open_tests {
 
     fn open(local: &str) -> OpenedFile {
         OpenedFile {
+            epoch: 0,
             depot_file: "//depot/f.txt".to_string(),
             action: "edit".to_string(),
             local_file: local.to_string(),
@@ -46474,6 +47646,7 @@ mod replication_tests {
 
     fn opened_record(depot: &str) -> OpenedFile {
         OpenedFile {
+            epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
             local_file: format!("/ws/{}", depot.trim_start_matches("//depot/")),
@@ -48093,6 +49266,7 @@ mod parity_tests {
 
     fn opened_file(depot: &str, client: &str, local: &str, locked: bool) -> OpenedFile {
         OpenedFile {
+            epoch: 0,
             depot_file: depot.to_string(),
             action: "edit".to_string(),
             local_file: local.to_string(),
@@ -49431,6 +50605,7 @@ mod metadata_read_tests {
         state.opened.insert(
             "/ws/pending.bin".to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: "//depot/pending.bin".to_string(),
                 action: "add".to_string(),
                 local_file: "/ws/pending.bin".to_string(),
@@ -49443,6 +50618,7 @@ mod metadata_read_tests {
         state.opened.insert(
             "/ws/dir/b.txt".to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: "//depot/dir/b.txt".to_string(),
                 action: "edit".to_string(),
                 local_file: "/ws/dir/b.txt".to_string(),
@@ -49455,6 +50631,7 @@ mod metadata_read_tests {
         state.opened.insert(
             "/other/dir/b.txt".to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: "//depot/dir/b.txt".to_string(),
                 action: "edit".to_string(),
                 local_file: "/other/dir/b.txt".to_string(),
@@ -49591,6 +50768,7 @@ mod metadata_read_tests {
         state.opened.insert(
             "/ws/src/hello.txt".to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: "//proj/dev/src/hello.txt".to_string(),
                 action: "edit".to_string(),
                 local_file: "/ws/src/hello.txt".to_string(),
@@ -50074,6 +51252,7 @@ mod lazy_write_tests {
                 state.opened.insert(
                     local.to_string(),
                     OpenedFile {
+                        epoch: 0,
                         depot_file: depot.to_string(),
                         action: "edit".to_string(),
                         local_file: local.to_string(),
@@ -50151,6 +51330,7 @@ mod lazy_write_tests {
             state.opened.insert(
                 local.to_string(),
                 OpenedFile {
+                    epoch: 0,
                     depot_file: depot.to_string(),
                     action: "edit".to_string(),
                     local_file: local.to_string(),
@@ -50305,6 +51485,7 @@ mod lazy_write_tests {
         seed.opened.insert(
             local.to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: depot.to_string(),
                 action: "edit".to_string(),
                 local_file: local.to_string(),
@@ -50398,6 +51579,7 @@ mod lazy_write_tests {
         seed.opened.insert(
             local.to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: depot.to_string(),
                 action: "edit".to_string(),
                 local_file: local.to_string(),
@@ -50611,6 +51793,7 @@ mod lazy_write_tests {
                 state.opened.insert(
                     local.to_string(),
                     OpenedFile {
+                        epoch: 0,
                         depot_file: depot.to_string(),
                         action: "edit".to_string(),
                         local_file: local.to_string(),
@@ -50973,6 +52156,7 @@ mod lazy_write_tests {
             state.opened.insert(
                 "/ws/a.txt".to_string(),
                 OpenedFile {
+                    epoch: 0,
                     depot_file: a.to_string(),
                     action: "edit".to_string(),
                     local_file: "/ws/a.txt".to_string(),
@@ -50985,6 +52169,7 @@ mod lazy_write_tests {
             state.opened.insert(
                 "/ws/b.txt".to_string(),
                 OpenedFile {
+                    epoch: 0,
                     depot_file: b.to_string(),
                     action: "edit".to_string(),
                     local_file: "/ws/b.txt".to_string(),
@@ -51684,6 +52869,7 @@ mod lazy_write_tests {
             state.opened.insert(
                 local.to_string(),
                 OpenedFile {
+                    epoch: 0,
                     depot_file: depot.to_string(),
                     action: "edit".to_string(),
                     local_file: local.to_string(),
@@ -51899,6 +53085,7 @@ mod lazy_write_tests {
                 state.opened.insert(
                     local.to_string(),
                     OpenedFile {
+                        epoch: 0,
                         depot_file: depot.to_string(),
                         action: "edit".to_string(),
                         local_file: local.to_string(),
@@ -52082,6 +53269,7 @@ mod lazy_write_tests {
             state.opened.insert(
                 local.to_string(),
                 OpenedFile {
+                    epoch: 0,
                     depot_file: depot.to_string(),
                     action: "add".to_string(),
                     local_file: local.to_string(),
@@ -53710,6 +54898,7 @@ mod download_resume_tests {
             state.opened.insert(
                 local.clone(),
                 OpenedFile {
+                    epoch: 0,
                     depot_file: "//depot/a.bin".to_string(),
                     action: "edit".to_string(),
                     local_file: local,
@@ -55223,7 +56412,7 @@ mod admin_surface_tests {
             ("user-ldaps", &[], "LDAPS: disabled"),
             ("user-ldapsync", &[], "LDAP sync: unavailable"),
             ("user-obliterate", &["-y", "//depot/a.txt"], "obliterate is not supported"),
-            ("user-failover", &[], "failover is not supported"),
+            ("user-failover", &["status"], "Failover: name="),
             ("user-failback", &[], "failback is not supported"),
             ("user-zip", &[], "zip is not supported"),
             ("user-unzip", &[], "unzip is not supported"),
@@ -55273,7 +56462,7 @@ mod admin_surface_tests {
         let lines = topology_server_lines(&root_s, false, &None, 100, 5, 3, 1).unwrap();
         let rendered = lines.join("\n");
         assert!(
-            rendered.contains("Topology: 2 server(s) registered; metadata only"),
+            rendered.contains("Topology: 2 server(s) registered; read-only status"),
             "{rendered}"
         );
         assert!(
@@ -55353,6 +56542,7 @@ mod admin_surface_tests {
             st.opened.insert(
                 "ws1|//depot/a.txt".to_string(),
                 OpenedFile {
+                    epoch: 0,
                     depot_file: "//depot/a.txt".to_string(),
                     action: "edit".to_string(),
                     local_file: "/ws/ws1/a.txt".to_string(),
@@ -56249,6 +57439,7 @@ mod charset_protocol_tests {
         initial.opened.insert(
             "/ws/a.txt".to_string(),
             OpenedFile {
+                epoch: 0,
                 depot_file: "//depot/a.txt".to_string(),
                 action: "edit".to_string(),
                 local_file: "/ws/a.txt".to_string(),

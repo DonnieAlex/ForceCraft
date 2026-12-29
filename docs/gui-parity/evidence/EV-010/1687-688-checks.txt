@@ -1,0 +1,17 @@
+#688 checks
+
+All run with four-thread/four-core cap and the dedicated target directory.
+
+PASS  cargo check --workspace
+PASS  cargo test -p forcecraft --lib (246 passed)
+PASS  cargo test -p forcecraft --bin forcecraft (523 passed, 1 ignored)
+PASS  cargo test -p forcecraft --test replication_forward --test server_cli (19 + 5 passed)
+PASS  cargo test -p forcecraft-client --bin fcc (74 passed)
+PASS  scripts/parity.sh --fcc-only (42 passed, 0 failed)
+PASS  scripts/parity-authz.sh --fcc-only (70 passed, 0 failed)
+PASS  scripts/parity-server.sh (81 passed, 0 failed)
+PASS  scripts/replication-failover-drill.sh (11 steps, PASS)
+PASS  bash -n scripts/replication-failover-drill.sh
+PASS  scripts/check-original-prose.sh
+PASS  scripts/check-evidence-index.sh (after adding 1681-1690)
+PASS  git diff --check

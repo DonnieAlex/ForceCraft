@@ -1,9 +1,11 @@
 # Decision 0013 — Replication failover is operator-driven, not automatic
 
-Status: accepted 2026-12-13. Issues: #674 (umbrella), #687 (topology),
-#688 (failover and lock transfer), #689 (reverse resync). Supersedes the
-"out of scope" wording for failover only; the rest of the replication
-boundary is unchanged.
+Status: accepted 2026-12-13. Implemented for fencing, verified final
+catch-up, promotion and open/lock transfer in #688 (operator-driven, epoch
+increase on freeze, second promotion refused without a new epoch). Issues: #674
+(umbrella), #687 (topology), #688 (failover and lock transfer), #689 (reverse
+resync remains). Supersedes the "out of scope" wording for failover only; the
+rest of the replication boundary is unchanged.
 
 ## 1. Question
 

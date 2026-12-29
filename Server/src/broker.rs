@@ -2987,6 +2987,33 @@ fn flush2_for(flush1: &Message) -> Message {
     reply
 }
 
+/// Return the reconnect line carried by a server's fenced/stale-master
+/// refusal. The broker relays the record to the client unchanged and logs the
+/// notice so its operator can point the broker at the promoted commit server.
+fn frame_failover_reconnect_notice(frame: &Message) -> Option<String> {
+    let mut text = String::new();
+    for (key, value) in &frame.fields {
+        if key == b"message" || key == b"fmt0" || key == b"reason" {
+            text.push_str(&String::from_utf8_lossy(value));
+            text.push(' ');
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("is fenced at epoch")
+        && !lower.contains("reconnect clients and brokers")
+    {
+        return None;
+    }
+    let cleaned: String = text
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    Some(format!(
+        "failover: target returned a fenced/stale-master refusal; reconnect required: {}",
+        cleaned.trim()
+    ))
+}
+
 fn frame_mentions_auth_failure(frame: &Message) -> bool {
     let mut text = String::new();
     for (key, value) in &frame.fields {
@@ -3167,6 +3194,11 @@ fn run_remote(
                         .write(&frame)
                         .map_err(|e| format!("upstream -> client: {e}"))?;
                     break;
+                }
+                if frame.func() == Some("client-Message") {
+                    if let Some(notice) = frame_failover_reconnect_notice(&frame) {
+                        state.log(&notice);
+                    }
                 }
                 client
                     .write(&frame)

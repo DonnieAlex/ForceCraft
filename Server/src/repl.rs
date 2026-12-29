@@ -584,6 +584,277 @@ pub fn verify_registration(
     })
 }
 
+/// Fixed payload signed by an `fc-fencestate` request.
+///
+/// Failover catch-up asks the old master for a signed statement that it is
+/// fenced at a given epoch before pulling the final snapshot. The request is a
+/// read-only metadata query and signs this literal string.
+pub const FENCE_STATE_REQUEST_PAYLOAD: &str = "fc-fencestate";
+
+/// Joiner for the signed statement of a server's current fence state.
+///
+/// The response binds the server name, role, address, epoch, fence flag and
+/// timestamp:
+///
+/// ```text
+/// "fc-fencestate:" || name || "\n" || role || "\n" || address || "\n"
+///                  || epoch || "\n" || fenced || "\n" || timestamp
+/// ```
+///
+/// `fenced` is `1` or `0`. Identifiers and the address reject whitespace and
+/// control bytes, so the newline separators cannot be shifted.
+pub const FENCE_STATE_DOMAIN: &str = "fc-fencestate:";
+
+/// Fields from a verified server fence-state statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FenceStateClaims {
+    pub name: String,
+    pub role: String,
+    pub address: String,
+    pub epoch: u64,
+    pub fenced: bool,
+}
+
+fn valid_server_field(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| !byte.is_ascii_control() && !byte.is_ascii_whitespace())
+}
+
+fn valid_server_address(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value == value.trim()
+        && !value
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+}
+
+/// Exact bytes covered by one fence-state statement MAC.
+pub fn fence_state_signed_input(
+    name: &str,
+    role: &str,
+    address: &str,
+    epoch: u64,
+    fenced: bool,
+    timestamp: u64,
+) -> Vec<u8> {
+    let mut input = FENCE_STATE_DOMAIN.as_bytes().to_vec();
+    input.extend_from_slice(name.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(role.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(address.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(epoch.to_string().as_bytes());
+    input.push(b'\n');
+    input.push(if fenced { b'1' } else { b'0' });
+    input.push(b'\n');
+    input.extend_from_slice(timestamp.to_string().as_bytes());
+    input
+}
+
+/// Lowercase-hex HMAC for one fence-state statement.
+pub fn fence_state_mac(
+    secret: &str,
+    name: &str,
+    role: &str,
+    address: &str,
+    epoch: u64,
+    fenced: bool,
+    timestamp: u64,
+) -> String {
+    let tag = hmac_sha256(
+        secret.as_bytes(),
+        &fence_state_signed_input(name, role, address, epoch, fenced, timestamp),
+    );
+    tag.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Verify a signed fence-state statement, including shape and clock window.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_fence_state(
+    secret: &str,
+    name: &str,
+    role: &str,
+    address: &str,
+    epoch: &str,
+    fenced: &str,
+    timestamp: &str,
+    mac: &str,
+    window_seconds: u64,
+) -> Result<FenceStateClaims, String> {
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    if !valid_replica_id(name) {
+        return Err("invalid fence-state server name".to_string());
+    }
+    if !valid_server_field(role) {
+        return Err("invalid fence-state server role".to_string());
+    }
+    if !valid_server_address(address) {
+        return Err("invalid fence-state server address".to_string());
+    }
+    let epoch_value: u64 = epoch
+        .trim()
+        .parse()
+        .map_err(|_| "invalid fence-state epoch".to_string())?;
+    let fenced_value = match fenced.trim() {
+        "1" => true,
+        "0" => false,
+        _ => return Err("invalid fence-state flag".to_string()),
+    };
+    let timestamp_value: u64 = timestamp
+        .trim()
+        .parse()
+        .map_err(|_| "invalid replication timestamp".to_string())?;
+    let expected = fence_state_mac(
+        secret,
+        name,
+        role,
+        address,
+        epoch_value,
+        fenced_value,
+        timestamp_value,
+    );
+    let expected = decode_hex_32(&expected).expect("computed MAC is always 64 hex digits");
+    let received =
+        decode_hex_32(mac.trim()).ok_or_else(|| "invalid replication MAC".to_string())?;
+    if !constant_time_eq(&expected, &received) {
+        return Err("replication MAC mismatch".to_string());
+    }
+    if now_unix().abs_diff(timestamp_value) > window_seconds {
+        return Err(format!(
+            "replication timestamp is outside the {window_seconds}s window"
+        ));
+    }
+    Ok(FenceStateClaims {
+        name: name.to_string(),
+        role: role.to_string(),
+        address: address.to_string(),
+        epoch: epoch_value,
+        fenced: fenced_value,
+    })
+}
+
+/// Build a signed `fc-fencestate` request. No secret travels on the wire.
+pub fn fence_state_request(secret: &str) -> Message {
+    let mut request = Message::new();
+    request.put("func", "fc-fencestate");
+    if !secret.is_empty() {
+        let (ts, mac) = sign_frame(secret, FENCE_STATE_REQUEST_PAYLOAD);
+        request.put("ts", ts.to_string()).put("mac", mac);
+    }
+    request
+}
+
+/// Joiner for the signed failover notice sent to the fenced old master.
+///
+/// ```text
+/// "fc-failover-notice:" || new_name || "\n" || new_address || "\n"
+///                       || new_epoch || "\n" || timestamp
+/// ```
+pub const FAILOVER_NOTICE_DOMAIN: &str = "fc-failover-notice:";
+
+/// Fields from a verified failover notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailoverNoticeClaims {
+    pub new_name: String,
+    pub new_address: String,
+    pub new_epoch: u64,
+}
+
+/// Exact bytes covered by one failover notice MAC.
+pub fn failover_notice_signed_input(
+    new_name: &str,
+    new_address: &str,
+    new_epoch: u64,
+    timestamp: u64,
+) -> Vec<u8> {
+    let mut input = FAILOVER_NOTICE_DOMAIN.as_bytes().to_vec();
+    input.extend_from_slice(new_name.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(new_address.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(new_epoch.to_string().as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(timestamp.to_string().as_bytes());
+    input
+}
+
+/// Lowercase-hex HMAC for one failover notice.
+pub fn failover_notice_mac(
+    secret: &str,
+    new_name: &str,
+    new_address: &str,
+    new_epoch: u64,
+    timestamp: u64,
+) -> String {
+    let tag = hmac_sha256(
+        secret.as_bytes(),
+        &failover_notice_signed_input(new_name, new_address, new_epoch, timestamp),
+    );
+    tag.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Verify a signed failover notice, including shape and clock window.
+pub fn verify_failover_notice(
+    secret: &str,
+    new_name: &str,
+    new_address: &str,
+    new_epoch: &str,
+    timestamp: &str,
+    mac: &str,
+    window_seconds: u64,
+) -> Result<FailoverNoticeClaims, String> {
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    if !valid_replica_id(new_name) {
+        return Err("invalid failover notice server name".to_string());
+    }
+    if !valid_server_address(new_address) {
+        return Err("invalid failover notice server address".to_string());
+    }
+    let epoch_value: u64 = new_epoch
+        .trim()
+        .parse()
+        .map_err(|_| "invalid failover notice epoch".to_string())?;
+    if epoch_value == 0 {
+        return Err("failover notice epoch must be positive".to_string());
+    }
+    let timestamp_value: u64 = timestamp
+        .trim()
+        .parse()
+        .map_err(|_| "invalid replication timestamp".to_string())?;
+    let expected = failover_notice_mac(
+        secret,
+        new_name,
+        new_address,
+        epoch_value,
+        timestamp_value,
+    );
+    let expected = decode_hex_32(&expected).expect("computed MAC is always 64 hex digits");
+    let received =
+        decode_hex_32(mac.trim()).ok_or_else(|| "invalid replication MAC".to_string())?;
+    if !constant_time_eq(&expected, &received) {
+        return Err("replication MAC mismatch".to_string());
+    }
+    if now_unix().abs_diff(timestamp_value) > window_seconds {
+        return Err(format!(
+            "replication timestamp is outside the {window_seconds}s window"
+        ));
+    }
+    Ok(FailoverNoticeClaims {
+        new_name: new_name.to_string(),
+        new_address: new_address.to_string(),
+        new_epoch: epoch_value,
+    })
+}
+
 /// Build an `fc-dumpstate` request.
 ///
 /// Signed mode sends only `func`, `ts`, and `mac`; the MAC covers
@@ -1259,6 +1530,145 @@ mod tests {
             &now.to_string(),
             "",
             300
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fence_state_signature_binds_identity_epoch_flag_and_window() {
+        let now = now_unix();
+        let mac = fence_state_mac(
+            "s3cret",
+            "master-node",
+            "fenced",
+            "127.0.0.1:1666",
+            4,
+            true,
+            now,
+        );
+        assert_eq!(
+            verify_fence_state(
+                "s3cret",
+                "master-node",
+                "fenced",
+                "127.0.0.1:1666",
+                "4",
+                "1",
+                &now.to_string(),
+                &mac,
+                300,
+            ),
+            Ok(FenceStateClaims {
+                name: "master-node".to_string(),
+                role: "fenced".to_string(),
+                address: "127.0.0.1:1666".to_string(),
+                epoch: 4,
+                fenced: true,
+            })
+        );
+        for (name, role, address, epoch, fenced) in [
+            ("other-node", "fenced", "127.0.0.1:1666", "4", "1"),
+            ("master-node", "commit", "127.0.0.1:1666", "4", "1"),
+            ("master-node", "fenced", "127.0.0.1:1667", "4", "1"),
+            ("master-node", "fenced", "127.0.0.1:1666", "5", "1"),
+            ("master-node", "fenced", "127.0.0.1:1666", "4", "0"),
+        ] {
+            assert!(
+                verify_fence_state(
+                    "s3cret",
+                    name,
+                    role,
+                    address,
+                    epoch,
+                    fenced,
+                    &now.to_string(),
+                    &mac,
+                    300,
+                )
+                .is_err(),
+                "tampered fence state was accepted: {name} {role} {address} {epoch} {fenced}"
+            );
+        }
+        assert!(verify_fence_state(
+            "s3cret",
+            "master-node",
+            "fenced",
+            "127.0.0.1:1666",
+            "4",
+            "1",
+            &now.saturating_sub(301).to_string(),
+            &mac,
+            300,
+        )
+        .is_err());
+        assert!(verify_fence_state(
+            "s3cret",
+            "master-node",
+            "fenced",
+            "127.0.0.1:1666",
+            "4",
+            "yes",
+            &now.to_string(),
+            &mac,
+            300,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn failover_notice_signature_binds_new_commit_and_window() {
+        let now = now_unix();
+        let mac = failover_notice_mac("s3cret", "new-node", "127.0.0.1:1667", 2, now);
+        assert_eq!(
+            verify_failover_notice(
+                "s3cret",
+                "new-node",
+                "127.0.0.1:1667",
+                "2",
+                &now.to_string(),
+                &mac,
+                300,
+            ),
+            Ok(FailoverNoticeClaims {
+                new_name: "new-node".to_string(),
+                new_address: "127.0.0.1:1667".to_string(),
+                new_epoch: 2,
+            })
+        );
+        for (name, address, epoch) in [
+            ("other-node", "127.0.0.1:1667", "2"),
+            ("new-node", "127.0.0.1:1668", "2"),
+            ("new-node", "127.0.0.1:1667", "3"),
+        ] {
+            assert!(verify_failover_notice(
+                "s3cret",
+                name,
+                address,
+                epoch,
+                &now.to_string(),
+                &mac,
+                300,
+            )
+            .is_err());
+        }
+        assert!(verify_failover_notice(
+            "s3cret",
+            "new-node",
+            "127.0.0.1:1667",
+            "2",
+            &now.saturating_sub(301).to_string(),
+            &mac,
+            300,
+        )
+        .is_err());
+        assert!(verify_failover_notice(
+            "",
+            "new-node",
+            "127.0.0.1:1667",
+            "2",
+            &now.to_string(),
+            &mac,
+            300,
         )
         .is_err());
     }
