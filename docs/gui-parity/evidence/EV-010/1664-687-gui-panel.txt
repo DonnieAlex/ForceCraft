@@ -1,0 +1,37 @@
+Issue #687 desktop topology panel
+
+Commands:
+  taskset -c 0,8,16,24 bash -c 'cargo test -p forcecraft-gui topology -- --test-threads=4'
+  taskset -c 0,8,16,24 bash -c 'cargo test -p forcecraft-gui -- --test-threads=4'
+
+Results:
+  focused topology test: 1 passed, 0 failed
+  full GUI suite: 538 passed, 0 failed, 1 ignored
+
+Panel implementation:
+- Tools > Administration > Server Topology... opens the read-only Topology
+  section inside the existing administration panel. Wire read: user-topology
+  with no arguments, the same command as fcc topology.
+- Rows render only parsed Server: lines from the live reply with columns Name,
+  Role, Address, Epoch, Cursor, Lag, Health and Last seen. A stale row shows
+  "stale: <reason>" in the warning color.
+- States: NotRead, Loading, Empty ("No servers reported by the live registry.
+  No nodes are invented for an empty reply."), Unreachable ("Unreachable:
+  <reason>") and Rows(parsed rows). An unreachable or disconnected read never
+  reuses old rows or synthesizes a node.
+- Copy Diagnostics includes the == Topology == section, the command text
+  fcc topology and the loaded rows.
+
+Focused test coverage in
+admin_panel_tests::topology_panel_renders_only_reported_rows_with_stale_and_unreachable_states:
+- parses exactly two reported rows and verifies name, role, cursor, lag, live
+  and stale health, and the explicit heartbeat stale reason;
+- diagnostics text includes the Topology section, command and stale row;
+- a loaded empty reply yields Empty;
+- a read error yields Unreachable with the server error;
+- disconnected yields Unreachable("not connected to a server");
+- fresh panel yields NotRead and pending yields Loading.
+
+The admin section/menu test also verifies Topology wire, super requirement and
+the Server Topology menu entry. No live GUI frame was captured in this lane;
+the panel state and parsing are covered by the GUI suite.

@@ -72,6 +72,13 @@ fn spawn_server(root: &std::path::Path, port: u16, env: &[(&str, &str)]) -> Chil
         .env("FORCECRAFT_ALLOW_PLAIN_REPLICATION", "1")
         .env_remove("FORCECRAFT_REPLICA")
         .env_remove("FORCECRAFT_READ_ONLY")
+        .env_remove("FORCECRAFT_SERVER_NAME")
+        .env_remove("FORCECRAFT_TOPOLOGY_STALE_SECONDS")
+        .env_remove("FORCECRAFT_REGISTRATION_INTERVAL_SECONDS")
+        .env_remove("FORCECRAFT_MASTER")
+        .env_remove("FORCECRAFT_COMMIT_SERVER")
+        .env_remove("FORCECRAFT_FORWARD_USERS")
+        .env_remove("FORCECRAFT_JOURNAL_ID")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     for (name, value) in env {
@@ -1793,5 +1800,192 @@ fn replication_journal_follow_rolls_back_a_failed_save_and_refuses_a_broken_chai
     assert!(
         text.contains("journal refused"),
         "a forged journal request was not refused: {text:?}"
+    );
+}
+
+fn topology_text(server: &Server) -> String {
+    message_text(&request(server, &command("user-topology", &[])))
+}
+
+fn wait_for_topology<F: Fn(&str) -> bool>(
+    server: &Server,
+    predicate: F,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = topology_text(server);
+        if predicate(&text) {
+            return text;
+        }
+        if Instant::now() >= deadline {
+            panic!("topology did not reach the expected state: {text}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A standby registers with the commit server, reports its journal cursor and
+/// lag, goes stale with an explicit reason when stopped, and both the commit
+/// identity and the stale registry survive a commit-server restart. A forged
+/// registration is refused and never creates an invented node.
+#[test]
+fn replication_topology_registers_refreshes_marks_stale_and_survives_restart() {
+    let commit_env: &[(&str, &str)] = &[
+        ("FORCECRAFT_SERVER_NAME", "commit-node"),
+        ("FORCECRAFT_JOURNAL_ID", "journal-source"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+        ("FORCECRAFT_TOPOLOGY_STALE_SECONDS", "2"),
+        ("FORCECRAFT_REGISTRATION_INTERVAL_SECONDS", "1"),
+    ];
+    let mut commit = Server::start(commit_env, "topology-commit");
+    let standby_env: Vec<(&str, &str)> = vec![
+        ("FORCECRAFT_SERVER_NAME", "standby-node"),
+        ("FORCECRAFT_MASTER", commit.addr.as_str()),
+        ("FORCECRAFT_COMMIT_SERVER", commit.addr.as_str()),
+        ("FORCECRAFT_TOPOLOGY_STALE_SECONDS", "2"),
+        ("FORCECRAFT_REGISTRATION_INTERVAL_SECONDS", "1"),
+    ];
+    let mut standby = Server::start(&standby_env, "topology-standby");
+
+    let text = wait_for_topology(
+        &commit,
+        |text| text.contains("name=standby-node") && text.contains("health=live"),
+        Duration::from_secs(10),
+    );
+    assert!(
+        text.contains(&format!(
+            "Server: name=commit-node role=commit address={} epoch=0 cursor=0 lag=0 health=live",
+            commit.addr
+        )),
+        "commit identity was not reported from the persisted record: {text}"
+    );
+    let standby_line = text
+        .lines()
+        .find(|line| line.contains("name=standby-node"))
+        .unwrap_or_else(|| panic!("standby row missing: {text}"));
+    assert!(
+        standby_line.contains("role=standby")
+            && standby_line.contains(&format!("address={}", standby.addr))
+            && standby_line.contains("cursor=0 lag=0 health=live"),
+        "standby role, address, cursor or lag were not reported: {text}"
+    );
+
+    // A journal record advances the commit head; the standby's reported cursor
+    // still sits at zero, so lag is visible before it follows the journal.
+    let body = b"topology journal body".to_vec();
+    seed_submitted_file(
+        &commit,
+        "//depot/topo.txt",
+        &String::from_utf8_lossy(&body),
+    );
+    journal_commit(&commit, "//depot/topo.txt", &body, 1);
+    let text = wait_for_topology(
+        &commit,
+        |text| text.contains("name=standby-node") && text.contains("cursor=0 lag=1"),
+        Duration::from_secs(6),
+    );
+    assert!(
+        text.contains(&format!(
+            "Server: name=commit-node role=commit address={} epoch=0 cursor=1 lag=0 health=live",
+            commit.addr
+        )),
+        "commit journal cursor did not advance: {text}"
+    );
+
+    // Following the journal advances the standby cursor; its next registration
+    // refreshes the registry and clears the lag.
+    let followed = journal_follow(&standby);
+    assert!(
+        followed.contains("Followed 1 journal change(s); cursor is 1"),
+        "standby did not follow the journal: {followed:?}"
+    );
+    let text = wait_for_topology(
+        &commit,
+        |text| text.contains("name=standby-node") && text.contains("cursor=1 lag=0"),
+        Duration::from_secs(8),
+    );
+    assert!(
+        text.contains("name=standby-node role=standby")
+            && text.contains("health=live"),
+        "refreshed standby was not live: {text}"
+    );
+
+    // Stopping the standby leaves the persisted entry visible with an explicit
+    // stale reason after the configured timeout.
+    standby.stop();
+    std::thread::sleep(Duration::from_millis(3_300));
+    let text = topology_text(&commit);
+    assert!(
+        text.contains("Server: name=standby-node role=standby")
+            && text.contains("health=stale")
+            && text.contains("reason=no heartbeat for")
+            && text.contains("stale after 2s"),
+        "stopped standby was not marked stale with a reason: {text}"
+    );
+
+    // An unauthenticated registration frame is refused and contributes no node.
+    let mut forged = Message::new();
+    forged
+        .put("func", "fc-register")
+        .put("name", "ghost-node")
+        .put("address", "127.0.0.1:45999")
+        .put("role", "standby")
+        .put("epoch", "0")
+        .put("cursor", "0")
+        .put("ts", forcecraft::repl::now_unix().to_string())
+        .put("mac", "00".repeat(32));
+    let refused = message_text(&request(&commit, &forged));
+    assert!(
+        refused.contains("Registration refused"),
+        "a forged registration was not refused: {refused:?}"
+    );
+    assert!(
+        !topology_text(&commit).contains("ghost-node"),
+        "a forged registration invented a topology node"
+    );
+
+    // Restarting the commit server keeps its persisted identity and the stale
+    // standby entry from the registry, while the address follows the new port.
+    commit.restart(commit_env);
+    let text = topology_text(&commit);
+    assert!(
+        text.contains("Server: name=commit-node role=commit")
+            && text.contains(&format!("address={} ", commit.addr))
+            && text.contains("epoch=0"),
+        "commit identity did not survive restart: {text}"
+    );
+    assert!(
+        text.contains("Server: name=standby-node role=standby")
+            && text.contains("health=stale")
+            && text.contains("reason=no heartbeat for"),
+        "stale registry entry did not survive restart: {text}"
+    );
+
+    // Restarting the standby keeps its persisted name; it re-registers against
+    // the new commit address and becomes live again with a new address.
+    let new_commit_addr = commit.addr.clone();
+    let restart_env: Vec<(&str, &str)> = vec![
+        ("FORCECRAFT_SERVER_NAME", "standby-node"),
+        ("FORCECRAFT_MASTER", new_commit_addr.as_str()),
+        ("FORCECRAFT_COMMIT_SERVER", new_commit_addr.as_str()),
+        ("FORCECRAFT_TOPOLOGY_STALE_SECONDS", "2"),
+        ("FORCECRAFT_REGISTRATION_INTERVAL_SECONDS", "1"),
+    ];
+    standby.restart(&restart_env);
+    let standby_addr = standby.addr.clone();
+    let text = wait_for_topology(
+        &commit,
+        |text| {
+            text.contains("name=standby-node")
+                && text.contains(&format!("address={standby_addr}"))
+                && text.contains("health=live")
+        },
+        Duration::from_secs(10),
+    );
+    assert!(
+        text.contains("name=standby-node role=standby")
+            && text.contains("cursor=1 lag=0"),
+        "restarted standby did not refresh its registry row: {text}"
     );
 }

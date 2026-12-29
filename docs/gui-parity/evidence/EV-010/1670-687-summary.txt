@@ -1,0 +1,33 @@
+Issue #687 summary — replication A: topology registration and replica status
+
+Delivered milestones:
+- A1 persistent server identity/role record: name, address, role (commit or
+  standby), epoch and journal cursor in metadata storage, preserved across
+  restart.
+- A2 signed standby registration/refresh: fc-register carries identity,
+  address, role, epoch, cursor and timestamp under HMAC-SHA256; the commit
+  server persists last_seen, computes lag from its retained journal head and
+  marks entries stale with an explicit heartbeat reason.
+- A3 fcc topology status command lists the live registry with role, address,
+  epoch, cursor, lag, health, last_seen and stale reason.
+- A4 read-only desktop Topology panel under Tools > Administration > Server
+  Topology over the same user-topology data, with real rows only and explicit
+  empty, stale, unreachable, not-read and loading states.
+- A5 tests: signature binding, metadata persistence, server registration,
+  cursor/lag refresh, stale marking, restart survival, CLI output, GUI panel
+  states and a live two-server loopback run.
+
+Evidence split:
+  1661 design
+  1662 server registration/registry tests
+  1663 CLI output
+  1664 GUI panel tests and states
+  1665 live two-server run (role and lag)
+  1666 live stale reason and restart persistence
+  1667 checks
+  1668 documentation
+  1669 boundary and unchanged behaviour
+  1670 this summary
+
+All checks listed in record 1667 passed. #688 and #689 remain separate work;
+nothing was merged or closed by this lane.
