@@ -49,6 +49,7 @@ FIND_SCOPE=""
 EXTRA_GUI_ENV=()
 SETTINGS_EXTRA=""
 SEED_SCRIPT=""
+AFTER_SCRIPT=""
 DELAY=240
 READY_MODE=1
 RUN_TIMEOUT=60
@@ -112,6 +113,8 @@ Options:
                     @SERVER@, @PORT@, @USER@, @CLIENT@ and @WS@ are expanded
   --seed-script F   run F with the seeded client environment after the base
                     seed; F can call "$FCC" and write extra server data
+  --after-script F  run F with the seeded client environment after the
+                    captures; F can call "$FCC" to verify server state
   --size WxH        GUI window size (default: 1600x1000)
   --delay N         frame delay for binaries without the readiness hook
                     (default: 240)
@@ -189,6 +192,8 @@ while (( $# > 0 )); do
         --settings-extra=*) SETTINGS_EXTRA=${1#*=}; shift ;;
         --seed-script) need_value "$1" "${2:-}"; SEED_SCRIPT=$2; shift 2 ;;
         --seed-script=*) SEED_SCRIPT=${1#*=}; shift ;;
+        --after-script) need_value "$1" "${2:-}"; AFTER_SCRIPT=$2; shift 2 ;;
+        --after-script=*) AFTER_SCRIPT=${1#*=}; shift ;;
         --size) need_value "$1" "${2:-}"; WINDOW_SIZE=$2; shift 2 ;;
         --size=*) WINDOW_SIZE=${1#*=}; shift ;;
         --delay) need_value "$1" "${2:-}"; DELAY=$2; shift 2 ;;
@@ -245,6 +250,8 @@ done
     die "--settings-extra is not readable: $SETTINGS_EXTRA"
 [[ -z $SEED_SCRIPT || -r $SEED_SCRIPT ]] ||
     die "--seed-script is not readable: $SEED_SCRIPT"
+[[ -z $AFTER_SCRIPT || -r $AFTER_SCRIPT ]] ||
+    die "--after-script is not readable: $AFTER_SCRIPT"
 
 # ---------------------------------------------------------------------------
 # View mapping and output planning
@@ -402,6 +409,7 @@ SERVER_BIN=$(absolute_path "$SERVER_BIN")
 FCC=$(absolute_path "$FCC")
 [[ -z $SETTINGS_EXTRA ]] || SETTINGS_EXTRA=$(absolute_path "$SETTINGS_EXTRA")
 [[ -z $SEED_SCRIPT ]] || SEED_SCRIPT=$(absolute_path "$SEED_SCRIPT")
+[[ -z $AFTER_SCRIPT ]] || AFTER_SCRIPT=$(absolute_path "$AFTER_SCRIPT")
 
 if [[ $FORMAT == png ]]; then
     if command -v magick >/dev/null 2>&1; then
@@ -574,6 +582,7 @@ start_server() {
             FORCECRAFT_PORT="$port" \
             FORCECRAFT_ROOT="$SRV_ROOT" \
             FORCECRAFT_BIND=127.0.0.1 \
+            FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1 \
             FORCECRAFT_SUPERUSER="$USER_NAME" \
             "$SERVER_BIN" >>"$SERVER_LOG" 2>&1 &
         SERVER_PID=$!
@@ -871,5 +880,16 @@ for view in "${VIEWS[@]}"; do
     finish_output "$view" "$ppm" "$final"
     index=$((index + 1))
 done
+
+if [[ -n $AFTER_SCRIPT ]]; then
+    log "running after script: $AFTER_SCRIPT"
+    if ! (cd "$WS" && "${client_env[@]}" FCC="$FCC" WS="$WS" \
+        SERVER_ROOT="$SRV_ROOT" PORT="$PORT" \
+        timeout --kill-after=2 "$FCC_TIMEOUT" bash "$AFTER_SCRIPT") \
+        >"$SANDBOX/after.out" 2>&1; then
+        sed 's/^/  after: /' "$SANDBOX/after.out" >&2
+        fail "after script failed"
+    fi
+fi
 
 log "done: ${#VIEWS[@]} frame(s)"

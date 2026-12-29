@@ -121,6 +121,7 @@ expect_contains "help names the readiness hook" "FORCECRAFT_GUI_SCREENSHOT_READY
 expect_contains "help documents --env" "--env NAME=VALUE" "$OUT"
 expect_contains "help documents --settings-extra" "--settings-extra F" "$OUT"
 expect_contains "help documents --seed-script" "--seed-script F" "$OUT"
+expect_contains "help documents --after-script" "--after-script F" "$OUT"
 expect_contains "help documents --no-ready" "--no-ready" "$OUT"
 
 expect_exit "unknown view is a usage error" 2 "$OUT" run_helper "$OUT" --view nope --out "$SANDBOX/x.ppm"
@@ -222,6 +223,34 @@ expect_contains "seed script receives the client binary" "$SANDBOX/bin/fcc" \
 
 expect_exit "unreadable seed script is refused" 2 "$OUT" \
     run_helper "$OUT" --seed-script "$SANDBOX/absent.sh" --check --view files
+
+cat >"$SANDBOX/after-extra.sh" <<EOF
+#!/bin/sh
+printf '%s\n' "\$FCC" >"$SANDBOX/after-script-log"
+printf '%s\n' "\$WS" >>"$SANDBOX/after-script-log"
+printf '%s\n' "\$PORT" >>"$SANDBOX/after-script-log"
+EOF
+chmod +x "$SANDBOX/after-extra.sh"
+expect_exit "after-script capture succeeds" 0 "$OUT" \
+    run_helper "$OUT" --view files --out "$SANDBOX/after.ppm" \
+    --after-script "$SANDBOX/after-extra.sh"
+[[ -s $SANDBOX/after-script-log ]] && ok "after script ran" ||
+    not_ok "after script ran"
+expect_contains "after script receives the client binary" "$SANDBOX/bin/fcc" \
+    "$SANDBOX/after-script-log"
+
+cat >"$SANDBOX/after-fail.sh" <<'EOF'
+#!/bin/sh
+exit 3
+EOF
+chmod +x "$SANDBOX/after-fail.sh"
+expect_exit "failing after script fails the capture" 1 "$OUT" \
+    run_helper "$OUT" --view files --out "$SANDBOX/after-fail.ppm" \
+    --after-script "$SANDBOX/after-fail.sh"
+expect_contains "failing after script is named" "after script failed" "$OUT"
+
+expect_exit "unreadable after script is refused" 2 "$OUT" \
+    run_helper "$OUT" --after-script "$SANDBOX/absent-after.sh" --check --view files
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

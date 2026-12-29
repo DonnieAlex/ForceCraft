@@ -31667,6 +31667,10 @@ impl App {
                 let select = self.pending_editor.as_ref().map(|editor| editor.target);
                 self.refresh_pending(select);
             }
+            if job == Job::Integrate && !error {
+                self.refresh_pending(None);
+                self.refresh_workspace_after_file_op = true;
+            }
             if job == Job::Fix && !error && !submit_handled {
                 let number = self
                     .pending_editor
@@ -33323,8 +33327,13 @@ impl App {
         }
         // Acceptance hook: exercise the internal drag state and drop dispatch
         // without a pointer device. `preview` paints the payload bubble;
-        // `diff` drops the first selected file on the second; `move` drops it
-        // on `FORCECRAFT_GUI_DRAG_CHANGE`. Inert unless the variable is set.
+        // `diff` drops the first selected file on the second; `move` drops a
+        // file on `FORCECRAFT_GUI_DRAG_CHANGE`; `move_changelist` drops the
+        // pending changelist named by `FORCECRAFT_GUI_DRAG_SOURCE_CHANGE` on
+        // `FORCECRAFT_GUI_DRAG_CHANGE`; `folder_move` drops the folder named
+        // by `FORCECRAFT_GUI_DRAG_SOURCE` on `FORCECRAFT_GUI_DRAG_CHANGE`; and
+        // `folder_integrate` drops that folder on
+        // `FORCECRAFT_GUI_DRAG_TARGET`. Inert unless the variable is set.
         static INTERNAL_DRAG_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if let Ok(action) = std::env::var("FORCECRAFT_GUI_INTERNAL_DRAG") {
@@ -33333,67 +33342,96 @@ impl App {
                 && self.busy.is_none()
                 && self.queued.is_empty()
             {
-                let mut targets = self.selected_targets(self.active_tab);
-                targets.retain(|target| {
-                    target.is_file && target.path.starts_with("//")
-                });
-                if targets.len() < 2 {
-                    let mut extra: Vec<SelectedTarget> = self
-                        .files
-                        .iter()
-                        .map(|entry| {
-                            SelectedTarget::from_row(
-                                format!("drag-hook:{}", entry.depot),
-                                entry.depot.clone(),
-                                true,
-                            )
-                        })
-                        .collect();
-                    for target in extra.drain(..) {
-                        if !targets.iter().any(|existing| existing.path == target.path) {
-                            targets.push(target);
+                fn hook_path(name: &str) -> Option<String> {
+                    std::env::var(name)
+                        .ok()
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty())
+                }
+                fn hook_targets(app: &App) -> Vec<SelectedTarget> {
+                    let mut targets = app.selected_targets(app.active_tab);
+                    targets.retain(|target| {
+                        target.is_file && target.path.starts_with("//")
+                    });
+                    if targets.len() < 2 {
+                        let mut extra: Vec<SelectedTarget> = app
+                            .files
+                            .iter()
+                            .map(|entry| {
+                                SelectedTarget::from_row(
+                                    format!("drag-hook:{}", entry.depot),
+                                    entry.depot.clone(),
+                                    true,
+                                )
+                            })
+                            .collect();
+                        for target in extra.drain(..) {
+                            if !targets
+                                .iter()
+                                .any(|existing| existing.path == target.path)
+                            {
+                                targets.push(target);
+                            }
                         }
                     }
+                    targets
                 }
-                if !targets.is_empty() {
-                    INTERNAL_DRAG_APPLIED
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    match action.trim().to_ascii_lowercase().as_str() {
-                        "preview" => {
+                fn hook_target(id: &str, raw: &str, is_file: bool) -> SelectedTarget {
+                    SelectedTarget::from_row(id.to_string(), raw.trim().to_string(), is_file)
+                }
+                let origin = Pos2::new(760.0, 420.0);
+                match action.trim().to_ascii_lowercase().as_str() {
+                    "preview" => {
+                        let targets = hook_targets(self);
+                        if !targets.is_empty() {
+                            INTERNAL_DRAG_APPLIED
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                             let shown = targets.clone();
                             self.internal_drag = Some(InternalDrag {
                                 kind: DragKind::Targets(shown.clone()),
                                 label: drag_payload_label(&shown),
-                                origin: Pos2::new(760.0, 420.0),
-                                preview_pos: Some(Pos2::new(760.0, 420.0)),
+                                origin,
+                                preview_pos: Some(origin),
                                 active: true,
                             });
                         }
-                        "diff" if targets.len() >= 2 => {
+                    }
+                    "diff" => {
+                        let targets = hook_targets(self);
+                        if targets.len() >= 2 {
+                            INTERNAL_DRAG_APPLIED
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                             let source = targets[0].clone();
                             let destination = targets[1].clone();
                             self.finish_internal_drop(
                                 InternalDrag {
                                     kind: DragKind::Targets(vec![source]),
                                     label: drag_payload_label(&targets[..1]),
-                                    origin: Pos2::new(760.0, 420.0),
+                                    origin,
                                     preview_pos: None,
                                     active: true,
                                 },
                                 DropTarget::Target(destination),
                             );
                         }
-                        "move" => {
-                            let change = std::env::var("FORCECRAFT_GUI_DRAG_CHANGE")
-                                .ok()
-                                .and_then(|value| value.trim().parse::<u32>().ok())
-                                .unwrap_or(0);
-                            let source = targets[0].clone();
+                    }
+                    "move" => {
+                        let source = hook_path("FORCECRAFT_GUI_DRAG_SOURCE")
+                            .map(|raw| hook_target("drag-hook:source", &raw, true))
+                            .or_else(|| hook_targets(self).into_iter().next());
+                        let change = std::env::var("FORCECRAFT_GUI_DRAG_CHANGE")
+                            .ok()
+                            .and_then(|value| value.trim().parse::<u32>().ok())
+                            .unwrap_or(0);
+                        if let Some(source) = source {
+                            INTERNAL_DRAG_APPLIED
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            let label = drag_payload_label(std::slice::from_ref(&source));
                             self.finish_internal_drop(
                                 InternalDrag {
                                     kind: DragKind::Targets(vec![source]),
-                                    label: drag_payload_label(&targets[..1]),
-                                    origin: Pos2::new(760.0, 420.0),
+                                    label,
+                                    origin,
                                     preview_pos: None,
                                     active: true,
                                 },
@@ -33403,8 +33441,78 @@ impl App {
                                 },
                             );
                         }
-                        _ => {}
                     }
+                    "move_changelist" => {
+                        let source = std::env::var("FORCECRAFT_GUI_DRAG_SOURCE_CHANGE")
+                            .ok()
+                            .and_then(|value| value.trim().parse::<u32>().ok());
+                        let target = std::env::var("FORCECRAFT_GUI_DRAG_CHANGE")
+                            .ok()
+                            .and_then(|value| value.trim().parse::<u32>().ok());
+                        if let (Some(source), Some(target)) = (source, target) {
+                            INTERNAL_DRAG_APPLIED
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.finish_internal_drop(
+                                InternalDrag {
+                                    kind: DragKind::PendingChangelist { change: source },
+                                    label: format!("Changelist {source}"),
+                                    origin,
+                                    preview_pos: None,
+                                    active: true,
+                                },
+                                DropTarget::Changelist {
+                                    change: target,
+                                    submitted: false,
+                                },
+                            );
+                        }
+                    }
+                    "folder_move" | "folder_integrate" => {
+                        let action = action.trim().to_ascii_lowercase();
+                        if let Some(source) = hook_path("FORCECRAFT_GUI_DRAG_SOURCE")
+                            .map(|raw| hook_target("drag-hook:source", &raw, false))
+                        {
+                            let label = drag_payload_label(std::slice::from_ref(&source));
+                            if action == "folder_move" {
+                                let target = std::env::var("FORCECRAFT_GUI_DRAG_CHANGE")
+                                    .ok()
+                                    .and_then(|value| value.trim().parse::<u32>().ok());
+                                if let Some(target) = target {
+                                    INTERNAL_DRAG_APPLIED
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    self.finish_internal_drop(
+                                        InternalDrag {
+                                            kind: DragKind::Targets(vec![source]),
+                                            label,
+                                            origin,
+                                            preview_pos: None,
+                                            active: true,
+                                        },
+                                        DropTarget::Changelist {
+                                            change: target,
+                                            submitted: false,
+                                        },
+                                    );
+                                }
+                            } else if let Some(destination) = hook_path("FORCECRAFT_GUI_DRAG_TARGET")
+                                .map(|raw| hook_target("drag-hook:target", &raw, false))
+                            {
+                                INTERNAL_DRAG_APPLIED
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                self.finish_internal_drop(
+                                    InternalDrag {
+                                        kind: DragKind::Targets(vec![source]),
+                                        label,
+                                        origin,
+                                        preview_pos: None,
+                                        active: true,
+                                    },
+                                    DropTarget::Target(destination),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -37764,6 +37872,50 @@ impl App {
         self.mark_ui_dirty();
     }
 
+    /// Pair every tracked source file under `source_local` with the same
+    /// relative path under `dest_local` for `user-integrate`. The loaded Files
+    /// rows are preferred; the have list supplies the same mapping when the
+    /// Files view has not been loaded yet (for example a startup on Pending).
+    fn folder_integrate_arg_sets(
+        &self,
+        source_local: &str,
+        dest_local: &str,
+    ) -> (Vec<Vec<String>>, usize) {
+        let source_trim = source_local.trim_end_matches('/');
+        let dest_trim = dest_local.trim_end_matches('/');
+        let prefix = format!("{source_trim}/");
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for entry in &self.files {
+            if let Some(local) = self.local_path_for_depot(&entry.depot) {
+                candidates.push((entry.depot.clone(), local));
+            }
+        }
+        for (depot, local) in &self.have_local {
+            if let Some(local) = self.confined_server_local_path(local) {
+                candidates.push((depot.clone(), local));
+            }
+        }
+        let mut arg_sets: Vec<Vec<String>> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut skipped = 0usize;
+        for (depot, local) in candidates {
+            let Some(relative) = local.strip_prefix(&prefix) else {
+                continue;
+            };
+            if relative.is_empty() || seen.contains(&depot) {
+                continue;
+            }
+            if arg_sets.len() >= DRAG_MAX_TARGETS {
+                skipped += 1;
+                continue;
+            }
+            seen.insert(depot.clone());
+            let target_local = format!("{dest_trim}/{relative}");
+            arg_sets.push(vec![depot, target_local]);
+        }
+        (arg_sets, skipped)
+    }
+
     /// Integrate a source folder into a target folder by pairing each tracked
     /// source file with the same relative path under the target. Each pair is
     /// one `user-integrate` command, bounded by `DRAG_MAX_TARGETS`.
@@ -37808,30 +37960,7 @@ impl App {
             );
             return;
         }
-        let source_trim = source_local.trim_end_matches('/');
-        let dest_trim = dest_local.trim_end_matches('/');
-        let prefix = format!("{source_trim}/");
-        let mut arg_sets: Vec<Vec<String>> = Vec::new();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut skipped = 0usize;
-        for entry in &self.files {
-            let Some(local) = self.local_path_for_depot(&entry.depot) else {
-                continue;
-            };
-            let Some(relative) = local.strip_prefix(&prefix) else {
-                continue;
-            };
-            if relative.is_empty() || seen.contains(&entry.depot) {
-                continue;
-            }
-            if arg_sets.len() >= DRAG_MAX_TARGETS {
-                skipped += 1;
-                continue;
-            }
-            seen.insert(entry.depot.clone());
-            let target_local = format!("{dest_trim}/{relative}");
-            arg_sets.push(vec![entry.depot.clone(), target_local]);
-        }
+        let (arg_sets, skipped) = self.folder_integrate_arg_sets(&source_local, &dest_local);
         if arg_sets.is_empty() {
             self.drag_refusal(format!(
                 "No tracked files under '{source_local}' can be integrated into '{dest_local}'."
@@ -106055,6 +106184,7 @@ mod multi_target_open_tests {
 #[cfg(test)]
 mod internal_drag_folder_tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn test_app(tag: &str) -> (App, SettingsTestGuard) {
         let settings = SettingsTestGuard::new(tag);
@@ -106073,6 +106203,150 @@ mod internal_drag_folder_tests {
             workspace_path: local.to_string(),
             is_file: false,
         }
+    }
+
+    struct ScratchDir {
+        path: PathBuf,
+    }
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let raw = std::env::temp_dir().join(format!(
+                "forcecraft-gui-drag-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or_default()
+            ));
+            let _ = std::fs::remove_dir_all(&raw);
+            std::fs::create_dir_all(&raw).expect("create scratch directory");
+            let path = raw.canonicalize().unwrap_or(raw);
+            Self { path }
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn folder_integrate_pairs_tracked_source_files_from_the_loaded_list() {
+        let (mut app, _settings) = test_app("drag-folder-args");
+        app.cwd = "/ws".to_string();
+        app.files = vec![
+            FileEntry {
+                depot: "//depot/src/hello.txt".to_string(),
+                ..FileEntry::default()
+            },
+            FileEntry {
+                depot: "//depot/src/main.rs".to_string(),
+                ..FileEntry::default()
+            },
+            FileEntry {
+                depot: "//depot/docs/readme.md".to_string(),
+                ..FileEntry::default()
+            },
+        ];
+        let (arg_sets, skipped) = app.folder_integrate_arg_sets("/ws/src", "/ws/alt/");
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            arg_sets,
+            vec![
+                vec![
+                    "//depot/src/hello.txt".to_string(),
+                    "/ws/alt/hello.txt".to_string()
+                ],
+                vec![
+                    "//depot/src/main.rs".to_string(),
+                    "/ws/alt/main.rs".to_string()
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn folder_integrate_falls_back_to_the_have_list_when_files_are_not_loaded() {
+        let dir = ScratchDir::new("folder-have");
+        let src = dir.path.join("src");
+        let alt = dir.path.join("alt");
+        std::fs::create_dir_all(&src).expect("create source folder");
+        std::fs::create_dir_all(&alt).expect("create target folder");
+        for name in ["hello.txt", "main.rs"] {
+            std::fs::write(src.join(name), b"seed").expect("write source file");
+        }
+        let root = dir.path.display().to_string();
+        let source_local = format!("{root}/src");
+        let dest_local = format!("{root}/alt");
+        let (mut app, _settings) = test_app("drag-folder-have");
+        app.cwd = root.clone();
+        app.server = "127.0.0.1:1".to_string();
+        app.have_local.insert(
+            "//depot/src/hello.txt".to_string(),
+            format!("{root}/src/hello.txt"),
+        );
+        app.have_local.insert(
+            "//depot/src/main.rs".to_string(),
+            format!("{root}/src/main.rs"),
+        );
+        app.have_local.insert(
+            "//depot/docs/readme.md".to_string(),
+            format!("{root}/docs/readme.md"),
+        );
+        let (arg_sets, skipped) = app.folder_integrate_arg_sets(&source_local, &dest_local);
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            arg_sets,
+            vec![
+                vec![
+                    "//depot/src/hello.txt".to_string(),
+                    format!("{dest_local}/hello.txt"),
+                ],
+                vec![
+                    "//depot/src/main.rs".to_string(),
+                    format!("{dest_local}/main.rs"),
+                ],
+            ]
+        );
+        let source = folder("tree:src", "//depot/src", &source_local);
+        let destination = folder("tree:alt", "//depot/alt", &dest_local);
+        app.integrate_folder_into_folder(&source, &destination);
+        assert!(app.status.contains("Integrating 2 file(s)"), "{}", app.status);
+        assert_eq!(app.busy, Some(Job::Integrate));
+    }
+
+    #[test]
+    fn a_successful_folder_integrate_refreshes_pending_and_workspace() {
+        let (mut app, _settings) = test_app("drag-integrate-refresh");
+        app.server = "127.0.0.1:1".to_string();
+        app.pending_reselect = Some(7);
+        let (tx, rx) = channel();
+        app.rx = Some(rx);
+        app.busy = Some(Job::Integrate);
+        app.begin_activity("fcc user-integrate //depot/src/main.rs /ws/alt/main.rs".to_string());
+        tx.send(UiEvent::Finished {
+            job: Job::Integrate,
+            error: false,
+            cancelled: false,
+            cancel: None,
+        })
+        .expect("completion sent");
+        app.poll();
+        assert_eq!(
+            app.busy,
+            Some(Job::Opened),
+            "a successful integrate refreshes Pending"
+        );
+        assert!(
+            app.pending_reselect.is_none(),
+            "the stale Pending selection is cleared"
+        );
+        assert!(
+            app.refresh_workspace_after_file_op,
+            "the workspace refresh stays queued behind the Pending refresh"
+        );
     }
 
     #[test]

@@ -1,0 +1,70 @@
+M4 folder -> folder integrate live transcript (#672)
+===================================================
+
+Capture: --view pending, readiness-gated, PNG output.
+Env:
+  FORCECRAFT_GUI_INTERNAL_DRAG=folder_integrate
+  FORCECRAFT_GUI_DRAG_SOURCE=//depot/src
+  FORCECRAFT_GUI_DRAG_TARGET=//depot/alt
+Seed script: seed-folder-integrate.sh (listed in record 1721)
+After script: after-folder-integrate.sh (listed in record 1721)
+
+Helper result: exit 0; "captured pending (1600x1000, 4800017 bytes)";
+after script passed; helper stopped its GUI and server.
+
+Seed output:
+  //depot/src/hello.txt#2 - was edit, reverted
+  //depot/alt/hello.txt#1 - opened for add
+  Submitting change 3.
+  Locking 1 files ...
+  add //depot/alt/hello.txt#1
+  Change 3 submitted.
+  == seeded opened ==
+  File(s) not opened on this client.
+  == seeded files ==
+  //depot/alt/hello.txt#1 - add change 3 (text)
+  //depot/docs/readme.md#1 - add change 1 (text)
+  //depot/src/hello.txt#2 - edit change 2 (text)
+  //depot/src/main.rs#1 - add change 1 (text)
+  == source local hello.txt ==
+  hello from the second revision
+
+After script output:
+  == fcc opened ==
+  //depot/alt/hello.txt#1 - branch default change (text)
+  //depot/alt/main.rs#1 - branch default change (text)
+  == fcc files ==
+  //depot/alt/hello.txt#1 - add change 3 (text)
+  //depot/docs/readme.md#1 - add change 1 (text)
+  //depot/src/hello.txt#2 - edit change 2 (text)
+  //depot/src/main.rs#1 - add change 1 (text)
+  == fcc filelog //depot/alt/hello.txt ==
+  //depot/alt/hello.txt
+  ... #1 change 3 add on 2026/12/29 by accept@accept-ws (text) 'Seed alt tree'
+  //depot/src/hello.txt
+  ... #2 change 2 edit on 2026/12/29 by accept@accept-ws (text) 'Seed second revision'
+  ... #1 change 1 add on 2026/12/29 by accept@accept-ws (text) 'Seed base revision'
+  == fcc filelog //depot/alt/main.rs ==
+  //depot/src/main.rs
+  ... #1 change 1 add on 2026/12/29 by accept@accept-ws (text) 'Seed base revision'
+  == local alt/hello.txt ==
+  hello from the second revision
+  == local alt directory ==
+  hello.txt
+  main.rs
+
+Frame 1726-672-folder-integrate.png:
+  Pending view shows the default changelist with 2 files, refreshed by the
+  Job::Integrate completion fix. The Log panel shows the two integrate
+  commands completing:
+    //depot/alt/hello.txt#1 - branch/sync from //depot/src/hello.txt#1
+    //depot/alt/main.rs#1 - branch/sync from //depot/src/main.rs#1
+    //depot/alt/hello.txt#1 - branch default change (text)
+    //depot/alt/main.rs#1 - branch default change (text)
+  The workspace copy WS/alt/hello.txt is updated to the source head content
+  "hello from the second revision" and WS/alt/main.rs is created. The live
+  log line prints source revision #1 while the actual copied content and the
+  source filelog show head revision #2; the copied bytes match source head.
+
+PNG validation: 1600 x 1000, 3664 distinct colors, mean 0.218781, standard
+deviation 0.0940412, 237414 bytes.

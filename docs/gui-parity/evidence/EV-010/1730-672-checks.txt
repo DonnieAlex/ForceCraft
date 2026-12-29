@@ -1,0 +1,71 @@
+Internal drag and drop live follow-up (#672): checks
+=====================================================
+
+Environment for Cargo commands:
+  cd /home/alessio/OpenCodeProjects/p4d/fc-wt-672
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/gui672-work/target
+  CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4
+  TMPDIR=/home/alessio/OpenCodeProjects/p4d/gui672-work/tmp
+  commands prefixed with taskset -c 6,12,17,19
+
+== full GUI suite ==
+  cargo test -p forcecraft-gui -- --test-threads=4
+  test result: ok. 560 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.11s
+
+== focused folder drag tests ==
+  cargo test -p forcecraft-gui internal_drag_folder_tests -- --test-threads=4
+  test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 555 filtered out; finished in 0.07s
+  Includes the three new tests for folder integrate pairing from loaded
+  rows, pairing from the have list when Files rows are absent, and the
+  Pending plus workspace refresh after a successful Job::Integrate.
+
+== cargo check ==
+  cargo check -p forcecraft-gui
+  Finished `dev` profile [unoptimized + debuginfo] target(s) in 17.09s
+  (exit 0)
+
+== screenshot helper tests ==
+  TMPDIR=/home/alessio/OpenCodeProjects/p4d/gui672-work/tmp \
+    scripts/tests/test-gui-screenshot.sh
+  51 passed, 0 failed
+  Covers --after-script success, failing after script exit and unreadable
+  after script usage error, plus help text.
+
+== original prose ==
+  ./scripts/check-original-prose.sh
+  original-prose: ok
+
+== evidence index ==
+  ./scripts/check-evidence-index.sh
+  evidence-index: ok: 1731 numbered files, contiguous 1..1731, all indexed
+
+== diff check ==
+  git diff --check
+  exit 0
+
+== live captures ==
+  Four helper runs with the GUI, server and fcc built in
+  gui672-work/target/debug and the disposable loopback server:
+  - file -> changelist: exit 0, after script passed
+  - changelist -> changelist: exit 0, after script passed
+  - folder integrate: exit 0, after script passed
+  - folder add/move: exit 0, after script passed
+  Each helper ran a readiness-gated capture, wrote a 1600x1000 PPM
+  (4800017 bytes) converted to PNG, and stopped its GUI and server.
+
+== PNG validation ==
+  identify -format "%f %w x %h, colors=%k, mean=%[fx:mean], stddev=%[fx:standard_deviation], bytes=%b\n" <png>
+  1722-672-file-to-changelist.png      1600 x 1000, colors=3685, mean=0.217115, stddev=0.0899604, bytes=229506B
+  1724-672-changelist-to-changelist.png 1600 x 1000, colors=3697, mean=0.219928, stddev=0.096505, bytes=255813B
+  1726-672-folder-integrate.png        1600 x 1000, colors=3664, mean=0.218781, stddev=0.0940412, bytes=237414B
+  1728-672-folder-add-move.png         1600 x 1000, colors=3686, mean=0.218516, stddev=0.093338, bytes=241790B
+  All four are non-blank, non-uniform live frames.
+
+== process cleanup ==
+  No forcecraft-gui, ForceCraft server or capture helper process started by
+  these runs remained after the sandboxes were removed.
+
+== formatting note ==
+  The active toolchain has no cargo-fmt component installed, so
+  cargo fmt --check was unavailable; the Rust edits follow the surrounding
+  style and git diff --check is clean.
