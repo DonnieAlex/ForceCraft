@@ -190,7 +190,7 @@ if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { $preexisting
 if (@(Get-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue).Count -gt 0) {
     $preexisting += "firewall rule $firewallName"
 }
-if ((Get-Listeners -Port $port).Count -gt 0) { $preexisting += "listener on port $port" }
+if (@(Get-Listeners -Port $port).Count -gt 0) { $preexisting += "listener on port $port" }
 if ($preexisting.Count -gt 0) {
     Write-Host "[FAIL] refusing to run on a host with existing ForceCraft artifacts: $($preexisting -join '; ')"
     Write-Host 'RESULT: FAIL'
@@ -379,7 +379,11 @@ try {
     Assert-True (Wait-ServiceStatus -Name $serviceName -Status 'Stopped' -TimeoutSeconds 30) 'service reaches Stopped after Stop-Service'
     $stopWatch.Stop()
     Write-Host ("  stop elapsed: {0:N2}s" -f $stopWatch.Elapsed.TotalSeconds)
-    Assert-True ((Get-Listeners -Port $port).Count -eq 0) "port $port stops listening while the service is stopped"
+    $stopDeadline = (Get-Date).AddSeconds(10)
+    while (@(Get-Listeners -Port $port).Count -gt 0 -and (Get-Date) -lt $stopDeadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    Assert-True (@(Get-Listeners -Port $port).Count -eq 0) "port $port stops listening while the service is stopped"
 
     Start-Service -Name $serviceName
     Assert-True (Wait-ServiceStatus -Name $serviceName -Status 'Running' -TimeoutSeconds 30) 'service reaches Running after Start-Service'
@@ -408,7 +412,7 @@ try {
     Assert-True (Test-Path -LiteralPath $dataDir -PathType Container) 'plain uninstall kept the data directory'
     Assert-True (Test-Path -LiteralPath $configDir -PathType Container) 'plain uninstall kept the config directory'
     Assert-True (Test-Path -LiteralPath $envFile -PathType Leaf) 'plain uninstall kept the environment file'
-    Assert-True ((Get-Listeners -Port $port).Count -eq 0) "no listener remains on port $port after uninstall"
+    Assert-True (@(Get-Listeners -Port $port).Count -eq 0) "no listener remains on port $port after uninstall"
 
     # 11. -Uninstall -Purge removes state and config.
     Write-Step 'uninstall with purge: removes data and config'
@@ -444,7 +448,12 @@ try {
         if ($leftover) {
             Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
             & sc.exe delete $serviceName 2>&1 | Out-Null
-            Start-Sleep -Milliseconds 500
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+                if (-not (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) {
+                    break
+                }
+                Start-Sleep -Milliseconds 500
+            }
         }
     } catch {
         Write-Host "[cleanup] service cleanup: $($_.Exception.Message)"
