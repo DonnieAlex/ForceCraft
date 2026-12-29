@@ -3010,6 +3010,7 @@ impl HelpTab {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AdminSection {
     Server,
+    Topology,
     Quotas,
     Protections,
     Users,
@@ -3019,8 +3020,9 @@ enum AdminSection {
 }
 
 impl AdminSection {
-    const ALL: [AdminSection; 7] = [
+    const ALL: [AdminSection; 8] = [
         AdminSection::Server,
+        AdminSection::Topology,
         AdminSection::Quotas,
         AdminSection::Protections,
         AdminSection::Users,
@@ -3032,6 +3034,7 @@ impl AdminSection {
     fn label(self) -> &'static str {
         match self {
             AdminSection::Server => "Server",
+            AdminSection::Topology => "Topology",
             AdminSection::Quotas => "Quotas",
             AdminSection::Protections => "Protections",
             AdminSection::Users => "Users",
@@ -3046,6 +3049,12 @@ impl AdminSection {
             AdminSection::Server => {
                 "Server version, root, transport, replica mode, uptime, store counts and \
                  login admission. The server restricts this read to a super user."
+            }
+            AdminSection::Topology => {
+                "The live topology registry: name, role, address, epoch, journal cursor, \
+                 lag, last-seen time and health of every registered server. Stale rows \
+                 carry the server's reason; an unreachable read is shown as an error. \
+                 Metadata only: this panel never promotes, fences or moves a lock."
             }
             AdminSection::Quotas => {
                 "Per-user and per-depot limits plus the effective defaults. The server \
@@ -3079,6 +3088,7 @@ impl AdminSection {
     fn wire(self) -> (&'static str, &'static [&'static str]) {
         match self {
             AdminSection::Server => ("user-admin", &["sysinfo"]),
+            AdminSection::Topology => ("user-topology", &[]),
             AdminSection::Quotas => ("user-admin", &["quota", "--list"]),
             AdminSection::Protections => ("user-protects", &[]),
             AdminSection::Users => ("user-users", &[]),
@@ -3091,6 +3101,7 @@ impl AdminSection {
     fn command_text(self) -> String {
         match self {
             AdminSection::Server => "fcc admin sysinfo",
+            AdminSection::Topology => "fcc topology",
             AdminSection::Quotas => "fcc admin quota --list",
             AdminSection::Protections => "fcc protects",
             AdminSection::Users => "fcc users",
@@ -3102,7 +3113,10 @@ impl AdminSection {
     }
 
     fn needs_super(self) -> bool {
-        matches!(self, AdminSection::Server | AdminSection::Quotas)
+        matches!(
+            self,
+            AdminSection::Server | AdminSection::Topology | AdminSection::Quotas
+        )
     }
 }
 
@@ -3115,6 +3129,105 @@ struct AdminSectionData {
     loaded_at: Option<Instant>,
 }
 
+/// One parsed server row from the `user-topology` reply. Only rows the server
+/// actually reported are represented; nothing is synthesized for an empty or
+/// failed read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TopologyRow {
+    name: String,
+    role: String,
+    address: String,
+    epoch: String,
+    cursor: String,
+    lag: String,
+    health: String,
+    last_seen: String,
+    reason: String,
+}
+
+impl TopologyRow {
+    fn is_stale(&self) -> bool {
+        self.health == "stale"
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TopologyPanelState {
+    NotRead,
+    Loading,
+    Rows(Vec<TopologyRow>),
+    Empty,
+    Unreachable(String),
+}
+
+fn parse_topology_row(line: &str) -> Option<TopologyRow> {
+    let rest = line.trim().strip_prefix("Server:")?.trim_start();
+    let (head, reason) = match rest.find(" reason=") {
+        Some(index) => (&rest[..index], rest[index + " reason=".len()..].to_string()),
+        None => (rest, String::new()),
+    };
+    let mut row = TopologyRow {
+        name: String::new(),
+        role: String::new(),
+        address: String::new(),
+        epoch: String::new(),
+        cursor: String::new(),
+        lag: String::new(),
+        health: String::new(),
+        last_seen: String::new(),
+        reason,
+    };
+    for token in head.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            "name" => row.name = value.to_string(),
+            "role" => row.role = value.to_string(),
+            "address" => row.address = value.to_string(),
+            "epoch" => row.epoch = value.to_string(),
+            "cursor" => row.cursor = value.to_string(),
+            "lag" => row.lag = value.to_string(),
+            "health" => row.health = value.to_string(),
+            "last_seen" => row.last_seen = value.to_string(),
+            _ => {}
+        }
+    }
+    if row.name.is_empty() || row.role.is_empty() || row.health.is_empty() {
+        return None;
+    }
+    Some(row)
+}
+
+fn topology_panel_state(
+    configured: bool,
+    pending: bool,
+    data: &AdminSectionData,
+) -> TopologyPanelState {
+    if pending {
+        return TopologyPanelState::Loading;
+    }
+    if !configured {
+        return TopologyPanelState::Unreachable("not connected to a server".to_string());
+    }
+    if let Some(error) = &data.error {
+        return TopologyPanelState::Unreachable(error.clone());
+    }
+    if data.loaded_at.is_none() {
+        return TopologyPanelState::NotRead;
+    }
+    let rows = data
+        .lines
+        .iter()
+        .filter_map(|line| parse_topology_row(line))
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        TopologyPanelState::Empty
+    } else {
+        TopologyPanelState::Rows(rows)
+    }
+}
+
 /// Read-first administration state. The panel never stores credentials and
 /// never runs a write command; `pending` is the one section whose reply is
 /// being collected on the single command worker.
@@ -3123,6 +3236,7 @@ struct AdminPanel {
     section: AdminSection,
     pending: Option<AdminSection>,
     server: AdminSectionData,
+    topology: AdminSectionData,
     quotas: AdminSectionData,
     protections: AdminSectionData,
     users: AdminSectionData,
@@ -3138,6 +3252,7 @@ impl Default for AdminPanel {
             section: AdminSection::Server,
             pending: None,
             server: AdminSectionData::default(),
+            topology: AdminSectionData::default(),
             quotas: AdminSectionData::default(),
             protections: AdminSectionData::default(),
             users: AdminSectionData::default(),
@@ -3152,6 +3267,7 @@ impl AdminPanel {
     fn data(&self, section: AdminSection) -> &AdminSectionData {
         match section {
             AdminSection::Server => &self.server,
+            AdminSection::Topology => &self.topology,
             AdminSection::Quotas => &self.quotas,
             AdminSection::Protections => &self.protections,
             AdminSection::Users => &self.users,
@@ -3164,6 +3280,7 @@ impl AdminPanel {
     fn data_mut(&mut self, section: AdminSection) -> &mut AdminSectionData {
         match section {
             AdminSection::Server => &mut self.server,
+            AdminSection::Topology => &mut self.topology,
             AdminSection::Quotas => &mut self.quotas,
             AdminSection::Protections => &mut self.protections,
             AdminSection::Users => &mut self.users,
@@ -33026,6 +33143,7 @@ impl App {
                 && self.busy.is_none()
             {
                 let section = match section.trim().to_ascii_lowercase().as_str() {
+                    "topology" | "topo" => AdminSection::Topology,
                     "quotas" | "quota" => AdminSection::Quotas,
                     "protections" | "protects" => AdminSection::Protections,
                     "users" | "user" => AdminSection::Users,
@@ -44790,6 +44908,10 @@ impl App {
                     item(
                         "Server Administration...",
                         Action::AdminPanel(AdminSection::Server),
+                    ),
+                    item(
+                        "Server Topology...",
+                        Action::AdminPanel(AdminSection::Topology),
                     ),
                     item_sc_reason(
                         "File Types (Typemap)...",
@@ -76537,6 +76659,7 @@ impl App {
         let help = current.help();
         let needs_super = current.needs_super();
         let grid = current == AdminSection::Server;
+        let topology_state = topology_panel_state(configured, pending, data);
 
         egui::Window::new("Server Administration")
             .id(Id::new("admin-window"))
@@ -76636,7 +76759,145 @@ impl App {
                         .size(10.5),
                 );
                 ui.separator();
-                if pending {
+                if current == AdminSection::Topology {
+                    match &topology_state {
+                        TopologyPanelState::Loading => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(format!("Reading {command}…"))
+                                        .color(theme_text_dim()),
+                                );
+                            });
+                        }
+                        TopologyPanelState::Unreachable(reason) => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Unreachable: {reason}"))
+                                        .monospace()
+                                        .color(theme_error())
+                                        .size(11.0),
+                                )
+                                .wrap(),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "No topology rows are shown because the live registry \
+                                     could not be read.",
+                                )
+                                .color(theme_text_dim())
+                                .size(10.5),
+                            );
+                        }
+                        TopologyPanelState::NotRead => {
+                            ui.label(
+                                RichText::new(
+                                    "Not read yet. Press Refresh to query the live registry.",
+                                )
+                                .color(theme_text_dim()),
+                            );
+                        }
+                        TopologyPanelState::Empty => {
+                            ui.label(
+                                RichText::new(
+                                    "No servers reported by the live registry. No nodes are \
+                                     invented for an empty reply.",
+                                )
+                                .color(theme_text_dim()),
+                            );
+                        }
+                        TopologyPanelState::Rows(rows) => {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .max_height(320.0)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("admin-topology-grid")
+                                        .num_columns(8)
+                                        .spacing([12.0, 6.0])
+                                        .striped(true)
+                                        .show(ui, |ui| {
+                                            for heading in [
+                                                "Name", "Role", "Address", "Epoch",
+                                                "Cursor", "Lag", "Health", "Last seen",
+                                            ] {
+                                                ui.label(
+                                                    RichText::new(heading)
+                                                        .strong()
+                                                        .color(theme_text_muted())
+                                                        .size(11.0),
+                                                );
+                                            }
+                                            ui.end_row();
+                                            for row in rows {
+                                                ui.label(
+                                                    RichText::new(&row.name)
+                                                        .monospace()
+                                                        .color(theme_text())
+                                                        .size(11.0),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&row.role)
+                                                        .monospace()
+                                                        .color(theme_text())
+                                                        .size(11.0),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&row.address)
+                                                        .monospace()
+                                                        .color(theme_text())
+                                                        .size(11.0),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&row.epoch)
+                                                        .monospace()
+                                                        .color(theme_text())
+                                                        .size(11.0),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&row.cursor)
+                                                        .monospace()
+                                                        .color(theme_text())
+                                                        .size(11.0),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&row.lag)
+                                                        .monospace()
+                                                        .color(theme_text())
+                                                        .size(11.0),
+                                                );
+                                                let health = if row.is_stale() {
+                                                    format!("stale: {}", row.reason)
+                                                } else if !row.reason.is_empty() {
+                                                    format!("{}: {}", row.health, row.reason)
+                                                } else {
+                                                    row.health.clone()
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(health)
+                                                            .monospace()
+                                                            .color(if row.is_stale() {
+                                                                theme_warning()
+                                                            } else {
+                                                                theme_text()
+                                                            })
+                                                            .size(11.0),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&row.last_seen)
+                                                        .monospace()
+                                                        .color(theme_text_soft())
+                                                        .size(11.0),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        }
+                    }
+                } else if pending {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(RichText::new(format!("Reading {command}…")).color(theme_text_dim()));
@@ -100048,6 +100309,8 @@ mod admin_panel_tests {
     fn administration_sections_use_the_real_server_commands() {
         assert_eq!(AdminSection::Server.wire().0, "user-admin");
         assert_eq!(AdminSection::Server.wire().1, &["sysinfo"]);
+        assert_eq!(AdminSection::Topology.wire().0, "user-topology");
+        assert_eq!(AdminSection::Topology.wire().1, &[] as &[&str]);
         assert_eq!(AdminSection::Quotas.wire().0, "user-admin");
         assert_eq!(AdminSection::Quotas.wire().1, &["quota", "--list"]);
         assert_eq!(AdminSection::Protections.wire().0, "user-protects");
@@ -100058,6 +100321,7 @@ mod admin_panel_tests {
         assert_eq!(AdminSection::Configuration.wire().1, &["show"]);
 
         assert!(AdminSection::Server.needs_super());
+        assert!(AdminSection::Topology.needs_super());
         assert!(AdminSection::Quotas.needs_super());
         assert!(!AdminSection::Protections.needs_super());
         for section in AdminSection::ALL {
@@ -100184,10 +100448,92 @@ mod admin_panel_tests {
             }
         }
         assert!(sections.contains(&AdminSection::Server));
+        assert!(sections.contains(&AdminSection::Topology));
         assert!(sections.contains(&AdminSection::Users));
         assert!(sections.contains(&AdminSection::Protections));
         assert!(sections.contains(&AdminSection::Triggers));
         assert!(sections.contains(&AdminSection::Configuration));
+    }
+
+    #[test]
+    fn topology_panel_renders_only_reported_rows_with_stale_and_unreachable_states() {
+        let mut panel = AdminPanel::default();
+        panel.begin(AdminSection::Topology);
+        panel.push_line(
+            AdminSection::Topology,
+            "Topology: 2 server(s) registered; metadata only (no promotion, fencing or lock movement).",
+        );
+        panel.push_line(
+            AdminSection::Topology,
+            "Server: name=commit-a role=commit address=127.0.0.1:1666 epoch=0 cursor=2 lag=0 health=live last_seen=100",
+        );
+        panel.push_line(
+            AdminSection::Topology,
+            "Server: name=standby-b role=standby address=127.0.0.1:1667 epoch=0 cursor=1 lag=1 health=stale last_seen=40 reason=no heartbeat for 60s (stale after 30s)",
+        );
+        panel.finish(false);
+        match topology_panel_state(true, false, panel.data(AdminSection::Topology)) {
+            TopologyPanelState::Rows(rows) => {
+                assert_eq!(rows.len(), 2, "only the two reported rows exist");
+                assert_eq!(rows[0].name, "commit-a");
+                assert_eq!(rows[0].role, "commit");
+                assert_eq!(rows[0].cursor, "2");
+                assert_eq!(rows[0].lag, "0");
+                assert!(!rows[0].is_stale());
+                assert_eq!(rows[1].name, "standby-b");
+                assert_eq!(rows[1].role, "standby");
+                assert_eq!(rows[1].cursor, "1");
+                assert_eq!(rows[1].lag, "1");
+                assert!(rows[1].is_stale());
+                assert!(rows[1]
+                    .reason
+                    .contains("no heartbeat for 60s (stale after 30s)"));
+            }
+            other => panic!("expected parsed topology rows, got {other:?}"),
+        }
+        let diagnostics = panel.diagnostics_text("127.0.0.1:1666", "admin", "ws");
+        assert!(diagnostics.contains("== Topology =="), "{diagnostics}");
+        assert!(diagnostics.contains("Command: fcc topology"), "{diagnostics}");
+        assert!(diagnostics.contains("name=standby-b"), "{diagnostics}");
+        assert!(diagnostics.contains("health=stale"), "{diagnostics}");
+
+        // A loaded empty reply stays explicitly empty; no node is invented.
+        panel.begin(AdminSection::Topology);
+        panel.push_line(
+            AdminSection::Topology,
+            "Topology: 0 server(s) registered; metadata only (no promotion, fencing or lock movement).",
+        );
+        panel.finish(false);
+        assert_eq!(
+            topology_panel_state(true, false, panel.data(AdminSection::Topology)),
+            TopologyPanelState::Empty
+        );
+
+        // A failed read is an explicit unreachable state, never the previous
+        // rows and never a synthetic node.
+        panel.begin(AdminSection::Topology);
+        panel.record_error(AdminSection::Topology, "Connection refused");
+        panel.finish(true);
+        assert_eq!(
+            topology_panel_state(true, false, panel.data(AdminSection::Topology)),
+            TopologyPanelState::Unreachable("Connection refused".to_string())
+        );
+
+        // Disconnected is unreachable even if an older section was loaded.
+        assert_eq!(
+            topology_panel_state(false, false, panel.data(AdminSection::Topology)),
+            TopologyPanelState::Unreachable("not connected to a server".to_string())
+        );
+
+        let fresh = AdminPanel::default();
+        assert_eq!(
+            topology_panel_state(true, false, fresh.data(AdminSection::Topology)),
+            TopologyPanelState::NotRead
+        );
+        assert_eq!(
+            topology_panel_state(true, true, fresh.data(AdminSection::Topology)),
+            TopologyPanelState::Loading
+        );
     }
 }
 

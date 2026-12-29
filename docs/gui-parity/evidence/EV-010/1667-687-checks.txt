@@ -1,0 +1,24 @@
+Issue #687 checks
+
+All commands ran with taskset -c 0,8,16,24 and the lane CARGO_TARGET_DIR; test
+threads and build jobs were capped at 4.
+
+- cargo check --workspace: Finished dev profile, no errors.
+- cargo test -p forcecraft -- --test-threads=4:
+  lib 237 passed; bin 517 passed, 1 ignored; replication_forward 17 passed;
+  server_cli 5 passed.
+- cargo test -p forcecraft-client -- --test-threads=4:
+  lib 134 passed; fcc 73 passed; output_golden 10 passed.
+- cargo test -p forcecraft-gui -- --test-threads=4:
+  538 passed, 1 ignored.
+- scripts/parity.sh --fcc-only: 42 passed, 0 failed, 42 total.
+- scripts/parity-authz.sh --fcc-only: 70 passed, 0 failed, 70 total.
+- scripts/parity-server.sh with P4D_BIN set as requested: 81 passed, 0 failed,
+  81 total.
+- scripts/check-original-prose.sh: ok.
+- scripts/check-evidence-index.sh: ok, numbered set contiguous through 1670 and
+  all records indexed.
+- git diff --check: clean.
+
+Live two-server loopback run and its stop/cleanup are recorded in 1665 and
+1666. No server or helper process from this lane remained running.

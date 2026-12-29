@@ -1,0 +1,20 @@
+Issue #687 documentation updates
+
+- docs/server-replication.md: status header now records metadata-only topology
+  registration and replica status (#687); new section "Topology registry and
+  standby status" documents the persisted identity record, signed fc-register
+  frame and input/mac format, standby classification, refresh interval, lag,
+  stale threshold and explicit reason, fcc topology row format, desktop
+  Topology panel states, configuration variables and the metadata-only scope;
+  the old topology-registration non-goal wording is updated to keep only
+  automatic election, promotion, fencing and lock transfer out of scope.
+- docs/plans/README.md: the replication and topology inventory row and the GUI
+  topology surface row mark 674A/#687 as implemented in the batch 20 tree,
+  pending the gate, with #688/#689 remaining; the work-batch list gains the
+  #687 entry.
+- docs/gui-parity/README.md: P2-6 row names the Topology section and its
+  read-only/never-invented-node acceptance; a 2026-12-29 note records the
+  extension, its wire command and focused tests.
+- Client help topic topology describes role, epoch, journal cursor, lag,
+  health, stale reason and the metadata-only boundary.
+- docs/gui-parity/evidence/EV-010/README.md indexes records 1661-1670.

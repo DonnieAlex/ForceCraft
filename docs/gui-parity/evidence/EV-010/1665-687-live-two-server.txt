@@ -1,0 +1,43 @@
+Issue #687 live two-server loopback run
+
+Processes: two debug forcecraft servers on loopback, 127.0.0.1:18761 (commit)
+and 127.0.0.1:18762 (standby), both under the lane work directory with the
+shared replication secret and explicit plain-replication opt-in; standby has
+FORCECRAFT_MASTER and FORCECRAFT_COMMIT_SERVER pointing at the commit address;
+stale threshold 2s, registration interval 1s. Processes were stopped after the
+run and the port listeners were closed.
+
+=== initial topology ===
+Topology: 2 server(s) registered; metadata only (no promotion, fencing or lock movement).
+Server: name=commit-node role=commit address=127.0.0.1:18761 epoch=0 cursor=0 lag=0 health=live last_seen=1798541728
+Server: name=standby-node role=standby address=127.0.0.1:18762 epoch=0 cursor=0 lag=0 health=live last_seen=1798541728
+State: files=0 clients=0.
+Replication: signed snapshot, signed journal and bounded metadata/lock relay; no automatic promotion or failback.
+
+=== seed submit on commit ===
+//depot/topo.txt#1 - opened for add
+Submitting change 1.
+Locking 1 files ...
+add //depot/topo.txt#1
+Change 1 submitted.
+
+=== signed contentwrite appends journal record 1 ===
+//depot/topo.txt - edited in change 2.
+This change is committed here; a replica's local view refreshes only on its next pull.
+
+=== topology with visible lag ===
+Topology: 2 server(s) registered; metadata only (no promotion, fencing or lock movement).
+Server: name=commit-node role=commit address=127.0.0.1:18761 epoch=0 cursor=1 lag=0 health=live last_seen=1798541728
+Server: name=standby-node role=standby address=127.0.0.1:18762 epoch=0 cursor=0 lag=1 health=live last_seen=1798541728
+State: files=1 clients=1.
+Replication: signed snapshot, signed journal and bounded metadata/lock relay; no automatic promotion or failback.
+
+=== standby follows the signed journal ===
+Followed 1 journal change(s); cursor is 1.
+
+=== topology after cursor refresh ===
+Topology: 2 server(s) registered; metadata only (no promotion, fencing or lock movement).
+Server: name=commit-node role=commit address=127.0.0.1:18761 epoch=0 cursor=1 lag=0 health=live last_seen=1798541729
+Server: name=standby-node role=standby address=127.0.0.1:18762 epoch=0 cursor=1 lag=0 health=live last_seen=1798541729
+State: files=1 clients=1.
+Replication: signed snapshot, signed journal and bounded metadata/lock relay; no automatic promotion or failback.
