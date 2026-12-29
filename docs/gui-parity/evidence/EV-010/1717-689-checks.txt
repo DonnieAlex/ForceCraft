@@ -11,4 +11,4 @@
 - scripts/check-original-prose.sh: ok.
 - bash -n scripts/replication-resync-drill.sh: ok.
 - git diff --check: clean.
-- Evidence index: 1711-1720 named in this index; contiguous global index check depends on the reserved 1691-1710 lane records and was run separately.
+- Evidence index: ok: 1720 numbered files, contiguous 1..1720, all indexed.
