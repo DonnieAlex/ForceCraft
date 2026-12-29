@@ -1,0 +1,29 @@
+CLI character-set wiring and refusal (#676 M3/M5)
+
+Accepted option spellings:
+- -C/--charset and -Q/--command-charset accept utf8, utf-8, iso8859-1,
+  iso-8859-1, latin1 and latin-1, case-insensitively.
+- P4CHARSET/FCCCHARSET and P4COMMANDCHARSET/FCCCOMMANDCHARSET use the same
+  bounded set; every configured value is validated before connecting.
+- Precedence for the single marker: command-line -C, command-line -Q,
+  configured P4CHARSET, configured P4COMMANDCHARSET, UTF-8 default.
+- UTF-8 markers stay charset=1; ISO-8859-1 sends charset=2.
+
+Exact refusal text observed:
+fcc: -C 'cp1252' is not supported: supported character sets are UTF-8 (utf8)
+and ISO-8859-1 (iso8859-1, latin1); other encodings are refused (#676).
+
+Empty value refusal text:
+-C needs a character-set name; supported values are UTF-8 (utf8) and
+ISO-8859-1 (iso8859-1, latin1) (#676)
+
+Help updated:
+- -C, --charset NAME    connection text encoding: utf8 or iso8859-1 (latin1)
+- -Q, --command-charset NAME  same bounded set; selects the connection marker
+- P4CHARSET|FCCCHARSET (utf8 or iso8859-1; other values are refused)
+
+Client tests:
+- charset_options_accept_supported_sets_and_refuse_others
+- configured_charset_is_checked_before_connecting
+- observed_language_and_encoding_tokens_keep_original_labels
+All passed; the client suite is 136 lib + 72 bin + 9 integration passed.

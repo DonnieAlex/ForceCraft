@@ -1,0 +1,10 @@
+Live binary file under ISO-8859-1 connection (#676 M2/M4)
+
+1. Local blob.bin bytes: ff 00 e9 01.
+2. fcc add -t binary blob.bin; fcc submit -d "binary add"
+   -> Change 3 submitted, add //depot/blob.bin#1.
+3. Remove local blob.bin; fcc -C iso8859-1 sync -f //depot/blob.bin
+   -> file refreshed; local bytes ff 00 e9 01, byte-exact.
+4. Protocol tests confirm binary sync keeps stored size and digest fields,
+   binary print uses client-OutputBinary with identical bytes, and a binary
+   submit under charset=2 stores the raw bytes unchanged.

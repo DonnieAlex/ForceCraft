@@ -316,14 +316,21 @@ fn real_main(
         validate_language_value("P4LANGUAGE", &value)?;
     }
 
-    // The core negotiates one encoding and writes `charset=1`. A configured
-    // value that names a different encoding cannot be honored, so refuse it
-    // before opening a connection instead of silently treating it as UTF-8.
-    for name in ["P4CHARSET", "P4COMMANDCHARSET"] {
-        if let Some(value) = lookup(name) {
-            validate_charset_value(name, &value)?;
-        }
-    }
+    // Character-set names are bounded to UTF-8 and ISO-8859-1. Validate every
+    // configured spelling even when a command-line option overrides it, then
+    // pick one value for the connection marker.
+    let configured_charset = lookup("P4CHARSET")
+        .map(|value| validate_charset_value("P4CHARSET", &value))
+        .transpose()?;
+    let configured_command_charset = lookup("P4COMMANDCHARSET")
+        .map(|value| validate_charset_value("P4COMMANDCHARSET", &value))
+        .transpose()?;
+    let charset = opts
+        .charset
+        .or(opts.command_charset)
+        .or(configured_charset)
+        .or(configured_command_charset)
+        .unwrap_or_default();
     let port = if opts.port_cli {
         opts.port.clone()
     } else {
@@ -472,7 +479,7 @@ fn real_main(
         print_output: None,
         print_range: None,
         ignore_rules,
-        charset: Charset::Utf8,
+        charset,
     };
 
     let mut exit = 0;
@@ -1345,6 +1352,10 @@ struct Options {
     /// `-r N`: extra attempts for a connection that times out before the
     /// command is sent. Zero keeps the single-attempt default.
     retries: usize,
+    /// `-C NAME`: connection text-body character set.
+    charset: Option<Charset>,
+    /// `-Q NAME`: command-charset option; selects the same connection marker.
+    command_charset: Option<Charset>,
 }
 
 fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>), String> {
@@ -1375,12 +1386,13 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                 "cwd" => opts.cwd = Some(option_value(argv, &mut i, "--cwd", inline)?),
                 "charset" => {
                     let value = option_value(argv, &mut i, "--charset", inline)?;
-                    validate_charset_value("--charset", &value)?;
+                    opts.charset = Some(validate_charset_value("--charset", &value)?);
                 }
                 "command-charset" => {
                     let value =
                         option_value(argv, &mut i, "--command-charset", inline)?;
-                    validate_charset_value("--command-charset", &value)?;
+                    opts.command_charset =
+                        Some(validate_charset_value("--command-charset", &value)?);
                 }
                 "host" => {
                     let value = option_value(argv, &mut i, "--host", inline)?;
@@ -1491,8 +1503,11 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                             'P' => opts.password = Some(value),
                             'x' => opts.xargs = Some(value),
                             'b' => opts.batch_size = Some(parse_batch_size(&value, "-b")?),
-                            'C' => validate_charset_value("-C", &value)?,
-                            'Q' => validate_charset_value("-Q", &value)?,
+                            'C' => opts.charset = Some(validate_charset_value("-C", &value)?),
+                            'Q' => {
+                                opts.command_charset =
+                                    Some(validate_charset_value("-Q", &value)?)
+                            }
                             _ => unreachable!(),
                         }
                         break;
@@ -1732,40 +1747,26 @@ fn unknown_global_option(arg: &str) -> String {
     format!("unknown global option '{arg}' (put command options after the command)")
 }
 
-/// True for the UTF-8 spellings the fixed-encoding core can honor. The wire
-/// negotiation carries a single marker, so a name is either UTF-8 or it is
-/// outside what this client can do.
-fn charset_is_utf8(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "utf8" | "utf-8"
-    )
-}
-
-/// Refuse a charset setting that would require conversion. The same sentence
+/// Refuse a charset setting outside the supported set. The same sentence
 /// serves `-C`, `-Q`, `P4CHARSET` and `P4COMMANDCHARSET` so the failure is
 /// testable and never varies by entry point.
 fn unsupported_charset(source: &str, value: &str) -> String {
     format!(
-        "{source} '{value}' is not supported: this client always uses UTF-8 \
-         (wire charset=1) and does not convert other encodings (#513). Convert \
-         the text to UTF-8 before connecting."
+        "{source} '{value}' is not supported: supported character sets are \
+         UTF-8 (utf8) and ISO-8859-1 (iso8859-1, latin1); other encodings are \
+         refused (#676)."
     )
 }
 
-/// Accept UTF-8 aliases and reject everything else without a fallback.
-fn validate_charset_value(source: &str, value: &str) -> Result<(), String> {
+/// Accept the supported names and reject everything else without a fallback.
+fn validate_charset_value(source: &str, value: &str) -> Result<Charset, String> {
     if value.trim().is_empty() {
         return Err(format!(
-            "{source} needs a character-set name; UTF-8 is the only supported \
-             value (#513)"
+            "{source} needs a character-set name; supported values are UTF-8 \
+             (utf8) and ISO-8859-1 (iso8859-1, latin1) (#676)"
         ));
     }
-    if charset_is_utf8(value) {
-        Ok(())
-    } else {
-        Err(unsupported_charset(source, value.trim()))
-    }
+    Charset::parse(value).ok_or_else(|| unsupported_charset(source, value.trim()))
 }
 
 /// Parsed `fcc move`/`fcc rename` arguments.
@@ -4792,11 +4793,11 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "  -C, --charset NAME    only UTF-8; other encodings are refused (#513)"
+        "  -C, --charset NAME    connection text encoding: utf8 or iso8859-1 (latin1)"
     );
     let _ = writeln!(
         text,
-        "  -Q, --command-charset NAME  same UTF-8-only rule for command text (#513)"
+        "  -Q, --command-charset NAME  same bounded set; selects the connection marker"
     );
     let _ = writeln!(
         text,
@@ -4979,7 +4980,7 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "             P4CHARSET|FCCCHARSET (UTF-8 only; other values are refused),"
+        "             P4CHARSET|FCCCHARSET (utf8 or iso8859-1; other values are refused),"
     );
     let _ = writeln!(
         text,
@@ -5844,16 +5845,30 @@ mod tests {
             assert!(help.contains(label), "{label}: {help}");
         }
         assert!(help.contains("English only"), "{help}");
-        assert!(help.contains("UTF-8"), "{help}");
+        assert!(help.contains("iso8859-1"), "{help}");
+        assert!(help.contains("latin1"), "{help}");
 
         for value in ["utf8", "UTF-8", "utf-8"] {
-            validate_charset_value("-C", value)
-                .unwrap_or_else(|error| panic!("{value}: {error}"));
+            assert_eq!(
+                validate_charset_value("-C", value),
+                Ok(Charset::Utf8),
+                "{value}"
+            );
+        }
+        for value in ["iso8859-1", "ISO-8859-1", "latin1", "latin-1"] {
+            assert_eq!(
+                validate_charset_value("-C", value),
+                Ok(Charset::Iso8859_1),
+                "{value}"
+            );
         }
         let charset_error = unsupported_charset("-C", "shift_jis");
-        assert!(charset_error.contains("UTF-8"), "{charset_error}");
-        assert!(charset_error.contains("wire charset=1"), "{charset_error}");
-        assert!(charset_error.contains("does not convert other encodings"), "{charset_error}");
+        assert_eq!(
+            charset_error,
+            "-C 'shift_jis' is not supported: supported character sets are \
+             UTF-8 (utf8) and ISO-8859-1 (iso8859-1, latin1); other encodings \
+             are refused (#676)."
+        );
 
         let language_error = unsupported_language("-L", "fr");
         assert!(language_error.contains("English messages only"), "{language_error}");
@@ -5999,31 +6014,46 @@ mod tests {
     }
 
     #[test]
-    fn charset_options_accept_utf8_and_refuse_conversion() {
-        for args in [
-            &["-C", "utf8", "info"][..],
-            &["-CUTF-8", "info"][..],
-            &["--charset=utf-8", "info"][..],
-            &["-Q", "UTF8", "info"][..],
-            &["--command-charset", "utf-8", "info"][..],
+    fn charset_options_accept_supported_sets_and_refuse_others() {
+        for (args, expected, flag) in [
+            (&["-C", "utf8", "info"][..], Charset::Utf8, true),
+            (&["-CUTF-8", "info"][..], Charset::Utf8, true),
+            (&["--charset=utf-8", "info"][..], Charset::Utf8, true),
+            (&["-Q", "UTF8", "info"][..], Charset::Utf8, false),
+            (&["--command-charset", "utf-8", "info"][..], Charset::Utf8, false),
+            (&["-C", "iso8859-1", "info"][..], Charset::Iso8859_1, true),
+            (&["-Q", "latin1", "info"][..], Charset::Iso8859_1, false),
+            (&["--charset=latin-1", "info"][..], Charset::Iso8859_1, true),
+            (
+                &["--command-charset=ISO-8859-1", "info"][..],
+                Charset::Iso8859_1,
+                false,
+            ),
         ] {
-            parse_args(&strings(args)).unwrap_or_else(|error| {
-                panic!("{args:?} should be accepted as UTF-8: {error}")
+            let (opts, _, _) = parse_args(&strings(args)).unwrap_or_else(|error| {
+                panic!("{args:?} should be accepted: {error}")
             });
+            if flag {
+                assert_eq!(opts.charset, Some(expected), "{args:?}");
+                assert_eq!(opts.command_charset, None, "{args:?}");
+            } else {
+                assert_eq!(opts.command_charset, Some(expected), "{args:?}");
+                assert_eq!(opts.charset, None, "{args:?}");
+            }
         }
 
         for (args, flag) in [
-            (&["-C", "iso8859-1", "info"][..], "-C"),
-            (&["-Q", "cp1252", "info"][..], "-Q"),
+            (&["-C", "cp1252", "info"][..], "-C"),
+            (&["-Q", "shift_jis", "info"][..], "-Q"),
             (&["--charset=shift_jis", "info"][..], "--charset"),
-            (&["--command-charset", "latin1", "info"][..], "--command-charset"),
+            (&["--command-charset", "utf-16", "info"][..], "--command-charset"),
         ] {
             let error = parse_args(&strings(args)).unwrap_err();
             assert!(error.contains(flag), "{args:?}: {error}");
             assert!(error.contains("is not supported"), "{args:?}: {error}");
-            assert!(error.contains("always uses UTF-8"), "{args:?}: {error}");
-            assert!(error.contains("wire charset=1"), "{args:?}: {error}");
-            assert!(error.contains("#513"), "{args:?}: {error}");
+            assert!(error.contains("UTF-8 (utf8)"), "{args:?}: {error}");
+            assert!(error.contains("ISO-8859-1 (iso8859-1, latin1)"), "{args:?}: {error}");
+            assert!(error.contains("#676"), "{args:?}: {error}");
         }
     }
 
@@ -6033,7 +6063,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(".p4config"),
-            "P4CHARSET=iso8859-1\n",
+            "P4CHARSET=cp1252\n",
         )
         .unwrap();
         let mut out = Vec::new();
@@ -6052,12 +6082,37 @@ mod tests {
         assert_eq!(code, 1);
         assert!(out.is_empty());
         let text = String::from_utf8_lossy(&err);
-        assert!(text.contains("P4CHARSET 'iso8859-1'"), "{text}");
-        assert!(text.contains("#513"), "{text}");
+        assert!(text.contains("P4CHARSET 'cp1252'"), "{text}");
+        assert!(text.contains("ISO-8859-1 (iso8859-1, latin1)"), "{text}");
+        assert!(text.contains("#676"), "{text}");
         assert!(
             !text.contains("Connection refused"),
             "the refusal must happen before a connection attempt: {text}"
         );
+
+        // A supported configured name passes validation and reaches the
+        // connection attempt; the failure is the unreachable endpoint, not a
+        // charset refusal.
+        std::fs::write(dir.join(".p4config"), "P4CHARSET=iso8859-1\n").unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&[
+                "-d",
+                dir.to_str().expect("utf-8 test path"),
+                "-p",
+                "127.0.0.1:1",
+                "info",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(!text.contains("is not supported"), "{text}");
+        assert!(!text.contains("P4CHARSET"), "{text}");
+        assert!(text.contains("Connection refused"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

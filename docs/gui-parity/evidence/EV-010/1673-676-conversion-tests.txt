@@ -1,0 +1,20 @@
+Focused conversion tests (#676 M4)
+
+Server module tests (cargo test -p forcecraft --lib charset):
+- markers_are_bounded_and_unknown_values_are_refused
+- names_parse_case_insensitively_and_unknown_names_are_none
+- utf8_path_is_byte_identical_even_for_non_utf8_bytes
+- iso8859_1_round_trips_every_byte
+- unmappable_character_is_refused_with_position
+- invalid_utf8_is_refused_in_iso_mode
+- streaming_encoder_carries_split_sequences
+Result: 7 passed, 0 failed.
+
+Server protocol tests (cargo test -p forcecraft --bin forcecraft
+charset_protocol_tests):
+- sync_and_print_convert_utf8_text_to_iso8859_1_and_keep_utf8_unchanged
+- unmappable_text_is_refused_before_any_content_frame
+- binary_content_is_never_converted_or_stripped_of_verification
+- submit_converts_iso8859_1_text_to_utf8_storage_and_leaves_binary_alone
+- unknown_wire_markers_are_refused_before_handlers
+Result: 5 passed, 0 failed.

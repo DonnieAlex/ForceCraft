@@ -1,0 +1,15 @@
+Checks for #676 (2026-12-29)
+
+- Server suites: lib 243 passed, bin 520 passed (1 ignored), integration 16
+  passed and CLI 5 passed.
+- Client suites: lib 136 passed, fcc bin 72 passed, integration 9 passed.
+- GUI suite: 537 passed, 1 ignored.
+- cargo check --workspace: clean.
+- scripts/parity.sh --fcc-only: 42 passed, 0 failed.
+- scripts/parity-authz.sh --fcc-only: 70 passed, 0 failed.
+- scripts/parity-server.sh: 81 passed, 0 failed.
+- scripts/check-original-prose.sh: ok.
+- git diff --check: clean.
+- scripts/check-evidence-index.sh: records 1671-1680 added in the reserved
+  range; numbers 1661-1670 belong to a neighboring lane and must land before
+  the global contiguous check can pass.

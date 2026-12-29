@@ -1,0 +1,25 @@
+Summary for #676
+
+Delivered:
+- M1: docs/decisions/0014-charset-scope.md records UTF-8 plus ISO-8859-1,
+  server-side conversion, truthful markers and rejected options.
+- M2: Server/src/charset.rs and connection-boundary conversion convert text
+  bodies on read and write, refuse unmappable bytes without replacement, and
+  leave binary types and the UTF-8 default path untouched.
+- M3: -C/--charset, -Q/--command-charset, P4CHARSET/FCCCHARSET and
+  P4COMMANDCHARSET/FCCCOMMANDCHARSET select marker 1 or 2; unsupported names
+  fail before connecting with one exact sentence listing the supported sets.
+- M4: server module and protocol tests, client marker and detection tests,
+  live ISO-8859-1 round-trip, unmappable refusal, binary pass-through, and
+  all parity suites green.
+- M5: decision 0009 updated with the implemented boundary, client help and
+  the CLI flag matrix updated, and the GUI encoding reason updated to name
+  the supported sets and its disabled selector limitation.
+
+Residual limits:
+- Only UTF-8 and ISO-8859-1 are supported; Windows-1252, CJK tables and
+  UTF-16/UTF-32 file types remain refused.
+- Command text, paths, specification bodies and server messages remain UTF-8;
+  the marker governs text file bodies.
+- The GUI keeps its UTF-8 connection default and disabled encoding selector;
+  per-connection selection is available through the CLI and configured names.

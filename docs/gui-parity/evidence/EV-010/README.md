@@ -5,8 +5,11 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-13): 1660 numbered records, contiguous 1-1660, and every
-record stays named below. The ranges 1357-1560 are listed by their owning
+Index status (2026-12-29): #676 owns the reserved range 1671-1680 and names
+every record below; neighboring lane numbers 1661-1670 must land before the
+global contiguous check passes. The prior status recorded 1660 numbered
+records, contiguous 1-1660, and every record stays named below. The ranges
+1357-1560 are listed by their owning
 
 Index status (2026-12-13): 1655 numbered records, contiguous 1-1653 plus 1654
 and 1655 from the batch 19 lanes, which become contiguous as their PRs land;
@@ -4684,3 +4687,24 @@ two live frames and the checks.
 | [`1658-673-m2-multi-diff-frame.png`](1658-673-m2-multi-diff-frame.png) | #673 | "2 files" Diff window with hello.txt (+1/-0) and main.rs (No differences) in separate sections. |
 | [`1659-673-m2-history-block-frame.png`](1659-673-m2-history-block-frame.png) | #673 | Second History block selected; Diff Prev opens hello.txt #1 vs #2. |
 | [`1660-673-m2-checks.txt`](1660-673-m2-checks.txt) | #673 | GUI suite 537 passed; live run stopped every process; prose and diff checks. |
+
+## Per-connection character sets (issue #676, 2026-12-29)
+
+Decision 0014 adds UTF-8 (marker 1, byte-identical default) and ISO-8859-1
+(marker 2), with server-side conversion of text bodies on read and write,
+explicit refusal of unmappable characters, and binary types untouched. Records
+1671-1680 are this lane's reserved range; the CLI, session, conversion and live
+checks are listed below.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1671-676-charset-decision.txt`](1671-676-charset-decision.txt) | #676 | Supported names and markers, truthful default, and rejected conversion options. |
+| [`1672-676-charset-design.txt`](1672-676-charset-design.txt) | #676 | Server-side conversion points, binary exclusion, resume/size rules and unchanged UTF-8 path. |
+| [`1673-676-conversion-tests.txt`](1673-676-conversion-tests.txt) | #676 | Server charset module 7 passed and protocol conversion tests 5 passed. |
+| [`1674-676-cli-charset.txt`](1674-676-cli-charset.txt) | #676 | Accepted names, precedence, exact refusal text, help lines and client tests. |
+| [`1675-676-client-session-tests.txt`](1675-676-client-session-tests.txt) | #676 | Marker 2 frame test, ISO local type detection, GUI label and suite result. |
+| [`1676-676-live-roundtrip.txt`](1676-676-live-roundtrip.txt) | #676 | Live ISO-8859-1 add/submit/print/sync round-trip with stored UTF-8 and matching local bytes. |
+| [`1677-676-live-refusals.txt`](1677-676-live-refusals.txt) | #676 | Unmappable euro refusal, unsupported name refusal and unknown marker refusal. |
+| [`1678-676-live-binary.txt`](1678-676-live-binary.txt) | #676 | Binary bytes pass through submit and ISO-8859-1 sync unchanged. |
+| [`1679-676-checks.txt`](1679-676-checks.txt) | #676 | Server, client and GUI suites, workspace check, three parity suites, prose and diff checks. |
+| [`1680-676-summary.txt`](1680-676-summary.txt) | #676 | Delivered M1-M5 summary and residual limits. |

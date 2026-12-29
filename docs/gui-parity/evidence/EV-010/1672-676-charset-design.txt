@@ -1,0 +1,25 @@
+Conversion design (#676 M1/M2)
+
+Where conversion lives:
+- Server at the connection boundary; stored text bodies remain UTF-8.
+- The marker in command frames selects UTF-8 (1) or ISO-8859-1 (2) for the
+  connection; the server validates it before any handler runs.
+
+Read paths converted for non-UTF-8 text:
+- sync, print (stream and file-backed), revert/unshelve/integrate downloads,
+  resolve downloads, diff bodies, describe diffs, annotate and print traits.
+- Validation runs before content frames; a stored character above U+00FF or
+  invalid stored UTF-8 fails explicitly with the charset and byte position.
+
+Write paths converted for non-UTF-8 text:
+- submit and shelve upload chunks convert ISO-8859-1 wire bytes to stored
+  UTF-8 before spooling.
+
+Unchanged rules:
+- Binary storage bases are never converted on read or write.
+- Non-UTF-8 text downloads omit stored size/digest fields and do not
+  negotiate download resume; non-UTF-8 text uploads do not advertise resume.
+- The UTF-8 default path adds no conversion and keeps existing fields,
+  resume behaviour and bytes.
+- Client local type detection reads the selected encoding when deciding
+  whether a sample is text; binary bytes containing NUL remain binary.

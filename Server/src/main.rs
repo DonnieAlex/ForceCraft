@@ -55401,6 +55401,399 @@ mod admin_surface_tests {
 }
 
 #[cfg(test)]
+mod charset_protocol_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct SnapshotModeGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for SnapshotModeGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+                None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+            }
+        }
+    }
+
+    fn snapshot_mode() -> SnapshotModeGuard {
+        let lock = crate::metadata_read_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var_os("FORCECRAFT_METADATA_STORE");
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "0");
+        SnapshotModeGuard { _lock: lock, previous }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-charset-{tag}-{}",
+            random_hex(8).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn record(root: &str, content: &[u8], kind: &str) -> FileRecord {
+        let now = 1_700_000_000i64;
+        let content_id = write_blob(root, content).unwrap();
+        FileRecord {
+            head_rev: 1,
+            head_action: "add".to_string(),
+            head_type: kind.to_string(),
+            head_time: now,
+            head_change: 1,
+            head_mod_time: now,
+            content: Vec::new(),
+            content_id: content_id.clone(),
+            content_size: content.len() as u64,
+            content_digest: md5_hex(content),
+            revisions: vec![Revision {
+                rev: 1,
+                action: "add".to_string(),
+                change: 1,
+                time: now,
+                content: Vec::new(),
+                content_id,
+                content_size: content.len() as u64,
+                content_digest: md5_hex(content),
+            }],
+            history_lazy: false,
+            ..Default::default()
+        }
+    }
+
+    fn file_state(root: &str, content: &[u8], kind: &str) -> Arc<RwLock<State>> {
+        let mut state = default_state();
+        state
+            .files
+            .insert("//depot/a.txt".to_string(), record(root, content, kind));
+        Arc::new(RwLock::new(state))
+    }
+
+    fn command(func: &str, marker: Option<&str>, cwd: &str, args: &[&str]) -> Message {
+        let mut message = Message::new();
+        message
+            .put("func", func)
+            .put("user", "alice")
+            .put("client", "ws")
+            .put("cwd", cwd);
+        if let Some(marker) = marker {
+            message.put("charset", marker);
+        }
+        for arg in args {
+            message.put("", *arg);
+        }
+        message
+    }
+
+    fn run(root: &str, state: &Arc<RwLock<State>>, messages: &[Message]) -> Vec<Message> {
+        let _store = snapshot_mode();
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) = spawn_persist_writer(root.to_string(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream,
+            None,
+            None,
+            root,
+            state,
+            &monitors,
+            1,
+            &persist,
+            false,
+            None,
+            &admission,
+        )
+        .unwrap();
+        drop(persist);
+        let bytes = output.lock().unwrap().clone();
+        decode_all(&bytes)
+    }
+
+    fn write_file_body(frames: &[Message]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for frame in frames {
+            if frame.func() == Some("client-WriteFile") {
+                if let Some(data) = frame.get(b"data") {
+                    body.extend_from_slice(data);
+                }
+            }
+        }
+        body
+    }
+
+    fn output_text_body(frames: &[Message]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for frame in frames {
+            if frame.func() == Some("client-OutputText") {
+                if let Some(data) = frame.get(b"data") {
+                    body.extend_from_slice(data);
+                }
+            }
+        }
+        body
+    }
+
+    fn output_binary_body(frames: &[Message]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for frame in frames {
+            if frame.func() == Some("client-OutputBinary") {
+                if let Some(data) = frame.get(b"data") {
+                    body.extend_from_slice(data);
+                }
+            }
+        }
+        body
+    }
+
+    fn message_text(frames: &[Message], needle: &str) -> bool {
+        frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .map(|text| text.contains(needle) || frame.get_str("message").map(|m| m.contains(needle)).unwrap_or(false))
+                .unwrap_or(false)
+        })
+    }
+
+    #[test]
+    fn sync_and_print_convert_utf8_text_to_iso8859_1_and_keep_utf8_unchanged() {
+        let utf8 = "caf\u{e9}\n".as_bytes();
+        let latin1 = b"caf\xe9\n";
+        for (marker, expected) in [(Some("2"), latin1.as_slice()), (None, utf8), (Some("1"), utf8)] {
+            let root = scratch("sync-read");
+            let root_s = root.to_string_lossy().into_owned();
+            let state = file_state(&root_s, utf8, "text");
+            let frames = run(
+                &root_s,
+                &state,
+                &[command("user-sync", marker, &root_s, &["//depot/a.txt"])],
+            );
+            assert_eq!(write_file_body(&frames), expected, "marker={marker:?}");
+            let open = frames
+                .iter()
+                .find(|frame| frame.func() == Some("client-OpenFile"))
+                .expect("open frame");
+            if marker == Some("2") {
+                assert_eq!(open.get_str("fileSize"), None);
+                assert_eq!(open.get_str("digest"), None);
+                assert_eq!(open.get_str("resumeSupported"), None);
+            } else {
+                assert_eq!(open.get_str("fileSize"), Some("6"));
+                assert!(open.get_str("digest").is_some());
+            }
+            let _ = std::fs::remove_dir_all(&root);
+
+            let root = scratch("print-read");
+            let root_s = root.to_string_lossy().into_owned();
+            let state = file_state(&root_s, utf8, "text");
+            let frames = run(
+                &root_s,
+                &state,
+                &[command("user-print", marker, &root_s, &["//depot/a.txt"])],
+            );
+            assert_eq!(output_text_body(&frames), expected, "marker={marker:?}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn unmappable_text_is_refused_before_any_content_frame() {
+        let root = scratch("unmappable");
+        let root_s = root.to_string_lossy().into_owned();
+        let text = "price \u{20ac}\n".as_bytes();
+        let state = file_state(&root_s, text, "text");
+        let frames = run(
+            &root_s,
+            &state,
+            &[
+                command("user-print", Some("2"), &root_s, &["//depot/a.txt"]),
+                command("user-sync", Some("2"), &root_s, &["//depot/a.txt"]),
+            ],
+        );
+        assert!(message_text(&frames, "not representable"), "{frames:?}");
+        assert!(message_text(&frames, "U+20AC"), "{frames:?}");
+        assert!(message_text(&frames, "iso8859-1"), "{frames:?}");
+        assert!(
+            output_text_body(&frames).is_empty(),
+            "a refused print must not stream content"
+        );
+        assert!(
+            write_file_body(&frames).is_empty(),
+            "a refused sync must not stream content"
+        );
+        assert!(
+            !frames.iter().any(|frame| {
+                frame
+                    .get(b"data")
+                    .map(|data| data.windows(3).any(|w| w == "\u{FFFD}".as_bytes()))
+                    .unwrap_or(false)
+            }),
+            "no replacement character may appear"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn binary_content_is_never_converted_or_stripped_of_verification() {
+        let raw = b"\xff\x00\xe9\x01";
+        let root = scratch("binary");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = file_state(&root_s, raw, "binary");
+        let frames = run(
+            &root_s,
+            &state,
+            &[
+                command("user-print", Some("2"), &root_s, &["//depot/a.txt"]),
+                command("user-sync", Some("2"), &root_s, &["//depot/a.txt"]),
+            ],
+        );
+        assert_eq!(output_binary_body(&frames), raw);
+        assert_eq!(write_file_body(&frames), raw);
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("open frame");
+        assert!(open.get_str("fileSize").is_some());
+        assert!(open.get_str("digest").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn submit_bytes(kind: &str, marker: Option<&str>, data: &[u8]) -> Vec<u8> {
+        let root = scratch("submit");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut initial = default_state();
+        let original = record(&root_s, b"one\n", kind);
+        initial.files.insert("//depot/a.txt".to_string(), original);
+        initial.opened.insert(
+            "/ws/a.txt".to_string(),
+            OpenedFile {
+                depot_file: "//depot/a.txt".to_string(),
+                action: "edit".to_string(),
+                local_file: "/ws/a.txt".to_string(),
+                change: 0,
+                locked: false,
+                client: "ws".to_string(),
+                file_type: kind.to_string(),
+            },
+        );
+        initial.next_change = 5;
+        metadata::save(&root_s, &mut initial).unwrap();
+        let loaded = metadata::load(&root_s).unwrap();
+        let state = Arc::new(RwLock::new(loaded));
+
+        let mut submit = command("user-submit", marker, "/ws", &[]);
+        submit.put("", "-d").put("", "edit a");
+        let mut open = Message::new();
+        open.put("func", "dm-LbrOpen")
+            .put("path", "/ws/a.txt")
+            .put("user", "alice")
+            .put("client", "ws");
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "submit")
+            .put("data", data);
+        let mut done = Message::new();
+        done.put("func", "dm-SubmitFile").put("handle", "submit");
+        let commit = command("dm-CommitSubmit", None, "/ws", &[]);
+        run(&root_s, &state, &[submit, open, write, done, commit]);
+
+        let loaded = metadata::load(&root_s).expect("submit persisted");
+        let record = loaded.files.get("//depot/a.txt").expect("record");
+        let latest = record.revisions.last().expect("new revision");
+        let content = if latest.content.is_empty() {
+            read_blob(&root_s, &latest.content_id).unwrap()
+        } else {
+            latest.content.clone()
+        };
+        let _ = std::fs::remove_dir_all(&root);
+        content
+    }
+
+    #[test]
+    fn submit_converts_iso8859_1_text_to_utf8_storage_and_leaves_binary_alone() {
+        let stored = submit_bytes("text", Some("2"), b"caf\xe9\n");
+        assert_eq!(stored, "caf\u{e9}\n".as_bytes());
+        let stored_default = submit_bytes("text", None, "caf\u{e9}\n".as_bytes());
+        assert_eq!(stored_default, "caf\u{e9}\n".as_bytes());
+        let raw = b"\xff\x00\xe9";
+        assert_eq!(submit_bytes("binary", Some("2"), raw), raw);
+    }
+
+    #[test]
+    fn unknown_wire_markers_are_refused_before_handlers() {
+        let root = scratch("marker");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = file_state(&root_s, b"one\n", "text");
+        let frames = run(
+            &root_s,
+            &state,
+            &[command("user-files", Some("9"), &root_s, &[]), command("user-files", None, &root_s, &[])],
+        );
+        assert!(
+            message_text(&frames, "Unsupported wire character-set marker '9'"),
+            "{frames:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
 mod not_supported_boundary_tests {
     use super::*;
     use std::io::{Cursor, Read, Write};

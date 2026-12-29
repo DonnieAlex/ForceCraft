@@ -45,8 +45,9 @@ Remaining partial or unsupported work:
   (#459/#557, [`os-integration.md`](os-integration.md)). Windows and macOS
   remain out of scope.
 - Smaller residuals: P1-3 video and compressed-audio external-open (WAV preview and syntax
-  highlighting are delivered), P1-7 charset conversion (fixed UTF-8;
-  [decision 0009](decisions/0009-charset-boundary.md)); P2-10 live update
+  highlighting are delivered), P1-7 GUI charset selector (bounded UTF-8 and
+  ISO-8859-1 conversion is delivered under
+  [decision 0014](decisions/0014-charset-scope.md)); P2-10 live update
   check and analytics (MOTD is delivered, #474).
 
 Platform scope: Linux x86_64 is supported. The Windows live service smoke
@@ -619,7 +620,7 @@ Each item has a one-line acceptance check. Effort is relative, not in days.
 | P1-4 | Groups, Remote Mappings, Repos, Git References views with their basic actions | Each view lists live server data and its primary create/edit/delete or sync action works. |
 | P1-5 | Generic spec editor for Label, Job, Branch, Stream, Depot, User, Group | Create and edit one spec of each type; validation errors appear inline; save round-trips. |
 | P1-6 | Stream actions: create/edit/delete, copy/merge spec, populate, sparse/task, unload/reload, resolve stream | Create a child stream, populate it, and unload/reload it from the UI. |
-| P1-7 | Connection manager: recent/favourite connections, environment dialog, charset, password change, reconnect, MFA | Reconnect after a dropped session; see the fixed-UTF-8 charset limit and its refusal; open a favourite connection. |
+| P1-7 | Connection manager: recent/favourite connections, environment dialog, charset, password change, reconnect, MFA | Reconnect after a dropped session; see the bounded charset set and the disabled GUI selector; open a favourite connection. |
 | P1-8 | Multi-window/docking: tear off tabs and views, dock/undock, Window menu registry | Tear a Pending tab into its own window, dock it back, and see both in the Window menu. |
 | P1-9 | Bookmarks and Go To: add/manage bookmarks, jump by form name | Add a bookmark, restart, and navigate to it; Go To opens a named spec. |
 | P1-10 | Custom tools and HTML surface: tools manager, context-menu inclusion, HTML tabs/windows/actions/alerts, export/import | Add a custom tool that runs in the terminal and appears in the file context menu; add an HTML tab. |

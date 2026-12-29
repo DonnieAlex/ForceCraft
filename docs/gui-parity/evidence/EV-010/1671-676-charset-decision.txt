@@ -1,0 +1,17 @@
+Decision 0014: bounded per-connection character sets (#676)
+
+Supported names and wire markers:
+- UTF-8: marker 1, spellings utf8/utf-8, default and byte-identical.
+- ISO-8859-1: marker 2, spellings iso8859-1/iso-8859-1/latin1/latin-1.
+- Absent marker and marker 0 stay the no-conversion default.
+- Unknown markers and unsupported names are refused explicitly.
+
+Rejected options recorded in docs/decisions/0014-charset-scope.md:
+- Client-side conversion only: storage would split by writer and the marker
+  would not match the wire text.
+- Converting all protocol metadata, paths and specifications: needs a
+  migration story and a second command-charset marker; command and metadata
+  text stay UTF-8 in this bounded feature.
+- Keeping the fixed UTF-8 boundary: rejected by the #676 scope change.
+- Adding a large dependency or wide tables: ISO-8859-1 is a complete
+  self-contained one-byte mapping with no replacement fallback.
