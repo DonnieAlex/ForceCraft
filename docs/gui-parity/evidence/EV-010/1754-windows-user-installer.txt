@@ -1,0 +1,50 @@
+EV-010 1754 — Windows user installer and complete server uninstall (direct fix PR, 2026-12-29)
+
+Scope
+-----
+Add an end-user Windows installer and complete uninstall support alongside
+binary/package parity for the flat Windows archive.
+
+User installer (scripts/install-user-windows.ps1)
+-------------------------------------------------
+- PowerShell 7, SupportsShouldProcess (-WhatIf side-effect free).
+- Source lookup: beside the script first, then -SourceDir. In CI the unpacked
+  archive root is passed as -SourceDir.
+- Default installs both fcc.exe and forcecraft-gui.exe into
+  %LOCALAPPDATA%\ForceCraft\bin (no elevation).
+- User Path in HKCU:\Environment: existing value and REG_EXPAND_SZ kind are
+  preserved; the bin directory is added only once; WM_SETTINGCHANGE is
+  broadcast so the PATH change takes effect.
+- Start Menu shortcut:
+  %APPDATA%\Microsoft\Windows\Start Menu\Programs\ForceCraft.lnk, targeting
+  the installed desktop client, with an icon written to the user bin directory.
+- Icon: base64 ICO data embedded in the script, derived from the original
+  ForceCraft mark at assets/logo/forcecraft-mark-256.png (ASSETS.md,
+  "Product marks" row). No separate icon file ships in the release zip.
+- CLI forms: [Alias('no-gui')] -no-gui and [Alias('no-cli')] -no-cli;
+  --no-gui, --no-cli and --uninstall are normalized from
+  ValueFromRemainingArguments. [Alias('uninstall')] is intentionally omitted
+  because it conflicts case-insensitively with -Uninstall.
+- Uninstall removes only managed files (fcc.exe, forcecraft-gui.exe,
+  forcecraft.ico, ForceCraft.lnk), the exact added user Path entry and empty
+  user directories; -NoGui/-NoCli scope which component is removed.
+  Assert-SafePaths refuses a bin directory outside %LOCALAPPDATA%\ForceCraft
+  or a shortcut outside the user Start Menu Programs directory.
+
+Server installer (scripts/install-server-windows.ps1)
+-----------------------------------------------------
+- Plain -Uninstall now removes the service, firewall rule, installed binary,
+  forcecraft.env, data and configuration directories.
+- -KeepState retains data/config/env when needed; -Purge stays accepted with
+  -Uninstall as a compatibility no-op, and still fails without -Uninstall.
+
+Verification
+------------
+- Live user-installer smoke (scripts/tests/test-user-installer-windows.ps1)
+  in Windows run 52619327276: 56 passed, 0 failed; covers -WhatIf, default
+  install, Path once/REG_EXPAND_SZ, shortcut target/icon, repeat install,
+  default uninstall, scoped -NoGui/-NoCli, and fail-closed guards.
+- Live service smoke in the same run: -KeepState retained data/config/env;
+  plain -Uninstall removed all state; -Uninstall -Purge compatibility and
+  failure paths passed (RESULT: PASS).
+- Local PowerShell parse and -WhatIf previews on Linux: see EV-010 1752.

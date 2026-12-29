@@ -637,6 +637,26 @@ archive.
   expected messages and no directories; the `finally` cleanup left no service,
   rule or directories.
 
+### Verified live in the parity run (2026-12-29)
+
+Windows run 52619327276 on commit `0bc362e70933` in
+`.github/workflows/windows.yaml` built all five `.exe` binaries, packaged the
+17-entry archive, passed the 62-case archive test suite, the read-only gate,
+the checksum check and the five-binary string scan, and ran both packed
+installer smokes:
+
+- `scripts/tests/test-windows-service-smoke.ps1`: RESULT PASS (including
+  `-Uninstall -KeepState` retaining data/config/env, plain `-Uninstall`
+  removing service, firewall rule, install dir, env file, data and config,
+  and `-Uninstall -Purge` compatibility).
+- `scripts/tests/test-user-installer-windows.ps1`: 56 passed, 0 failed
+  (`-WhatIf`, default install, single user Path entry with `REG_EXPAND_SZ`,
+  Start Menu shortcut and icon, default uninstall, `-NoGui`/`-NoCli` scoped
+  paths, and fail-closed path guards).
+
+See EV-010 records 1750-1754 for the design, live transcript, local checks
+and summary.
+
 ### Still missing or not exercised
 
 - **Signing and platform scope:** the Windows archive checksum is published

@@ -1,0 +1,66 @@
+EV-010 1751 — Live Windows CI transcript for release binary parity and user installer (direct fix PR, 2026-12-29)
+
+Branch: fix/windows-package-parity
+PR: #729 (https://github.com/DonnieAlex/ForceCraft/pull/729)
+Final head tested here: 0bc362e709330b5767f03631d807ed3e4c0c88ad
+Workflow: .github/workflows/windows.yaml (pull_request)
+Green run: 52619327276, job 162829494658, success,
+2026-12-29T21:38:30Z-21:58:03Z.
+
+Earlier runs on this branch:
+- 52612144558 on db108107941c27c88bfc536faccd53dbd65d4e9d: success; first
+  16-entry parity slice (five PE binaries, gate 58 passed, scan 5 binaries,
+  packaged service smoke RESULT: PASS).
+- 52615335733 on fd78a27ca52d: failed only in the new user-installer smoke;
+  array splatting in that test passed named switches as positional arguments.
+  Fixed by launching the installer through `pwsh -File` (commit 0bc362e).
+
+Green run 52619327276 highlights
+--------------------------------
+- Build: cargo build --release -p forcecraft -p forcecraft-client
+  -p forcecraft-gui; verified all five .exe files under target/release.
+- package-release-windows.ps1: wrote forcecraft-windows-x86_64.zip
+  (17 entries, 16393307 bytes) and .sha256
+  (sha256 dc6ae3372e062d2803c3c44238a3ec161cdba07a3ab5fcddf908fc0e230d148c).
+- scripts/tests/test-release-windows-zip.ps1: 62 passed, 0 failed.
+- scripts/check-release-windows-zip.ps1: ok (forcecraft-windows-x86_64.zip,
+  17 entries, checksum verified, notices present).
+- sha256sum -c forcecraft-windows-x86_64.zip.sha256: OK.
+- scripts/scan-release-strings.sh: clean: 5 binary(ies) scanned.
+- Extracted archive entries (17 flat files):
+  ASSETS.md (1318 bytes)
+  fcc.exe (2874880 bytes)
+  forcecraft-broker.exe (4017152 bytes)
+  forcecraft-gui.exe (17171456 bytes)
+  forcecraft-proxy.exe (2463744 bytes)
+  forcecraft-sbom.cdx.json (374847 bytes)
+  forcecraft.exe (15042048 bytes)
+  install-server-windows.cmd (264 bytes)
+  install-server-windows.ps1 (15116 bytes)
+  install-user-windows.ps1 (43360 bytes)
+  INSTALLATION_INSTRUCTIONS.md (32910 bytes)
+  LICENSE (35184 bytes)
+  NOTICE (1851 bytes)
+  THIRD-PARTY-LICENSES.txt (846104 bytes)
+  THIRD-PARTY-NOTICES.md (4499 bytes)
+  THIRD-PARTY.md (13429 bytes)
+  WINDOWS-SERVICE-SMOKE.md (32443 bytes)
+- Packed service smoke (scripts/tests/test-windows-service-smoke.ps1):
+  RESULT: PASS (119 [PASS] assertions). Covered installer parser, -WhatIf,
+  elevated service install/start/protocol/restart/uninstall, -Uninstall
+  -KeepState retaining data/config/env, plain -Uninstall removing service,
+  firewall rule, install dir, env file, data and config by default,
+  -Uninstall -Purge compatibility and failure paths.
+- Packed user-installer smoke (scripts/tests/test-user-installer-windows.ps1):
+  56 passed, 0 failed. Covered -WhatIf side-effect free, default install of
+  fcc.exe and forcecraft-gui.exe, one user Path entry with REG_EXPAND_SZ,
+  Start Menu shortcut target and icon, repeat-install idempotence, default
+  --uninstall removing binaries, shortcut, icon, Path entry and empty user
+  directories, --no-gui and -NoCli scoped install/uninstall paths, and
+  fail-closed bin/shortcut guards.
+
+Honest boundary: all five PE binaries are release-built, PE-checked and
+string-scanned; only forcecraft.exe/fcc.exe service behaviour and the
+install-user-windows.ps1 install/uninstall path are live-smoke tested. The
+proxy, broker and GUI runtime behaviour on Windows is not live-smoke tested;
+desktop association and the single-instance listener remain unsupported.
