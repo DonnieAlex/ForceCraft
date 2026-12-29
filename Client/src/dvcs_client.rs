@@ -99,6 +99,23 @@ pub fn client_spec_path(root: &Path) -> PathBuf {
     meta_dir(root).join("client.spec")
 }
 
+pub fn remotes_dir(root: &Path) -> PathBuf {
+    meta_dir(root).join("remotes")
+}
+
+/// User-level remote directory for commands run outside a clone.
+pub fn user_remotes_dir() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("FORCECRAFT_REMOTES") {
+        if !value.is_empty() {
+            return Some(PathBuf::from(value));
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".fcc").join("remotes"))
+}
+
 /// Walk upward from `start` to find a clone root.
 pub fn find_local_root(start: &Path) -> Option<PathBuf> {
     let mut dir = if start.is_file() {
@@ -366,6 +383,7 @@ pub fn install_clone(
     address: &str,
     user: &str,
     client: &str,
+    preferred_branch: Option<&str>,
 ) -> Result<LocalConfig, String> {
     let (manifest, pack) = verify_package(package_bytes)?;
     if !manifest.repo.eq_ignore_ascii_case(expected_repo) {
@@ -373,6 +391,13 @@ pub fn install_clone(
             "package is for repository '{}', not '{expected_repo}'",
             manifest.repo
         ));
+    }
+    if let Some(branch) = preferred_branch {
+        if !manifest.refs.iter().any(|entry| entry.name == branch) {
+            return Err(format!(
+                "remote default branch '{branch}' is not present in the repository package"
+            ));
+        }
     }
     let created_target = !target.exists();
     if target.exists() {
@@ -391,29 +416,34 @@ pub fn install_clone(
     let result = (|| -> Result<LocalConfig, String> {
         let gitdir = git_dir(target);
         install_objects(&gitdir, &manifest, &pack)?;
-        let default_oid = manifest
-            .default_branch
-            .as_ref()
-            .and_then(|name| {
-                manifest
-                    .refs
-                    .iter()
-                    .find(|entry| &entry.name == name)
-                    .map(|entry| entry.oid.clone())
-            })
+        let chosen_branch = preferred_branch
+            .map(str::to_string)
+            .or_else(|| manifest.default_branch.clone())
             .or_else(|| {
                 manifest
                     .refs
                     .iter()
                     .find(|entry| entry.name.starts_with("refs/heads/"))
-                    .map(|entry| entry.oid.clone())
+                    .map(|entry| entry.name.clone())
             });
+        let default_oid = chosen_branch.as_ref().and_then(|name| {
+            manifest
+                .refs
+                .iter()
+                .find(|entry| &entry.name == name)
+                .map(|entry| entry.oid.clone())
+        });
         if let Some(oid) = default_oid {
             checkout_tree(&gitdir, target, &oid)?;
         }
+        if let Some(branch) = chosen_branch.as_deref() {
+            if branch.starts_with("refs/heads/") {
+                git_output(&gitdir, &["symbolic-ref", "HEAD", branch], None)?;
+            }
+        }
         let config = LocalConfig {
             repo: manifest.repo.clone(),
-            default_branch: manifest.default_branch.clone(),
+            default_branch: chosen_branch,
             address: address.to_string(),
             user: user.to_string(),
             client: client.to_string(),
@@ -1032,6 +1062,7 @@ mod tests {
             "127.0.0.1:1666",
             "alice",
             "ws1",
+            None,
         )
         .unwrap();
         assert_eq!(config.repo, "//depot/repo/alpha");
@@ -1079,6 +1110,7 @@ mod tests {
             "127.0.0.1:1666",
             "alice",
             "ws1",
+            None,
         )
         .unwrap_err();
         assert!(error.contains("digest mismatch"), "{error}");
@@ -1094,6 +1126,7 @@ mod tests {
             "127.0.0.1:1666",
             "alice",
             "ws1",
+            None,
         )
         .unwrap_err();
         assert!(error.contains("not empty"), "{error}");
@@ -1113,6 +1146,7 @@ mod tests {
             "127.0.0.1:1666",
             "alice",
             "ws1",
+            None,
         )
         .unwrap();
         let bare = root.join("source.git");
@@ -1200,6 +1234,7 @@ mod tests {
             "127.0.0.1:1666",
             "alice",
             "ws1",
+            None,
         )
         .unwrap();
         let pushed = build_push_package(&target, "//depot/repo/beta").unwrap();
@@ -1216,6 +1251,7 @@ mod tests {
             "127.0.0.1:1666",
             "alice",
             "ws2",
+            None,
         )
         .unwrap();
         assert_eq!(std::fs::read(second.join("hello.txt")).unwrap(), b"hello\n");
