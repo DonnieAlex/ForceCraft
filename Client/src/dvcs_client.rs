@@ -913,6 +913,87 @@ fn count_reachable_objects(gitdir: &Path, oids: &[&str]) -> Result<u64, String> 
     Ok(count)
 }
 
+/// Import an offline package into an existing cloned working copy.
+///
+/// Only fast-forward ref updates and new refs are accepted. Any divergent
+/// branch or changed tag is reported as a conflicting ref and nothing changes.
+pub fn import_into_existing(root: &Path, package_bytes: &[u8]) -> Result<FetchSummary, String> {
+    let (manifest, pack) = verify_package(package_bytes)?;
+    let config = load_local(root)?;
+    if !manifest.repo.eq_ignore_ascii_case(&config.repo) {
+        return Err(format!(
+            "package is for repository '{}', but target is '{}'; nothing was changed",
+            manifest.repo, config.repo
+        ));
+    }
+    let gitdir = git_dir(root);
+    if !gitdir.join("HEAD").is_file() {
+        return Err(format!(
+            "local repository at '{}' is missing; nothing was changed",
+            root.display()
+        ));
+    }
+    if !pack.is_empty() {
+        git_output(&gitdir, &["index-pack", "--stdin", "--strict"], Some(&pack))?;
+    }
+    for entry in &manifest.refs {
+        git_output(
+            &gitdir,
+            &["cat-file", "-e", &format!("{}^{{object}}", entry.oid)],
+            None,
+        )?;
+    }
+    if !manifest.refs.is_empty() {
+        let mut input = String::new();
+        for entry in &manifest.refs {
+            input.push_str(&entry.oid);
+            input.push('\n');
+        }
+        git_output(
+            &gitdir,
+            &["rev-list", "--objects", "--stdin"],
+            Some(input.as_bytes()),
+        )?;
+    }
+    let mut conflicts = Vec::new();
+    for entry in &manifest.refs {
+        if let Some(short) = entry.name.strip_prefix("refs/heads/") {
+            let remote_name = format!("refs/remotes/origin/{short}");
+            let mut olds = Vec::new();
+            if let Some(oid) = git_optional_ref(&gitdir, &entry.name)? {
+                olds.push(oid);
+            }
+            if let Some(oid) = git_optional_ref(&gitdir, &remote_name)? {
+                if !olds.contains(&oid) {
+                    olds.push(oid);
+                }
+            }
+            for old in olds {
+                if old != entry.oid && !is_ancestor(&gitdir, &old, &entry.oid)? {
+                    conflicts.push(format!(
+                        "{} (old {}, new {})",
+                        entry.name, old, entry.oid
+                    ));
+                }
+            }
+        } else if let Some(old) = git_optional_ref(&gitdir, &entry.name)? {
+            if old != entry.oid {
+                conflicts.push(format!(
+                    "{} (old {}, new {})",
+                    entry.name, old, entry.oid
+                ));
+            }
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "import would not fast-forward; conflicting refs: {}; nothing was changed",
+            conflicts.join(", ")
+        ));
+    }
+    update_fetch(root, package_bytes, &manifest.repo)
+}
+
 /// Build a package for pushing all local branches and tags to `target_repo`.
 pub fn build_push_package(root: &Path, target_repo: &str) -> Result<Vec<u8>, String> {
     if !valid_repo_name(target_repo) {
@@ -1258,6 +1339,67 @@ mod tests {
         assert_eq!(
             std::fs::read(second.join("sub/world.txt")).unwrap(),
             b"world\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_import_accepts_only_fast_forwards() {
+        let root = scratch("import");
+        let package = sample_package(&root);
+        let target = root.join("checkout");
+        install_clone(
+            &target,
+            &package,
+            "//depot/repo/alpha",
+            "127.0.0.1:1666",
+            "alice",
+            "ws1",
+            None,
+        )
+        .unwrap();
+        let bare = root.join("source.git");
+        let work = root.join("work");
+        std::fs::write(work.join("hello.txt"), b"hello import\n").unwrap();
+        run_git(&work, &["add", "hello.txt"]);
+        run_git(&work, &["commit", "-q", "-m", "import"]);
+        run_git(&work, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        let updated = package_from_bare(&bare, "//depot/repo/alpha", "main");
+        let summary = import_into_existing(&target, &updated).unwrap();
+        assert_eq!(summary.local_updated.len(), 1);
+        assert_eq!(
+            std::fs::read(target.join("hello.txt")).unwrap(),
+            b"hello import\n"
+        );
+        let current = git_optional_ref(&git_dir(&target), "refs/heads/main")
+            .unwrap()
+            .unwrap();
+
+        let other_work = root.join("other-work");
+        std::fs::create_dir_all(&other_work).unwrap();
+        run_git(&other_work, &["init", "-q", "-b", "main"]);
+        std::fs::write(other_work.join("other.txt"), b"other\n").unwrap();
+        run_git(&other_work, &["add", "."]);
+        run_git(&other_work, &["commit", "-q", "-m", "other"]);
+        let other_bare = root.join("other.git");
+        git_init_bare(&other_bare).unwrap();
+        run_git(
+            &other_work,
+            &["push", "-q", other_bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        let divergent = package_from_bare(&other_bare, "//depot/repo/alpha", "main");
+        let error = import_into_existing(&target, &divergent).unwrap_err();
+        assert!(error.contains("would not fast-forward"), "{error}");
+        assert!(error.contains("conflicting refs"), "{error}");
+        assert_eq!(
+            git_optional_ref(&git_dir(&target), "refs/heads/main")
+                .unwrap()
+                .unwrap(),
+            current
+        );
+        assert_eq!(
+            std::fs::read(target.join("hello.txt")).unwrap(),
+            b"hello import\n"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

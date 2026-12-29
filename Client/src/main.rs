@@ -272,7 +272,6 @@ fn real_main(
         let topic = cmd_args.first().map(String::as_str);
         if let Some(topic) = topic {
             if command_func(topic).is_none()
-                && unsupported_dvcs_reason(topic).is_none()
                 && !is_help_only_topic(topic)
                 && !matches!(
                     topic,
@@ -285,6 +284,8 @@ fn real_main(
                         | "tickets"
                         | "remote"
                         | "remotes"
+                        | "zip"
+                        | "unzip"
                 )
             {
                 return Err(format!(
@@ -300,11 +301,7 @@ fn real_main(
         write_line(out, &format!("fcc {VERSION}"));
         return Ok(0);
     }
-    if let Some(command) = command.as_deref() {
-        if let Some(reason) = unsupported_dvcs_message(command, &cmd_args) {
-            return Err(reason);
-        }
-    }
+
     // Precedence: command line, environment, P4CONFIG/P4ENVIRO, defaults.
     // Both FCC* and P4* spellings are accepted; FCC wins when both are set.
     let lookup = |name: &str| config::resolve(name, &settings);
@@ -404,6 +401,8 @@ fn real_main(
                 return cmd_remote(&opts, &cwd, &cmd_args, &mut stdin, out);
             }
             "remotes" => return cmd_remotes(&opts, &cwd, &cmd_args, out),
+            "zip" => return cmd_zip(&opts, &cwd, &cmd_args, out),
+            "unzip" => return cmd_unzip(&opts, &cwd, &user, &client, &cmd_args, out),
             "set" => return cmd_set(&opts, &settings, &cwd, &cmd_args, out, err),
             "tickets" => {
                 return cmd_tickets(
@@ -1563,6 +1562,204 @@ fn run_clone(
     Ok(0)
 }
 
+fn parse_zip_args(args: &[String]) -> Result<String, String> {
+    let mut archive: Option<String> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!("zip: unsupported option '{arg}'"));
+        }
+        if archive.replace(arg.clone()).is_some() {
+            return Err("zip accepts one archive path".to_string());
+        }
+    }
+    archive.ok_or_else(|| "zip requires an archive path".to_string())
+}
+
+fn parse_unzip_args(args: &[String]) -> Result<(String, Option<String>), String> {
+    let mut archive: Option<String> = None;
+    let mut target: Option<String> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!("unzip: unsupported option '{arg}'"));
+        }
+        if archive.is_none() {
+            archive = Some(arg.clone());
+        } else if target.replace(arg.clone()).is_some() {
+            return Err("unzip accepts an archive and at most one target directory".to_string());
+        }
+    }
+    let archive = archive.ok_or_else(|| "unzip requires an archive path".to_string())?;
+    Ok((archive, target))
+}
+
+fn cmd_zip(
+    opts: &Options,
+    cwd: &str,
+    args: &[String],
+    out: &mut impl Write,
+) -> Result<u8, String> {
+    let archive_arg = parse_zip_args(args)?;
+    let root = dvcs_client::find_local_root(Path::new(cwd)).ok_or_else(|| {
+        "zip must run inside a cloned working copy; run clone first".to_string()
+    })?;
+    let config = dvcs_client::load_local(&root)?;
+    let package = dvcs_client::build_push_package(&root, &config.repo)?;
+    let parsed = forcecraft_client::dvcs::parse_package(&package)?;
+    let archive = session_local_path(cwd, &archive_arg);
+    if archive.exists() {
+        return Err(format!(
+            "archive '{}' already exists; remove it first",
+            archive.display()
+        ));
+    }
+    if let Some(parent) = archive.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&archive)
+        .map_err(|error| format!("create archive '{}': {error}", archive.display()))?;
+    file.write_all(&package)
+        .map_err(|error| format!("write archive '{}': {error}", archive.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600));
+    }
+    write_utility_line(
+        opts,
+        out,
+        &format!(
+            "Wrote repository package {} ({}, {} ref(s), {} object(s), {} bytes).",
+            archive.display(),
+            parsed.manifest.repo,
+            parsed.manifest.refs.len(),
+            parsed.manifest.object_count,
+            parsed.manifest.pack_bytes
+        ),
+    );
+    Ok(0)
+}
+
+fn cmd_unzip(
+    opts: &Options,
+    cwd: &str,
+    user: &str,
+    client: &str,
+    args: &[String],
+    out: &mut impl Write,
+) -> Result<u8, String> {
+    let (archive_arg, target_arg) = parse_unzip_args(args)?;
+    let archive = session_local_path(cwd, &archive_arg);
+    let metadata = std::fs::metadata(&archive)
+        .map_err(|error| format!("read archive '{}': {error}", archive.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("archive '{}' is not a file", archive.display()));
+    }
+    let limit = (forcecraft_client::dvcs::MAX_PACKAGE_BYTES
+        + forcecraft_client::dvcs::MAX_MANIFEST_BYTES) as u64;
+    if metadata.len() > limit {
+        return Err(format!(
+            "archive '{}' is {} bytes; the package limit is {limit} bytes",
+            archive.display(),
+            metadata.len()
+        ));
+    }
+    let bytes = std::fs::read(&archive)
+        .map_err(|error| format!("read archive '{}': {error}", archive.display()))?;
+    let (manifest, _) = dvcs_client::verify_package(&bytes)?;
+    let target = match target_arg {
+        Some(path) => session_local_path(cwd, &path),
+        None => {
+            let name = manifest
+                .repo
+                .trim_start_matches("//")
+                .rsplit('/')
+                .next()
+                .unwrap_or("repository");
+            session_local_path(cwd, name)
+        }
+    };
+    let occupied = target.exists()
+        && target
+            .read_dir()
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(true);
+    if target.exists() && !target.is_dir() {
+        return Err(format!("unzip target '{}' is not a directory", target.display()));
+    }
+    if occupied {
+        if !dvcs_client::config_path(&target).is_file() {
+            return Err(format!(
+                "unzip target '{}' is not empty and is not a cloned working copy; nothing was changed",
+                target.display()
+            ));
+        }
+        let summary = dvcs_client::import_into_existing(&target, &bytes)?;
+        for change in &summary.remote_updated {
+            let old = change.old.as_deref().unwrap_or("(new)");
+            write_utility_line(
+                opts,
+                out,
+                &format!("Updated {} {} -> {}.", change.name, old, change.new),
+            );
+        }
+        for change in &summary.local_updated {
+            let old = change.old.as_deref().unwrap_or("(new)");
+            write_utility_line(
+                opts,
+                out,
+                &format!("Fast-forwarded {} {} -> {}.", change.name, old, change.new),
+            );
+        }
+        for change in &summary.tags_created {
+            write_utility_line(opts, out, &format!("Created {} at {}.", change.name, change.new));
+        }
+        write_utility_line(
+            opts,
+            out,
+            &format!(
+                "Imported {} into {}: {} updated, {} unchanged.",
+                manifest.repo,
+                target.display(),
+                summary.remote_updated.len() + summary.tags_created.len(),
+                summary.unchanged
+            ),
+        );
+        return Ok(0);
+    }
+    let config = dvcs_client::install_clone(
+        &target,
+        &bytes,
+        &manifest.repo,
+        "",
+        user,
+        client,
+        None,
+    )?;
+    let branch = config
+        .default_branch
+        .as_deref()
+        .map(|name| name.trim_start_matches("refs/heads/"))
+        .unwrap_or("empty");
+    write_utility_line(
+        opts,
+        out,
+        &format!(
+            "Imported {} into {} (branch {}, client {}).",
+            config.repo,
+            target.display(),
+            branch,
+            client
+        ),
+    );
+    Ok(0)
+}
+
 fn parse_fetch_args(args: &[String]) -> Result<Option<String>, String> {
     let mut source: Option<String> = None;
     for arg in args {
@@ -2534,7 +2731,7 @@ fn write_output(out: &mut impl Write, func: &str, data: &str) {
 fn alias_may_change_local_state(command: &str) -> bool {
     matches!(
         command,
-        "set" | "tickets" | "trust" | "aliases" | "ignores" | "remote"
+        "set" | "tickets" | "trust" | "aliases" | "ignores" | "remote" | "zip" | "unzip"
     )
 }
 
@@ -2552,6 +2749,8 @@ fn is_local_utility(command: &str) -> bool {
             | "tickets"
             | "remote"
             | "remotes"
+            | "zip"
+            | "unzip"
     )
 }
 
@@ -3029,28 +3228,9 @@ fn is_spec_command(cmd: &str) -> bool {
     )
 }
 
-/// Repository commands the server cannot serve. They are rejected before a
-/// connection so the reason is about the product, not a misleading network or
-/// configuration failure. There is deliberately no local fallback: a faked
-/// clone or fetch would leave a workspace that only looks synchronized.
-fn unsupported_dvcs_reason(command: &str) -> Option<&'static str> {
-    match command {
-        "zip" => Some(
-            "zip is not supported: no repository package format or offline transport exists, \
-             so no archive can be produced",
-        ),
-        "unzip" => Some(
-            "unzip is not supported: no repository package format, manifest reader or offline \
-             transport exists, so an archive cannot be verified or installed",
-        ),
-        _ => None,
-    }
-}
-
 /// A remote record is client-side configuration: a name, an address, a
-/// repository path and an optional branch. No store exists yet, so this parser
-/// only proves whether a supplied form could be stored safely. It never writes
-/// or returns a value to persist.
+/// repository path and an optional branch. This parser validates the form
+/// before it is stored locally.
 #[derive(Debug)]
 struct RemoteRecord {
     name: String,
@@ -3400,47 +3580,6 @@ fn cmd_remotes(
         }
     }
     Ok(0)
-}
-
-fn package_requirements() -> &'static str {
-    "a future implementation needs a versioned manifest (format version, repository name, \
-     refs with object ids, default branch, object count, byte count and a SHA-256 digest over \
-     a pack), a pack writer and reader, object-closure verification, conflict rules that \
-     accept only an empty target or a fast-forward, an archive layout confirmed by a \
-     round-trip compatibility test, and a contract that excludes credentials, absolute \
-     server paths, configuration and hooks"
-}
-
-fn zip_detail(args: &[String]) -> String {
-    let requirements = package_requirements();
-    match repo_positional_arg(args) {
-        Some(path) => format!("{requirements}; no package was written to '{path}'"),
-        None => format!("{requirements}; no package file was created"),
-    }
-}
-
-fn unzip_detail(args: &[String]) -> String {
-    let requirements = package_requirements();
-    match repo_positional_arg(args) {
-        Some(path) => {
-            format!("{requirements}; no local target was created or changed at '{path}'")
-        }
-        None => format!("{requirements}; no local target was created or changed"),
-    }
-}
-
-/// Add the caller's arguments to the fixed reason so a missing or supplied
-/// remote is named accurately instead of producing a generic refusal.
-fn unsupported_dvcs_message(command: &str, args: &[String]) -> Option<String> {
-    let reason = unsupported_dvcs_reason(command)?;
-    let detail = match command {
-        "zip" => zip_detail(args),
-        "unzip" => unzip_detail(args),
-        _ => "no local workspace was created or changed".to_string(),
-    };
-    Some(format!(
-        "{reason}; {detail}; supported commands: repo, repos, graph, init, clone, fetch"
-    ))
 }
 
 /// Repository names use the server's rule: a `//` depot path with at least two
@@ -4843,12 +4982,8 @@ fn commands_help() -> String {
     render_command_group(&mut text, "Repository (DVCS) commands", DVCS_TOPICS);
     let _ = writeln!(text, "  remote [-o|-i|-d]     manage client-side remote records");
     let _ = writeln!(text, "  remotes               list client-side remote records");
-    let _ = writeln!(text);
-    let _ = writeln!(
-        text,
-        "Unavailable DVCS names (help explains each refusal; no command runs):"
-    );
-    let _ = writeln!(text, "  zip, unzip                no repository package format");
+    let _ = writeln!(text, "  zip ARCHIVE           write an internal repository package");
+    let _ = writeln!(text, "  unzip ARCHIVE [TARGET] import an internal repository package");
     let _ = writeln!(text);
     let _ = writeln!(
         text,
@@ -5075,7 +5210,7 @@ fn dvcs_help() -> String {
     );
     let _ = writeln!(
         text,
-        "`remote` and `remotes` manage client-side remote records without contacting a server. `zip` and `unzip` are refused before connecting so a workspace is never left looking synchronized."
+        "`remote` and `remotes` manage client-side remote records without contacting a server. `zip` and `unzip` use the internal `forcecraft-repo-package 1` format locally and refuse unknown markers."
     );
     text
 }
@@ -5275,6 +5410,25 @@ fn help_text(topic: Option<&str>) -> String {
                         "Lists client-side remote records with their address, repository and optional branch. No connection is opened and no local state is changed."
                     );
                 }
+                "zip" => {
+                    let _ = writeln!(text, "usage: fcc [global options] zip ARCHIVE");
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "Writes a ForceCraft repository package from the current clone to ARCHIVE. The internal format is marked `forcecraft-repo-package 1` and carries a manifest and Git pack with a SHA-256 digest. It is not a general ZIP archive, is not encrypted, and carries no credentials, server paths, configuration or hooks. The archive path must not already exist. No connection is opened."
+                    );
+                }
+                "unzip" => {
+                    let _ = writeln!(
+                        text,
+                        "usage: fcc [global options] unzip ARCHIVE [TARGET]"
+                    );
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "Verifies a `forcecraft-repo-package 1` package and imports it. An absent or empty TARGET becomes a cloned working copy with real files and a local client specification. An existing clone accepts only fast-forward ref updates; conflicting refs are listed and nothing changes. Unknown markers, bad digests, bad sizes and unsafe paths refuse before any write. No connection is opened."
+                    );
+                }
                 _ => {}
             }
             return text;
@@ -5309,45 +5463,6 @@ fn help_text(topic: Option<&str>) -> String {
             let _ = writeln!(
                 text,
                 "Run `fcc help` for global options, `fcc help commands` for the full list, or `fcc help filetypes` for the type grammar."
-            );
-            return text;
-        }
-        if matches!(topic, "remote" | "remotes") {
-            if topic == "remote" {
-                let _ = writeln!(text, "usage: fcc [global options] remote [-o|-i|-d] [NAME]");
-                let _ = writeln!(text);
-                let _ = writeln!(
-                    text,
-                    "Manages client-side remote records. `-i` reads a record with Remote, Address, Repo and optional Branch fields from standard input; `-o NAME` prints one; `-d NAME` deletes one. Credentials and address user information are refused. Inside a cloned working copy records live in `.fcc/remotes`; outside, in `~/.fcc/remotes` or `FORCECRAFT_REMOTES`. No command contacts a server."
-                );
-            } else {
-                let _ = writeln!(text, "usage: fcc [global options] remotes");
-                let _ = writeln!(text);
-                let _ = writeln!(
-                    text,
-                    "Lists client-side remote records with their address, repository and optional branch. No connection is opened and no local state is changed."
-                );
-            }
-            return text;
-        }
-        if let Some(reason) = unsupported_dvcs_reason(topic) {
-            let usage = match topic {
-                "zip" => "fcc [global options] zip [ARCHIVE]".to_string(),
-                "unzip" => "fcc [global options] unzip [ARCHIVE] [TARGET]".to_string(),
-                _ => format!("fcc [global options] {topic} [arguments]"),
-            };
-            let _ = writeln!(text, "usage: {usage}");
-            let _ = writeln!(text);
-            let _ = writeln!(text, "{reason}.");
-            let _ = writeln!(text);
-            let _ = writeln!(
-                text,
-                "Supported repository commands: repo, repos, graph."
-            );
-            let _ = writeln!(text);
-            let _ = writeln!(
-                text,
-                "No connection is opened and no local state is written."
             );
             return text;
         }
@@ -5609,11 +5724,11 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "  zip, unzip            no verified package or transport; each states why"
+        "  zip, unzip            write or import an internal repository package"
     );
     let _ = writeln!(
         text,
-        "  push, pull            replica replication, not Git push/pull"
+        "  push, pull            clone push; outside a clone replica replication, not Git push/pull"
     );
     let _ = writeln!(text);
     let _ = writeln!(text, "administration:");
@@ -6127,7 +6242,6 @@ mod tests {
             "Client commands:",
             "Administration commands:",
             "Repository (DVCS) commands:",
-            "Unavailable DVCS names",
         ] {
             assert!(text.contains(heading), "missing {heading}: {text}");
         }
@@ -6146,23 +6260,13 @@ mod tests {
                 "grouped topic {topic} has no documentation record"
             );
         }
-        for unavailable in ["zip, unzip"] {
-            assert!(
-                text.contains(unavailable),
-                "unavailable group missing {unavailable}: {text}"
-            );
-        }
-        for listed in ["remote [-o|-i|-d]", "remotes"] {
+        for listed in [
+            "remote [-o|-i|-d]",
+            "remotes",
+            "zip ARCHIVE",
+            "unzip ARCHIVE [TARGET]",
+        ] {
             assert!(text.contains(listed), "commands list omits {listed}: {text}");
-        }
-        // An unavailable name must not be presented as a running client command.
-        for unavailable in ["zip", "unzip"] {
-            assert!(
-                !text
-                    .lines()
-                    .any(|line| line.trim_start().starts_with(&format!("{unavailable} "))),
-                "{unavailable} is listed as an available command: {text}"
-            );
         }
     }
 
@@ -6977,60 +7081,56 @@ mod tests {
     }
 
     #[test]
-    fn package_commands_refuse_precisely() {
-        for (args, expected) in [
-            (
-                &["zip", "/tmp/example-package.zip"][..],
-                "no repository package format or offline transport",
-            ),
-            (
-                &["unzip", "/tmp/example-package.zip"][..],
-                "no repository package format, manifest reader or offline transport",
-            ),
-        ] {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = run_and_report(&strings(args), &mut out, &mut err);
-            assert_eq!(code, 1, "{args:?}");
-            assert!(out.is_empty(), "{args:?} wrote to stdout");
-            let text = String::from_utf8_lossy(&err);
-            assert!(text.contains(expected), "{args:?}: {text}");
-            assert!(
-                text.contains("supported commands: repo, repos, graph, init, clone, fetch"),
-                "{args:?}: {text}"
-            );
-        }
+    fn package_commands_validate_local_boundary() {
+        let dir = unique_dir("package-boundary");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+        let archive = dir.join("pkg.fcc");
+        let target = dir.join("out");
+        let archive_s = archive.to_string_lossy().into_owned();
+        let target_s = target.to_string_lossy().into_owned();
 
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_and_report(
-            &strings(&["zip", "/tmp/example-package.zip"]),
+            &strings(&["-d", &dir_s, "-p", "127.0.0.1:1", "zip", &archive_s]),
             &mut out,
             &mut err,
         );
         assert_eq!(code, 1);
+        assert!(out.is_empty());
         let text = String::from_utf8_lossy(&err);
-        assert!(text.contains("versioned manifest"), "{text}");
-        assert!(text.contains("SHA-256 digest"), "{text}");
-        assert!(
-            text.contains("no package was written to '/tmp/example-package.zip'"),
-            "{text}"
-        );
+        assert!(text.contains("must run inside a cloned working copy"), "{text}");
+        assert!(!text.contains("Connection refused"), "{text}");
+        assert!(!archive.exists());
 
-        out.clear();
-        err.clear();
+        std::fs::write(&archive, b"forcecraft-repo-package 99\n\n").unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
         let code = run_and_report(
-            &strings(&["unzip", "/tmp/example-package.zip", "/tmp/checkout"]),
+            &strings(&["-d", &dir_s, "unzip", &archive_s, &target_s]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("unsupported repository package marker"), "{text}");
+        assert!(!target.exists());
+
+        std::fs::remove_file(&archive).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["-d", &dir_s, "unzip", &archive_s, &target_s]),
             &mut out,
             &mut err,
         );
         assert_eq!(code, 1);
         let text = String::from_utf8_lossy(&err);
-        assert!(text.contains("fast-forward"), "{text}");
-        assert!(
-            text.contains("no local target was created or changed at '/tmp/checkout'"),
-            "{text}"
-        );
+        assert!(text.contains("read archive"), "{text}");
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7186,17 +7286,20 @@ mod tests {
         let target_arg = target.to_string_lossy().into_owned();
 
         let cases = [
-            strings(&["-d", &dir_arg, "zip", &archive_arg]),
-            strings(&["-d", &dir_arg, "unzip", &archive_arg, &target_arg]),
+            (strings(&["-d", &dir_arg, "zip", &archive_arg]), "must run inside"),
+            (
+                strings(&["-d", &dir_arg, "unzip", &archive_arg, &target_arg]),
+                "read archive",
+            ),
         ];
-        for args in cases {
+        for (args, expected) in cases {
             let mut out = Vec::new();
             let mut err = Vec::new();
             let code = run_and_report(&args, &mut out, &mut err);
             assert_eq!(code, 1, "{args:?}");
             assert!(out.is_empty(), "{args:?} wrote to stdout");
             assert!(
-                String::from_utf8_lossy(&err).contains("not supported"),
+                String::from_utf8_lossy(&err).contains(expected),
                 "{args:?}: {}",
                 String::from_utf8_lossy(&err)
             );
@@ -7397,15 +7500,6 @@ mod tests {
         );
         assert!(fetch.contains("Wire command: user-graph"), "{fetch}");
 
-        for topic in ["zip", "unzip"] {
-            let help = help_text(Some(topic));
-            assert!(
-                help.contains(&format!("{topic} is not supported")),
-                "{topic}: {help}"
-            );
-            assert!(help.contains("no local state is written"), "{topic}: {help}");
-        }
-
         let remote = help_text(Some("remote"));
         assert!(remote.contains("remote [-o|-i|-d]"), "{remote}");
         assert!(remote.contains("No command contacts a server"), "{remote}");
@@ -7414,10 +7508,17 @@ mod tests {
         assert!(remotes.contains("No connection is opened"), "{remotes}");
 
         let zip = help_text(Some("zip"));
-        assert!(zip.contains("no repository package format"), "{zip}");
+        assert!(zip.contains("usage: fcc [global options] zip ARCHIVE"), "{zip}");
+        assert!(zip.contains("forcecraft-repo-package 1"), "{zip}");
+        assert!(zip.contains("No connection is opened"), "{zip}");
 
         let unzip = help_text(Some("unzip"));
-        assert!(unzip.contains("manifest reader"), "{unzip}");
+        assert!(
+            unzip.contains("usage: fcc [global options] unzip ARCHIVE [TARGET]"),
+            "{unzip}"
+        );
+        assert!(unzip.contains("fast-forward"), "{unzip}");
+        assert!(unzip.contains("Unknown markers"), "{unzip}");
 
         let push = help_text(Some("push"));
         assert!(push.contains("not a Git repository push"), "{push}");

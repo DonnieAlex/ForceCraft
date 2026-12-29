@@ -1,0 +1,33 @@
+#675 live init and clone
+
+Two loopback servers with isolated roots and HOME. Alice is the configured
+super user; the first repository alpha was seeded with one commit containing
+a.txt and sub/b.txt.
+
+Init:
+$ fcc init //depot/repo/beta
+Repository //depot/repo/beta initialized.
+$ fcc repos
+//depot/repo/alpha alice ... seeded
+//depot/repo/beta alice ... Initialized by alice.
+$ fcc repo -o //depot/repo/beta
+prints the stored Repo:, Owner:, Created:, Description: and Options: fields.
+
+Clone:
+$ fcc clone //depot/repo/alpha checkout
+Client ws1 saved.
+Cloned //depot/repo/alpha into .../ws/checkout (branch main, client ws1).
+$ cat checkout/a.txt
+one
+$ cat checkout/sub/b.txt
+nested
+$ fcc client -o
+Client: ws1
+Root: .../ws/checkout
+View:
+        //depot/repo/alpha/... //ws1/...
+Local layout: checkout/.fcc/repo.git (objects, refs/heads/main,
+refs/remotes/origin/main), .fcc/config, .fcc/client.spec and
+.fcc/remotes/origin.
+
+The clone target was absent; a non-empty target is refused before connecting.

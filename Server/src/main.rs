@@ -41262,6 +41262,20 @@ mod stream_creation_tests {
         let package: Vec<u8> = chunks.concat();
         assert!(package.starts_with(b"forcecraft-repo-package 1\n"), "{package:?}");
 
+        let mut fetch_carol = request("user-graph", "carol", "wsc");
+        fetch_carol
+            .put("", "fetch")
+            .put("", "-n")
+            .put("", "//depot/repo/proto");
+        let denied_fetch = run(&root, &state, &[fetch_carol]);
+        assert!(has_fmt(&denied_fetch, "don't have permission"), "{denied_fetch:#?}");
+        assert!(
+            !denied_fetch
+                .iter()
+                .any(|frame| frame.func() == Some("client-DvcsData")),
+            "{denied_fetch:#?}"
+        );
+
         let mut push = request("user-graph", "bob", "wsb");
         push.put("", "push")
             .put("", "-n")
