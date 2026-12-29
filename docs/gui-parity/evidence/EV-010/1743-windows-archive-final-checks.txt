@@ -1,0 +1,64 @@
+EV-010 1743 — Windows release archive evidence and final local checks (issue #723, 2026-12-29)
+
+Delivery state
+--------------
+Branch: issue/723-windows-package
+PR: #724 (https://github.com/DonnieAlex/ForceCraft/pull/724)
+Tested code commit: 0c0f69024c07e00d03dec62a09eb039fc6da1e15
+Windows runs:
+- 52583833359 on 0c0f69024c07e00d03dec62a09eb039fc6da1e15: success; full
+  transcript in EV-010 1740.
+- 52587358046 on f4713d8688145bc4c7a9a22b632cffe90f6c05b2: success (Windows
+  smoke, pull_request; all steps success, job 18:36:26Z-18:53:04Z). Zip
+  6417258 bytes, 13 flat entries, checksum
+  dc3800357ea2c45b1034b21e1166694164481b6e82537f67b3986c7b96f538e5;
+  gate 34 passed and 13 entries checksum verified; scan clean; packaged
+  smoke RESULT PASS.
+Follow-up commits contain records 1739-1743, the EV-010 index update,
+docs/release-signing.md refinements, .gitattributes LF pins for scripts,
+workflow print/exit-code refinements and checksum-line normalization (the
+Git Bash binary-mode '*' marker is rewritten to the documented two-space
+line before verification). They change no build or packaging binary
+behaviour; the final-head Windows run is recorded in PROGRESS.md and the PR
+report.
+
+Local checks after the final edits
+----------------------------------
+Commands ran in /home/alessio/OpenCodeProjects/p4d/fc-wt-723 with scratch and
+temporary directories under /home/alessio/OpenCodeProjects/p4d/winpkg-work,
+CPU affinity taskset -c 0,16,20,23.
+
+- PowerShell parser on scripts/package-release-windows.ps1,
+  scripts/check-release-windows-zip.ps1,
+  scripts/tests/test-release-windows-zip.ps1,
+  scripts/tests/test-windows-service-smoke.ps1 and
+  scripts/install-server-windows.ps1 -> 0 errors.
+- scripts/tests/test-release-windows-zip.ps1 -> 34 passed, 0 failed.
+- bash -n on scripts/generate-sbom.sh, scripts/install-server-linux.sh and
+  scripts/scan-release-strings.sh -> exit 0.
+- Python compile syntax check on scripts/generate-third-party-notices.py and
+  scripts/issueboard.py -> ok.
+- scripts/tests/test-generate-third-party-notices.py -> 12 tests OK.
+- scripts/generate-sbom.sh --check -> ok (487 components, deterministic rerun,
+  JSON valid); --output wrote CycloneDX 1.5 with 487 components.
+- scripts/generate-third-party-notices.py --check -> ok (484 packages, 256
+  unique texts, 846104 bytes, required markers present).
+- Local synthetic packaging/gate round-trip with real generated SBOM and
+  licence text -> 13 entries, checksum verified, notices present; two runs
+  byte-identical; sha256sum -c OK.
+- scripts/tests/test-release-tarball-desktop.sh -> 39 passed, 0 failed
+  (Linux packaging gate unchanged).
+- YAML parse: .github/workflows/windows.yaml one job windows-smoke with 12
+  steps, contents: read, no artifact steps and no release; build.yaml jobs
+  gate/parity/package/windows-package with windows-package needs gate, parity
+  and package, windows-latest, contents: write, VERSION env, no artifact steps
+  and master-gated release asset append.
+- ./scripts/check-original-prose.sh -> original-prose: ok.
+- ./scripts/check-evidence-index.sh -> evidence-index: ok: 1743 numbered files,
+  contiguous 1..1743, all indexed.
+- git diff --check -> clean.
+- Relative Markdown link check over all changed Markdown files -> ok.
+- Final Windows run on the follow-up head is watched separately and recorded
+  in PROGRESS.md; build.yaml was not dispatched on the branch because it
+  publishes releases. Final release publication is left for master validation
+  by the orchestrator.

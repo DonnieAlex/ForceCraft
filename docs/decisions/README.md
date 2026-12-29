@@ -26,11 +26,13 @@ unimplemented.
   licences with no shipped file; no holder is fabricated and an unmapped
   identifier blocks the notice generator.
 - [0007 — macOS is unsupported](0007-macos-support.md) — Linux x86_64 remains
-  the supported platform and only published artifact; the Windows server+CLI
-  build and native service smoke are CI-verified from source with no Windows
-  release archive or GUI support; no macOS artifact or claim, and future
-  support requires a build host, signing and notarization, packaging, service
-  integration, CI and documented GUI backend assumptions.
+  the supported deployment target and the only platform with the desktop GUI
+  artifact; the Windows server+CLI+installer archive
+  `forcecraft-windows-x86_64.zip` is published alongside the Linux tarball and
+  validated from its unpacked files in CI (no Windows GUI or desktop
+  association); no macOS artifact or claim, and future support requires a
+  build host, signing and notarization, packaging, service integration, CI and
+  documented GUI backend assumptions.
 - [0008 — DVCS transfer accepted as scope (#675)](0008-dvcs-transfer-boundary.md) —
   repository specs and read-only graph queries are the boundary; init, clone
   and fetch stay refusals, remote/remotes/zip/unzip are non-goals for the

@@ -11,10 +11,11 @@
 >
 > Current facts that supersede the log below:
 >
-> - Release 0.2.0 is the first public release; Linux x86_64 is the supported
->   published target, the Windows server+CLI build and native service smoke are
->   CI-verified from source with no Windows release archive or GUI support yet,
->   and macOS is unsupported.
+> - Release 0.2.0 is the first public release; Linux x86_64 remains the
+>   supported deployment target with the desktop GUI artifact, the Windows
+>   server+CLI+installer archive `forcecraft-windows-x86_64.zip` is published
+>   alongside the Linux tarball and live-smoked from its unpacked files in CI
+>   (no Windows GUI or desktop association), and macOS is unsupported.
 > - The password-mangling investigation is resolved; see
 >   [`Client/MANGLE.md`](../Client/MANGLE.md).
 > - The current matrix (2026-12-08) is server 81/81 and client 69/69 in both

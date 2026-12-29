@@ -2,10 +2,10 @@
 #
 # Install the ForceCraft server as a systemd service on Linux.
 #
-# Linux x86_64 is the supported deployment target. This is the supported
-# installer and the only installer shipped in the release tarball; the Windows
-# PowerShell script is CI-verified from source for the server and CLI, with no
-# Windows release archive or packaged installer.
+# Linux x86_64 is the supported deployment target with the full platform
+# artifact. This is the Linux installer shipped in the release tarball; the
+# Windows server+CLI archive `forcecraft-windows-x86_64.zip` ships the separate
+# PowerShell and cmd installers for Windows.
 #
 # This script is intended for a dedicated server host. It is idempotent for
 # users, directories, binaries, and the unit file; an existing environment file

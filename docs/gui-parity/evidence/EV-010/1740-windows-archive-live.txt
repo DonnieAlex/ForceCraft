@@ -1,0 +1,206 @@
+EV-010 1740 — live Windows release archive packaging and smoke run (issue #723, 2026-12-29)
+
+Run
+---
+Workflow: Windows smoke (.github/workflows/windows.yaml)
+Run ID: 52583833359
+URL: https://github.com/DonnieAlex/ForceCraft/actions/runs/52583833359
+PR: #724 (issue/723-windows-package)
+Tested code commit: 0c0f69024c07e00d03dec62a09eb039fc6da1e15
+Event: pull_request; run_number 1, attempt 1
+Job: windows-smoke (job 162707400085), runner windows-latest /
+     GitHub Actions 1000002643
+Result: success (all steps success; job 18:17:04Z-18:35:15Z)
+
+Steps:
+  1 Set up job                             success  18:17:05-18:17:06Z
+  2 Checkout                               success  18:17:06-18:17:20Z
+  3 Install Rust toolchain                 success  18:17:20-18:17:44Z
+  4 Fetch locked dependencies              success  18:17:44-18:18:34Z
+  5 Build server and CLI client (release)  success  18:18:34-18:34:13Z
+  6 Generate third-party licence texts     success  18:34:13-18:34:28Z
+  7 Generate SBOM                          success  18:34:28-18:34:31Z
+  8 Package Windows release archive        success  18:34:31-18:34:33Z
+  9 Run Windows archive gate and tests     success  18:34:33-18:34:48Z
+ 10 Create and verify SHA-256 checksum     success  18:34:48-18:34:48Z
+ 11 Scan release binaries for vendor prose success  18:34:48-18:34:49Z
+ 12 Extract release archive for live smoke success  18:34:49-18:34:50Z
+ 13 Run Windows service smoke from unpacked archive success 18:34:50-18:35:10Z
+ 26 Post Checkout                          success  18:35:10-18:35:13Z
+ 27 Complete job                           success  18:35:13-18:35:13Z
+
+Generator, packaging and checksum transcript
+--------------------------------------------
+Step 6:
+  third-party-licenses: wrote THIRD-PARTY-LICENSES.txt (484 packages, 256 unique texts)
+  third-party-licenses-check: ok (484 packages, 256 unique texts, 846104 bytes,
+  markers: Apache-2.0, MIT, MPL-2.0, OFL-1.1, UFL-1.0)
+
+Step 7:
+  bash -n scripts/generate-sbom.sh
+  bash scripts/generate-sbom.sh --check
+  bash scripts/generate-sbom.sh --output forcecraft-sbom.cdx.json
+  sbom-check: ok (487 components, deterministic rerun, JSON valid)
+  sbom: wrote forcecraft-sbom.cdx.json (487 components, CycloneDX 1.5)
+
+Step 8:
+  package-release-windows: wrote D:\a\ForceCraft\ForceCraft\forcecraft-windows-x86_64.zip
+  (13 entries, 6417313 bytes)
+  package-release-windows: wrote D:\a\ForceCraft\ForceCraft\forcecraft-windows-x86_64.zip.sha256
+  (sha256 08a58247129166bc78b83f9d7320fd8c836086b1d2a505b44069d2298e89ce13)
+
+Checksum line written by the packaging script (two spaces, LF):
+  08a58247129166bc78b83f9d7320fd8c836086b1d2a505b44069d2298e89ce13  forcecraft-windows-x86_64.zip
+Step 10 recreated the file with Git Bash sha256sum (which adds its standard
+binary-mode '*' marker on Windows) and verified it:
+  forcecraft-windows-x86_64.zip: OK
+The follow-up workflow change normalizes that sha256sum output to the
+documented two-space line before printing and verifying it, so the published
+checksum matches the archive gate format.
+
+Archive gate and test transcript
+--------------------------------
+Step 9 ran scripts/tests/test-release-windows-zip.ps1 and
+scripts/check-release-windows-zip.ps1 -Archive ./forcecraft-windows-x86_64.zip.
+All 34 throwaway cases passed (complete archive, missing fcc.exe, forbidden
+icon, nested build-output path, key material, unexpected extra entry, non-PE
+server binary, broken installer syntax, wrong digest, malformed checksum,
+missing checksum, misnamed checksum, packaging round-trip, deterministic
+double packaging, checksum output and non-PE packaging refusal):
+  test-release-windows-zip: 34 passed, 0 failed
+  check-release-windows-zip: ok (forcecraft-windows-x86_64.zip, 13 entries,
+  checksum verified, notices present)
+
+Binary scan transcript
+----------------------
+Step 11 ran scripts/scan-release-strings.sh target/release/forcecraft.exe
+target/release/fcc.exe:
+  scan-release-strings: clean: 2 binary(ies) scanned
+
+Extracted flat archive listing
+------------------------------
+Step 12 extracted the zip to D:\a\_temp\forcecraft-windows-release. The
+Get-ChildItem table showed exactly 13 flat files:
+  ASSETS.md                        1318
+  fcc.exe                       2874880
+  forcecraft-sbom.cdx.json       374847
+  forcecraft.exe               15042048
+  install-server-windows.cmd        270
+  install-server-windows.ps1      15036
+  INSTALLATION_INSTRUCTIONS.md    30971
+  LICENSE                         35184
+  NOTICE                           1851
+  THIRD-PARTY-LICENSES.txt       846104
+  THIRD-PARTY-NOTICES.md           4499
+  THIRD-PARTY.md                  13429
+  WINDOWS-SERVICE-SMOKE.md        30803
+
+Packaged service smoke transcript
+---------------------------------
+Step 13 ran scripts/tests/test-windows-service-smoke.ps1 with -ServerExe,
+-ClientExe and -InstallerPath pointing at the unpacked archive:
+  [smoke] host=Microsoft Windows NT 10.0.26100.0
+  [smoke] pwsh=7.6.11 user=runnervm8z2it\runneradmin
+  [smoke] repo=D:\a\ForceCraft\ForceCraft
+  [smoke] installer=D:\a\_temp\forcecraft-windows-release\install-server-windows.ps1
+  [smoke] source=D:\a\_temp\forcecraft-windows-release\forcecraft.exe
+  [smoke] fcc=D:\a\_temp\forcecraft-windows-release\fcc.exe
+  [PASS] release server and client binaries exist
+  [PASS] host is fresh: no install/data/config dirs, service, firewall rule or listener on port 1666
+  [PASS] installer parser reported 0 errors
+  [PASS] WhatIf dry run exited 0
+  [PASS] WhatIf names the source binary
+  [PASS] WhatIf names the service and LocalSystem account
+  [PASS] WhatIf plans directory creation
+  [PASS] WhatIf plans data ACL restriction
+  [PASS] WhatIf plans config ACL restriction
+  [PASS] WhatIf plans binary install
+  [PASS] WhatIf plans environment file write
+  [PASS] WhatIf plans service creation
+  [PASS] WhatIf plans the firewall rule for the configured port
+  [PASS] WhatIf plans service start
+  [PASS] WhatIf prints the install summary
+  [PASS] WhatIf left no install directory
+  [PASS] WhatIf left no data directory
+  [PASS] WhatIf left no config directory
+  [PASS] WhatIf left no service
+  [PASS] WhatIf left no service registry key
+  [PASS] WhatIf left no firewall rule
+  [PASS] real install exited 0
+  [PASS] service ForceCraft is Running after install
+  [PASS] install directory exists
+  [PASS] installed forcecraft.exe exists
+  [PASS] environment file exists
+  [PASS] data directory exists
+  [PASS] config directory exists
+  [PASS] firewall rule 'ForceCraft (1666)' exists
+  [PASS] sc.exe qc exited 0
+  [PASS] qc reports SERVICE_NAME ForceCraft
+  [PASS] qc reports TYPE 10 WIN32_OWN_PROCESS
+  [PASS] qc reports START_TYPE 2 AUTO_START
+  [PASS] qc reports BINARY_PATH_NAME "C:\Program Files\ForceCraft\forcecraft.exe" --service
+  [PASS] qc reports the ForceCraft display name
+  [PASS] qc reports the LocalSystem service account
+  [PASS] sc.exe qfailure exited 0
+  [PASS] qfailure reports reset period 86400
+  [PASS] qfailure reports three restart actions with 5000 ms delay
+  [PASS] queryex reports STATE 4 RUNNING
+  [PASS] queryex reports WIN32_EXIT_CODE 0
+  [PASS] queryex reports a positive PID (6520)
+  [PASS] environment file has the expected ordered FORCECRAFT_* lines
+  [PASS] registry Environment matches the environment file
+  [PASS] ACL checks on data, config and forcecraft.env: SYSTEM and
+         Administrators Allow FullControl, no inherited entries
+  [PASS] listener appears on port 1666
+  [PASS] listener is bound to 127.0.0.1:1666 and owned by service PID 6520
+  [PASS] TCP connect to 127.0.0.1:1666 succeeds
+  [PASS] fcc info exited 0
+  [PASS] fcc info names the admin user
+  [PASS] fcc info reports the loopback server address
+  [PASS] fcc info reports the configured data root
+  [PASS] fcc protect -o exited 0
+  [PASS] fcc protect -o returns the protections specification
+  [PASS] fcc protect -o returns the full specification form
+  [PASS] service created metadata.db under the configured data root
+  [PASS] service reaches Stopped after Stop-Service
+  stop elapsed: 0.26s
+  [PASS] port 1666 stops listening while the service is stopped
+  [PASS] service reaches Running after Start-Service
+  [PASS] queryex reports a positive PID after restart
+  [PASS] restart changed the PID from 6520 to 7152
+  [PASS] listener is owned by the new service PID 7152
+  [PASS] fcc info after restart exited 0
+  [PASS] fcc info still names admin after restart
+  [PASS] plain uninstall exited 0
+  [PASS] plain uninstall prints the state-retained message
+  [PASS] plain uninstall prints the uninstalled summary
+  [PASS] plain uninstall removed the service
+  [PASS] plain uninstall removed the service registry key
+  [PASS] plain uninstall removed the install directory
+  [PASS] plain uninstall removed the firewall rule
+  [PASS] plain uninstall kept the data directory
+  [PASS] plain uninstall kept the config directory
+  [PASS] plain uninstall kept the environment file
+  [PASS] no listener remains on port 1666 after uninstall
+  [PASS] purge uninstall exited 0
+  [PASS] purge uninstall prints the uninstalled summary
+  [PASS] purge uninstall removed the data directory
+  [PASS] purge uninstall removed the config directory
+  [PASS] purge uninstall left no service
+  [PASS] -Purge without -Uninstall exits non-zero
+  [PASS] -Purge without -Uninstall reports the expected error
+  [PASS] -Purge failure created no install directory
+  [PASS] -Purge failure created no data directory
+  [PASS] missing -Source exits non-zero
+  [PASS] missing -Source reports the expected error
+  [PASS] missing -Source created no install directory
+  [smoke] cleanup of any remaining smoke artifacts
+  [smoke] cleanup finished
+  RESULT: PASS
+
+Counts: 107 [PASS] lines, no [FAIL] lines; smoke step duration 20 seconds.
+No failure occurred in this run, so no fix commit was needed between the first
+Windows packaging run and this transcript. The evidence/print follow-up commit
+adds checksum-line and archive-entry print lines to the workflow and pins
+script line endings with .gitattributes; the final-head run is recorded in
+EV-010 1743.

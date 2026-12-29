@@ -1,0 +1,88 @@
+EV-010 1741 — Windows release archive local checks (issue #723, 2026-12-29)
+
+Local environment and commands
+------------------------------
+Host: AlmaLinux 10.3 x86_64, PowerShell 7.4.6, Python 3.12.16, bash 5.2.26.
+Working tree: /home/alessio/OpenCodeProjects/p4d/fc-wt-723 on branch
+issue/723-windows-package. Scratch files and temporary test directories were
+kept under /home/alessio/OpenCodeProjects/p4d/winpkg-work. Shell commands ran
+under taskset -c 0,16,20,23 with cargo jobs capped at 4 where applicable.
+
+PowerShell parser
+-----------------
+[System.Management.Automation.Language.Parser]::ParseFile on each changed or
+new PowerShell script -> 0 parse errors:
+  scripts/package-release-windows.ps1
+  scripts/check-release-windows-zip.ps1
+  scripts/tests/test-release-windows-zip.ps1
+  scripts/tests/test-windows-service-smoke.ps1
+  scripts/install-server-windows.ps1
+
+Archive gate tests
+------------------
+pwsh -NoLogo -NoProfile -NonInteractive -File scripts/tests/test-release-windows-zip.ps1
+-> 34 passed, 0 failed.
+Cases exercised: complete 13-entry archive accepted with checksum verified;
+missing fcc.exe refused; forbidden icon, nested target/ path and key material
+refused; unexpected extra entry refused; non-PE server binary refused; broken
+installer PowerShell syntax refused with parser error; wrong checksum digest
+refused; malformed checksum format refused; missing checksum file refused;
+checksum naming another archive refused; packaging script round-trip accepted;
+two packaging runs byte-identical; checksum file written; packaging script
+refuses a non-PE binary.
+
+Synthetic packaging and checksum check
+-------------------------------------
+packaging script run on throwaway inputs (fake x86_64 PE headers, real
+installer scripts/documents/notices, synthetic SBOM and licence text):
+  wrote 13 entries, 47549 bytes
+  checksum line: <64 lowercase hex><two spaces>forcecraft-windows-x86_64.zip
+  sha256sum -c -> forcecraft-windows-x86_64.zip: OK
+  unzip -l -> 13 flat entries, fixed 1980-01-01 00:00 timestamps
+  check-release-windows-zip.ps1 -> ok (13 entries, checksum verified,
+  notices present)
+The synthetic fixture is only for local gate/packaging tests; live binaries
+and checksum values come from the Windows CI run recorded in EV-010 1740.
+A second throwaway archive built with the same fake PE headers but the real
+locally generated SBOM (487 components) and THIRD-PARTY-LICENSES.txt (846104
+bytes) also passed the gate with 13 entries and checksum verified.
+
+SBOM, licence text and Python checks
+------------------------------------
+  bash -n scripts/generate-sbom.sh scripts/install-server-linux.sh \
+    scripts/scan-release-strings.sh -> exit 0
+  TMPDIR=<scratch> bash scripts/generate-sbom.sh --check
+    -> sbom-check: ok (487 components, deterministic rerun, JSON valid)
+  bash scripts/generate-sbom.sh --output <scratch>/forcecraft-sbom.cdx.json
+    -> sbom: wrote ... (487 components, CycloneDX 1.5)
+  python3 scripts/generate-third-party-notices.py --output <scratch>/THIRD-PARTY-LICENSES.txt
+    -> wrote (484 packages, 256 unique texts)
+  python3 scripts/generate-third-party-notices.py --check --output <scratch>/THIRD-PARTY-LICENSES.txt
+    -> ok (484 packages, 256 unique texts, 846104 bytes, markers:
+       Apache-2.0, MIT, MPL-2.0, OFL-1.1, UFL-1.0)
+  python3 compile() syntax check of scripts/generate-third-party-notices.py
+    and scripts/issueboard.py -> ok
+  existing Linux desktop-tarball test
+    scripts/tests/test-release-tarball-desktop.sh -> 39 passed, 0 failed
+    (run with scratch TMPDIR) confirming the Linux gate is unchanged.
+  python3 scripts/tests/test-generate-third-party-notices.py
+    -> 12 tests ran, OK
+
+Workflow, prose, evidence and link checks
+-----------------------------------------
+  Python yaml.safe_load:
+    .github/workflows/windows.yaml -> jobs ['windows-smoke'], 12 steps,
+      permissions contents: read, no artifact upload/download, no release
+    .github/workflows/build.yaml -> jobs ['gate','parity','package',
+      'windows-package']; windows-package needs ['gate','parity','package'],
+      runs-on windows-latest, permissions contents: write, env VERSION,
+      release step gated to refs/heads/master, no artifact upload/download.
+  ./scripts/check-original-prose.sh -> original-prose: ok
+  ./scripts/check-evidence-index.sh -> evidence-index: ok: 1743 numbered
+    files, contiguous 1..1743, all indexed
+  git diff --check -> clean
+  Relative Markdown link check over all changed .md files -> ok
+  Archive gate document markers verified against the updated flat archive
+    copies of Server/INSTALLATION_INSTRUCTIONS.md and
+    docs/windows-service-smoke.md (the complete-archive gate test above
+    exercises both copies and the installer parser/markers).

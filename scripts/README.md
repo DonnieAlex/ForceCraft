@@ -8,11 +8,15 @@
 - `install-server-windows.ps1` performs the equivalent Windows installation and
   creates a native `ForceCraft` service. Run it from an elevated PowerShell;
   use `-WhatIf` to preview. `install-server-windows.cmd` is a double-click /
-  elevated-prompt wrapper. The Windows server+CLI build and native service
-  install/start/stop/protocol/uninstall path are CI-verified from source on
-  `windows-latest` (run 52569376538); no Windows release archive, installer
-  package, signing or GUI is published. The live smoke script is
-  `scripts/tests/test-windows-service-smoke.ps1` and the checklist is
+  elevated-prompt wrapper. Both files ship in the flat
+  `forcecraft-windows-x86_64.zip` release archive beside `forcecraft.exe`,
+  `fcc.exe`, the installation guide, the service checklist, the SBOM and the
+  notice set; `-Source` defaults to `forcecraft.exe` beside the script. The
+  archive is built, content-checked and live-smoke tested from its unpacked
+  files on `windows-latest`; its checksum is checksum-only and there is no
+  Windows GUI, desktop association or packaged GUI. The live smoke script is
+  `scripts/tests/test-windows-service-smoke.ps1` (it accepts `-ServerExe`,
+  `-ClientExe` and `-InstallerPath`) and the checklist is
   [`docs/windows-service-smoke.md`](../docs/windows-service-smoke.md).
 
 Only one server process should own a given state directory.
@@ -32,8 +36,9 @@ scripts/install-gui-desktop-linux.sh --uninstall
 scripts/tests/test-install-gui-desktop.sh
 ```
 
-The release tarball does not carry the script or run a package association
-hook; see [`docs/os-integration.md`](../docs/os-integration.md).
+The Linux release tarball ships the script as an opt-in post-install step and
+does not run a package association hook; see
+[`docs/os-integration.md`](../docs/os-integration.md).
 
 # Load harness
 
@@ -517,9 +522,10 @@ scripts/generate-sbom.sh --check
 ```
 
 The script reads the local Cargo cache with `cargo metadata --locked --offline`
-and needs cargo and python3. On a cold checkout run `cargo fetch --locked`
-first. The packaging job writes `forcecraft-sbom.cdx.json`, adds it to the
-tarball and publishes it beside the tarball. See
+and needs cargo and python3 (or python). On a cold checkout run
+`cargo fetch --locked` first. The packaging jobs write
+`forcecraft-sbom.cdx.json`, add it to the Linux tarball and Windows archive,
+and publish it beside the Linux tarball. See
 [`docs/third-party.md`](../docs/third-party.md) and
 [`docs/release-clean-room.md`](../docs/release-clean-room.md).
 
@@ -540,6 +546,37 @@ scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz
 The packaging job runs it before uploading the archive. The expected layout and
 the surrounding release gate are in
 [`docs/release-clean-room.md`](../docs/release-clean-room.md).
+
+# Windows release archive packaging and inspection
+
+`package-release-windows.ps1` stages the flat 13-entry Windows archive layout
+(`forcecraft.exe`, `fcc.exe`, both installer scripts, installation guide,
+service checklist, SBOM and notice set) under `target/windows-release` and
+writes deterministic `forcecraft-windows-x86_64.zip` plus a standard
+`sha256sum` checksum file. It validates the x86_64 PE headers of both binaries
+and refuses a non-PE input. It does not build Rust or generate the SBOM/licence
+texts; run `cargo build --release -p forcecraft -p forcecraft-client`,
+`generate-sbom.sh` and `generate-third-party-notices.py` first.
+
+```powershell
+pwsh -NoLogo -NoProfile -File scripts/package-release-windows.ps1
+pwsh -NoLogo -NoProfile -File scripts/check-release-windows-zip.ps1 `
+    -Archive .\forcecraft-windows-x86_64.zip
+pwsh -NoLogo -NoProfile -File scripts/tests/test-release-windows-zip.ps1
+```
+
+`check-release-windows-zip.ps1` verifies the flat layout, required entries and
+content markers, the PowerShell parser result and installer options, the
+cmd wrapper, SBOM structure, PE x86_64 headers, checksum format/digest and the
+absence of forbidden entries (nested paths, build output, caches, editor
+files, images, icons, registry fragments, keys and environment files). The
+throwaway-archive test covers good, missing, forbidden, unexpected, bad
+checksum, non-PE, broken-installer and deterministic-packaging cases. The
+workflow `.github/workflows/windows.yaml` runs the packaging, gate, scan and
+live service smoke from the unpacked archive; `.github/workflows/build.yaml`
+publishes the archive and checksum in the `windows-package` job without
+Actions artifacts. The Windows checksum is checksum-only; optional signing
+covers the Linux and source checksum files.
 
 # Notice generation
 

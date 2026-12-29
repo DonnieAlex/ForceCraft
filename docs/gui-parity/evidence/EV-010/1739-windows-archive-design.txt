@@ -1,0 +1,152 @@
+EV-010 1739 — Windows x86_64 release archive design, scripts and workflows (issue #723, 2026-12-29)
+
+Scope
+-----
+M1-M4 of issue #723 add a Windows x86_64 release archive beside the Linux
+x86_64 tarball. The Windows archive contains the verified server and CLI
+binaries, the native service installer scripts, installation/checklist
+documents, the generated SBOM and the complete notice set. Linux remains the
+only archive with the proxy, broker, desktop GUI and platform-integration
+helper.
+
+Archive layout (flat, 13 entries)
+---------------------------------
+forcecraft-windows-x86_64.zip
+  forcecraft.exe                 server, Windows x86_64 PE
+  fcc.exe                        CLI client, Windows x86_64 PE
+  install-server-windows.ps1     native service installer
+  install-server-windows.cmd     elevated-prompt wrapper
+  INSTALLATION_INSTRUCTIONS.md   release copy of the server guide
+  WINDOWS-SERVICE-SMOKE.md       release copy of the service checklist
+  forcecraft-sbom.cdx.json       CycloneDX 1.5 SBOM
+  NOTICE
+  LICENSE
+  ASSETS.md
+  THIRD-PARTY.md                 release copy of docs/third-party.md
+  THIRD-PARTY-NOTICES.md
+  THIRD-PARTY-LICENSES.txt
+
+No proxy, broker, desktop GUI or platform-integration helper ships in the
+Windows archive. No target/, .git/, .github/, cache, .pyc, editor file,
+archive, image, icon, desktop entry, XML document, registry fragment, key,
+certificate, environment or log file is allowed.
+
+Packaging script (scripts/package-release-windows.ps1)
+------------------------------------------------------
+- Stages the flat layout under target/windows-release (removed and recreated
+  on each run) and leaves it outside the zip.
+- Requires both release binaries, the installer scripts, both documents, the
+  SBOM and the notice set; rejects empty inputs and non-PE binaries; requires
+  MZ and PE headers with the x86_64 machine type (0x8664) for both binaries;
+  parses the SBOM JSON and requires bomFormat CycloneDX with components.
+- Writes entries in ordinal name order with fixed 1980-01-01T00:00:00Z
+  timestamps, fixed 0644 permissions and Optimal deflate compression through
+  System.IO.Compression.ZipArchive, replacing the output atomically.
+- Writes <archive>.sha256 as one lowercase sha256sum line
+  (`<64 hex>  <basename>\n`) with LF endings and no BOM.
+
+Archive gate (scripts/check-release-windows-zip.ps1)
+-----------------------------------------------------
+- Read-only gate over the zip and its checksum file, collecting every problem
+  and exiting 1 when any exists.
+- Validates one standard sha256sum line with LF endings, the exact archive
+  basename and the actual SHA-256 digest; rejects missing, malformed,
+  misnamed or mismatching checksum files.
+- Validates the flat layout: required entries present and non-empty, no
+  duplicate or case-colliding names, no unsafe or nested paths, no unexpected
+  entries, and no forbidden entries (target/.git/.github/cache paths, Python
+  bytecode, editor backups/OS metadata, desktop/XML/registry fragments,
+  image/icon formats, keys/certificates/environment/log files, nested
+  archives).
+- Validates both binaries are Windows x86_64 PE files (MZ, PE signature,
+  machine 0x8664).
+- Parses install-server-windows.ps1 with the PowerShell language parser and
+  requires zero errors, plus the expected markers: Requires-Version,
+  SupportsShouldProcess, [string]$Source, default
+  `Join-Path $PSScriptRoot 'forcecraft.exe'`, `--service`, -Purge validation,
+  missing-source message, forcecraft.env, data ACL step, firewall rule,
+  [switch]$Uninstall, [switch]$Purge and the LocalSystem default.
+- Requires the cmd wrapper markers: install-server-windows.ps1, %~dp0,
+  powershell.exe, -ExecutionPolicy Bypass and exit /b %ERRORLEVEL%.
+- Requires both flat documents to name the archive, installer scripts, both
+  binaries and each other; requires the SBOM CycloneDX 1.5 JSON with
+  components and dependencies; requires the notice markers (ForceCraft,
+  licence text, asset provenance, third-party title, MPL-2.0, OFL-1.1,
+  UFL-1.0, licence index and MIT/Apache/MPL/OFL/UFL full-text markers).
+
+Archive gate test (scripts/tests/test-release-windows-zip.ps1)
+--------------------------------------------------------------
+Synthetic archives in a temporary directory cover: complete archive accepted
+(13 entries, checksum verified); missing fcc.exe; forbidden icon, nested
+target/ path and key entry; unexpected extra entry; non-PE server binary;
+broken installer PowerShell syntax; wrong checksum digest; malformed checksum
+format; missing checksum file; checksum naming another archive; packaging
+script round-trip accepted by the gate; two packaging runs byte-identical;
+checksum file written; and the packaging script refusing a non-PE binary.
+The test exits nonzero if any case fails and removes its temporary tree.
+
+Smoke script parameterization
+-----------------------------
+scripts/tests/test-windows-service-smoke.ps1 now accepts optional
+-ServerExe, -ClientExe and -InstallerPath parameters with
+FORCECRAFT_WINDOWS_SERVER_EXE, FORCECRAFT_WINDOWS_CLIENT_EXE and
+FORCECRAFT_WINDOWS_INSTALLER_PATH environment fallbacks. Empty values keep
+the previous source-checkout defaults (target\release\forcecraft.exe,
+target\release\fcc.exe, scripts\install-server-windows.ps1). An explicit
+installer existence check was added; all existing parser, WhatIf, install,
+service, environment, ACL, listener, protocol, restart, uninstall, purge,
+failure-path and finally-cleanup checks are retained. The parser step log
+now names the resolved installer path.
+
+Windows PR workflow (.github/workflows/windows.yaml)
+----------------------------------------------------
+Single job windows-smoke on windows-latest, timeout 60 minutes, permissions
+contents: read, CARGO_BUILD_JOBS=4 for cargo steps. Steps: checkout; install
+stable Rust; cargo fetch --locked; release build of forcecraft and
+forcecraft-client; generate THIRD-PARTY-LICENSES.txt and check it with
+generate-third-party-notices.py --check; generate SBOM with
+scripts/generate-sbom.sh --check and --output under bash; package with
+package-release-windows.ps1; run test-release-windows-zip.ps1 and
+check-release-windows-zip.ps1; recreate and verify the checksum with
+sha256sum -c; scan target/release/forcecraft.exe and target/release/fcc.exe
+with scan-release-strings.sh under bash; extract the zip to a temporary
+directory; run test-windows-service-smoke.ps1 with -ServerExe, -ClientExe and
+-InstallerPath pointing at the unpacked archive. No artifact upload/download
+step and no release publication.
+
+Release workflow (.github/workflows/build.yaml)
+-----------------------------------------------
+- Linux package job release body now describes the flat Windows zip contents,
+  the checksum-only Windows signing status, the Linux-only GUI/platform-full
+  boundary, both archives' shared AGPL source archive and licence/notice
+  obligations, and checksum verification commands for Linux, Windows and
+  source.
+- New windows-package job after package: needs [gate, parity, package],
+  runs-on windows-latest, timeout 60 minutes, permissions contents: write,
+  env VERSION from gate. It mirrors fetch, release server+CLI build, notices,
+  SBOM, packaging, tests/gate, explicit sha256sum creation and verification,
+  binary scan, extraction and packaged live smoke. On master only, a
+  softprops/action-gh-release@v2 step adds forcecraft-windows-x86_64.zip and
+  forcecraft-windows-x86_64.zip.sha256 to tag v<version> with
+  fail_on_unmatched_files and overwrite_files, target_commitish github.sha,
+  body omitted so the existing release body is preserved and no second
+  release is created. No artifact upload/download step.
+- No Windows detached signature is implemented or claimed: the Linux/source
+  optional GPG step is unchanged, and release-clean-room/release-signing docs
+  state that the Windows checksum is checksum-only.
+
+Other changes
+-------------
+- scripts/generate-sbom.sh selects python3 or python (portable Git Bash /
+  Windows invocation); behaviour on Linux unchanged.
+- Documentation updates: README, SECURITY, Server/INSTALLATION_INSTRUCTIONS,
+  Server/PLAN, Gui/README, docs/os-integration, docs/CROSS_MACHINE_TEST,
+  docs/windows-service-smoke, docs/third-party, docs/agent-status,
+  docs/decisions/0007-macos-support.md, docs/decisions/README.md,
+  docs/gui-parity/P2, docs/plans/README, docs/release-clean-room,
+  docs/release-signing, scripts/README and the installer script headers/help.
+  Historical dated records keep their wording where they describe an earlier
+  run; current availability claims now state that
+  forcecraft-windows-x86_64.zip is published with the release.
+- .gitattributes pins *.sh, *.ps1 and *.cmd to LF so the Windows runner runs
+  shell helpers and packages consistent script bytes.

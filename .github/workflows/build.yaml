@@ -268,41 +268,61 @@ jobs:
           name: ForceCraft ${{ env.VERSION }}
           body: |
             ForceCraft ${{ env.VERSION }} from commit
-            ${{ github.sha }}, built and tested in Rocky Linux 9.
+            ${{ github.sha }}, built and tested in Rocky Linux 9; the Windows
+            x86_64 archive is built and live-smoke tested on windows-latest.
 
-            The binary tarball contains the server, proxy, broker, fcc and the
-            desktop client, plus the SBOM and the complete notice set
+            The Linux binary tarball contains the server, proxy, broker, fcc
+            and the desktop client, plus the SBOM and the complete notice set
             (`LICENSE`, `NOTICE`, `ASSETS.md`, `THIRD-PARTY.md`,
             `THIRD-PARTY-NOTICES.md` and the generated
             `THIRD-PARTY-LICENSES.txt`). `THIRD-PARTY-LICENSES.txt` is also
-            published beside the tarball: it indexes every locked dependency
-            and reproduces the licence texts.
+            published beside the Linux tarball: it indexes every locked
+            dependency and reproduces the licence texts. Linux remains the only
+            archive with the proxy, broker, desktop GUI and platform-integration
+            helper.
 
-            The archive also contains `install-gui-desktop-linux.sh`. Desktop
-            registration is opt-in: run that script from the unpacked directory
-            to add a per-user handler for the text, code, configuration and PNG
-            types the client opens. `--mime` narrows that set; unsupported types
-            are refused with the reason. No icon ships: the flat archive has no
-            stable install path for one. The script does not change an existing
-            default; `./install-gui-desktop-linux.sh --uninstall` removes the
-            entry. See `docs/os-integration.md`.
+            The flat Windows archive `forcecraft-windows-x86_64.zip` contains
+            `forcecraft.exe`, `fcc.exe`, `install-server-windows.ps1`,
+            `install-server-windows.cmd`, `INSTALLATION_INSTRUCTIONS.md`,
+            `WINDOWS-SERVICE-SMOKE.md`, `forcecraft-sbom.cdx.json` and the
+            complete notice set (`LICENSE`, `NOTICE`, `ASSETS.md`,
+            `THIRD-PARTY.md`, `THIRD-PARTY-NOTICES.md`,
+            `THIRD-PARTY-LICENSES.txt`) at its root; it has no nested folders.
+            It is the Windows x86_64 server, CLI and native-service installer
+            package. There is no Windows desktop GUI, desktop association,
+            proxy or broker.
+
+            The Linux archive also contains `install-gui-desktop-linux.sh`.
+            Desktop registration is opt-in: run that script from the unpacked
+            directory to add a per-user handler for the text, code,
+            configuration and PNG types the client opens. `--mime` narrows that
+            set; unsupported types are refused with the reason. No icon ships:
+            the flat archive has no stable install path for one. The script
+            does not change an existing default;
+            `./install-gui-desktop-linux.sh --uninstall` removes the entry. See
+            `docs/os-integration.md`.
 
             `forcecraft-sbom.cdx.json` is the CycloneDX 1.5 SBOM generated from
-            the locked Cargo graph.
+            the locked Cargo graph and is included in both archives.
 
             ForceCraft is licensed under AGPL-3.0-only. The AGPL Corresponding
-            Source for this build is attached as
-            `forcecraft-${{ env.VERSION }}-source.tar.gz`, the
-            tracked tree at commit ${{ github.sha }}; it is also available at
-            that commit in the repository. See `LICENSE` and
-            `docs/licensing.md` for the distribution and network-service
-            obligations.
+            Source for both binary archives is attached as
+            `forcecraft-${{ env.VERSION }}-source.tar.gz`, the tracked tree at
+            commit ${{ github.sha }}; it is also available at that commit in
+            the repository. See `LICENSE` and `docs/licensing.md` for the
+            distribution and network-service obligations.
 
-            Verify both downloads after fetching the archives, their checksum
-            files and, when signing is enabled, their `.asc` files:
+            Verify each download after fetching the archives, their checksum
+            files and, when signing is enabled, the Linux and source `.asc`
+            files:
 
                 sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+                sha256sum -c forcecraft-windows-x86_64.zip.sha256
                 sha256sum -c forcecraft-${{ env.VERSION }}-source.tar.gz.sha256
+
+            On Windows without `sha256sum`, compare the published Windows
+            digest with
+            `Get-FileHash .\forcecraft-windows-x86_64.zip -Algorithm SHA256`.
 
             With a signing key configured, verify each detached signature over
             its checksum file first:
@@ -310,11 +330,14 @@ jobs:
                 gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc forcecraft-linux-x86_64.tar.gz.sha256
                 gpg --verify forcecraft-${{ env.VERSION }}-source.tar.gz.sha256.asc forcecraft-${{ env.VERSION }}-source.tar.gz.sha256
 
+            The Windows archive checksum is published without a detached
+            signature (checksum-only) under the current signing policy; no
+            `.asc` file exists for `forcecraft-windows-x86_64.zip.sha256`.
             Compare the signing fingerprint with the value published through a
             separate channel before trusting either signature.
           # forcecraft-* matches both archives, their checksums and optional
-          # .asc signatures, and the SBOM. The generated licence file is
-          # uploaded explicitly.
+          # Linux/source .asc signatures, and the SBOM. The generated licence
+          # file is uploaded explicitly.
           files: |
             forcecraft-*
             THIRD-PARTY-LICENSES.txt
@@ -322,3 +345,111 @@ jobs:
           fail_on_unmatched_files: true
           overwrite_files: true
           make_latest: true
+
+  # Windows server+CLI release archive. This job runs after the Linux package
+  # job has created the release so the release body and Linux assets are in
+  # place first; it only appends the Windows zip and its checksum to the same
+  # tag on master. It uses no upload-artifact or download-artifact steps on
+  # purpose, matching the Linux package job.
+  windows-package:
+    needs: [gate, parity, package]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch locked dependencies
+        env:
+          CARGO_BUILD_JOBS: 4
+        run: cargo fetch --locked
+      - name: Build server and CLI client (release)
+        env:
+          CARGO_BUILD_JOBS: 4
+        run: cargo build --release -p forcecraft -p forcecraft-client
+      - name: Generate third-party licence texts
+        shell: pwsh
+        run: |
+          python scripts/generate-third-party-notices.py --output THIRD-PARTY-LICENSES.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/generate-third-party-notices.py --check --output THIRD-PARTY-LICENSES.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Generate SBOM
+        shell: bash
+        run: |
+          bash -n scripts/generate-sbom.sh
+          bash scripts/generate-sbom.sh --check
+          bash scripts/generate-sbom.sh --output forcecraft-sbom.cdx.json
+      - name: Package Windows release archive
+        shell: pwsh
+        run: ./scripts/package-release-windows.ps1 -Output forcecraft-windows-x86_64.zip
+      - name: Run Windows archive gate and tests
+        shell: pwsh
+        run: |
+          ./scripts/tests/test-release-windows-zip.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/check-release-windows-zip.ps1 -Archive ./forcecraft-windows-x86_64.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Create and verify SHA-256 checksum
+        shell: bash
+        run: |
+          raw=$(sha256sum forcecraft-windows-x86_64.zip)
+          digest=${raw%% *}
+          printf '%s  forcecraft-windows-x86_64.zip\n' "$digest" > forcecraft-windows-x86_64.zip.sha256
+          cat forcecraft-windows-x86_64.zip.sha256
+          sha256sum -c forcecraft-windows-x86_64.zip.sha256
+      - name: Scan release binaries for vendor prose
+        shell: bash
+        run: |
+          bash -n scripts/scan-release-strings.sh
+          bash scripts/scan-release-strings.sh target/release/forcecraft.exe target/release/fcc.exe
+      - name: Extract release archive for live smoke
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archivePath = (Resolve-Path ./forcecraft-windows-x86_64.zip).Path
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
+          try {
+            $archive.Entries | Sort-Object FullName | ForEach-Object {
+              "{0} ({1} bytes)" -f $_.FullName, $_.Length
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          $dest = Join-Path $env:RUNNER_TEMP 'forcecraft-windows-release'
+          if (Test-Path -LiteralPath $dest) {
+            Remove-Item -LiteralPath $dest -Recurse -Force
+          }
+          Expand-Archive -LiteralPath ./forcecraft-windows-x86_64.zip -DestinationPath $dest
+          Get-ChildItem -LiteralPath $dest | Sort-Object Name |
+            Select-Object Name, Length | Format-Table -AutoSize
+          "FORCECRAFT_WINDOWS_RELEASE=$dest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Run Windows service smoke from unpacked release archive
+        shell: pwsh
+        run: |
+          $root = $env:FORCECRAFT_WINDOWS_RELEASE
+          if ([string]::IsNullOrWhiteSpace($root)) {
+            throw 'FORCECRAFT_WINDOWS_RELEASE is not set'
+          }
+          ./scripts/tests/test-windows-service-smoke.ps1 `
+            -ServerExe (Join-Path $root 'forcecraft.exe') `
+            -ClientExe (Join-Path $root 'fcc.exe') `
+            -InstallerPath (Join-Path $root 'install-server-windows.ps1')
+      # The release body and Linux assets were published by the package job;
+      # omitting body here preserves that body. overwrite_files lets a rerun
+      # refresh the two Windows assets in place without creating a second
+      # release.
+      - name: Add Windows archive to the existing release
+        if: github.ref == 'refs/heads/master'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          files: |
+            forcecraft-windows-x86_64.zip
+            forcecraft-windows-x86_64.zip.sha256
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
+          overwrite_files: true

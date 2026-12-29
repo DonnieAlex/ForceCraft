@@ -32,7 +32,7 @@ Options:
                  output.
   -h, --help     Show this help and exit.
 
-The script needs cargo and python3. It reads the local Cargo cache with
+The script needs cargo and python3 (or python). It reads the local Cargo cache with
 `cargo metadata --locked --offline`; it does not use the network. On a cold
 checkout run `cargo fetch --locked` first.
 EOF
@@ -77,7 +77,14 @@ done
 [[ -n $output ]] || die "--output cannot be empty"
 
 command -v cargo >/dev/null 2>&1 || die "cargo not found"
-command -v python3 >/dev/null 2>&1 || die "python3 not found"
+python_cmd=
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        python_cmd=$candidate
+        break
+    fi
+done
+[[ -n $python_cmd ]] || die "python3 (or python) not found"
 
 tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/fc-sbom.XXXXXX")
 trap 'rm -rf -- "$tmpdir"' EXIT HUP INT TERM
@@ -90,7 +97,7 @@ fi
 
 # Render the CycloneDX document. Arguments: <metadata.json> <output.json>
 generate() {
-    python3 - "$1" "$2" <<'PY'
+    "$python_cmd" - "$1" "$2" <<'PY'
 import hashlib
 import json
 import os
@@ -235,7 +242,7 @@ PY
 
 # Validate the generated document and print its component count.
 validate() {
-    python3 - "$1" <<'PY'
+    "$python_cmd" - "$1" <<'PY'
 import json
 import sys
 

@@ -7,9 +7,10 @@ verification gap, revoking it, verifying archives signed by an older key, and
 responding to a suspected key compromise.
 
 The signature is optional and off by default. Every release always publishes a
-SHA-256 checksum; a release without a `.asc` file is checksum-only, not broken.
-The packaging and release steps live in `.github/workflows/build.yaml`; the
-release gate and sign-off table live in
+SHA-256 checksum for each archive; a checksum without a `.asc` file is
+checksum-only, not broken, and the Windows archive checksum never has a `.asc`
+file under the current policy. The packaging and release steps live in
+`.github/workflows/build.yaml`; the release gate and sign-off table live in
 [`release-clean-room.md`](release-clean-room.md). Read both before changing a
 key.
 
@@ -18,7 +19,11 @@ key.
 `v0.2.0`, the first public release, is **checksum-only**. No
 `FORCECRAFT_SIGNING_KEY` secret is configured, so the release publishes SHA-256
 files and no `.asc` assets. The v0.2.0 notes and the sign-off table in
-[`release-clean-room.md`](release-clean-room.md) state this explicitly.
+[`release-clean-room.md`](release-clean-room.md) state this explicitly. The
+Windows server+CLI archive `forcecraft-windows-x86_64.zip` publishes a SHA-256
+checksum file only; the optional signature step covers the Linux tarball and
+source archive checksum files, not the Windows checksum. Do not describe a
+Windows archive as signed while this is the case.
 
 This is the accepted state, not missing work. Issue #461 is closed: its
 acceptance allowed either a working signature or an explicit checksum-only
@@ -30,10 +35,13 @@ adopted, record that intent as a new open item rather than reopening #461.
 ## 0. Policy at a glance
 
 - **Unsigned by default.** The release job publishes
-  `forcecraft-linux-x86_64.tar.gz.sha256` for every Linux tarball. It produces
-  `forcecraft-linux-x86_64.tar.gz.sha256.asc` only when the repository secret
-  `FORCECRAFT_SIGNING_KEY` is set. A normal release has no `.asc`, and that is
-  not a verification failure.
+  `forcecraft-linux-x86_64.tar.gz.sha256` for every Linux tarball,
+  `forcecraft-windows-x86_64.zip.sha256` for every Windows archive and
+  `forcecraft-<version>-source.tar.gz.sha256` for the source drop. It produces
+  `.asc` files only for the Linux and source checksum files when the repository
+  secret `FORCECRAFT_SIGNING_KEY` is set. The Windows checksum is always
+  checksum-only until signing coverage is explicitly extended. A normal release
+  has no `.asc`, and that is not a verification failure.
 - **Checksum always.** A signature without a checksum check is incomplete. A
   checksum without a signature detects corruption but does not authenticate the
   publisher.
@@ -53,18 +61,32 @@ The release job publishes these files:
 
 | File | Purpose |
 |---|---|
-| `forcecraft-linux-x86_64.tar.gz` | Portable release archive |
+| `forcecraft-linux-x86_64.tar.gz` | Portable Linux release archive |
 | `forcecraft-linux-x86_64.tar.gz.sha256` | Digest and archive name |
-| `forcecraft-linux-x86_64.tar.gz.sha256.asc` | Optional detached signature over the checksum file |
+| `forcecraft-linux-x86_64.tar.gz.sha256.asc` | Optional detached signature over the Linux checksum file |
+| `forcecraft-windows-x86_64.zip` | Flat Windows server+CLI+installer archive |
+| `forcecraft-windows-x86_64.zip.sha256` | Digest and archive name; checksum-only, no `.asc` file |
+| `forcecraft-<version>-source.tar.gz` | AGPL Corresponding Source archive |
+| `forcecraft-<version>-source.tar.gz.sha256` | Digest and archive name |
+| `forcecraft-<version>-source.tar.gz.sha256.asc` | Optional detached signature over the source checksum file |
 
-The signature covers the checksum file, not the archive directly. That binds
-the digest and the archive filename together. A consumer verifies the signature
-first, then checks the archive against the signed digest:
+The Linux and source signatures cover their checksum files, not the archives
+directly. That binds the digest and the archive filename together. A consumer
+verifies the signature first, then checks the archive against the signed
+digest:
 
 ```sh
 gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc \
   forcecraft-linux-x86_64.tar.gz.sha256
 sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+```
+
+The Windows archive has no `.asc` asset under the current signing policy.
+Verify only its published checksum (or compare the digest with
+`Get-FileHash .\forcecraft-windows-x86_64.zip -Algorithm SHA256` on Windows):
+
+```sh
+sha256sum -c forcecraft-windows-x86_64.zip.sha256
 ```
 
 A good signature proves only that the matching key signed those bytes. It does
@@ -78,6 +100,7 @@ expected rather than a failure:
 
 ```sh
 sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+sha256sum -c forcecraft-windows-x86_64.zip.sha256
 ```
 
 ## 2. Key model
@@ -186,7 +209,8 @@ discarded after the job. A pull request from a fork does not receive secrets,
 and the release job runs only from `master` on a schedule or manual dispatch.
 
 If the secret is unset, the step exits before signing and the release publishes
-only the checksum. That is the expected default state.
+only the checksum files (the Windows checksum is checksum-only either way).
+That is the expected default state.
 
 ## 5. Publish the public key
 
@@ -205,8 +229,9 @@ again before every rotation. Distribution channels, in order of preference:
 Publish at least the long fingerprint. Short key IDs are not a security
 boundary and must not be used for comparison.
 
-Consumers import the public key once, then verify each release and compare the
-fingerprint printed by `gpg` with the published value:
+Consumers import the public key once, then verify each signed Linux or source
+checksum file and compare the fingerprint printed by `gpg` with the published
+value:
 
 ```sh
 gpg --import forcecraft-release-signing.pub.asc
@@ -221,16 +246,21 @@ Every release note states the verification status plainly. A complete note
 contains:
 
 - the release version (`0.2.0` for the first public release), the date and the
-  supported platform (`Linux x86_64`);
+  platform scope (`Linux x86_64` with the full GUI and platform-integration
+  artifact; `Windows x86_64` server+CLI archive with no GUI);
 - the published archive names, including
-  `forcecraft-linux-x86_64.tar.gz` and its `.sha256` file;
-- one of these two signing statements:
-  - **Checksum-only (unsigned):** the release has no `.asc` asset. Say so
-    explicitly and give the `sha256sum -c` command. Do not imply a signature.
-  - **Signed:** name the `.asc` asset, the signing key's full 40-hex
-    fingerprint, the key user ID, and a stable link to the armored public key;
+  `forcecraft-linux-x86_64.tar.gz`, `forcecraft-windows-x86_64.zip`,
+  `forcecraft-<version>-source.tar.gz` and their `.sha256` files;
+- the signing statement for each archive:
+  - **Checksum-only (unsigned):** the archive has no `.asc` asset. Say so
+    explicitly and give its `sha256sum -c` command. Do not imply a signature.
+    The Windows archive checksum is always in this category while signing
+    covers only the Linux and source checksum files.
+  - **Signed:** for a Linux or source checksum, name the `.asc` asset, the
+    signing key's full 40-hex fingerprint, the key user ID, and a stable link
+    to the armored public key;
 - the verification commands from section 1, including the fingerprint
-  comparison;
+  comparison for signed checksums;
 - for a rotation: the old and new fingerprints, the cutover date, the overlap
   end date, and which releases each key signed;
 - no private key, passphrase, revocation certificate, or other secret material.
@@ -439,7 +469,10 @@ signing after a new key is generated, published and stored.
   server upgrade.
 - [`../Server/INSTALLATION_INSTRUCTIONS.md`](../Server/INSTALLATION_INSTRUCTIONS.md)
   — first-install download verification.
-- `.github/workflows/build.yaml` — checksum generation and the opt-in signing
-  step that reads `FORCECRAFT_SIGNING_KEY`.
+- `.github/workflows/build.yaml` — checksum generation, the opt-in signing step
+  that reads `FORCECRAFT_SIGNING_KEY` for the Linux and source checksum files,
+  and the Windows packaging job that publishes the checksum-only Windows
+  archive and its `.sha256`.
+- `scripts/check-release-windows-zip.ps1` — Windows archive and checksum gate.
 - [`clean-room.md`](clean-room.md) and [`../NOTICE`](../NOTICE) — clean-room and
   redistribution policy for the release as a whole.

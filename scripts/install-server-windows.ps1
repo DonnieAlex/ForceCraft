@@ -4,11 +4,13 @@
 Install the ForceCraft server as a native Windows service.
 
 .DESCRIPTION
-Status: CI-verified from a source checkout on windows-latest (run 52569376538,
-2026-12-29) for the Windows server and CLI client. Linux x86_64 remains the
-supported deployment target and the only platform with a published release
-artifact; no Windows archive, packaged installer, signing, GUI or desktop
-association is published yet.
+Status: shipped in the flat `forcecraft-windows-x86_64.zip` release archive and
+CI-verified from a source checkout and from the unpacked archive on
+windows-latest for the Windows server and CLI client. Linux x86_64 remains the
+supported deployment target and the only archive with the desktop GUI and
+platform-integration helper; the Windows archive checksum is published without
+a detached signature, and there is no Windows GUI, desktop association or
+single-instance listener.
 
 Copies forcecraft.exe, creates the data/config directories, writes the service
 environment, installs the service with automatic start and restart-on-failure,
@@ -19,8 +21,9 @@ Use -WhatIf to inspect every action without changing the host. Run from an
 elevated PowerShell window unless -WhatIf is used.
 
 .PARAMETER Source
-Path to forcecraft.exe. Defaults to target\release\forcecraft.exe relative to
-this script, then forcecraft.exe on PATH.
+Path to forcecraft.exe. Defaults to forcecraft.exe beside this script (the flat
+release archive layout), then ..\target\release\forcecraft.exe in a source
+checkout, then forcecraft.exe on PATH.
 
 .PARAMETER Account
 Service account. Defaults to NT AUTHORITY\LocalSystem. A custom account needs
@@ -28,6 +31,9 @@ the Log on as a service right and a password.
 
 .EXAMPLE
 .\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
+
+.EXAMPLE
+.\scripts\install-server-windows.ps1 -Source .\target\release\forcecraft.exe -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
 
 .EXAMPLE
 .\install-server-windows.ps1 -WhatIf
