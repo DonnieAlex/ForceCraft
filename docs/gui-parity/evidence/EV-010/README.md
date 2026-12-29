@@ -4749,3 +4749,26 @@ docs, boundary and summary.
 | [`1688-688-docs.txt`](1688-688-docs.txt) | #688 | Updates to replication docs, plans index, decision 0013 status, client help and this evidence index. |
 | [`1689-688-boundary.txt`](1689-688-boundary.txt) | #688 | Existing snapshot, journal, forwarding, replay, topology and failback behaviour unchanged; #689 remains. |
 | [`1690-688-summary.txt`](1690-688-summary.txt) | #688 | Summary of B1-B6 and remaining reverse resync. |
+
+## Replication C: reverse resync after failover (issue #689, 2026-12-29)
+
+Reverse resync adds explicit epoch/cursor reconciliation and demotion of the
+fenced old master to standby, signed `fc-resyncstate` snapshot/position
+verification, durable divergent-commit quarantine with explicit keep/discard
+operator actions, restart persistence and topology cursor/lag reporting, plus
+unit, integration and live drill coverage. Automatic election remains out of
+scope under decision 0013. Records 1711-1720 hold the design, tests, refusals,
+quarantine transcript, drills, checks, docs, boundary and summary.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1711-689-resync-design.txt`](1711-689-resync-design.txt) | #689 | C1-C3 reconciliation rules, signed `fc-resyncstate`, quarantine layout/actions, demotion and restart semantics. |
+| [`1712-689-server-tests.txt`](1712-689-server-tests.txt) | #689 | 247 lib, 525 bin (1 ignored), 23 replication_forward and 5 server_cli tests passed; four new resync integration cases. |
+| [`1713-689-reconcile-refusals.txt`](1713-689-reconcile-refusals.txt) | #689 | Ahead, equal-epoch, ahead-cursor, equal-cursor-different-chain and non-commit/non-fenced refusals plus metadata demotion tests. |
+| [`1714-689-quarantine-decisions.txt`](1714-689-quarantine-decisions.txt) | #689 | Live transcript: two divergent commits quarantined, list inspected, one kept and one discarded, rejoin refused while pending then demoted. |
+| [`1715-689-rejoin-standby.txt`](1715-689-rejoin-standby.txt) | #689 | Six-step resync drill transcript with three nodes, rejoin, restart, write refusal, topology cursor/lag and pull catch-up. |
+| [`1716-689-failover-drill-regression.txt`](1716-689-failover-drill-regression.txt) | #689 | Existing eleven-step failover drill transcript unchanged and passing. |
+| [`1717-689-checks.txt`](1717-689-checks.txt) | #689 | Workspace check, server and client suites, parity 42/42, 70/70 and 81/81, both drills, prose and diff checks. |
+| [`1718-689-docs.txt`](1718-689-docs.txt) | #689 | Updates to server replication docs, plans index, decision status, client failover help and this index. |
+| [`1719-689-boundary.txt`](1719-689-boundary.txt) | #689 | Existing failover commands/refusals unchanged; promoted forward acceptance, journal idempotence and archive hard-link fix bounded. |
+| [`1720-689-summary.txt`](1720-689-summary.txt) | #689 | Summary of C1-C4 delivery, evidence split and residual out-of-scope items. |

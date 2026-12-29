@@ -1,0 +1,24 @@
+#689 resync drill: old master returns as standby, restarts, pulls and reports topology
+
+Command:
+  SERVER_BIN=/home/alessio/OpenCodeProjects/p4d/repl-c-work/target/release/forcecraft   FCC=/home/alessio/OpenCodeProjects/p4d/repl-c-work/target/release/fcc   PARITY_TMPDIR=/home/alessio/OpenCodeProjects/p4d/repl-c-work   scripts/replication-resync-drill.sh
+
+Transcript:
+STEP 1: start master master-a and standby standby-b
+  master=127.0.0.1:59551 standby=127.0.0.1:51963
+STEP 2: seed submitted content and promote standby after fencing
+  standby-b promoted at epoch 2; old master master-a remains fenced at epoch 1
+STEP 3: start third standby standby-c and rejoin the fenced old master
+  old master returned as a standby at epoch 2, serves reads and refuses writes
+STEP 4: three-node topology shows commit, returned standby and third standby
+  promoted topology lists all three nodes with roles, epoch, cursor and lag
+STEP 5: restart the rejoined old master and confirm standby role persists
+  restarted old master keeps standby role, epoch and reconciled state
+STEP 6: promoted commit takes a new write and the returned standby pulls it
+  returned standby pulls promoted state and stays registered as a standby
+PASS  replication resync drill: fenced old master rejoins as standby, survives restart, catches up and reports in three-node topology
+
+The drill traps EXIT/INT/TERM and stops every server it starts. It covers the
+clean rejoin after promotion, standby write refusal, three-node topology with
+roles/epoch/cursor/lag, restart of the rejoined old master, and pull catch-up
+of a new promoted write.

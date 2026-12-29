@@ -1,0 +1,18 @@
+#689 documentation updates
+
+Updated:
+- docs/server-replication.md status line and topology section, plus a new
+  "Reverse resync: rejoining the fenced old master" section covering signed
+  `fc-resyncstate`, C1 epoch/cursor refusal rules, C2 quarantine layout and
+  keep/discard commands, C3 snapshot install/demotion/cursor alignment and
+  standby restart/topology behaviour, the sibling reverse-resync drill, and the
+  updated "What is not implemented" boundary.
+- docs/plans/README.md replication/topology gap table, #688 note, and a new #689
+  batch 21 work-batch entry with the implemented scope and drill.
+- docs/decisions/0013-replication-failover-scope.md status text now records
+  #689 reverse resync as implemented while automatic election, quorum, leases
+  and zero-freeze promotion remain out of scope.
+- Client failover help lists `rejoin` and `quarantine [list|keep ID|discard ID]`
+  and describes reconciliation, quarantine decisions and standby reports; the
+  existing failback refusal remains unchanged.
+- this EV-010 README section and records 1711-1720.

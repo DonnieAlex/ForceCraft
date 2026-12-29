@@ -440,6 +440,15 @@ pub struct ServerIdentity {
     pub reconnect_to: String,
     #[serde(default)]
     pub reconnect_epoch: u64,
+    /// Set when a fenced old master reconciled with a promoted commit server
+    /// and was demoted to standby. The durable role survives restart even when
+    /// the environment still describes a commit server.
+    #[serde(default)]
+    pub rejoined: bool,
+    /// Promoted commit address this rejoined standby follows, pulls from and
+    /// registers with when the environment does not name one explicitly.
+    #[serde(default)]
+    pub standby_target: String,
 }
 
 /// One standby registration in the commit server's topology registry.
@@ -575,6 +584,8 @@ pub fn ensure_server_identity(
         promoted_epoch,
         reconnect_to,
         reconnect_epoch,
+        rejoined,
+        standby_target,
     ) = match existing.as_ref() {
         Some(identity) if identity.fenced || identity.role == "fenced" => (
             "fenced".to_string(),
@@ -583,6 +594,8 @@ pub fn ensure_server_identity(
             identity.promoted_epoch,
             identity.reconnect_to.clone(),
             identity.reconnect_epoch,
+            false,
+            String::new(),
         ),
         Some(identity) if identity.promoted && identity.role == "commit" => (
             "commit".to_string(),
@@ -591,8 +604,29 @@ pub fn ensure_server_identity(
             identity.promoted_epoch.max(identity.epoch),
             identity.reconnect_to.clone(),
             identity.reconnect_epoch,
+            false,
+            String::new(),
         ),
-        _ => (role.to_string(), false, false, 0, String::new(), 0),
+        Some(identity) if identity.rejoined && identity.role == "standby" => (
+            "standby".to_string(),
+            false,
+            false,
+            identity.promoted_epoch,
+            String::new(),
+            0,
+            true,
+            identity.standby_target.clone(),
+        ),
+        _ => (
+            role.to_string(),
+            false,
+            false,
+            0,
+            String::new(),
+            0,
+            false,
+            String::new(),
+        ),
     };
     let identity = ServerIdentity {
         name,
@@ -605,6 +639,8 @@ pub fn ensure_server_identity(
         promoted_epoch,
         reconnect_to,
         reconnect_epoch,
+        rejoined,
+        standby_target,
     };
     let body = serde_json::to_string(&identity)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
@@ -793,6 +829,137 @@ pub fn notify_fenced_server(
         .map_err(io_err)?;
     }
     tx.commit().map_err(io_err)?;
+    Ok(identity)
+}
+
+/// Demote a fenced old master to a standby after it has reconciled with a
+/// promoted commit server at a newer epoch. The transaction keeps the old
+/// server's name, adopts the promoted epoch and cursor, records the promoted
+/// commit as its persistent standby target, and refreshes the promoted
+/// server's registry row. A fenced server whose local epoch is not behind the
+/// promoted epoch is refused instead of overwriting a newer identity.
+pub fn rejoin_server_as_standby(
+    root: &str,
+    target_name: &str,
+    target_address: &str,
+    target_epoch: u64,
+    cursor: u64,
+    now: u64,
+) -> io::Result<ServerIdentity> {
+    if !forcecraft::repl::valid_replica_id(target_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "promoted commit server name is invalid",
+        ));
+    }
+    if target_address.is_empty() || target_address.len() > 256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "promoted commit server address is invalid",
+        ));
+    }
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io_err)?;
+    let text: Option<String> = tx
+        .query_row(
+            "SELECT body FROM meta WHERE key = ?1",
+            params![SERVER_IDENTITY_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    let Some(text) = text else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "server identity is missing; start the old master once before rejoining",
+        ));
+    };
+    let mut identity = parse_stored_identity(&text)?;
+    if !identity.fenced && identity.role != "fenced" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "rejoin is only for a fenced old master; this server is role={} at epoch {}",
+                identity.role, identity.epoch
+            ),
+        ));
+    }
+    if target_epoch <= identity.epoch {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "promoted commit epoch {target_epoch} does not advance the old master's epoch {}",
+                identity.epoch
+            ),
+        ));
+    }
+    if target_name == identity.name {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a server cannot rejoin to itself as its promoted commit server",
+        ));
+    }
+    let previous_epoch = identity.epoch;
+    identity.role = "standby".to_string();
+    identity.fenced = false;
+    identity.promoted = false;
+    identity.promoted_epoch = 0;
+    identity.epoch = target_epoch;
+    identity.cursor = cursor;
+    identity.reconnect_to.clear();
+    identity.reconnect_epoch = 0;
+    identity.rejoined = true;
+    identity.standby_target = target_address.to_string();
+    let body = serde_json::to_string(&identity)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![SERVER_IDENTITY_KEY, body],
+    )
+    .map_err(io_err)?;
+
+    let registry_text: Option<String> = tx
+        .query_row(
+            "SELECT body FROM meta WHERE key = ?1",
+            params![TOPOLOGY_REGISTRY_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    let mut entries = match registry_text {
+        Some(text) => parse_stored_registry(&text)?,
+        None => Vec::new(),
+    };
+    let target_row = TopologyRegistration {
+        name: target_name.to_string(),
+        address: target_address.to_string(),
+        role: "commit".to_string(),
+        epoch: target_epoch,
+        cursor: 0,
+        last_seen: now,
+    };
+    if let Some(slot) = entries.iter_mut().find(|entry| entry.name == target_name) {
+        let cursor = slot.cursor;
+        *slot = TopologyRegistration {
+            cursor,
+            ..target_row
+        };
+    } else {
+        entries.push(target_row);
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    let registry = serde_json::to_string(&entries).map_err(|error| {
+        io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+    })?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![TOPOLOGY_REGISTRY_KEY, registry],
+    )
+    .map_err(io_err)?;
+    tx.commit().map_err(io_err)?;
+    let _ = previous_epoch;
     Ok(identity)
 }
 
@@ -5355,6 +5522,27 @@ mod tests {
         assert_eq!(old_registry[0].role, "commit");
         assert_eq!(old_registry[0].epoch, 2);
         assert_eq!(old_registry[0].address, "127.0.0.1:1667");
+        // Reverse resync demotes the fenced old master to a durable standby
+        // at the promoted epoch and refresh its registry row for the target.
+        let rejoined =
+            rejoin_server_as_standby(&old_s, "new-node", "127.0.0.1:1667", 2, 7, 140).unwrap();
+        assert_eq!(rejoined.role, "standby");
+        assert_eq!(rejoined.epoch, 2);
+        assert!(!rejoined.fenced);
+        assert!(rejoined.rejoined);
+        assert_eq!(rejoined.standby_target, "127.0.0.1:1667");
+        assert_eq!(rejoined.cursor, 7);
+        let restarted_old =
+            ensure_server_identity(&old_s, "commit", "127.0.0.1:1777", None, 0).unwrap();
+        assert_eq!(restarted_old.role, "standby");
+        assert_eq!(restarted_old.epoch, 2);
+        assert!(restarted_old.rejoined);
+        assert_eq!(restarted_old.standby_target, "127.0.0.1:1667");
+        let error = rejoin_server_as_standby(&old_s, "new-node", "127.0.0.1:1667", 2, 7, 141)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("only for a fenced old master"), "{error}");
+
         let _ = std::fs::remove_dir_all(&old_root);
         let _ = std::fs::remove_dir_all(&new_root);
     }

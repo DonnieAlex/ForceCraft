@@ -1,0 +1,58 @@
+#689 C1-C3 reverse-resync design
+
+Decision 0013 remains operator-driven: no automatic election, quorum, lease,
+self-promotion or zero-freeze promotion. Reverse resync is an explicit operator
+command on the fenced old master:
+
+  fcc failover rejoin
+  fcc failover quarantine list
+  fcc failover quarantine keep <id>
+  fcc failover quarantine discard <id>
+
+The promoted commit server answers the signed `fc-resyncstate` request with one
+statement binding name, role, address, epoch, journal id, journal cursor/head
+digest, last replicated state timestamp, exact snapshot SHA-256 and timestamp,
+plus the full state snapshot. The receiver verifies the request signature,
+response MAC, clock window, field shapes, snapshot digest and every referenced
+blob before comparing state.
+
+C1 epoch/cursor reconciliation refuses, with no change on either server:
+- a non-commit target, a self target, or a local server that is not fenced;
+- a local fenced epoch ahead of the promoted commit epoch;
+- an equal local/promoted epoch (equal-but-different servers);
+- the same journal source with a local cursor ahead of the promoted cursor;
+- the same journal source with an equal cursor but a different chain digest;
+- a local replication stamp newer than, or different at the same timestamp as,
+  the promoted snapshot.
+
+A behind local cursor is a normal stale standby: `rejoin` installs the verified
+promoted snapshot and aligns the follower cursor to the promoted journal
+id/cursor/head.
+
+C2 divergent local commits are compared by change metadata and exact file
+revisions (depot, revision, action, content id, size and digest). Matching
+commits are reconciled as already present. Any absent or differing local commit
+is copied into `<root>/quarantine/<id>/record.json` plus copied bodies under
+`<root>/quarantine/<id>/blobs/`. The first rejoin writes pending entries and
+refuses while the old master stays fenced and its active state is unchanged.
+`quarantine keep` marks `status=kept` and retains the data outside depot history;
+`quarantine discard` removes stored bodies and records `status=discarded` as a
+tombstone so the decision persists. Pending entries continue to block rejoin;
+kept/discarded entries never enter history and are never auto-merged or
+silently dropped.
+
+C3 after no pending quarantine, the old master archives its own journal under
+`<root>/quarantine/old-master-journal-e<epoch>-<time>/`, installs the verified
+promoted snapshot through the existing stamped transaction, aligns the journal
+cursor, and atomically switches identity to `role=standby` at the promoted epoch
+with `fenced=false`, `rejoined=true` and the promoted commit as persistent
+`standby_target`. The standby role/epoch/target survive restart even when the
+environment still describes a commit server. The returned standby serves reads,
+refuses writes/locks, pulls via the persisted target, follows the signed journal
+and registers role, epoch, cursor and lag. `failover status` prints Quarantine
+pending/kept/discarded counts.
+
+The archive mirror writer now breaks any hard link to an immutable CAS blob
+before writing a new revision, so an edit through `contentwrite` plus archive
+publish cannot truncate the old blob in place; this was needed for follow-up
+blob fetches to pass their content-address check.

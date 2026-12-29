@@ -6476,7 +6476,13 @@ fn run_inetd_server(config: &ResolvedConfig) -> std::io::Result<()> {
     let identity_address =
         replica_source_addr().unwrap_or_else(|_| "127.0.0.1:1666".to_string());
     let preferred_name = std::env::var("FORCECRAFT_SERVER_NAME").ok();
-    let identity_cursor = if role == "standby" {
+    let existing_role = metadata::load_server_identity(&root)
+        .ok()
+        .flatten()
+        .map(|identity| identity.role);
+    let identity_cursor = if existing_role.as_deref() == Some("standby")
+        || (existing_role.is_none() && role == "standby")
+    {
         read_journal_cursor(&root).1
     } else {
         journal_head_cursor(&root)
@@ -6754,7 +6760,13 @@ fn run_server() -> std::io::Result<()> {
     let identity_address = replica_source_addr()
         .unwrap_or_else(|_| advertised_addr(&listener.local_addr().ok()));
     let preferred_name = std::env::var("FORCECRAFT_SERVER_NAME").ok();
-    let identity_cursor = if role == "standby" {
+    let existing_role = metadata::load_server_identity(&root)
+        .ok()
+        .flatten()
+        .map(|identity| identity.role);
+    let identity_cursor = if existing_role.as_deref() == Some("standby")
+        || (existing_role.is_none() && role == "standby")
+    {
         read_journal_cursor(&root).1
     } else {
         journal_head_cursor(&root)
@@ -6783,7 +6795,7 @@ fn run_server() -> std::io::Result<()> {
         );
     }
     if identity.role == "standby" && !identity.fenced {
-        if let Some(target) = forward_target() {
+        if let Some(target) = standby_peer_target(&root) {
             let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
             if !secret.is_empty() {
                 spawn_standby_registration(
@@ -10532,6 +10544,22 @@ fn forward_target() -> Option<String> {
     None
 }
 
+/// Commit server a standby follows, pulls from and registers with. The
+/// environment keeps precedence; a rejoined old master carries the promoted
+/// commit address in its persisted identity so it keeps working after restart
+/// even when the environment still describes the old master role.
+fn standby_peer_target(root: &str) -> Option<String> {
+    if let Some(target) = forward_target() {
+        return Some(target);
+    }
+    metadata::load_server_identity(root)
+        .ok()
+        .flatten()
+        .map(|identity| identity.standby_target)
+        .map(|target| target.trim().to_string())
+        .filter(|target| !target.is_empty())
+}
+
 /// Replica-local file holding the forwarding identity and the last counter it
 /// allocated. It is not part of `State`: it belongs to this replica only and is
 /// never replicated back to a peer.
@@ -11782,6 +11810,116 @@ fn fetch_fence_state(target: &str) -> Result<forcecraft::repl::FenceStateClaims,
     }
 }
 
+/// Signed state snapshot from a promoted commit server for reverse resync.
+struct ResyncSnapshot {
+    claims: forcecraft::repl::ResyncStateClaims,
+    state: State,
+    timestamp: u64,
+    digest: String,
+}
+
+/// Fetch and verify the promoted commit server's signed resync statement and
+/// complete state snapshot. Every blob the snapshot references is fetched and
+/// verified before the caller compares commits or installs anything.
+fn fetch_resync_state(target: &str, root: &str) -> Result<ResyncSnapshot, String> {
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    let mut stream = peer_stream(target)?;
+    let mut hello = Message::new();
+    hello.put("func", "protocol");
+    stream
+        .write_all(&encode(&hello))
+        .map_err(|error| error.to_string())?;
+    loop {
+        let Some(frame) = decode(&mut stream).map_err(|error| error.to_string())? else {
+            return Err("commit server closed during protocol setup".to_string());
+        };
+        if frame.func() == Some("protocol") {
+            break;
+        }
+    }
+    let request = forcecraft::repl::resync_state_request(&secret);
+    stream
+        .write_all(&encode(&request))
+        .and_then(|()| stream.flush())
+        .map_err(|error| error.to_string())?;
+    loop {
+        let Some(frame) = decode(&mut stream).map_err(|error| error.to_string())? else {
+            return Err("commit server closed before a resync-state reply".to_string());
+        };
+        match frame.func().unwrap_or("") {
+            "fc-resyncstate" => {
+                let ts_text = frame.get_str("ts").unwrap_or_default().to_string();
+                let claims = forcecraft::repl::verify_resync_state(
+                    &secret,
+                    frame.get_str("name").unwrap_or_default(),
+                    frame.get_str("role").unwrap_or_default(),
+                    frame.get_str("address").unwrap_or_default(),
+                    frame.get_str("epoch").unwrap_or_default(),
+                    frame.get_str("journal").unwrap_or_default(),
+                    frame.get_str("cursor").unwrap_or_default(),
+                    frame.get_str("head").unwrap_or_default(),
+                    frame.get_str("state_ts").unwrap_or_default(),
+                    frame.get_str("state_digest").unwrap_or_default(),
+                    &ts_text,
+                    frame.get_str("mac").unwrap_or_default(),
+                    forcecraft::repl::window_seconds_from_env(),
+                )?;
+                let data = frame
+                    .get_str("data")
+                    .ok_or_else(|| "resync-state reply has no snapshot body".to_string())?;
+                let digest = forcecraft::repl::payload_digest(data);
+                if digest != claims.state_digest {
+                    return Err(
+                        "resync snapshot digest does not match the signed state digest".to_string()
+                    );
+                }
+                let timestamp: u64 = ts_text
+                    .trim()
+                    .parse()
+                    .map_err(|_| "resync-state reply has an unparsable timestamp".to_string())?;
+                let state: State = serde_json::from_str(data)
+                    .map_err(|error| format!("resync snapshot is malformed: {error}"))?;
+                for _ in 0..4 {
+                    let missing = missing_blobs(root, &state);
+                    if missing.is_empty() {
+                        break;
+                    }
+                    fetch_remote_blobs(target, root, &missing)?;
+                    if missing_blobs(root, &state).is_empty() {
+                        break;
+                    }
+                }
+                if !missing_blobs(root, &state).is_empty() {
+                    return Err(
+                        "promoted commit server did not provide every body the snapshot references"
+                            .to_string(),
+                    );
+                }
+                return Ok(ResyncSnapshot {
+                    claims,
+                    state,
+                    timestamp,
+                    digest,
+                });
+            }
+            "client-Message" => {
+                let line = frame
+                    .get_str("fmt0")
+                    .or_else(|| frame.get_str("line"))
+                    .unwrap_or("resync-state query refused");
+                return Err(line.to_string());
+            }
+            "release" | "release2" => {
+                return Err("commit server returned no resync-state statement".to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Send a signed failover notice to the fenced old master so it can point
 /// clients and brokers at the promoted commit server. A failure is reported to
 /// the caller and never rolls back an already durable promotion.
@@ -12060,6 +12198,22 @@ fn journal_id(root: &str) -> Result<String, String> {
     write_journal_private_file(&journal_id_path(root), &format!("{id}\n"))
         .map_err(|error| format!("cannot persist the journal identity: {error}"))?;
     Ok(id)
+}
+
+/// Existing journal identity without creating one. Used by the resync-state
+/// query on a commit server that has not published a journal record yet.
+fn existing_journal_id(root: &str) -> Option<String> {
+    let configured = std::env::var("FORCECRAFT_JOURNAL_ID")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(id) = configured {
+        return forcecraft::repl::valid_replica_id(&id).then_some(id);
+    }
+    std::fs::read_to_string(journal_id_path(root))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|id| forcecraft::repl::valid_replica_id(id))
 }
 
 /// Digest of one exact journal line. It is the value signed in every entry.
@@ -12509,6 +12663,36 @@ fn install_journal_content_rows(
 /// state but lost its cursor is retried safely. A local open on the same depot
 /// path blocks the record: applying a submitted change under a local open
 /// would leave an open row the source does not own.
+/// Whether the current follower state already contains this exact submitted
+/// commit. A snapshot install leaves the journal cursor at the target's head;
+/// a commit appended just after that snapshot may still arrive as a signed
+/// record. Recognizing the identical installed row lets the cursor advance
+/// without duplicating rows or rejecting a valid catch-up batch.
+fn journal_record_present_in_state(state: &State, record: &JournalRecord) -> bool {
+    let Some(change) = state.changes.get(&record.change) else {
+        return false;
+    };
+    if !(change.status.is_empty() || change.status == "submitted") {
+        return false;
+    }
+    if change.user != record.user
+        || change.client != record.client
+        || change.description != record.description
+        || !change.files.iter().any(|file| file == &record.depot)
+    {
+        return false;
+    }
+    let Some(file) = state.files.get(&record.depot) else {
+        return false;
+    };
+    file.revisions.iter().any(|rev| {
+        rev.change == record.change
+            && rev.action == record.action
+            && (record.action == "delete"
+                || (rev.content_id == record.blob && rev.content_size == record.size))
+    })
+}
+
 fn apply_journal_record(
     root: &str,
     state: &Arc<RwLock<State>>,
@@ -12521,6 +12705,12 @@ fn apply_journal_record(
         timestamp: record.ts,
         payload_digest: digest.clone(),
     };
+    {
+        let st = state.read_ok();
+        if journal_record_present_in_state(&st, record) {
+            return Ok(false);
+        }
+    }
     match snapshot_replay_decision(root, record.ts, line) {
         SnapshotReplay::Stale(reason) => {
             return Err(format!("journal record was already superseded here: {reason}"))
@@ -12727,6 +12917,8 @@ fn effective_server_identity(root: &str, replica: bool) -> metadata::ServerIdent
         promoted_epoch: 0,
         reconnect_to: String::new(),
         reconnect_epoch: 0,
+        rejoined: false,
+        standby_target: String::new(),
     }
 }
 
@@ -12799,6 +12991,7 @@ fn fenced_command_allowed(fname: &str, read_only: bool) -> bool {
                 | "user-logout"
                 | "fc-dumpstate"
                 | "fc-fencestate"
+                | "fc-resyncstate"
                 | "fc-fetchblob"
                 | "fc-journal"
                 | "fc-register"
@@ -12829,6 +13022,7 @@ fn standby_command_allowed(fname: &str, read_only: bool) -> bool {
                 | "fc-register"
                 | "fc-dumpstate"
                 | "fc-fencestate"
+                | "fc-resyncstate"
                 | "user-pull"
                 | "user-journalfollow"
                 | "user-failover"
@@ -13051,6 +13245,574 @@ fn transfer_opens_to_epoch(
     (transferred_opens, transferred_locks, refused)
 }
 
+/// One file revision held in a quarantine entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct QuarantineFileRecord {
+    #[serde(default)]
+    depot: String,
+    #[serde(default)]
+    rev: u32,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    content_id: String,
+    #[serde(default)]
+    content_size: u64,
+    #[serde(default)]
+    content_digest: String,
+    #[serde(default)]
+    time: i64,
+}
+
+/// A divergent local commit moved out of the returning old master's active
+/// history into an explicit operator-owned quarantine. The entry is stored on
+/// disk with its revision metadata and copied body bytes; it is never merged
+/// into the promoted commit's history.
+#[derive(Clone, Serialize, Deserialize)]
+struct QuarantineEntry {
+    id: String,
+    fingerprint: String,
+    status: String,
+    reason: String,
+    change: u32,
+    user: String,
+    client: String,
+    time: i64,
+    description: String,
+    #[serde(default)]
+    change_record: Option<ChangeRecord>,
+    #[serde(default)]
+    files: Vec<QuarantineFileRecord>,
+    source_name: String,
+    source_epoch: u64,
+    target_name: String,
+    target_address: String,
+    target_epoch: u64,
+    quarantined_at: u64,
+    #[serde(default)]
+    resolved_at: u64,
+    #[serde(default)]
+    body_files: Vec<String>,
+}
+
+fn valid_quarantine_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && forcecraft::repl::valid_replica_id(id)
+}
+
+fn quarantine_root(root: &str) -> PathBuf {
+    Path::new(root).join("quarantine")
+}
+
+fn quarantine_entry_dir(root: &str, id: &str) -> PathBuf {
+    quarantine_root(root).join(id)
+}
+
+/// List every quarantine record in stable id order. Old-master journal archive
+/// directories without a record are ignored.
+fn list_quarantine_entries(root: &str) -> Result<Vec<QuarantineEntry>, String> {
+    let dir = quarantine_root(root);
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    for item in read.flatten() {
+        if !item.path().is_dir() {
+            continue;
+        }
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !valid_quarantine_id(&name) {
+            continue;
+        }
+        let path = item.path().join("record.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("quarantine record {} is unreadable: {error}", path.display()))
+            }
+        };
+        let entry: QuarantineEntry = serde_json::from_str(&text)
+            .map_err(|_| format!("quarantine record {} is malformed", path.display()))?;
+        if entry.id != name || !valid_quarantine_id(&entry.id) {
+            return Err(format!(
+                "quarantine record {} does not match its directory name",
+                path.display()
+            ));
+        }
+        entries.push(entry);
+    }
+    entries.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(entries)
+}
+
+fn write_quarantine_entry(root: &str, entry: &QuarantineEntry) -> Result<(), String> {
+    let dir = quarantine_entry_dir(root, &entry.id);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("cannot create quarantine directory {}: {error}", dir.display()))?;
+    let path = dir.join("record.json");
+    let tmp = dir.join("record.json.tmp");
+    let body = serde_json::to_vec_pretty(entry)
+        .map_err(|error| format!("cannot encode quarantine record: {error}"))?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|error| format!("cannot write quarantine record {}: {error}", tmp.display()))?;
+    file.write_all(&body)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("cannot write quarantine record {}: {error}", tmp.display()))?;
+    drop(file);
+    std::fs::rename(&tmp, &path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot install quarantine record {}: {error}", path.display())
+    })?;
+    sync_blob_dir(&path);
+    Ok(())
+}
+
+fn write_quarantine_body(root: &str, id: &str, content_id: &str, body: &[u8]) -> Result<(), String> {
+    let dir = quarantine_entry_dir(root, id).join("blobs");
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("cannot create quarantine blob directory {}: {error}", dir.display()))?;
+    let path = dir.join(content_id);
+    let tmp = dir.join(format!("{content_id}.tmp"));
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|error| format!("cannot preserve quarantined body {}: {error}", tmp.display()))?;
+    file.write_all(body)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("cannot preserve quarantined body {}: {error}", tmp.display()))?;
+    drop(file);
+    std::fs::rename(&tmp, &path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot preserve quarantined body {}: {error}", path.display())
+    })?;
+    sync_blob_dir(&path);
+    Ok(())
+}
+
+fn render_quarantine_entry(root: &str, entry: &QuarantineEntry) -> String {
+    let clean: String = entry
+        .description
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    let files = if entry.files.is_empty() {
+        "none".to_string()
+    } else {
+        entry
+            .files
+            .iter()
+            .map(|file| {
+                if file.content_id.is_empty() {
+                    format!("{}({},rev={})", file.depot, file.action, file.rev)
+                } else {
+                    format!(
+                        "{}({},sha256={},size={},rev={})",
+                        file.depot, file.action, file.content_id, file.content_size, file.rev
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "Quarantine: id={} status={} change={} user={} client={} time={} description=\"{}\" files={} reason=\"{}\" path={}",
+        entry.id,
+        entry.status,
+        entry.change,
+        entry.user,
+        entry.client,
+        entry.time,
+        clean,
+        files,
+        entry.reason,
+        quarantine_entry_dir(root, &entry.id).display()
+    )
+}
+
+#[derive(Serialize)]
+struct CommitFingerprintChange {
+    number: u32,
+    user: String,
+    client: String,
+    time: i64,
+    description: String,
+    files: Vec<String>,
+    status: String,
+}
+
+#[derive(Serialize)]
+struct CommitFingerprintRevision {
+    depot: String,
+    rev: u32,
+    action: String,
+    change: u32,
+    time: i64,
+    content_id: String,
+    content_size: u64,
+    content_digest: String,
+}
+
+#[derive(Serialize)]
+struct CommitFingerprintBody {
+    change: Option<CommitFingerprintChange>,
+    revisions: Vec<CommitFingerprintRevision>,
+}
+
+#[derive(Clone)]
+struct CommitView {
+    change: Option<ChangeRecord>,
+    revisions: Vec<(String, Revision)>,
+    fingerprint: String,
+}
+
+fn compute_commit_fingerprint(
+    number: u32,
+    change: Option<&ChangeRecord>,
+    revisions: &[(String, Revision)],
+) -> String {
+    let mut files = change.map(|record| record.files.clone()).unwrap_or_default();
+    files.sort();
+    let mut normalized: Vec<CommitFingerprintRevision> = revisions
+        .iter()
+        .map(|(depot, rev)| CommitFingerprintRevision {
+            depot: depot.clone(),
+            rev: rev.rev,
+            action: rev.action.clone(),
+            change: rev.change,
+            time: rev.time,
+            content_id: rev.content_id.clone(),
+            content_size: rev.content_size,
+            content_digest: rev.content_digest.clone(),
+        })
+        .collect();
+    normalized.sort_by(|left, right| {
+        (
+            left.depot.as_str(),
+            left.rev,
+            left.action.as_str(),
+            left.content_id.as_str(),
+            left.content_size,
+        )
+            .cmp(&(
+                right.depot.as_str(),
+                right.rev,
+                right.action.as_str(),
+                right.content_id.as_str(),
+                right.content_size,
+            ))
+    });
+    let body = CommitFingerprintBody {
+        change: change.map(|record| CommitFingerprintChange {
+            number,
+            user: record.user.clone(),
+            client: record.client.clone(),
+            time: record.time,
+            description: record.description.clone(),
+            files,
+            status: record.status.clone(),
+        }),
+        revisions: normalized,
+    };
+    let bytes = serde_json::to_vec(&body).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
+/// Collect submitted commits and their file revisions into a comparable view.
+/// Pending and shelved changelists are not commits; open/pending workspace
+/// metadata is not carried by reverse resync.
+fn collect_commit_views(state: &State) -> BTreeMap<u32, CommitView> {
+    let mut views: BTreeMap<u32, CommitView> = BTreeMap::new();
+    for (number, record) in state.changes.iter() {
+        let submitted = record.status.is_empty() || record.status == "submitted";
+        if !submitted {
+            continue;
+        }
+        views.insert(
+            *number,
+            CommitView {
+                change: Some(record.clone()),
+                revisions: Vec::new(),
+                fingerprint: String::new(),
+            },
+        );
+    }
+    for (depot, file) in state.files.iter() {
+        for revision in &file.revisions {
+            if revision.change == 0 {
+                continue;
+            }
+            let entry = views.entry(revision.change).or_insert_with(|| CommitView {
+                change: None,
+                revisions: Vec::new(),
+                fingerprint: String::new(),
+            });
+            entry.revisions.push((depot.clone(), revision.clone()));
+        }
+    }
+    for (number, view) in views.iter_mut() {
+        view.fingerprint = compute_commit_fingerprint(*number, view.change.as_ref(), &view.revisions);
+    }
+    views
+}
+
+/// Journal position of a returning old master. A follower cursor file wins;
+/// otherwise the old master's own journal head is compared when the journal
+/// source matches the promoted commit's source.
+fn local_rejoin_journal_position(root: &str) -> Result<(String, u64, String), String> {
+    let (journal, cursor, head) = read_journal_cursor(root);
+    if !journal.is_empty() {
+        return Ok((journal, cursor, head));
+    }
+    let entries = read_journal(root)?;
+    if let Some((line, record)) = entries.last() {
+        return Ok((record.journal.clone(), record.seq, journal_line_digest(line)));
+    }
+    Ok((
+        existing_journal_id(root).unwrap_or_default(),
+        0,
+        String::new(),
+    ))
+}
+
+/// Decide whether a fenced old master may rejoin a promoted commit server from
+/// the signed identity and journal position. Pure so unit tests can cover the
+/// ahead, equal-epoch, equal-cursor-different-chain and stale-cursor cases.
+fn check_rejoin_epoch_and_cursor(
+    identity: &metadata::ServerIdentity,
+    claims: &forcecraft::repl::ResyncStateClaims,
+    local_journal: &str,
+    local_cursor: u64,
+    local_head: &str,
+) -> Result<(), String> {
+    if !identity.fenced && identity.role != "fenced" {
+        return Err(format!(
+            "this server is role={} at epoch {}, not a fenced old master",
+            identity.role, identity.epoch
+        ));
+    }
+    if claims.role != "commit" {
+        return Err(format!(
+            "target {} is role={} at epoch {}, not an active commit server",
+            claims.name, claims.role, claims.epoch
+        ));
+    }
+    if claims.name == identity.name {
+        return Err(format!(
+            "target names this same server ({}); a server cannot rejoin to itself",
+            claims.name
+        ));
+    }
+    if identity.epoch > claims.epoch {
+        return Err(format!(
+            "local fenced epoch {} is ahead of promoted commit {} at epoch {}; refusing to rejoin",
+            identity.epoch, claims.name, claims.epoch
+        ));
+    }
+    if identity.epoch == claims.epoch {
+        return Err(format!(
+            "local fenced epoch {} equals promoted commit {} at epoch {} (equal-but-different servers); refusing to rejoin",
+            identity.epoch, claims.name, claims.epoch
+        ));
+    }
+    if !local_journal.is_empty() && local_journal == claims.journal {
+        if local_cursor > claims.cursor {
+            return Err(format!(
+                "local journal cursor {} is ahead of promoted commit {} cursor {} on journal {}; refusing to rejoin",
+                local_cursor, claims.name, claims.cursor, claims.journal
+            ));
+        }
+        if local_cursor == claims.cursor && local_head != claims.head {
+            return Err(format!(
+                "local journal cursor {} equals promoted commit {} cursor {} but the chain digest differs (equal-but-different); refusing to rejoin",
+                local_cursor, claims.name, claims.cursor
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct ReconcileQuarantine {
+    pending: Vec<String>,
+    new_entries: Vec<QuarantineEntry>,
+    kept: usize,
+    discarded: usize,
+}
+
+/// Move each divergent local commit into an explicit quarantine entry, or
+/// reuse an existing pending/kept/discarded record so a decision is never lost.
+/// Blob bytes are copied into the quarantine directory before the entry is
+/// recorded, so later CAS garbage collection cannot destroy the evidence.
+fn reconcile_quarantine(
+    root: &str,
+    identity: &metadata::ServerIdentity,
+    claims: &forcecraft::repl::ResyncStateClaims,
+    target_address: &str,
+    local_views: &BTreeMap<u32, CommitView>,
+    target_views: &BTreeMap<u32, CommitView>,
+    now: u64,
+) -> Result<ReconcileQuarantine, String> {
+    let mut entries = list_quarantine_entries(root)?;
+    let mut pending: Vec<String> = Vec::new();
+    let mut new_entries: Vec<QuarantineEntry> = Vec::new();
+    for (number, local) in local_views {
+        let reconciled = target_views
+            .get(number)
+            .map(|target| target.fingerprint == local.fingerprint)
+            .unwrap_or(false);
+        if reconciled {
+            continue;
+        }
+        let fingerprint = local.fingerprint.clone();
+        let id = format!(
+            "change-{}-{}",
+            number,
+            &fingerprint[..12.min(fingerprint.len())]
+        );
+        let reason = if target_views.contains_key(number) {
+            "divergent local commit differs from the promoted commit history"
+        } else {
+            "divergent local commit is not present on the promoted commit server"
+        };
+        if let Some(existing) = entries.iter().find(|entry| entry.id == id) {
+            if existing.status == "pending" && !pending.contains(&existing.id) {
+                pending.push(existing.id.clone());
+            }
+            continue;
+        }
+        let change_record = local.change.clone();
+        let mut files: Vec<QuarantineFileRecord> = local
+            .revisions
+            .iter()
+            .map(|(depot, revision)| QuarantineFileRecord {
+                depot: depot.clone(),
+                rev: revision.rev,
+                action: revision.action.clone(),
+                content_id: revision.content_id.clone(),
+                content_size: revision.content_size,
+                content_digest: revision.content_digest.clone(),
+                time: revision.time,
+            })
+            .collect();
+        files.sort_by(|left, right| {
+            (left.depot.as_str(), left.rev, left.action.as_str())
+                .cmp(&(right.depot.as_str(), right.rev, right.action.as_str()))
+        });
+        let mut body_files = Vec::new();
+        for file in &files {
+            if file.content_id.is_empty() || body_files.contains(&file.content_id) {
+                continue;
+            }
+            let body = read_blob(root, &file.content_id).map_err(|error| {
+                format!(
+                    "cannot preserve divergent commit {} body {}: {error}",
+                    number, file.content_id
+                )
+            })?;
+            write_quarantine_body(root, &id, &file.content_id, &body)?;
+            body_files.push(file.content_id.clone());
+        }
+        let change = change_record.as_ref();
+        let entry = QuarantineEntry {
+            id: id.clone(),
+            fingerprint,
+            status: "pending".to_string(),
+            reason: reason.to_string(),
+            change: *number,
+            user: change.map(|record| record.user.clone()).unwrap_or_default(),
+            client: change
+                .map(|record| record.client.clone())
+                .unwrap_or_default(),
+            time: change.map(|record| record.time).unwrap_or(0),
+            description: change
+                .map(|record| record.description.clone())
+                .unwrap_or_default(),
+            change_record,
+            files,
+            source_name: identity.name.clone(),
+            source_epoch: identity.epoch,
+            target_name: claims.name.clone(),
+            target_address: target_address.to_string(),
+            target_epoch: claims.epoch,
+            quarantined_at: now,
+            resolved_at: 0,
+            body_files,
+        };
+        if let Err(error) = write_quarantine_entry(root, &entry) {
+            let _ = std::fs::remove_dir_all(quarantine_entry_dir(root, &id));
+            return Err(error);
+        }
+        entries.push(entry.clone());
+        new_entries.push(entry);
+        pending.push(id);
+    }
+    for entry in &entries {
+        if entry.status == "pending" && !pending.contains(&entry.id) {
+            pending.push(entry.id.clone());
+        }
+    }
+    pending.sort();
+    let kept = entries
+        .iter()
+        .filter(|entry| entry.status == "kept")
+        .count();
+    let discarded = entries
+        .iter()
+        .filter(|entry| entry.status == "discarded")
+        .count();
+    Ok(ReconcileQuarantine {
+        pending,
+        new_entries,
+        kept,
+        discarded,
+    })
+}
+
+/// Preserve the old master's own journal feed outside its active replication
+/// state before it becomes a standby. The files are moved under quarantine so
+/// a later promotion cannot resurrect pre-failover journal history by accident.
+fn archive_old_master_journal(root: &str, epoch: u64, now: u64) -> Result<Option<String>, String> {
+    let sources = [
+        journal_file_path(root),
+        journal_id_path(root),
+        journal_cursor_path(root),
+    ];
+    if !sources.iter().any(|path| path.exists()) {
+        return Ok(None);
+    }
+    let dest = quarantine_root(root).join(format!("old-master-journal-e{epoch}-{now}"));
+    std::fs::create_dir_all(&dest)
+        .map_err(|error| format!("cannot create old-journal archive {}: {error}", dest.display()))?;
+    for source in sources {
+        if !source.exists() {
+            continue;
+        }
+        let Some(name) = source.file_name() else { continue };
+        let target = dest.join(name);
+        std::fs::rename(&source, &target).map_err(|error| {
+            format!(
+                "cannot archive old master journal file {} to {}: {error}",
+                source.display(),
+                target.display()
+            )
+        })?;
+    }
+    Ok(Some(dest.display().to_string()))
+}
+
 fn failover_status_lines(root: &str) -> Vec<String> {
     let identity = metadata::load_server_identity(root)
         .ok()
@@ -13096,6 +13858,18 @@ fn failover_status_lines(root: &str) -> Vec<String> {
             catchup.verified_at
         ));
     }
+    if let Ok(entries) = list_quarantine_entries(root) {
+        let pending = entries.iter().filter(|entry| entry.status == "pending").count();
+        let kept = entries.iter().filter(|entry| entry.status == "kept").count();
+        let discarded = entries.iter().filter(|entry| entry.status == "discarded").count();
+        lines.push(format!(
+            "Quarantine: pending={} kept={} discarded={} dir={}.",
+            pending,
+            kept,
+            discarded,
+            quarantine_root(root).display()
+        ));
+    }
     if let Ok(Some(transfer)) = metadata::load_failover_transfer(root) {
         lines.push(format!(
             "Transfer: epoch={} source={} source_epoch={} opens={} locks={} refused={} snapshot_digest={} promoted_at={}.",
@@ -13132,7 +13906,7 @@ fn handle_failover_command<S: ClientIo>(
         .collect();
     let sub = args.first().map(String::as_str).unwrap_or("");
     let extra: Vec<&String> = args.iter().skip(1).collect();
-    let usage = "Usage: failover fence | catchup | promote | status";
+    let usage = "Usage: failover fence | catchup | promote | rejoin | quarantine list | keep <id> | discard <id> | status";
     match sub {
         "status" => {
             if !extra.is_empty() {
@@ -13550,6 +14324,493 @@ fn handle_failover_command<S: ClientIo>(
             }
             send_release(stream)?;
             Ok(())
+        }
+        "rejoin" => {
+            if !extra.is_empty() {
+                send_message_line(stream, "805379883", "%message%", &[("message", usage)])?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let identity = match metadata::load_server_identity(root) {
+                Ok(Some(identity)) => identity,
+                Ok(None) => {
+                    send_message_line(stream, "805379882", "Rejoin refused: server identity is missing.", &[])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    send_message_line(stream, "805379882", "Rejoin failed: %error%", &[("error", &error.to_string())])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            if !identity.fenced && identity.role != "fenced" {
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Rejoin refused: only a fenced old master can rejoin as a standby; this server is role=%role% at epoch %epoch%.",
+                    &[("role", &identity.role), ("epoch", &identity.epoch.to_string())],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let target = forward_target()
+                .or_else(|| {
+                    let value = identity.reconnect_to.trim().to_string();
+                    (!value.is_empty()).then_some(value)
+                })
+                .or_else(|| {
+                    let value = identity.standby_target.trim().to_string();
+                    (!value.is_empty()).then_some(value)
+                });
+            let Some(target) = target else {
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Rejoin refused: no promoted commit server is configured; set FORCECRAFT_COMMIT_SERVER or FORCECRAFT_MASTER, or accept a signed failover notice first.",
+                    &[],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            };
+            let snapshot = match fetch_resync_state(&target, root) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    send_message_line(stream, "805379882", "Rejoin failed: %error%", &[("error", &error)])?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            let (local_journal, local_cursor, local_head) =
+                match local_rejoin_journal_position(root) {
+                    Ok(position) => position,
+                    Err(error) => {
+                        send_message_line(
+                            stream,
+                            "805379882",
+                            "Rejoin failed: the local journal position could not be read: %error%",
+                            &[("error", &error)],
+                        )?;
+                        send_release(stream)?;
+                        return Ok(());
+                    }
+                };
+            if let Err(reason) = check_rejoin_epoch_and_cursor(
+                &identity,
+                &snapshot.claims,
+                &local_journal,
+                local_cursor,
+                &local_head,
+            ) {
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Rejoin refused: %reason%. Nothing was changed.",
+                    &[("reason", &reason)],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            if let Some(applied) = applied_replication_stamp(root) {
+                let stale_local = applied.timestamp > snapshot.timestamp
+                    || (applied.timestamp == snapshot.timestamp
+                        && applied.payload_digest != snapshot.digest);
+                if stale_local {
+                    send_message_line(
+                        stream,
+                        "805379882",
+                        "Rejoin refused: the local replication stamp is newer than or different from the promoted snapshot at the same timestamp; refusing to overwrite it. Nothing was changed.",
+                        &[],
+                    )?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            }
+            ensure_snapshot_files(state, root);
+            let local_views = {
+                let mut st = state.write_ok();
+                if let Err(error) = metadata::hydrate_all_histories(&mut st, root) {
+                    send_message_line(
+                        stream,
+                        "805379882",
+                        "Rejoin failed: local histories could not be read: %error%; nothing was changed.",
+                        &[("error", &error.to_string())],
+                    )?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+                collect_commit_views(&st)
+            };
+            let target_views = collect_commit_views(&snapshot.state);
+            let target_address = if snapshot.claims.address.trim().is_empty() {
+                target.clone()
+            } else {
+                snapshot.claims.address.clone()
+            };
+            let now = unix_now().max(0) as u64;
+            let reconciliation = match reconcile_quarantine(
+                root,
+                &identity,
+                &snapshot.claims,
+                &target_address,
+                &local_views,
+                &target_views,
+                now,
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    send_message_line(
+                        stream,
+                        "805379882",
+                        "Rejoin failed: %error%; the old master remains fenced and nothing was changed.",
+                        &[("error", &error)],
+                    )?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            if !reconciliation.pending.is_empty() {
+                let ids = reconciliation.pending.join(", ");
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Rejoin refused: %count% divergent local commit(s) are quarantined and require an explicit operator decision; this server remains fenced and no state on either server was changed.",
+                    &[("count", &reconciliation.pending.len().to_string())],
+                )?;
+                for entry in &reconciliation.new_entries {
+                    send_message_line(
+                        stream,
+                        "501998080",
+                        "%line%",
+                        &[("line", &render_quarantine_entry(root, entry))],
+                    )?;
+                }
+                send_message_line(
+                    stream,
+                    "805379883",
+                    "Pending quarantine entry(ies): %ids%. Inspect with 'failover quarantine list'; then run 'failover quarantine keep <id>' or 'failover quarantine discard <id>' and rerun 'failover rejoin'.",
+                    &[("ids", &ids)],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let archived_journal = match archive_old_master_journal(root, identity.epoch, now) {
+                Ok(path) => path,
+                Err(error) => {
+                    send_message_line(
+                        stream,
+                        "805379882",
+                        "Rejoin failed: %error%; the old master remains fenced.",
+                        &[("error", &error)],
+                    )?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            let stamp = metadata::ReplicationStamp {
+                timestamp: snapshot.timestamp,
+                payload_digest: snapshot.digest.clone(),
+            };
+            if let Err(error) = install_replicated_state(root, state, snapshot.state, Some(stamp)) {
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Rejoin failed: the promoted snapshot could not be installed: %error%; the old master remains fenced.",
+                    &[("error", &error.to_string())],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let cursor_result = if snapshot.claims.cursor > 0
+                && !snapshot.claims.journal.is_empty()
+                && !snapshot.claims.head.is_empty()
+            {
+                write_journal_cursor(
+                    root,
+                    &snapshot.claims.journal,
+                    snapshot.claims.cursor,
+                    &snapshot.claims.head,
+                )
+            } else {
+                match std::fs::remove_file(journal_cursor_path(root)) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(format!(
+                        "could not clear the old journal cursor: {error}"
+                    )),
+                }
+            };
+            if let Err(error) = cursor_result {
+                send_message_line(
+                    stream,
+                    "805379882",
+                    "Rejoin failed: the promoted snapshot was installed but the journal cursor could not be written: %error%. The old master remains fenced; fix the root and rerun 'failover rejoin'.",
+                    &[("error", &error)],
+                )?;
+                send_release(stream)?;
+                return Ok(());
+            }
+            let rejoined = match metadata::rejoin_server_as_standby(
+                root,
+                &snapshot.claims.name,
+                &target_address,
+                snapshot.claims.epoch,
+                snapshot.claims.cursor,
+                now,
+            ) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    send_message_line(
+                        stream,
+                        "805379882",
+                        "Rejoin failed: the promoted snapshot was installed but the standby identity could not be saved: %error%. The old master remains fenced; rerun 'failover rejoin' after fixing the root.",
+                        &[("error", &error.to_string())],
+                    )?;
+                    send_release(stream)?;
+                    return Ok(());
+                }
+            };
+            send_message_line(
+                stream,
+                "301998081",
+                "Rejoin complete: %name% is now a standby of %target% at epoch %epoch%.",
+                &[
+                    ("name", &rejoined.name),
+                    ("target", &snapshot.claims.name),
+                    ("epoch", &snapshot.claims.epoch.to_string()),
+                ],
+            )?;
+            send_message_line(
+                stream,
+                "301998082",
+                "Installed verified snapshot ts=%ts% digest=%digest%; journal cursor=%cursor%; divergent commits kept=%kept% discarded=%discarded%; old journal archive=%archive%.",
+                &[
+                    ("ts", &snapshot.timestamp.to_string()),
+                    ("digest", &snapshot.digest),
+                    ("cursor", &snapshot.claims.cursor.to_string()),
+                    ("kept", &reconciliation.kept.to_string()),
+                    ("discarded", &reconciliation.discarded.to_string()),
+                    (
+                        "archive",
+                        &archived_journal.as_deref().unwrap_or("none"),
+                    ),
+                ],
+            )?;
+            send_message_line(
+                stream,
+                "301998083",
+                "This server refuses client writes and lock decisions as a standby; it follows journal/pull from %target_addr% and reports its cursor and lag in topology.",
+                &[("target_addr", &target_address)],
+            )?;
+            let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+            if !secret.is_empty() {
+                spawn_standby_registration(
+                    root.to_string(),
+                    target_address,
+                    rejoined.name.clone(),
+                    rejoined.address.clone(),
+                );
+            }
+            send_release(stream)?;
+            Ok(())
+        }
+        "quarantine" => {
+            let sub_args: Vec<&str> = extra.iter().map(|value| value.as_str()).collect();
+            match sub_args.as_slice() {
+                [] | ["list"] => {
+                    match list_quarantine_entries(root) {
+                        Ok(entries) => {
+                            if entries.is_empty() {
+                                send_message_line(
+                                    stream,
+                                    "301998084",
+                                    "Quarantine: empty; no divergent local commits are held.",
+                                    &[],
+                                )?;
+                            } else {
+                                send_message_line(
+                                    stream,
+                                    "301998085",
+                                    "Quarantine: %count% entry(ies) under %dir%.",
+                                    &[
+                                        ("count", &entries.len().to_string()),
+                                        ("dir", &quarantine_root(root).display().to_string()),
+                                    ],
+                                )?;
+                                for entry in &entries {
+                                    send_message_line(
+                                        stream,
+                                        "301998086",
+                                        "%line%",
+                                        &[("line", &render_quarantine_entry(root, entry))],
+                                    )?;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            send_message_line(
+                                stream,
+                                "805379882",
+                                "Quarantine list failed: %error%",
+                                &[("error", &error)],
+                            )?;
+                        }
+                    }
+                    send_release(stream)?;
+                    Ok(())
+                }
+                ["keep", id] => {
+                    if !valid_quarantine_id(id) {
+                        send_message_line(
+                            stream,
+                            "805379882",
+                            "Quarantine action refused: invalid entry id '%id%'.",
+                            &[("id", id)],
+                        )?;
+                        send_release(stream)?;
+                        return Ok(());
+                    }
+                    let mut entries = match list_quarantine_entries(root) {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            send_message_line(stream, "805379882", "Quarantine action failed: %error%", &[("error", &error)])?;
+                            send_release(stream)?;
+                            return Ok(());
+                        }
+                    };
+                    let Some(entry) = entries.iter_mut().find(|entry| entry.id == *id) else {
+                        send_message_line(
+                            stream,
+                            "805379882",
+                            "Quarantine action refused: no entry '%id%' exists.",
+                            &[("id", id)],
+                        )?;
+                        send_release(stream)?;
+                        return Ok(());
+                    };
+                    if entry.status == "kept" {
+                        send_message_line(
+                            stream,
+                            "301998087",
+                            "Quarantine entry %id% is already kept at %path%; nothing changed.",
+                            &[
+                                ("id", id),
+                                ("path", &quarantine_entry_dir(root, id).display().to_string()),
+                            ],
+                        )?;
+                        send_release(stream)?;
+                        return Ok(());
+                    }
+                    if entry.status == "discarded" {
+                        send_message_line(
+                            stream,
+                            "805379882",
+                            "Quarantine action refused: entry %id% was already discarded and its body is gone.",
+                            &[("id", id)],
+                        )?;
+                        send_release(stream)?;
+                        return Ok(());
+                    }
+                    entry.status = "kept".to_string();
+                    entry.resolved_at = unix_now().max(0) as u64;
+                    match write_quarantine_entry(root, entry) {
+                        Ok(()) => {
+                            send_message_line(
+                                stream,
+                                "301998088",
+                                "Quarantine entry %id% kept: data is retained at %path% and excluded from depot history; it is never merged automatically.",
+                                &[
+                                    ("id", id),
+                                    ("path", &quarantine_entry_dir(root, id).display().to_string()),
+                                ],
+                            )?;
+                        }
+                        Err(error) => {
+                            send_message_line(stream, "805379882", "Quarantine keep failed: %error%", &[("error", &error)])?;
+                        }
+                    }
+                    send_release(stream)?;
+                    Ok(())
+                }
+                ["discard", id] => {
+                    if !valid_quarantine_id(id) {
+                        send_message_line(
+                            stream,
+                            "805379882",
+                            "Quarantine action refused: invalid entry id '%id%'.",
+                            &[("id", id)],
+                        )?;
+                        send_release(stream)?;
+                        return Ok(());
+                    }
+                    let mut entries = match list_quarantine_entries(root) {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            send_message_line(stream, "805379882", "Quarantine action failed: %error%", &[("error", &error)])?;
+                            send_release(stream)?;
+                            return Ok(());
+                        }
+                    };
+                    let Some(entry) = entries.iter_mut().find(|entry| entry.id == *id) else {
+                        send_message_line(
+                            stream,
+                            "805379882",
+                            "Quarantine action refused: no entry '%id%' exists.",
+                            &[("id", id)],
+                        )?;
+                        send_release(stream)?;
+                        return Ok(());
+                    };
+                    if entry.status == "discarded" {
+                        send_message_line(
+                            stream,
+                            "301998089",
+                            "Quarantine entry %id% is already discarded; no data remains.",
+                            &[("id", id)],
+                        )?;
+                        send_release(stream)?;
+                        return Ok(());
+                    }
+                    let blobs_dir = quarantine_entry_dir(root, id).join("blobs");
+                    match std::fs::remove_dir_all(&blobs_dir) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            send_message_line(
+                                stream,
+                                "805379882",
+                                "Quarantine discard failed to remove stored bodies: %error%",
+                                &[("error", &error.to_string())],
+                            )?;
+                            send_release(stream)?;
+                            return Ok(());
+                        }
+                    }
+                    entry.status = "discarded".to_string();
+                    entry.resolved_at = unix_now().max(0) as u64;
+                    entry.body_files.clear();
+                    match write_quarantine_entry(root, entry) {
+                        Ok(()) => {
+                            send_message_line(
+                                stream,
+                                "301998090",
+                                "Quarantine entry %id% discarded: stored bodies were removed and the divergent commit is explicitly excluded from depot history; it is never merged.",
+                                &[("id", id)],
+                            )?;
+                        }
+                        Err(error) => {
+                            send_message_line(stream, "805379882", "Quarantine discard failed: %error%", &[("error", &error)])?;
+                        }
+                    }
+                    send_release(stream)?;
+                    Ok(())
+                }
+                _ => {
+                    send_message_line(stream, "805379883", "%message%", &[("message", usage)])?;
+                    send_release(stream)?;
+                    Ok(())
+                }
+            }
         }
         _ => {
             send_message_line(stream, "805379883", "%message%", &[("message", usage)])?;
@@ -14532,7 +15793,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
         // envelope before authentication and dispatch so the normal handler
         // sees the original client command and applies its own permissions.
         if msg.func() == Some("fc-forward") {
-            if replica {
+            let promoted_commit = replica
+                && metadata::load_server_identity(root)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|identity| {
+                        identity.promoted && identity.role == "commit" && !identity.fenced
+                    });
+            if replica && !promoted_commit {
                 eprintln!("forcecraft: rejected fc-forward on a read-only replica");
                 send_message_line(
                     &mut stream,
@@ -14929,6 +16197,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 // configured shared secret inside their handler.
                 | "fc-dumpstate"
                 | "fc-fencestate"
+                | "fc-resyncstate"
                 | "fc-failover-notice"
                 | "fc-fetchblob"
                 | "fc-journal"
@@ -15308,6 +16577,150 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         )?;
                     }
                 }
+                send_release(&mut stream)?;
+            }
+
+            "fc-resyncstate" => {
+                if !stream.is_tls() && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
+                    send_message_line(&mut stream, "805379872", "Replication requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1).", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+                if expected.is_empty() {
+                    send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                match forcecraft::repl::verify_frame(
+                    &expected,
+                    msg.get_str("ts").unwrap_or_default(),
+                    msg.get_str("mac").unwrap_or_default(),
+                    forcecraft::repl::RESYNC_STATE_REQUEST_PAYLOAD,
+                    forcecraft::repl::window_seconds_from_env(),
+                    false,
+                ) {
+                    Ok(forcecraft::repl::FrameAuth::Signed) => {}
+                    _ => {
+                        eprintln!("forcecraft: rejected fc-resyncstate: invalid request signature");
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
+                let identity = match metadata::load_server_identity(root) {
+                    Ok(Some(identity)) => identity,
+                    Ok(None) => {
+                        send_message_line(&mut stream, "822220069", "%path% - resync state failed: %error%", &[("path", "resyncstate"), ("error", "server identity is missing")])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    Err(error) => {
+                        send_message_line(&mut stream, "822220069", "%path% - resync state failed: %error%", &[("path", "resyncstate"), ("error", &error.to_string())])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                };
+                let role = effective_role(root, replica);
+                if role != "commit" || identity.fenced || identity.role == "fenced" {
+                    send_message_line(
+                        &mut stream,
+                        "822220069",
+                        "%path% - resync state refused: server is %role% at epoch %epoch%, not an active commit server.",
+                        &[
+                            ("path", "resyncstate"),
+                            ("role", &role),
+                            ("epoch", &identity.epoch.to_string()),
+                        ],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                ensure_snapshot_files(state, root);
+                let snapshot = {
+                    let mut st = state.write_ok();
+                    if let Err(error) = metadata::hydrate_all_histories(&mut st, root) {
+                        send_message_line(&mut stream, "822220069", "%path% - cannot dump full state: %error%", &[("path", "resyncstate"), ("error", &error.to_string())])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let json = serde_json::to_string(&*st).unwrap_or_default();
+                    // Read the journal position while still holding the state
+                    // write guard: no commit can save between the snapshot and
+                    // the position it reports. A commit saved just before this
+                    // lock may append its journal record afterwards; the
+                    // follower's cursor then lags that record, which the
+                    // already-installed check handles safely.
+                    let entries = match read_journal(root) {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            drop(st);
+                            send_message_line(&mut stream, "822220069", "%path% - resync state failed: %error%", &[("path", "resyncstate"), ("error", &error)])?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                    };
+                    let journal = if entries.is_empty() {
+                        existing_journal_id(root).unwrap_or_default()
+                    } else {
+                        match journal_id(root) {
+                            Ok(id) => id,
+                            Err(error) => {
+                                drop(st);
+                                send_message_line(&mut stream, "822220069", "%path% - resync state failed: %error%", &[("path", "resyncstate"), ("error", &error)])?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                        }
+                    };
+                    let (cursor, head) = entries
+                        .last()
+                        .map(|(line, record)| (record.seq, journal_line_digest(line)))
+                        .unwrap_or((0, String::new()));
+                    (json, journal, cursor, head)
+                };
+                let (json, journal, cursor, head) = snapshot;
+                let state_digest = forcecraft::repl::payload_digest(&json);
+                let state_ts = metadata::replication_stamp(root)
+                    .ok()
+                    .flatten()
+                    .map(|stamp| stamp.timestamp)
+                    .unwrap_or(0);
+                let address = if identity.address.is_empty() {
+                    advertised_addr(&local)
+                } else {
+                    identity.address.clone()
+                };
+                let ts = forcecraft::repl::now_unix();
+                let mac = forcecraft::repl::resync_state_mac(
+                    &expected,
+                    &identity.name,
+                    &identity.role,
+                    &address,
+                    identity.epoch,
+                    &journal,
+                    cursor,
+                    &head,
+                    state_ts,
+                    &state_digest,
+                    ts,
+                );
+                let mut reply = Message::new();
+                reply
+                    .put("func", "fc-resyncstate")
+                    .put("name", identity.name.as_str())
+                    .put("role", identity.role.as_str())
+                    .put("address", address.as_str())
+                    .put("epoch", identity.epoch.to_string())
+                    .put("journal", journal.as_str())
+                    .put("cursor", cursor.to_string())
+                    .put("head", head.as_str())
+                    .put("state_ts", state_ts.to_string())
+                    .put("state_digest", state_digest.as_str())
+                    .put("data", json.as_str())
+                    .put("ts", ts.to_string())
+                    .put("mac", mac);
+                send(&mut stream, &reply)?;
                 send_release(&mut stream)?;
             }
 
@@ -23102,7 +24515,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     }
                 }
-                if let Ok(master) = std::env::var("FORCECRAFT_MASTER") {
+                if let Some(master) = standby_peer_target(root) {
                     if !master.is_empty() && !msg.args().iter().any(|a| *a == b"-l".as_slice()) {
                         match pull_remote_state(&master, root) {
                             Ok(pulled) => {
@@ -23183,7 +24596,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     }
                 }
-                let master = std::env::var("FORCECRAFT_MASTER").unwrap_or_default();
+                let master = standby_peer_target(root).unwrap_or_default();
                 if master.trim().is_empty() {
                     send_message_line(
                         &mut stream,
@@ -28627,7 +30040,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "user-servers" | "user-repos" | "user-protects" | "user-counters"
         | "user-spec" | "user-list" | "user-review" | "user-reviews"
         | "user-logger" | "user-graph" | "user-unloaded" | "user-streamspec"
-        | "fc-dumpstate" | "fc-fencestate" | "fc-fetchblob" | "fc-journal" | "fc-register"
+        | "fc-dumpstate" | "fc-fencestate" | "fc-resyncstate" | "fc-fetchblob" | "fc-journal" | "fc-register"
         | "user-journals" | "user-logtail" | "user-logstat" | "user-logschema"
         | "user-logparse" | "user-diskspace" | "user-dbverify" | "user-dbschema"
         | "user-lockstat" | "user-storage" | "user-upgrades" | "user-ping"
@@ -28660,7 +30073,11 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         }
         "user-property" => has("-l") && !has("-a") && !has("-d"),
         "user-motd" => !has("-i") && !has("-d"),
-        "user-failover" => args.first().map(String::as_str) == Some("status"),
+        "user-failover" => match args.first().map(String::as_str) {
+            Some("status") => true,
+            Some("quarantine") => matches!(args.get(1).map(String::as_str), None | Some("list")),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -30929,6 +32346,10 @@ fn write_archive(root: &str, depot: &str, content: &[u8]) -> std::io::Result<()>
     if let Some(parent) = std::path::Path::new(&path).parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // The archive mirror may be a hard link to an immutable CAS blob. Break
+    // that link before writing a new revision or the old blob would be
+    // truncated in place and fail its content-address check later.
+    let _ = std::fs::remove_file(&path);
     std::fs::write(&path, content)?;
     #[cfg(unix)]
     {
@@ -57777,5 +59198,133 @@ mod not_supported_boundary_tests {
         }
         assert_eq!(filetype_download_perms("text"), "ro");
         assert_eq!(filetype_download_perms("text+w"), "rw");
+    }
+}
+
+
+#[cfg(test)]
+mod replication_resync_tests {
+    use super::*;
+
+    fn old_master(epoch: u64) -> metadata::ServerIdentity {
+        metadata::ServerIdentity {
+            name: "old-master".to_string(),
+            role: "fenced".to_string(),
+            address: "127.0.0.1:1666".to_string(),
+            epoch,
+            cursor: 0,
+            fenced: true,
+            promoted: false,
+            promoted_epoch: 0,
+            reconnect_to: "127.0.0.1:1667".to_string(),
+            reconnect_epoch: epoch + 1,
+            rejoined: false,
+            standby_target: String::new(),
+        }
+    }
+
+    fn claims(
+        name: &str,
+        role: &str,
+        epoch: u64,
+        journal: &str,
+        cursor: u64,
+        head: &str,
+    ) -> forcecraft::repl::ResyncStateClaims {
+        forcecraft::repl::ResyncStateClaims {
+            name: name.to_string(),
+            role: role.to_string(),
+            address: "127.0.0.1:1667".to_string(),
+            epoch,
+            journal: journal.to_string(),
+            cursor,
+            head: head.to_string(),
+            state_ts: 0,
+            state_digest: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn rejoin_reconciliation_refuses_ahead_equal_and_divergent_cursors() {
+        let identity = old_master(1);
+        let good = claims("new-master", "commit", 2, "new-journal", 4, &"b".repeat(64));
+        assert!(check_rejoin_epoch_and_cursor(&identity, &good, "old-journal", 1, "c").is_ok());
+        // A stale cursor on the promoted journal is eligible to catch up.
+        assert!(check_rejoin_epoch_and_cursor(&identity, &good, "new-journal", 3, "").is_ok());
+
+        // Local fenced epoch ahead of promoted commit.
+        let ahead_epoch = old_master(3);
+        let error = check_rejoin_epoch_and_cursor(&ahead_epoch, &good, "", 0, "").unwrap_err();
+        assert!(error.contains("ahead of promoted commit"), "{error}");
+
+        // Equal epoch but different servers is never reconciled silently.
+        let equal_epoch = old_master(2);
+        let error = check_rejoin_epoch_and_cursor(&equal_epoch, &good, "", 0, "").unwrap_err();
+        assert!(error.contains("equal-but-different"), "{error}");
+
+        // Same journal source, local cursor ahead of the promoted commit.
+        let error =
+            check_rejoin_epoch_and_cursor(&identity, &good, "new-journal", 5, "").unwrap_err();
+        assert!(error.contains("cursor 5 is ahead"), "{error}");
+
+        // Same journal source, equal cursor but different chain digest.
+        let error = check_rejoin_epoch_and_cursor(
+            &identity,
+            &good,
+            "new-journal",
+            4,
+            &"d".repeat(64),
+        )
+        .unwrap_err();
+        assert!(error.contains("chain digest differs"), "{error}");
+        // Equal cursor and digest is the same position and remains eligible.
+        assert!(check_rejoin_epoch_and_cursor(
+            &identity,
+            &good,
+            "new-journal",
+            4,
+            &"b".repeat(64),
+        )
+        .is_ok());
+
+        // A non-commit target, self-target and unfenced local server refuse.
+        let standby_target = claims("new-master", "standby", 2, "", 0, "");
+        let error = check_rejoin_epoch_and_cursor(&identity, &standby_target, "", 0, "")
+            .unwrap_err();
+        assert!(error.contains("not an active commit server"), "{error}");
+        let self_target = claims("old-master", "commit", 2, "", 0, "");
+        let error =
+            check_rejoin_epoch_and_cursor(&identity, &self_target, "", 0, "").unwrap_err();
+        assert!(error.contains("same server"), "{error}");
+        let mut already_standby = identity.clone();
+        already_standby.role = "standby".to_string();
+        already_standby.fenced = false;
+        let error =
+            check_rejoin_epoch_and_cursor(&already_standby, &good, "", 0, "").unwrap_err();
+        assert!(error.contains("not a fenced old master"), "{error}");
+    }
+
+    #[test]
+    fn failover_usage_names_rejoin_and_quarantine_actions() {
+        assert!(message_is_read_only(&{
+            let mut message = Message::new();
+            message.put("func", "user-failover").put("", "status");
+            message
+        }));
+        assert!(message_is_read_only(&{
+            let mut message = Message::new();
+            message.put("func", "user-failover").put("", "quarantine").put("", "list");
+            message
+        }));
+        assert!(!message_is_read_only(&{
+            let mut message = Message::new();
+            message.put("func", "user-failover").put("", "rejoin");
+            message
+        }));
+        assert!(!message_is_read_only(&{
+            let mut message = Message::new();
+            message.put("func", "user-failover").put("", "quarantine").put("", "keep").put("", "id");
+            message
+        }));
     }
 }

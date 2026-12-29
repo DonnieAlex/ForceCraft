@@ -5,10 +5,11 @@ implemented · bounded single-file depot-content forwarding implemented ·
 signed ordered journal following for those compact commits implemented ·
 metadata-only topology registration and replica status implemented (#687) ·
 operator-driven fencing, verified final catch-up, promotion and open/lock
-transfer implemented (#688; automatic election is out of scope under decision
-0013) · pull-only refresh announced in the success reply · post-verification
-save failures roll back · reverse resync remains #689 · multi-frame content
-commands not yet in the journal
+transfer implemented (#688) · reverse resync, epoch/cursor reconciliation and
+divergent-commit quarantine implemented (#689; automatic election is out of
+scope under decision 0013) · pull-only refresh announced in the success reply ·
+post-verification save failures roll back · multi-frame content commands not yet
+in the journal
 
 ForceCraft has a single authoritative server process. That process owns depot
 content, changelists, opens and **all lock decisions**. The journal described
@@ -452,7 +453,7 @@ commands update the local identity and registry rows (the fenced old master as
 `role=fenced` at the frozen epoch and the promoted standby as `role=commit` at
 the new epoch); `fcc topology` itself never changes state. Promotion, fencing,
 final catch-up and open/lock transfer are described next; reverse resync of a
-returning old master remains #689.
+returning old master is described after them.
 
 ## Operator-driven failover: fencing, final catch-up, promotion and open/lock transfer
 
@@ -597,16 +598,138 @@ and locks under epoch 2, checks lock contention, restarts the promoted commit,
 and restarts the old master to confirm the fence and reconnect guidance persist.
 Environment overrides: `SERVER_BIN`, `FCC`, `PARITY_TMPDIR` (or
 `REPL_B_WORK`); `--keep` preserves the sandbox and logs. Every server it starts
-is stopped on exit.
+is stopped on exit. The sibling `scripts/replication-resync-drill.sh` covers
+the returning old master and quarantine decisions described above.
 
-### What remains for #689
+### Reverse resync: rejoining the fenced old master
 
-Reverse resync is not part of #688. A returning old master is still fenced at
-its old epoch and refuses writes and locks; it does not automatically rejoin as
-a standby or compare cursors/local commits. Rejoining only after epoch and
-cursor reconciliation, and quarantining a divergent local commit for an
-operator decision, remain #689. Automatic election, quorum, leases and
-zero-freeze promotion remain out of scope under decision 0013.
+A fenced old master does not silently return to service. The operator starts
+reverse resync explicitly on that server:
+
+```text
+fcc failover rejoin
+```
+
+The target promoted commit server comes from `FORCECRAFT_COMMIT_SERVER` or
+`FORCECRAFT_MASTER`, or from the signed failover notice recorded when the
+standby was promoted. `rejoin` is refused unless this server is fenced.
+
+The rejoining server first asks the target for a signed `fc-resyncstate`
+statement and one complete state snapshot. The response MAC covers the server
+name, role, address, epoch, journal identifier, journal cursor and chain head
+digest, the target's last replicated state timestamp, the SHA-256 of the exact
+snapshot bytes, and the timestamp:
+
+```text
+"fc-resyncstate:" || name || "\n" || role || "\n" || address || "\n"
+                  || epoch || "\n" || journal || "\n" || cursor || "\n"
+                  || head || "\n" || state_ts || "\n" || state_digest
+                  || "\n" || timestamp
+```
+
+The receiver verifies the request signature, response MAC, clock window, field
+shapes, snapshot digest and every missing blob before comparing anything. The
+target serves this statement only while it is an active `commit` server at its
+promoted epoch; a fenced or standby server refuses.
+
+#### Epoch and cursor reconciliation
+
+`rejoin` compares the local fenced identity and journal position with the
+signed promoted statement. It refuses, leaving both servers unchanged, when:
+
+- the local server is not fenced, the target is not an active commit server, or
+  the target names the same server;
+- the local fenced epoch is ahead of the promoted commit epoch;
+- the local epoch equals the promoted epoch on a different server
+  (equal-but-different state is not reconciled silently);
+- the local journal source matches the promoted source and the local cursor is
+  ahead of the promoted cursor;
+- the local journal source matches and the cursor is equal but the chain digest
+  differs (equal-but-different); or
+- the local replication snapshot stamp is newer than the promoted snapshot or
+  differs at the same timestamp.
+
+A local cursor that is behind the promoted journal is a normal stale standby:
+it catches up from the promoted snapshot and aligns to the promoted cursor. A
+different local journal source (the old master's own journal) is archived, not
+treated as the promoted journal's cursor.
+
+#### Divergent local commits and quarantine
+
+Before any state is replaced, the old master compares its submitted commits
+(change metadata and exact file revisions with depot, action, content id,
+content size and content digest) against the promoted snapshot. Commits that
+match are reconciled as already present. Any local commit that is absent from
+the promoted snapshot or differs from it is divergent and is copied into
+explicit quarantine instead of being merged or dropped:
+
+```text
+<root>/quarantine/<id>/record.json
+<root>/quarantine/<id>/blobs/<content-id>
+```
+
+The entry id names the change and a short fingerprint of the full commit. The
+record keeps the change row, file revision metadata, source and target
+epochs/servers, the reason, and body copies made before any save or garbage
+collection could remove them. A first rejoin that finds a new divergence
+writes the entries with `status=pending` and refuses with the entry ids, while
+the old master remains fenced and its active state is unchanged.
+
+Quarantine decisions are explicit operator commands:
+
+```text
+fcc failover quarantine list
+fcc failover quarantine keep <id>
+fcc failover quarantine discard <id>
+```
+
+`list` is read-only and prints each entry's id, status, change, author,
+description, file revisions, reason and on-disk path. `keep` retains the record
+and copied bodies under the quarantine directory, outside depot history.
+`discard` removes the stored body bytes and records `status=discarded` so the
+decision and its fingerprint remain visible; the divergent commit never enters
+depot history. A rejoin is still refused while any entry is `pending`; once
+every divergent commit for the local state is `kept` or `discarded`, the next
+`rejoin` proceeds. Divergent commits are never auto-merged into the promoted
+server and are never silently dropped.
+
+#### Catch-up, demotion and standby status
+
+After reconciliation with no pending quarantine, `rejoin` archives the old
+master's own journal files under
+`<root>/quarantine/old-master-journal-e<epoch>-<time>/`, installs the verified
+promoted snapshot through the existing stamped transaction, aligns the local
+journal cursor to the promoted journal id/cursor/head, and atomically changes
+the identity to `role=standby` at the promoted epoch with `fenced=false`,
+`rejoined=true` and the promoted commit recorded as its persistent standby
+target. The same transaction refreshes the promoted commit's registry row in
+the local topology.
+
+The returned old master then behaves like any standby: it serves reads and
+refuses client writes and lock decisions, pulls state with `p4 pull`, follows
+the signed journal with `user-journalfollow` (starting after the aligned
+cursor), and registers its role, epoch, cursor and lag in the promoted commit's
+topology registry. The standby role, epoch and promoted target survive restart
+even when the old environment still describes a commit server and names no new
+master. `fcc failover status` also prints the `Quarantine:` pending, kept and
+discarded counts.
+
+`fcc failback` remains the separate, unchanged refusal. Reverse resync uses the
+explicit `failover rejoin` and `failover quarantine` subcommands. Automatic
+election, quorum, leases and zero-freeze promotion remain out of scope under
+decision 0013.
+
+### Repeatable reverse-resync drill
+
+`scripts/replication-resync-drill.sh` starts a master and standby, promotes the
+standby after fencing the old master, rejoins the old master as a standby,
+restarts it, verifies it pulls new promoted state, follows the promoted journal
+and appears as `role=standby` with cursor and lag in the promoted topology. A
+second three-node run exercises divergent quarantine keep/discard decisions and
+refuses to rejoin until they are made. Environment overrides are the same as
+the failover drill (`SERVER_BIN`, `FCC`, `PARITY_TMPDIR` or `REPL_C_WORK`);
+`--keep` preserves the sandbox and logs. Every server it starts is stopped on
+exit.
 
 ## Populating a replica
 
@@ -796,9 +919,10 @@ and open decision on the commit server.
   transfer are implemented (#688). Without an automatic election and
   lock-ownership conflict model, self-promotion could create two authorities
   for the same lock, so a standby never promotes itself.
-- Reverse resync of a returning old master (#689): it stays fenced and refuses
-  writes and locks until an operator reconciles epoch and cursor and returns it
-  to standby service; a divergent local commit is never auto-merged.
+- Automatic failback orchestration or zero-freeze return. Reverse resync is
+  the explicit `failover rejoin` command after epoch/cursor reconciliation and
+  explicit quarantine decisions; a divergent local commit is never auto-merged,
+  and a server is never promoted, fenced or demoted by a timer.
 - Replica consistency checks beyond the signed ordering, digest, cursor and
   snapshot guards described above.
 

@@ -1,0 +1,22 @@
+#689 boundary and unchanged behaviour
+
+- Existing failover subcommands and refusals are unchanged: fence, catchup,
+  promote, second-promotion refusal, status lines, stale-master text, reconnect
+  guidance, registered lock/open transfer, failback refusal text and read-only
+  panel scope still behave as before (existing replication_forward suite 23/23,
+  existing failover drill PASS).
+- Existing snapshot, journal, forwarding, replay, topology and lock authority
+  paths are unchanged except that a promoted commit started from replica
+  configuration accepts signed forwarded writes (needed for promoted journal
+  commits); ordinary replicas, fenced replicas and unpromoted standbys still
+  refuse forwarded writes as before.
+- Existing `user-journalfollow` handling now recognizes an identical commit
+  already present in the installed state and advances the cursor without
+  duplicating rows or rejecting the valid catch-up record.
+- Archive mirror writes break a hard link to an immutable blob before writing a
+  new revision; this prevents an archive update from truncating the old CAS
+  object and keeps subsequent blob verification correct.
+- Scope remains operator-driven under decision 0013: no automatic election,
+  quorum, lease, partition self-promotion or zero-freeze failover. Divergent
+  commits are never auto-merged or silently dropped; rejoin is refused while
+  quarantined entries are pending.

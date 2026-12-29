@@ -10,7 +10,7 @@ use forcecraft::protocol::{decode, encode, Message};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2319,4 +2319,504 @@ fn replication_failover_promotion_transfers_opens_and_refuses_second_promotion()
             && !property_text(&master, "old.afterrestart").contains("old.afterrestart"),
         "restarted fenced old master accepted a write: {old_write:?}"
     );
+}
+
+
+fn copy_tree(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).expect("create copied root");
+    for entry in std::fs::read_dir(source).expect("read copied root") {
+        let entry = entry.expect("directory entry");
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        if entry.file_type().expect("entry type").is_dir() {
+            copy_tree(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).expect("copy root file");
+        }
+    }
+}
+
+fn quarantine_id_for(list: &str, marker: &str) -> String {
+    let line = list
+        .lines()
+        .find(|line| line.contains(marker))
+        .unwrap_or_else(|| panic!("quarantine line with {marker} missing: {list}"));
+    let id = line
+        .split("id=")
+        .nth(1)
+        .expect("quarantine id field")
+        .split_whitespace()
+        .next()
+        .expect("quarantine id value");
+    id.to_string()
+}
+
+fn quarantine_bodies(server: &Server, id: &str) -> Vec<Vec<u8>> {
+    let directory = server.root.join("quarantine").join(id).join("blobs");
+    let Ok(read) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    read.filter_map(|entry| entry.ok())
+        .map(|entry| std::fs::read(entry.path()).expect("read quarantine body"))
+        .collect()
+}
+
+/// A promoted commit's fenced old master rejoins cleanly as a standby after
+/// promotion, survives restart, pulls new state and follows the promoted
+/// journal, and registers its role, cursor and lag in the topology registry.
+#[test]
+fn replication_rejoin_after_promotion_becomes_standby_and_follows() {
+    let master_env: &[(&str, &str)] = &[
+        ("FORCECRAFT_SERVER_NAME", "old-master"),
+        ("FORCECRAFT_JOURNAL_ID", "resync-old-journal"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+        ("FORCECRAFT_REGISTRATION_INTERVAL_SECONDS", "1"),
+        ("FORCECRAFT_TOPOLOGY_STALE_SECONDS", "5"),
+    ];
+    let mut master = Server::start(master_env, "resync-clean-master");
+    seed_submitted_file(&master, "//depot/base.txt", "base resync body");
+    let master_addr = master.addr.clone();
+
+    let standby_env: Vec<(&str, &str)> = vec![
+        ("FORCECRAFT_SERVER_NAME", "new-master"),
+        ("FORCECRAFT_JOURNAL_ID", "resync-new-journal"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+        ("FORCECRAFT_REPLICA", "1"),
+        ("FORCECRAFT_MASTER", master_addr.as_str()),
+        ("FORCECRAFT_COMMIT_SERVER", master_addr.as_str()),
+        ("FORCECRAFT_REGISTRATION_INTERVAL_SECONDS", "1"),
+        ("FORCECRAFT_TOPOLOGY_STALE_SECONDS", "5"),
+    ];
+    let mut standby = Server::start(&standby_env, "resync-clean-standby");
+    let fenced = failover_text(&master, &["fence"]);
+    assert!(fenced.contains("Fenced old-master at epoch 1"), "{fenced:?}");
+    let catchup = failover_text(&standby, &["catchup"]);
+    assert!(
+        catchup.contains("Final catch-up verified from old-master at fenced epoch 1"),
+        "{catchup:?}"
+    );
+    let promoted = failover_text(&standby, &["promote"]);
+    assert!(
+        promoted.contains("Promoted new-master to commit server at new epoch 2"),
+        "{promoted:?}"
+    );
+
+    let rejoined = failover_text(&master, &["rejoin"]);
+    assert!(
+        rejoined.contains("Rejoin complete: old-master is now a standby of new-master at epoch 2")
+            && rejoined.contains("Installed verified snapshot")
+            && rejoined.contains("divergent commits kept=0 discarded=0")
+            && rejoined.contains("refuses client writes and lock decisions as a standby"),
+        "clean rejoin did not report standby demotion: {rejoined:?}"
+    );
+    let status = failover_text(&master, &["status"]);
+    assert!(
+        status.contains("role=standby epoch=2 fenced=false promoted=false")
+            && status.contains("Standby at epoch 2")
+            && status.contains("Quarantine: pending=0 kept=0 discarded=0"),
+        "old master did not become a standby at the promoted epoch: {status:?}"
+    );
+    assert!(
+        depot_files(&master).contains("base.txt"),
+        "rejoined standby lost the reconciled state"
+    );
+    let refused = message_text(&request(
+        &master,
+        &command("user-property", &["-a", "-n", "standby.write", "-v", "1"]),
+    ));
+    assert!(
+        refused.contains("This server is a standby at epoch 2")
+            && refused.contains("writes and lock decisions are refused"),
+        "rejoined standby accepted a write: {refused:?}"
+    );
+
+    // A promoted write lands after rejoin and is pulled by the standby using
+    // the promoted commit target learned during reconciliation.
+    seed_submitted_file(&standby, "//depot/after.txt", "after rejoin body");
+    assert!(!depot_files(&master).contains("after.txt"));
+    std::thread::sleep(Duration::from_millis(1_100));
+    let pulled = message_text(&request(&master, &command("user-pull", &[])));
+    assert!(
+        pulled.contains("Pulled change"),
+        "rejoined standby did not pull from the promoted commit: {pulled:?}"
+    );
+    assert!(depot_files(&master).contains("after.txt"));
+
+    // A new signed journal commit on the promoted server advances the old
+    // master's cursor after it follows the journal like any other standby.
+    seed_submitted_file(&standby, "//depot/jsource.txt", "journal payload body");
+    std::thread::sleep(Duration::from_millis(1_100));
+    journal_commit(&standby, "//depot/base.txt", b"journal payload body", 1);
+    let followed = journal_follow(&master);
+    assert!(
+        followed.contains("Followed 1 journal change(s); cursor is 1"),
+        "rejoined standby did not follow the promoted journal: {followed:?}"
+    );
+    assert_eq!(
+        std::fs::read(archive_file(&master, "//depot/base.txt")).expect("followed archive"),
+        b"journal payload body"
+    );
+
+    // The topologies show the three-way role picture on the promoted commit:
+    // itself as commit epoch 2 and the returned old master as standby cursor 1.
+    let topo = wait_for_topology(
+        &standby,
+        |text| {
+            text.contains("name=old-master")
+                && text.contains("role=standby")
+                && text.contains("epoch=2")
+                && text.contains("cursor=1")
+                && text.contains("lag=0")
+        },
+        Duration::from_secs(10),
+    );
+    assert!(
+        topo.contains("name=new-master role=commit")
+            && topo.contains("name=old-master role=standby"),
+        "promoted topology did not show commit and rejoined standby: {topo}"
+    );
+
+    // Restart the rejoined old master: the standby role, epoch and target
+    // persist even though its environment still names the old commit server.
+    master.restart(master_env);
+    let status = failover_text(&master, &["status"]);
+    assert!(
+        status.contains("role=standby epoch=2 fenced=false promoted=false")
+            && status.contains("Standby at epoch 2"),
+        "rejoined standby role did not survive restart: {status:?}"
+    );
+    seed_submitted_file(&standby, "//depot/restart.txt", "after standby restart");
+    std::thread::sleep(Duration::from_millis(1_100));
+    let pulled = message_text(&request(&master, &command("user-pull", &[])));
+    assert!(
+        pulled.contains("Pulled change") && depot_files(&master).contains("restart.txt"),
+        "restarted rejoined standby lost its promoted commit target: {pulled:?}"
+    );
+
+    // Restart the promoted commit and confirm it remains the epoch-2 commit.
+    standby.restart(&standby_env);
+    let status = failover_text(&standby, &["status"]);
+    assert!(
+        status.contains("role=commit epoch=2 fenced=false promoted=true"),
+        "promoted commit role did not survive restart: {status:?}"
+    );
+}
+
+/// A divergent local commit on the returning old master is quarantined for an
+/// explicit keep/discard decision, never merged or silently dropped; after the
+/// decisions the old master rejoins as standby with only promoted history.
+#[test]
+fn replication_rejoin_quarantines_divergent_local_commits_for_operator_decision() {
+    let master_env: &[(&str, &str)] = &[
+        ("FORCECRAFT_SERVER_NAME", "old-master"),
+        ("FORCECRAFT_JOURNAL_ID", "old-journal"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+    ];
+    let mut master = Server::start(master_env, "resync-divergent-master");
+    seed_submitted_file(&master, "//depot/base.txt", "base divergent body");
+    master.stop();
+    let divergent_root = temp_root("resync-divergent-old");
+    copy_tree(&master.root, &divergent_root);
+    master.restart(master_env);
+    let master_addr = master.addr.clone();
+
+    let standby_env: Vec<(&str, &str)> = vec![
+        ("FORCECRAFT_SERVER_NAME", "new-master"),
+        ("FORCECRAFT_JOURNAL_ID", "new-journal"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+        ("FORCECRAFT_REPLICA", "1"),
+        ("FORCECRAFT_MASTER", master_addr.as_str()),
+        ("FORCECRAFT_COMMIT_SERVER", master_addr.as_str()),
+    ];
+    let standby = Server::start(&standby_env, "resync-divergent-standby");
+    assert!(failover_text(&master, &["fence"]).contains("Fenced old-master at epoch 1"));
+    assert!(failover_text(&standby, &["catchup"])
+        .contains("Final catch-up verified from old-master at fenced epoch 1"));
+    assert!(failover_text(&standby, &["promote"])
+        .contains("Promoted new-master to commit server at new epoch 2"));
+    master.stop();
+
+    // The restored old-master root accepted two commits while it still
+    // believed it was the commit server, then was fenced at epoch 1.
+    let divergent_env: Vec<(&str, &str)> = vec![
+        ("FORCECRAFT_SERVER_NAME", "old-master"),
+        ("FORCECRAFT_JOURNAL_ID", "old-journal"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+    ];
+    let mut divergent = Server::start_with_root(divergent_root, &divergent_env);
+    seed_submitted_file(&divergent, "//depot/keep.txt", "divergent keep body");
+    seed_submitted_file(&divergent, "//depot/drop.txt", "divergent drop body");
+    assert!(failover_text(&divergent, &["fence"]).contains("Fenced old-master at epoch 1"));
+    divergent.stop();
+    let promoted_addr = standby.addr.clone();
+    let mut divergent_env_rejoin = divergent_env.clone();
+    divergent_env_rejoin.push(("FORCECRAFT_COMMIT_SERVER", promoted_addr.as_str()));
+    divergent.restart(&divergent_env_rejoin);
+
+    let refused = failover_text(&divergent, &["rejoin"]);
+    assert!(
+        refused.contains("Rejoin refused:")
+            && refused.contains("2 divergent local commit(s) are quarantined")
+            && refused.contains("require an explicit operator decision")
+            && refused.contains("this server remains fenced")
+            && refused.contains("Pending quarantine entry(ies):"),
+        "divergent rejoin did not quarantine and refuse: {refused:?}"
+    );
+    let status = failover_text(&divergent, &["status"]);
+    assert!(
+        status.contains("role=fenced epoch=1 fenced=true")
+            && status.contains("Quarantine: pending=2 kept=0 discarded=0"),
+        "old master did not remain fenced with two pending quarantines: {status:?}"
+    );
+    assert!(
+        depot_files(&divergent).contains("keep.txt")
+            && depot_files(&divergent).contains("drop.txt"),
+        "refused rejoin changed the old master's active state"
+    );
+
+    let list = failover_text(&divergent, &["quarantine", "list"]);
+    assert!(
+        list.contains("Quarantine: 2 entry(ies)")
+            && list.contains("files=//depot/keep.txt")
+            && list.contains("files=//depot/drop.txt")
+            && list.contains("status=pending")
+            && list.contains("divergent local commit is not present on the promoted commit server"),
+        "quarantine list did not expose both divergent commits: {list:?}"
+    );
+    let keep_id = quarantine_id_for(&list, "files=//depot/keep.txt");
+    let drop_id = quarantine_id_for(&list, "files=//depot/drop.txt");
+    assert_eq!(quarantine_bodies(&divergent, &keep_id), vec![b"divergent keep body".to_vec()]);
+    assert_eq!(quarantine_bodies(&divergent, &drop_id), vec![b"divergent drop body".to_vec()]);
+
+    let kept = failover_text(&divergent, &["quarantine", "keep", &keep_id]);
+    assert!(
+        kept.contains("kept")
+            && kept.contains("retained")
+            && kept.contains("never merged automatically"),
+        "keep action did not retain the quarantined data: {kept:?}"
+    );
+    assert_eq!(quarantine_bodies(&divergent, &keep_id), vec![b"divergent keep body".to_vec()]);
+    let discarded = failover_text(&divergent, &["quarantine", "discard", &drop_id]);
+    assert!(
+        discarded.contains("discarded")
+            && discarded.contains("stored bodies were removed")
+            && discarded.contains("never merged"),
+        "discard action did not remove the quarantined body: {discarded:?}"
+    );
+    assert!(quarantine_bodies(&divergent, &drop_id).is_empty());
+    let list = failover_text(&divergent, &["quarantine", "list"]);
+    assert!(
+        list.contains(&format!("id={keep_id} status=kept"))
+            && list.contains(&format!("id={drop_id} status=discarded")),
+        "quarantine decisions were not recorded: {list:?}"
+    );
+
+    // With an explicit decision for every quarantine entry the old master
+    // rejoins as standby; neither divergent commit appears in active history.
+    let rejoined = failover_text(&divergent, &["rejoin"]);
+    assert!(
+        rejoined.contains("Rejoin complete: old-master is now a standby of new-master at epoch 2")
+            && rejoined.contains("kept=1 discarded=1"),
+        "decided quarantine did not allow rejoin: {rejoined:?}"
+    );
+    let files = depot_files(&divergent);
+    assert!(files.contains("base.txt"), "rejoined standby lost promoted history: {files}");
+    assert!(
+        !files.contains("keep.txt") && !files.contains("drop.txt"),
+        "divergent local commits leaked into active history: {files}"
+    );
+    assert!(
+        quarantine_bodies(&divergent, &keep_id) == vec![b"divergent keep body".to_vec()]
+            && quarantine_bodies(&divergent, &drop_id).is_empty(),
+        "quarantine data changed during rejoin"
+    );
+    let status = failover_text(&divergent, &["status"]);
+    assert!(
+        status.contains("role=standby epoch=2") && status.contains("kept=1 discarded=1"),
+        "status did not report standby and quarantine counts: {status:?}"
+    );
+}
+
+/// A stale old master that misses promoted commits rejoins by installing the
+/// promoted snapshot and aligning its journal cursor; it then follows only the
+/// new target journal records.
+#[test]
+fn replication_rejoin_with_stale_cursor_catches_up_and_aligns_journal() {
+    let master_env: &[(&str, &str)] = &[
+        ("FORCECRAFT_SERVER_NAME", "old-master"),
+        ("FORCECRAFT_JOURNAL_ID", "old-journal"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+    ];
+    let master = Server::start(master_env, "resync-stale-master");
+    seed_submitted_file(&master, "//depot/base.txt", "base stale body");
+    journal_commit(&master, "//depot/base.txt", b"base stale body", 1);
+    assert_eq!(
+        std::fs::read_to_string(master.root.join("replication-journal.jsonl"))
+            .expect("old master journal")
+            .lines()
+            .count(),
+        1
+    );
+    let master_addr = master.addr.clone();
+
+    let standby_env: Vec<(&str, &str)> = vec![
+        ("FORCECRAFT_SERVER_NAME", "new-master"),
+        ("FORCECRAFT_JOURNAL_ID", "new-journal"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+        ("FORCECRAFT_REPLICA", "1"),
+        ("FORCECRAFT_MASTER", master_addr.as_str()),
+        ("FORCECRAFT_COMMIT_SERVER", master_addr.as_str()),
+    ];
+    let standby = Server::start(&standby_env, "resync-stale-standby");
+    assert!(failover_text(&master, &["fence"]).contains("Fenced old-master at epoch 1"));
+    assert!(failover_text(&standby, &["catchup"])
+        .contains("Final catch-up verified from old-master at fenced epoch 1"));
+    assert!(failover_text(&standby, &["promote"])
+        .contains("Promoted new-master to commit server at new epoch 2"));
+
+    // The promoted commit accepts writes the old master never saw.
+    seed_submitted_file(&standby, "//depot/new1.txt", "new promoted state");
+    journal_commit(&standby, "//depot/base.txt", b"base stale body", 1);
+    assert!(!depot_files(&master).contains("new1.txt"));
+
+    let rejoined = failover_text(&master, &["rejoin"]);
+    assert!(
+        rejoined.contains("Rejoin complete: old-master is now a standby of new-master at epoch 2")
+            && rejoined.contains("journal cursor=1")
+            && rejoined.contains("old-master-journal-e1"),
+        "stale old master did not reconcile its cursor: {rejoined:?}"
+    );
+    let aligned = std::fs::read_to_string(journal_cursor_path(&master)).expect("aligned cursor");
+    assert!(
+        aligned.starts_with("new-journal 1 "),
+        "rejoin did not align the cursor to the promoted journal: {aligned:?}"
+    );
+    assert!(
+        depot_files(&master).contains("new1.txt"),
+        "rejoin did not install the promoted snapshot for a stale old master"
+    );
+
+    // A subsequent promoted journal record is the only one fetched and the
+    // cursor advances from the aligned target position.
+    std::thread::sleep(Duration::from_millis(1_100));
+    journal_commit(&standby, "//depot/base.txt", b"base stale body", 2);
+    // Use a distinct body already staged on the promoted commit.
+    seed_submitted_file(&standby, "//depot/js2.txt", "second journal body");
+    std::thread::sleep(Duration::from_millis(1_100));
+    journal_commit(&standby, "//depot/base.txt", b"second journal body", 3);
+    let followed = journal_follow(&master);
+    assert!(
+        followed.contains("Followed 2 journal change(s); cursor is 3"),
+        "rejoined stale standby did not follow new target journal records: {followed:?}"
+    );
+    assert_eq!(
+        std::fs::read(archive_file(&master, "//depot/base.txt")).expect("followed body"),
+        b"second journal body"
+    );
+}
+
+/// Three-node topology: promoted commit, returned old master as standby and a
+/// third standby all appear together with roles, epochs, cursors and lag.
+#[test]
+fn replication_rejoin_three_node_topology_reports_cursor_and_lag() {
+    let master_env: &[(&str, &str)] = &[
+        ("FORCECRAFT_SERVER_NAME", "node-a"),
+        ("FORCECRAFT_JOURNAL_ID", "three-node-old"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+        ("FORCECRAFT_REGISTRATION_INTERVAL_SECONDS", "1"),
+        ("FORCECRAFT_TOPOLOGY_STALE_SECONDS", "5"),
+    ];
+    let master = Server::start(master_env, "resync-three-master");
+    seed_submitted_file(&master, "//depot/base.txt", "three node base");
+    let master_addr = master.addr.clone();
+    let standby_env: Vec<(&str, &str)> = vec![
+        ("FORCECRAFT_SERVER_NAME", "node-b"),
+        ("FORCECRAFT_JOURNAL_ID", "three-node-new"),
+        ("FORCECRAFT_FORWARD_USERS", "alice"),
+        ("FORCECRAFT_REPLICA", "1"),
+        ("FORCECRAFT_MASTER", master_addr.as_str()),
+        ("FORCECRAFT_COMMIT_SERVER", master_addr.as_str()),
+        ("FORCECRAFT_REGISTRATION_INTERVAL_SECONDS", "1"),
+        ("FORCECRAFT_TOPOLOGY_STALE_SECONDS", "5"),
+    ];
+    let promoted = Server::start(&standby_env, "resync-three-promoted");
+    assert!(failover_text(&master, &["fence"]).contains("Fenced node-a at epoch 1"));
+    assert!(failover_text(&promoted, &["catchup"])
+        .contains("Final catch-up verified from node-a at fenced epoch 1"));
+    assert!(failover_text(&promoted, &["promote"])
+        .contains("Promoted node-b to commit server at new epoch 2"));
+
+    let promoted_addr = promoted.addr.clone();
+    let third_env: Vec<(&str, &str)> = vec![
+        ("FORCECRAFT_SERVER_NAME", "node-c"),
+        ("FORCECRAFT_REPLICA", "1"),
+        ("FORCECRAFT_MASTER", promoted_addr.as_str()),
+        ("FORCECRAFT_COMMIT_SERVER", promoted_addr.as_str()),
+        ("FORCECRAFT_REGISTRATION_INTERVAL_SECONDS", "1"),
+        ("FORCECRAFT_TOPOLOGY_STALE_SECONDS", "5"),
+    ];
+    let _third = Server::start(&third_env, "resync-three-third");
+    let rejoined = failover_text(&master, &["rejoin"]);
+    assert!(
+        rejoined.contains("Rejoin complete: node-a is now a standby of node-b at epoch 2"),
+        "{rejoined:?}"
+    );
+
+    let topo = wait_for_topology(
+        &promoted,
+        |text| {
+            text.contains("name=node-a role=standby")
+                && text.contains("name=node-b role=commit")
+                && text.contains("name=node-c role=standby")
+                && text.contains("health=live")
+        },
+        Duration::from_secs(10),
+    );
+    assert!(
+        topo.contains("Topology: 3 server(s) registered")
+            && topo.contains("name=node-a") && topo.contains("epoch=2")
+            && topo.contains("name=node-b role=commit") && topo.contains("epoch=2")
+            && topo.contains("name=node-c role=standby"),
+        "three-node topology did not list all roles: {topo}"
+    );
+
+    seed_submitted_file(&promoted, "//depot/three-body.txt", "three node journal body");
+    std::thread::sleep(Duration::from_millis(1_100));
+    journal_commit(&promoted, "//depot/base.txt", b"three node journal body", 1);
+    let topo = wait_for_topology(
+        &promoted,
+        |text| {
+            text.lines().any(|line| {
+                line.contains("name=node-a")
+                    && line.contains("role=standby")
+                    && line.contains("cursor=0")
+                    && line.contains("lag=1")
+            }) && text.lines().any(|line| {
+                line.contains("name=node-c")
+                    && line.contains("role=standby")
+                    && line.contains("cursor=0")
+                    && line.contains("lag=1")
+            })
+        },
+        Duration::from_secs(10),
+    );
+    assert!(topo.contains("name=node-b role=commit"), "{topo}");
+    let followed = journal_follow(&master);
+    assert!(
+        followed.contains("Followed 1 journal change(s); cursor is 1"),
+        "returned old master did not follow in three-node topology: {followed:?}"
+    );
+    let topo = wait_for_topology(
+        &promoted,
+        |text| {
+            text.lines().any(|line| {
+                line.contains("name=node-a")
+                    && line.contains("role=standby")
+                    && line.contains("cursor=1")
+                    && line.contains("lag=0")
+            })
+        },
+        Duration::from_secs(10),
+    );
+    assert!(topo.contains("name=node-c role=standby"), "{topo}");
 }

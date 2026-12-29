@@ -1,0 +1,22 @@
+#689 server library, binary and integration test evidence
+
+Command:
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/repl-c-work/target   CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 cargo test -p forcecraft -- --test-threads=4
+
+Results:
+- src/lib.rs unittests: 247 passed, 0 failed (includes `resync_state_signature_binds_identity_position_and_snapshot_digest`).
+- src/main.rs unittests: 525 passed, 0 failed, 1 ignored (includes metadata rejoin identity persistence and `replication_resync_tests::rejoin_reconciliation_refuses_ahead_equal_and_divergent_cursors` plus failover read-only classification).
+- src/bin audit-verify/broker/proxy: 0 tests.
+- tests/replication_forward.rs: 23 passed, 0 failed (19 prior plus 4 new resync cases).
+- tests/server_cli.rs: 5 passed, 0 failed.
+- Doc-tests: 0 passed, 0 failed.
+
+New integration cases in tests/replication_forward.rs:
+- replication_rejoin_after_promotion_becomes_standby_and_follows: clean rejoin after promotion, restart of the rejoined old master (role/epoch/target persist), pull of promoted state, signed journal follow with cursor 1, topology row role=standby epoch=2 cursor=1 lag=0, and restart of the promoted commit.
+- replication_rejoin_quarantines_divergent_local_commits_for_operator_decision: two local commits absent from the promoted snapshot, rejoin refused with two pending quarantine entries, list inspectable with metadata and body copies, keep one and discard one, rejoin then succeeds with kept=1 discarded=1 and neither divergent file in active history.
+- replication_rejoin_with_stale_cursor_catches_up_and_aligns_journal: old master behind the promoted snapshot and on a different journal source; rejoin installs the snapshot, aligns cursor to promoted journal seq 1, archives old journal, then follows target journal records 2 and 3 and reaches cursor 3 with the new archive body.
+- replication_rejoin_three_node_topology_reports_cursor_and_lag: promoted commit, rejoined old master standby and third standby all registered; a promoted journal record shows cursor=0 lag=1 on both standbys, then the returned old master follows to cursor=1 lag=0.
+
+Client tests after help updates:
+  CARGO_TARGET_DIR=... cargo test -p forcecraft-client -- --test-threads=4
+- lib: 136 passed; fcc bin: 74 passed; output_golden: 10 passed; 0 failed.
