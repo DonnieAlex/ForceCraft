@@ -1,0 +1,68 @@
+EV-010 1706 — batched Delete Local File and Mark for Add (issue #673 M5, 2026-12-29)
+
+Design
+------
+Delete Local File and Mark for Add accept a multi-file selection from the
+shared selection model, including a multi-selection in the workspace tree.
+Each action is bounded at 20 files with a visible notice in the confirmation
+dialog and result summary naming how many selected files were beyond the
+bound. A folder, changelist row, tracked file or missing workspace file is
+refused per row with its exact reason; no row is silently treated as a lead
+file. When every selected file is refused, the action names that reason in
+the status line instead of opening an empty confirmation.
+
+Delete Local File opens one confirmation listing every target and states which
+will be deleted or refused (tracked files must be reverted; folders are not
+removed; missing files are left untouched). Confirming removes the eligible
+files and reports per-file results in the status line, Log and Notification
+Center, including any removal error. Existing single-file confirmation and
+messages are unchanged. Context menus route multi-row and multi-tree
+selections through the same batch instead of acting on the clicked row.
+
+Mark for Add opens one confirmation listing every target with Ready, Refused
+(reason) or Adding status. Confirm runs the existing add command one file at a
+time on the single worker so each result or server error belongs to that row,
+then reports the per-file summary in the status line, Log and Notification
+Center, and refreshes Pending when at least one file was added. Single-file
+Mark for Add keeps its existing path dialog and context-menu behavior.
+
+Focused tests (GUI binary, --test-threads=4)
+--------------------------------------------
+- delete_local_batch_lists_targets_and_refuses_tracked_folders_and_missing
+- delete_local_batch_confirms_once_and_reports_each_file
+- delete_local_all_tracked_names_the_refusal_without_a_confirmation
+- mark_add_batch_lists_targets_and_refuses_tracked_missing_and_folders
+- mark_add_batch_step_records_refusal_and_summary
+- mark_add_batch_summary_counts_successes_and_failures
+- delete_and_add_batches_name_the_bound_in_the_notice
+- full GUI suite: 554 passed, 0 failed, 1 ignored.
+
+Live frames
+-----------
+Frame 1708: workspace tree multi-selection of two untracked local files and
+one tracked file, Delete Local File opened. The title reads "Delete Local
+Files: 3 files"; both untracked files say "Will be deleted", hello.txt is
+refused with "Tracked files must be reverted, not removed locally.", and the
+confirmation button reads "Delete 2 file(s)".
+
+Frame 1707: the same workspace multi-selection with Mark for Add opened. The
+title reads "Mark for Add: 3 files"; both untracked files say "Ready to add",
+hello.txt is refused with "This file is already tracked; use Check Out
+instead.", and the confirmation button reads "Mark for Add 2 file(s)".
+
+Both frames used the disposable screenshot driver with a loopback server,
+a seed adding scratch-a.txt and scratch-b.txt to the workspace, and the
+acceptance hook selecting the three workspace-tree paths and invoking the
+action. The helper stopped the GUI and server it started.
+
+Checks
+------
+- cargo test -p forcecraft-gui -- --test-threads=4: 554 passed, 0 failed, 1 ignored.
+- cargo check -p forcecraft-gui: clean.
+- scripts/tests/test-gui-screenshot.sh: 44 passed, 0 failed.
+- scripts/check-original-prose.sh: ok.
+- git diff --check: clean.
+- No server, client or wire change; single-target behavior preserved.
+
+Evidence index: 1681-1690 landed with the failover lane, 1691-1700 remain
+reserved for another lane, and this lane continues through 1708.

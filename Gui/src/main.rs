@@ -6852,6 +6852,36 @@ struct PropertyEntry {
     note: Option<String>,
 }
 
+#[derive(Clone, Default)]
+struct DeleteLocalEntry {
+    path: String,
+    label: String,
+    refusal: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct DeleteLocalBatch {
+    entries: Vec<DeleteLocalEntry>,
+    notice: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct AddBatchEntry {
+    path: String,
+    label: String,
+    refusal: Option<String>,
+    result: Option<Result<String, String>>,
+}
+
+#[derive(Clone, Default)]
+struct AddBatchState {
+    entries: Vec<AddBatchEntry>,
+    notice: Option<String>,
+    submitting: bool,
+    current: Option<usize>,
+    error: Option<String>,
+}
+
 /// A working copy of the submit window. It is deliberately independent of the
 /// table indices so a refresh cannot silently change what will be submitted.
 #[derive(Clone)]
@@ -22323,6 +22353,8 @@ struct App {
     created_change: Option<u32>,
     deleting_change: Option<u32>,
     confirm_delete: Option<String>,
+    /// Multi-file local delete confirmation (bounded and per-file refused).
+    confirm_delete_batch: Option<DeleteLocalBatch>,
     /// Workspace awaiting delete confirmation, and the one being deleted.
     confirm_delete_workspace: Option<String>,
     deleting_workspace: Option<String>,
@@ -22338,6 +22370,8 @@ struct App {
     pending_delete_after_save: Option<String>,
     add_open: bool,
     add_path: String,
+    /// Multi-file Mark for Add confirmation and sequential result chain.
+    add_batch: Option<AddBatchState>,
     connection_open: bool,
     connection_error: Option<String>,
     recents: Vec<ConnectionProfile>,
@@ -24512,6 +24546,7 @@ impl App {
             created_change: None,
             deleting_change: None,
             confirm_delete: None,
+            confirm_delete_batch: None,
             confirm_delete_workspace: None,
             deleting_workspace: None,
             get_revision_open: false,
@@ -24523,6 +24558,7 @@ impl App {
             pending_delete_after_save: None,
             add_open: false,
             add_path: String::new(),
+            add_batch: None,
             connection_open: !configured,
             connection_error: None,
             recents: Vec::new(),
@@ -30261,7 +30297,8 @@ impl App {
                         && (matches!(
                             self.busy,
                             Some(Job::Move) | Some(Job::ReopenType) | Some(Job::FstatProps)
-                        ) || (self.busy == Some(Job::Edit)
+                        ) || (self.busy == Some(Job::Add) && self.add_batch.is_some())
+                            || (self.busy == Some(Job::Edit)
                             && self
                                 .rename_dialog
                                 .as_ref()
@@ -31052,6 +31089,11 @@ impl App {
             let mut submit_handled = false;
             let mut shelf_handled = false;
             let mut rename_handled = false;
+            let mut add_batch_handled = false;
+            if job == Job::Add && self.add_batch.is_some() {
+                self.finish_batch_add_step(error);
+                add_batch_handled = true;
+            }
             let cancel_note = cancel.as_ref().map(|report| cancel_summary(job, report));
             if error {
                 if job == Job::Login && cancelled {
@@ -32051,6 +32093,7 @@ impl App {
                 && !error
                 && !shelf_handled
                 && !rename_handled
+                && !add_batch_handled
             {
                 self.tree_dirty = true;
                 self.tree_cache = None;
@@ -32062,7 +32105,7 @@ impl App {
             // the successfully added files into the chosen changelist. The
             // batch is queued behind the Pending refresh so the move and the
             // view update do not race.
-            if job == Job::Add {
+            if job == Job::Add && !add_batch_handled {
                 if let Some((paths, target)) = self.drag_move_after_add.take() {
                     if error {
                         self.drag_refusal(
@@ -33558,9 +33601,33 @@ impl App {
                     .map(str::to_string)
                     .collect();
                 if wanted.len() > 1 {
+                    let workspace_tree = std::env::var("FORCECRAFT_GUI_MULTI_TREE")
+                        .map(|value| value.trim().eq_ignore_ascii_case("workspace"))
+                        .unwrap_or(false);
+                    let tree_tab = if workspace_tree {
+                        LeftTab::Workspace
+                    } else {
+                        LeftTab::Depot
+                    };
                     let mut found: Vec<TreeSelection> = Vec::new();
                     for path in &wanted {
-                        if self.show_in_tree(LeftTab::Depot, path) {
+                        let lookup = if tree_tab == LeftTab::Workspace
+                            && !path.starts_with('/')
+                        {
+                            let root = self.workspace_root().0;
+                            if root.trim().is_empty() {
+                                path.clone()
+                            } else {
+                                format!(
+                                    "{}/{}",
+                                    root.trim_end_matches('/'),
+                                    path.trim_start_matches("./")
+                                )
+                            }
+                        } else {
+                            path.clone()
+                        };
+                        if self.show_in_tree(tree_tab, &lookup) {
                             if let Some(selection) = self.selected_tree.clone() {
                                 if !found.iter().any(|existing| existing.id == selection.id) {
                                     found.push(selection);
@@ -33615,6 +33682,12 @@ impl App {
                             }
                             "properties" | "file-properties" => {
                                 self.open_properties_dialog()
+                            }
+                            "deletelocal" | "delete-local" => {
+                                self.handle_action(Action::DeleteLocalFile)
+                            }
+                            "markadd" | "mark-add" => {
+                                self.handle_action(Action::Add)
                             }
                             _ => {}
                         }
@@ -44157,7 +44230,9 @@ impl App {
             || self.resolve.confirm.is_some()
             || self.confirm_delete_change.is_some()
             || self.confirm_delete.is_some()
+            || self.confirm_delete_batch.is_some()
             || self.add_open
+            || self.add_batch.is_some()
             || self.reconcile_open
             || self.workspace_editor.is_some()
             || self.spec_editor.is_some()
@@ -44842,26 +44917,7 @@ impl App {
                 }
             }
             Action::DeleteLocalFile | Action::CtxDeleteLocal => {
-                if let Some(reason) = self.single_target_reason("Delete Local File") {
-                    self.status = reason;
-                    return;
-                }
-                let path = self
-                    .selected_tree
-                    .as_ref()
-                    .filter(|selection| selection.is_file)
-                    .map(|selection| selection.workspace_path.clone())
-                    .filter(|path| !path.is_empty());
-                match path {
-                    Some(path) if !self.selected_local_file_tracked() => {
-                        self.confirm_delete = Some(path)
-                    }
-                    Some(_) => {
-                        self.status =
-                            "Tracked files must be reverted, not removed locally.".to_string()
-                    }
-                    None => self.status = "Select a local file to delete".to_string(),
-                }
+                self.request_delete_local_from_selection();
             }
             Action::EditCurrentUser => {
                 self.open_spec_editor(SpecType::User, Some(self.user.clone()), false);
@@ -44960,7 +45016,9 @@ impl App {
                 }
             }
             Action::Add | Action::CtxMarkAdd => {
-                if self.selection_tracked() {
+                if self.selected_targets(self.active_tab).len() > 1 {
+                    self.request_mark_add_batch_from_selection();
+                } else if self.selection_tracked() {
                     self.status =
                         "This file is already tracked; use Check Out instead.".to_string();
                 } else {
@@ -46372,10 +46430,197 @@ impl App {
         }
     }
 
+    fn target_tree_selection(&self, target: &SelectedTarget) -> Option<TreeSelection> {
+        self.effective_tree_selections()
+            .into_iter()
+            .find(|selection| selection.id == target.id)
+    }
+
+    fn target_local_path(&self, target: &SelectedTarget) -> String {
+        if !target.workspace_path.trim().is_empty() {
+            target.workspace_path.clone()
+        } else if target.path.starts_with('/') {
+            target.path.clone()
+        } else if target.path.starts_with("//") {
+            self.local_path_for_depot(&target.path).unwrap_or_default()
+        } else {
+            target.path.clone()
+        }
+    }
+
+    fn target_tracked(&self, target: &SelectedTarget) -> bool {
+        if let Some(selection) = self.target_tree_selection(target) {
+            if !selection.is_file {
+                return false;
+            }
+            return if selection.pending_action.is_empty() {
+                selection.tracked
+            } else {
+                !matches!(
+                    selection.pending_action.as_str(),
+                    "add" | "branch" | "move/add"
+                )
+            };
+        }
+        let tab = self.active_tab;
+        if matches!(tab, MainTab::Files | MainTab::Pending)
+            && self.selected_row[tab.index()].is_some()
+        {
+            return true;
+        }
+        if target.path.starts_with("//") {
+            let depot = if target.depot_path.trim().is_empty() {
+                target.path.as_str()
+            } else {
+                target.depot_path.as_str()
+            };
+            return self.files.iter().any(|file| file.depot == depot)
+                || self.pending.iter().any(|file| file.depot == depot);
+        }
+        false
+    }
+
+    fn delete_local_entries(
+        &self,
+        targets: Vec<SelectedTarget>,
+    ) -> (Vec<DeleteLocalEntry>, Option<String>) {
+        let total = targets.len();
+        let notice = (total > MULTI_FILE_LIMIT).then(|| {
+            format!(
+                "Delete Local File is limited to {MULTI_FILE_LIMIT} files; the first {MULTI_FILE_LIMIT} of {total} are listed. {} beyond the bound were not included.",
+                total - MULTI_FILE_LIMIT
+            )
+        });
+        let entries = targets
+            .into_iter()
+            .take(MULTI_FILE_LIMIT)
+            .map(|target| {
+                let mut entry = DeleteLocalEntry {
+                    label: if target.workspace_path.trim().is_empty() {
+                        target.path.clone()
+                    } else {
+                        target.workspace_path.clone()
+                    },
+                    ..DeleteLocalEntry::default()
+                };
+                if !target.is_file {
+                    entry.path = target.workspace_path.clone();
+                    entry.refusal =
+                        Some("Folders are not removed by Delete Local File.".to_string());
+                    entry.label = target.path;
+                    return entry;
+                }
+                let local = self.target_local_path(&target);
+                entry.path = local.clone();
+                if local.trim().is_empty() || local == "change" {
+                    entry.refusal =
+                        Some("The workspace path for this file could not be resolved.".to_string());
+                    return entry;
+                }
+                if self.target_tracked(&target) {
+                    entry.refusal = Some(
+                        "Tracked files must be reverted, not removed locally.".to_string(),
+                    );
+                    return entry;
+                }
+                if !std::path::Path::new(&local).is_file() {
+                    entry.refusal =
+                        Some("The local file does not exist or is not a regular file.".to_string());
+                }
+                entry
+            })
+            .collect();
+        (entries, notice)
+    }
+
+    fn request_delete_local_from_selection(&mut self) {
+        let targets = self.selected_targets(self.active_tab);
+        if targets.len() > 1 {
+            let (entries, notice) = self.delete_local_entries(targets);
+            if entries.is_empty() {
+                self.status = "Select a local file to delete.".to_string();
+                return;
+            }
+            if entries.iter().all(|entry| entry.refusal.is_some()) {
+                if entries.iter().all(|entry| {
+                    entry.refusal.as_deref()
+                        == Some("Tracked files must be reverted, not removed locally.")
+                }) {
+                    self.status = format!(
+                        "All {} selected files are tracked; tracked files must be reverted, not removed locally.",
+                        entries.len()
+                    );
+                } else {
+                    let reasons: Vec<String> = entries
+                        .iter()
+                        .map(|entry| {
+                            format!(
+                                "{} ({})",
+                                entry.label,
+                                entry.refusal.clone().unwrap_or_default()
+                            )
+                        })
+                        .collect();
+                    self.status = format!(
+                        "No selected file can be deleted locally: {}.",
+                        reasons.join("; ")
+                    );
+                }
+                return;
+            }
+            self.confirm_delete_batch = Some(DeleteLocalBatch { entries, notice });
+            return;
+        }
+        if let Some(reason) = self.single_target_reason("Delete Local File") {
+            self.status = reason;
+            return;
+        }
+        let path = self
+            .selected_tree
+            .as_ref()
+            .filter(|selection| selection.is_file)
+            .map(|selection| selection.workspace_path.clone())
+            .filter(|path| !path.is_empty());
+        match path {
+            Some(path) if !self.selected_local_file_tracked() => {
+                self.confirm_delete = Some(path)
+            }
+            Some(_) => {
+                self.status =
+                    "Tracked files must be reverted, not removed locally.".to_string()
+            }
+            None => self.status = "Select a local file to delete".to_string(),
+        }
+    }
+
     /// Why Delete Local File is unavailable for the current selection. The
     /// action removes an untracked workspace file, so a tracked selection is
     /// refused and an empty selection explains what is missing.
     fn delete_local_reason(&self) -> Option<String> {
+        let targets = self.selected_targets(self.active_tab);
+        if targets.len() > 1 {
+            let (entries, _) = self.delete_local_entries(targets);
+            if entries.is_empty() {
+                return Some("Select a local file to delete.".to_string());
+            }
+            if entries.iter().all(|entry| entry.refusal.is_some()) {
+                if entries.iter().all(|entry| {
+                    entry.refusal.as_deref()
+                        == Some("Tracked files must be reverted, not removed locally.")
+                }) {
+                    return Some(
+                        "Tracked files must be reverted, not removed locally.".to_string(),
+                    );
+                }
+                return Some(
+                    entries[0]
+                        .refusal
+                        .clone()
+                        .unwrap_or_else(|| "No selected file can be deleted locally.".to_string()),
+                );
+            }
+            return None;
+        }
         if let Some(reason) = self.single_target_reason("Delete Local File") {
             return Some(reason);
         }
@@ -46419,9 +46664,254 @@ impl App {
         None
     }
 
+    fn add_batch_entries(
+        &self,
+        targets: Vec<SelectedTarget>,
+    ) -> (Vec<AddBatchEntry>, Option<String>) {
+        let total = targets.len();
+        let notice = (total > MULTI_FILE_LIMIT).then(|| {
+            format!(
+                "Mark for Add is limited to {MULTI_FILE_LIMIT} files; the first {MULTI_FILE_LIMIT} of {total} are listed. {} beyond the bound were not included.",
+                total - MULTI_FILE_LIMIT
+            )
+        });
+        let entries = targets
+            .into_iter()
+            .take(MULTI_FILE_LIMIT)
+            .map(|target| {
+                let local = self.target_local_path(&target);
+                let label = if local.trim().is_empty() {
+                    if target.workspace_path.trim().is_empty() {
+                        target.path.clone()
+                    } else {
+                        target.workspace_path.clone()
+                    }
+                } else {
+                    local.clone()
+                };
+                let mut entry = AddBatchEntry {
+                    path: local.clone(),
+                    label,
+                    ..AddBatchEntry::default()
+                };
+                if !target.is_file {
+                    entry.refusal =
+                        Some("Folders are not added from a multi-selection; select files.".to_string());
+                    return entry;
+                }
+                let path = target.path.trim();
+                if path.is_empty() || path == "change" || local == "change" {
+                    entry.refusal = Some("Select a file, not a changelist row.".to_string());
+                    return entry;
+                }
+                if self.target_tracked(&target) {
+                    entry.refusal =
+                        Some("This file is already tracked; use Check Out instead.".to_string());
+                    return entry;
+                }
+                if local.trim().is_empty() {
+                    entry.refusal =
+                        Some("The workspace path for this file could not be resolved.".to_string());
+                    return entry;
+                }
+                if !std::path::Path::new(&local).is_file() {
+                    entry.refusal = Some("The workspace file does not exist.".to_string());
+                }
+                entry
+            })
+            .collect();
+        (entries, notice)
+    }
+
+    fn request_mark_add_batch_from_selection(&mut self) {
+        let targets = self.selected_targets(self.active_tab);
+        if targets.len() <= 1 {
+            self.status = "Select an untracked file to mark for add.".to_string();
+            return;
+        }
+        let (entries, notice) = self.add_batch_entries(targets);
+        if entries.is_empty() {
+            self.status = "Select an untracked file to mark for add.".to_string();
+            return;
+        }
+        if entries.iter().all(|entry| entry.refusal.is_some()) {
+            if entries.iter().all(|entry| {
+                entry.refusal.as_deref()
+                    == Some("This file is already tracked; use Check Out instead.")
+            }) {
+                self.status = format!(
+                    "All {} selected files are already tracked; use Check Out instead.",
+                    entries.len()
+                );
+            } else {
+                let reasons: Vec<String> = entries
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "{} ({})",
+                            entry.label,
+                            entry.refusal.clone().unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                self.status = format!(
+                    "No selected file can be marked for add: {}.",
+                    reasons.join("; ")
+                );
+            }
+            return;
+        }
+        self.add_batch = Some(AddBatchState {
+            entries,
+            notice,
+            ..AddBatchState::default()
+        });
+    }
+
+    fn apply_add_batch(&mut self, mut state: AddBatchState) {
+        if self.busy.is_some() {
+            state.error = Some("Another operation is running; wait for it to finish.".to_string());
+            self.add_batch = Some(state);
+            return;
+        }
+        let any_valid = state
+            .entries
+            .iter()
+            .any(|entry| entry.refusal.is_none() && entry.result.is_none());
+        if !any_valid {
+            state.error = Some("No selected file can be marked for add.".to_string());
+            self.add_batch = Some(state);
+            return;
+        }
+        state.submitting = true;
+        state.error = None;
+        self.start_next_batch_add(state);
+    }
+
+    fn start_next_batch_add(&mut self, mut state: AddBatchState) {
+        let next = state
+            .entries
+            .iter()
+            .position(|entry| entry.refusal.is_none() && entry.result.is_none());
+        let Some(index) = next else {
+            self.finish_add_batch(state);
+            return;
+        };
+        state.current = Some(index);
+        state.submitting = true;
+        state.error = None;
+        let entry = state.entries[index].clone();
+        self.file_op_errors.clear();
+        self.start(Job::Add, "user-add", vec![entry.path.clone()]);
+        if self.busy.is_none() {
+            let reason = self.take_file_op_errors(
+                "The add command could not be started; see the Log.",
+            );
+            if let Some(slot) = state.entries.get_mut(index) {
+                slot.result = Some(Err(reason));
+            }
+            self.start_next_batch_add(state);
+            return;
+        }
+        self.add_batch = Some(state);
+    }
+
+    fn finish_batch_add_step(&mut self, error: bool) {
+        let Some(mut state) = self.add_batch.take() else {
+            self.file_op_errors.clear();
+            return;
+        };
+        let index = state.current;
+        if error {
+            let reason = self.take_file_op_errors(
+                "The add failed; the server message is shown in the Log.",
+            );
+            if let Some(slot) = index.and_then(|index| state.entries.get_mut(index)) {
+                slot.result = Some(Err(reason));
+            }
+        } else if let Some(index) = index {
+            if let Some(slot) = state.entries.get_mut(index) {
+                slot.result = Some(Ok("Added".to_string()));
+            }
+            self.refresh_workspace_after_file_op = true;
+        }
+        self.start_next_batch_add(state);
+    }
+
+    fn finish_add_batch(&mut self, mut state: AddBatchState) {
+        state.submitting = false;
+        state.current = None;
+        let total = state.entries.len();
+        let mut added = 0usize;
+        let mut problems: Vec<String> = Vec::new();
+        for entry in &state.entries {
+            match &entry.result {
+                Some(Ok(message)) => {
+                    added += 1;
+                    self.push(format!("Mark for Add {}: {message}", entry.path), false);
+                }
+                Some(Err(reason)) => {
+                    self.push(
+                        format!("Mark for Add {}: {reason}", entry.path),
+                        true,
+                    );
+                    let short = truncate_chars(
+                        reason.lines().next().unwrap_or(reason).trim(),
+                        100,
+                    );
+                    problems.push(format!("{} ({short})", entry.label));
+                }
+                None => {
+                    let reason = entry
+                        .refusal
+                        .clone()
+                        .unwrap_or_else(|| "was not processed".to_string());
+                    self.push(
+                        format!("Mark for Add {}: {reason}", entry.path),
+                        true,
+                    );
+                    problems.push(format!(
+                        "{} ({})",
+                        entry.label,
+                        truncate_chars(&reason, 100)
+                    ));
+                }
+            }
+        }
+        let mut summary = format!("Marked {added} of {total} selected file(s) for add.");
+        if !problems.is_empty() {
+            summary.push_str(&format!(
+                " {} refused or failed: {}.",
+                problems.len(),
+                problems.join("; ")
+            ));
+        }
+        if let Some(notice) = &state.notice {
+            summary.push(' ');
+            summary.push_str(notice);
+        }
+        self.status = summary.clone();
+        let warning = !problems.is_empty() || state.notice.is_some();
+        self.note_batch_result("Mark for Add", &summary, warning);
+        if added > 0 {
+            self.tree_dirty = true;
+            self.tree_cache = None;
+            self.refresh_status_after_sync = true;
+            self.active_tab = MainTab::Pending;
+            self.refresh_active();
+        }
+        self.add_batch = None;
+    }
+
     /// Why Mark for Add is unavailable for the current selection. A file that
     /// exists in the depot is tracked and must be checked out, never added.
     fn mark_add_reason(&self) -> Option<String> {
+        let targets = self.selected_targets(self.active_tab);
+        if targets.len() > 1 {
+            // The batch confirmation lists each target and names refused rows;
+            // invoking it with no eligible file still reports the exact reason.
+            return None;
+        }
         if let Some(reason) = self.single_target_reason("Mark for Add") {
             return Some(reason);
         }
@@ -66834,12 +67324,19 @@ impl App {
                 self.open_resolve_dialog(Vec::new(), false, true);
             }
             Action::CtxMarkAdd => {
-                let path = if !menu.workspace_path.is_empty() {
-                    menu.workspace_path.clone()
+                let multi = menu.paths.len() > 1
+                    || (matches!(menu.kind, CtxKind::TreeFile)
+                        && self.effective_tree_selections().len() > 1);
+                if multi {
+                    self.request_mark_add_batch_from_selection();
                 } else {
-                    menu.target.clone()
-                };
-                self.start(Job::Add, "user-add", vec![path]);
+                    let path = if !menu.workspace_path.is_empty() {
+                        menu.workspace_path.clone()
+                    } else {
+                        menu.target.clone()
+                    };
+                    self.start(Job::Add, "user-add", vec![path]);
+                }
             }
             Action::CtxMarkDelete => {
                 let path = if !menu.depot_path.is_empty() {
@@ -66858,11 +67355,15 @@ impl App {
                 self.start(Job::Edit, "user-edit", vec![path]);
             }
             Action::CtxDeleteLocal => {
-                let path = &menu.workspace_path;
-                if path.is_empty() {
+                let multi = menu.paths.len() > 1
+                    || (matches!(menu.kind, CtxKind::TreeFile)
+                        && self.effective_tree_selections().len() > 1);
+                if multi {
+                    self.request_delete_local_from_selection();
+                } else if menu.workspace_path.is_empty() {
                     self.status = "No local file to delete".to_string();
                 } else {
-                    self.confirm_delete = Some(path.clone());
+                    self.confirm_delete = Some(menu.workspace_path.clone());
                 }
             }
             Action::CtxRevertSelected | Action::CtxRevertUnchangedSelected => {
@@ -72377,7 +72878,132 @@ impl App {
         self.find.open = open && self.find.open;
     }
 
+    fn add_batch_dialog(&mut self, ctx: &egui::Context, state: AddBatchState) {
+        let idle = self.busy.is_none() && !state.submitting;
+        let valid_count = state
+            .entries
+            .iter()
+            .filter(|entry| entry.refusal.is_none() && entry.result.is_none())
+            .count();
+        let title = format!("Mark for Add: {} files", state.entries.len());
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new(title)
+            .open(&mut open)
+            .fixed_size([640.0, 380.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                if let Some(notice) = &state.notice {
+                    ui.label(RichText::new(notice).color(theme_warning()));
+                }
+                ui.label(
+                    RichText::new(
+                        "Each listed file is checked separately; tracked or missing files are named with the reason.",
+                    )
+                    .color(theme_text_dim()),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("add-batch-rows")
+                    .max_height(220.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (index, entry) in state.entries.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                ui.label(
+                                    RichText::new(&entry.label)
+                                        .monospace()
+                                        .color(theme_text()),
+                                );
+                                if let Some(result) = &entry.result {
+                                    let (text, color) = match result {
+                                        Ok(message) => (message.clone(), theme_text_soft()),
+                                        Err(reason) => (reason.clone(), theme_error()),
+                                    };
+                                    ui.label(RichText::new(text).color(color));
+                                } else if let Some(reason) = &entry.refusal {
+                                    ui.label(
+                                        RichText::new(format!("Refused: {reason}"))
+                                            .color(theme_warning()),
+                                    );
+                                } else if state.submitting
+                                    && state.current == Some(index)
+                                {
+                                    ui.label(
+                                        RichText::new("Adding…").color(theme_text_dim()),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("Ready to add").color(theme_text_dim()),
+                                    );
+                                }
+                                ui.separator();
+                            });
+                        }
+                    });
+                if state.submitting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Adding files…").color(theme_text_dim()));
+                    });
+                }
+                if let Some(error) = &state.error {
+                    ui.label(RichText::new(error).color(theme_error()));
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                idle && valid_count > 0,
+                                egui::Button::new(format!(
+                                    "Mark for Add {valid_count} file(s)"
+                                )),
+                            )
+                            .on_disabled_hover_text(
+                                "Fix the listed refusals, wait for the running command, or select at least one eligible file.",
+                            )
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui
+                            .add_enabled(!state.submitting, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if apply {
+            self.apply_add_batch(state);
+            return;
+        }
+        if cancel {
+            self.add_batch = None;
+            return;
+        }
+        if !open {
+            if state.submitting {
+                self.add_batch = Some(state);
+            } else {
+                self.add_batch = None;
+            }
+            return;
+        }
+        self.add_batch = Some(state);
+    }
+
     fn add_files_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(state) = self.add_batch.take() {
+            self.add_batch_dialog(ctx, state);
+            return;
+        }
         if !self.add_open {
             return;
         }
@@ -75833,7 +76459,155 @@ impl App {
         }
     }
 
+    fn delete_local_batch_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        batch: DeleteLocalBatch,
+    ) {
+        let valid_count = batch
+            .entries
+            .iter()
+            .filter(|entry| entry.refusal.is_none())
+            .count();
+        let title = format!("Delete Local Files: {} files", batch.entries.len());
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancel = false;
+        egui::Window::new(title)
+            .open(&mut open)
+            .fixed_size([640.0, 360.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                if let Some(notice) = &batch.notice {
+                    ui.label(RichText::new(notice).color(theme_warning()));
+                }
+                ui.label("Delete these untracked local files? This cannot be undone.");
+                ui.label(
+                    RichText::new(
+                        "Tracked files, folders and missing files are refused and left untouched.",
+                    )
+                    .color(theme_text_dim()),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("delete-local-batch-rows")
+                    .max_height(210.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (index, entry) in batch.entries.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                ui.label(
+                                    RichText::new(&entry.label)
+                                        .monospace()
+                                        .color(theme_text()),
+                                );
+                                if let Some(reason) = &entry.refusal {
+                                    ui.label(
+                                        RichText::new(format!("Refused: {reason}"))
+                                            .color(theme_warning()),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("Will be deleted")
+                                            .color(theme_text_dim()),
+                                    );
+                                }
+                                ui.separator();
+                            });
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                valid_count > 0,
+                                egui::Button::new(format!(
+                                    "Delete {valid_count} file(s)"
+                                )),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if confirmed {
+            self.confirm_delete_local_batch(batch);
+        } else if cancel || !open {
+            self.confirm_delete_batch = None;
+        } else {
+            self.confirm_delete_batch = Some(batch);
+        }
+    }
+
+    fn confirm_delete_local_batch(&mut self, batch: DeleteLocalBatch) {
+        let total = batch.entries.len();
+        let mut deleted = 0usize;
+        let mut problems: Vec<String> = Vec::new();
+        for entry in &batch.entries {
+            if let Some(reason) = &entry.refusal {
+                self.push(
+                    format!("Delete Local File {}: refused: {reason}", entry.label),
+                    true,
+                );
+                problems.push(format!(
+                    "{} ({})",
+                    entry.label,
+                    truncate_chars(reason, 100)
+                ));
+                continue;
+            }
+            match std::fs::remove_file(&entry.path) {
+                Ok(()) => {
+                    deleted += 1;
+                    self.push(
+                        format!("Delete Local File {}: deleted", entry.path),
+                        false,
+                    );
+                }
+                Err(error) => {
+                    let reason = format!("could not delete: {error}");
+                    self.push(
+                        format!("Delete Local File {}: {reason}", entry.path),
+                        true,
+                    );
+                    problems.push(format!("{} ({reason})", entry.label));
+                }
+            }
+        }
+        let mut summary = format!(
+            "Deleted {deleted} of {total} listed local file(s)."
+        );
+        if !problems.is_empty() {
+            summary.push_str(&format!(
+                " {} refused or failed: {}.",
+                problems.len(),
+                problems.join("; ")
+            ));
+        }
+        if let Some(notice) = &batch.notice {
+            summary.push(' ');
+            summary.push_str(notice);
+        }
+        self.status = summary.clone();
+        let warning = !problems.is_empty() || batch.notice.is_some();
+        self.note_batch_result("Delete Local File", &summary, warning);
+        self.confirm_delete_batch = None;
+    }
+
     fn delete_confirm_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(batch) = self.confirm_delete_batch.take() {
+            self.delete_local_batch_dialog(ctx, batch);
+            return;
+        }
         let Some(path) = self.confirm_delete.clone() else {
             return;
         };
@@ -96800,6 +97574,310 @@ mod file_ops_tests {
         let notice = notice.expect("bound notice");
         assert!(notice.contains("limited to 20"), "{notice}");
         assert!(notice.contains("23"), "{notice}");
+    }
+
+    fn tree_selection(
+        id: &str,
+        workspace_path: &str,
+        is_file: bool,
+        tracked: bool,
+    ) -> TreeSelection {
+        TreeSelection {
+            id: id.to_string(),
+            name: basename(workspace_path).to_string(),
+            workspace_path: workspace_path.to_string(),
+            depot_path: String::new(),
+            is_file,
+            tracked,
+            pending_action: String::new(),
+        }
+    }
+
+    #[test]
+    fn delete_local_batch_lists_targets_and_refuses_tracked_folders_and_missing() {
+        let dir = TestDir::new("delete-local-batch");
+        let a = dir.join("a.txt");
+        let tracked = dir.join("tracked.txt");
+        let folder = dir.join("folder");
+        let missing = dir.join("missing.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&tracked, b"t").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, _settings) = test_app("delete-local-batch");
+        app.left_tab = LeftTab::Workspace;
+        app.active_tab = MainTab::Files;
+        let selections = vec![
+            tree_selection("ws:a", &a.display().to_string(), true, false),
+            tree_selection("ws:t", &tracked.display().to_string(), true, true),
+            tree_selection("ws:dir", &folder.display().to_string(), false, false),
+            tree_selection("ws:missing", &missing.display().to_string(), true, false),
+        ];
+        let targets: Vec<SelectedTarget> = selections
+            .iter()
+            .map(|selection| SelectedTarget::from_tree(selection, false))
+            .collect();
+        app.tree_selections = selections;
+        app.selected_tree = app.tree_selections.last().cloned();
+        let (entries, notice) = app.delete_local_entries(targets);
+        assert!(notice.is_none());
+        assert_eq!(entries.len(), 4);
+        assert!(entries[0].refusal.is_none());
+        assert!(entries[1]
+            .refusal
+            .as_deref()
+            .unwrap_or("")
+            .contains("Tracked files must be reverted"));
+        assert!(entries[2]
+            .refusal
+            .as_deref()
+            .unwrap_or("")
+            .contains("Folders are not removed"));
+        assert!(entries[3]
+            .refusal
+            .as_deref()
+            .unwrap_or("")
+            .contains("does not exist"));
+    }
+
+    #[test]
+    fn delete_local_batch_confirms_once_and_reports_each_file() {
+        let dir = TestDir::new("delete-local-batch-run");
+        let a = dir.join("a.txt");
+        let tracked = dir.join("tracked.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&tracked, b"t").unwrap();
+        let (mut app, _settings) = test_app("delete-local-batch-run");
+        app.left_tab = LeftTab::Workspace;
+        app.active_tab = MainTab::Files;
+        app.tree_selections = vec![
+            tree_selection("ws:a", &a.display().to_string(), true, false),
+            tree_selection("ws:t", &tracked.display().to_string(), true, true),
+        ];
+        app.selected_tree = app.tree_selections.last().cloned();
+        app.request_delete_local_from_selection();
+        let batch = app
+            .confirm_delete_batch
+            .clone()
+            .expect("one confirmation lists both files");
+        assert_eq!(batch.entries.len(), 2);
+        app.confirm_delete_local_batch(batch);
+        assert!(!a.exists());
+        assert!(tracked.exists());
+        assert!(
+            app.status.contains("Deleted 1 of 2 listed local file(s)"),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.status.contains("1 refused or failed"),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains("Tracked files must be reverted"));
+        assert!(app
+            .notifications
+            .iter()
+            .any(|notification| notification.title == "Delete Local File"));
+        assert!(app.confirm_delete_batch.is_none());
+    }
+
+    #[test]
+    fn delete_local_all_tracked_names_the_refusal_without_a_confirmation() {
+        let dir = TestDir::new("delete-local-all-tracked");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let (mut app, _settings) = test_app("delete-local-all-tracked");
+        app.left_tab = LeftTab::Workspace;
+        app.active_tab = MainTab::Files;
+        app.tree_selections = vec![
+            tree_selection("ws:a", &a.display().to_string(), true, true),
+            tree_selection("ws:b", &b.display().to_string(), true, true),
+        ];
+        app.selected_tree = app.tree_selections.last().cloned();
+        app.request_delete_local_from_selection();
+        assert!(app.confirm_delete_batch.is_none());
+        assert!(app.status.contains("All 2 selected files are tracked"), "{}", app.status);
+        assert!(a.exists() && b.exists());
+    }
+
+    #[test]
+    fn mark_add_batch_lists_targets_and_refuses_tracked_missing_and_folders() {
+        let dir = TestDir::new("mark-add-batch");
+        let a = dir.join("new.txt");
+        let tracked = dir.join("tracked.txt");
+        let folder = dir.join("folder");
+        let missing = dir.join("missing.txt");
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&tracked, b"t").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, _settings) = test_app("mark-add-batch");
+        app.left_tab = LeftTab::Workspace;
+        app.active_tab = MainTab::Files;
+        let selections = vec![
+            tree_selection("ws:new", &a.display().to_string(), true, false),
+            tree_selection("ws:t", &tracked.display().to_string(), true, true),
+            tree_selection("ws:dir", &folder.display().to_string(), false, false),
+            tree_selection("ws:missing", &missing.display().to_string(), true, false),
+        ];
+        let targets: Vec<SelectedTarget> = selections
+            .iter()
+            .map(|selection| SelectedTarget::from_tree(selection, false))
+            .collect();
+        app.tree_selections = selections;
+        app.selected_tree = app.tree_selections.last().cloned();
+        let (entries, notice) = app.add_batch_entries(targets);
+        assert!(notice.is_none());
+        assert_eq!(entries.len(), 4);
+        assert!(entries[0].refusal.is_none());
+        assert!(entries[1]
+            .refusal
+            .as_deref()
+            .unwrap_or("")
+            .contains("already tracked"));
+        assert!(entries[2]
+            .refusal
+            .as_deref()
+            .unwrap_or("")
+            .contains("Folders are not added"));
+        assert!(entries[3]
+            .refusal
+            .as_deref()
+            .unwrap_or("")
+            .contains("does not exist"));
+
+        app.tree_selections = vec![
+            tree_selection("ws:new", &a.display().to_string(), true, false),
+            tree_selection("ws:t", &tracked.display().to_string(), true, true),
+        ];
+        app.selected_tree = app.tree_selections.last().cloned();
+        app.request_mark_add_batch_from_selection();
+        let state = app.add_batch.as_ref().expect("confirmation opens");
+        assert_eq!(state.entries.len(), 2);
+        assert!(state.entries[0].refusal.is_none());
+        assert!(state.entries[1].refusal.is_some());
+
+        let tracked_two = dir.join("tracked2.txt");
+        std::fs::write(&tracked_two, b"t2").unwrap();
+        app.tree_selections = vec![
+            tree_selection("ws:t", &tracked.display().to_string(), true, true),
+            tree_selection("ws:t2", &tracked_two.display().to_string(), true, true),
+        ];
+        app.selected_tree = app.tree_selections.last().cloned();
+        app.add_batch = None;
+        app.request_mark_add_batch_from_selection();
+        assert!(app.add_batch.is_none());
+        assert!(app.status.contains("All 2 selected files are already tracked"));
+    }
+
+    #[test]
+    fn mark_add_batch_step_records_refusal_and_summary() {
+        let (mut app, _settings) = test_app("mark-add-batch-summary");
+        app.in_finish = true;
+        app.busy = Some(Job::Add);
+        app.file_op_errors.push("server refused the add".to_string());
+        app.add_batch = Some(AddBatchState {
+            current: Some(0),
+            submitting: true,
+            entries: vec![
+                AddBatchEntry {
+                    path: "/ws/a.txt".to_string(),
+                    label: "a.txt".to_string(),
+                    ..AddBatchEntry::default()
+                },
+                AddBatchEntry {
+                    path: "/ws/b.txt".to_string(),
+                    label: "b.txt".to_string(),
+                    refusal: Some(
+                        "This file is already tracked; use Check Out instead.".to_string(),
+                    ),
+                    ..AddBatchEntry::default()
+                },
+            ],
+            ..AddBatchState::default()
+        });
+        app.finish_batch_add_step(true);
+        assert!(app.add_batch.is_none());
+        assert!(app.status.contains("Marked 0 of 2 selected file(s)"), "{}", app.status);
+        assert!(app.status.contains("server refused the add"), "{}", app.status);
+        assert!(app.status.contains("already tracked"), "{}", app.status);
+        assert!(app
+            .notifications
+            .iter()
+            .any(|notification| notification.title == "Mark for Add"));
+    }
+
+    #[test]
+    fn mark_add_batch_summary_counts_successes_and_failures() {
+        let (mut app, _settings) = test_app("mark-add-batch-finish");
+        app.in_finish = true;
+        app.busy = Some(Job::Add);
+        app.finish_add_batch(AddBatchState {
+            entries: vec![
+                AddBatchEntry {
+                    path: "/ws/a.txt".to_string(),
+                    label: "a.txt".to_string(),
+                    result: Some(Ok("Added".to_string())),
+                    ..AddBatchEntry::default()
+                },
+                AddBatchEntry {
+                    path: "/ws/b.txt".to_string(),
+                    label: "b.txt".to_string(),
+                    result: Some(Err("server refused".to_string())),
+                    ..AddBatchEntry::default()
+                },
+                AddBatchEntry {
+                    path: "/ws/c.txt".to_string(),
+                    label: "c.txt".to_string(),
+                    refusal: Some(
+                        "This file is already tracked; use Check Out instead.".to_string(),
+                    ),
+                    ..AddBatchEntry::default()
+                },
+            ],
+            ..AddBatchState::default()
+        });
+        assert!(app.status.contains("Marked 1 of 3 selected file(s)"), "{}", app.status);
+        assert!(app.status.contains("2 refused or failed"), "{}", app.status);
+        assert!(app.status.contains("server refused"), "{}", app.status);
+        assert!(app.status.contains("already tracked"));
+    }
+
+    #[test]
+    fn delete_and_add_batches_name_the_bound_in_the_notice() {
+        let dir = TestDir::new("local-delete-add-bound");
+        let (mut app, _settings) = test_app("local-delete-add-bound");
+        app.left_tab = LeftTab::Workspace;
+        app.active_tab = MainTab::Files;
+        let selections: Vec<TreeSelection> = (0..MULTI_FILE_LIMIT + 5)
+            .map(|index| {
+                let path = dir.join(&format!("f{index}.txt"));
+                std::fs::write(&path, b"x").unwrap();
+                tree_selection(
+                    &format!("ws:f{index}"),
+                    &path.display().to_string(),
+                    true,
+                    false,
+                )
+            })
+            .collect();
+        let targets: Vec<SelectedTarget> = selections
+            .iter()
+            .map(|selection| SelectedTarget::from_tree(selection, false))
+            .collect();
+        let (delete_entries, delete_notice) =
+            app.delete_local_entries(targets.clone());
+        assert_eq!(delete_entries.len(), MULTI_FILE_LIMIT);
+        let delete_notice = delete_notice.expect("delete bound notice");
+        assert!(delete_notice.contains("limited to 20"), "{delete_notice}");
+        assert!(delete_notice.contains("5 beyond the bound"), "{delete_notice}");
+
+        let (add_entries, add_notice) = app.add_batch_entries(targets);
+        assert_eq!(add_entries.len(), MULTI_FILE_LIMIT);
+        let add_notice = add_notice.expect("add bound notice");
+        assert!(add_notice.contains("limited to 20"), "{add_notice}");
+        assert!(add_notice.contains("5 beyond the bound"), "{add_notice}");
     }
 }
 

@@ -5,9 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): 1705 numbered records, contiguous 1-1705, and every
-record stays named below. The ranges 1357-1560 are listed by their owning
-batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
+Index status (2026-12-29): 1708 numbered records, contiguous 1-1708, and every
+record stays named below. The ranges 1357-1560 are listed by their owningbatches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
 chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -18,7 +17,8 @@ resident-state measurement, 1648-1653 the measurement confidence pass,
 1654-1660 the batch 19 fixes, 1661-1670 replication topology and status
 (#687), 1671-1680 character-set conversion (#676), 1681-1690 replication
 failover (#688), 1701-1703 the multi-target Rename/Move and Change Filetype
-batch (#673 M3), and 1704-1705 aggregate File Properties (#673 M4).
+batch (#673 M3), 1704-1705 aggregate File Properties (#673 M4), and
+1706-1708 batched Delete Local File and Mark for Add (#673 M5).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4800,3 +4800,18 @@ the design, tests, checks and the live frame.
 |---|---|---|
 | [`1704-673-m4-properties.txt`](1704-673-m4-properties.txt) | #673 | Aggregate window design, per-file fstat matching and explicit missing-record errors, focused tests, frame and checks. |
 | [`1705-673-m4-properties-batch.png`](1705-673-m4-properties-batch.png) | #673 | "File Properties: 2 files" with hello.txt and main.rs listed; hello.txt selected with live read-only fstat rows and Refresh/Copy Selected/Close. |
+
+## Batched Delete Local File and Mark for Add (issue #673 M5, 2026-12-29)
+
+Delete Local File and Mark for Add now accept a multi-file selection (bounded
+at 20 with a visible notice), show one confirmation listing every target with
+explicit per-row refusals for tracked, folder or missing entries, and report
+per-file results in the status line, Log and Notification Center. Single-file
+behaviour is unchanged. Records 1706-1708 hold the design, tests, checks and
+two live frames.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1706-673-m5-delete-add.txt`](1706-673-m5-delete-add.txt) | #673 | Batch confirmation and summary design, per-row refusals and bounds, focused tests, frames and checks. |
+| [`1707-673-m5-mark-add-batch.png`](1707-673-m5-mark-add-batch.png) | #673 | "Mark for Add: 3 files" with two ready files, hello.txt refused as already tracked, confirmation "Mark for Add 2 file(s)". |
+| [`1708-673-m5-delete-local-batch.png`](1708-673-m5-delete-local-batch.png) | #673 | "Delete Local Files: 3 files" with two files to delete, hello.txt refused as tracked, confirmation "Delete 2 file(s)". |
