@@ -24572,6 +24572,7 @@ impl App {
                 &settings,
                 std::path::Path::new(&self.cwd),
             ),
+            charset: forcecraft_client::charset::Charset::Utf8,
         })
     }
 

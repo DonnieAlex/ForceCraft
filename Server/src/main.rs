@@ -5,6 +5,7 @@
 
 use forcecraft::auditchain;
 use forcecraft::auditship;
+use forcecraft::charset::{Charset, CharsetError, Encoder};
 use forcecraft::merge::{merge, MergeStats};
 use forcecraft::protocol::{decode, encode, Message};
 use rusqlite::Connection;
@@ -3518,6 +3519,7 @@ struct Submit {
     files: Vec<(String, String)>, // (depot path, local path)
     current: Option<String>,       // depot path currently receiving content
     spools: HashMap<String, Spool>, // depot path -> temp upload spool
+    file_types: HashMap<String, bool>, // depot path -> binary storage base
     final_fseq: Option<u32>,
     submitted: usize, // number of files the client has finished sending
     committed: bool,  // whether dm-CommitSubmit has already been applied
@@ -3531,6 +3533,7 @@ struct ShelveState {
     files: Vec<(String, String)>, // (depot path, local path)
     current: Option<String>,
     spools: HashMap<String, Spool>,
+    file_types: HashMap<String, bool>,
     submitted: usize,
     /// File operands were given: replace only those entries on the shelf.
     subset: bool,
@@ -4199,6 +4202,29 @@ fn spool_entry<'a>(
             Ok(entry.insert(Spool::create(root)?))
         }
     }
+}
+
+/// Convert one uploaded text chunk from the connection encoding to stored
+/// UTF-8 and append it. Binary files and the UTF-8 default path append the
+/// bytes unchanged.
+fn append_upload_data(
+    spools: &mut HashMap<String, Spool>,
+    root: &str,
+    depot: &str,
+    data: &[u8],
+    charset: Charset,
+    binary: bool,
+) -> std::io::Result<()> {
+    let converted;
+    let body = if binary || charset.is_utf8() {
+        data
+    } else {
+        converted = charset
+            .decode_to_utf8(data)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+        &converted[..]
+    };
+    spool_entry(spools, root, depot).and_then(|spool| spool.append(body))
 }
 
 /// Open the server-owned upload spool for one file. Returns the resume offset
@@ -13131,6 +13157,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     // ForceCraft-only download-resume capability. It stays false for reference
     // clients, which therefore receive no extra OpenFile fields or replies.
     let mut download_resume = false;
+    // Negotiated text-body encoding for this connection. The default is the
+    // byte-identical UTF-8 path. A frame that carries a marker updates it; an
+    // unknown marker is refused before any handler runs.
+    let mut wire_charset = Charset::Utf8;
 
     let mut certificate_user: Option<String> = None;
     let mut certificate_checked = false;
@@ -13231,6 +13261,36 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue 'session;
                 }
             }
+        }
+
+        // The wire marker names the text-body encoding for this connection.
+        // Absent markers keep the current value; a malformed or unsupported
+        // marker is refused before any handler runs.
+        if let Some(marker) = msg.get_str("charset") {
+            match Charset::from_marker(Some(marker)) {
+                Ok(charset) => wire_charset = charset,
+                Err(reason) => {
+                    send_message_line(
+                        &mut stream,
+                        "822220069",
+                        "%message%",
+                        &[("message", &reason)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
+            }
+        } else if msg.get(b"charset").is_some() {
+            let reason =
+                "Unsupported wire character-set marker: the marker is not valid UTF-8 text.";
+            send_message_line(
+                &mut stream,
+                "822220069",
+                "%message%",
+                &[("message", reason)],
+            )?;
+            send_release(&mut stream)?;
+            continue 'session;
         }
 
         // Command text is UTF-8. A byte sequence that is not valid UTF-8
@@ -15731,6 +15791,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     &msg,
                     &user,
                     metadata_store_reads(),
+                    wire_charset,
                 )?;
             }
 
@@ -15747,6 +15808,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     &user,
                     &msg,
                     download_resume,
+                    wire_charset,
                 )?;
             }
 
@@ -15777,6 +15839,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     &pattern,
                     &user,
                     metadata_store_reads(),
+                    wire_charset,
                 )?;
             }
 
@@ -16068,6 +16131,23 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if preview {
                             continue;
                         }
+                        if !wire_binary_type(&rec.head_type) && !wire_charset.is_utf8() {
+                            if let Err(error) = check_text_body_encodable(
+                                wire_charset,
+                                root,
+                                &rv.content,
+                                &rv.content_id,
+                            ) {
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    "%message%",
+                                    &[("message", &error)],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue 'session;
+                            }
+                        }
                         let (size, digest) = stored_size_digest(
                             &rv.content,
                             rv.content_size,
@@ -16096,6 +16176,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             size,
                             &digest,
                             download_resume,
+                            wire_charset,
                         )?;
                         let token = new_token();
                         let mut have_rec = Vec::new();
@@ -16388,6 +16469,23 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if preview {
                             continue;
                         }
+                        if !wire_binary_type(&rec.head_type) && !wire_charset.is_utf8() {
+                            if let Err(error) = check_text_body_encodable(
+                                wire_charset,
+                                root,
+                                &revision.content,
+                                &revision.content_id,
+                            ) {
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    "%message%",
+                                    &[("message", &error)],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue 'session;
+                            }
+                        }
                         let (size, digest) = stored_size_digest(
                             &revision.content,
                             revision.content_size,
@@ -16416,6 +16514,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             size,
                             &digest,
                             download_resume,
+                            wire_charset,
                         )?;
                         let token = new_token();
                         let mut have_rec = Vec::new();
@@ -17288,6 +17387,24 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             &[("depotFile", &depot), ("haveRev", &format!("#{}", rev)), ("action", &action)],
                         )?;
                         if status != "same" {
+                            let binary = wire_binary_type(&rec.head_type);
+                            if !binary && !wire_charset.is_utf8() {
+                                if let Err(error) = check_text_body_encodable(
+                                    wire_charset,
+                                    root,
+                                    &rec.content,
+                                    &rec.content_id,
+                                ) {
+                                    send_message_line(
+                                        &mut stream,
+                                        "822220069",
+                                        "%message%",
+                                        &[("message", &error)],
+                                    )?;
+                                    send_release(&mut stream)?;
+                                    continue 'session;
+                                }
+                            }
                             let (size, digest) = stored_size_digest(
                                 &rec.content,
                                 rec.content_size,
@@ -17305,13 +17422,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .put("digest", digest.as_str())
                                 .put("handle", "revert")
                                 .put("func", "client-OpenFile");
+                            prepare_open_for_wire(&mut of, wire_charset, &rec.head_type);
                             send(&mut stream, &of)?;
-                            send_content_file_chunks(
+                            send_content_file_chunks_wire(
                                 &mut stream,
                                 "revert",
                                 root,
                                 &rec.content,
                                 &rec.content_id,
+                                wire_charset,
+                                binary,
                             )?;
                             let mut cf = Message::new();
                             cf.put("data", "")
@@ -17738,7 +17858,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                             file_type,
                                         )) = remote_source
                                         {
-                                            send_resolve_download(
+                                            if !send_resolve_download(
                                                 &mut stream,
                                                 root,
                                                 &local,
@@ -17747,7 +17867,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                                 size,
                                                 &digest,
                                                 &file_type,
-                                            )?;
+                                                wire_charset,
+                                            )? {
+                                                continue 'session;
+                                            }
                                             if require_ack {
                                                 // Mark the record only after the
                                                 // client confirms it wrote and
@@ -18245,6 +18368,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue;
                 }
                 let mut files = Vec::new();
+                let mut file_types = HashMap::new();
                 for of in &opened {
                     send_message_line(
                         &mut stream,
@@ -18253,6 +18377,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         &[("action", &of.action), ("depotFile", &of.depot_file), ("depotRev", "#1")],
                     )?;
                     let token = new_token();
+                    let binary = wire_binary_type(&of.file_type);
+                    file_types.insert(of.depot_file.clone(), binary);
                     let depotrec = make_depot_rec(&of.depot_file);
                     let workrec = make_work_rec(&client, &user, &of.local_file, &of.depot_file);
                     let mut sf = Message::new();
@@ -18267,8 +18393,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .put("write", "lbr-WriteFile")
                         .put("confirm", "dm-SubmitFile")
                         .put("decline", "lbr-ForsakeFile")
-                        .put("resumeSupported", "1")
                         .put("func", "client-SendFile");
+                    if wire_charset.is_utf8() || binary {
+                        sf.put("resumeSupported", "1");
+                    }
                     send(&mut stream, &sf)?;
                     files.push((of.depot_file.clone(), of.local_file.clone()));
                 }
@@ -18281,6 +18409,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     files,
                     current: None,
                     spools: HashMap::new(),
+                    file_types,
                     submitted: 0,
                     subset,
                 });
@@ -18503,6 +18632,24 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     ("action", &f.action),
                                 ],
                             )?;
+                            let binary = wire_binary_type(&head_type);
+                            if !binary && !wire_charset.is_utf8() {
+                                if let Err(error) = check_text_body_encodable(
+                                    wire_charset,
+                                    root,
+                                    &f.content,
+                                    &f.content_id,
+                                ) {
+                                    send_message_line(
+                                        &mut stream,
+                                        "822220069",
+                                        "%message%",
+                                        &[("message", &error)],
+                                    )?;
+                                    send_release(&mut stream)?;
+                                    continue 'session;
+                                }
+                            }
                             let (size, digest) = stored_size_digest(
                                 &f.content,
                                 f.content_size,
@@ -18519,13 +18666,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .put("digest", digest.as_str())
                                 .put("handle", "unshelve")
                                 .put("func", "client-OpenFile");
+                            prepare_open_for_wire(&mut of, wire_charset, &head_type);
                             send(&mut stream, &of)?;
-                            send_content_file_chunks(
+                            send_content_file_chunks_wire(
                                 &mut stream,
                                 "unshelve",
                                 root,
                                 &f.content,
                                 &f.content_id,
+                                wire_charset,
+                                binary,
                             )?;
                             let mut cf = Message::new();
                             cf.put("data", "")
@@ -18921,6 +19071,24 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         &[("depotFile", &depot), ("depotRev", &rev), ("localPath", &path), ("type", "")],
                     )?;
                 }
+                let binary = wire_binary_type(&rec.head_type);
+                if !binary && !wire_charset.is_utf8() {
+                    if let Err(error) = check_text_body_encodable(
+                        wire_charset,
+                        root,
+                        &rec.content,
+                        &rec.content_id,
+                    ) {
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "%message%",
+                            &[("message", &error)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                }
                 let mut of = Message::new();
                 of.put("path", path.as_str())
                     .put("type", "000")
@@ -18928,7 +19096,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .put("handle", "diff")
                     .put("func", "client-OpenDiff");
                 send(&mut stream, &of)?;
-                let large_binary = rec.head_type.starts_with("binary")
+                let large_binary = binary
                     && content_streams_from_blob(&rec.content, &rec.content_id)
                     && rec.content_size > INLINE_CONTENT_LIMIT;
                 if !large_binary {
@@ -18943,15 +19111,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 ("size", &rec.content_size.to_string()),
                             ],
                         )?;
-                    } else if rec.content.is_empty() && !rec.content_id.is_empty() {
-                        send_diff_chunks_from_blob(
+                    } else {
+                        send_diff_chunks_wire(
                             &mut stream,
                             "diff",
                             root,
+                            &rec.content,
                             &rec.content_id,
+                            wire_charset,
+                            binary,
                         )?;
-                    } else {
-                        send_diff_chunks(&mut stream, "diff", &rec.content)?;
                     }
                 }
                 let mut cf = Message::new();
@@ -19025,7 +19194,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         ("type2", "text"),
                     ],
                 )?;
-                send_output_text(&mut stream, &simple_diff(&c1, &c2))?;
+                let diff = simple_diff(&c1, &c2);
+                if wire_charset.is_utf8() {
+                    send_output_text(&mut stream, &diff)?;
+                } else {
+                    match wire_charset.encode_utf8(diff.as_bytes()) {
+                        Ok(encoded) => send_output_text_bytes(&mut stream, &encoded)?,
+                        Err(error) => {
+                            let error = error.to_string();
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "%message%",
+                                &[("message", &error)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                    }
+                }
                 send_output_text(&mut stream, "")?;
                 send_release(&mut stream)?;
             }
@@ -19402,6 +19589,24 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 ],
                             )?;
                         } else {
+                            let binary = wire_binary_type(&source.head_type);
+                            if !binary && !wire_charset.is_utf8() {
+                                if let Err(error) = check_text_body_encodable(
+                                    wire_charset,
+                                    root,
+                                    &source.content,
+                                    &source.content_id,
+                                ) {
+                                    send_message_line(
+                                        &mut stream,
+                                        "822220069",
+                                        "%message%",
+                                        &[("message", &error)],
+                                    )?;
+                                    send_release(&mut stream)?;
+                                    continue 'session;
+                                }
+                            }
                             let (size, digest) = stored_size_digest(
                                 &source.content,
                                 source.content_size,
@@ -19419,13 +19624,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .put("digest", digest.as_str())
                                 .put("handle", "integ")
                                 .put("func", "client-OpenFile");
+                            prepare_open_for_wire(&mut of, wire_charset, &source.head_type);
                             send(&mut stream, &of)?;
-                            send_content_file_chunks(
+                            send_content_file_chunks_wire(
                                 &mut stream,
                                 "integ",
                                 root,
                                 &source.content,
                                 &source.content_id,
+                                wire_charset,
+                                binary,
                             )?;
                             let mut cf = Message::new();
                             cf.put("data", "")
@@ -25484,6 +25692,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue 'session;
                 }
                 let mut files = Vec::new();
+                let mut file_types = HashMap::new();
                 let next_revs: HashMap<String, u32> = {
                     let st = state.write_ok();
                     opened
@@ -25503,6 +25712,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         &[("action", &of.action), ("depotFile", &of.depot_file), ("depotRev", &depot_rev)],
                     )?;
                     let token = new_token();
+                    let binary = wire_binary_type(&of.file_type);
+                    file_types.insert(of.depot_file.clone(), binary);
                     let depotrec = make_depot_rec(&of.depot_file);
                     let workrec = make_work_rec(&client, &user, &of.local_file, &of.depot_file);
                     let mut sf = Message::new();
@@ -25517,8 +25728,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .put("write", "lbr-WriteFile")
                         .put("confirm", "dm-SubmitFile")
                         .put("decline", "lbr-ForsakeFile")
-                        .put("resumeSupported", "1")
                         .put("func", "client-SendFile");
+                    if wire_charset.is_utf8() || binary {
+                        sf.put("resumeSupported", "1");
+                    }
                     send(&mut stream, &sf)?;
                     files.push((of.depot_file.clone(), of.local_file.clone()));
                 }
@@ -25532,6 +25745,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     files,
                     current: None,
                     spools: HashMap::new(),
+                    file_types,
                     final_fseq: None,
                     submitted: 0,
                     committed: false,
@@ -25634,8 +25848,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     match shelve.as_mut() {
                         Some(s) => match (s.current.clone(), msg.get(b"data")) {
                             (Some(depot), Some(data)) => {
-                                spool_entry(&mut s.spools, root, &depot)
-                                    .and_then(|spool| spool.append(data))
+                                let binary = s.file_types.get(&depot).copied().unwrap_or(false);
+                                append_upload_data(
+                                    &mut s.spools,
+                                    root,
+                                    &depot,
+                                    data,
+                                    wire_charset,
+                                    binary,
+                                )
                             }
                             _ => Ok(()),
                         },
@@ -25645,8 +25866,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     match submit.as_mut() {
                         Some(s) => match (s.current.clone(), msg.get(b"data")) {
                             (Some(depot), Some(data)) => {
-                                spool_entry(&mut s.spools, root, &depot)
-                                    .and_then(|spool| spool.append(data))
+                                let binary = s.file_types.get(&depot).copied().unwrap_or(false);
+                                append_upload_data(
+                                    &mut s.spools,
+                                    root,
+                                    &depot,
+                                    data,
+                                    wire_charset,
+                                    binary,
+                                )
                             }
                             _ => Ok(()),
                         },
@@ -31105,6 +31333,247 @@ fn spec_field(data: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Binary storage bases are never converted; every other base follows the
+/// connection's text-body conversion when one is selected.
+fn wire_binary_type(file_type: &str) -> bool {
+    file_type.starts_with("binary")
+}
+
+/// Stored size and digest describe UTF-8 bytes. For a converted text body they
+/// do not describe the wire bytes, so they are omitted and resume is disabled.
+fn prepare_open_for_wire(open: &mut Message, charset: Charset, file_type: &str) -> bool {
+    let convert = !wire_binary_type(file_type) && !charset.is_utf8();
+    if convert {
+        open.fields.retain(|(key, _)| {
+            !matches!(
+                key.as_slice(),
+                b"fileSize" | b"serverSize" | b"digest" | b"resumeSupported"
+            )
+        });
+    }
+    convert
+}
+
+fn io_charset_error(error: CharsetError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+}
+
+/// Validate a stored text body before any content frame is sent. The call is a
+/// no-op for UTF-8 and for binary types; a non-UTF-8 text body must map
+/// completely or the command is refused before it can stream a partial file.
+fn check_text_body_encodable(
+    charset: Charset,
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+) -> Result<(), String> {
+    if charset.is_utf8() {
+        return Ok(());
+    }
+    if content_streams_from_blob(content, content_id) {
+        let mut file = BodyReader::open(root, content_id)
+            .map_err(|error| format!("cannot read text body: {error}"))?;
+        let mut encoder = Encoder::new(charset);
+        let mut buffer = vec![0u8; TRANSFER_CHUNK];
+        let mut out = Vec::new();
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| format!("cannot read text body: {error}"))?;
+            if read == 0 {
+                encoder.finish(&mut out).map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+            encoder
+                .push(&buffer[..read], &mut out)
+                .map_err(|error| error.to_string())?;
+            out.clear();
+        }
+    }
+    let mut encoder = Encoder::new(charset);
+    let mut out = Vec::new();
+    encoder
+        .push(content, &mut out)
+        .map_err(|error| error.to_string())?;
+    encoder.finish(&mut out).map_err(|error| error.to_string())
+}
+
+fn send_output_text_bytes(stream: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
+    const TEXT_CHUNK: usize = 64 * 1024;
+    if data.is_empty() {
+        let mut m = Message::new();
+        m.put("data", "").put("func", "client-OutputText");
+        return send(stream, &m);
+    }
+    for chunk in data.chunks(TEXT_CHUNK) {
+        let mut m = Message::new();
+        m.put("data", chunk).put("func", "client-OutputText");
+        send(stream, &m)?;
+    }
+    Ok(())
+}
+
+fn send_output_text_encoded_from_blob(
+    stream: &mut impl Write,
+    root: &str,
+    content_id: &str,
+    charset: Charset,
+) -> std::io::Result<()> {
+    let mut file = BodyReader::open(root, content_id)?;
+    let mut encoder = Encoder::new(charset);
+    let mut buffer = vec![0u8; TRANSFER_CHUNK];
+    let mut out = Vec::new();
+    let mut sent = false;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            encoder.finish(&mut out).map_err(io_charset_error)?;
+            if !out.is_empty() {
+                send_output_text_bytes(stream, &out)?;
+                sent = true;
+                out.clear();
+            }
+            break;
+        }
+        encoder
+            .push(&buffer[..read], &mut out)
+            .map_err(io_charset_error)?;
+        if !out.is_empty() {
+            send_output_text_bytes(stream, &out)?;
+            sent = true;
+            out.clear();
+        }
+    }
+    if !sent {
+        send_output_text_bytes(stream, &[])?;
+    }
+    Ok(())
+}
+
+fn send_file_chunks_encoded(
+    stream: &mut impl Write,
+    handle: &str,
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+    charset: Charset,
+) -> std::io::Result<()> {
+    if content_streams_from_blob(content, content_id) {
+        let mut file = BodyReader::open(root, content_id)?;
+        let mut encoder = Encoder::new(charset);
+        let mut buffer = vec![0u8; TRANSFER_CHUNK];
+        let mut out = Vec::new();
+        let mut sent = false;
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                encoder.finish(&mut out).map_err(io_charset_error)?;
+                if !out.is_empty() {
+                    send_file_chunks(stream, handle, &out)?;
+                    sent = true;
+                    out.clear();
+                }
+                break;
+            }
+            encoder
+                .push(&buffer[..read], &mut out)
+                .map_err(io_charset_error)?;
+            if !out.is_empty() {
+                send_file_chunks(stream, handle, &out)?;
+                sent = true;
+                out.clear();
+            }
+        }
+        if !sent {
+            send_file_chunk(stream, handle, &[])?;
+        }
+        Ok(())
+    } else {
+        let encoded = charset.encode_utf8(content).map_err(io_charset_error)?;
+        send_file_chunks(stream, handle, &encoded)
+    }
+}
+
+fn send_content_file_chunks_wire(
+    stream: &mut impl Write,
+    handle: &str,
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+    charset: Charset,
+    binary: bool,
+) -> std::io::Result<()> {
+    if binary || charset.is_utf8() {
+        send_content_file_chunks(stream, handle, root, content, content_id)
+    } else {
+        send_file_chunks_encoded(stream, handle, root, content, content_id, charset)
+    }
+}
+
+fn send_diff_chunks_encoded(
+    stream: &mut impl Write,
+    handle: &str,
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+    charset: Charset,
+) -> std::io::Result<()> {
+    if content_streams_from_blob(content, content_id) {
+        let mut file = BodyReader::open(root, content_id)?;
+        let mut encoder = Encoder::new(charset);
+        let mut buffer = vec![0u8; TRANSFER_CHUNK];
+        let mut out = Vec::new();
+        let mut sent = false;
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                encoder.finish(&mut out).map_err(io_charset_error)?;
+                if !out.is_empty() {
+                    send_diff_chunks(stream, handle, &out)?;
+                    sent = true;
+                    out.clear();
+                }
+                break;
+            }
+            encoder
+                .push(&buffer[..read], &mut out)
+                .map_err(io_charset_error)?;
+            if !out.is_empty() {
+                send_diff_chunks(stream, handle, &out)?;
+                sent = true;
+                out.clear();
+            }
+        }
+        if !sent {
+            send_diff_chunk(stream, handle, &[])?;
+        }
+        Ok(())
+    } else {
+        let encoded = charset.encode_utf8(content).map_err(io_charset_error)?;
+        send_diff_chunks(stream, handle, &encoded)
+    }
+}
+
+fn send_diff_chunks_wire(
+    stream: &mut impl Write,
+    handle: &str,
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+    charset: Charset,
+    binary: bool,
+) -> std::io::Result<()> {
+    if binary || charset.is_utf8() {
+        if content_streams_from_blob(content, content_id) {
+            send_diff_chunks_from_blob(stream, handle, root, content_id)
+        } else {
+            send_diff_chunks(stream, handle, content)
+        }
+    } else {
+        send_diff_chunks_encoded(stream, handle, root, content, content_id, charset)
+    }
+}
+
 fn send_output_text(stream: &mut impl Write, text: &str) -> std::io::Result<()> {
     const TEXT_CHUNK: usize = 64 * 1024;
     if text.is_empty() {
@@ -31355,6 +31824,7 @@ fn send_describe(
     msg: &Message,
     user: &str,
     use_store: bool,
+    charset: Charset,
 ) -> std::io::Result<()> {
     let Some(num) = num else {
         return send_release(stream);
@@ -31515,7 +31985,24 @@ fn send_describe(
                 ),
             )?;
         } else if show_diff {
-            send_output_text(stream, &unified_diff(&old, &new))?;
+            let diff = unified_diff(&old, &new);
+            if charset.is_utf8() {
+                send_output_text(stream, &diff)?;
+            } else {
+                match charset.encode_utf8(diff.as_bytes()) {
+                    Ok(encoded) => send_output_text_bytes(stream, &encoded)?,
+                    Err(error) => {
+                        let error = error.to_string();
+                        send_message_line(
+                            stream,
+                            "822220069",
+                            "%message%",
+                            &[("message", &error)],
+                        )?;
+                        return send_release(stream);
+                    }
+                }
+            }
         }
     }
     if short {
@@ -31692,7 +32179,21 @@ fn send_resolve_download(
     size: u64,
     digest: &str,
     file_type: &str,
-) -> std::io::Result<()> {
+    charset: Charset,
+) -> std::io::Result<bool> {
+    let binary = wire_binary_type(file_type);
+    if !binary && !charset.is_utf8() {
+        if let Err(error) = check_text_body_encodable(charset, root, content, content_id) {
+            send_message_line(
+                stream,
+                "822220069",
+                "%message%",
+                &[("message", &error)],
+            )?;
+            send_release(stream)?;
+            return Ok(false);
+        }
+    }
     let mut open = Message::new();
     open.put("path", local)
         .put("perms", filetype_download_perms(file_type))
@@ -31704,15 +32205,21 @@ fn send_resolve_download(
         .put("resolveAck", "1")
         .put("handle", "resolve")
         .put("func", "client-OpenFile");
+    let convert = prepare_open_for_wire(&mut open, charset, file_type);
     send(stream, &open)?;
-    send_content_file_chunks(stream, "resolve", root, content, content_id)?;
+    if convert {
+        send_file_chunks_encoded(stream, "resolve", root, content, content_id, charset)?;
+    } else {
+        send_content_file_chunks(stream, "resolve", root, content, content_id)?;
+    }
     let mut close = Message::new();
     close
         .put("data", "")
         .put("commit", "")
         .put("handle", "resolve")
         .put("func", "client-CloseFile");
-    send(stream, &close)
+    send(stream, &close)?;
+    Ok(true)
 }
 
 /// Ask a capability client to compare its own workspace copy with the base
@@ -31904,7 +32411,11 @@ fn send_open_file_download(
     size: u64,
     digest: &str,
     resume_supported: bool,
+    charset: Charset,
 ) -> std::io::Result<()> {
+    let file_type = open.get_str("fileType").unwrap_or("").to_string();
+    let convert = prepare_open_for_wire(&mut open, charset, &file_type);
+    let resume_supported = resume_supported && !convert;
     if resume_supported {
         open.put("resumeSupported", "1");
     }
@@ -31931,7 +32442,11 @@ fn send_open_file_download(
             .put("func", "dm-OpenFile");
         send(stream, &reply)?;
     }
-    send_content_file_chunks_from(stream, handle, root, content, content_id, offset)?;
+    if convert {
+        send_file_chunks_encoded(stream, handle, root, content, content_id, charset)?;
+    } else {
+        send_content_file_chunks_from(stream, handle, root, content, content_id, offset)?;
+    }
     let mut close = Message::new();
     close
         .put("data", "")
@@ -32240,7 +32755,8 @@ fn send_print_revision(
     print_target: Option<&str>,
     single_revision: bool,
     root: &str,
-) -> std::io::Result<()> {
+    charset: Charset,
+) -> std::io::Result<bool> {
     let rev = format!("#{}", revision.rev);
     let is_head = revision.rev == rec.head_rev;
     let action = if is_head {
@@ -32254,6 +32770,24 @@ fn send_print_revision(
         revision.change
     };
     let change = format!("change {}", change_no);
+    let binary = wire_binary_type(&rec.head_type);
+    if !binary && !charset.is_utf8() {
+        if let Err(error) = check_text_body_encodable(
+            charset,
+            root,
+            &revision.content,
+            &revision.content_id,
+        ) {
+            send_message_line(
+                stream,
+                "822220069",
+                "%message%",
+                &[("message", &error)],
+            )?;
+            send_release(stream)?;
+            return Ok(false);
+        }
+    }
     if !trait_name.is_empty() {
         send_message_line(
             stream,
@@ -32273,9 +32807,26 @@ fn send_print_revision(
             .and_then(|m| m.get(trait_name))
             .cloned()
             .unwrap_or_default();
-        send_output_text(stream, &value)?;
+        if charset.is_utf8() {
+            send_output_text(stream, &value)?;
+        } else {
+            match charset.encode_utf8(value.as_bytes()) {
+                Ok(encoded) => send_output_text_bytes(stream, &encoded)?,
+                Err(error) => {
+                    let error = error.to_string();
+                    send_message_line(
+                        stream,
+                        "822220069",
+                        "%message%",
+                        &[("message", &error)],
+                    )?;
+                    send_release(stream)?;
+                    return Ok(false);
+                }
+            }
+        }
         send_output_text(stream, "")?;
-        return Ok(());
+        return Ok(true);
     }
     if !quiet {
         send_message_line(
@@ -32294,7 +32845,6 @@ fn send_print_revision(
     let archived = archives
         .iter()
         .any(|e| e.depot == depot && e.rev == revision.rev);
-    let binary = rec.head_type.starts_with("binary");
     if !archived {
         if let Some(target) = print_target.filter(|_| single_revision) {
             let (size, digest) = stored_size_digest(
@@ -32326,14 +32876,44 @@ fn send_print_revision(
                 size,
                 &digest,
                 true,
+                charset,
             )?;
-            return Ok(());
+            return Ok(true);
         }
         if binary {
             if content_streams_from_blob(&revision.content, &revision.content_id) {
                 send_output_binary_from_blob(stream, root, &revision.content_id)?;
             } else {
                 send_output_binary_chunked(stream, &revision.content)?;
+            }
+        } else if !charset.is_utf8() {
+            if !revision.content.is_empty() || revision.content_id.is_empty() {
+                let encoded = charset
+                    .encode_utf8(&revision.content)
+                    .map_err(io_charset_error)?;
+                send_output_text_bytes(stream, &encoded)?;
+            } else if revision.content_size > max_text_materialize() {
+                send_message_line(
+                    stream,
+                    "819997160",
+                    "%depotFile%%depotRev% is too large to print as text (%size% bytes); sync it or print a binary revision.",
+                    &[
+                        ("depotFile", depot),
+                        ("depotRev", &rev),
+                        ("size", &revision.content_size.to_string()),
+                    ],
+                )?;
+            } else if let Err(error) = send_output_text_encoded_from_blob(
+                stream,
+                root,
+                &revision.content_id,
+                charset,
+            ) {
+                eprintln!(
+                    "forcecraft: cannot print blob {}: {error}",
+                    revision.content_id
+                );
+                send_output_text(stream, "")?;
             }
         } else if !revision.content.is_empty() || revision.content_id.is_empty() {
             send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
@@ -32359,7 +32939,7 @@ fn send_print_revision(
     if !binary {
         send_output_text(stream, "")?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Store-backed `print` that keeps one head record live at a time.
@@ -32383,6 +32963,7 @@ fn send_print_store(
     quiet: bool,
     trait_name: &str,
     download_resume: bool,
+    charset: Charset,
 ) -> Option<std::io::Result<()>> {
     let (archives, attributes) = {
         let st = state.read_ok();
@@ -32468,8 +33049,9 @@ fn send_print_store(
         return Some(send_release(stream));
     }
 
+    let mut stopped = false;
     let second = for_each_store_record(root, &lookup_patterns, needs_history, &matcher, |depot, rec| {
-        if !has_read_access(&state.read_ok(), user, &depot) {
+        if stopped || !has_read_access(&state.read_ok(), user, &depot) {
             return Ok(());
         }
         for want_rev in revs_for(&depot) {
@@ -32510,7 +33092,7 @@ fn send_print_store(
             }
             let single_revision = revisions.len() == 1;
             for revision in revisions {
-                send_print_revision(
+                if !send_print_revision(
                     stream,
                     deferred,
                     &depot,
@@ -32523,11 +33105,18 @@ fn send_print_store(
                     print_target.as_deref(),
                     single_revision,
                     root,
-                )?;
+                    charset,
+                )? {
+                    stopped = true;
+                    return Ok(());
+                }
             }
         }
         Ok(())
     });
+    if stopped {
+        return Some(Ok(()));
+    }
     match second {
         Some(Ok(())) => Some(send_release(stream)),
         Some(Err(error)) => Some(Err(error)),
@@ -32546,6 +33135,7 @@ fn send_print(
     user: &str,
     msg: &Message,
     download_resume: bool,
+    charset: Charset,
 ) -> std::io::Result<()> {
     let args: Vec<String> = msg
         .args()
@@ -32580,6 +33170,7 @@ fn send_print(
             quiet,
             &trait_name,
             download_resume,
+            charset,
         ) {
             return result;
         }
@@ -32764,7 +33355,7 @@ fn send_print(
         }
         let single_revision = revisions.len() == 1;
         for revision in revisions {
-            send_print_revision(
+            if !send_print_revision(
                 stream,
                 deferred,
                 &depot,
@@ -32777,7 +33368,10 @@ fn send_print(
                 print_target.as_deref(),
                 single_revision,
                 root,
-            )?;
+                charset,
+            )? {
+                return Ok(());
+            }
         }
     }
     send_release(stream)
@@ -32870,6 +33464,7 @@ fn send_annotate(
     pattern: &str,
     user: &str,
     use_store: bool,
+    charset: Charset,
 ) -> std::io::Result<()> {
     let rec = record_for_path(state, root, pattern, use_store);
     let Some(rec) = rec else {
@@ -32942,7 +33537,23 @@ fn send_annotate(
         let rev = attribution.get(index).copied().unwrap_or(rec.head_rev);
         annotated.push_str(&format!("{rev}: {line}\n"));
     }
-    send_output_text(stream, &annotated)?;
+    if charset.is_utf8() {
+        send_output_text(stream, &annotated)?;
+    } else {
+        match charset.encode_utf8(annotated.as_bytes()) {
+            Ok(encoded) => send_output_text_bytes(stream, &encoded)?,
+            Err(error) => {
+                let error = error.to_string();
+                send_message_line(
+                    stream,
+                    "822220069",
+                    "%message%",
+                    &[("message", &error)],
+                )?;
+                return send_release(stream);
+            }
+        }
+    }
     send_release(stream)
 }
 
@@ -47422,6 +48033,7 @@ mod metadata_read_tests {
             "alice",
             &print_msg,
             false,
+            Charset::Utf8,
         )
         .unwrap();
         let print_text = String::from_utf8_lossy(printed.get_ref());
@@ -47521,18 +48133,18 @@ mod metadata_read_tests {
         let mut msg = Message::new();
         msg.put("", "-d");
         let mut snapshot = Vec::new();
-        send_describe(&mut snapshot, &state, &root_s, Some(2), &msg, "alice", false).unwrap();
+        send_describe(&mut snapshot, &state, &root_s, Some(2), &msg, "alice", false, Charset::Utf8).unwrap();
         let mut stored = Vec::new();
-        send_describe(&mut stored, &state, &root_s, Some(2), &msg, "alice", true).unwrap();
+        send_describe(&mut stored, &state, &root_s, Some(2), &msg, "alice", true, Charset::Utf8).unwrap();
         assert_eq!(snapshot, stored);
         let describe_text = String::from_utf8_lossy(&stored);
         assert!(describe_text.contains("//depot/a.txt#2"));
         assert!(describe_text.contains("two"));
 
         let mut snapshot = Vec::new();
-        send_annotate(&mut snapshot, &state, &root_s, "//depot/a.txt", "alice", false).unwrap();
+        send_annotate(&mut snapshot, &state, &root_s, "//depot/a.txt", "alice", false, Charset::Utf8).unwrap();
         let mut stored = Vec::new();
-        send_annotate(&mut stored, &state, &root_s, "//depot/a.txt", "alice", true).unwrap();
+        send_annotate(&mut stored, &state, &root_s, "//depot/a.txt", "alice", true, Charset::Utf8).unwrap();
         assert_eq!(snapshot, stored);
         let annotate_text = String::from_utf8_lossy(&stored);
         assert!(annotate_text.contains("2: two"));
@@ -47674,9 +48286,9 @@ mod metadata_read_tests {
         let mut msg = Message::new();
         msg.put("", "-d");
         let mut snapshot = Vec::new();
-        send_describe(&mut snapshot, &state, &missing_s, Some(2), &msg, "alice", false).unwrap();
+        send_describe(&mut snapshot, &state, &missing_s, Some(2), &msg, "alice", false, Charset::Utf8).unwrap();
         let mut fallback = Vec::new();
-        send_describe(&mut fallback, &state, &missing_s, Some(2), &msg, "alice", true).unwrap();
+        send_describe(&mut fallback, &state, &missing_s, Some(2), &msg, "alice", true, Charset::Utf8).unwrap();
         assert_eq!(snapshot, fallback);
         assert!(String::from_utf8_lossy(&fallback).contains("//depot/a.txt#2"));
 
@@ -48100,6 +48712,7 @@ mod metadata_read_tests {
             "alice",
             &msg,
             false,
+            Charset::Utf8,
         )
         .unwrap();
         assert_eq!(
@@ -48122,6 +48735,7 @@ mod metadata_read_tests {
             "alice",
             &msg,
             false,
+            Charset::Utf8,
         )
         .unwrap();
         assert_eq!(
@@ -48215,6 +48829,7 @@ mod metadata_read_tests {
             "alice",
             &msg,
             false,
+            Charset::Utf8,
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
@@ -48271,6 +48886,7 @@ mod metadata_read_tests {
                     "alice",
                     &msg,
                     false,
+                    Charset::Utf8,
                 )
                 .unwrap();
                 print.extend_from_slice(printed.get_ref());
@@ -48292,6 +48908,7 @@ mod metadata_read_tests {
                     "alice",
                     &msg,
                     false,
+                    Charset::Utf8,
                 )
                 .unwrap();
                 print.extend_from_slice(printed.get_ref());
@@ -54957,6 +55574,7 @@ mod not_supported_boundary_tests {
             None,
             true,
             &root_s,
+            Charset::Utf8,
         )
         .unwrap();
         let frames = decode_frames(&output.lock().unwrap());
@@ -54993,6 +55611,7 @@ mod not_supported_boundary_tests {
             Some("/ws/out.txt"),
             true,
             &root_s,
+            Charset::Utf8,
         )
         .unwrap();
         let frames = decode_frames(&output.lock().unwrap());
@@ -55035,6 +55654,7 @@ mod not_supported_boundary_tests {
                 Some("/ws/file.txt"),
                 true,
                 &root_s,
+                Charset::Utf8,
             )
             .unwrap();
             let frames = decode_frames(&output.lock().unwrap());

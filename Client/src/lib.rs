@@ -3,6 +3,7 @@
 //! The `fcc` binary and the GUI both build on these modules: framing, transport,
 //! trust/tickets, password mangling, and one-shot command sessions.
 
+pub mod charset;
 pub mod config;
 pub mod mangle;
 pub mod net;
