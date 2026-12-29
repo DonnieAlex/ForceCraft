@@ -4680,9 +4680,9 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     },
     CommandDoc {
         topic: "failover",
-        summary: "fence, catch up or promote a standby",
-        usage: "failover fence | catchup | promote | status",
-        detail: "Operator-driven failover with an explicit write freeze. `fence` runs on the commit server, raises the epoch and refuses writes and lock decisions with a stale-master reason while reads remain available. `catchup` runs on the standby, requires the source to be fenced, pulls and verifies one final signed snapshot and records the verified digest. `promote` turns the standby into the commit server at the next epoch, transfers or lists opens and locks, refuses a second promotion without an epoch change, and prints reconnect guidance for clients and brokers. `status` reports the local role, epoch, fence state, catch-up and transfer without changing anything.",
+        summary: "fence, promote, rejoin or inspect failover state",
+        usage: "failover fence | catchup | promote | rejoin | quarantine [list|keep ID|discard ID] | status",
+        detail: "Operator-driven failover with an explicit write freeze. `fence` runs on the commit server, raises the epoch and refuses writes and lock decisions with a stale-master reason while reads remain available. `catchup` runs on the standby, requires the source to be fenced, pulls and verifies one final signed snapshot and records the verified digest. `promote` turns the standby into the commit server at the next epoch, transfers or lists opens and locks, refuses a second promotion without an epoch change, and prints reconnect guidance for clients and brokers. `rejoin` runs on the fenced old master, compares its epoch and journal cursor with the promoted commit server, refuses ahead or equal-but-different state, quarantines divergent local commits for an explicit operator decision instead of merging or dropping them, and after reconciliation installs the verified promoted snapshot and becomes a standby that follows the journal and reports its cursor and lag. `quarantine list` inspects divergent local commits; `keep ID` retains the data outside depot history and `discard ID` removes its stored body. `status` reports the local role, epoch, fence state, catch-up, transfer and quarantine counts without changing anything.",
     },
     CommandDoc {
         topic: "failback",
@@ -5070,7 +5070,7 @@ fn administration_help() -> String {
     );
     let _ = writeln!(
         text,
-        "  Refused with a precise reason: obliterate, extension installation or listing, failback, and LDAP write/synchronization jobs. Failover fencing, catch-up and promotion are explicit operator commands; automatic election and self-promotion are not implemented."
+        "  Refused with a precise reason: obliterate, extension installation or listing, failback, and LDAP write/synchronization jobs. Failover fencing, catch-up, promotion and reverse resync rejoin are explicit operator commands; automatic election and self-promotion are not implemented."
     );
     let _ = writeln!(
         text,
@@ -7534,7 +7534,8 @@ mod tests {
         let topic = help_text(Some("failover"));
         for word in [
             "fence", "catchup", "promote", "status", "epoch", "stale-master",
-            "reconnect", "brokers", "second promotion", "snapshot",
+            "reconnect", "brokers", "second promotion", "snapshot", "rejoin",
+            "quarantine", "divergent", "discard", "cursor",
         ] {
             assert!(topic.contains(word), "failover help lacks {word}: {topic}");
         }

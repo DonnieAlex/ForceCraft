@@ -2,10 +2,13 @@
 
 Status: accepted 2026-12-13. Implemented for fencing, verified final
 catch-up, promotion and open/lock transfer in #688 (operator-driven, epoch
-increase on freeze, second promotion refused without a new epoch). Issues: #674
-(umbrella), #687 (topology), #688 (failover and lock transfer), #689 (reverse
-resync remains). Supersedes the "out of scope" wording for failover only; the
-rest of the replication boundary is unchanged.
+increase on freeze, second promotion refused without a new epoch), and for
+reverse resync in #689 (epoch/cursor reconciliation, divergent-commit
+quarantine with explicit keep/discard decisions, and demotion of the returning
+old master to standby). Issues: #674 (umbrella), #687 (topology), #688
+(failover and lock transfer), #689 (reverse resync). Supersedes the "out of
+scope" wording for failover only; the rest of the replication boundary is
+unchanged.
 
 ## 1. Question
 

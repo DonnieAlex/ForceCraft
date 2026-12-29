@@ -1,0 +1,26 @@
+#689 epoch/cursor reconciliation and refusal evidence
+
+Focused unit output:
+  cargo test -p forcecraft --bin forcecraft replication_resync_tests -- --test-threads=1
+  running 2 tests
+  test replication_resync_tests::failover_usage_names_rejoin_and_quarantine_actions ... ok
+  test replication_resync_tests::rejoin_reconciliation_refuses_ahead_equal_and_divergent_cursors ... ok
+  test result: ok. 2 passed; 0 failed; 0 ignored
+
+  cargo test -p forcecraft --bin forcecraft server_identity_and_topology_registry -- --test-threads=1
+  test metadata::tests::server_identity_and_topology_registry_persist_without_touching_state ... ok
+
+Covered reconciliation outcomes:
+- local fenced epoch 1 vs promoted commit epoch 2 with a different journal source is eligible;
+- local fenced epoch 3 vs promoted epoch 2 is refused with "ahead of promoted commit";
+- local fenced epoch 2 vs promoted epoch 2 is refused with "equal-but-different";
+- same journal source, local cursor 5 vs promoted 4 is refused with "cursor 5 is ahead";
+- same journal source, equal cursor 4 but different chain digest is refused with "chain digest differs";
+- same journal source, equal cursor 4 and equal digest is accepted;
+- a stale same-journal cursor 3 behind promoted 4 is eligible to catch up;
+- a non-commit target is refused as "not an active commit server", a self target is refused as "same server", and an unfenced/standby server is refused as "not a fenced old master";
+- metadata rejoin demotes a fenced epoch-1 identity to standby epoch 2 with rejoined=true and standby_target persisted, while a restart with the commit environment keeps standby and a second rejoin is refused.
+
+README classification checks:
+- `user-failover status` and `user-failover quarantine list` are read-only;
+- `user-failover rejoin` and `user-failover quarantine keep ID` are mutating classification.

@@ -1,0 +1,14 @@
+#689 checks
+
+- cargo check --workspace: ok (Server, Client, GUI crates).
+- Server library: 256 passed; server binary/tests: 526 passed, 1 ignored; integration replication_forward: 23 passed; server_cli: 5 passed; all 0 failed.
+- Client library: 145 passed; fcc bin: 75 passed; output_golden: 10 passed; 0 failed.
+- scripts/parity.sh --fcc-only: 42 passed, 0 failed, 42 total.
+- scripts/parity-authz.sh --fcc-only: 70 passed, 0 failed, 70 total.
+- P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d scripts/parity-server.sh: 81 passed, 0 failed, 81 total.
+- scripts/replication-failover-drill.sh: PASS (existing 11-step drill unchanged).
+- scripts/replication-resync-drill.sh: PASS (6 steps, three servers, restart and pull).
+- scripts/check-original-prose.sh: ok.
+- bash -n scripts/replication-resync-drill.sh: ok.
+- git diff --check: clean.
+- Evidence index: ok: 1720 numbered files, contiguous 1..1720, all indexed.

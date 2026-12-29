@@ -1,0 +1,31 @@
+#689 existing failover drill regression transcript
+
+Command:
+  SERVER_BIN=/home/alessio/OpenCodeProjects/p4d/repl-c-work/target/release/forcecraft   FCC=/home/alessio/OpenCodeProjects/p4d/repl-c-work/target/release/fcc   PARITY_TMPDIR=/home/alessio/OpenCodeProjects/p4d/repl-c-work   scripts/replication-failover-drill.sh
+
+Transcript:
+STEP 1: start master and standby
+  master=127.0.0.1:56723 standby=127.0.0.1:35989
+STEP 2: seed submitted content, open and lock on the master
+STEP 3: refuse catch-up before the fence
+  pre-fence catch-up refused: Final catch-up refused: commit server master-a at epoch 0 is not fenced; fence the old master before catch-up. Nothing was changed.
+STEP 4: fence the master, verify reads work and writes/locks refuse
+  reads work; writes and forwarded locks refused with stale-master guidance
+STEP 5: restart the fenced master and confirm the fence persists
+  restarted master stays fenced at epoch 1 and remains readable
+STEP 6: restart the standby against the restarted master and pull the final signed snapshot
+  final signed snapshot verified; open and lock are present for transfer
+STEP 7: restart the standby after catch-up, then promote
+  promoted at epoch 2; second promotion without an epoch change refused
+STEP 8: promoted commit serves writes and locks under epoch 2
+  transferred open and lock accept decisions under epoch 2; pull refused
+STEP 9: old master received reconnect guidance and refused roles are visible
+  old master shows fenced epoch 1 and promoted commit epoch 2, and refuses locks
+STEP 10: lock contention and restart of the promoted commit
+  contention refused; promoted commit survives restart at epoch 2
+STEP 11: restart the fenced old master and confirm guidance persists
+  restarted old master remains fenced with reconnect guidance
+PASS  replication failover drill: fenced master, verified final catch-up, promoted standby, second-master refusal, restarts and lock contention
+
+All prior fencing, catch-up, promotion, second-promotion, lock-contention,
+old-master guidance and restart refusals are unchanged.

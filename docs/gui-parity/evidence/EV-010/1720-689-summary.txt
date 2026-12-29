@@ -1,0 +1,32 @@
+#689 replication C summary
+
+C1 Epoch reconciliation: signed `fc-resyncstate` statement and snapshot from the
+promoted commit server; explicit refusals for local epoch ahead, equal epoch,
+same-journal cursor ahead, equal cursor with different chain digest, newer/
+different local stamp, non-commit/self target and non-fenced local server; stale
+cursors are eligible and aligned on install.
+
+C2 Quarantine: local submitted commits absent from or differing from promoted
+history are copied into `<root>/quarantine/<id>/record.json` and body files,
+listed with metadata and paths, and require explicit `keep` (retain outside
+history) or `discard` (remove stored bodies, retain tombstone) decisions; rejoin
+refuses while pending and never auto-merges or silently drops divergent data.
+
+C3 Catch-up and demotion: after clean reconciliation the old master archives its
+own journal, installs the verified promoted snapshot through the stamped path,
+aligns its journal cursor, atomically becomes `role=standby` at the promoted
+epoch with persistent promoted target, survives restart, refuses writes/locks,
+pulls state, follows the promoted journal, and reports role/epoch/cursor/lag in
+the promoted topology registry.
+
+C4 Tests and drill: four new integration scenarios (clean rejoin/restart/follow,
+divergent quarantine keep/discard, stale cursor alignment/follow, three-node
+topology with lag), signed resync frame/unit reconciliation/metadata tests, and
+`scripts/replication-resync-drill.sh` proving the old master returns as standby
+with three nodes, restart and pull; existing failover drill and all parity
+harnesses pass.
+
+Residual: automatic election, quorum, leases, zero-freeze promotion and full
+multi-frame command journal coverage remain out of scope under decision 0013.
+Failback remains the separate explicit refusal command; reverse resync uses
+`failover rejoin`.

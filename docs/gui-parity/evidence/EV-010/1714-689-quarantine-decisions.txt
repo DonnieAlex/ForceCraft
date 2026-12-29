@@ -1,0 +1,49 @@
+#689 live divergent-commit quarantine transcript
+
+Live scenario under repl-c-work/live-quarantine: old master root A at epoch 0
+was copied before failover; the promoted commit B was at epoch 2 with only the
+seed change; the copied old-master root accepted two local submitted commits
+(keep.txt and drop.txt) while believed master, was fenced at epoch 1, then
+pointed at promoted B for rejoin.
+
+Relevant transcript (full log at repl-c-work/logs/live-quarantine.log):
+
+--- failover
+Fenced old-master at epoch 1; writes and lock decisions are now refused and reads remain available. Run final catch-up on the standby, then promote it.
+Final catch-up verified from old-master at fenced epoch 1: snapshot 1798551882 digest 0ab7b3407e450daa6df6f20a4f7df4066385ad4969ace6e7d0f9b21df6622bcd; 0 open(s) and 0 lock(s) are ready for transfer under the next epoch. The standby may now be promoted.
+Promoted new-master to commit server at new epoch 2.
+Reconnect: clients and brokers must reconnect to 127.0.0.1:57803 at epoch 2; the old master old-master is fenced at epoch 1.
+Transferred 0 open(s) and 0 lock(s) under epoch 2; 0 refused for re-establishment.
+Old master at 127.0.0.1:38969 was told to send clients and brokers to the new commit server.
+--- divergent old master
+Fenced old-master at epoch 1; writes and lock decisions are now refused and reads remain available. Run final catch-up on the standby, then promote it.
+--- rejoin with divergence (refused)
+Rejoin refused: 2 divergent local commit(s) are quarantined and require an explicit operator decision; this server remains fenced and no state on either server was changed.
+Quarantine: id=change-2-b2baa2217ed0 status=pending change=2 user=alice client=live-client time=1798551882 description="divergent keep" files=//depot/keep.txt(add,sha256=ad906378d970f08541700393cc2ec78aba3debc2f389c35a377c1478c6408f20,size=20,rev=1) reason="divergent local commit is not present on the promoted commit server" path=/home/alessio/OpenCodeProjects/p4d/repl-c-work/live-quarantine/root-d/quarantine/change-2-b2baa2217ed0
+Quarantine: id=change-3-23dede500edc status=pending change=3 user=alice client=live-client time=1798551882 description="divergent drop" files=//depot/drop.txt(add,sha256=96e6ddff16f5552c31e3c698fd6956219b9291739c3615604465eb482bb2e0d7,size=20,rev=1) reason="divergent local commit is not present on the promoted commit server" path=/home/alessio/OpenCodeProjects/p4d/repl-c-work/live-quarantine/root-d/quarantine/change-3-23dede500edc
+Pending quarantine entry(ies): change-2-b2baa2217ed0, change-3-23dede500edc. Inspect with 'failover quarantine list'; then run 'failover quarantine keep <id>' or 'failover quarantine discard <id>' and rerun 'failover rejoin'.
+--- quarantine list
+Quarantine: 2 entry(ies) under /home/alessio/OpenCodeProjects/p4d/repl-c-work/live-quarantine/root-d/quarantine.
+Quarantine: id=change-2-b2baa2217ed0 status=pending change=2 user=alice client=live-client time=1798551882 description="divergent keep" files=//depot/keep.txt(add,sha256=ad906378d970f08541700393cc2ec78aba3debc2f389c35a377c1478c6408f20,size=20,rev=1) reason="divergent local commit is not present on the promoted commit server" path=/home/alessio/OpenCodeProjects/p4d/repl-c-work/live-quarantine/root-d/quarantine/change-2-b2baa2217ed0
+Quarantine: id=change-3-23dede500edc status=pending change=3 user=alice client=live-client time=1798551882 description="divergent drop" files=//depot/drop.txt(add,sha256=96e6ddff16f5552c31e3c698fd6956219b9291739c3615604465eb482bb2e0d7,size=20,rev=1) reason="divergent local commit is not present on the promoted commit server" path=/home/alessio/OpenCodeProjects/p4d/repl-c-work/live-quarantine/root-d/quarantine/change-3-23dede500edc
+--- keep change-2-b2baa2217ed0
+Quarantine entry change-2-b2baa2217ed0 kept: data is retained at /home/alessio/OpenCodeProjects/p4d/repl-c-work/live-quarantine/root-d/quarantine/change-2-b2baa2217ed0 and excluded from depot history; it is never merged automatically.
+--- discard change-3-23dede500edc
+Quarantine entry change-3-23dede500edc discarded: stored bodies were removed and the divergent commit is explicitly excluded from depot history; it is never merged.
+--- list after decisions
+Quarantine: 2 entry(ies) under /home/alessio/OpenCodeProjects/p4d/repl-c-work/live-quarantine/root-d/quarantine.
+Quarantine: id=change-2-b2baa2217ed0 status=kept change=2 user=alice client=live-client time=1798551882 description="divergent keep" files=//depot/keep.txt(add,sha256=ad906378d970f08541700393cc2ec78aba3debc2f389c35a377c1478c6408f20,size=20,rev=1) reason="divergent local commit is not present on the promoted commit server" path=/home/alessio/OpenCodeProjects/p4d/repl-c-work/live-quarantine/root-d/quarantine/change-2-b2baa2217ed0
+Quarantine: id=change-3-23dede500edc status=discarded change=3 user=alice client=live-client time=1798551882 description="divergent drop" files=//depot/drop.txt(add,sha256=96e6ddff16f5552c31e3c698fd6956219b9291739c3615604465eb482bb2e0d7,size=20,rev=1) reason="divergent local commit is not present on the promoted commit server" path=/home/alessio/OpenCodeProjects/p4d/repl-c-work/live-quarantine/root-d/quarantine/change-3-23dede500edc
+--- rejoin after decisions
+Rejoin complete: old-master is now a standby of new-master at epoch 2.
+Installed verified snapshot ts=1798551882 digest=9f78d8f29c70f7fe66627b80fe3b2c20a1177e63834746e61c5b284bef12f8f2; journal cursor=0; divergent commits kept=1 discarded=1; old journal archive=none.
+This server refuses client writes and lock decisions as a standby; it follows journal/pull from 127.0.0.1:57803 and reports its cursor and lag in topology.
+--- status and files
+Failover: name=old-master role=standby epoch=2 fenced=false promoted=false address=127.0.0.1:55963.
+Standby at epoch 2: writes and lock decisions are refused until operator-driven promotion.
+Quarantine: pending=0 kept=1 discarded=1 dir=/home/alessio/OpenCodeProjects/p4d/repl-c-work/live-quarantine/root-d/quarantine.
+//depot/base.txt#1 - add change 1 (text)
+--- kept body file
+blobs/ad906378d970f08541700393cc2ec78aba3debc2f389c35a377c1478c6408f20
+record.json
+kept-body=divergent keep body

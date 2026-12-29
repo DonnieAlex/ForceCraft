@@ -855,6 +855,226 @@ pub fn verify_failover_notice(
     })
 }
 
+/// Fixed payload signed by an `fc-resyncstate` request.
+///
+/// Reverse resync asks the promoted commit server for one signed statement of
+/// its identity, epoch, journal position and exact state snapshot. The request
+/// is read-only and signs this literal string.
+pub const RESYNC_STATE_REQUEST_PAYLOAD: &str = "fc-resyncstate";
+
+/// Joiner for the signed resync statement of a promoted commit server.
+///
+/// ```text
+/// "fc-resyncstate:" || name || "\n" || role || "\n" || address || "\n"
+///                   || epoch || "\n" || journal || "\n" || cursor || "\n"
+///                   || head || "\n" || state_ts || "\n" || state_digest
+///                   || "\n" || timestamp
+/// ```
+///
+/// `head` is the digest of the journal entry at `cursor` (empty at cursor
+/// zero), `state_ts` is the target's last replicated stamp when it has one and
+/// `state_digest` is the SHA-256 of the exact state snapshot body.
+pub const RESYNC_STATE_DOMAIN: &str = "fc-resyncstate:";
+
+/// Fields from a verified resync state statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResyncStateClaims {
+    pub name: String,
+    pub role: String,
+    pub address: String,
+    pub epoch: u64,
+    pub journal: String,
+    pub cursor: u64,
+    pub head: String,
+    pub state_ts: u64,
+    pub state_digest: String,
+}
+
+fn valid_digest_field(value: &str, allow_empty: bool) -> bool {
+    if value.is_empty() {
+        return allow_empty;
+    }
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Exact bytes covered by one resync state statement MAC.
+#[allow(clippy::too_many_arguments)]
+pub fn resync_state_signed_input(
+    name: &str,
+    role: &str,
+    address: &str,
+    epoch: u64,
+    journal: &str,
+    cursor: u64,
+    head: &str,
+    state_ts: u64,
+    state_digest: &str,
+    timestamp: u64,
+) -> Vec<u8> {
+    let mut input = RESYNC_STATE_DOMAIN.as_bytes().to_vec();
+    input.extend_from_slice(name.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(role.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(address.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(epoch.to_string().as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(journal.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(cursor.to_string().as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(head.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(state_ts.to_string().as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(state_digest.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(timestamp.to_string().as_bytes());
+    input
+}
+
+/// Lowercase-hex HMAC for one resync state statement.
+#[allow(clippy::too_many_arguments)]
+pub fn resync_state_mac(
+    secret: &str,
+    name: &str,
+    role: &str,
+    address: &str,
+    epoch: u64,
+    journal: &str,
+    cursor: u64,
+    head: &str,
+    state_ts: u64,
+    state_digest: &str,
+    timestamp: u64,
+) -> String {
+    let tag = hmac_sha256(
+        secret.as_bytes(),
+        &resync_state_signed_input(
+            name,
+            role,
+            address,
+            epoch,
+            journal,
+            cursor,
+            head,
+            state_ts,
+            state_digest,
+            timestamp,
+        ),
+    );
+    tag.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Verify a signed resync state statement, including shape and clock window.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_resync_state(
+    secret: &str,
+    name: &str,
+    role: &str,
+    address: &str,
+    epoch: &str,
+    journal: &str,
+    cursor: &str,
+    head: &str,
+    state_ts: &str,
+    state_digest: &str,
+    timestamp: &str,
+    mac: &str,
+    window_seconds: u64,
+) -> Result<ResyncStateClaims, String> {
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    if !valid_replica_id(name) {
+        return Err("invalid resync-state server name".to_string());
+    }
+    if !valid_server_field(role) {
+        return Err("invalid resync-state server role".to_string());
+    }
+    if !valid_server_address(address) {
+        return Err("invalid resync-state server address".to_string());
+    }
+    if !journal.is_empty() && !valid_replica_id(journal) {
+        return Err("invalid resync-state journal identifier".to_string());
+    }
+    if !valid_digest_field(head, true) {
+        return Err("invalid resync-state journal head digest".to_string());
+    }
+    if !valid_digest_field(state_digest, false) {
+        return Err("invalid resync-state snapshot digest".to_string());
+    }
+    let epoch_value: u64 = epoch
+        .trim()
+        .parse()
+        .map_err(|_| "invalid resync-state epoch".to_string())?;
+    let cursor_value: u64 = cursor
+        .trim()
+        .parse()
+        .map_err(|_| "invalid resync-state journal cursor".to_string())?;
+    if cursor_value == 0 && !head.is_empty() {
+        return Err("a cursor-zero resync state must have no journal head digest".to_string());
+    }
+    if cursor_value > 0 && head.is_empty() {
+        return Err("a nonzero resync-state cursor needs its journal head digest".to_string());
+    }
+    let state_ts_value: u64 = state_ts
+        .trim()
+        .parse()
+        .map_err(|_| "invalid resync-state snapshot timestamp".to_string())?;
+    let timestamp_value: u64 = timestamp
+        .trim()
+        .parse()
+        .map_err(|_| "invalid replication timestamp".to_string())?;
+    let expected = resync_state_mac(
+        secret,
+        name,
+        role,
+        address,
+        epoch_value,
+        journal,
+        cursor_value,
+        head,
+        state_ts_value,
+        state_digest,
+        timestamp_value,
+    );
+    let expected = decode_hex_32(&expected).expect("computed MAC is always 64 hex digits");
+    let received =
+        decode_hex_32(mac.trim()).ok_or_else(|| "invalid replication MAC".to_string())?;
+    if !constant_time_eq(&expected, &received) {
+        return Err("replication MAC mismatch".to_string());
+    }
+    if now_unix().abs_diff(timestamp_value) > window_seconds {
+        return Err(format!(
+            "replication timestamp is outside the {window_seconds}s window"
+        ));
+    }
+    Ok(ResyncStateClaims {
+        name: name.to_string(),
+        role: role.to_string(),
+        address: address.to_string(),
+        epoch: epoch_value,
+        journal: journal.to_string(),
+        cursor: cursor_value,
+        head: head.to_string(),
+        state_ts: state_ts_value,
+        state_digest: state_digest.to_string(),
+    })
+}
+
+/// Build a signed `fc-resyncstate` request. No secret travels on the wire.
+pub fn resync_state_request(secret: &str) -> Message {
+    let mut request = Message::new();
+    request.put("func", "fc-resyncstate");
+    if !secret.is_empty() {
+        let (ts, mac) = sign_frame(secret, RESYNC_STATE_REQUEST_PAYLOAD);
+        request.put("ts", ts.to_string()).put("mac", mac);
+    }
+    request
+}
+
 /// Build an `fc-dumpstate` request.
 ///
 /// Signed mode sends only `func`, `ts`, and `mac`; the MAC covers
@@ -1668,6 +1888,149 @@ mod tests {
             "2",
             &now.to_string(),
             &mac,
+            300,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn resync_state_signature_binds_identity_position_and_snapshot_digest() {
+        let now = now_unix();
+        let state_digest = "a".repeat(64);
+        let other_digest = "c".repeat(64);
+        let head = "b".repeat(64);
+        let other_head = "c".repeat(64);
+        let mac = resync_state_mac(
+            "s3cret",
+            "new-master",
+            "commit",
+            "127.0.0.1:1667",
+            2,
+            "journal-source",
+            5,
+            &head,
+            1234,
+            &state_digest,
+            now,
+        );
+        assert_eq!(
+            verify_resync_state(
+                "s3cret",
+                "new-master",
+                "commit",
+                "127.0.0.1:1667",
+                "2",
+                "journal-source",
+                "5",
+                &head,
+                "1234",
+                &state_digest,
+                &now.to_string(),
+                &mac,
+                300,
+            ),
+            Ok(ResyncStateClaims {
+                name: "new-master".to_string(),
+                role: "commit".to_string(),
+                address: "127.0.0.1:1667".to_string(),
+                epoch: 2,
+                journal: "journal-source".to_string(),
+                cursor: 5,
+                head: head.clone(),
+                state_ts: 1234,
+                state_digest: state_digest.clone(),
+            })
+        );
+        for (name, role, address, epoch, journal, cursor, head, state_ts, digest) in [
+            ("other-master", "commit", "127.0.0.1:1667", "2", "journal-source", "5", head.as_str(), "1234", state_digest.as_str()),
+            ("new-master", "standby", "127.0.0.1:1667", "2", "journal-source", "5", head.as_str(), "1234", state_digest.as_str()),
+            ("new-master", "commit", "127.0.0.1:1668", "2", "journal-source", "5", head.as_str(), "1234", state_digest.as_str()),
+            ("new-master", "commit", "127.0.0.1:1667", "3", "journal-source", "5", head.as_str(), "1234", state_digest.as_str()),
+            ("new-master", "commit", "127.0.0.1:1667", "2", "other-journal", "5", head.as_str(), "1234", state_digest.as_str()),
+            ("new-master", "commit", "127.0.0.1:1667", "2", "journal-source", "6", head.as_str(), "1234", state_digest.as_str()),
+            ("new-master", "commit", "127.0.0.1:1667", "2", "journal-source", "5", other_head.as_str(), "1234", state_digest.as_str()),
+            ("new-master", "commit", "127.0.0.1:1667", "2", "journal-source", "5", head.as_str(), "1235", state_digest.as_str()),
+            ("new-master", "commit", "127.0.0.1:1667", "2", "journal-source", "5", head.as_str(), "1234", other_digest.as_str()),
+        ] {
+            assert!(
+                verify_resync_state(
+                    "s3cret",
+                    name,
+                    role,
+                    address,
+                    epoch,
+                    journal,
+                    cursor,
+                    head,
+                    state_ts,
+                    digest,
+                    &now.to_string(),
+                    &mac,
+                    300,
+                )
+                .is_err(),
+                "tampered resync state was accepted: {name} {role} {address} {epoch} {journal} {cursor}"
+            );
+        }
+        assert!(verify_resync_state(
+            "s3cret",
+            "new-master",
+            "commit",
+            "127.0.0.1:1667",
+            "2",
+            "journal-source",
+            "5",
+            &head,
+            "1234",
+            &state_digest,
+            &now.saturating_sub(301).to_string(),
+            &mac,
+            300,
+        )
+        .is_err());
+        // Cursor zero must carry no chain digest, while a nonzero cursor needs one.
+        let zero_mac = resync_state_mac(
+            "s3cret",
+            "new-master",
+            "commit",
+            "127.0.0.1:1667",
+            2,
+            "",
+            0,
+            "",
+            0,
+            &state_digest,
+            now,
+        );
+        assert!(verify_resync_state(
+            "s3cret",
+            "new-master",
+            "commit",
+            "127.0.0.1:1667",
+            "2",
+            "",
+            "0",
+            "",
+            "0",
+            &state_digest,
+            &now.to_string(),
+            &zero_mac,
+            300,
+        )
+        .is_ok());
+        assert!(verify_resync_state(
+            "s3cret",
+            "new-master",
+            "commit",
+            "127.0.0.1:1667",
+            "2",
+            "",
+            "0",
+            &head,
+            "0",
+            &state_digest,
+            &now.to_string(),
+            &zero_mac,
             300,
         )
         .is_err());
