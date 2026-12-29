@@ -7,9 +7,10 @@ per-task acceptance checks that need multi-step interaction (noted below).
 
 Index status (2026-12-29): 1690 numbered records are present, contiguous
 1-1690, and every record stays named below. Records 1681-1690 cover replication
-failover (#688) and 1701-1703 add the multi-target Rename/Move and Change
-Filetype batch (#673 M3); 1691-1700 stay reserved for another lane, so the
-contiguous check reports that gap until those records land. The ranges 1357-1560 are listed by their owning
+failover (#688), 1701-1703 add the multi-target Rename/Move and Change Filetype
+batch (#673 M3), and 1704-1705 add the aggregate File Properties window
+(#673 M4); 1691-1700 stay reserved for another lane, so the contiguous check
+reports that gap until those records land. The ranges 1357-1560 are listed by their owning
 batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
 chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
@@ -20,8 +21,8 @@ multi-target tools, 1640-1643 the executable-bit parity fix, 1644-1647 the
 resident-state measurement, 1648-1653 the measurement confidence pass,
 1654-1660 the batch 19 fixes, 1661-1670 replication topology and status
 (#687), 1671-1680 character-set conversion (#676), 1681-1690 replication
-failover (#688), and 1701-1703 the multi-target Rename/Move and Change Filetype
-batch (#673 M3).
+failover (#688), 1701-1703 the multi-target Rename/Move and Change Filetype
+batch (#673 M3), and 1704-1705 aggregate File Properties (#673 M4).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4768,3 +4769,16 @@ docs, boundary and summary.
 | [`1688-688-docs.txt`](1688-688-docs.txt) | #688 | Updates to replication docs, plans index, decision 0013 status, client help and this evidence index. |
 | [`1689-688-boundary.txt`](1689-688-boundary.txt) | #688 | Existing snapshot, journal, forwarding, replay, topology and failback behaviour unchanged; #689 remains. |
 | [`1690-688-summary.txt`](1690-688-summary.txt) | #688 | Summary of B1-B6 and remaining reverse resync. |
+
+## Aggregate File Properties window (issue #673 M4, 2026-12-29)
+
+File Properties now opens one aggregate window for a multi-file selection
+(bounded at 20 with a visible notice), with a per-file list and detail pane
+fed by one fstat per depot file matched by depotFile. Missing records stay
+explicit errors and no value is borrowed or invented. Records 1704-1705 hold
+the design, tests, checks and the live frame.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1704-673-m4-properties.txt`](1704-673-m4-properties.txt) | #673 | Aggregate window design, per-file fstat matching and explicit missing-record errors, focused tests, frame and checks. |
+| [`1705-673-m4-properties-batch.png`](1705-673-m4-properties-batch.png) | #673 | "File Properties: 2 files" with hello.txt and main.rs listed; hello.txt selected with live read-only fstat rows and Refresh/Copy Selected/Close. |
