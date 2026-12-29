@@ -109,3 +109,13 @@ jobs:
             -ServerExe (Join-Path $root 'forcecraft.exe') `
             -ClientExe (Join-Path $root 'fcc.exe') `
             -InstallerPath (Join-Path $root 'install-server-windows.ps1')
+      - name: Run Windows user installer smoke from unpacked release archive
+        shell: pwsh
+        run: |
+          $root = $env:FORCECRAFT_WINDOWS_RELEASE
+          if ([string]::IsNullOrWhiteSpace($root)) {
+            throw 'FORCECRAFT_WINDOWS_RELEASE is not set'
+          }
+          ./scripts/tests/test-user-installer-windows.ps1 `
+            -InstallerPath (Join-Path $root 'install-user-windows.ps1') `
+            -SourceDir $root

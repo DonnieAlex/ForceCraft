@@ -13,7 +13,7 @@ This guide takes a clean server host to a ForceCraft server that is:
 | Target | Status |
 |---|---|
 | Linux x86_64 | **Supported.** The primary deployment target; `forcecraft-linux-x86_64.tar.gz` is the only release archive with the desktop GUI and platform-integration helper. |
-| Windows x86_64 | **Release archive with five PE binaries.** The flat 16-entry `forcecraft-windows-x86_64.zip` is published beside the Linux tarball with `forcecraft.exe`, `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`, `install-server-windows.ps1`, `install-server-windows.cmd`, `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md`, the SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; only the `forcecraft.exe`/`fcc.exe` service path is live-smoke tested from the unpacked files in GitHub Actions on `windows-latest`, and the checksum is published without a detached signature. Windows desktop association and the single-instance listener remain unsupported, and the proxy, broker and GUI runtime behaviour on Windows is not live-smoke tested. |
+| Windows x86_64 | **Release archive with five PE binaries.** The flat 17-entry `forcecraft-windows-x86_64.zip` is published beside the Linux tarball with `forcecraft.exe`, `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`, `install-server-windows.ps1`, `install-server-windows.cmd`, `install-user-windows.ps1`, `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md`, the SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; only the `forcecraft.exe`/`fcc.exe` service path is live-smoke tested from the unpacked files in GitHub Actions on `windows-latest`, and the checksum is published without a detached signature. Windows desktop association and the single-instance listener remain unsupported, and the proxy, broker and GUI runtime behaviour on Windows is not live-smoke tested. |
 | macOS | **Not supported.** There is no build, package, installer or service integration. See [decision 0007](../docs/decisions/0007-macos-support.md). |
 
 The Windows release archive is flat: every file sits at the archive root beside
@@ -145,7 +145,7 @@ where you prefer to install the unit/service by hand.
 | Component | Notes |
 |---|---|
 | Linux | x86_64, supported target. CI builds and tests in a Rocky Linux 9 container; the released tarball targets Rocky 9 / glibc 2.34 or newer. |
-| Windows | x86_64. The flat 16-entry `forcecraft-windows-x86_64.zip` release archive ships the server, proxy, broker, CLI client and desktop client as Windows x86_64 PE executables, plus `install-server-windows.ps1`, `install-server-windows.cmd`, installation guide, service checklist, SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; the packaged `forcecraft.exe`/`fcc.exe` service install/start/stop/protocol/uninstall path is live-smoke tested from the unpacked archive on `windows-latest`, and the checksum is checksum-only. Windows desktop association and the single-instance listener remain unsupported, and the proxy, broker and GUI runtime behaviour on Windows is not live-smoke tested. |
+| Windows | x86_64. The flat 17-entry `forcecraft-windows-x86_64.zip` release archive ships the server, proxy, broker, CLI client and desktop client as Windows x86_64 PE executables, plus `install-server-windows.ps1`, `install-server-windows.cmd`, `install-user-windows.ps1`, installation guide, service checklist, SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; the packaged `forcecraft.exe`/`fcc.exe` service install/start/stop/protocol/uninstall path is live-smoke tested from the unpacked archive on `windows-latest`, and the checksum is checksum-only. Windows desktop association and the single-instance listener remain unsupported, and the proxy, broker and GUI runtime behaviour on Windows is not live-smoke tested. |
 | macOS | Not supported: no build, package, installer or service integration ([decision 0007](../docs/decisions/0007-macos-support.md)). |
 | Rust toolchain | Only when building from source (`cargo`, `rustc`). |
 | Official `p4` client | Needed on the admin workstation for every administrative command. |
@@ -390,7 +390,7 @@ or, in proxy-terminates-TLS mode, without `, TLS`.
 
 The Windows server (`forcecraft.exe`), CLI client (`fcc.exe`) and native
 service install/start/stop/protocol/uninstall path are published in the flat
-16-entry `forcecraft-windows-x86_64.zip` and live-smoke tested from its unpacked
+17-entry `forcecraft-windows-x86_64.zip` and live-smoke tested from its unpacked
 files on `windows-latest` in GitHub Actions. The archive also ships
 `forcecraft-proxy.exe`, `forcecraft-broker.exe` and `forcecraft-gui.exe` for
 binary/package parity with the Linux tarball; all five executables are
@@ -426,6 +426,15 @@ pwsh -NoLogo -NoProfile -File .\scripts\tests\test-windows-service-smoke.ps1 `
 `install-server-windows.cmd` in the archive is the elevated-prompt wrapper for
 the same PowerShell installer.
 
+For a final user who only needs the command-line client and the desktop client
+without administrator rights, run `install-user-windows.ps1` from the same
+unpacked archive. It installs `fcc.exe` and `forcecraft-gui.exe` into
+`%LOCALAPPDATA%\ForceCraft\bin`, adds that directory once to the user `Path`,
+writes an embedded original ForceCraft icon, and creates a Start Menu shortcut;
+`-NoGui` / `--no-gui`, `-NoCli` / `--no-cli` and `-Uninstall` / `--uninstall`
+scope the action, and `-WhatIf` previews it. It does not register a desktop file
+association or a single-instance listener.
+
 Defaults:
 
 - binary: `C:\Program Files\ForceCraft\forcecraft.exe`
@@ -452,10 +461,14 @@ Operate it with `Get-Service ForceCraft`, `Restart-Service ForceCraft`, and
 `Stop-Service ForceCraft`. Remove it with:
 
 ```powershell
+# remove the service, firewall rule, binary, env file, data and config:
 .\install-server-windows.ps1 -Uninstall
-# also delete state and config:
-.\install-server-windows.ps1 -Uninstall -Purge
+# keep data and config instead:
+.\install-server-windows.ps1 -Uninstall -KeepState
 ```
+
+`-Purge` is accepted with `-Uninstall` for compatibility and is redundant with
+the default full cleanup.
 
 From a source checkout, use `.\scripts\install-server-windows.ps1` for the same
 commands.

@@ -5,17 +5,21 @@ Install the ForceCraft server as a native Windows service.
 
 .DESCRIPTION
 Status: shipped in the flat `forcecraft-windows-x86_64.zip` release archive and
-CI-verified from a source checkout and from the unpacked archive on
-windows-latest for the Windows server and CLI client. Linux x86_64 remains the
-supported deployment target and the only archive with the desktop GUI and
-platform-integration helper; the Windows archive checksum is published without
-a detached signature, and there is no Windows GUI, desktop association or
-single-instance listener.
+CI-verified from the unpacked archive on windows-latest. The archive ships all
+five release executables, but only the server/CLI service path is live-smoke
+tested on Windows; Windows desktop association and the single-instance listener
+remain unsupported, and the archive checksum is checksum-only.
 
 Copies forcecraft.exe, creates the data/config directories, writes the service
 environment, installs the service with automatic start and restart-on-failure,
 and optionally opens the firewall. The service runs the binary with --service,
 which uses the Windows service dispatcher built into ForceCraft.
+
+-Uninstall removes the service, firewall rule, installed binary, environment
+file, data and configuration directories by default, undoing the install.
+Use -KeepState with -Uninstall to retain the data and configuration directories.
+-Purge is accepted for compatibility and is redundant with the default full
+cleanup.
 
 Use -WhatIf to inspect every action without changing the host. Run from an
 elevated PowerShell window unless -WhatIf is used.
@@ -40,6 +44,9 @@ the Log on as a service right and a password.
 
 .EXAMPLE
 .\install-server-windows.ps1 -Uninstall
+
+.EXAMPLE
+.\install-server-windows.ps1 -Uninstall -KeepState
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Low')]
 param(
@@ -62,6 +69,7 @@ param(
     [switch]$OpenFirewall,
     [switch]$Force,
     [switch]$Uninstall,
+    [switch]$KeepState,
     [switch]$Purge
 )
 
@@ -222,6 +230,11 @@ if ($Uninstall) {
         }
     }
     if ($Purge) {
+        Write-Step '-Purge is accepted for compatibility; full cleanup is now the default.'
+    }
+    if ($KeepState) {
+        Write-Step "state kept in $DataDir and $ConfigDir"
+    } else {
         if ($PSCmdlet.ShouldProcess($DataDir, 'Remove server state')) {
             if (Test-Path -LiteralPath $DataDir) {
                 Remove-Item -LiteralPath $DataDir -Recurse -Force
@@ -232,8 +245,7 @@ if ($Uninstall) {
                 Remove-Item -LiteralPath $ConfigDir -Recurse -Force
             }
         }
-    } else {
-        Write-Step "state kept in $DataDir and $ConfigDir"
+        Write-Step 'removed server state and configuration'
     }
     Write-Step "uninstalled $ServiceName"
     exit 0

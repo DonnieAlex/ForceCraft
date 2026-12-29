@@ -1,13 +1,14 @@
 # Windows service install smoke checklist
 
-Status: **The flat 16-entry Windows x86_64 release archive
+Status: **The flat 17-entry Windows x86_64 release archive
 `forcecraft-windows-x86_64.zip` is published beside the Linux tarball with the
-same five release executables, PE-checked and string-scanned, and its
-`forcecraft.exe`/`fcc.exe` service path is live-smoke tested from the unpacked
-archive on `windows-latest` in CI. The archive checksum is published without a
-detached signature. Windows desktop association and the single-instance
-listener remain unsupported, and the runtime behaviour of the proxy, broker and
-GUI executables on Windows is not live-smoke tested.** Linux x86_64 remains the
+same five release executables, SBOM and notice set, PE-checked and
+string-scanned. Its `forcecraft.exe`/`fcc.exe` service path and the per-user
+`install-user-windows.ps1` install/uninstall path are live-smoke tested from
+the unpacked archive on `windows-latest` in CI. The archive checksum is
+published without a detached signature. Windows desktop association and the
+single-instance listener remain unsupported, and the runtime behaviour of the
+proxy, broker and GUI executables on Windows is not live-smoke tested.** Linux x86_64 remains the
 supported deployment target and the only archive with the desktop
 platform-integration helper. This page records the repeatable checklist and
 separates what the live runs verified from what remains open.
@@ -15,8 +16,9 @@ separates what the live runs verified from what remains open.
 In the release archive the files are flat at the root: `forcecraft.exe`,
 `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`,
 `forcecraft-gui.exe`, `install-server-windows.ps1`,
-`install-server-windows.cmd`, `INSTALLATION_INSTRUCTIONS.md`, this checklist as
-`WINDOWS-SERVICE-SMOKE.md`, the SBOM and the notice set. Paths such as
+`install-server-windows.cmd`, `install-user-windows.ps1`,
+`INSTALLATION_INSTRUCTIONS.md`, this checklist as `WINDOWS-SERVICE-SMOKE.md`,
+the SBOM and the notice set (17 entries). Paths such as
 `scripts/...`, `target\release\...` and `docs/...` in this page describe a
 source checkout; the archive contains the matching flat files. The installer
 defaults `-Source` to `forcecraft.exe` beside the script.
@@ -94,7 +96,7 @@ Expected: the flat archive contains `forcecraft.exe`, `forcecraft-proxy.exe`,
 `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`,
 `install-server-windows.ps1`, `install-server-windows.cmd`,
 `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md`,
-`forcecraft-sbom.cdx.json` and the notice files (16 entries). All five
+`forcecraft-sbom.cdx.json` and the notice files (17 entries). All five
 executables are release-built x86_64 PE binaries; the archive has no
 subdirectories, desktop association, image, icon or registry fragment.
 
@@ -490,8 +492,10 @@ the requested change took effect.
 ```
 
 Expected: the service is stopped and deleted, the firewall rule for the
-recorded port is removed, `C:\Program Files\ForceCraft` is removed, and the data
-and config directories are kept with the message `state kept in ...`.
+recorded port is removed, `C:\Program Files\ForceCraft` is removed, and the
+environment file, data and configuration directories are removed with the
+message `removed server state and configuration`. Plain `-Uninstall` now undoes
+the whole install by default.
 
 Verify:
 
@@ -500,23 +504,26 @@ Get-Service ForceCraft -ErrorAction SilentlyContinue
 Get-NetFirewallRule -DisplayName 'ForceCraft (1666)' -ErrorAction SilentlyContinue
 Test-Path 'C:\Program Files\ForceCraft'
 Test-Path 'C:\ProgramData\ForceCraft\data'
+Test-Path 'C:\ProgramData\ForceCraft\config\forcecraft.env'
 ```
 
-Expected: no service, no firewall rule, `False` for the install directory, and
-`True` for the kept data directory. The uninstall reads `FORCECRAFT_PORT` from
+Expected: no service, no firewall rule, and `False` for the install directory,
+data directory and environment file. The uninstall reads `FORCECRAFT_PORT` from
 the environment file in the configured `-ConfigDir`; with the default config
 path it removes the rule without repeating `-Port`. Repeat `-ServiceName`,
 `-InstallDir`, `-DataDir` and `-ConfigDir` if they were changed at install time.
 
-To remove state and configuration as well:
+To retain data and configuration, pass `-KeepState`:
 
 ```powershell
-.\install-server-windows.ps1 -Uninstall -Purge
+.\install-server-windows.ps1 -Uninstall -KeepState
 ```
 
-Expected: the data and config directories are also removed. The parent
-`C:\ProgramData\ForceCraft` may remain as an empty directory. Confirm the port
-is no longer listening with `Get-NetTCPConnection -LocalPort 1666`.
+Expected: the service, firewall rule and install directory are removed, while
+the data/config directories and environment file stay with the message
+`state kept in ...`. `-Purge` is accepted with `-Uninstall` for compatibility
+and is redundant with the default full cleanup. Confirm the port is no longer
+listening with `Get-NetTCPConnection -LocalPort 1666`.
 
 ## 12. Acceptance record
 
@@ -583,16 +590,19 @@ records 1734-1738.
 
 The release-archive validation in the same workflow builds all five release
 binaries, generates the notices and SBOM, runs
-`scripts/package-release-windows.ps1`, verifies the 16-entry zip with
+`scripts/package-release-windows.ps1`, verifies the 17-entry zip with
 `scripts/check-release-windows-zip.ps1` and its test script, scans all five
 `.exe` files, extracts `forcecraft-windows-x86_64.zip` to a temporary directory
 and runs `scripts/tests/test-windows-service-smoke.ps1` with `-ServerExe`,
-`-ClientExe` and `-InstallerPath` pointing at the unpacked archive. EV-010
-records 1739-1743 hold the layout, workflow, live transcript,
-local checks and summary. The archive and its checksum are checksum-only; no
-detached signature is published for the Windows archive.
+`-ClientExe` and `-InstallerPath` pointing at the unpacked archive, followed by
+`scripts/tests/test-user-installer-windows.ps1` against
+`install-user-windows.ps1`. EV-010 records 1739-1743 hold the earlier archive
+layout, workflow, live transcript, local checks and summary; records 1750-1754
+cover binary/package parity and the user installer. The archive and its
+checksum are checksum-only; no detached signature is published for the Windows
+archive.
 
-### Verified live
+### Verified live in the baseline archive run (before complete-cleanup default)
 
 - release build of all five `.exe` binaries, PE x86_64 checks and string scans
   for all five;

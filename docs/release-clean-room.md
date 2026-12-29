@@ -110,11 +110,11 @@ later.
       before the archive is uploaded. The archive is flat: the helper is run
       from the directory the user unpacks, as described in
       [`os-integration.md`](os-integration.md).
-- [ ] The Windows x86_64 release archive has binary/package parity with the
-      Linux tarball: the same five release-built executables as Windows x86_64
-      PE binaries, the Windows service installer scripts, the flat installation
-      and checklist documents, the SBOM and the complete notice set. The layout
-      is flat and fixed at 16 entries:
+- [ ] The Windows x86_64 release archive has 1:1 binary, SBOM and notice parity
+      with the Linux tarball: the same five release-built executables as
+      Windows x86_64 PE binaries, the platform-specific Windows installer
+      scripts, the flat installation and checklist documents, the SBOM and the
+      complete notice set. The layout is flat and fixed at 17 entries:
 
       ```
       forcecraft-windows-x86_64.zip
@@ -125,6 +125,7 @@ later.
       ├── forcecraft-gui.exe             desktop client (Windows x86_64 PE)
       ├── install-server-windows.ps1     native service installer
       ├── install-server-windows.cmd     elevated-prompt wrapper
+      ├── install-user-windows.ps1       per-user CLI and desktop client installer
       ├── INSTALLATION_INSTRUCTIONS.md   release copy of Server/INSTALLATION_INSTRUCTIONS.md
       ├── WINDOWS-SERVICE-SMOKE.md       release copy of docs/windows-service-smoke.md
       ├── forcecraft-sbom.cdx.json       CycloneDX SBOM
@@ -140,28 +141,31 @@ later.
       the deterministic zip together with its checksum file. It requires the
       release build of all five executables, the generated SBOM and
       `THIRD-PARTY-LICENSES.txt`, asserts PE x86_64 headers for every binary,
-      and rejects non-PE inputs. The Windows archive carries only those 16
-      entries: no desktop registration helper, images, icons, registry
+      and rejects non-PE inputs. The Windows archive carries only those 17
+      entries: no desktop registration helper, separate icon file, registry
       fragment, nested path, build output, cache, editor file or key material.
-      The three added Windows binaries (`forcecraft-proxy.exe`,
+      The three parity binaries (`forcecraft-proxy.exe`,
       `forcecraft-broker.exe` and `forcecraft-gui.exe`) are release-built,
       PE-checked and string-scanned, but their runtime behaviour on Windows is
       not live-smoke tested; only the `forcecraft.exe`/`fcc.exe` service path
-      is. Windows desktop association and the single-instance listener remain
-      unsupported; the Linux tarball remains the only artifact with the
-      platform-integration helper.
+      and the `install-user-windows.ps1` user install/uninstall path are
+      live-smoke tested. Windows desktop association and the single-instance
+      listener remain unsupported; the Linux tarball remains the only artifact
+      with the platform-integration helper.
 - [ ] `scripts/check-release-windows-zip.ps1 forcecraft-windows-x86_64.zip`
       verifies every required entry and its content, the checksum file format
       and digest, the PE headers and x86_64 machine type of all five binaries,
-      the PowerShell parser result and expected options in the installer, the
-      cmd wrapper markers, the flat document references, the SBOM structure and
-      the notice markers, and rejects forbidden or unexpected entries. The
-      throwaway-archive tests in `scripts/tests/test-release-windows-zip.ps1`
-      cover acceptance, missing and forbidden entries, bad checksums, non-PE
-      binaries for every executable, broken installer syntax and deterministic
-      packaging output. The Windows CI workflow scans all five binaries, runs
-      both the tests and the gate, and then extracts the archive and
-      live-smokes the packaged service.
+      the PowerShell parser result and expected options in the service and user
+      installers (including CLI, Start Menu, embedded icon and user Path
+      markers), the cmd wrapper markers, the flat document references, the
+      SBOM structure and the notice markers, and rejects forbidden or
+      unexpected entries. The throwaway-archive tests in
+      `scripts/tests/test-release-windows-zip.ps1` cover acceptance, missing
+      and forbidden entries, bad checksums, non-PE binaries for every
+      executable, broken installer syntax and deterministic packaging output.
+      The Windows CI workflow scans all five binaries, runs both the tests and
+      the gate, and then extracts the archive and live-smokes the packaged
+      service and the user installer.
 - [ ] The matching source drop is built from the same commit with
       `git archive --format=tar.gz --prefix=forcecraft-<version>/ HEAD` and is
       published beside the binary tarball. It contains the tracked tree —
@@ -375,8 +379,9 @@ Record the release version, commit, reviewer, date and any accepted exception:
 
 The counts above record the 0.2.0 sign-off, when the tarball had 14 entries. The
 next release stages `install-gui-desktop-linux.sh` as well (15 entries) and also
-publishes the flat Windows archive `forcecraft-windows-x86_64.zip` (16 entries,
-carrying the same five release binaries as the Linux archive) and its
+publishes the flat Windows archive `forcecraft-windows-x86_64.zip` (17 entries,
+carrying the same five release binaries, SBOM and notice set as the Linux
+archive, plus platform-specific Windows installers) and its
 checksum-only `.sha256` file; the sign-off row must record the counts
 and checksums from the artifacts built for that release. The notice generator
 now includes canonical fallback texts for crates that ship no licence file: as

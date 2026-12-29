@@ -4,11 +4,12 @@
 Test the Windows release archive gate and packaging script with throwaway zips.
 
 .DESCRIPTION
-Builds synthetic 16-entry ForceCraft Windows release archives in a temporary
+Builds synthetic 17-entry ForceCraft Windows release archives in a temporary
 directory, then checks that `scripts/check-release-windows-zip.ps1` accepts a
 complete archive and rejects missing entries, forbidden entries, unexpected
 entries, bad or missing checksums, non-Windows binaries and broken installer
-syntax. It also runs `scripts/package-release-windows.ps1` twice on throwaway
+syntax (including the user installer). It also runs
+`scripts/package-release-windows.ps1` twice on throwaway
 inputs and verifies the output archive is accepted, deterministic and refuses
 a non-PE binary for each of the five shipped executables.
 
@@ -210,6 +211,8 @@ function New-BaseEntries {
         (Join-Path (Join-Path $repoRoot 'scripts') 'install-server-windows.ps1'))
     $entries['install-server-windows.cmd'] = [System.IO.File]::ReadAllText(
         (Join-Path (Join-Path $repoRoot 'scripts') 'install-server-windows.cmd'))
+    $entries['install-user-windows.ps1'] = [System.IO.File]::ReadAllText(
+        (Join-Path (Join-Path $repoRoot 'scripts') 'install-user-windows.ps1'))
     $entries['INSTALLATION_INSTRUCTIONS.md'] = [System.IO.File]::ReadAllText(
         (Join-Path (Join-Path $repoRoot 'Server') 'INSTALLATION_INSTRUCTIONS.md'))
     $entries['WINDOWS-SERVICE-SMOKE.md'] = [System.IO.File]::ReadAllText(
@@ -247,7 +250,7 @@ try {
     $result = Invoke-Script -ScriptPath $checker -Arguments @($good)
     Assert-True ($result.ExitCode -eq 0) 'complete archive passes the gate'
     Assert-Matches $result.Text 'check-release-windows-zip: ok' 'gate prints ok summary'
-    Assert-Matches $result.Text '16 entries' 'gate reports 16 entries'
+    Assert-Matches $result.Text '17 entries' 'gate reports 17 entries'
     Assert-Matches $result.Text 'checksum verified' 'gate reports checksum verified'
 
     foreach ($binary in $peBinaries) {
@@ -302,6 +305,20 @@ try {
     $result = Invoke-Script -ScriptPath $checker -Arguments @($badps)
     Assert-True ($result.ExitCode -ne 0) 'archive with broken installer PowerShell syntax is refused'
     Assert-Matches $result.Text 'install-server-windows\.ps1 parser reported' 'gate reports the installer parser error'
+
+    $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
+    $entries.Remove('install-user-windows.ps1')
+    $missingUser = New-ZipCase -Name 'missing-user-installer' -Entries $entries
+    $result = Invoke-Script -ScriptPath $checker -Arguments @($missingUser)
+    Assert-True ($result.ExitCode -ne 0) 'archive missing install-user-windows.ps1 is refused'
+    Assert-Matches $result.Text 'missing required entry: install-user-windows\.ps1' 'gate names the missing user installer'
+
+    $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
+    $entries['install-user-windows.ps1'] = "param(`n`$broken = `nfunction {"
+    $badUserPs = New-ZipCase -Name 'bad-user-ps' -Entries $entries
+    $result = Invoke-Script -ScriptPath $checker -Arguments @($badUserPs)
+    Assert-True ($result.ExitCode -ne 0) 'archive with broken user installer PowerShell syntax is refused'
+    Assert-Matches $result.Text 'install-user-windows\.ps1 parser reported' 'gate reports the user installer parser error'
 
     $badDigest = Join-Path (Join-Path $sandbox 'cases') 'bad-digest.zip'
     Copy-Item -LiteralPath $good -Destination $badDigest -Force

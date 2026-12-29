@@ -5,12 +5,14 @@ Inspect a ForceCraft Windows x86_64 release archive.
 
 .DESCRIPTION
 Read-only packaging gate for `forcecraft-windows-x86_64.zip`. It verifies the
-flat 16-entry archive layout, the five Windows x86_64 PE binaries (1:1 binary
-and package parity with the Linux release archive), installer scripts,
-documentation, SBOM and notice set, the PE headers of all five binaries, the
-installer PowerShell syntax and expected markers, the checksum file format and
-digest, and rejects non-release entries such as nested paths, build output,
-caches, editor files, images, registry fragments and key material.
+flat 17-entry archive layout, the five Windows x86_64 PE binaries (1:1 binary,
+SBOM and notice parity with the Linux release archive; the three installer
+scripts are platform-specific), installer scripts, documentation, SBOM and
+notice set, the PE headers of all five binaries, the installer PowerShell
+syntax and expected markers (including CLI/Start Menu/icon/PATH expectations),
+the checksum file format and digest, and rejects non-release entries such as
+nested paths, build output, caches, editor files, images, registry fragments
+and key material.
 
 The expected layout is documented in docs/release-clean-room.md, section 4.
 
@@ -65,6 +67,7 @@ $requiredEntries = @(
     'forcecraft-gui.exe',
     'install-server-windows.ps1',
     'install-server-windows.cmd',
+    'install-user-windows.ps1',
     'INSTALLATION_INSTRUCTIONS.md',
     'WINDOWS-SERVICE-SMOKE.md',
     'forcecraft-sbom.cdx.json',
@@ -285,12 +288,47 @@ function Test-EntryContent {
             'Restrict data directory permissions',
             'New-NetFirewallRule',
             '[switch]$Uninstall',
+            '[switch]$KeepState',
+            'removed server state and configuration',
             '[switch]$Purge',
             'NT AUTHORITY\LocalSystem'
         )
         foreach ($needle in $needles) {
             if (-not $Text.Contains($needle)) {
                 Add-Problem "install-server-windows.ps1 does not contain: $needle"
+            }
+        }
+        return
+    }
+    if ($Name -eq 'install-user-windows.ps1') {
+        $tokens = $null
+        $parseErrors = $null
+        [System.Management.Automation.Language.Parser]::ParseInput(
+            $Text, [ref]$tokens, [ref]$parseErrors) | Out-Null
+        $parseErrorList = @($parseErrors)
+        if ($parseErrorList.Count -ne 0) {
+            $first = $parseErrorList[0].Message
+            Add-Problem "install-user-windows.ps1 parser reported $($parseErrorList.Count) error(s): $first"
+        }
+        $needles = @(
+            '#Requires -Version 7.0',
+            'SupportsShouldProcess',
+            '[Alias(''no-gui'')][switch]$NoGui',
+            '[Alias(''no-cli'')][switch]$NoCli',
+            '--uninstall',
+            'HKCU:\Environment',
+            'REG_EXPAND_SZ',
+            'WM_SETTINGCHANGE',
+            'Start Menu\Programs\ForceCraft.lnk',
+            'forcecraft-gui.exe',
+            'fcc.exe',
+            'forcecraft.ico',
+            'forcecraft-mark-256.png',
+            'Assert-SafePaths'
+        )
+        foreach ($needle in $needles) {
+            if (-not $Text.Contains($needle)) {
+                Add-Problem "install-user-windows.ps1 does not contain: $needle"
             }
         }
         return

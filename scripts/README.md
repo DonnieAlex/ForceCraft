@@ -8,21 +8,38 @@
 - `install-server-windows.ps1` performs the equivalent Windows installation and
   creates a native `ForceCraft` service. Run it from an elevated PowerShell;
   use `-WhatIf` to preview. `install-server-windows.cmd` is a double-click /
-  elevated-prompt wrapper. Both files ship in the flat
-  the flat 16-entry `forcecraft-windows-x86_64.zip` release archive beside all
-  five Windows x86_64 PE executables (`forcecraft.exe`, `forcecraft-proxy.exe`,
-  `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`), the installation
-  guide, the service checklist, the SBOM and the notice set; `-Source` defaults
-  to `forcecraft.exe` beside the script. All five binaries are release-built,
-  PE-checked and string-scanned; only the `forcecraft.exe`/`fcc.exe` service
-  path is live-smoke tested from the unpacked files on `windows-latest`. The
-  checksum is checksum-only, Windows desktop association and the
-  single-instance listener remain unsupported, and the runtime behaviour of
-  the proxy, broker and GUI binaries on Windows is not live-smoke tested. The
-  live smoke script is
+  elevated-prompt wrapper. `-Uninstall` removes the service, firewall rule,
+  installed binary, environment file, data and configuration directories by
+  default; add `-KeepState` to retain data/config, while `-Purge` stays accepted
+  as a compatibility no-op. Both files ship in the flat 17-entry
+  `forcecraft-windows-x86_64.zip` release archive beside all five Windows
+  x86_64 PE executables (`forcecraft.exe`, `forcecraft-proxy.exe`,
+  `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`), the per-user
+  `install-user-windows.ps1` installer, the installation guide, the service
+  checklist, the SBOM and the notice set; `-Source` defaults to
+  `forcecraft.exe` beside the script. All five binaries are release-built,
+  PE-checked and string-scanned; the `forcecraft.exe`/`fcc.exe` service path is
+  live-smoke tested from the unpacked files on `windows-latest`. The checksum
+  is checksum-only, Windows desktop association and the single-instance
+  listener remain unsupported, and the runtime behaviour of the proxy, broker
+  and GUI binaries on Windows is not live-smoke tested. The live smoke script is
   `scripts/tests/test-windows-service-smoke.ps1` (it accepts `-ServerExe`,
   `-ClientExe` and `-InstallerPath`) and the checklist is
   [`docs/windows-service-smoke.md`](../docs/windows-service-smoke.md).
+
+- `install-user-windows.ps1` installs `fcc.exe` and `forcecraft-gui.exe` for a
+  final Windows user without administrator rights. It looks beside the script
+  first, then in `-SourceDir`, copies both into `%LOCALAPPDATA%\ForceCraft\bin`,
+  adds that directory once to the user `Path` in `HKCU:\Environment` while
+  preserving `REG_EXPAND_SZ` and broadcasting `WM_SETTINGCHANGE`, writes an
+  embedded original ForceCraft icon derived from `assets/logo/forcecraft-mark-256.png`
+  (provenance in [`../ASSETS.md`](../ASSETS.md)), and creates
+  `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ForceCraft.lnk`. `-NoGui` /
+  `--no-gui` and `-NoCli` / `--no-cli` scope either operation;
+  `-Uninstall` / `--uninstall` removes the managed files, shortcut, icon, exact
+  Path entry and empty directories, and refuses paths outside those user
+  locations. `-WhatIf` is side-effect free. The live check is
+  `scripts/tests/test-user-installer-windows.ps1`.
 
 Only one server process should own a given state directory.
 
@@ -554,11 +571,12 @@ the surrounding release gate are in
 
 # Windows release archive packaging and inspection
 
-`package-release-windows.ps1` stages the flat 16-entry Windows archive layout
+`package-release-windows.ps1` stages the flat 17-entry Windows archive layout
 (the five Windows x86_64 PE executables `forcecraft.exe`,
 `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe` and
-`forcecraft-gui.exe`, matching the Linux release binary set, plus both installer
-scripts, installation guide, service checklist, SBOM and notice set) under
+`forcecraft-gui.exe`, matching the Linux release binary set, plus the three
+Windows installer scripts, installation guide, service checklist, SBOM and
+notice set) under
 `target/windows-release` and writes deterministic
 `forcecraft-windows-x86_64.zip` plus a standard `sha256sum` checksum file. It
 validates the x86_64 PE headers of all five binaries and refuses a non-PE
@@ -573,16 +591,18 @@ pwsh -NoLogo -NoProfile -File scripts/check-release-windows-zip.ps1 `
 pwsh -NoLogo -NoProfile -File scripts/tests/test-release-windows-zip.ps1
 ```
 
-`check-release-windows-zip.ps1` verifies the flat 16-entry layout, required
-entries and content markers, the PowerShell parser result and installer
-options, the cmd wrapper, SBOM structure, PE x86_64 headers for all five
+`check-release-windows-zip.ps1` verifies the flat 17-entry layout, required
+entries and content markers, the PowerShell parser result and service/user
+installer options (including CLI, Start Menu, icon and user Path markers), the
+cmd wrapper, SBOM structure, PE x86_64 headers for all five
 binaries, checksum format/digest and the absence of forbidden entries (nested
 paths, build output, caches, editor files, images, icons, registry fragments,
 keys and environment files). The throwaway-archive test covers good, missing
 and non-PE cases for every executable, forbidden, unexpected, bad checksum,
 broken-installer and deterministic-packaging cases. The
-workflow `.github/workflows/windows.yaml` runs the packaging, gate, scan and
-live service smoke from the unpacked archive; `.github/workflows/build.yaml`
+workflow `.github/workflows/windows.yaml` runs the packaging, gate, scan, live
+service smoke and live user-installer smoke from the unpacked archive;
+`.github/workflows/build.yaml`
 publishes the archive and checksum in the `windows-package` job without
 Actions artifacts. The Windows checksum is checksum-only; optional signing
 covers the Linux and source checksum files.

@@ -2,14 +2,15 @@
 
 Status: **Linux x86_64 is the supported deployment target and the only
 platform with the desktop integration artifact.** The release also publishes
-the flat 16-entry Windows x86_64 archive `forcecraft-windows-x86_64.zip` with
-the same five release executables as the Linux tarball, built as x86_64 PE
-binaries. All five are PE-checked and string-scanned; only the
-`forcecraft.exe`/`fcc.exe` service path is live-smoke tested from the unpacked
-archive in CI on `windows-latest`, and the checksum is published without a
-detached signature. Windows desktop association and the single-instance
-listener remain unsupported, and the Windows installer is not in the Linux
-tarball. macOS is not supported; the scope and the prerequisites for any future
+the flat 17-entry Windows x86_64 archive `forcecraft-windows-x86_64.zip` with
+the same five release executables, SBOM and notice set as the Linux tarball,
+built as x86_64 PE binaries. All five are PE-checked and string-scanned; the
+`forcecraft.exe`/`fcc.exe` service path and the per-user
+`install-user-windows.ps1` install/uninstall path are live-smoke tested from
+the unpacked archive in CI on `windows-latest`, and the checksum is published
+without a detached signature. Windows desktop association and the
+single-instance listener remain unsupported, and the Windows installers are not
+in the Linux tarball. macOS is not supported; the scope and the prerequisites for any future
 support are recorded in [decision 0007](decisions/0007-macos-support.md).
 
 This page records what the desktop client and the installers actually do with
@@ -217,11 +218,14 @@ Windows has no socket listener, so each GUI launch would be a separate process
 and window, and a launch path would be applied in that new process. No Windows
 desktop association file or registry fragment exists, and Windows
 single-instance focus is not supported. For binary/package parity with the
-Linux archive, the flat 16-entry `forcecraft-windows-x86_64.zip` release archive
+Linux archive, the flat 17-entry `forcecraft-windows-x86_64.zip` release archive
 ships all five Windows x86_64 PE executables — `forcecraft.exe`,
 `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe` and
 `forcecraft-gui.exe` — beside the native service installer scripts, the
-installation guide, the service checklist, the SBOM and the notice set. Every
+per-user `install-user-windows.ps1` installer (CLI in the user bin directory on
+Path, desktop client with a Start Menu shortcut and an embedded original icon;
+no desktop association), the installation guide, the service checklist, the
+SBOM and the notice set. Every
 binary is release-built, PE-checked and string-scanned, but the runtime
 behaviour of `forcecraft-proxy.exe`, `forcecraft-broker.exe` and
 `forcecraft-gui.exe` on Windows is not live-smoke tested; the packaged
