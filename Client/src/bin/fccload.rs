@@ -355,6 +355,7 @@ fn main() {
                 print_output: None,
                 print_range: None,
                 ignore_rules: forcecraft_client::utils::IgnoreRules::empty(&cwd),
+                charset: forcecraft_client::charset::Charset::Utf8,
             };
             let _ = std::thread::Builder::new()
                 .name(format!("fccload-{index}"))

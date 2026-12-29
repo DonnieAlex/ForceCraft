@@ -153,6 +153,7 @@ fn run_case_range(
         print_output: None,
         print_range,
         ignore_rules: forcecraft_client::utils::IgnoreRules::empty(&temporary),
+        charset: forcecraft_client::charset::Charset::Utf8,
     };
     let mut ui = CaptureUi {
         out: Vec::new(),

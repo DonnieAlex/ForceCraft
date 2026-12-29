@@ -4,6 +4,7 @@
 //! supports plain TCP and TLS with trust-on-first-use, and covers the common
 //! workspace and administration commands implemented by the ForceCraft server.
 
+use forcecraft_client::charset::Charset;
 use forcecraft_client::config;
 use forcecraft_client::net::{self, ProxyConfig, ServerAddr, TrustStore};
 use forcecraft_client::output::{self, Format, OutputOptions, Record};
@@ -471,6 +472,7 @@ fn real_main(
         print_output: None,
         print_range: None,
         ignore_rules,
+        charset: Charset::Utf8,
     };
 
     let mut exit = 0;

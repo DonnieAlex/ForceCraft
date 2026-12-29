@@ -1,6 +1,7 @@
 //! One protocol session: command framing, prompts, file transfer, and spec
 //! exchange. A session is opened per command, matching the server's model.
 
+use crate::charset::Charset;
 use crate::net::{self, CancelToken, Conn, ProxyConfig, ServerAddr, TicketStore, TrustStore};
 use crate::output::{self, OutputOptions, Record};
 use crate::protocol::{decode, encode, Message};
@@ -263,6 +264,8 @@ pub struct Config {
     /// Effective ignore rules used when the server asks the client to enumerate
     /// workspace files for add, reconcile or status.
     pub ignore_rules: crate::utils::IgnoreRules,
+    /// Negotiated text-body character set for this connection.
+    pub charset: Charset,
 }
 
 pub struct Outcome {
@@ -696,7 +699,7 @@ impl<'a> Session<'a> {
             .put("os", "UNIX")
             .put("locale", "C")
             .put("user", self.cfg.user.as_str())
-            .put("charset", "1")
+            .put("charset", self.cfg.charset.marker())
             .put("utf8bom", "1")
             .put("clientCase", "0")
             .put("func", func);
@@ -1588,7 +1591,7 @@ impl<'a> Session<'a> {
             let safe = self.safe_workspace_path(&path);
             let detected = safe
                 .as_deref()
-                .map(detect_add_filetype)
+                .map(|path| detect_add_filetype_with(path, self.cfg.charset))
                 .unwrap_or_else(|| "text".to_string());
             let meta = safe.and_then(|safe| fs::metadata(safe).ok());
             let status = if meta.is_some() { "exists" } else { "missing" };
@@ -1960,7 +1963,7 @@ impl<'a> Session<'a> {
             reply.put(format!("file{i}"), file.as_str());
             reply.put(
                 format!("type{i}"),
-                detect_local_filetype(Path::new(file)).as_str(),
+                detect_local_filetype_with(Path::new(file), self.cfg.charset).as_str(),
             );
         }
         reply
@@ -2138,7 +2141,12 @@ fn set_mtime(path: &Path, secs: i64) {
 /// The first 1 KiB is inspected: a NUL or invalid UTF-8 marks binary storage,
 /// and the Unix execute bit adds `+x`. The result is deterministic for the
 /// same file bytes and mode.
+#[cfg(test)]
 fn detect_local_filetype(path: &Path) -> String {
+    detect_local_filetype_with(path, Charset::Utf8)
+}
+
+fn detect_local_filetype_with(path: &Path, charset: Charset) -> String {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(_) => return "text".to_string(),
@@ -2159,7 +2167,11 @@ fn detect_local_filetype(path: &Path) -> String {
         }
     }
     let sample = &prefix[..read];
-    let binary = sample.contains(&0) || std::str::from_utf8(sample).is_err();
+    let binary = sample.contains(&0)
+        || match charset {
+            Charset::Utf8 => std::str::from_utf8(sample).is_err(),
+            Charset::Iso8859_1 => false,
+        };
     let mut kind = if binary { "binary" } else { "text" }.to_string();
     #[cfg(unix)]
     {
@@ -2175,12 +2187,17 @@ fn detect_local_filetype(path: &Path) -> String {
 /// the bytes, but the local executable bit is not folded into the revision
 /// type: a plain add keeps the file read-only after sync, and only an explicit
 /// type request (`-t`) or a typemap row can make the depot copy executable.
-fn detect_add_filetype(path: &Path) -> String {
-    let detected = detect_local_filetype(path);
+fn detect_add_filetype_with(path: &Path, charset: Charset) -> String {
+    let detected = detect_local_filetype_with(path, charset);
     match detected.split_once('+') {
         Some((base, _)) => base.to_string(),
         None => detected,
     }
+}
+
+#[cfg(test)]
+fn detect_add_filetype(path: &Path) -> String {
+    detect_add_filetype_with(path, Charset::Utf8)
 }
 
 /// Find an opening `%'` that begins a quoted literal block. A `%'` that is
@@ -3445,6 +3462,7 @@ mod tests {
             print_output: None,
             print_range: None,
             ignore_rules: crate::utils::IgnoreRules::empty(std::env::temp_dir()),
+            charset: Charset::Utf8,
         }
     }
 
