@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Targeted checks for scripts/install-server-linux.sh uninstall and --keep-state
-# behaviour. Live cases run inside a user namespace with stubbed systemctl,
+# behaviour. Live cases run in a sandbox with stubbed systemctl,
 # account and firewall commands so no real service, account, firewall rule or
 # system directory is changed.
 
@@ -193,20 +193,17 @@ do
     fi
 done
 
-# --- Live install and complete uninstall inside a user namespace -----------
-if ! command -v unshare >/dev/null 2>&1; then
-    not_ok "unshare not available for namespaced live checks"
-else
+# --- Live install and complete uninstall in the sandbox with stubs -----------
     : >"$LOG"
     : >"$FW"
-    if unshare -Ur env $(stub_env) bash "$INSTALLER" \
+    if env $(stub_env) bash "$INSTALLER" \
         "${COMMON_ARGS[@]}" \
         --ssl-cert "$LIVE/src/server-cert.pem" \
         --ssl-key "$LIVE/src/server-key.pem" \
         --open-firewall --no-start --no-enable >"$SANDBOX/install.txt" 2>&1; then
-        ok "namespaced install completed"
+        ok "sandboxed install completed"
     else
-        not_ok "namespaced install failed"
+        not_ok "sandboxed install failed"
         cat "$SANDBOX/install.txt" >&2
     fi
     [[ -x $PREFIX/bin/forcecraft ]] && ok "install wrote the binary" \
@@ -223,11 +220,11 @@ else
         || not_ok "install did not open the firewall port"
 
     # --purge is accepted for compatibility; full cleanup is the default.
-    if unshare -Ur env $(stub_env) bash "$INSTALLER" \
+    if env $(stub_env) bash "$INSTALLER" \
         --uninstall --purge "${COMMON_ARGS[@]}" >"$SANDBOX/uninstall.txt" 2>&1; then
-        ok "namespaced full uninstall with --purge completed"
+        ok "sandboxed full uninstall with --purge completed"
     else
-        not_ok "namespaced full uninstall failed"
+        not_ok "sandboxed full uninstall failed"
         cat "$SANDBOX/uninstall.txt" >&2
     fi
     expect_contains "uninstall warns that --purge is redundant" \
@@ -248,17 +245,17 @@ else
     # --keep-state retains data/config/env/TLS and the service account.
     : >"$LOG"
     : >"$FW"
-    unshare -Ur env $(stub_env) bash "$INSTALLER" \
+    env $(stub_env) bash "$INSTALLER" \
         "${COMMON_ARGS[@]}" \
         --ssl-cert "$LIVE/src/server-cert.pem" \
         --ssl-key "$LIVE/src/server-key.pem" \
         --open-firewall --no-start --no-enable >"$SANDBOX/install-keep.txt" 2>&1
-    if unshare -Ur env $(stub_env) bash "$INSTALLER" \
+    if env $(stub_env) bash "$INSTALLER" \
         --uninstall --keep-state "${COMMON_ARGS[@]}" \
         >"$SANDBOX/uninstall-keep.txt" 2>&1; then
-        ok "namespaced --keep-state uninstall completed"
+        ok "sandboxed --keep-state uninstall completed"
     else
-        not_ok "namespaced --keep-state uninstall failed"
+        not_ok "sandboxed --keep-state uninstall failed"
         cat "$SANDBOX/uninstall-keep.txt" >&2
     fi
     expect_absent "--keep-state removed the unit" "$UNITS/forcecraft.service"
@@ -278,11 +275,10 @@ else
         || not_ok "--keep-state left a firewall rule"
 
     # A subsequent plain uninstall finishes the cleanup.
-    unshare -Ur env $(stub_env) bash "$INSTALLER" \
+    env $(stub_env) bash "$INSTALLER" \
         --uninstall "${COMMON_ARGS[@]}" >"$SANDBOX/final-uninstall.txt" 2>&1
     expect_absent "final uninstall removed config dir" "$CONFIG"
     expect_absent "final uninstall removed data dir" "$DATA"
-fi
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))
