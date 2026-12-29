@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): 1731 numbered records, contiguous 1-1731, and every
+Index status (2026-12-29): 1733 numbered records, contiguous 1-1733, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -19,7 +19,7 @@ failover (#688), 1701-1703 the multi-target Rename/Move and Change Filetype
 batch (#673 M3), 1704-1705 aggregate File Properties (#673 M4), and
 1706-1708 batched Delete Local File and Mark for Add (#673 M5),
 1709-1710 multi-file Revision Graph and Time-lapse input (#673 M6), and
-1721-1731 the internal drag and drop live follow-up (#672).
+1721-1733 the internal drag and drop live follow-up (#672).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4862,8 +4862,11 @@ M4 folder -> folder integrate with Pending refresh, and the folder -> pending
 changelist add/move path. Folder integrate now falls back to the have list
 when the Files view has not been loaded, and the capture helper runs an
 optional after script and enables local workspace IO on its disposable
-loopback server. Records 1721-1731 hold the design and seed notes, frames,
-transcripts, checks and summary.
+loopback server. The follow-up polish fixes the server integrate status line
+to report the actual target/source revisions and refuses dropping a folder
+onto itself. Records 1721-1731 hold the design and seed notes, frames,
+transcripts, checks and summary; 1732-1733 hold the polish fix, focused tests
+and checks.
 
 | Artifact | Task | Observation |
 |---|---|---|
@@ -4878,3 +4881,5 @@ transcripts, checks and summary.
 | [`1729-672-folder-add-move.txt`](1729-672-folder-add-move.txt) | #672 | Transcript: untracked WS/extra/note.txt added and moved into change 3. |
 | [`1730-672-checks.txt`](1730-672-checks.txt) | #672 | GUI suite 560 passed/1 ignored, focused folder tests 6 passed, helper tests 51 passed, cargo check, prose, evidence index and diff checks; PNG validation. |
 | [`1731-672-summary.txt`](1731-672-summary.txt) | #672 | M1-M6 complete, no remaining live gap; bounded folder integrate and server status-line notes. |
+| [`1732-672-integrate-polish.txt`](1732-672-integrate-polish.txt) | #672 | Follow-up polish: integrate status line uses target/source head revisions; folder self-drop refuses with a visible reason; focused tests. |
+| [`1733-672-polish-checks.txt`](1733-672-polish-checks.txt) | #672 | GUI suite 561 passed/1 ignored, focused folder tests 7 passed, server status test 1 passed, helper tests 51 passed, prose, evidence index and diff checks. |

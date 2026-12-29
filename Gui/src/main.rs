@@ -37960,6 +37960,13 @@ impl App {
             );
             return;
         }
+        if source_local.trim_end_matches('/') == dest_local.trim_end_matches('/') {
+            self.drag_refusal(
+                "The source and target name the same folder; drop it on a different folder."
+                    .to_string(),
+            );
+            return;
+        }
         let (arg_sets, skipped) = self.folder_integrate_arg_sets(&source_local, &dest_local);
         if arg_sets.is_empty() {
             self.drag_refusal(format!(
@@ -106347,6 +106354,23 @@ mod internal_drag_folder_tests {
             app.refresh_workspace_after_file_op,
             "the workspace refresh stays queued behind the Pending refresh"
         );
+    }
+
+    #[test]
+    fn a_folder_onto_itself_is_refused() {
+        let dir = ScratchDir::new("folder-self");
+        let src = dir.path.join("src");
+        std::fs::create_dir_all(&src).expect("create source folder");
+        let root = dir.path.display().to_string();
+        let source_local = format!("{root}/src");
+        let destination_local = format!("{root}/src/");
+        let (mut app, _settings) = test_app("drag-folder-self");
+        app.cwd = root;
+        let source = folder("tree:src", "//depot/src", &source_local);
+        let destination = folder("tree:src2", "//depot/src", &destination_local);
+        app.integrate_folder_into_folder(&source, &destination);
+        assert!(app.status.contains("same folder"), "{}", app.status);
+        assert!(app.busy.is_none());
     }
 
     #[test]

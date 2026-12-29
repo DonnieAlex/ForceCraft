@@ -1,0 +1,51 @@
+Internal drag and drop follow-up polish (#672): integrate output and self-drop
+===============================================================================
+
+Scope
+-----
+Two follow-up items found while reviewing the live folder-integrate evidence
+and the folder drop handlers:
+
+1. The server integrate status line always printed source revision #1 and
+   target revision #1, even when the source head was a later revision or the
+   target already existed. Record 1727 captured the pre-fix output
+   `//depot/src/hello.txt#1` while the copied bytes were from source head #2.
+2. Dropping a folder onto itself built integrate pairs for every file and sent
+   them to the server instead of refusing with a visible reason.
+
+Server integrate status line (Server/src/main.rs)
+-------------------------------------------------
+The user-integrate path now reads the existing target head revision while it
+reads the target type. The non-conflict status line uses:
+- `%workRev%` = `#<target head rev>` when the target exists, else `#1`;
+- `%fromRev%` = `#<source head rev>`;
+- `%action%` stays `branch` to match the existing opened-record action.
+The conflict line already used the target and source head revisions; it is
+unchanged.
+
+Focused regression test (lock_enforcement_tests):
+  integrate_status_line_uses_the_source_head_revision
+  Seeds //depot/src.txt with head_rev 5, integrates to a new
+  //depot/new.txt, and asserts the status text contains
+  "//depot/new.txt#1 - branch/" and "from //depot/src.txt#5", plus the opened
+  //depot/new.txt record for ws2. The assertion fails against the old
+  hard-coded #1 output.
+
+Folder self-drop refusal (Gui/src/main.rs)
+------------------------------------------
+integrate_folder_into_folder now compares the trimmed local source and target
+paths after confirming both directories exist. When they name the same folder
+it refuses with:
+  "The source and target name the same folder; drop it on a different folder."
+No batch is started and the refusal is visible through the existing drag
+refusal path (status, Log and notification centre).
+
+Focused unit test (internal_drag_folder_tests):
+  a_folder_onto_itself_is_refused
+  Uses a scratch folder, drops it on the same path with a trailing slash, and
+  asserts the status contains "same folder" and no job is busy.
+
+Residual notes
+--------------
+The folder walk and integrate bounds remain 512 files with a visible truncation
+notice. Existing server opened-record action naming is unchanged.

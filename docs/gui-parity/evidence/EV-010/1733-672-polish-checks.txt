@@ -1,0 +1,41 @@
+Internal drag and drop follow-up polish (#672): checks
+=====================================================
+
+Environment:
+  cd /home/alessio/OpenCodeProjects/p4d/fc-wt-672b
+  CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/gui672b-work/target
+  CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4
+  TMPDIR=/home/alessio/OpenCodeProjects/p4d/gui672b-work/tmp
+  commands prefixed with taskset -c 6,12,17,19
+
+== full GUI suite ==
+  cargo test -p forcecraft-gui -- --test-threads=4
+  test result: ok. 561 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.00s
+
+== focused folder drag tests ==
+  cargo test -p forcecraft-gui internal_drag_folder_tests -- --test-threads=4
+  test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 555 filtered out; finished in 0.08s
+  Includes a_folder_onto_itself_is_refused.
+
+== focused server integrate status test ==
+  cargo test -p forcecraft --bin forcecraft integrate_status_line_uses_the_source_head_revision -- --test-threads=4
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 527 filtered out; finished in 0.05s
+  Asserts the source head revision (#5 in the test) appears in the integrate
+  status line instead of the hard-coded #1.
+
+== screenshot helper tests ==
+  TMPDIR=/home/alessio/OpenCodeProjects/p4d/gui672b-work/tmp \
+    scripts/tests/test-gui-screenshot.sh
+  51 passed, 0 failed
+
+== original prose ==
+  ./scripts/check-original-prose.sh
+  original-prose: ok
+
+== evidence index ==
+  ./scripts/check-evidence-index.sh
+  evidence-index: ok: 1733 numbered files, contiguous 1..1733, all indexed
+
+== diff check ==
+  git diff --check
+  exit 0

@@ -22499,12 +22499,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         // exclusive. A new target inherits the source type;
                         // an existing target keeps its own type even when the
                         // source is `+l`.
-                        let target_type = {
+                        let (target_type, target_head_rev) = {
                             let st = state.read_ok();
-                            st.files
-                                .get(&to_depot)
-                                .map(|rec| rec.head_type.clone())
-                                .filter(|kind| !kind.is_empty())
+                            match st.files.get(&to_depot) {
+                                Some(rec) => (
+                                    Some(rec.head_type.clone())
+                                        .filter(|kind| !kind.is_empty()),
+                                    Some(rec.head_rev),
+                                ),
+                                None => (None, None),
+                            }
                         };
                         let effective_type =
                             target_type.unwrap_or_else(|| source.head_type.clone());
@@ -22631,16 +22635,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .put("decline", "dm-IntegFileFailed")
                                 .put("func", "client-Ack");
                             send(&mut stream, &ack)?;
+                            let work_rev = format!("#{}", target_head_rev.unwrap_or(1));
+                            let from_rev = format!("#{}", source.head_rev);
                             send_message_line(
                                 &mut stream,
                                 "352327942",
                                 "%depotFile%%workRev% - %action%/%'sync'% from %fromFile%%fromRev%",
                                 &[
                                     ("depotFile", &to_depot),
-                                    ("workRev", "#1"),
+                                    ("workRev", &work_rev),
                                     ("action", "branch"),
                                     ("fromFile", &from_depot),
-                                    ("fromRev", "#1"),
+                                    ("fromRev", &from_rev),
                                 ],
                             )?;
                         }
@@ -39389,6 +39395,31 @@ mod lock_enforcement_tests {
             .values()
             .all(|entry| entry.client == "ws1" && entry.depot_file == "//depot/dst.bin"));
         assert!(st.resolves.is_empty());
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn integrate_status_line_uses_the_source_head_revision() {
+        let fixture = fixture("integrate-status", |state, _, _| {
+            state
+                .files
+                .get_mut(&"//depot/src.txt".to_string())
+                .expect("seed source")
+                .head_rev = 5;
+        });
+        let mut integrate = message("user-integrate", "bob", "ws2", &fixture.ws2);
+        integrate.put("", "//depot/src.txt").put("", "//depot/new.txt");
+
+        let frames = run(&fixture.root_s, &fixture.state, &[integrate]);
+
+        let text = frame_text(&frames);
+        assert!(text.contains("//depot/new.txt#1 - branch/"), "{text}");
+        assert!(text.contains("from //depot/src.txt#5"), "{text}");
+        let st = fixture.state.read_ok();
+        assert!(st
+            .opened
+            .values()
+            .any(|entry| entry.depot_file == "//depot/new.txt" && entry.client == "ws2"));
         let _ = std::fs::remove_dir_all(&fixture.root);
     }
 
