@@ -1259,6 +1259,14 @@ fn run_one(
     if command == "clone" {
         return run_clone(opts, base, &server_args, proxy, out, err);
     }
+    if command == "fetch" {
+        return run_fetch(opts, base, &server_args, proxy, out, err);
+    }
+    if command == "push"
+        && dvcs_client::find_local_root(Path::new(&base.cwd)).is_some()
+    {
+        return run_push(opts, base, &server_args, proxy, out, err);
+    }
 
     let mut cfg = base.clone();
     cfg.input_spec = input_spec;
@@ -1506,6 +1514,162 @@ fn run_clone(
         ),
     );
     Ok(0)
+}
+
+fn parse_fetch_args(args: &[String]) -> Result<Option<String>, String> {
+    let mut source: Option<String> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!("fetch: unsupported option '{arg}'"));
+        }
+        if source.replace(arg.clone()).is_some() {
+            return Err("fetch accepts at most one repository or remote".to_string());
+        }
+    }
+    if let Some(name) = &source {
+        if !name.starts_with("//") {
+            return Err(format!(
+                "remote '{name}' is not defined; supply a // repository path or configure a remote"
+            ));
+        }
+        validate_repo_name(name)?;
+    }
+    Ok(source)
+}
+
+fn parse_push_args(args: &[String]) -> Result<Option<String>, String> {
+    let mut target: Option<String> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!(
+                "push: unsupported option '{arg}'; forced updates and deletes are not supported"
+            ));
+        }
+        if target.replace(arg.clone()).is_some() {
+            return Err("push accepts at most one target repository or remote".to_string());
+        }
+    }
+    if let Some(name) = &target {
+        if !name.starts_with("//") {
+            return Err(format!(
+                "remote '{name}' is not defined; supply a // repository path or configure a remote"
+            ));
+        }
+        validate_repo_name(name)?;
+    }
+    Ok(target)
+}
+
+fn run_fetch(
+    opts: &Options,
+    base: &Config,
+    args: &[String],
+    proxy: Option<&ProxyConfig>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
+    let requested = parse_fetch_args(args)?;
+    let root = dvcs_client::find_local_root(Path::new(&base.cwd)).ok_or_else(|| {
+        "fetch must run inside a cloned working copy; run clone first".to_string()
+    })?;
+    let config = dvcs_client::load_local(&root)?;
+    let source = requested.unwrap_or_else(|| config.repo.clone());
+    validate_repo_name(&source)?;
+    let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
+    let session = Session::open_with_proxy(base, &mut ui, proxy)?;
+    let outcome = session
+        .with_output(opts.output)
+        .run(
+            "user-graph",
+            &[
+                "fetch".to_string(),
+                "-n".to_string(),
+                source.clone(),
+            ],
+        )
+        .map_err(command_timeout_error)?;
+    if outcome.error {
+        return Ok(1);
+    }
+    let Some(package) = outcome.dvcs else {
+        return Err("server returned no repository package".to_string());
+    };
+    let summary = dvcs_client::update_fetch(&root, &package, &source)?;
+    for change in &summary.remote_updated {
+        let old = change.old.as_deref().unwrap_or("(new)");
+        write_line(
+            out,
+            &format!("Updated {} {} -> {}.", change.name, old, change.new),
+        );
+    }
+    for change in &summary.local_updated {
+        let old = change.old.as_deref().unwrap_or("(new)");
+        write_line(
+            out,
+            &format!("Fast-forwarded {} {} -> {}.", change.name, old, change.new),
+        );
+    }
+    for change in &summary.tags_created {
+        write_line(out, &format!("Created {} at {}.", change.name, change.new));
+    }
+    for note in &summary.local_kept {
+        report_warning(
+            opts.output,
+            err,
+            &format!("local branch {note} was left unchanged"),
+        );
+    }
+    for note in &summary.divergent {
+        report_warning(
+            opts.output,
+            err,
+            &format!("divergent ref {note} was left unchanged; merge explicitly"),
+        );
+    }
+    write_line(
+        out,
+        &format!(
+            "Fetched {} into {}: {} updated, {} unchanged.",
+            source,
+            root.display(),
+            summary.remote_updated.len() + summary.tags_created.len(),
+            summary.unchanged
+        ),
+    );
+    Ok(if summary.divergent.is_empty() { 0 } else { 1 })
+}
+
+fn run_push(
+    opts: &Options,
+    base: &Config,
+    args: &[String],
+    proxy: Option<&ProxyConfig>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
+    let requested = parse_push_args(args)?;
+    let root = dvcs_client::find_local_root(Path::new(&base.cwd)).ok_or_else(|| {
+        "push must run inside a cloned working copy to push repository refs".to_string()
+    })?;
+    let config = dvcs_client::load_local(&root)?;
+    let target = requested.unwrap_or_else(|| config.repo.clone());
+    validate_repo_name(&target)?;
+    let package = dvcs_client::build_push_package(&root, &target)?;
+    let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
+    let session = Session::open_with_proxy(base, &mut ui, proxy)?;
+    let outcome = session
+        .with_output(opts.output)
+        .with_dvcs_upload(package)
+        .run(
+            "user-graph",
+            &[
+                "push".to_string(),
+                "-n".to_string(),
+                target.clone(),
+            ],
+        )
+        .map_err(command_timeout_error)?;
+    Ok(if outcome.error { 1 } else { 0 })
 }
 
 #[derive(Debug, Default)]
@@ -2766,10 +2930,6 @@ fn is_spec_command(cmd: &str) -> bool {
 /// clone or fetch would leave a workspace that only looks synchronized.
 fn unsupported_dvcs_reason(command: &str) -> Option<&'static str> {
     match command {
-        "fetch" => Some(
-            "fetch is not supported: the server has no Git fetch service, so there is no \
-             remote connection, ref negotiation or object transfer to run",
-        ),
         "remote" => Some(
             "remote is not supported: the client has no remote store, endpoint resolver or \
              transport, so a named record would describe a destination that cannot be \
@@ -2974,15 +3134,7 @@ fn unsupported_dvcs_message(
     remote_spec: Option<&str>,
 ) -> Option<String> {
     let reason = unsupported_dvcs_reason(command)?;
-    let target = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
     let detail = match command {
-        "fetch" => match target {
-            Some(remote) => format!("remote '{remote}' was not contacted"),
-            None => "no remote was supplied and no default remote exists".to_string(),
-        },
         "remote" => remote_detail(args, remote_spec),
         "remotes" => "no records were read, written or created".to_string(),
         "zip" => zip_detail(args),
@@ -2990,7 +3142,7 @@ fn unsupported_dvcs_message(
         _ => "no local workspace was created or changed".to_string(),
     };
     Some(format!(
-        "{reason}; {detail}; supported commands: repo, repos, graph"
+        "{reason}; {detail}; supported commands: repo, repos, graph, init, clone, fetch"
     ))
 }
 
@@ -3205,6 +3357,7 @@ const COMMAND_FUNCS: &[(&str, &str)] = &[
     ("graph", "user-graph"),
     ("init", "user-graph"),
     ("clone", "user-graph"),
+    ("fetch", "user-graph"),
     ("login", "user-login"),
     ("login2", "user-login2"),
     ("logout", "user-logout"),
@@ -4199,9 +4352,9 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     },
     CommandDoc {
         topic: "push",
-        summary: "replicate server state to an edge",
-        usage: "push",
-        detail: "Pushes ForceCraft server state to the edge configured with `FORCECRAFT_EDGE`. This is not a Git repository push, and it transfers no graph commits. It needs a super user and an edge configuration.",
+        summary: "replicate server state or push repository refs from a clone",
+        usage: "push [REPO]",
+        detail: "Outside a cloned working copy this is server state replication to the edge configured with `FORCECRAFT_EDGE`; it is not a Git repository push. Inside a cloned working copy, `push [REPO]` sends the local branches and tags to the named repository, or to the clone origin when omitted, with fast-forward-only atomic ref updates.",
     },
     CommandDoc {
         topic: "repo",
@@ -4232,6 +4385,12 @@ const COMMAND_DOCS: &[CommandDoc] = &[
         summary: "clone a repository into a working copy",
         usage: "clone REPO [TARGET]",
         detail: "Transfers the repository package over the current session, verifies its manifest and pack, installs a local repository under `.fcc/repo.git`, checks out the default branch into TARGET, and saves a matching client specification. Without TARGET the last repository component is used under the current directory. The target must be absent or empty.",
+    },
+    CommandDoc {
+        topic: "fetch",
+        summary: "fetch new history into a cloned working copy",
+        usage: "fetch [REPO]",
+        detail: "Fetches a verified repository package from the named repository, or the clone origin when omitted, into the local repository. Objects are installed, remote-tracking refs advance only on a fast-forward, a clean local branch advances with the working copy, and divergent refs or local commits are reported and left unchanged.",
     },
     CommandDoc {
         topic: "mfa",
@@ -4346,7 +4505,7 @@ const ADMIN_TOPICS: &[&str] = &[
     "failback", "broker",
 ];
 
-const DVCS_TOPICS: &[&str] = &["repo", "repos", "graph", "init", "clone"];
+const DVCS_TOPICS: &[&str] = &["repo", "repos", "graph", "init", "clone", "fetch"];
 
 /// Topics that are meaningful only as help, not as commands.
 const HELP_ONLY_TOPICS: &[&str] = &["commands", "administration", "filetypes", "dvcs"];
@@ -4390,10 +4549,7 @@ fn commands_help() -> String {
         text,
         "Unavailable DVCS names (help explains each refusal; no command runs):"
     );
-    let _ = writeln!(
-        text,
-        "  fetch, remote, remotes    unavailable; help explains each refusal"
-    );
+    let _ = writeln!(text, "  remote, remotes           no remote record store");
     let _ = writeln!(text, "  zip, unzip                no repository package format");
     let _ = writeln!(text);
     let _ = writeln!(
@@ -4610,18 +4766,18 @@ fn dvcs_help() -> String {
     let _ = writeln!(text);
     let _ = writeln!(
         text,
-        "Repository specifications, read-only graph queries, repository init and clone are available."
+        "Repository specifications, read-only graph queries, init, clone and fetch are available; inside a clone, push moves repository refs."
     );
     let _ = writeln!(text);
     render_command_group(&mut text, "Supported repository commands", DVCS_TOPICS);
     let _ = writeln!(text);
     let _ = writeln!(
         text,
-        "`push` and `pull` are server replica operations listed under administration; they do not move graph commits."
+        "`pull` and `push` outside a clone are server replica operations listed under administration."
     );
     let _ = writeln!(
         text,
-        "`fetch`, `remote`, `remotes`, `zip` and `unzip` are refused before connecting so a workspace is never left looking synchronized. Each has its own help topic with the precise reason."
+        "`remote`, `remotes`, `zip` and `unzip` are refused before connecting so a workspace is never left looking synchronized. Each has its own help topic with the precise reason."
     );
     text
 }
@@ -5112,7 +5268,7 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "  fetch                 unavailable here; the command states why"
+        "  fetch                 fetch new history into a cloned working copy"
     );
     let _ = writeln!(
         text,
@@ -5657,14 +5813,14 @@ mod tests {
                 "grouped topic {topic} has no documentation record"
             );
         }
-        for unavailable in ["fetch", "remote, remotes", "zip, unzip"] {
+        for unavailable in ["remote, remotes", "zip, unzip"] {
             assert!(
                 text.contains(unavailable),
                 "unavailable group missing {unavailable}: {text}"
             );
         }
         // An unavailable name must not be presented as a running client command.
-        for unavailable in ["fetch", "remote", "remotes", "zip", "unzip"] {
+        for unavailable in ["remote", "remotes", "zip", "unzip"] {
             assert!(
                 !text
                     .lines()
@@ -6422,26 +6578,47 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_dvcs_commands_explain_the_missing_service() {
-        for (args, expected) in [
-            (&["fetch"][..], "no remote was supplied"),
-            (
-                &["fetch", "git://example.invalid/repo"][..],
-                "remote 'git://example.invalid/repo' was not contacted",
-            ),
-        ] {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = run_and_report(&strings(args), &mut out, &mut err);
-            assert_eq!(code, 1, "{args:?}");
-            assert!(out.is_empty(), "{args:?} wrote to stdout");
-            let text = String::from_utf8_lossy(&err);
-            assert!(text.contains(expected), "{args:?}: {text}");
-            assert!(
-                text.contains("supported commands: repo, repos, graph"),
-                "{args:?}: {text}"
-            );
-        }
+    fn fetch_outside_a_clone_refuses_before_connecting() {
+        let dir = unique_dir("fetch-outside");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&[
+                "-d",
+                dir.to_str().unwrap(),
+                "-p",
+                "127.0.0.1:1",
+                "fetch",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("must run inside a cloned working copy"), "{text}");
+        assert!(!text.contains("Connection refused"), "{text}");
+
+        out.clear();
+        err.clear();
+        let code = run_and_report(
+            &strings(&[
+                "-d",
+                dir.to_str().unwrap(),
+                "-p",
+                "127.0.0.1:1",
+                "fetch",
+                "origin",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("remote 'origin' is not defined"), "{text}");
+        assert!(!text.contains("Connection refused"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6477,7 +6654,7 @@ mod tests {
             let text = String::from_utf8_lossy(&err);
             assert!(text.contains(expected), "{args:?}: {text}");
             assert!(
-                text.contains("supported commands: repo, repos, graph"),
+                text.contains("supported commands: repo, repos, graph, init, clone, fetch"),
                 "{args:?}: {text}"
             );
         }
@@ -6679,6 +6856,20 @@ mod tests {
             parse_clone_args(&strings(&["-n", "//depot/repo/alpha"])).unwrap();
         assert_eq!(source, "//depot/repo/alpha");
         assert!(target.is_none());
+        assert_eq!(parse_fetch_args(&strings(&[])).unwrap(), None);
+        assert_eq!(
+            parse_fetch_args(&strings(&["//depot/repo/alpha"])).unwrap(),
+            Some("//depot/repo/alpha".to_string())
+        );
+        assert!(parse_fetch_args(&strings(&["--force"])).is_err());
+        assert!(parse_fetch_args(&strings(&["origin"])).is_err());
+        assert_eq!(parse_push_args(&strings(&[])).unwrap(), None);
+        assert_eq!(
+            parse_push_args(&strings(&["//depot/repo/beta"])).unwrap(),
+            Some("//depot/repo/beta".to_string())
+        );
+        assert!(parse_push_args(&strings(&["--force"])).is_err());
+        assert!(parse_push_args(&strings(&["origin"])).is_err());
         for bad in [
             strings(&[]),
             strings(&["depot/repo"]),
@@ -6786,7 +6977,11 @@ mod tests {
         assert!(clone.contains("Wire command: user-graph"), "{clone}");
 
         let fetch = help_text(Some("fetch"));
-        assert!(fetch.contains("no Git fetch service"), "{fetch}");
+        assert!(
+            fetch.contains("usage: fcc [global options] fetch [REPO]"),
+            "{fetch}"
+        );
+        assert!(fetch.contains("Wire command: user-graph"), "{fetch}");
 
         for topic in ["remote", "remotes", "zip", "unzip"] {
             let help = help_text(Some(topic));

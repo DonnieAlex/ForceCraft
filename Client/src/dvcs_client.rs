@@ -6,10 +6,11 @@
 //! the same local store.
 
 use crate::dvcs::{
-    parse_package, sha256_hex, valid_oid, valid_ref_name, valid_repo_name, PackageManifest,
-    PackageRef, MAX_PACKAGE_BYTES,
+    encode_package, parse_package, sha256_hex, valid_oid, valid_ref_name, valid_repo_name,
+    PackageManifest, PackageRef, MAX_PACKAGE_BYTES, MAX_PACKAGE_OBJECTS,
 };
-use std::io::Write;
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -283,8 +284,10 @@ fn safe_tree_path(raw: &[u8]) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Materialize one commit into `target` using safe regular files only.
-fn checkout_tree(gitdir: &Path, target: &Path, commit: &str) -> Result<usize, String> {
+fn tree_entries(
+    gitdir: &Path,
+    commit: &str,
+) -> Result<Vec<(PathBuf, String, bool)>, String> {
     let listing = git_output(
         gitdir,
         &["ls-tree", "-r", "-z", "--full-tree", commit],
@@ -315,10 +318,17 @@ fn checkout_tree(gitdir: &Path, target: &Path, commit: &str) -> Result<usize, St
         let path = safe_tree_path(&raw[tab + 1..])?;
         entries.push((path, oid.to_string(), mode == "100755"));
     }
-    let mut count = 0usize;
+    Ok(entries)
+}
+
+fn write_tree_entries(
+    gitdir: &Path,
+    target: &Path,
+    entries: &[(PathBuf, String, bool)],
+) -> Result<usize, String> {
     for (path, oid, executable) in entries {
-        let content = git_output(gitdir, &["cat-file", "blob", &oid], None)?;
-        let destination = target.join(&path);
+        let content = git_output(gitdir, &["cat-file", "blob", oid], None)?;
+        let destination = target.join(path);
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("create {}: {error}", parent.display()))?;
@@ -332,15 +342,20 @@ fn checkout_tree(gitdir: &Path, target: &Path, commit: &str) -> Result<usize, St
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = if executable { 0o755 } else { 0o644 };
+            let mode = if *executable { 0o755 } else { 0o644 };
             let _ = std::fs::set_permissions(
                 &destination,
                 std::fs::Permissions::from_mode(mode),
             );
         }
-        count += 1;
     }
-    Ok(count)
+    Ok(entries.len())
+}
+
+/// Materialize one commit into `target` using safe regular files only.
+fn checkout_tree(gitdir: &Path, target: &Path, commit: &str) -> Result<usize, String> {
+    let entries = tree_entries(gitdir, commit)?;
+    write_tree_entries(gitdir, target, &entries)
 }
 
 /// Install a validated clone package into `target` and return its local config.
@@ -470,10 +485,451 @@ pub fn local_refs(gitdir: &Path) -> Result<Vec<PackageRef>, String> {
     Ok(refs)
 }
 
+/// One ref moved by fetch or recorded in a push package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefChange {
+    pub name: String,
+    pub old: Option<String>,
+    pub new: String,
+}
+
+/// What one fetch changed locally.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchSummary {
+    pub remote_updated: Vec<RefChange>,
+    pub local_updated: Vec<RefChange>,
+    pub tags_created: Vec<RefChange>,
+    pub divergent: Vec<String>,
+    pub local_kept: Vec<String>,
+    pub unchanged: usize,
+}
+
+fn git_optional_ref(gitdir: &Path, name: &str) -> Result<Option<String>, String> {
+    let output = Command::new("git")
+        .arg(format!("--git-dir={}", gitdir.display()))
+        .args(["rev-parse", "--verify", "--quiet", name])
+        .output()
+        .map_err(|error| format!("git is not available: {error}"))?;
+    if output.status.success() {
+        let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !valid_oid(&oid) {
+            return Err(format!("git returned an invalid object id for {name}"));
+        }
+        Ok(Some(oid))
+    } else if output.status.code() == Some(1) {
+        Ok(None)
+    } else {
+        Err(format!(
+            "git rev-parse failed for {name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+fn is_ancestor(gitdir: &Path, old: &str, new: &str) -> Result<bool, String> {
+    let output = Command::new("git")
+        .arg(format!("--git-dir={}", gitdir.display()))
+        .args(["merge-base", "--is-ancestor", old, new])
+        .output()
+        .map_err(|error| format!("git is not available: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "git merge-base failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+fn apply_ref_updates(gitdir: &Path, updates: &[RefChange]) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut input = String::from("start\n");
+    for update in updates {
+        let old = update
+            .old
+            .clone()
+            .unwrap_or_else(|| "0".repeat(update.new.len()));
+        input.push_str(&format!("update {} {} {}\n", update.name, update.new, old));
+    }
+    input.push_str("prepare\ncommit\n");
+    git_output(gitdir, &["update-ref", "--stdin"], Some(input.as_bytes()))?;
+    Ok(())
+}
+
+fn worktree_clean_for_update(
+    gitdir: &Path,
+    target: &Path,
+    old_commit: &str,
+    new_commit: &str,
+) -> Result<bool, String> {
+    let old_entries = tree_entries(gitdir, old_commit)?;
+    let new_entries = tree_entries(gitdir, new_commit)?;
+    let old_paths: HashSet<PathBuf> = old_entries.iter().map(|entry| entry.0.clone()).collect();
+    for (path, oid, _) in &old_entries {
+        let expected = git_output(gitdir, &["cat-file", "blob", oid], None)?;
+        let destination = target.join(path);
+        match std::fs::read(&destination) {
+            Ok(actual) if actual == expected => {}
+            _ => return Ok(false),
+        }
+    }
+    for (path, _, _) in &new_entries {
+        if !old_paths.contains(path) && target.join(path).exists() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn prune_empty_parents(target: &Path, path: &Path) {
+    let meta = meta_dir(target);
+    let mut parent = path.parent();
+    while let Some(dir) = parent {
+        if dir == target || dir == meta || !dir.starts_with(target) {
+            break;
+        }
+        let empty = match std::fs::read_dir(dir) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(_) => false,
+        };
+        if !empty {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        parent = dir.parent();
+    }
+}
+
+fn checkout_tree_update(
+    gitdir: &Path,
+    target: &Path,
+    old_commit: &str,
+    new_commit: &str,
+) -> Result<(), String> {
+    let old_entries = tree_entries(gitdir, old_commit)?;
+    let new_entries = tree_entries(gitdir, new_commit)?;
+    let new_paths: HashSet<PathBuf> = new_entries.iter().map(|entry| entry.0.clone()).collect();
+    write_tree_entries(gitdir, target, &new_entries)?;
+    for (path, _, _) in old_entries {
+        if !new_paths.contains(&path) {
+            let destination = target.join(&path);
+            if destination.exists() {
+                std::fs::remove_file(&destination)
+                    .map_err(|error| format!("remove {}: {error}", destination.display()))?;
+                prune_empty_parents(target, &destination);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Install fetched objects and advance remote-tracking refs on fast-forward.
+/// A divergent ref is reported and left unchanged. A clean local branch that
+/// still matches the old remote-tracking id advances with the working copy;
+/// local commits and modified files keep the local branch unchanged.
+pub fn update_fetch(
+    root: &Path,
+    package_bytes: &[u8],
+    expected_repo: &str,
+) -> Result<FetchSummary, String> {
+    let (manifest, pack) = verify_package(package_bytes)?;
+    if !manifest.repo.eq_ignore_ascii_case(expected_repo) {
+        return Err(format!(
+            "package is for repository '{}', not '{expected_repo}'",
+            manifest.repo
+        ));
+    }
+    let gitdir = git_dir(root);
+    if !gitdir.join("HEAD").is_file() {
+        return Err(format!(
+            "local repository at '{}' is missing; clone the repository first",
+            root.display()
+        ));
+    }
+    if !pack.is_empty() {
+        git_output(&gitdir, &["index-pack", "--stdin", "--strict"], Some(&pack))?;
+    }
+    for entry in &manifest.refs {
+        git_output(
+            &gitdir,
+            &["cat-file", "-e", &format!("{}^{{object}}", entry.oid)],
+            None,
+        )?;
+    }
+    if !manifest.refs.is_empty() {
+        let mut input = String::new();
+        for entry in &manifest.refs {
+            input.push_str(&entry.oid);
+            input.push('\n');
+        }
+        git_output(
+            &gitdir,
+            &["rev-list", "--objects", "--stdin"],
+            Some(input.as_bytes()),
+        )?;
+    }
+    let mut summary = FetchSummary::default();
+    let mut ref_updates: Vec<RefChange> = Vec::new();
+    let mut checkouts: Vec<(String, String)> = Vec::new();
+    for entry in &manifest.refs {
+        if let Some(short) = entry.name.strip_prefix("refs/heads/") {
+            let remote_name = format!("refs/remotes/origin/{short}");
+            let old_remote = git_optional_ref(&gitdir, &remote_name)?;
+            if old_remote.as_deref() == Some(entry.oid.as_str()) {
+                summary.unchanged += 1;
+                continue;
+            }
+            if let Some(old) = old_remote.as_deref() {
+                if !is_ancestor(&gitdir, old, &entry.oid)? {
+                    summary.divergent.push(format!(
+                        "{} (old {}, new {})",
+                        entry.name, old, entry.oid
+                    ));
+                    continue;
+                }
+            }
+            summary.remote_updated.push(RefChange {
+                name: remote_name.clone(),
+                old: old_remote.clone(),
+                new: entry.oid.clone(),
+            });
+            ref_updates.push(RefChange {
+                name: remote_name,
+                old: old_remote.clone(),
+                new: entry.oid.clone(),
+            });
+            let old_local = git_optional_ref(&gitdir, &entry.name)?;
+            if let Some(old_local_oid) = old_local {
+                if old_remote.as_deref() == Some(old_local_oid.as_str()) {
+                    let old_commit = old_remote.clone().unwrap_or_else(|| old_local_oid.clone());
+                    let clean = worktree_clean_for_update(
+                        &gitdir,
+                        root,
+                        &old_commit,
+                        &entry.oid,
+                    )?;
+                    if clean {
+                        let change = RefChange {
+                            name: entry.name.clone(),
+                            old: Some(old_local_oid.clone()),
+                            new: entry.oid.clone(),
+                        };
+                        ref_updates.push(change.clone());
+                        summary.local_updated.push(change);
+                        checkouts.push((old_commit, entry.oid.clone()));
+                    } else {
+                        summary.local_kept.push(format!(
+                            "{} (working copy has local changes)",
+                            entry.name
+                        ));
+                    }
+                } else {
+                    summary.local_kept.push(format!(
+                        "{} (local commits not on the remote)",
+                        entry.name
+                    ));
+                }
+            }
+        } else {
+            let old_local = git_optional_ref(&gitdir, &entry.name)?;
+            if old_local.as_deref() == Some(entry.oid.as_str()) {
+                summary.unchanged += 1;
+                continue;
+            }
+            if let Some(old) = old_local.as_deref() {
+                summary.divergent.push(format!(
+                    "{} (old {}, new {})",
+                    entry.name, old, entry.oid
+                ));
+                continue;
+            }
+            let change = RefChange {
+                name: entry.name.clone(),
+                old: None,
+                new: entry.oid.clone(),
+            };
+            summary.tags_created.push(change.clone());
+            ref_updates.push(change);
+        }
+    }
+    apply_ref_updates(&gitdir, &ref_updates)?;
+    for (old, new) in checkouts {
+        checkout_tree_update(&gitdir, root, &old, &new)?;
+    }
+    Ok(summary)
+}
+
+fn git_pack_bounded(gitdir: &Path, oids: &[&str]) -> Result<Vec<u8>, String> {
+    let mut input = String::new();
+    for oid in oids {
+        input.push_str(oid);
+        input.push('\n');
+    }
+    let mut child = Command::new("git")
+        .arg(format!("--git-dir={}", gitdir.display()))
+        .args(["pack-objects", "--stdout", "--revs"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("git is not available: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git pack-objects produced no stdout".to_string())?;
+    let mut pack = Vec::new();
+    stdout
+        .take(MAX_PACKAGE_BYTES as u64 + 1)
+        .read_to_end(&mut pack)
+        .map_err(|error| format!("read git pack-objects output: {error}"))?;
+    if pack.len() > MAX_PACKAGE_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "local repository pack is larger than the {MAX_PACKAGE_BYTES}-byte limit"
+        ));
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    let status = child
+        .wait()
+        .map_err(|error| format!("wait for git pack-objects: {error}"))?;
+    if !status.success() {
+        return Err(format!(
+            "git pack-objects failed{}",
+            if stderr.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr.trim())
+            }
+        ));
+    }
+    Ok(pack)
+}
+
+fn count_reachable_objects(gitdir: &Path, oids: &[&str]) -> Result<u64, String> {
+    if oids.is_empty() {
+        return Ok(0);
+    }
+    let mut input = String::new();
+    for oid in oids {
+        input.push_str(oid);
+        input.push('\n');
+    }
+    let mut child = Command::new("git")
+        .arg(format!("--git-dir={}", gitdir.display()))
+        .args(["rev-list", "--objects", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("git is not available: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git rev-list produced no stdout".to_string())?;
+    let mut reader = BufReader::new(stdout);
+    let mut count = 0u64;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("read git rev-list output: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        count += 1;
+        if count > MAX_PACKAGE_OBJECTS {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "local repository has more than {MAX_PACKAGE_OBJECTS} objects; the package limit \
+                 is {MAX_PACKAGE_OBJECTS}"
+            ));
+        }
+    }
+    drop(reader);
+    let status = child
+        .wait()
+        .map_err(|error| format!("wait for git rev-list: {error}"))?;
+    if !status.success() {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        return Err(format!(
+            "git rev-list failed{}",
+            if stderr.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr.trim())
+            }
+        ));
+    }
+    Ok(count)
+}
+
+/// Build a package for pushing all local branches and tags to `target_repo`.
+pub fn build_push_package(root: &Path, target_repo: &str) -> Result<Vec<u8>, String> {
+    if !valid_repo_name(target_repo) {
+        return Err(format!(
+            "invalid target repository '{target_repo}'; use a // depot path with at least two \
+             components"
+        ));
+    }
+    let config = load_local(root)?;
+    let gitdir = git_dir(root);
+    if !gitdir.join("HEAD").is_file() {
+        return Err(format!(
+            "local repository at '{}' is missing; clone the repository first",
+            root.display()
+        ));
+    }
+    let refs = local_refs(&gitdir)?;
+    if refs.is_empty() {
+        return Err("local repository has no branches or tags to push".to_string());
+    }
+    let default_branch = config
+        .default_branch
+        .clone()
+        .filter(|branch| refs.iter().any(|entry| &entry.name == branch))
+        .or_else(|| {
+            refs.iter()
+                .find(|entry| entry.name.starts_with("refs/heads/"))
+                .map(|entry| entry.name.clone())
+        });
+    let oids: Vec<&str> = refs.iter().map(|entry| entry.oid.as_str()).collect();
+    let object_count = count_reachable_objects(&gitdir, &oids)?;
+    let pack = git_pack_bounded(&gitdir, &oids)?;
+    let manifest = PackageManifest {
+        repo: target_repo.to_string(),
+        default_branch,
+        refs,
+        object_count,
+        pack_bytes: pack.len() as u64,
+        sha256: sha256_hex(&pack),
+    };
+    encode_package(&manifest, &pack)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dvcs::{encode_package, PackageManifest};
+    use crate::dvcs::PackageManifest;
 
     fn scratch(tag: &str) -> PathBuf {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -504,6 +960,51 @@ mod tests {
         );
     }
 
+    fn package_from_bare(bare: &Path, repo: &str, branch: &str) -> Vec<u8> {
+        let refname = format!("refs/heads/{branch}");
+        let oid = String::from_utf8(
+            git_output(bare, &["rev-parse", &refname], None).unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let oids = [oid.as_str()];
+        let mut input = String::new();
+        for value in oids {
+            input.push_str(value);
+            input.push('\n');
+        }
+        let pack = git_output(
+            bare,
+            &["pack-objects", "--stdout", "--revs"],
+            Some(input.as_bytes()),
+        )
+        .unwrap();
+        let count = String::from_utf8(
+            git_output(
+                bare,
+                &["rev-list", "--objects", "--stdin"],
+                Some(input.as_bytes()),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .lines()
+        .count() as u64;
+        let manifest = PackageManifest {
+            repo: repo.to_string(),
+            default_branch: Some(refname.clone()),
+            refs: vec![PackageRef {
+                oid,
+                name: refname,
+            }],
+            object_count: count,
+            pack_bytes: pack.len() as u64,
+            sha256: sha256_hex(&pack),
+        };
+        encode_package(&manifest, &pack).unwrap()
+    }
+
     fn sample_package(root: &Path) -> Vec<u8> {
         let bare = root.join("source.git");
         git_init_bare(&bare).unwrap();
@@ -516,47 +1017,7 @@ mod tests {
         run_git(&work, &["add", "."]);
         run_git(&work, &["commit", "-q", "-m", "first"]);
         run_git(&work, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
-        let oid = String::from_utf8(
-            git_output(&bare, &["rev-parse", "refs/heads/main"], None).unwrap(),
-        )
-        .unwrap()
-        .trim()
-        .to_string();
-        let oids = [oid.as_str()];
-        let mut input = String::new();
-        for value in oids {
-            input.push_str(value);
-            input.push('\n');
-        }
-        let pack = git_output(
-            &bare,
-            &["pack-objects", "--stdout", "--revs"],
-            Some(input.as_bytes()),
-        )
-        .unwrap();
-        let count = String::from_utf8(
-            git_output(
-                &bare,
-                &["rev-list", "--objects", "--stdin"],
-                Some(input.as_bytes()),
-            )
-            .unwrap(),
-        )
-        .unwrap()
-        .lines()
-        .count() as u64;
-        let manifest = PackageManifest {
-            repo: "//depot/repo/alpha".to_string(),
-            default_branch: Some("refs/heads/main".to_string()),
-            refs: vec![PackageRef {
-                oid,
-                name: "refs/heads/main".to_string(),
-            }],
-            object_count: count,
-            pack_bytes: pack.len() as u64,
-            sha256: sha256_hex(&pack),
-        };
-        encode_package(&manifest, &pack).unwrap()
+        package_from_bare(&bare, "//depot/repo/alpha", "main")
     }
 
     #[test]
@@ -637,6 +1098,131 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("not empty"), "{error}");
         assert_eq!(std::fs::read(occupied.join("keep.txt")).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fetch_fast_forwards_clean_clone_and_reports_divergence() {
+        let root = scratch("fetch");
+        let package = sample_package(&root);
+        let target = root.join("checkout");
+        install_clone(
+            &target,
+            &package,
+            "//depot/repo/alpha",
+            "127.0.0.1:1666",
+            "alice",
+            "ws1",
+        )
+        .unwrap();
+        let bare = root.join("source.git");
+        let work = root.join("work");
+        std::fs::write(work.join("hello.txt"), b"hello two\n").unwrap();
+        run_git(&work, &["add", "hello.txt"]);
+        run_git(&work, &["commit", "-q", "-m", "second"]);
+        run_git(&work, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        let second = package_from_bare(&bare, "//depot/repo/alpha", "main");
+        let parsed = crate::dvcs::parse_package(&second).unwrap();
+        let second_oid = parsed.manifest.refs[0].oid.clone();
+        let summary = update_fetch(&target, &second, "//depot/repo/alpha").unwrap();
+        assert_eq!(summary.remote_updated.len(), 1);
+        assert_eq!(summary.local_updated.len(), 1);
+        assert!(summary.divergent.is_empty());
+        assert_eq!(
+            std::fs::read(target.join("hello.txt")).unwrap(),
+            b"hello two\n"
+        );
+        let local = git_optional_ref(&git_dir(&target), "refs/heads/main")
+            .unwrap()
+            .unwrap();
+        let remote = git_optional_ref(&git_dir(&target), "refs/remotes/origin/main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(local, second_oid);
+        assert_eq!(remote, second_oid);
+
+        let again = update_fetch(&target, &second, "//depot/repo/alpha").unwrap();
+        assert!(again.remote_updated.is_empty());
+        assert_eq!(again.unchanged, 1);
+
+        // An unrelated history is divergent: refs and files stay unchanged.
+        let other_work = root.join("other-work");
+        std::fs::create_dir_all(&other_work).unwrap();
+        run_git(&other_work, &["init", "-q", "-b", "main"]);
+        std::fs::write(other_work.join("other.txt"), b"other\n").unwrap();
+        run_git(&other_work, &["add", "."]);
+        run_git(&other_work, &["commit", "-q", "-m", "other"]);
+        let other_bare = root.join("other.git");
+        git_init_bare(&other_bare).unwrap();
+        run_git(
+            &other_work,
+            &["push", "-q", other_bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        let divergent = package_from_bare(&other_bare, "//depot/repo/alpha", "main");
+        let report = update_fetch(&target, &divergent, "//depot/repo/alpha").unwrap();
+        assert_eq!(report.divergent.len(), 1, "{report:?}");
+        assert!(report.remote_updated.is_empty());
+        assert!(report.local_updated.is_empty());
+        assert_eq!(
+            git_optional_ref(&git_dir(&target), "refs/heads/main")
+                .unwrap()
+                .unwrap(),
+            second_oid
+        );
+        assert_eq!(
+            std::fs::read(target.join("hello.txt")).unwrap(),
+            b"hello two\n"
+        );
+
+        let mut bad = second.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        let error = update_fetch(&target, &bad, "//depot/repo/alpha").unwrap_err();
+        assert!(error.contains("digest mismatch"), "{error}");
+        assert_eq!(
+            git_optional_ref(&git_dir(&target), "refs/heads/main")
+                .unwrap()
+                .unwrap(),
+            second_oid
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn push_package_carries_local_history_and_content() {
+        let root = scratch("push-package");
+        let package = sample_package(&root);
+        let target = root.join("checkout");
+        install_clone(
+            &target,
+            &package,
+            "//depot/repo/alpha",
+            "127.0.0.1:1666",
+            "alice",
+            "ws1",
+        )
+        .unwrap();
+        let pushed = build_push_package(&target, "//depot/repo/beta").unwrap();
+        let parsed = crate::dvcs::parse_package(&pushed).unwrap();
+        assert_eq!(parsed.manifest.repo, "//depot/repo/beta");
+        assert_eq!(parsed.manifest.default_branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(parsed.manifest.refs.len(), 1);
+        assert_eq!(parsed.manifest.refs[0].name, "refs/heads/main");
+        let second = root.join("second");
+        install_clone(
+            &second,
+            &pushed,
+            "//depot/repo/beta",
+            "127.0.0.1:1666",
+            "alice",
+            "ws2",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(second.join("hello.txt")).unwrap(), b"hello\n");
+        assert_eq!(
+            std::fs::read(second.join("sub/world.txt")).unwrap(),
+            b"world\n"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
