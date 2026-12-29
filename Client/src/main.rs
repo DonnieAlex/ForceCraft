@@ -276,7 +276,15 @@ fn real_main(
                 && !is_help_only_topic(topic)
                 && !matches!(
                     topic,
-                    "help" | "version" | "trust" | "aliases" | "ignores" | "set" | "tickets"
+                    "help"
+                        | "version"
+                        | "trust"
+                        | "aliases"
+                        | "ignores"
+                        | "set"
+                        | "tickets"
+                        | "remote"
+                        | "remotes"
                 )
             {
                 return Err(format!(
@@ -293,20 +301,7 @@ fn real_main(
         return Ok(0);
     }
     if let Some(command) = command.as_deref() {
-        // `remote -i` carries its record on stdin. Reading it here proves the
-        // shape before the refusal; the text is never stored.
-        let remote_spec = if command == "remote" && cmd_args.iter().any(|arg| arg == "-i") {
-            let mut text = String::new();
-            std::io::stdin()
-                .read_to_string(&mut text)
-                .map_err(|error| format!("read remote specification from stdin: {error}"))?;
-            Some(text)
-        } else {
-            None
-        };
-        if let Some(reason) =
-            unsupported_dvcs_message(command, &cmd_args, remote_spec.as_deref())
-        {
+        if let Some(reason) = unsupported_dvcs_message(command, &cmd_args) {
             return Err(reason);
         }
     }
@@ -404,6 +399,11 @@ fn real_main(
         match local {
             "aliases" => return cmd_aliases(&opts, &settings, &cwd, out, err),
             "ignores" => return cmd_ignores(&opts, &settings, &cwd, out, err),
+            "remote" => {
+                let mut stdin = std::io::stdin();
+                return cmd_remote(&opts, &cwd, &cmd_args, &mut stdin, out);
+            }
+            "remotes" => return cmd_remotes(&opts, &cwd, &cmd_args, out),
             "set" => return cmd_set(&opts, &settings, &cwd, &cmd_args, out, err),
             "tickets" => {
                 return cmd_tickets(
@@ -1396,8 +1396,37 @@ fn parse_clone_args(args: &[String]) -> Result<(String, Option<String>), String>
     let source = source.ok_or_else(|| {
         "clone requires a repository source (for example //depot/repo/name)".to_string()
     })?;
-    validate_repo_name(&source)?;
+    if source.starts_with("//") {
+        validate_repo_name(&source)?;
+    } else if !valid_remote_name(&source) {
+        return Err(format!(
+            "invalid repository source '{source}'; use a // repository path or remote name"
+        ));
+    }
     Ok((source, target))
+}
+
+fn config_with_address(base: &Config, address: &str) -> Result<Config, String> {
+    let mut cfg = base.clone();
+    if !address.is_empty() {
+        cfg.addr = ServerAddr::parse(address)?;
+    }
+    Ok(cfg)
+}
+
+fn write_local_remote(root: &Path, record: &RemoteRecord) -> Result<(), String> {
+    let dir = dvcs_client::remotes_dir(root);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("create remote store {}: {error}", dir.display()))?;
+    let path = dir.join(&record.name);
+    std::fs::write(&path, remote_record_text(record))
+        .map_err(|error| format!("write remote '{}': {error}", record.name))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 fn check_clone_target(target: &Path) -> Result<(), String> {
@@ -1439,7 +1468,14 @@ fn run_clone(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<u8, String> {
-    let (source, target_arg) = parse_clone_args(args)?;
+    let (source_arg, target_arg) = parse_clone_args(args)?;
+    let (source, address, preferred_branch) = if source_arg.starts_with("//") {
+        (source_arg, base.addr.key(), None)
+    } else {
+        let record = lookup_remote(&base.cwd, &source_arg)?
+            .ok_or_else(|| remote_undefined_message(&base.cwd, &source_arg))?;
+        (record.repo, record.address, record.branch)
+    };
     let target = match target_arg {
         Some(path) => session_local_path(&base.cwd, &path),
         None => {
@@ -1454,7 +1490,7 @@ fn run_clone(
     check_clone_target(&target)?;
     let target_existed = target.exists();
 
-    let cfg = base.clone();
+    let cfg = config_with_address(base, &address)?;
     let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
     let session = Session::open_with_proxy(&cfg, &mut ui, proxy)?;
     let outcome = session
@@ -1478,15 +1514,26 @@ fn run_clone(
         &target,
         &package,
         &source,
-        &base.addr.key(),
+        &address,
         &base.user,
         &base.client,
+        preferred_branch.as_deref(),
     ) {
         Ok(config) => config,
         Err(error) => return Err(error),
     };
+    let origin = RemoteRecord {
+        name: "origin".to_string(),
+        address: address.clone(),
+        repo: source.clone(),
+        branch: config.default_branch.clone(),
+    };
+    if let Err(error) = write_local_remote(&target, &origin) {
+        remove_clone_target(&target, target_existed);
+        return Err(error);
+    }
     let spec = dvcs_client::client_spec_text(&base.client, &base.user, &source, &target);
-    let mut cfg_spec = base.clone();
+    let mut cfg_spec = config_with_address(base, &address)?;
     cfg_spec.input_spec = Some(spec);
     let mut ui_spec = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
     let spec_session = Session::open_with_proxy(&cfg_spec, &mut ui_spec, proxy)?;
@@ -1527,12 +1574,13 @@ fn parse_fetch_args(args: &[String]) -> Result<Option<String>, String> {
         }
     }
     if let Some(name) = &source {
-        if !name.starts_with("//") {
+        if name.starts_with("//") {
+            validate_repo_name(name)?;
+        } else if !valid_remote_name(name) {
             return Err(format!(
-                "remote '{name}' is not defined; supply a // repository path or configure a remote"
+                "invalid fetch source '{name}'; use a // repository path or remote name"
             ));
         }
-        validate_repo_name(name)?;
     }
     Ok(source)
 }
@@ -1550,12 +1598,13 @@ fn parse_push_args(args: &[String]) -> Result<Option<String>, String> {
         }
     }
     if let Some(name) = &target {
-        if !name.starts_with("//") {
+        if name.starts_with("//") {
+            validate_repo_name(name)?;
+        } else if !valid_remote_name(name) {
             return Err(format!(
-                "remote '{name}' is not defined; supply a // repository path or configure a remote"
+                "invalid push target '{name}'; use a // repository path or remote name"
             ));
         }
-        validate_repo_name(name)?;
     }
     Ok(target)
 }
@@ -1573,10 +1622,34 @@ fn run_fetch(
         "fetch must run inside a cloned working copy; run clone first".to_string()
     })?;
     let config = dvcs_client::load_local(&root)?;
-    let source = requested.unwrap_or_else(|| config.repo.clone());
+    let (source, address) = match requested {
+        Some(name) if name.starts_with("//") => (name, base.addr.key()),
+        Some(name) => {
+            let record = lookup_remote(&base.cwd, &name)?
+                .ok_or_else(|| remote_undefined_message(&base.cwd, &name))?;
+            (record.repo, record.address)
+        }
+        None => {
+            if opts.port_cli {
+                (config.repo.clone(), base.addr.key())
+            } else if let Some(record) = lookup_remote(&base.cwd, "origin")? {
+                (record.repo, record.address)
+            } else {
+                (
+                    config.repo.clone(),
+                    if config.address.is_empty() {
+                        base.addr.key()
+                    } else {
+                        config.address.clone()
+                    },
+                )
+            }
+        }
+    };
     validate_repo_name(&source)?;
+    let cfg = config_with_address(base, &address)?;
     let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
-    let session = Session::open_with_proxy(base, &mut ui, proxy)?;
+    let session = Session::open_with_proxy(&cfg, &mut ui, proxy)?;
     let outcome = session
         .with_output(opts.output)
         .run(
@@ -1652,11 +1725,35 @@ fn run_push(
         "push must run inside a cloned working copy to push repository refs".to_string()
     })?;
     let config = dvcs_client::load_local(&root)?;
-    let target = requested.unwrap_or_else(|| config.repo.clone());
+    let (target, address) = match requested {
+        Some(name) if name.starts_with("//") => (name, base.addr.key()),
+        Some(name) => {
+            let record = lookup_remote(&base.cwd, &name)?
+                .ok_or_else(|| remote_undefined_message(&base.cwd, &name))?;
+            (record.repo, record.address)
+        }
+        None => {
+            if opts.port_cli {
+                (config.repo.clone(), base.addr.key())
+            } else if let Some(record) = lookup_remote(&base.cwd, "origin")? {
+                (record.repo, record.address)
+            } else {
+                (
+                    config.repo.clone(),
+                    if config.address.is_empty() {
+                        base.addr.key()
+                    } else {
+                        config.address.clone()
+                    },
+                )
+            }
+        }
+    };
     validate_repo_name(&target)?;
     let package = dvcs_client::build_push_package(&root, &target)?;
+    let cfg = config_with_address(base, &address)?;
     let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
-    let session = Session::open_with_proxy(base, &mut ui, proxy)?;
+    let session = Session::open_with_proxy(&cfg, &mut ui, proxy)?;
     let outcome = session
         .with_output(opts.output)
         .with_dvcs_upload(package)
@@ -2437,7 +2534,7 @@ fn write_output(out: &mut impl Write, func: &str, data: &str) {
 fn alias_may_change_local_state(command: &str) -> bool {
     matches!(
         command,
-        "set" | "tickets" | "trust" | "aliases" | "ignores"
+        "set" | "tickets" | "trust" | "aliases" | "ignores" | "remote"
     )
 }
 
@@ -2446,7 +2543,15 @@ fn alias_may_change_local_state(command: &str) -> bool {
 fn is_local_utility(command: &str) -> bool {
     matches!(
         command,
-        "help" | "version" | "trust" | "aliases" | "ignores" | "set" | "tickets"
+        "help"
+            | "version"
+            | "trust"
+            | "aliases"
+            | "ignores"
+            | "set"
+            | "tickets"
+            | "remote"
+            | "remotes"
     )
 }
 
@@ -2930,15 +3035,6 @@ fn is_spec_command(cmd: &str) -> bool {
 /// clone or fetch would leave a workspace that only looks synchronized.
 fn unsupported_dvcs_reason(command: &str) -> Option<&'static str> {
     match command {
-        "remote" => Some(
-            "remote is not supported: the client has no remote store, endpoint resolver or \
-             transport, so a named record would describe a destination that cannot be \
-             contacted",
-        ),
-        "remotes" => Some(
-            "remotes is not supported: the client has no remote store, so there are no \
-             remote records to list",
-        ),
         "zip" => Some(
             "zip is not supported: no repository package format or offline transport exists, \
              so no archive can be produced",
@@ -3064,39 +3160,246 @@ fn parse_remote_record(spec: &str) -> Result<RemoteRecord, String> {
     })
 }
 
-fn remote_detail(args: &[String], spec: Option<&str>) -> String {
-    if let Some(spec) = spec {
-        return match parse_remote_record(spec) {
-            Ok(record) => {
-                let branch = record
-                    .branch
-                    .as_deref()
-                    .map(|branch| format!(" with default branch '{branch}'"))
-                    .unwrap_or_default();
-                format!(
-                    "the supplied record is well formed for remote '{}' at '{}' and repository \
-                     '{}'{} but nothing was stored",
-                    record.name, record.address, record.repo, branch
-                )
-            }
-            Err(error) => {
-                format!("the supplied record is invalid: {error}; nothing was stored")
-            }
+fn remote_record_text(record: &RemoteRecord) -> String {
+    let mut text = format!(
+        "Remote:\t{}\nAddress:\t{}\nRepo:\t{}\n",
+        record.name, record.address, record.repo
+    );
+    if let Some(branch) = &record.branch {
+        text.push_str(&format!("Branch:\t{branch}\n"));
+    }
+    text
+}
+
+fn remote_store_dirs(cwd: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(root) = dvcs_client::find_local_root(Path::new(cwd)) {
+        dirs.push(dvcs_client::remotes_dir(&root));
+    }
+    if let Some(user) = dvcs_client::user_remotes_dir() {
+        if !dirs.contains(&user) {
+            dirs.push(user);
+        }
+    }
+    dirs
+}
+
+fn remote_write_dir(cwd: &str) -> Result<PathBuf, String> {
+    if let Some(root) = dvcs_client::find_local_root(Path::new(cwd)) {
+        return Ok(dvcs_client::remotes_dir(&root));
+    }
+    dvcs_client::user_remotes_dir().ok_or_else(|| {
+        "no client remote store is available; set HOME or FORCECRAFT_REMOTES".to_string()
+    })
+}
+
+fn read_remote_file(path: &Path, expected_name: &str) -> Result<RemoteRecord, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("read remote '{}': {error}", path.display()))?;
+    let record = parse_remote_record(&text)
+        .map_err(|error| format!("remote '{expected_name}': {error}"))?;
+    if record.name != expected_name {
+        return Err(format!(
+            "remote file '{}' names remote '{}' instead of '{expected_name}'",
+            path.display(),
+            record.name
+        ));
+    }
+    Ok(record)
+}
+
+fn lookup_remote(cwd: &str, name: &str) -> Result<Option<RemoteRecord>, String> {
+    for dir in remote_store_dirs(cwd) {
+        let path = dir.join(name);
+        if path.is_file() {
+            return Ok(Some(read_remote_file(&path, name)?));
+        }
+    }
+    Ok(None)
+}
+
+fn all_remotes(cwd: &str) -> Result<Vec<RemoteRecord>, String> {
+    let mut seen = std::collections::BTreeMap::new();
+    for dir in remote_store_dirs(cwd) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
         };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.path().is_file())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| valid_remote_name(name))
+            .collect();
+        names.sort();
+        for name in names {
+            if seen.contains_key(&name) {
+                continue;
+            }
+            let record = read_remote_file(&dir.join(&name), &name)?;
+            seen.insert(name, record);
+        }
     }
-    let Some(name) = repo_positional_arg(args) else {
-        return "no remote name or specification was supplied and no record was read or \
-                written"
-            .to_string();
-    };
-    if valid_remote_name(name) {
-        format!("remote '{name}' was not read or written and no record was changed")
+    Ok(seen.into_values().collect())
+}
+
+fn remote_undefined_message(cwd: &str, name: &str) -> String {
+    let names: Vec<String> = all_remotes(cwd)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|record| record.name)
+        .collect();
+    let available = if names.is_empty() {
+        "(none)".to_string()
     } else {
-        format!(
-            "remote name '{name}' is invalid: use letters, digits, dot, underscore or hyphen, \
-             starting with a letter or digit; no record was read or written"
-        )
+        names.join(", ")
+    };
+    format!("remote '{name}' is not defined; available remotes: {available}")
+}
+
+fn remote_name_error(name: &str) -> String {
+    format!(
+        "remote name '{name}' is invalid: use letters, digits, dot, underscore or hyphen, \
+         starting with a letter or digit"
+    )
+}
+
+fn cmd_remote(
+    opts: &Options,
+    cwd: &str,
+    args: &[String],
+    input: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<u8, String> {
+    let mut mode: Option<&str> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-o" | "-i" | "-d" => {
+                if mode.is_some() {
+                    return Err("remote accepts one of -o, -i or -d".to_string());
+                }
+                mode = Some(arg.as_str());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("remote: unsupported option '{other}'"));
+            }
+            _ => positional.push(arg.as_str()),
+        }
     }
+    match mode {
+        Some("-i") => {
+            if !positional.is_empty() {
+                return Err("remote -i reads the record from standard input and takes no operand"
+                    .to_string());
+            }
+            let mut text = String::new();
+            input
+                .read_to_string(&mut text)
+                .map_err(|error| format!("read remote specification from stdin: {error}"))?;
+            let record = parse_remote_record(&text)?;
+            let dir = remote_write_dir(cwd)?;
+            std::fs::create_dir_all(&dir)
+                .map_err(|error| format!("create remote store {}: {error}", dir.display()))?;
+            let path = dir.join(&record.name);
+            std::fs::write(&path, remote_record_text(&record))
+                .map_err(|error| format!("write remote '{}': {error}", record.name))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+            write_utility_line(opts, out, &format!("Remote {} saved.", record.name));
+            Ok(0)
+        }
+        Some("-d") => {
+            let name = match positional.as_slice() {
+                [name] => *name,
+                _ => return Err("remote -d needs one remote name".to_string()),
+            };
+            if !valid_remote_name(name) {
+                return Err(remote_name_error(name));
+            }
+            let mut removed = false;
+            for dir in remote_store_dirs(cwd) {
+                let path = dir.join(name);
+                if path.is_file() {
+                    std::fs::remove_file(&path)
+                        .map_err(|error| format!("delete remote '{name}': {error}"))?;
+                    removed = true;
+                    break;
+                }
+            }
+            if removed {
+                write_utility_line(opts, out, &format!("Remote {name} deleted."));
+                Ok(0)
+            } else {
+                Err(remote_undefined_message(cwd, name))
+            }
+        }
+        _ => {
+            let name = match positional.as_slice() {
+                [name] => *name,
+                [] => {
+                    return Err(
+                        "remote requires -o NAME, -i or -d NAME (use `remotes` to list)"
+                            .to_string(),
+                    )
+                }
+                _ => return Err("remote takes one remote name".to_string()),
+            };
+            if !valid_remote_name(name) {
+                return Err(remote_name_error(name));
+            }
+            let Some(record) = lookup_remote(cwd, name)? else {
+                return Err(remote_undefined_message(cwd, name));
+            };
+            write_utility_line(opts, out, &format!("Remote:\t{}", record.name));
+            write_utility_line(opts, out, "");
+            write_utility_line(opts, out, &format!("Address:\t{}", record.address));
+            write_utility_line(opts, out, "");
+            write_utility_line(opts, out, &format!("Repo:\t{}", record.repo));
+            if let Some(branch) = &record.branch {
+                write_utility_line(opts, out, "");
+                write_utility_line(opts, out, &format!("Branch:\t{branch}"));
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn cmd_remotes(
+    opts: &Options,
+    cwd: &str,
+    args: &[String],
+    out: &mut impl Write,
+) -> Result<u8, String> {
+    if let Some(bad) = args.iter().find(|arg| arg.starts_with('-')) {
+        return Err(format!("remotes: unsupported option '{bad}'"));
+    }
+    if !args.is_empty() {
+        return Err("remotes takes no arguments".to_string());
+    }
+    let records = all_remotes(cwd)?;
+    if records.is_empty() {
+        write_utility_line(opts, out, "No remotes configured.");
+    } else {
+        for record in records {
+            let branch = record
+                .branch
+                .as_deref()
+                .map(|branch| format!(" {branch}"))
+                .unwrap_or_default();
+            write_utility_line(
+                opts,
+                out,
+                &format!("{} {} {}{}", record.name, record.address, record.repo, branch),
+            );
+        }
+    }
+    Ok(0)
 }
 
 fn package_requirements() -> &'static str {
@@ -3128,15 +3431,9 @@ fn unzip_detail(args: &[String]) -> String {
 
 /// Add the caller's arguments to the fixed reason so a missing or supplied
 /// remote is named accurately instead of producing a generic refusal.
-fn unsupported_dvcs_message(
-    command: &str,
-    args: &[String],
-    remote_spec: Option<&str>,
-) -> Option<String> {
+fn unsupported_dvcs_message(command: &str, args: &[String]) -> Option<String> {
     let reason = unsupported_dvcs_reason(command)?;
     let detail = match command {
-        "remote" => remote_detail(args, remote_spec),
-        "remotes" => "no records were read, written or created".to_string(),
         "zip" => zip_detail(args),
         "unzip" => unzip_detail(args),
         _ => "no local workspace was created or changed".to_string(),
@@ -4544,12 +4841,13 @@ fn commands_help() -> String {
     render_command_group(&mut text, "Administration commands", ADMIN_TOPICS);
     let _ = writeln!(text);
     render_command_group(&mut text, "Repository (DVCS) commands", DVCS_TOPICS);
+    let _ = writeln!(text, "  remote [-o|-i|-d]     manage client-side remote records");
+    let _ = writeln!(text, "  remotes               list client-side remote records");
     let _ = writeln!(text);
     let _ = writeln!(
         text,
         "Unavailable DVCS names (help explains each refusal; no command runs):"
     );
-    let _ = writeln!(text, "  remote, remotes           no remote record store");
     let _ = writeln!(text, "  zip, unzip                no repository package format");
     let _ = writeln!(text);
     let _ = writeln!(
@@ -4777,7 +5075,7 @@ fn dvcs_help() -> String {
     );
     let _ = writeln!(
         text,
-        "`remote`, `remotes`, `zip` and `unzip` are refused before connecting so a workspace is never left looking synchronized. Each has its own help topic with the precise reason."
+        "`remote` and `remotes` manage client-side remote records without contacting a server. `zip` and `unzip` are refused before connecting so a workspace is never left looking synchronized."
     );
     text
 }
@@ -4958,6 +5256,25 @@ fn help_text(topic: Option<&str>) -> String {
                         "  -a, --all      include tickets belonging to other users"
                     );
                 }
+                "remote" => {
+                    let _ = writeln!(
+                        text,
+                        "usage: fcc [global options] remote [-o|-i|-d] [NAME]"
+                    );
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "Manages client-side remote records. `-i` reads a record with Remote, Address, Repo and optional Branch fields from standard input; `-o NAME` prints one; `-d NAME` deletes one. Credentials and address user information are refused. Inside a cloned working copy records live in `.fcc/remotes`; outside, in `~/.fcc/remotes` or `FORCECRAFT_REMOTES`. No command contacts a server."
+                    );
+                }
+                "remotes" => {
+                    let _ = writeln!(text, "usage: fcc [global options] remotes");
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "Lists client-side remote records with their address, repository and optional branch. No connection is opened and no local state is changed."
+                    );
+                }
                 _ => {}
             }
             return text;
@@ -4995,10 +5312,26 @@ fn help_text(topic: Option<&str>) -> String {
             );
             return text;
         }
+        if matches!(topic, "remote" | "remotes") {
+            if topic == "remote" {
+                let _ = writeln!(text, "usage: fcc [global options] remote [-o|-i|-d] [NAME]");
+                let _ = writeln!(text);
+                let _ = writeln!(
+                    text,
+                    "Manages client-side remote records. `-i` reads a record with Remote, Address, Repo and optional Branch fields from standard input; `-o NAME` prints one; `-d NAME` deletes one. Credentials and address user information are refused. Inside a cloned working copy records live in `.fcc/remotes`; outside, in `~/.fcc/remotes` or `FORCECRAFT_REMOTES`. No command contacts a server."
+                );
+            } else {
+                let _ = writeln!(text, "usage: fcc [global options] remotes");
+                let _ = writeln!(text);
+                let _ = writeln!(
+                    text,
+                    "Lists client-side remote records with their address, repository and optional branch. No connection is opened and no local state is changed."
+                );
+            }
+            return text;
+        }
         if let Some(reason) = unsupported_dvcs_reason(topic) {
             let usage = match topic {
-                "remote" => "fcc [global options] remote [-o|-i|-d] [NAME]".to_string(),
-                "remotes" => "fcc [global options] remotes".to_string(),
                 "zip" => "fcc [global options] zip [ARCHIVE]".to_string(),
                 "unzip" => "fcc [global options] unzip [ARCHIVE] [TARGET]".to_string(),
                 _ => format!("fcc [global options] {topic} [arguments]"),
@@ -5272,7 +5605,7 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "  remote, remotes       no remote store; each command states why"
+        "  remote, remotes       manage or list client-side remote records"
     );
     let _ = writeln!(
         text,
@@ -5813,14 +6146,17 @@ mod tests {
                 "grouped topic {topic} has no documentation record"
             );
         }
-        for unavailable in ["remote, remotes", "zip, unzip"] {
+        for unavailable in ["zip, unzip"] {
             assert!(
                 text.contains(unavailable),
                 "unavailable group missing {unavailable}: {text}"
             );
         }
+        for listed in ["remote [-o|-i|-d]", "remotes"] {
+            assert!(text.contains(listed), "commands list omits {listed}: {text}");
+        }
         // An unavailable name must not be presented as a running client command.
-        for unavailable in ["remote", "remotes", "zip", "unzip"] {
+        for unavailable in ["zip", "unzip"] {
             assert!(
                 !text
                     .lines()
@@ -6616,27 +6952,33 @@ mod tests {
         );
         assert_eq!(code, 1);
         let text = String::from_utf8_lossy(&err);
-        assert!(text.contains("remote 'origin' is not defined"), "{text}");
+        assert!(text.contains("must run inside a cloned working copy"), "{text}");
+        assert!(!text.contains("Connection refused"), "{text}");
+
+        out.clear();
+        err.clear();
+        let code = run_and_report(
+            &strings(&[
+                "-d",
+                dir.to_str().unwrap(),
+                "-p",
+                "127.0.0.1:1",
+                "fetch",
+                "bad name",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("invalid fetch source 'bad name'"), "{text}");
         assert!(!text.contains("Connection refused"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn remote_and_package_commands_refuse_precisely() {
+    fn package_commands_refuse_precisely() {
         for (args, expected) in [
-            (&["remote"][..], "no remote name or specification was supplied"),
-            (
-                &["remote", "-o", "origin"][..],
-                "remote 'origin' was not read or written",
-            ),
-            (
-                &["remote", "-d", "bad name"][..],
-                "remote name 'bad name' is invalid",
-            ),
-            (
-                &["remotes"][..],
-                "no records were read, written or created",
-            ),
             (
                 &["zip", "/tmp/example-package.zip"][..],
                 "no repository package format or offline transport",
@@ -6692,7 +7034,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_record_shape_is_validated_without_storage() {
+    fn remote_record_shape_is_validated_and_stored_locally() {
         let record = parse_remote_record(
             "Remote: origin\nAddress: ssl:example.invalid:1666\n\
              Repo: //depot/repo/alpha\nBranch: refs/heads/main\n",
@@ -6702,6 +7044,9 @@ mod tests {
         assert_eq!(record.address, "ssl:example.invalid:1666");
         assert_eq!(record.repo, "//depot/repo/alpha");
         assert_eq!(record.branch.as_deref(), Some("refs/heads/main"));
+        assert!(remote_record_text(&record).contains("Remote:\torigin"));
+        assert!(remote_record_text(&record).contains("Address:\tssl:example.invalid:1666"));
+        assert!(remote_record_text(&record).contains("Branch:\trefs/heads/main"));
 
         for (spec, expected) in [
             (
@@ -6750,19 +7095,82 @@ mod tests {
             assert!(error.contains(expected), "{spec}: {error}");
         }
 
-        let detail = remote_detail(
-            &strings(&["-i"]),
-            Some(
-                "Remote: origin\nAddress: ssl:example.invalid:1666\n\
-                 Repo: //depot/repo/alpha\n",
-            ),
+        let dir = unique_dir("remote-store");
+        std::fs::create_dir_all(dir.join(".fcc")).unwrap();
+        std::fs::write(
+            dir.join(".fcc/config"),
+            "format=1\nrepo=//depot/repo/alpha\ndefault-branch=-\naddress=127.0.0.1:1\nuser=alice\nclient=ws1\n",
+        )
+        .unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+        let opts = Options::default();
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(
+            b"Remote: origin\nAddress: ssl:example.invalid:1666\nRepo: //depot/repo/alpha\nBranch: refs/heads/main\n".to_vec(),
         );
-        assert!(detail.contains("well formed"), "{detail}");
-        assert!(detail.contains("nothing was stored"), "{detail}");
+        cmd_remote(&opts, &dir_s, &strings(&["-i"]), &mut input, &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Remote origin saved."));
+        assert!(dir.join(".fcc/remotes/origin").is_file());
 
-        let detail = remote_detail(&strings(&["-i"]), Some("Repo: depot/repo\n"));
-        assert!(detail.contains("the supplied record is invalid"), "{detail}");
-        assert!(detail.contains("nothing was stored"), "{detail}");
+        let mut out = Vec::new();
+        cmd_remote(
+            &opts,
+            &dir_s,
+            &strings(&["-o", "origin"]),
+            &mut std::io::empty(),
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Remote:\torigin"), "{text}");
+        assert!(text.contains("Repo:\t//depot/repo/alpha"), "{text}");
+        assert!(text.contains("Branch:\trefs/heads/main"), "{text}");
+
+        let mut out = Vec::new();
+        cmd_remotes(&opts, &dir_s, &[], &mut out).unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).contains("origin ssl:example.invalid:1666 //depot/repo/alpha"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+
+        let error = cmd_remote(
+            &opts,
+            &dir_s,
+            &strings(&["-o", "missing"]),
+            &mut std::io::empty(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("remote 'missing' is not defined"), "{error}");
+        assert!(error.contains("available remotes: origin"), "{error}");
+
+        let mut bad_input = std::io::Cursor::new(
+            b"Remote: bad\nAddress: example.invalid:1666\nRepo: //depot/repo/alpha\nPassword: x\n".to_vec(),
+        );
+        let error = cmd_remote(
+            &opts,
+            &dir_s,
+            &strings(&["-i"]),
+            &mut bad_input,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("credential"), "{error}");
+        assert!(!dir.join(".fcc/remotes/bad").exists());
+
+        let mut out = Vec::new();
+        cmd_remote(
+            &opts,
+            &dir_s,
+            &strings(&["-d", "origin"]),
+            &mut std::io::empty(),
+            &mut out,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Remote origin deleted."));
+        assert!(!dir.join(".fcc/remotes/origin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6778,8 +7186,6 @@ mod tests {
         let target_arg = target.to_string_lossy().into_owned();
 
         let cases = [
-            strings(&["-d", &dir_arg, "remote", "-o", "origin"]),
-            strings(&["-d", &dir_arg, "remotes"]),
             strings(&["-d", &dir_arg, "zip", &archive_arg]),
             strings(&["-d", &dir_arg, "unzip", &archive_arg, &target_arg]),
         ];
@@ -6862,14 +7268,22 @@ mod tests {
             Some("//depot/repo/alpha".to_string())
         );
         assert!(parse_fetch_args(&strings(&["--force"])).is_err());
-        assert!(parse_fetch_args(&strings(&["origin"])).is_err());
+        assert_eq!(
+            parse_fetch_args(&strings(&["origin"])).unwrap(),
+            Some("origin".to_string())
+        );
+        assert!(parse_fetch_args(&strings(&["bad name"])).is_err());
         assert_eq!(parse_push_args(&strings(&[])).unwrap(), None);
         assert_eq!(
             parse_push_args(&strings(&["//depot/repo/beta"])).unwrap(),
             Some("//depot/repo/beta".to_string())
         );
+        assert_eq!(
+            parse_push_args(&strings(&["origin"])).unwrap(),
+            Some("origin".to_string())
+        );
         assert!(parse_push_args(&strings(&["--force"])).is_err());
-        assert!(parse_push_args(&strings(&["origin"])).is_err());
+        assert!(parse_push_args(&strings(&["bad name"])).is_err());
         for bad in [
             strings(&[]),
             strings(&["depot/repo"]),
@@ -6983,7 +7397,7 @@ mod tests {
         );
         assert!(fetch.contains("Wire command: user-graph"), "{fetch}");
 
-        for topic in ["remote", "remotes", "zip", "unzip"] {
+        for topic in ["zip", "unzip"] {
             let help = help_text(Some(topic));
             assert!(
                 help.contains(&format!("{topic} is not supported")),
@@ -6993,8 +7407,11 @@ mod tests {
         }
 
         let remote = help_text(Some("remote"));
-        assert!(remote.contains("no remote store"), "{remote}");
         assert!(remote.contains("remote [-o|-i|-d]"), "{remote}");
+        assert!(remote.contains("No command contacts a server"), "{remote}");
+        let remotes = help_text(Some("remotes"));
+        assert!(remotes.contains("usage: fcc [global options] remotes"), "{remotes}");
+        assert!(remotes.contains("No connection is opened"), "{remotes}");
 
         let zip = help_text(Some("zip"));
         assert!(zip.contains("no repository package format"), "{zip}");
