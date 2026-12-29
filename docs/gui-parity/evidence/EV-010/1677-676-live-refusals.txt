@@ -1,0 +1,19 @@
+Live explicit refusals (#676 M2/M3/M4)
+
+Unmappable character:
+- Added euro.txt with UTF-8 bytes 70 72 69 63 65 20 e2 82 ac 0a
+  ("price <U+20AC>").
+- fcc -C iso8859-1 print //depot/euro.txt exited 1.
+- stderr:
+  cannot convert text body to iso8859-1: character U+20AC at byte 6 is not representable
+- stdout had no content bytes and no replacement character.
+
+Unsupported charset name:
+- fcc -C cp1252 info exited 1 before connecting.
+- stderr:
+  fcc: -C 'cp1252' is not supported: supported character sets are UTF-8 (utf8) and ISO-8859-1 (iso8859-1, latin1); other encodings are refused (#676).
+
+Unknown wire marker:
+- Server protocol test sends charset=9 and receives
+  "Unsupported wire character-set marker '9'..." with release and no handler
+  output.

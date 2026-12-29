@@ -1,0 +1,16 @@
+Live text round-trip under ISO-8859-1 (#676 M4)
+
+Disposable server root and workspace under charset-work/live, loopback port
+19676, client spec with root .../live/ws.
+
+1. Local latin1.txt bytes: 63 61 66 e9 0a ("caf<e9>").
+2. fcc -C iso8859-1 add latin1.txt; fcc -C iso8859-1 submit -d "latin1 add"
+   -> Change 1 submitted, add //depot/latin1.txt#1.
+3. fcc print //depot/latin1.txt (default UTF-8 marker) -> header plus
+   stored UTF-8 bytes 63 61 66 c3 a9 0a ("caf<U+00E9>" in UTF-8).
+4. Remove local file; fcc -C iso8859-1 sync -f //depot/latin1.txt
+   -> file refreshed; local bytes 63 61 66 e9 0a (ISO-8859-1).
+5. fcc -C iso8859-1 print //depot/latin1.txt
+   -> header plus content bytes 63 61 66 e9 0a.
+6. UTF-8 round-trip remained byte-identical in the protocol tests and the
+   existing 42/42, 70/70 and 81/81 parity suites stayed green.

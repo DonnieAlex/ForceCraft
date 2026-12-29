@@ -1,18 +1,24 @@
 # Decision 0009 — Character-set conversion accepted as scope
 
-Status: accepted 2026-12-08, superseded in part 2026-12-13. Issue: #473.
-Related: #513. Scope change: #676. Supersedes no earlier record.
+Status: accepted 2026-12-08, superseded in part 2026-12-13 and implemented
+under decision 0014 on 2026-12-29. Issue: #473. Related: #513. Scope change:
+#676. Supersedes no earlier record.
 
-## 0. Scope change (2026-12-13)
+## 0. Scope change (2026-12-13, implemented 2026-12-29)
 
-Per-connection character-set conversion is now accepted scope and tracked as
-#676: choose and document the supported set, convert text bodies on read and
-write with an explicit failure for unmappable bytes, wire `-C`/`-Q` and the
-configured charset to the negotiated marker, test each set, and keep binary
-content untouched.
+Per-connection character-set conversion is accepted scope and tracked as #676:
+choose and document the supported set, convert text bodies on read and write
+with an explicit failure for unmappable bytes, wire `-C`/`-Q` and the configured
+charset to the negotiated marker, test each set, and keep binary content
+untouched.
 
-Until that lands, fixed UTF-8 with explicit refusals stays the behaviour, and
-the reasoning below stays historically accurate.
+Decision 0014 records the delivered boundary: UTF-8 (wire marker `1`) and
+ISO-8859-1 (wire marker `2`) are supported; the server converts text bodies
+between stored UTF-8 and the connection encoding; binary file types are never
+converted; unmappable characters fail explicitly without replacement; and
+unsupported names are still refused before connecting with a message naming the
+supported sets. The fixed-UTF-8 reasoning in sections 1-6 describes the
+interval before #676 landed and stays as history.
 
 ## 1. Question
 
@@ -75,10 +81,10 @@ while the user's files are in another encoding, which produces confusing
 "file not found" or corrupted content. This is the behavior this decision
 forbids.
 
-## 4. Decision
+## 4. Decision (historical; superseded in part by decision 0014)
 
-Charset conversion is **out of scope for the 0.2.x line**. The supported
-behavior is fixed UTF-8.
+Charset conversion was **out of scope for the 0.2.x line** before #676. The
+behavior recorded in this section was fixed UTF-8.
 
 - `-C`/`--charset`, `-Q`/`--command-charset`, `P4CHARSET`/`FCCCHARSET` and
   `P4COMMANDCHARSET`/`FCCCOMMANDCHARSET` accept only `utf8` and `utf-8`,

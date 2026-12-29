@@ -1,0 +1,17 @@
+Client session marker and local type tests (#676)
+
+- charset::tests::supported_names_and_markers_are_fixed: marker 1 for
+  UTF-8, marker 2 for ISO-8859-1, supported aliases parse, unsupported names
+  return None.
+- session::tests::configured_charset_is_written_in_the_command_marker: a
+  session configured with ISO-8859-1 writes charset=2 in the command frame.
+- session::tests::detected_type_marks_binary_bytes_and_the_execute_bit:
+  a file with 0xE9 is binary under UTF-8 detection and text under
+  ISO-8859-1 detection; NUL bytes remain binary under ISO-8859-1.
+
+GUI label update:
+- The encoding reason now names UTF-8 (wire charset=1) and ISO-8859-1 (wire
+  charset=2), the -C/-Q and P4CHARSET selection, explicit errors for
+  unmappable characters, and the disabled selector limitation.
+- System Info keeps the UTF-8 default row and names the ISO-8859-1 selection.
+- Focused GUI charset tests passed; full GUI suite 537 passed, 1 ignored.

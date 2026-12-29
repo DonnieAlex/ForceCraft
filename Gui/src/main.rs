@@ -20585,11 +20585,12 @@ mod l10n {
 
     /// Why the encoding controls are read-only.
     pub const CHARSET_UNAVAILABLE: &str =
-        "The client core is fixed to UTF-8 (wire charset=1). There is no \
-         per-connection conversion: the command-line -C/-Q options and \
-         P4CHARSET are refused unless they name UTF-8 (#513), and non-UTF-8 \
-         content is reported as an error rather than replaced. This control \
-         stays disabled.";
+        "The client core supports UTF-8 (wire charset=1) and ISO-8859-1 \
+         (wire charset=2) for text bodies. Select a set with the command-line \
+         -C/-Q options or P4CHARSET/P4COMMANDCHARSET; other names are refused \
+         before connecting, and unmappable characters are reported as an error \
+         rather than replaced. This GUI control has no per-connection selector \
+         yet and stays disabled, so its connections use the UTF-8 default.";
 
     /// Stable identifiers for the strings a catalogue would translate. Keys are
     /// never the English text, so a translation can change wording without
@@ -27891,7 +27892,7 @@ impl App {
             (
                 "Character encoding".to_string(),
                 format!("{CLIENT_CORE_CHARSET} (wire charset=1)"),
-                "client core (fixed; no per-connection switch)".to_string(),
+                "client core default; select ISO-8859-1 with -C/-Q or P4CHARSET".to_string(),
             ),
             (
                 "Tickets file".to_string(),
@@ -92192,9 +92193,10 @@ mod mfa_tests {
     fn charset_and_mfa_management_controls_state_the_exact_limits() {
         assert_eq!(CLIENT_CORE_CHARSET, "UTF-8");
         let charset_reason = l10n::text(l10n::TextKey::EncodingUnavailable);
-        assert!(charset_reason.contains("fixed to UTF-8"));
-        assert!(charset_reason.contains("no per-connection conversion"));
-        assert!(charset_reason.contains("#513"));
+        assert!(charset_reason.contains("UTF-8 (wire charset=1)"));
+        assert!(charset_reason.contains("ISO-8859-1"));
+        assert!(charset_reason.contains("P4CHARSET"));
+        assert!(charset_reason.contains("stays disabled"));
 
         let _guard = SettingsTestGuard::new("mfa-connection-rows");
         let app = App::new(egui::Context::default(), None);
@@ -92204,7 +92206,7 @@ mod mfa_tests {
             .find(|(label, _, _)| label == "Character encoding")
             .expect("encoding row");
         assert_eq!(encoding.1, "UTF-8 (wire charset=1)");
-        assert!(encoding.2.contains("fixed"));
+        assert!(encoding.2.contains("ISO-8859-1"));
         let mfa = rows
             .iter()
             .find(|(label, _, _)| label == "Multi-factor authentication")
@@ -96292,14 +96294,16 @@ mod localisation_tests {
     }
 
     #[test]
-    fn charset_control_reason_names_the_fixed_utf8_core() {
+    fn charset_control_reason_names_the_bounded_core_sets() {
         let reason = l10n::text(l10n::TextKey::EncodingUnavailable);
         assert_eq!(reason, l10n::CHARSET_UNAVAILABLE);
-        assert!(reason.contains("fixed to UTF-8"));
-        assert!(reason.contains("wire charset=1"));
-        assert!(reason.contains("no per-connection conversion"));
+        assert!(reason.contains("UTF-8 (wire charset=1)"));
+        assert!(reason.contains("ISO-8859-1"));
+        assert!(reason.contains("wire charset=2"));
+        assert!(reason.contains("-C/-Q"));
+        assert!(reason.contains("P4CHARSET"));
         assert!(reason.contains("reported as an error rather than replaced"));
-        assert!(reason.contains("control stays disabled"));
+        assert!(reason.contains("stays disabled"));
         assert_eq!(CLIENT_CORE_CHARSET, "UTF-8");
     }
 

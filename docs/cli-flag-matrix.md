@@ -115,12 +115,14 @@ are covered by focused tests.
 
 The language and encoding pass compared only the accepted value tokens:
 `en`/`C`/`POSIX` for language names and `utf8`/`utf-8` for character sets.
-ForceCraft accepts those spellings and refuses other values before connecting,
-with original sentences naming the English-only catalog and the single
-`charset=1` wire encoding. Help labels use `-L, --language NAME`,
-`-C, --charset NAME` and `-Q, --command-charset NAME`; the test
-`observed_language_and_encoding_tokens_keep_original_labels` pins both the
-tokens and the original wording.
+ForceCraft still accepts those spellings; #676 extends the bounded character
+set with ISO-8859-1 spellings (`iso8859-1`, `iso-8859-1`, `latin1`, `latin-1`)
+and wire marker `2`, while other values are refused before connecting with an
+original sentence naming the supported set. The English-only catalog boundary
+is unchanged. Help labels use `-L, --language NAME`, `-C, --charset NAME` and
+`-Q, --command-charset NAME`; the test
+`observed_language_and_encoding_tokens_keep_original_labels` pins the tokens
+and the original wording.
 
 ## 7. Residual
 

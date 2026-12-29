@@ -5,21 +5,18 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): 1670 numbered records, contiguous 1-1670, and every
-record stays named below; records 1661-1670 cover issue #687 topology
-registration and replica status. The ranges 1357-1560 are listed by their owning
-
-Index status (2026-12-13): 1655 numbered records, contiguous 1-1653 plus 1654
-and 1655 from the batch 19 lanes, which become contiguous as their PRs land;
-every record stays named below. The ranges 1357-1560 are listed by their owning
+Index status (2026-12-29): 1680 numbered records, contiguous 1-1680, and every
+record stays named below. The ranges 1357-1560 are listed by their owning
 batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
 chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
 proxy budget, 1614-1616 the idle release, 1617-1620 the blob sweep,
 1621-1626 the chunk store, 1627-1634 internal drag and drop, 1635-1639 the
-multi-target tools, 1640-1643 the executable-bit parity fix and 1654 the
-rotated audit segment anchor.
+multi-target tools, 1640-1643 the executable-bit parity fix, 1644-1647 the
+resident-state measurement, 1648-1653 the measurement confidence pass,
+1654-1660 the batch 19 fixes, 1661-1670 replication topology and status
+(#687), and 1671-1680 character-set conversion (#676).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4708,3 +4705,24 @@ run, checks, docs and boundary.
 | [`1668-687-docs.txt`](1668-687-docs.txt) | #687 | Updates to server replication docs, plans index, GUI parity board, CLI help and this evidence index. |
 | [`1669-687-boundary.txt`](1669-687-boundary.txt) | #687 | Metadata-only boundary; existing forwarding, journal, replay and lock behaviour unchanged; #688/#689 remain. |
 | [`1670-687-summary.txt`](1670-687-summary.txt) | #687 | Summary of A1-A5 and evidence split. |
+
+## Per-connection character sets (issue #676, 2026-12-29)
+
+Decision 0014 adds UTF-8 (marker 1, byte-identical default) and ISO-8859-1
+(marker 2), with server-side conversion of text bodies on read and write,
+explicit refusal of unmappable characters, and binary types untouched. Records
+1671-1680 are this lane's reserved range; the CLI, session, conversion and live
+checks are listed below.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1671-676-charset-decision.txt`](1671-676-charset-decision.txt) | #676 | Supported names and markers, truthful default, and rejected conversion options. |
+| [`1672-676-charset-design.txt`](1672-676-charset-design.txt) | #676 | Server-side conversion points, binary exclusion, resume/size rules and unchanged UTF-8 path. |
+| [`1673-676-conversion-tests.txt`](1673-676-conversion-tests.txt) | #676 | Server charset module 7 passed and protocol conversion tests 5 passed. |
+| [`1674-676-cli-charset.txt`](1674-676-cli-charset.txt) | #676 | Accepted names, precedence, exact refusal text, help lines and client tests. |
+| [`1675-676-client-session-tests.txt`](1675-676-client-session-tests.txt) | #676 | Marker 2 frame test, ISO local type detection, GUI label and suite result. |
+| [`1676-676-live-roundtrip.txt`](1676-676-live-roundtrip.txt) | #676 | Live ISO-8859-1 add/submit/print/sync round-trip with stored UTF-8 and matching local bytes. |
+| [`1677-676-live-refusals.txt`](1677-676-live-refusals.txt) | #676 | Unmappable euro refusal, unsupported name refusal and unknown marker refusal. |
+| [`1678-676-live-binary.txt`](1678-676-live-binary.txt) | #676 | Binary bytes pass through submit and ISO-8859-1 sync unchanged. |
+| [`1679-676-checks.txt`](1679-676-checks.txt) | #676 | Server, client and GUI suites, workspace check, three parity suites, prose and diff checks. |
+| [`1680-676-summary.txt`](1680-676-summary.txt) | #676 | Delivered M1-M5 summary and residual limits. |

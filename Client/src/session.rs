@@ -3574,6 +3574,41 @@ mod tests {
     }
 
     #[test]
+    fn configured_charset_is_written_in_the_command_marker() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(hello.func(), Some("protocol"));
+            let mut reply = Message::new();
+            reply.put("func", "protocol");
+            stream.write_all(&encode(&reply)).unwrap();
+            stream.flush().unwrap();
+
+            let command = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(command.func(), Some("user-info"));
+            assert_eq!(command.get_str("charset"), Some("2"));
+            let mut release = Message::new();
+            release.put("func", "release");
+            stream.write_all(&encode(&release)).unwrap();
+            stream.flush().unwrap();
+            let _ = decode(&mut stream);
+        });
+
+        let mut cfg = test_config(port);
+        cfg.charset = Charset::Iso8859_1;
+        let mut ui = SilentUi;
+        let session = Session::open(&cfg, &mut ui).expect("open a session");
+        let outcome = session.run("user-info", &[]).expect("run info");
+        assert!(!outcome.error);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn a_cancelled_token_refuses_to_open() {
         let token = CancelToken::new();
         token.cancel();
@@ -5295,6 +5330,16 @@ mod tests {
         let invalid = dir.join("latin1.txt");
         fs::write(&invalid, b"caf\xe9\n").unwrap();
         assert_eq!(detect_local_filetype(&invalid), "binary");
+        assert_eq!(
+            detect_local_filetype_with(&invalid, Charset::Iso8859_1),
+            "text"
+        );
+        let nul = dir.join("nul-latin1.bin");
+        fs::write(&nul, b"caf\xe9\x00\n").unwrap();
+        assert_eq!(
+            detect_local_filetype_with(&nul, Charset::Iso8859_1),
+            "binary"
+        );
 
         #[cfg(unix)]
         {
