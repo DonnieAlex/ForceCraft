@@ -149,10 +149,15 @@ jobs:
           mkdir -p gui-dist
           cp target/release/forcecraft-gui gui-dist/
           tar -czf gui-bin.tar.gz -C gui-dist forcecraft-gui
+      # Intermediate build artifacts are consumed later in the same run. Keep
+      # them for one day only: the default 90-day retention accumulated
+      # weekly builds past the account's Actions storage quota and made the
+      # artifact upload fail (issue #699).
       - uses: actions/upload-artifact@v4
         with:
           name: gui-binary
           path: gui-bin.tar.gz
+          retention-days: 1
 
   # One portable tarball plus the matching AGPL source drop.
   #
@@ -275,6 +280,7 @@ jobs:
             THIRD-PARTY-LICENSES.txt
             forcecraft-*-source.tar.gz
             forcecraft-*-source.tar.gz.sha256
+          retention-days: 1
 
   # Scheduled and manual runs both publish. The gate reuses the current number
   # when HEAD matches the latest release tag, so a rerun refreshes that release
