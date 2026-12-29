@@ -6468,6 +6468,22 @@ fn run_inetd_server(config: &ResolvedConfig) -> std::io::Result<()> {
         .or_else(|_| std::env::var("FORCECRAFT_READ_ONLY"))
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let role = topology_role(replica);
+    let identity_address =
+        replica_source_addr().unwrap_or_else(|_| "127.0.0.1:1666".to_string());
+    let preferred_name = std::env::var("FORCECRAFT_SERVER_NAME").ok();
+    let identity_cursor = if role == "standby" {
+        read_journal_cursor(&root).1
+    } else {
+        journal_head_cursor(&root)
+    };
+    let _ = metadata::ensure_server_identity(
+        &root,
+        role,
+        &identity_address,
+        preferred_name.as_deref(),
+        identity_cursor,
+    )?;
     let result = handle_client(
         StdioClient::new(),
         None,
@@ -6722,6 +6738,41 @@ fn run_server() -> std::io::Result<()> {
         let st = state.read_ok();
         if st.case_insensitive {
             log_case_variant_report(&st);
+        }
+    }
+    let role = topology_role(replica);
+    let identity_address = replica_source_addr()
+        .unwrap_or_else(|_| advertised_addr(&listener.local_addr().ok()));
+    let preferred_name = std::env::var("FORCECRAFT_SERVER_NAME").ok();
+    let identity_cursor = if role == "standby" {
+        read_journal_cursor(&root).1
+    } else {
+        journal_head_cursor(&root)
+    };
+    let identity = metadata::ensure_server_identity(
+        &root,
+        role,
+        &identity_address,
+        preferred_name.as_deref(),
+        identity_cursor,
+    )?;
+    if !quiet {
+        eprintln!(
+            "forcecraft: topology identity {} ({}) at {}",
+            identity.name, identity.role, identity.address
+        );
+    }
+    if role == "standby" {
+        if let Some(target) = forward_target() {
+            let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+            if !secret.is_empty() {
+                spawn_standby_registration(
+                    root.clone(),
+                    target,
+                    identity.name.clone(),
+                    identity.address.clone(),
+                );
+            }
         }
     }
     {
@@ -11982,7 +12033,9 @@ fn append_journal_record(
     body.push_str(&line);
     body.push('\n');
     write_journal_private_file(&journal_file_path(root), &body)
-        .map_err(|error| format!("journal record could not be appended: {error}"))
+        .map_err(|error| format!("journal record could not be appended: {error}"))?;
+    let _ = metadata::update_server_identity_cursor(root, record.seq);
+    Ok(())
 }
 
 /// Durable follower cursor: source id, last applied sequence and its digest.
@@ -12455,6 +12508,7 @@ fn follow_journal(
                 cursor = sequence;
                 head = digest.to_string();
                 write_journal_cursor(root, &journal, cursor, &head)?;
+                let _ = metadata::update_server_identity_cursor(root, cursor);
             }
             "client-Message" => {
                 let error = frame
@@ -12467,6 +12521,379 @@ fn follow_journal(
             _ => {}
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Topology registry and standby registration
+// ---------------------------------------------------------------------------
+//
+// The topology registry is metadata only: it records the local server
+// identity and the standbys that announce themselves with a signed registration
+// frame. It never decides a write or a lock and never promotes a server.
+// Stale entries stay visible with the reason they went stale; a stopped
+// standby cannot silently disappear from the operator's view.
+
+const TOPOLOGY_DEFAULT_STALE_SECONDS: u64 = 10;
+const TOPOLOGY_DEFAULT_REGISTRATION_SECONDS: u64 = 2;
+
+fn topology_role(replica: bool) -> &'static str {
+    if replica || forward_target().is_some() {
+        "standby"
+    } else {
+        "commit"
+    }
+}
+
+fn topology_stale_seconds() -> u64 {
+    std::env::var("FORCECRAFT_TOPOLOGY_STALE_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(TOPOLOGY_DEFAULT_STALE_SECONDS)
+        .max(1)
+}
+
+fn topology_registration_interval() -> Duration {
+    let seconds = std::env::var("FORCECRAFT_REGISTRATION_INTERVAL_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(TOPOLOGY_DEFAULT_REGISTRATION_SECONDS)
+        .max(1);
+    Duration::from_secs(seconds)
+}
+
+/// Last sequence in the retained journal, or zero when no journal exists.
+/// This is read-only and does not create a journal identity file.
+fn journal_head_cursor(root: &str) -> u64 {
+    let Ok(text) = std::fs::read_to_string(journal_file_path(root)) else {
+        return 0;
+    };
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|line| serde_json::from_str::<JournalRecord>(line).ok())
+        .map(|record| record.seq)
+        .unwrap_or(0)
+}
+
+struct TopologyRowView {
+    name: String,
+    role: String,
+    address: String,
+    epoch: u64,
+    cursor: u64,
+    lag: u64,
+    health: &'static str,
+    last_seen: u64,
+    reason: Option<String>,
+}
+
+fn render_topology_row(row: &TopologyRowView) -> String {
+    let mut line = format!(
+        "Server: name={} role={} address={} epoch={} cursor={} lag={} health={} last_seen={}",
+        row.name,
+        row.role,
+        row.address,
+        row.epoch,
+        row.cursor,
+        row.lag,
+        row.health,
+        row.last_seen
+    );
+    if let Some(reason) = &row.reason {
+        let clean: String = reason
+            .chars()
+            .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+            .collect();
+        line.push_str(&format!(" reason={clean}"));
+    }
+    line
+}
+
+/// Render the live topology from the persisted identity and registry.
+fn topology_server_lines(
+    root: &str,
+    replica: bool,
+    local: &Option<std::net::SocketAddr>,
+    now: u64,
+    stale_seconds: u64,
+    files: usize,
+    clients: usize,
+) -> Result<Vec<String>, String> {
+    let stored = metadata::load_server_identity(root).map_err(|error| error.to_string())?;
+    let role = topology_role(replica);
+    let head = journal_head_cursor(root);
+    let cursor = if role == "standby" {
+        read_journal_cursor(root).1
+    } else {
+        head
+    };
+    let name = stored
+        .as_ref()
+        .map(|identity| identity.name.clone())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "server".to_string());
+    let address = stored
+        .as_ref()
+        .map(|identity| identity.address.clone())
+        .filter(|address| !address.is_empty())
+        .unwrap_or_else(|| advertised_addr(local));
+    let epoch = stored.as_ref().map(|identity| identity.epoch).unwrap_or(0);
+    let mut rows = vec![TopologyRowView {
+        name: name.clone(),
+        role: role.to_string(),
+        address,
+        epoch,
+        cursor,
+        lag: 0,
+        health: "live",
+        last_seen: now,
+        reason: None,
+    }];
+    let registry = metadata::load_topology_registry(root).map_err(|error| error.to_string())?;
+    for entry in registry {
+        if entry.name == name {
+            continue;
+        }
+        let age = now.saturating_sub(entry.last_seen);
+        let (health, reason) = if age > stale_seconds {
+            (
+                "stale",
+                Some(format!(
+                    "no heartbeat for {age}s (stale after {stale_seconds}s)"
+                )),
+            )
+        } else {
+            ("live", None)
+        };
+        let lag = head.saturating_sub(entry.cursor);
+        rows.push(TopologyRowView {
+            name: entry.name,
+            role: entry.role,
+            address: entry.address,
+            epoch: entry.epoch,
+            cursor: entry.cursor,
+            lag,
+            health,
+            last_seen: entry.last_seen,
+            reason,
+        });
+    }
+    let mut lines = Vec::with_capacity(rows.len() + 3);
+    lines.push(format!(
+        "Topology: {} server(s) registered; metadata only (no promotion, fencing or lock movement).",
+        rows.len()
+    ));
+    for row in &rows {
+        lines.push(render_topology_row(row));
+    }
+    lines.push(format!("State: files={files} clients={clients}."));
+    lines.push(
+        "Replication: signed snapshot, signed journal and bounded metadata/lock relay; no \
+         automatic promotion or failback."
+            .to_string(),
+    );
+    Ok(lines)
+}
+
+fn registration_refusal(stream: &mut impl Write, error: &str) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "301998023",
+        "Registration refused: %error%",
+        &[("error", error)],
+    )
+}
+
+/// Authenticate and persist one standby registration from the signed channel.
+fn serve_registration<S: ClientIo>(
+    stream: &mut S,
+    msg: &Message,
+    root: &str,
+    replica: bool,
+) -> std::io::Result<()> {
+    if !stream.is_tls() && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
+        registration_refusal(
+            stream,
+            "replication requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1)",
+        )?;
+        send_release(stream)?;
+        return Ok(());
+    }
+    if topology_role(replica) != "commit" {
+        registration_refusal(stream, "registration is accepted only by a commit server")?;
+        send_release(stream)?;
+        return Ok(());
+    }
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        registration_refusal(stream, "replication secret is not configured")?;
+        send_release(stream)?;
+        return Ok(());
+    }
+    let claims = match forcecraft::repl::verify_registration(
+        &secret,
+        msg.get_str("name").unwrap_or_default(),
+        msg.get_str("address").unwrap_or_default(),
+        msg.get_str("role").unwrap_or_default(),
+        msg.get_str("epoch").unwrap_or_default(),
+        msg.get_str("cursor").unwrap_or_default(),
+        msg.get_str("ts").unwrap_or_default(),
+        msg.get_str("mac").unwrap_or_default(),
+        forcecraft::repl::window_seconds_from_env(),
+    ) {
+        Ok(claims) => claims,
+        Err(error) => {
+            eprintln!("forcecraft: rejected fc-register: {error}");
+            registration_refusal(stream, &error)?;
+            send_release(stream)?;
+            return Ok(());
+        }
+    };
+    if !valid_content_source_addr(&claims.address) {
+        registration_refusal(stream, "registered address is not a valid host:port")?;
+        send_release(stream)?;
+        return Ok(());
+    }
+    if metadata::load_server_identity(root)
+        .ok()
+        .flatten()
+        .is_some_and(|identity| identity.name == claims.name)
+    {
+        registration_refusal(stream, "the server name is already used by this commit server")?;
+        send_release(stream)?;
+        return Ok(());
+    }
+    let now = unix_now().max(0) as u64;
+    let entry = metadata::TopologyRegistration {
+        name: claims.name.clone(),
+        address: claims.address.clone(),
+        role: claims.role.clone(),
+        epoch: claims.epoch,
+        cursor: claims.cursor,
+        last_seen: now,
+    };
+    match metadata::register_topology_server(root, entry) {
+        Ok(_) => {
+            let head = journal_head_cursor(root);
+            let lag = head.saturating_sub(claims.cursor);
+            send_message_line(
+                stream,
+                "301998024",
+                "Registered %name% as %role% at epoch %epoch%, cursor %cursor% (lag %lag%).",
+                &[
+                    ("name", &claims.name),
+                    ("role", &claims.role),
+                    ("epoch", &claims.epoch.to_string()),
+                    ("cursor", &claims.cursor.to_string()),
+                    ("lag", &lag.to_string()),
+                ],
+            )?;
+        }
+        Err(error) => registration_refusal(stream, &error.to_string())?,
+    }
+    send_release(stream)?;
+    Ok(())
+}
+
+/// Send one signed registration frame for this standby. No secret is put on
+/// the wire; the HMAC binds the identity, address, epoch, cursor and clock.
+fn send_standby_registration(
+    target: &str,
+    root: &str,
+    name: &str,
+    local_address: &str,
+) -> Result<String, String> {
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    let epoch = metadata::load_server_identity(root)
+        .ok()
+        .flatten()
+        .map(|identity| identity.epoch)
+        .unwrap_or(0);
+    let cursor = read_journal_cursor(root).1;
+    let role = "standby";
+    let timestamp = forcecraft::repl::now_unix();
+    let mac = forcecraft::repl::registration_mac(
+        &secret,
+        name,
+        local_address,
+        role,
+        epoch,
+        cursor,
+        timestamp,
+    );
+    let mut stream = peer_stream(target)?;
+    let mut hello = Message::new();
+    hello.put("func", "protocol");
+    stream
+        .write_all(&encode(&hello))
+        .map_err(|error| error.to_string())?;
+    loop {
+        let frame = decode(&mut stream).map_err(|error| error.to_string())?;
+        match frame {
+            Some(frame) if frame.func() == Some("protocol") => break,
+            Some(_) => {}
+            None => return Err("commit server closed during protocol setup".to_string()),
+        }
+    }
+    let mut request = Message::new();
+    request
+        .put("func", "fc-register")
+        .put("name", name)
+        .put("address", local_address)
+        .put("role", role)
+        .put("epoch", epoch.to_string())
+        .put("cursor", cursor.to_string())
+        .put("ts", timestamp.to_string())
+        .put("mac", mac);
+    stream
+        .write_all(&encode(&request))
+        .and_then(|()| stream.flush())
+        .map_err(|error| error.to_string())?;
+    let mut reply = Vec::new();
+    loop {
+        let frame = decode(&mut stream).map_err(|error| error.to_string())?;
+        let Some(frame) = frame else {
+            return Err("commit server closed before a release frame".to_string());
+        };
+        match frame.func().unwrap_or("") {
+            "client-Message" => {
+                let line = frame.get_str("fmt0").unwrap_or("registration failed").to_string();
+                if line.contains("refused") || line.contains("failed") {
+                    return Err(line);
+                }
+                reply.push(line);
+            }
+            "release" | "release2" => return Ok(reply.join("\n")),
+            _ => {}
+        }
+    }
+}
+
+fn spawn_standby_registration(root: String, target: String, name: String, address: String) {
+    let interval = topology_registration_interval();
+    let _ = std::thread::Builder::new()
+        .name("forcecraft-topology".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || loop {
+            // The first attempt waits one interval so a freshly started
+            // standby settles before touching the commit server; every later
+            // attempt repeats at the same cadence.
+            let deadline = Instant::now() + interval;
+            while Instant::now() < deadline {
+                if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(200)));
+            }
+            if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = send_standby_registration(&target, &root, &name, &address);
+        });
 }
 
 /// Program name to put in user-facing messages: the official client calls
@@ -13596,6 +14023,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 | "fc-dumpstate"
                 | "fc-fetchblob"
                 | "fc-journal"
+                | "fc-register"
                 | "fc-loadstate"
         );
         let initial_password = matches!(
@@ -13920,6 +14348,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         "822220069",
                         "%path% - journal failed: %error%",
                         &[("path", "journal"), ("error", &error.to_string())],
+                    );
+                    let _ = send_release(&mut stream);
+                }
+            }
+
+            "fc-register" => {
+                if let Err(error) = serve_registration(&mut stream, &msg, root, replica) {
+                    eprintln!("forcecraft: fc-register failed: {error}");
+                    let _ = send_message_line(
+                        &mut stream,
+                        "822220069",
+                        "%path% - registration failed: %error%",
+                        &[("path", "register"), ("error", &error.to_string())],
                     );
                     let _ = send_release(&mut stream);
                 }
@@ -22621,12 +23062,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let st = state.read_ok();
                     (stored_file_count(root, &st), st.clients.len())
                 };
-                let rows = vec![
-                    "Topology: single node. No failover group, standby or cluster membership is configured.".to_string(),
-                    format!("Role: {}.", if replica { "read-only replica" } else { "commit server" }),
-                    format!("State: files={files} clients={clients}."),
-                    "Replication: signed snapshot and bounded metadata/lock relay only; there is no automatic promotion or failback.".to_string(),
-                ];
+                let now = unix_now().max(0) as u64;
+                let rows = match topology_server_lines(
+                    root,
+                    replica,
+                    &local,
+                    now,
+                    topology_stale_seconds(),
+                    files,
+                    clients,
+                ) {
+                    Ok(rows) => rows,
+                    Err(error) => vec![format!("Topology: registry unreadable: {error}")],
+                };
                 for line in rows {
                     send_message_line(&mut stream, "301998022", "%line%", &[("line", &line)])?;
                 }
@@ -27024,7 +27472,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "user-servers" | "user-repos" | "user-protects" | "user-counters"
         | "user-spec" | "user-list" | "user-review" | "user-reviews"
         | "user-logger" | "user-graph" | "user-unloaded" | "user-streamspec"
-        | "fc-dumpstate" | "fc-fetchblob" | "fc-journal"
+        | "fc-dumpstate" | "fc-fetchblob" | "fc-journal" | "fc-register"
         | "user-journals" | "user-logtail" | "user-logstat" | "user-logschema"
         | "user-logparse" | "user-diskspace" | "user-dbverify" | "user-dbschema"
         | "user-lockstat" | "user-storage" | "user-upgrades" | "user-ping"
@@ -54767,7 +55215,7 @@ mod admin_surface_tests {
             ("user-upgrades", &[], "Server version"),
             ("user-ping", &[], "pong"),
             ("user-heartbeat", &[], "Heartbeat"),
-            ("user-topology", &[], "Topology: single node"),
+            ("user-topology", &[], "Topology: 1 server(s) registered"),
             ("user-bgtask", &[], "Background services"),
             ("user-license", &[], "License: none"),
             ("user-extension", &[], "extension is not supported"),
@@ -54791,6 +55239,85 @@ mod admin_surface_tests {
 
         let after = serde_json::to_value(&*state.read_ok()).unwrap();
         assert_eq!(before, after, "read-only commands changed tracked state");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn topology_lists_registry_entries_and_marks_stale_entries_with_a_reason() {
+        let _env = env_guard();
+        let root = scratch("topology-registry");
+        clear_log_env();
+        let state = admin_state();
+        persist_metadata(&root, &state);
+        let root_s = root.to_string_lossy().into_owned();
+        metadata::ensure_server_identity(
+            &root_s,
+            "commit",
+            "127.0.0.1:1699",
+            Some("commit-node"),
+            0,
+        )
+        .unwrap();
+        metadata::register_topology_server(
+            &root_s,
+            metadata::TopologyRegistration {
+                name: "standby-node".to_string(),
+                address: "127.0.0.1:1668".to_string(),
+                role: "standby".to_string(),
+                epoch: 0,
+                cursor: 0,
+                last_seen: 90,
+            },
+        )
+        .unwrap();
+        let lines = topology_server_lines(&root_s, false, &None, 100, 5, 3, 1).unwrap();
+        let rendered = lines.join("\n");
+        assert!(
+            rendered.contains("Topology: 2 server(s) registered; metadata only"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "Server: name=commit-node role=commit address=127.0.0.1:1699 epoch=0 \
+                 cursor=0 lag=0 health=live last_seen=100"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "Server: name=standby-node role=standby address=127.0.0.1:1668 epoch=0 \
+                 cursor=0 lag=0 health=stale last_seen=90 \
+                 reason=no heartbeat for 10s (stale after 5s)"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("State: files=3 clients=1."), "{rendered}");
+
+        // A fresh heartbeat returns the entry to live without changing its
+        // cursor or identity.
+        metadata::register_topology_server(
+            &root_s,
+            metadata::TopologyRegistration {
+                name: "standby-node".to_string(),
+                address: "127.0.0.1:1668".to_string(),
+                role: "standby".to_string(),
+                epoch: 0,
+                cursor: 1,
+                last_seen: 98,
+            },
+        )
+        .unwrap();
+        let refreshed = topology_server_lines(&root_s, false, &None, 100, 5, 3, 1)
+            .unwrap()
+            .join("\n");
+        assert!(
+            refreshed.contains(
+                "Server: name=standby-node role=standby address=127.0.0.1:1668 epoch=0 \
+                 cursor=1 lag=0 health=live last_seen=98"
+            ),
+            "{refreshed}"
+        );
+        assert!(!refreshed.contains("health=stale"), "{refreshed}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

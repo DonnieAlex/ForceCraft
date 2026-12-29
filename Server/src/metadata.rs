@@ -15,6 +15,7 @@
 
 use crate::{ChangeRecord, DirtyMap, DirtySet, FileRecord, OpenedFile, Revision, State};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -408,6 +409,231 @@ pub fn accept_forward_counter(root: &str, replica: &str, seq: u64) -> io::Result
     .map_err(io_err)?;
     tx.commit().map_err(io_err)?;
     Ok(true)
+}
+
+/// Local server identity and role record. It is metadata only and never part
+/// of the replicated `State`, so a snapshot cannot overwrite the identity of
+/// the server that received it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerIdentity {
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub cursor: u64,
+}
+
+/// One standby registration in the commit server's topology registry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyRegistration {
+    pub name: String,
+    pub address: String,
+    pub role: String,
+    pub epoch: u64,
+    pub cursor: u64,
+    pub last_seen: u64,
+}
+
+const SERVER_IDENTITY_KEY: &str = "server-identity";
+const TOPOLOGY_REGISTRY_KEY: &str = "topology-registry";
+
+fn read_meta_text(conn: &Connection, key: &str) -> io::Result<Option<String>> {
+    conn.query_row(
+        "SELECT body FROM meta WHERE key = ?1",
+        params![key],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(io_err)
+}
+
+fn parse_stored_identity(text: &str) -> io::Result<ServerIdentity> {
+    serde_json::from_str(text).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored server identity is malformed",
+        )
+    })
+}
+
+fn parse_stored_registry(text: &str) -> io::Result<Vec<TopologyRegistration>> {
+    serde_json::from_str(text).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored topology registry is malformed",
+        )
+    })
+}
+
+/// Read the persisted server identity, if one has been written.
+pub fn load_server_identity(root: &str) -> io::Result<Option<ServerIdentity>> {
+    if !exists(root) {
+        return Ok(None);
+    }
+    let conn = open(root)?;
+    let Some(text) = read_meta_text(&conn, SERVER_IDENTITY_KEY)? else {
+        return Ok(None);
+    };
+    parse_stored_identity(&text).map(Some)
+}
+
+/// Load or create the local identity record and update its current role,
+/// address and journal cursor. The name and epoch are kept across restarts;
+/// `preferred_name` pins or changes the name when a valid identifier is given.
+pub fn ensure_server_identity(
+    root: &str,
+    role: &str,
+    address: &str,
+    preferred_name: Option<&str>,
+    cursor: u64,
+) -> io::Result<ServerIdentity> {
+    let conn = open(root)?;
+    let existing = match read_meta_text(&conn, SERVER_IDENTITY_KEY)? {
+        Some(text) => Some(parse_stored_identity(&text)?),
+        None => None,
+    };
+    let name = match preferred_name.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(candidate) => {
+            if !forcecraft::repl::valid_replica_id(candidate) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the server name must use only ASCII letters, digits, '.', '-' or '_' \
+                     (at most 128 bytes)",
+                ));
+            }
+            candidate.to_string()
+        }
+        None => match existing
+            .as_ref()
+            .map(|identity| identity.name.clone())
+            .filter(|name| forcecraft::repl::valid_replica_id(name))
+        {
+            Some(name) => name,
+            None => format!(
+                "server-{}",
+                forcecraft::repl::random_replica_id()
+                    .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?
+            ),
+        },
+    };
+    let epoch = existing.as_ref().map(|identity| identity.epoch).unwrap_or(0);
+    let identity = ServerIdentity {
+        name,
+        role: role.to_string(),
+        address: address.to_string(),
+        epoch,
+        cursor,
+    };
+    let body = serde_json::to_string(&identity)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![SERVER_IDENTITY_KEY, body],
+    )
+    .map_err(io_err)?;
+    Ok(identity)
+}
+
+/// Update the journal cursor recorded beside the local identity. This is
+/// best-effort bookkeeping for standby status; the replication cursor file and
+/// the replicated state remain authoritative for replication itself.
+pub fn update_server_identity_cursor(root: &str, cursor: u64) -> io::Result<()> {
+    if !exists(root) {
+        return Ok(());
+    }
+    let conn = open(root)?;
+    let Some(text) = read_meta_text(&conn, SERVER_IDENTITY_KEY)? else {
+        return Ok(());
+    };
+    let mut identity = parse_stored_identity(&text)?;
+    if identity.cursor == cursor {
+        return Ok(());
+    }
+    identity.cursor = cursor;
+    let body = serde_json::to_string(&identity)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![SERVER_IDENTITY_KEY, body],
+    )
+    .map_err(io_err)?;
+    Ok(())
+}
+
+/// Read the registered standby entries, sorted by name.
+pub fn load_topology_registry(root: &str) -> io::Result<Vec<TopologyRegistration>> {
+    if !exists(root) {
+        return Ok(Vec::new());
+    }
+    let conn = open(root)?;
+    let Some(text) = read_meta_text(&conn, TOPOLOGY_REGISTRY_KEY)? else {
+        return Ok(Vec::new());
+    };
+    let mut entries = parse_stored_registry(&text)?;
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(entries)
+}
+
+/// Insert or refresh one standby registration in a single transaction, then
+/// persist the registry. A repeated name updates its address, epoch, cursor and
+/// last-seen stamp in place instead of creating a second row.
+pub fn register_topology_server(
+    root: &str,
+    entry: TopologyRegistration,
+) -> io::Result<TopologyRegistration> {
+    if !forcecraft::repl::valid_replica_id(&entry.name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid registered server name",
+        ));
+    }
+    if entry.role != "standby" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "registration role must be 'standby'",
+        ));
+    }
+    if entry.address.is_empty() || entry.address.len() > 256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid registered server address",
+        ));
+    }
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io_err)?;
+    let existing = tx
+        .query_row(
+            "SELECT body FROM meta WHERE key = ?1",
+            params![TOPOLOGY_REGISTRY_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    let mut entries = match existing {
+        Some(text) => parse_stored_registry(&text)?,
+        None => Vec::new(),
+    };
+    if let Some(slot) = entries.iter_mut().find(|stored| stored.name == entry.name) {
+        *slot = entry.clone();
+    } else {
+        entries.push(entry.clone());
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    let body = serde_json::to_string(&entries)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![TOPOLOGY_REGISTRY_KEY, body],
+    )
+    .map_err(io_err)?;
+    tx.commit().map_err(io_err)?;
+    Ok(entry)
 }
 
 /// Insert or replace one quota row.
@@ -4572,6 +4798,79 @@ mod tests {
         ] {
             assert!(line.contains(key), "missing {key} in {line}");
         }
+    }
+
+    #[test]
+    fn server_identity_and_topology_registry_persist_without_touching_state() {
+        let root = scratch("topology");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let first =
+            ensure_server_identity(&root_s, "commit", "127.0.0.1:1666", Some("commit-node"), 0)
+                .unwrap();
+        assert_eq!(first.name, "commit-node");
+        assert_eq!(first.epoch, 0);
+        assert_eq!(first.role, "commit");
+        assert_eq!(first.address, "127.0.0.1:1666");
+
+        // A restart keeps the name and epoch, updates the current address and
+        // cursor, and refuses an invalid explicit name.
+        let restarted =
+            ensure_server_identity(&root_s, "commit", "127.0.0.1:1777", None, 4).unwrap();
+        assert_eq!(restarted.name, "commit-node");
+        assert_eq!(restarted.address, "127.0.0.1:1777");
+        assert_eq!(restarted.cursor, 4);
+        assert!(ensure_server_identity(
+            &root_s,
+            "commit",
+            "127.0.0.1:1777",
+            Some("bad name"),
+            4,
+        )
+        .is_err());
+        update_server_identity_cursor(&root_s, 9).unwrap();
+        assert_eq!(
+            load_server_identity(&root_s)
+                .unwrap()
+                .expect("persisted identity")
+                .cursor,
+            9
+        );
+
+        let standby = TopologyRegistration {
+            name: "standby-node".to_string(),
+            address: "127.0.0.1:1667".to_string(),
+            role: "standby".to_string(),
+            epoch: 0,
+            cursor: 2,
+            last_seen: 100,
+        };
+        register_topology_server(&root_s, standby).unwrap();
+        let refreshed = TopologyRegistration {
+            name: "standby-node".to_string(),
+            address: "127.0.0.1:1888".to_string(),
+            role: "standby".to_string(),
+            epoch: 0,
+            cursor: 5,
+            last_seen: 200,
+        };
+        register_topology_server(&root_s, refreshed.clone()).unwrap();
+        let entries = load_topology_registry(&root_s).unwrap();
+        assert_eq!(entries, vec![refreshed]);
+        let reserved = TopologyRegistration {
+            name: "bad name".to_string(),
+            address: "127.0.0.1:1999".to_string(),
+            role: "standby".to_string(),
+            epoch: 0,
+            cursor: 0,
+            last_seen: 300,
+        };
+        assert!(register_topology_server(&root_s, reserved).is_err());
+
+        // The registry and identity live in meta rows, not State: loading the
+        // state still yields the untouched default when none was saved.
+        assert!(load(&root_s).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

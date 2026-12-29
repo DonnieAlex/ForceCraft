@@ -29,11 +29,11 @@ marked complete.
 
 | Area | Observed surface | Current status | Work item |
 |---|---|---|---|
-| Replication and topology | Journal-copy, standby, replica journal transfer and topology registration literals across the four server artifacts | Bounded metadata/lock relay, CAS pull/push and signed journal following exist; failover, lock transfer and topology registration are accepted scope | #674 is split into #687 (topology), #688 (operator-driven failover, fencing, lock transfer) and #689 (reverse resync); automatic election is out of scope under decision 0013 |
+| Replication and topology | Journal-copy, standby, replica journal transfer and topology registration literals across the four server artifacts | Bounded metadata/lock relay, CAS pull/push, signed journal following and metadata-only topology registration/status exist; operator-driven failover, fencing, lock transfer and reverse resync remain accepted scope | #687 (674A topology registration and replica status) is implemented in the batch 20 tree, `[PENDING]` until gated; #688 (operator-driven failover, fencing, lock transfer) and #689 (reverse resync) remain; automatic election is out of scope under decision 0013 |
 | Broker identity and policy | `service-user`, `checkauth`, `ticket-file`, external `trapProg` handlers and trigger-timeout strings in the broker configuration surface | Rule engine, filters and pass/reject/redirect actions exist; these identity and trigger paths are absent | Implement broker-side identity enforcement and trigger handling with negative tests |
 | Proxy content cache | `Cache-on-submit`, gzip upstream handling and cache-scan settings | Digest-addressed cache and single-flight faults exist; gzip cache-on-submit and size-based eviction are missing | Close the gzip cache-on-submit gap and add bounded cache eviction |
 | Shelf workflow | Shelf file actions, pending-shelved stream types and refusal text for checked-out stream unshelve | Shelve/unshelve/subset/stream-spec paths are live; revision-conflict preview remains unsupported | Add a bounded shelf-revision conflict preview and keep other refusals explicit |
-| GUI topology surface | Embedded web markup, CSS, bridge shape and a server-topology node model in the desktop artifact | Native read-only administration panel exists; no topology view | The topology view lands with #674 M1 once registration exists |
+| GUI topology surface | Embedded web markup, CSS, bridge shape and a server-topology node model in the desktop artifact | Native read-only administration panel now includes a read-only Topology section over the live registry, with explicit stale reasons and empty/unreachable states; no nodes are invented | Delivered with #687 (674A) in the batch 20 tree, `[PENDING]` until gated; promotion, fencing and lock movement stay outside the read-only panel |
 
 ### Correctness and fidelity items (P1/P2)
 
@@ -62,7 +62,13 @@ verified defect is found.
 - **#594 (P0, batch 9)** — journal-backed replication, failover and topology.
   `[PENDING]`: a signed ordered journal for compact content commits, a two-server
   follow test and a deterministic rollback case are implemented; automatic
-  failover, lock transfer and topology registration are recorded non-goals.
+  failover, lock transfer and topology registration were recorded non-goals at
+  that point.
+- **#687 (P2, batch 20)** — replication A: persistent server identity and role
+  record, signed standby registration with cursor/lag/last-seen refresh, stale
+  entries with an explicit reason, `fcc topology`, and a read-only desktop
+  Topology panel over the same live registry. Metadata only: no promotion,
+  fencing or lock movement, which remain #688/#689. `[PENDING]` until gated.
 - **#595 (P1, batch 10)** — broker/proxy trust, cache and flag parity.
 - **#596 (P1, batch 11)** — client shortcuts, shelf conflict preview and refusal coverage.
 - **#597 (P2, batch 12)** — CLI defaults, help, error text and startup banners.

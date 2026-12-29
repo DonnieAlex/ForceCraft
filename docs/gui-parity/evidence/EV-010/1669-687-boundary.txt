@@ -1,0 +1,22 @@
+Issue #687 boundary and unchanged behaviour
+
+- Metadata only: the identity and registry live in the metadata database meta
+  rows and never in the replicated State snapshot. Reading topology is
+  read-only. Registration writes only the registry meta row.
+- No promotion, epoch increase, fencing or lock movement is implemented. Epoch
+  remains 0. failover/failback refusals and lock ownership are unchanged.
+- A stale standby entry is kept and marked stale with an explicit reason; it is
+  not silently dropped and cannot be used to decide a write or lock.
+- Existing replica forwarding counters, signed frame checks, allowed-command
+  subset, journal record/chain format, snapshot replay guards and cursor file
+  handling are unchanged; existing tests for those paths pass unchanged.
+- The registry accepts registration only on a commit server, only over TLS or
+  the explicit plain-replication opt-in, only with a valid HMAC and fresh
+  timestamp, only role standby, only a valid host:port, and never under the
+  commit server's own name. A forged frame creates no row.
+- The desktop Topology panel is read-only, parses only Server rows returned by
+  the live server, and shows explicit Empty and Unreachable states instead of
+  reusing stale rows or inventing a node.
+- Remaining scope: operator-driven failover, fencing, epoch increase and lock
+  transfer (#688), reverse resync (#689), and automatic election (out of scope
+  under decision 0013).
