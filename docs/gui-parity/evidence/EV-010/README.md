@@ -5,23 +5,18 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): #676 owns the reserved range 1671-1680 and names
-every record below; neighboring lane numbers 1661-1670 must land before the
-global contiguous check passes. The prior status recorded 1660 numbered
-records, contiguous 1-1660, and every record stays named below. The ranges
-1357-1560 are listed by their owning
-
-Index status (2026-12-13): 1655 numbered records, contiguous 1-1653 plus 1654
-and 1655 from the batch 19 lanes, which become contiguous as their PRs land;
-every record stays named below. The ranges 1357-1560 are listed by their owning
+Index status (2026-12-29): 1680 numbered records, contiguous 1-1680, and every
+record stays named below. The ranges 1357-1560 are listed by their owning
 batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
 chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
 proxy budget, 1614-1616 the idle release, 1617-1620 the blob sweep,
 1621-1626 the chunk store, 1627-1634 internal drag and drop, 1635-1639 the
-multi-target tools, 1640-1643 the executable-bit parity fix and 1654 the
-rotated audit segment anchor.
+multi-target tools, 1640-1643 the executable-bit parity fix, 1644-1647 the
+resident-state measurement, 1648-1653 the measurement confidence pass,
+1654-1660 the batch 19 fixes, 1661-1670 replication topology and status
+(#687), and 1671-1680 character-set conversion (#676).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4687,6 +4682,29 @@ two live frames and the checks.
 | [`1658-673-m2-multi-diff-frame.png`](1658-673-m2-multi-diff-frame.png) | #673 | "2 files" Diff window with hello.txt (+1/-0) and main.rs (No differences) in separate sections. |
 | [`1659-673-m2-history-block-frame.png`](1659-673-m2-history-block-frame.png) | #673 | Second History block selected; Diff Prev opens hello.txt #1 vs #2. |
 | [`1660-673-m2-checks.txt`](1660-673-m2-checks.txt) | #673 | GUI suite 537 passed; live run stopped every process; prose and diff checks. |
+
+## Replication A: topology registration and replica status (issue #687, 2026-12-29)
+
+Metadata-only topology registration for commits and standbys: persisted server
+identity (name, address, role, epoch, journal cursor), signed standby
+registration and cursor refresh, last-seen and lag, stale entries with an
+explicit reason, `fcc topology`, and a read-only desktop Topology panel over
+the same live registry. No promotion, fencing or lock movement is included.
+Records 1661-1670 hold the design, tests, CLI/GUI evidence, live two-server
+run, checks, docs and boundary.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1661-687-topology-design.txt`](1661-687-topology-design.txt) | #687 | Metadata-only identity/registry design, signed `fc-register`, lag/stale rules, read-only command and panel scope. |
+| [`1662-687-server-registry-tests.txt`](1662-687-server-registry-tests.txt) | #687 | 237 lib, 517 bin, 17 replication_forward and 5 server_cli tests passed; registration, refresh, stale, restart and forged-frame cases. |
+| [`1663-687-cli-output.txt`](1663-687-cli-output.txt) | #687 | `fcc topology` help/output test and live row output with role, epoch, cursor, lag, health and stale reason. |
+| [`1664-687-gui-panel.txt`](1664-687-gui-panel.txt) | #687 | Topology panel section, columns, explicit stale/empty/unreachable states; GUI suite 538 passed, 1 ignored. |
+| [`1665-687-live-two-server.txt`](1665-687-live-two-server.txt) | #687 | Two loopback servers: standby appears role=standby, cursor 0 lag 1 after a journal commit, then cursor 1 lag 0 after following. |
+| [`1666-687-live-stale-and-restart.txt`](1666-687-live-stale-and-restart.txt) | #687 | Stopped standby shows `health=stale` with heartbeat reason; identity/registry rows persist and restart/re-register works. |
+| [`1667-687-checks.txt`](1667-687-checks.txt) | #687 | Workspace check, server/client/GUI suites, three parity harnesses, prose, evidence index and diff check all passed. |
+| [`1668-687-docs.txt`](1668-687-docs.txt) | #687 | Updates to server replication docs, plans index, GUI parity board, CLI help and this evidence index. |
+| [`1669-687-boundary.txt`](1669-687-boundary.txt) | #687 | Metadata-only boundary; existing forwarding, journal, replay and lock behaviour unchanged; #688/#689 remain. |
+| [`1670-687-summary.txt`](1670-687-summary.txt) | #687 | Summary of A1-A5 and evidence split. |
 
 ## Per-connection character sets (issue #676, 2026-12-29)
 

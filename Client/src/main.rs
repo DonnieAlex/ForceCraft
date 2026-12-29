@@ -3850,9 +3850,9 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     },
     CommandDoc {
         topic: "topology",
-        summary: "describe the server topology",
+        summary: "list the registered server topology",
         usage: "topology",
-        detail: "Reports the single-node role, replica or commit mode and the replication boundary. No failover group is invented when none exists.",
+        detail: "Reads the live topology registry and prints each registered server with its name, role, address, epoch, journal cursor, lag, last-seen time and health. A stale entry names its reason, and the registry is metadata only: it changes no write, lock, promotion or fencing decision.",
     },
     CommandDoc {
         topic: "bgtask",
@@ -6565,6 +6565,17 @@ mod tests {
         let mfa = help_text(Some("mfa"));
         assert!(mfa.contains("user-mfa") || mfa.contains("mfa [status|enroll"), "{mfa}");
         assert!(mfa.contains("FORCECRAFT_MFA_CODE"), "{mfa}");
+    }
+
+    #[test]
+    fn topology_help_names_the_registry_fields_and_read_only_scope() {
+        assert_eq!(command_func("topology"), Some("user-topology"));
+        let topic = help_text(Some("topology"));
+        for field in ["role", "epoch", "journal cursor", "lag", "health", "stale"] {
+            assert!(topic.contains(field), "topology help lacks {field}: {topic}");
+        }
+        assert!(topic.contains("metadata only"), "{topic}");
+        assert!(topic.contains("no write, lock, promotion or fencing"), "{topic}");
     }
 
     #[test]

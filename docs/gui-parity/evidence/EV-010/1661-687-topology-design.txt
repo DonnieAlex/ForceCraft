@@ -1,0 +1,38 @@
+Issue #687 (replication A) topology registration and replica status
+
+Metadata-only design delivered for milestones A1-A5:
+- A1: local server identity record persisted in the metadata database under
+  meta key "server-identity": name, address, role (commit or standby), epoch and
+  journal cursor. The name is generated once or pinned with
+  FORCECRAFT_SERVER_NAME; the epoch starts at 0 and is not changed here. The
+  identity is receiver-local metadata, never part of replicated State.
+- A2: standby registration uses the signed fc-register frame. The signed input
+  is "fc-register:" + name + LF + address + LF + role + LF + epoch + LF +
+  cursor + LF + timestamp; the MAC is HMAC-SHA256 with FORCECRAFT_REPL_SECRET
+  and no secret travels on the wire. The commit server requires TLS or the
+  explicit FORCECRAFT_ALLOW_PLAIN_REPLICATION=1 opt-in, checks the clock
+  window, accepts only standby, validates host:port, and refuses a name owned
+  by the commit server. It persists each row in meta key "topology-registry"
+  with last_seen. A standby refreshes every
+  FORCECRAFT_REGISTRATION_INTERVAL_SECONDS (default 2s) and reports its current
+  journal cursor. Lag is computed as the retained journal head sequence minus
+  the reported cursor. An entry older than
+  FORCECRAFT_TOPOLOGY_STALE_SECONDS (default 10s) is kept and marked stale with
+  an explicit reason such as "no heartbeat for 3s (stale after 2s)".
+- A3: fcc topology (user-topology) is the read-only administrator status
+  command and prints a header, one Server row per registered server with name,
+  role, address, epoch, cursor, lag, health, last_seen and optional reason, the
+  State counts and the replication boundary line. It reads the live registry
+  and never invents a node.
+- A4: the desktop administration panel has a read-only Topology section that
+  sends the same user-topology command. It parses only returned Server rows
+  into name/role/address/epoch/cursor/lag/health/last-seen columns, shows a
+  stale row's reason, and has explicit empty, unreachable, not-read and
+  loading states. No promotion, fencing or lock action exists.
+- A5: tests cover signature binding, identity/registry persistence, topology
+  output, server registration/refresh/stale/restart over loopback, CLI output,
+  GUI panel states and a live two-server run.
+
+Existing replica forwarding, signed journal following and lock decisions are
+unchanged. Promotion, fencing, epoch increase and lock movement remain #688 and
+#689 scope.
