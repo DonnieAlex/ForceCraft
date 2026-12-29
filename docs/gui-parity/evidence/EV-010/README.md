@@ -5,16 +5,8 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): 1690 numbered records are present, contiguous
-1-1690, and every record stays named below. Records 1681-1690 cover replication
-failover (#688), 1701-1703 add the multi-target Rename/Move and Change Filetype
-batch (#673 M3), and 1704-1705 add the aggregate File Properties window
-(#673 M4), and 1706-1708 add batched Delete Local File and Mark for Add
-(#673 M5), and 1709-1710 add multi-file Revision Graph and Time-lapse input
-(#673 M6); 1691-1700 stay reserved for another lane, so the contiguous check
-reports that gap until those records land. The ranges 1357-1560 are listed by their owning
-batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
-chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
+Index status (2026-12-29): 1710 numbered records, contiguous 1-1710, and every
+record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
 proxy budget, 1614-1616 the idle release, 1617-1620 the blob sweep,
@@ -4773,6 +4765,28 @@ docs, boundary and summary.
 | [`1688-688-docs.txt`](1688-688-docs.txt) | #688 | Updates to replication docs, plans index, decision 0013 status, client help and this evidence index. |
 | [`1689-688-boundary.txt`](1689-688-boundary.txt) | #688 | Existing snapshot, journal, forwarding, replay, topology and failback behaviour unchanged; #689 remains. |
 | [`1690-688-summary.txt`](1690-688-summary.txt) | #688 | Summary of B1-B6 and remaining reverse resync. |
+
+## DVCS transfer (issue #675, 2026-12-29)
+
+M1-M4 deliver repository init and clone, fetch and fast-forward-only atomic
+push with package validation, client-side remote/remotes records, and an
+internal `forcecraft-repo-package 1` zip/unzip boundary, plus tests and docs.
+Records 1691-1700 hold the format, tests, live round-trip, permissions,
+interrupted/concurrent checks, offline package, remotes, gate checks and
+summary.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1691-675-package-format.txt`](1691-675-package-format.txt) | #675 | Internal marker, manifest fields, limits, digest/size/closure and unknown-marker refusals. |
+| [`1692-675-unit-tests.txt`](1692-675-unit-tests.txt) | #675 | Shared, server, client and CLI tests for package, init, clone, fetch, push, import and remotes. |
+| [`1693-675-live-init-clone.txt`](1693-675-live-init-clone.txt) | #675 | Live init listable by repos/repo and clone with real files, local refs and client spec. |
+| [`1694-675-live-two-server-roundtrip.txt`](1694-675-live-two-server-roundtrip.txt) | #675 | Clone, push to beta/gamma, fetch new commit and push to second server with identical id/content. |
+| [`1695-675-permission-refusal.txt`](1695-675-permission-refusal.txt) | #675 | Repository read/write refusals for init, push, clone and fetch. |
+| [`1696-675-interrupted-concurrent.txt`](1696-675-interrupted-concurrent.txt) | #675 | Disconnect leaves refs unchanged; concurrent push moves exactly one ref with no partial state. |
+| [`1697-675-live-zip-unzip.txt`](1697-675-live-zip-unzip.txt) | #675 | Offline package write/import, unknown marker refusal, fast-forward import and non-empty target refusal. |
+| [`1698-675-remotes.txt`](1698-675-remotes.txt) | #675 | Local remote records, origin, second-server mapping, named clone/push and deletion. |
+| [`1699-675-checks.txt`](1699-675-checks.txt) | #675 | Server/client suites, workspace check, three parity harnesses, prose and diff checks. |
+| [`1700-675-summary.txt`](1700-675-summary.txt) | #675 | Delivered M1-M4/M5/M6 summary and remaining limits. |
 
 ## Aggregate File Properties window (issue #673 M4, 2026-12-29)
 

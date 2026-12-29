@@ -271,6 +271,8 @@ pub struct Config {
 pub struct Outcome {
     pub spec: Option<String>,
     pub error: bool,
+    /// Raw bytes from a `client-DvcsData` stream, used by repository transfer.
+    pub dvcs: Option<Vec<u8>>,
 }
 
 /// What a deliberate cancellation already applied before the connection was
@@ -461,6 +463,10 @@ pub struct Session<'a> {
     /// Machine-readable and global output controls. The default is the
     /// original human renderer, so existing front ends keep their bytes.
     output: OutputOptions,
+    /// Package bytes sent when the server asks for a repository push.
+    dvcs_upload: Option<Vec<u8>>,
+    /// Package bytes received from a clone or fetch.
+    dvcs_download: Vec<u8>,
 }
 
 
@@ -559,7 +565,15 @@ impl<'a> Session<'a> {
             print_remaining: None,
             mfa_prompt: None,
             output: OutputOptions::default(),
+            dvcs_upload: None,
+            dvcs_download: Vec::new(),
         })
+    }
+
+    /// Attach a repository package for a push request on this session.
+    pub fn with_dvcs_upload(mut self, package: Vec<u8>) -> Self {
+        self.dvcs_upload = Some(package);
+        self
     }
 
     /// Select a machine-readable or tagged representation for this session.
@@ -758,6 +772,11 @@ impl<'a> Session<'a> {
         Ok(Outcome {
             spec: self.spec,
             error: self.error,
+            dvcs: if self.dvcs_download.is_empty() {
+                None
+            } else {
+                Some(self.dvcs_download)
+            },
         })
     }
 
@@ -838,6 +857,25 @@ impl<'a> Session<'a> {
                 "client-SetPassword" => self.take_ticket(&msg),
                 "client-Crypto" => self.answer_crypto(&msg)?,
                 "client-InputData" => self.send_input_data(&msg)?,
+                "client-DvcsData" => {
+                    if let Some(data) = msg.get(b"data") {
+                        if self.dvcs_download.len() + data.len()
+                            > crate::dvcs::MAX_PACKAGE_BYTES
+                        {
+                            self.error = true;
+                            self.report(
+                                &format!(
+                                    "fcc: repository package exceeds the {}-byte limit",
+                                    crate::dvcs::MAX_PACKAGE_BYTES
+                                ),
+                                true,
+                            );
+                        } else {
+                            self.dvcs_download.extend_from_slice(data);
+                        }
+                    }
+                }
+                "client-DvcsUpload" => self.send_dvcs_upload(&msg)?,
                 "client-OpenFile" => self.open_download(&msg)?,
                 "client-WriteFile" => self.write_download(&msg),
                 "client-CloseFile" => self.close_download(&msg)?,
@@ -1089,6 +1127,44 @@ impl<'a> Session<'a> {
             .put("user", self.cfg.user.as_str())
             .put("func", "crypto");
         self.send(&reply)
+    }
+
+    /// Send the package attached to a push request in bounded chunks.
+    fn send_dvcs_upload(&mut self, msg: &Message) -> Result<(), String> {
+        let token = msg.get_str("func2").unwrap_or("").to_string();
+        let Some(package) = self.dvcs_upload.clone() else {
+            self.error = true;
+            self.report("fcc: the server asked for a repository package but none was prepared", true);
+            let mut reply = Message::new();
+            reply.put("func", "dm-AbortCommand");
+            return self.send(&reply);
+        };
+        const CHUNK: usize = 64 * 1024;
+        let mut sent = 0usize;
+        if package.is_empty() {
+            let mut frame = Message::new();
+            frame
+                .put("data", b"".as_slice())
+                .put("func2", token.as_str())
+                .put("func", "dvcs-UploadChunk");
+            self.send(&frame)?;
+        } else {
+            for chunk in package.chunks(CHUNK) {
+                let mut frame = Message::new();
+                frame
+                    .put("data", chunk)
+                    .put("func2", token.as_str())
+                    .put("func", "dvcs-UploadChunk");
+                self.send(&frame)?;
+                sent += chunk.len();
+                self.progress(&format!("repository package: sent {sent} bytes"));
+            }
+        }
+        let mut end = Message::new();
+        end.put("size", package.len().to_string())
+            .put("func2", token.as_str())
+            .put("func", "dvcs-UploadEnd");
+        self.send(&end)
     }
 
     fn send_input_data(&mut self, msg: &Message) -> Result<(), String> {

@@ -1,0 +1,29 @@
+#675 permission refusal
+
+Server 1 installed the protection table:
+    super user alice * //...
+    read user bob * //depot/...
+
+Alice (super) initialized alpha, beta, target and gamma. Bob has read only;
+Carol has no matching rule.
+
+Live refusals:
+$ fcc -u bob init //depot/repo/bobnew
+fcc: You don't have permission for this operation.
+exit status 1; the repository record and bare directory were not created.
+$ (in a clone) fcc -u bob push //depot/repo/beta
+fcc: You don't have permission for this operation.
+exit status 1; no upload request was sent and beta refs were unchanged.
+$ fcc -u carol clone //depot/repo/alpha carolclone
+fcc: You don't have permission for this operation.
+exit status 1; no target was created.
+
+Bob could still clone alpha because clone/fetch require repository read access.
+The server test dvcs_init_and_fetch_reuse_repository_permissions also asserts:
+- bob init denied without creating the repo;
+- alice init creates a listable repo;
+- bob fetch with read succeeds and returns package chunks;
+- carol fetch without read is denied and returns no package data;
+- bob push without write is denied before the upload request;
+- alice push request followed by disconnect leaves every ref unchanged.
+Repository spec administration through repo -i/-d remains super-user-only.
