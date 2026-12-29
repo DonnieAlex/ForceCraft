@@ -1,0 +1,186 @@
+Internal drag and drop live follow-up (#672): hooks, seeds and verification helper
+====================================================================================
+
+Scope
+-----
+This follow-up closes the two live gaps recorded for the internal drag work:
+M2 file -> pending changelist and M2 pending changelist -> pending changelist,
+and adds live frames for M4 folder integrate and the folder -> pending
+changelist add/move path. All frames were captured against a disposable
+loopback ForceCraft server and a real seeded workspace.
+
+GUI acceptance hook (Gui/src/main.rs)
+-------------------------------------
+The existing acceptance hook remains inert unless FORCECRAFT_GUI_INTERNAL_DRAG
+is set. It now covers these actions, all routed through the real
+finish_internal_drop / drop handlers:
+
+- preview: paints the payload bubble (unchanged).
+- diff: drops the first selected file on the second (unchanged).
+- move: drops the file named by optional FORCECRAFT_GUI_DRAG_SOURCE on the
+  pending changelist FORCECRAFT_GUI_DRAG_CHANGE; falls back to the first
+  selected file when the source variable is absent.
+- move_changelist: drops the pending changelist
+  FORCECRAFT_GUI_DRAG_SOURCE_CHANGE on FORCECRAFT_GUI_DRAG_CHANGE as a
+  PendingChangelist drag.
+- folder_move: drops the folder FORCECRAFT_GUI_DRAG_SOURCE on the pending
+  changelist FORCECRAFT_GUI_DRAG_CHANGE (untracked contents are added, then
+  moved into the same changelist).
+- folder_integrate: drops the folder FORCECRAFT_GUI_DRAG_SOURCE on the folder
+  FORCECRAFT_GUI_DRAG_TARGET.
+
+Fix found by the live folder integrate capture
+----------------------------------------------
+Starting the GUI directly on the Pending view leaves the Files row list
+unloaded, so folder integrate reported "No tracked files under ... can be
+integrated into ..." even though the have list and workspace files were
+present. integrate_folder_into_folder now builds its pairs through
+folder_integrate_arg_sets: loaded Files rows are preferred and the have list
+supplies the tracked depot-to-local mapping when Files rows are absent. The
+completed Job::Integrate now refreshes Pending (refresh_pending(None)) and
+schedules a workspace refresh, so the Pending view shows the new opens.
+
+Focused tests added in Gui/src/main.rs (internal_drag_folder_tests):
+- folder_integrate_pairs_tracked_source_files_from_the_loaded_list
+- folder_integrate_falls_back_to_the_have_list_when_files_are_not_loaded
+- a_successful_folder_integrate_refreshes_pending_and_workspace
+
+Verification helper (scripts/gui-screenshot.sh)
+-----------------------------------------------
+- --after-script F runs F after the captures while the disposable server is
+  still running, with the client environment plus FCC, WS, SERVER_ROOT and
+  PORT. The capture fails if F fails, and an unreadable F is a usage error.
+  scripts/tests/test-gui-screenshot.sh covers success, failure and usage.
+- The disposable loopback server now starts with
+  FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1 so local integrate into an existing
+  tracked file updates the workspace copy without a conflict record (the
+  documented loopback local-workspace opt-in).
+
+Base seed created by the helper
+-------------------------------
+User accept, client accept-ws, workspace root inside the disposable sandbox,
+first submit of //depot/src/hello.txt, //depot/src/main.rs and
+//depot/docs/readme.md, second submit of //depot/src/hello.txt, and a pending
+edit of //depot/src/hello.txt in the default changelist. The helper also seeds
+LAB-1, BR-1, JOB-001 and accept-group. Two submitted changes exist before the
+extra seed scripts run, so the first extra `change -i` creates change 3 and
+the second creates change 4.
+
+Seed scripts used (stored in gui672-work/scripts)
+-------------------------------------------------
+seed-file-change.sh:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  out=$(printf 'Change:\tnew\n\nClient:\t%s\n\nUser:\t%s\n\nStatus:\tnew\n\nDescription:\n\tFile drop target\n' "$P4CLIENT" "$P4USER" | "$FCC" change -i)
+  printf 'seed change: %s\n' "$out"
+  case "$out" in
+      *"Change 3 created"*) ;;
+      *) echo "expected change 3 for the seeded pending changelist" >&2; exit 1 ;;
+  esac
+  "$FCC" opened
+
+after-file-change.sh:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  echo "== fcc opened =="
+  "$FCC" opened
+  echo "== fcc opened -c 3 =="
+  "$FCC" opened -c 3
+  echo "== fcc changes -s pending =="
+  "$FCC" changes -s pending
+
+seed-changelist-move.sh:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  src=$(printf 'Change:\tnew\n\nClient:\t%s\n\nUser:\t%s\n\nStatus:\tnew\n\nDescription:\n\tSource changelist with two open files\n' "$P4CLIENT" "$P4USER" | "$FCC" change -i)
+  printf 'seed source: %s\n' "$src"
+  case "$src" in *"Change 3 created"*) ;; *) echo "expected source change 3" >&2; exit 1 ;; esac
+  dst=$(printf 'Change:\tnew\n\nClient:\t%s\n\nUser:\t%s\n\nStatus:\tnew\n\nDescription:\n\tTarget changelist for changelist drop\n' "$P4CLIENT" "$P4USER" | "$FCC" change -i)
+  printf 'seed target: %s\n' "$dst"
+  case "$dst" in *"Change 4 created"*) ;; *) echo "expected target change 4" >&2; exit 1 ;; esac
+  "$FCC" edit src/main.rs
+  "$FCC" reopen -c 3 src/hello.txt
+  "$FCC" reopen -c 3 src/main.rs
+  echo "== seeded opened =="
+  "$FCC" opened
+
+after-changelist-move.sh:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  echo "== fcc opened =="
+  "$FCC" opened
+  echo "== fcc opened -c 4 =="
+  "$FCC" opened -c 4
+  echo "== fcc opened -c 3 =="
+  "$FCC" opened -c 3
+  echo "== fcc changes -s pending =="
+  "$FCC" changes -s pending
+
+seed-folder-integrate.sh:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  # Drop the base seed pending edit so only the new alt tree is submitted.
+  "$FCC" revert src/hello.txt
+  mkdir -p "$WS/alt"
+  printf 'hello from the alt tree\n' >"$WS/alt/hello.txt"
+  "$FCC" add alt/hello.txt
+  "$FCC" submit -d "Seed alt tree"
+  echo "== seeded opened =="
+  "$FCC" opened
+  echo "== seeded files =="
+  "$FCC" files //depot/...
+  echo "== source local hello.txt =="
+  cat "$WS/src/hello.txt"
+
+after-folder-integrate.sh:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  echo "== fcc opened =="
+  "$FCC" opened
+  echo "== fcc files =="
+  "$FCC" files //depot/...
+  echo "== fcc filelog //depot/alt/hello.txt =="
+  "$FCC" filelog //depot/alt/hello.txt
+  echo "== fcc filelog //depot/alt/main.rs =="
+  "$FCC" filelog //depot/alt/main.rs || true
+  echo "== local alt/hello.txt =="
+  cat "$WS/alt/hello.txt"
+  echo "== local alt directory =="
+  ls -1 "$WS/alt"
+
+seed-folder-move.sh:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  out=$(printf 'Change:\tnew\n\nClient:\t%s\n\nUser:\t%s\n\nStatus:\tnew\n\nDescription:\n\tFolder add and move target\n' "$P4CLIENT" "$P4USER" | "$FCC" change -i)
+  printf 'seed change: %s\n' "$out"
+  case "$out" in *"Change 3 created"*) ;; *) echo "expected change 3" >&2; exit 1 ;; esac
+  mkdir -p "$WS/extra"
+  printf 'note added through a folder drop\n' >"$WS/extra/note.txt"
+
+after-folder-move.sh:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  echo "== fcc opened =="
+  "$FCC" opened
+  echo "== fcc opened -c 3 =="
+  "$FCC" opened -c 3
+  echo "== fcc changes -s pending =="
+  "$FCC" changes -s pending
+
+Capture command shape (each run exited 0)
+-----------------------------------------
+  cd /home/alessio/OpenCodeProjects/p4d/fc-wt-672
+  taskset -c 6,12,17,19 env DISPLAY=:0 \
+    FORCECRAFT_GUI_SHOT_TMPDIR=/home/alessio/OpenCodeProjects/p4d/gui672-work/tmp \
+    scripts/gui-screenshot.sh \
+      --gui /home/alessio/OpenCodeProjects/p4d/gui672-work/target/debug/forcecraft-gui \
+      --server /home/alessio/OpenCodeProjects/p4d/gui672-work/target/debug/forcecraft \
+      --fcc /home/alessio/OpenCodeProjects/p4d/gui672-work/target/debug/fcc \
+      --view pending --out <PNG> \
+      --seed-script <seed> --after-script <after> \
+      --env FORCECRAFT_GUI_INTERNAL_DRAG=<action> \
+      --env <source/target/change variables> --keep
+
+Each run used a readiness-gated capture, so the screenshot was written only
+after the drop batch and its follow-up refreshes completed. The exact env
+values and outputs are in records 1723, 1725, 1727 and 1729.

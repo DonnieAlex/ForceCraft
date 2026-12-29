@@ -1,0 +1,31 @@
+Internal drag and drop live follow-up (#672): summary
+=====================================================
+
+M1-M6 are complete and no live gap remains for internal drag and drop.
+
+Delivered in this follow-up:
+- Acceptance hook actions extended to move a named file, move a pending
+  changelist, add/move a folder on a pending changelist, and integrate a
+  folder on a folder, all through the real drop handlers and inert unless
+  FORCECRAFT_GUI_INTERNAL_DRAG is set.
+- Folder integrate now pairs tracked source files from the have list when
+  the Files view rows have not been loaded (for example a direct Pending
+  startup), with focused tests for loaded rows, have-list fallback and the
+  post-integrate Pending/workspace refresh.
+- scripts/gui-screenshot.sh supports --after-script for live server-state
+  verification and starts its disposable loopback server with
+  FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1 so local integrate updates the
+  workspace copy without a conflict record.
+- Live frames and transcripts for M2 file -> changelist, M2 pending
+  changelist -> pending changelist, M4 folder -> folder integrate, and the
+  folder -> pending changelist add/move path (records 1721-1731).
+
+Residual notes:
+- Folder integrate is bounded at 512 source files and reports truncation.
+- The integrate status line emitted by the server names the source revision
+  as #1 even when the copied content is a later head revision; the opened
+  file records and copied workspace bytes reflect the actual source head.
+  This is existing server status text outside the GUI drag work.
+- cargo fmt --check is unavailable because the active toolchain lacks the
+  cargo-fmt component; git diff --check is clean and the GUI, helper and
+  evidence checks pass.

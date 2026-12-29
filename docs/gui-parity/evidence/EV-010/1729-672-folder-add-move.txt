@@ -1,0 +1,37 @@
+M2 folder -> pending changelist add and move live transcript (#672)
+==================================================================
+
+Capture: --view pending, readiness-gated, PNG output.
+Env:
+  FORCECRAFT_GUI_INTERNAL_DRAG=folder_move
+  FORCECRAFT_GUI_DRAG_SOURCE=//depot/extra
+  FORCECRAFT_GUI_DRAG_CHANGE=3
+Seed script: seed-folder-move.sh (listed in record 1721)
+After script: after-folder-move.sh (listed in record 1721)
+
+Helper result: exit 0; "captured pending (1600x1000, 4800017 bytes)";
+after script passed; helper stopped its GUI and server.
+
+Seed output:
+  seed change: Change 3 created.
+
+After script output:
+  == fcc opened ==
+  //depot/extra/note.txt#1 - add change 3 (text)
+  //depot/src/hello.txt#2 - edit default change (text)
+  == fcc opened -c 3 ==
+  //depot/extra/note.txt#1 - add change 3 (text)
+  == fcc changes -s pending ==
+  Change 3 on 2026/12/29 by accept@accept-ws *pending* 'Folder add and move target'
+
+Frame 1728-672-folder-add-move.png:
+  Pending view shows the default changelist with 1 file and change 3 "Folder
+  add and move target" with 1 file. The Log panel shows the untracked file
+  added and then reopened into change 3:
+    //depot/extra/note.txt#1 - add change 3 (text)
+    //depot/extra/note.txt#1 - reopened; change 3
+  The folder drop added WS/extra/note.txt and moved it into the target
+  changelist.
+
+PNG validation: 1600 x 1000, 3686 distinct colors, mean 0.218516, standard
+deviation 0.093338, 241790 bytes.

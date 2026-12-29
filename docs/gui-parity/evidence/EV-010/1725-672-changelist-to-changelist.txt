@@ -1,0 +1,45 @@
+M2 pending changelist -> pending changelist live transcript (#672)
+=================================================================
+
+Capture: --view pending, readiness-gated, PNG output.
+Env:
+  FORCECRAFT_GUI_INTERNAL_DRAG=move_changelist
+  FORCECRAFT_GUI_DRAG_SOURCE_CHANGE=3
+  FORCECRAFT_GUI_DRAG_CHANGE=4
+Seed script: seed-changelist-move.sh (listed in record 1721)
+After script: after-changelist-move.sh (listed in record 1721)
+
+Helper result: exit 0; "captured pending (1600x1000, 4800017 bytes)";
+after script passed; helper stopped its GUI and server.
+
+Seed output:
+  seed source: Change 3 created.
+  seed target: Change 4 created.
+  //depot/src/main.rs#1 - opened for edit
+  //depot/src/hello.txt#1 - reopened; change 3
+  //depot/src/main.rs#1 - reopened; change 3
+  == seeded opened ==
+  //depot/src/hello.txt#2 - edit change 3 (text)
+  //depot/src/main.rs#1 - edit change 3 (text)
+
+After script output:
+  == fcc opened ==
+  //depot/src/hello.txt#2 - edit change 4 (text)
+  //depot/src/main.rs#1 - edit change 4 (text)
+  == fcc opened -c 4 ==
+  //depot/src/hello.txt#2 - edit change 4 (text)
+  //depot/src/main.rs#1 - edit change 4 (text)
+  == fcc opened -c 3 ==
+  File(s) not opened on this client.
+  == fcc changes -s pending ==
+  Change 4 on 2026/12/29 by accept@accept-ws *pending* 'Target changelist for changelist drop'
+  Change 3 on 2026/12/29 by accept@accept-ws *pending* 'Source changelist with two open files'
+
+Frame 1724-672-changelist-to-changelist.png:
+  Pending view shows default with 0 files, change 3 "Source changelist with
+  two open files" with 0 files, and change 4 "Target changelist for
+  changelist drop" with 2 files. The Log panel shows both files reopened into
+  change 4. Both opens moved and the source changelist is empty.
+
+PNG validation: 1600 x 1000, 3697 distinct colors, mean 0.219928, standard
+deviation 0.096505, 255813 bytes.

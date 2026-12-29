@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): 1710 numbered records, contiguous 1-1710, and every
+Index status (2026-12-29): 1731 numbered records, contiguous 1-1731, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -17,8 +17,9 @@ resident-state measurement, 1648-1653 the measurement confidence pass,
 (#687), 1671-1680 character-set conversion (#676), 1681-1690 replication
 failover (#688), 1701-1703 the multi-target Rename/Move and Change Filetype
 batch (#673 M3), 1704-1705 aggregate File Properties (#673 M4), and
-1706-1708 batched Delete Local File and Mark for Add (#673 M5), and
-1709-1710 multi-file Revision Graph and Time-lapse input (#673 M6).
+1706-1708 batched Delete Local File and Mark for Add (#673 M5),
+1709-1710 multi-file Revision Graph and Time-lapse input (#673 M6), and
+1721-1731 the internal drag and drop live follow-up (#672).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4852,3 +4853,28 @@ Revision Graph live frame.
 |---|---|---|
 | [`1709-673-m6-viewers.txt`](1709-673-m6-viewers.txt) | #673 | Viewer selector design, bound and per-file refusals, focused tests, frame and checks. |
 | [`1710-673-m6-revgraph-multi.png`](1710-673-m6-revgraph-multi.png) | #673 | "Revision Graph: 2 files" with hello.txt/main.rs selector and hello.txt's two revisions rendered in the existing graph. |
+
+## Internal drag and drop live follow-up (issue #672, 2026-12-29)
+
+Live verification of the remaining internal drag paths on a disposable server:
+M2 file -> pending changelist, M2 pending changelist -> pending changelist,
+M4 folder -> folder integrate with Pending refresh, and the folder -> pending
+changelist add/move path. Folder integrate now falls back to the have list
+when the Files view has not been loaded, and the capture helper runs an
+optional after script and enables local workspace IO on its disposable
+loopback server. Records 1721-1731 hold the design and seed notes, frames,
+transcripts, checks and summary.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1721-672-drag-hook-seeds.txt`](1721-672-drag-hook-seeds.txt) | #672 | Updated acceptance hook actions, folder-integrate fallback and refresh, helper after-script/local-workspace settings, seed and after scripts. |
+| [`1722-672-file-to-changelist.png`](1722-672-file-to-changelist.png) | #672 | Live Pending frame: default 0 files, change 3 "File drop target" 1 file after dropping //depot/src/hello.txt on change 3. |
+| [`1723-672-file-to-changelist.txt`](1723-672-file-to-changelist.txt) | #672 | Transcript: fcc opened proves //depot/src/hello.txt is in change 3; drop accepted and batch completed. |
+| [`1724-672-changelist-to-changelist.png`](1724-672-changelist-to-changelist.png) | #672 | Live Pending frame: source change 3 now 0 files, target change 4 has 2 files after the changelist drop. |
+| [`1725-672-changelist-to-changelist.txt`](1725-672-changelist-to-changelist.txt) | #672 | Transcript: fcc opened shows both files in change 4 and change 3 empty. |
+| [`1726-672-folder-integrate.png`](1726-672-folder-integrate.png) | #672 | Live Pending frame after folder integrate: default changelist shows 2 files; Log shows both //depot/alt files opened branch from //depot/src. |
+| [`1727-672-folder-integrate.txt`](1727-672-folder-integrate.txt) | #672 | Transcript: fcc opened/files/filelog show //depot/alt/hello.txt and //depot/alt/main.rs opened branch and local WS/alt/hello.txt updated to source head. |
+| [`1728-672-folder-add-move.png`](1728-672-folder-add-move.png) | #672 | Live Pending frame: change 3 "Folder add and move target" shows 1 file after dropping //depot/extra with untracked note.txt. |
+| [`1729-672-folder-add-move.txt`](1729-672-folder-add-move.txt) | #672 | Transcript: untracked WS/extra/note.txt added and moved into change 3. |
+| [`1730-672-checks.txt`](1730-672-checks.txt) | #672 | GUI suite 560 passed/1 ignored, focused folder tests 6 passed, helper tests 51 passed, cargo check, prose, evidence index and diff checks; PNG validation. |
+| [`1731-672-summary.txt`](1731-672-summary.txt) | #672 | M1-M6 complete, no remaining live gap; bounded folder integrate and server status-line notes. |
