@@ -1644,6 +1644,28 @@ const FIND_DATE_SIZE_NOTE: &str =
     "Date and size are not part of the core's files reply; fstat is a per-file command, so these \
      columns show — instead of guessing values.";
 
+// Hosted search and hosted reviews are opt-in surfaces. Local Find File, Find
+// Text and History filtering remain the default paths and need no hosted index.
+const HOSTED_SEARCH_OPT_IN_ENV: &str = "FORCECRAFT_GUI_HOSTED_SEARCH";
+const HOSTED_REVIEW_OPT_IN_ENV: &str = "FORCECRAFT_GUI_HOSTED_REVIEW";
+const HOSTED_SEARCH_QUERY_HOOK_ENV: &str = "FORCECRAFT_GUI_HOSTED_SEARCH_QUERY";
+const HOSTED_REVIEW_LIST_HOOK_ENV: &str = "FORCECRAFT_GUI_HOSTED_REVIEW_LIST";
+const HOSTED_SEARCH_MAX_LIMIT: usize = 200;
+const HOSTED_SEARCH_MAX_OFFSET: usize = 1000;
+const HOSTED_SEARCH_MAX_PATTERN_BYTES: usize = 256;
+const HOSTED_SEARCH_MAX_HITS: usize = 200;
+const HOSTED_SEARCH_MAX_SNIPPET_CHARS: usize = 512;
+const HOSTED_REVIEW_MAX_RECORDS: usize = 100;
+const HOSTED_REVIEW_MAX_COMMENTS: usize = 100;
+const HOSTED_REVIEW_MAX_TEXT_CHARS: usize = 2048;
+const HOSTED_LINE_MAX_BYTES: usize = 8192;
+const HOSTED_REPLY_MAX_LINES: usize = 600;
+const HOSTED_REPLY_MAX_BYTES: usize = 512 * 1024;
+const HOSTED_SEARCH_SCOPES: [&str; 4] = ["NAME", "PATH", "CONTENT", "CHANGE"];
+const HOSTED_REVIEW_STATES: [&str; 3] = ["approved", "rejected", "pending"];
+const HOSTED_MALFORMED_REPLY: &str = "The hosted server reply was malformed; no results were accepted.";
+const HOSTED_OVERSIZED_REPLY: &str = "The hosted server reply exceeded the size limit; no results were accepted.";
+
 // Generic spec editor (P1-5). The standard server forms share one
 // descriptor-driven window: label, job, branch, stream, depot, user, group and
 // repo.
@@ -2281,6 +2303,13 @@ enum Job {
     /// Find Text runs `user-grep` with its own result set. It is separate from
     /// FindFiles so a content search cannot confuse the name-search state.
     FindText,
+    /// Opt-in hosted search query (`user-search`). Never dispatched by default.
+    HostedSearch,
+    /// Opt-in hosted review reads and mutations. Never dispatched by default.
+    HostedReviewList,
+    HostedReviewCreate,
+    HostedReviewComment,
+    HostedReviewState,
     Opened,
     Have,
     Changes,
@@ -3442,6 +3471,8 @@ enum Action {
     Preferences,
     Search,
     FindFile,
+    OpenHostedSearch,
+    OpenHostedReview,
     About,
     HelpSystemInfo,
     HelpDebugInfo,
@@ -6038,6 +6069,553 @@ fn parse_grep_match(line: &str) -> Option<GrepMatch> {
         line,
         text: text.to_string(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Hosted search and review reply parsing (opt-in only)
+// ---------------------------------------------------------------------------
+
+fn hosted_opt_in(enabled: bool, env: &str) -> bool {
+    enabled && std::env::var(env).map(|value| value.trim() == "1").unwrap_or(false)
+}
+
+fn sanitize_hosted_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn clip_hosted_text(text: &str, max_chars: usize) -> (String, bool) {
+    if max_chars == 0 {
+        return (String::new(), !text.is_empty());
+    }
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(max_chars - 1).collect();
+    let clipped = chars.next().is_some();
+    if clipped {
+        out.push('…');
+    }
+    (out, clipped)
+}
+
+fn valid_hosted_depot(path: &str) -> bool {
+    path.starts_with("//")
+        && path.len() <= 1024
+        && !path.chars().any(|ch| ch.is_control() || ch == ' ')
+}
+
+fn valid_hosted_score(score: &str) -> bool {
+    !score.is_empty()
+        && score.len() <= 32
+        && score.bytes().any(|byte| byte.is_ascii_digit())
+        && score
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+}
+
+fn valid_hosted_token(token: &str, max_bytes: usize) -> bool {
+    !token.is_empty()
+        && token.len() <= max_bytes
+        && !token.chars().any(char::is_control)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostedSearchHit {
+    depot: String,
+    score: String,
+    snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostedSearchSummary {
+    hits: usize,
+    offset: usize,
+    total: usize,
+    truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostedSearchReply {
+    Hit(HostedSearchHit),
+    Summary(HostedSearchSummary),
+    Error(String),
+}
+
+/// Parse one hosted search reply line. Unknown or structurally invalid lines
+/// return `None` so the caller refuses the whole reply instead of guessing.
+fn parse_hosted_search_line(line: &str) -> Option<HostedSearchReply> {
+    if let Some(rest) = line.strip_prefix("search-hit\t") {
+        let mut fields = rest.splitn(4, '\t');
+        let depot = fields.next()?;
+        let score = fields.next()?;
+        let snippet = fields.next()?;
+        if !valid_hosted_depot(depot) || !valid_hosted_score(score) {
+            return None;
+        }
+        let (snippet, _) = clip_hosted_text(
+            &sanitize_hosted_text(snippet),
+            HOSTED_SEARCH_MAX_SNIPPET_CHARS,
+        );
+        Some(HostedSearchReply::Hit(HostedSearchHit {
+            depot: depot.to_string(),
+            score: score.to_string(),
+            snippet,
+        }))
+    } else if let Some(rest) = line.strip_prefix("search-summary\t") {
+        let fields: Vec<&str> = rest.split('\t').collect();
+        if fields.len() != 4 {
+            return None;
+        }
+        let hits = fields[0].parse::<usize>().ok()?;
+        let offset = fields[1].parse::<usize>().ok()?;
+        let total = fields[2].parse::<usize>().ok()?;
+        let truncated = match fields[3] {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        if offset > HOSTED_SEARCH_MAX_OFFSET {
+            return None;
+        }
+        Some(HostedSearchReply::Summary(HostedSearchSummary {
+            hits,
+            offset,
+            total,
+            truncated,
+        }))
+    } else if let Some(rest) = line.strip_prefix("search-error\t") {
+        let (reason, _) = clip_hosted_text(&sanitize_hosted_text(rest), 512);
+        (!reason.trim().is_empty()).then_some(HostedSearchReply::Error(reason))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostedReviewRecord {
+    id: String,
+    change: String,
+    state: String,
+    owner: String,
+    reviewers: Vec<String>,
+    gate: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostedReviewComment {
+    id: String,
+    seq: u32,
+    author: String,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostedReviewReply {
+    Record(HostedReviewRecord),
+    Comment(HostedReviewComment),
+}
+
+/// Parse one hosted review reply line: `review-record` or `review-comment`.
+fn parse_hosted_review_line(line: &str) -> Option<HostedReviewReply> {
+    if let Some(rest) = line.strip_prefix("review-record\t") {
+        let fields: Vec<&str> = rest.split('\t').collect();
+        if fields.len() != 6 {
+            return None;
+        }
+        if !valid_hosted_token(fields[0], 128)
+            || !valid_hosted_token(fields[1], 32)
+            || !valid_hosted_token(fields[2], 64)
+            || !valid_hosted_token(fields[3], 128)
+        {
+            return None;
+        }
+        let gate = match fields[5] {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        let reviewers = fields[4]
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && valid_hosted_token(name, 128))
+            .map(str::to_string)
+            .collect();
+        Some(HostedReviewReply::Record(HostedReviewRecord {
+            id: fields[0].to_string(),
+            change: fields[1].to_string(),
+            state: fields[2].to_string(),
+            owner: fields[3].to_string(),
+            reviewers,
+            gate,
+        }))
+    } else if let Some(rest) = line.strip_prefix("review-comment\t") {
+        let mut fields = rest.splitn(4, '\t');
+        let id = fields.next()?;
+        let seq = fields.next()?.parse::<u32>().ok()?;
+        let author = fields.next()?;
+        let text = fields.next()?;
+        if !valid_hosted_token(id, 128) || !valid_hosted_token(author, 128) {
+            return None;
+        }
+        let (text, _) = clip_hosted_text(
+            &sanitize_hosted_text(text),
+            HOSTED_REVIEW_MAX_TEXT_CHARS,
+        );
+        Some(HostedReviewReply::Comment(HostedReviewComment {
+            id: id.to_string(),
+            seq,
+            author: author.to_string(),
+            text,
+        }))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone)]
+struct HostedSearchState {
+    open: bool,
+    pattern: String,
+    scope: usize,
+    limit: String,
+    offset: String,
+    hits: Vec<HostedSearchHit>,
+    summary: Option<HostedSearchSummary>,
+    error: Option<String>,
+    notice: Option<String>,
+    selected: Option<usize>,
+    executed: bool,
+    refused: bool,
+    received_lines: usize,
+    total_bytes: usize,
+    geometry: Option<Rect>,
+}
+
+impl Default for HostedSearchState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            pattern: String::new(),
+            scope: 0,
+            limit: "50".to_string(),
+            offset: "0".to_string(),
+            hits: Vec::new(),
+            summary: None,
+            error: None,
+            notice: None,
+            selected: None,
+            executed: false,
+            refused: false,
+            received_lines: 0,
+            total_bytes: 0,
+            geometry: None,
+        }
+    }
+}
+
+impl HostedSearchState {
+    fn reset_for_query(&mut self) {
+        self.hits.clear();
+        self.summary = None;
+        self.error = None;
+        self.notice = None;
+        self.selected = None;
+        self.executed = false;
+        self.refused = false;
+        self.received_lines = 0;
+        self.total_bytes = 0;
+    }
+
+    fn refuse(&mut self, reason: &str) {
+        self.error = Some(reason.to_string());
+        self.notice = None;
+        self.hits.clear();
+        self.summary = None;
+        self.refused = true;
+    }
+
+    /// Validate and clamp the query before it can reach the command channel.
+    fn bound_query(&mut self) -> Result<(usize, usize, usize, String), String> {
+        let pattern = self.pattern.trim().to_string();
+        if pattern.is_empty() {
+            return Err("Enter a search pattern.".to_string());
+        }
+        if pattern.len() > HOSTED_SEARCH_MAX_PATTERN_BYTES {
+            return Err(format!(
+                "The search pattern exceeds {} bytes.",
+                HOSTED_SEARCH_MAX_PATTERN_BYTES
+            ));
+        }
+        let limit = self
+            .limit
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(50)
+            .clamp(1, HOSTED_SEARCH_MAX_LIMIT);
+        let offset = self
+            .offset
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0)
+            .min(HOSTED_SEARCH_MAX_OFFSET);
+        self.limit = limit.to_string();
+        self.offset = offset.to_string();
+        let scope = self.scope.min(HOSTED_SEARCH_SCOPES.len() - 1);
+        self.scope = scope;
+        Ok((limit, offset, scope, pattern))
+    }
+
+    fn push_line(&mut self, line: &str, error: bool) {
+        if self.refused {
+            return;
+        }
+        if error {
+            let (reason, _) = clip_hosted_text(&sanitize_hosted_text(line), 512);
+            self.refuse(if reason.trim().is_empty() {
+                "The hosted search command was refused by the server."
+            } else {
+                &reason
+            });
+            return;
+        }
+        if line.trim().is_empty() {
+            return;
+        }
+        self.received_lines = self.received_lines.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(line.len());
+        if line.len() > HOSTED_LINE_MAX_BYTES
+            || self.received_lines > HOSTED_REPLY_MAX_LINES
+            || self.total_bytes > HOSTED_REPLY_MAX_BYTES
+        {
+            self.refuse(HOSTED_OVERSIZED_REPLY);
+            return;
+        }
+        let Some(reply) = parse_hosted_search_line(line) else {
+            self.refuse(HOSTED_MALFORMED_REPLY);
+            return;
+        };
+        match reply {
+            HostedSearchReply::Hit(hit) => {
+                if self.summary.is_some() || self.hits.len() >= HOSTED_SEARCH_MAX_HITS {
+                    self.refuse(HOSTED_OVERSIZED_REPLY);
+                    return;
+                }
+                self.hits.push(hit);
+            }
+            HostedSearchReply::Summary(summary) => {
+                if self.summary.is_some() {
+                    self.refuse(HOSTED_MALFORMED_REPLY);
+                    return;
+                }
+                self.summary = Some(summary);
+            }
+            HostedSearchReply::Error(reason) => self.refuse(&reason),
+        }
+    }
+
+    fn finish(&mut self, error: bool) {
+        if error && !self.refused {
+            self.refuse("The hosted search command could not complete; no results were accepted.");
+        }
+        self.executed = true;
+        if self.refused {
+            return;
+        }
+        let Some(summary) = &self.summary else {
+            self.refuse("The hosted search reply ended without a summary; no results were accepted.");
+            return;
+        };
+        if self.hits.is_empty() && summary.total == 0 {
+            self.notice = Some("No hosted documents matched this search.".to_string());
+        } else if summary.truncated || self.hits.len() < summary.hits {
+            self.notice = Some(format!(
+                "Hosted search returned {} hit(s) of {} total (offset {}, truncated).",
+                self.hits.len(),
+                summary.total,
+                summary.offset
+            ));
+        } else {
+            self.notice = Some(format!(
+                "Hosted search returned {} hit(s) of {} total (offset {}).",
+                self.hits.len(),
+                summary.total,
+                summary.offset
+            ));
+        }
+        self.selected = (!self.hits.is_empty()).then_some(0);
+    }
+}
+
+#[derive(Clone)]
+struct HostedReviewState {
+    open: bool,
+    records: Vec<HostedReviewRecord>,
+    comments: Vec<HostedReviewComment>,
+    pending_records: Vec<HostedReviewRecord>,
+    pending_comments: Vec<HostedReviewComment>,
+    error: Option<String>,
+    notice: Option<String>,
+    last_ack: Option<String>,
+    executed: bool,
+    refused: bool,
+    received_lines: usize,
+    total_bytes: usize,
+    create_change: String,
+    create_reviewers: String,
+    create_gate: bool,
+    comment_id: String,
+    comment_text: String,
+    state_id: String,
+    state_choice: usize,
+    geometry: Option<Rect>,
+}
+
+impl Default for HostedReviewState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            records: Vec::new(),
+            comments: Vec::new(),
+            pending_records: Vec::new(),
+            pending_comments: Vec::new(),
+            error: None,
+            notice: None,
+            last_ack: None,
+            executed: false,
+            refused: false,
+            received_lines: 0,
+            total_bytes: 0,
+            create_change: String::new(),
+            create_reviewers: String::new(),
+            create_gate: false,
+            comment_id: String::new(),
+            comment_text: String::new(),
+            state_id: String::new(),
+            state_choice: 0,
+            geometry: None,
+        }
+    }
+}
+
+impl HostedReviewState {
+    fn begin_action(&mut self) {
+        self.pending_records.clear();
+        self.pending_comments.clear();
+        self.error = None;
+        self.notice = None;
+        self.last_ack = None;
+        self.executed = false;
+        self.refused = false;
+        self.received_lines = 0;
+        self.total_bytes = 0;
+    }
+
+    fn refuse(&mut self, reason: &str) {
+        self.error = Some(reason.to_string());
+        self.notice = None;
+        self.last_ack = None;
+        self.pending_records.clear();
+        self.pending_comments.clear();
+        self.refused = true;
+    }
+
+    fn push_line(&mut self, line: &str, error: bool) {
+        if self.refused {
+            return;
+        }
+        if error {
+            let (reason, _) = clip_hosted_text(&sanitize_hosted_text(line), 512);
+            self.refuse(if reason.trim().is_empty() {
+                "The hosted review command was refused by the server."
+            } else {
+                &reason
+            });
+            return;
+        }
+        if line.trim().is_empty() {
+            return;
+        }
+        self.received_lines = self.received_lines.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(line.len());
+        if line.len() > HOSTED_LINE_MAX_BYTES
+            || self.received_lines > HOSTED_REPLY_MAX_LINES
+            || self.total_bytes > HOSTED_REPLY_MAX_BYTES
+        {
+            self.refuse(HOSTED_OVERSIZED_REPLY);
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("search-error\t") {
+            let (reason, _) = clip_hosted_text(&sanitize_hosted_text(rest), 512);
+            self.refuse(&reason);
+            return;
+        }
+        if !line.starts_with("review-record\t") && !line.starts_with("review-comment\t") {
+            self.refuse(HOSTED_MALFORMED_REPLY);
+            return;
+        }
+        let Some(reply) = parse_hosted_review_line(line) else {
+            self.refuse(HOSTED_MALFORMED_REPLY);
+            return;
+        };
+        match reply {
+            HostedReviewReply::Record(record) => {
+                if self.pending_records.len() >= HOSTED_REVIEW_MAX_RECORDS {
+                    self.refuse(HOSTED_OVERSIZED_REPLY);
+                    return;
+                }
+                self.pending_records.push(record);
+            }
+            HostedReviewReply::Comment(comment) => {
+                if self.pending_comments.len() >= HOSTED_REVIEW_MAX_COMMENTS {
+                    self.refuse(HOSTED_OVERSIZED_REPLY);
+                    return;
+                }
+                self.pending_comments.push(comment);
+            }
+        }
+    }
+
+    /// Commit only a fully parsed, server-confirmed reply. Any failure leaves
+    /// the previous records intact and never reports local success.
+    fn finish(&mut self, job: Job, error: bool) {
+        if error && !self.refused {
+            self.refuse("The hosted review command could not complete; no changes were applied.");
+        }
+        self.executed = true;
+        if self.refused {
+            return;
+        }
+        if job == Job::HostedReviewList {
+            self.records = std::mem::take(&mut self.pending_records);
+            self.comments = std::mem::take(&mut self.pending_comments);
+            self.last_ack = Some(format!("{} hosted review(s) confirmed.", self.records.len()));
+            if self.records.is_empty() {
+                self.notice = Some("No hosted reviews were returned.".to_string());
+            }
+            return;
+        }
+        if self.pending_records.is_empty() && self.pending_comments.is_empty() {
+            self.refuse("The server did not confirm a review record or comment.");
+            return;
+        }
+        for record in std::mem::take(&mut self.pending_records) {
+            if let Some(existing) = self.records.iter_mut().find(|item| item.id == record.id) {
+                *existing = record;
+            } else if self.records.len() < HOSTED_REVIEW_MAX_RECORDS {
+                self.records.push(record);
+            }
+        }
+        for comment in std::mem::take(&mut self.pending_comments) {
+            if let Some(existing) = self.comments.iter_mut().find(|item| {
+                item.id == comment.id && item.seq == comment.seq
+            }) {
+                *existing = comment;
+            } else if self.comments.len() < HOSTED_REVIEW_MAX_COMMENTS {
+                self.comments.push(comment);
+            }
+        }
+        self.last_ack = Some("The server confirmed the hosted review update.".to_string());
+    }
 }
 
 /// Keep a bounded prefix of one matching line. Returns the text and whether
@@ -22448,6 +23026,12 @@ struct App {
     preferences_open: bool,
     find: FindState,
     find_text: FindTextState,
+    hosted_search: HostedSearchState,
+    hosted_review: HostedReviewState,
+    /// Explicit opt-in acceptance hooks. Both stay false by default, so the
+    /// hosted controls are disabled and send no commands.
+    hosted_search_opt_in: bool,
+    hosted_review_opt_in: bool,
     /// Jump requested by the Find Text view; consumed by the Files listing.
     pending_grep_nav: Option<GrepNavigation>,
     /// Revision pinned by a content match. While set, the preview reads that
@@ -24625,6 +25209,10 @@ impl App {
             preferences_open: false,
             find: FindState::default(),
             find_text: FindTextState::default(),
+            hosted_search: HostedSearchState::default(),
+            hosted_review: HostedReviewState::default(),
+            hosted_search_opt_in: false,
+            hosted_review_opt_in: false,
             pending_grep_nav: None,
             preview_pin: None,
             reconcile_open: false,
@@ -28657,6 +29245,11 @@ impl App {
             Job::ThumbAttrs => "Reading stored thumbnails…",
             Job::FindFiles => "Searching files…",
             Job::FindText => "Searching file contents…",
+            Job::HostedSearch => "Searching the hosted index…",
+            Job::HostedReviewList => "Reading hosted reviews…",
+            Job::HostedReviewCreate => "Creating hosted review…",
+            Job::HostedReviewComment => "Posting hosted review comment…",
+            Job::HostedReviewState => "Setting hosted review state…",
             Job::Opened => "Listing pending changelists…",
             Job::Have => "Reading have list…",
             Job::Changes => "Listing changelists…",
@@ -28784,6 +29377,11 @@ impl App {
                 self.find_text.text_bytes = 0;
                 self.find_text.text_truncated = false;
             }
+            Job::HostedSearch => self.hosted_search.reset_for_query(),
+            Job::HostedReviewList
+            | Job::HostedReviewCreate
+            | Job::HostedReviewComment
+            | Job::HostedReviewState => self.hosted_review.begin_action(),
             Job::Opened => {
                 if self.pending_reselect.is_none() {
                     self.pending_reselect = self.selected_change;
@@ -29215,6 +29813,11 @@ impl App {
             Job::Files => Some(self.files.len()),
             Job::FindFiles => Some(self.find.results.len()),
             Job::FindText => Some(self.find_text.results.len()),
+            Job::HostedSearch => Some(self.hosted_search.hits.len()),
+            Job::HostedReviewList => Some(self.hosted_review.records.len()),
+            Job::HostedReviewCreate | Job::HostedReviewComment | Job::HostedReviewState => {
+                Some(self.hosted_review.last_ack.is_some() as usize)
+            }
             Job::Opened => Some(self.pending.len()),
             Job::Have => Some(self.have.len()),
             Job::Changes => Some(self.changes.len()),
@@ -30357,6 +30960,15 @@ impl App {
                                 self.record_find_text_match(entry);
                             }
                         }
+                        Some(Job::HostedSearch) => {
+                            self.hosted_search.push_line(&text, error);
+                        }
+                        Some(Job::HostedReviewList)
+                        | Some(Job::HostedReviewCreate)
+                        | Some(Job::HostedReviewComment)
+                        | Some(Job::HostedReviewState) => {
+                            self.hosted_review.push_line(&text, error);
+                        }
                         Some(Job::Opened) => {
                             if let Some(entry) = parse_file_entry(&text) {
                                 if self.pending_reselect.is_none()
@@ -31417,6 +32029,30 @@ impl App {
             }
             if job == Job::FindText {
                 self.finish_find_text(error);
+            }
+            if job == Job::HostedSearch {
+                self.hosted_search.finish(error);
+                self.status = if self.hosted_search.refused {
+                    "Hosted search refused".to_string()
+                } else {
+                    "Hosted search complete".to_string()
+                };
+                self.mark_ui_dirty();
+            }
+            if matches!(
+                job,
+                Job::HostedReviewList
+                    | Job::HostedReviewCreate
+                    | Job::HostedReviewComment
+                    | Job::HostedReviewState
+            ) {
+                self.hosted_review.finish(job, error);
+                self.status = if self.hosted_review.refused {
+                    "Hosted review refused".to_string()
+                } else {
+                    "Hosted review complete".to_string()
+                };
+                self.mark_ui_dirty();
             }
             if job == Job::Files {
                 self.process_pending_location(error);
@@ -33564,6 +34200,43 @@ impl App {
                     }
                     self.run_find_text();
                 }
+            }
+        }
+        static HOSTED_SEARCH_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        // Acceptance hook: with the explicit search opt-in set, a supplied
+        // pattern opens the hosted search panel and dispatches one query to
+        // the configured server. Inert otherwise.
+        if hosted_opt_in(self.hosted_search_opt_in, HOSTED_SEARCH_OPT_IN_ENV) {
+            if let Ok(pattern) = std::env::var(HOSTED_SEARCH_QUERY_HOOK_ENV) {
+                if !HOSTED_SEARCH_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                    && self.connected
+                    && self.busy.is_none()
+                {
+                    HOSTED_SEARCH_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.open_hosted_search();
+                    self.hosted_search.pattern = pattern.trim().to_string();
+                    self.run_hosted_search(0);
+                }
+            }
+        }
+        static HOSTED_REVIEW_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        // Acceptance hook: with the explicit review opt-in set, the list hook
+        // opens the hosted review panel and reads `user-reviewlist`. Inert
+        // otherwise; no upload or hidden endpoint exists.
+        if hosted_opt_in(self.hosted_review_opt_in, HOSTED_REVIEW_OPT_IN_ENV)
+            && std::env::var(HOSTED_REVIEW_LIST_HOOK_ENV)
+                .map(|value| value.trim() == "1")
+                .unwrap_or(false)
+        {
+            if !HOSTED_REVIEW_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.connected
+                && self.busy.is_none()
+            {
+                HOSTED_REVIEW_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.open_hosted_review();
+                self.run_hosted_review_list();
             }
         }
         static REVGRAPH_FILTERS_APPLIED: std::sync::atomic::AtomicBool =
@@ -44424,6 +45097,8 @@ impl App {
             Action::Preferences => self.preferences_open = true,
             Action::Search => self.open_find(FindMode::Text),
             Action::FindFile => self.open_find(FindMode::File),
+            Action::OpenHostedSearch => self.open_hosted_search(),
+            Action::OpenHostedReview => self.open_hosted_review(),
             Action::About => self.about_open = true,
             Action::HelpSystemInfo => self.open_help(HelpTab::SystemInfo),
             Action::HelpDebugInfo => self.open_help(HelpTab::DebuggingInfo),
@@ -45488,8 +46163,16 @@ impl App {
             ),
             item_sc("Go To...", "Ctrl+G", Action::GoTo),
             separator(),
-            item_disabled_reason("Search Service...", "", FIND_SERVICE_UNAVAILABLE),
-            item_disabled_reason("Code Review Service...", "", REVIEW_SERVICE_UNAVAILABLE),
+            if self.hosted_search_opt_in {
+                item("Search Service...", Action::OpenHostedSearch)
+            } else {
+                item_disabled_reason("Search Service...", "", FIND_SERVICE_UNAVAILABLE)
+            },
+            if self.hosted_review_opt_in {
+                item("Code Review Service...", Action::OpenHostedReview)
+            } else {
+                item_disabled_reason("Code Review Service...", "", REVIEW_SERVICE_UNAVAILABLE)
+            },
             separator(),
             submenu_w(
                 "Filter Depot",
@@ -71930,6 +72613,219 @@ impl App {
         }
     }
 
+    fn open_hosted_search(&mut self) {
+        if !self.hosted_search_opt_in {
+            return;
+        }
+        self.find.open = false;
+        self.hosted_search.open = true;
+        self.hosted_search.reset_for_query();
+        self.mark_ui_dirty();
+    }
+
+    fn open_hosted_review(&mut self) {
+        if !self.hosted_review_opt_in {
+            return;
+        }
+        self.hosted_review.open = true;
+        self.mark_ui_dirty();
+    }
+
+    /// Hosted commands may only reach the configured server through the
+    /// existing single-worker command channel, and only with explicit opt-in.
+    fn hosted_channel_ready(&self) -> Result<Config, String> {
+        let configured = net::ServerAddr::parse(&self.server)?;
+        let cfg = self.config(None)?;
+        if cfg.addr != configured {
+            return Err("Hosted commands may only target the configured server.".to_string());
+        }
+        Ok(cfg)
+    }
+
+    fn start_hosted_command(&mut self, job: Job, func: &str, args: Vec<String>) -> bool {
+        let enabled = match job {
+            Job::HostedSearch => self.hosted_search_opt_in,
+            Job::HostedReviewList
+            | Job::HostedReviewCreate
+            | Job::HostedReviewComment
+            | Job::HostedReviewState => self.hosted_review_opt_in,
+            _ => false,
+        };
+        let channel_error = if enabled {
+            self.hosted_channel_ready().err()
+        } else {
+            None
+        };
+        let refused = if !enabled {
+            Some("Hosted services are disabled; enable the opt-in hook first.")
+        } else if args.iter().any(|arg| {
+            arg.contains("://")
+                || arg.starts_with("-p")
+                || arg.starts_with("--port")
+                || arg.starts_with("P4PORT")
+        }) {
+            Some("Hosted commands cannot name another server or port.")
+        } else {
+            channel_error.as_deref()
+        };
+        if let Some(reason) = refused {
+            let reason = reason.to_string();
+            if job == Job::HostedSearch {
+                self.hosted_search.refuse(&reason);
+            } else {
+                self.hosted_review.refuse(&reason);
+            }
+            self.status = reason;
+            return false;
+        }
+        self.start(job, func, args);
+        true
+    }
+
+    /// Dispatch a bounded `user-search` query. `page_delta` moves the offset by
+    /// one page without ever exceeding the documented limits.
+    fn run_hosted_search(&mut self, page_delta: isize) {
+        let limit = self
+            .hosted_search
+            .limit
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(50)
+            .clamp(1, HOSTED_SEARCH_MAX_LIMIT);
+        let offset = self
+            .hosted_search
+            .offset
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0)
+            .min(HOSTED_SEARCH_MAX_OFFSET);
+        if page_delta != 0 {
+            let next = if page_delta > 0 {
+                offset.saturating_add(limit)
+            } else {
+                offset.saturating_sub(limit)
+            };
+            self.hosted_search.offset = next.min(HOSTED_SEARCH_MAX_OFFSET).to_string();
+        }
+        let (limit, offset, scope, pattern) = match self.hosted_search.bound_query() {
+            Ok(query) => query,
+            Err(error) => {
+                self.hosted_search.refuse(&error);
+                return;
+            }
+        };
+        self.hosted_search.reset_for_query();
+        let args = vec![
+            "-m".to_string(),
+            limit.to_string(),
+            "-o".to_string(),
+            offset.to_string(),
+            "-s".to_string(),
+            HOSTED_SEARCH_SCOPES[scope].to_string(),
+            pattern,
+        ];
+        if self.start_hosted_command(Job::HostedSearch, "user-search", args) {
+            self.status = "Searching the hosted index…".to_string();
+            self.mark_ui_dirty();
+        }
+    }
+
+    /// Navigate from a hosted hit to the matched depot file using the local
+    /// Files fallback. No hosted request is issued by this path.
+    fn hosted_search_open_selected(&mut self) {
+        let Some(index) = self.hosted_search.selected else {
+            self.status = "Select a hosted search hit first.".to_string();
+            return;
+        };
+        let Some(hit) = self.hosted_search.hits.get(index).cloned() else {
+            self.status = "Select a hosted search hit first.".to_string();
+            return;
+        };
+        if !valid_hosted_depot(&hit.depot) {
+            self.hosted_search.refuse("The selected hit names an invalid depot path.");
+            return;
+        }
+        self.active_tab = MainTab::Files;
+        if !self.open_tabs.contains(&MainTab::Files) {
+            self.open_tabs.push(MainTab::Files);
+        }
+        self.detail_tab = 0;
+        if !self.show_in_tree(LeftTab::Depot, &hit.depot) {
+            self.left_tab = LeftTab::Depot;
+        }
+        self.address = Self::location_parent(&hit.depot);
+        self.start(Job::Files, "user-files", vec![files_query_pattern(&hit.depot)]);
+        self.status = format!("Opening {} in Files…", hit.depot);
+    }
+
+    fn run_hosted_review_list(&mut self) {
+        self.hosted_review.begin_action();
+        if self.start_hosted_command(Job::HostedReviewList, "user-reviewlist", Vec::new()) {
+            self.status = "Reading hosted reviews…".to_string();
+            self.mark_ui_dirty();
+        }
+    }
+
+    fn run_hosted_review_create(&mut self) {
+        let change = self.hosted_review.create_change.trim().to_string();
+        let reviewers = self.hosted_review.create_reviewers.trim().to_string();
+        if !valid_hosted_token(&change, 32)
+            || reviewers.is_empty()
+            || reviewers.len() > 512
+            || !reviewers
+                .split(',')
+                .all(|name| valid_hosted_token(name.trim(), 128))
+        {
+            self.hosted_review.refuse(
+                "Enter a change number and at least one reviewer name (comma-separated).",
+            );
+            return;
+        }
+        let gate = if self.hosted_review.create_gate {
+            "gate"
+        } else {
+            "nogate"
+        };
+        self.hosted_review.begin_action();
+        let args = vec![change, reviewers, gate.to_string()];
+        if self.start_hosted_command(Job::HostedReviewCreate, "user-reviewcreate", args) {
+            self.status = "Creating hosted review…".to_string();
+            self.mark_ui_dirty();
+        }
+    }
+
+    fn run_hosted_review_comment(&mut self) {
+        let id = self.hosted_review.comment_id.trim().to_string();
+        let text = self.hosted_review.comment_text.trim().to_string();
+        if !valid_hosted_token(&id, 128) || text.is_empty() || text.len() > 4096 {
+            self.hosted_review
+                .refuse("Enter a review id and comment text (at most 4096 bytes).");
+            return;
+        }
+        self.hosted_review.begin_action();
+        let args = vec![id, text];
+        if self.start_hosted_command(Job::HostedReviewComment, "user-reviewcomment", args) {
+            self.status = "Posting hosted review comment…".to_string();
+            self.mark_ui_dirty();
+        }
+    }
+
+    fn run_hosted_review_state(&mut self) {
+        let id = self.hosted_review.state_id.trim().to_string();
+        let state = HOSTED_REVIEW_STATES
+            [self.hosted_review.state_choice.min(HOSTED_REVIEW_STATES.len() - 1)];
+        if !valid_hosted_token(&id, 128) {
+            self.hosted_review.refuse("Enter a hosted review id.");
+            return;
+        }
+        self.hosted_review.begin_action();
+        let args = vec![id, state.to_string()];
+        if self.start_hosted_command(Job::HostedReviewState, "user-reviewstate", args) {
+            self.status = format!("Setting hosted review state to {state}…");
+            self.mark_ui_dirty();
+        }
+    }
+
     /// Prefill the scope from the current tree selection, then the address bar.
     /// A persisted scope is never overwritten just by reopening the dialog.
     fn find_seed_scope(&mut self) {
@@ -72538,9 +73434,14 @@ impl App {
 
         ui.label(
             RichText::new(
-                "Find Text searches the text revisions the server stores. Results are local rows \
-                 with a depot path, revision and line; Search Service and Code Review Service \
-                 stay disabled and never receive a request.",
+                if self.hosted_search_opt_in || self.hosted_review_opt_in {
+                    "Find Text searches the text revisions the server stores. Hosted services are \
+                     enabled by an explicit opt-in hook and only contact the configured server."
+                } else {
+                    "Find Text searches the text revisions the server stores. Results are local \
+                     rows with a depot path, revision and line; Search Service and Code Review \
+                     Service stay disabled and never receive a request."
+                },
             )
             .color(theme_text_dim()),
         );
@@ -72903,6 +73804,7 @@ impl App {
         let mut close = false;
         let mut open_tree = false;
         let mut open_files = false;
+        let mut switch_to_hosted = false;
         let mut get_latest = false;
         let mut add_bookmark = false;
         let mut copy_path: Option<String> = None;
@@ -72940,8 +73842,14 @@ impl App {
                     {
                         self.find.mode = FindMode::Text;
                     }
-                    ui.add_enabled(false, egui::SelectableLabel::new(false, "Search Service"))
-                        .on_disabled_hover_text(FIND_SERVICE_UNAVAILABLE);
+                    if self.hosted_search_opt_in {
+                        if ui.selectable_label(false, "Search Service").clicked() {
+                            switch_to_hosted = true;
+                        }
+                    } else {
+                        ui.add_enabled(false, egui::SelectableLabel::new(false, "Search Service"))
+                            .on_disabled_hover_text(FIND_SERVICE_UNAVAILABLE);
+                    }
                 });
                 if self.find.mode == FindMode::Text {
                     let (text_run, text_open, text_close) = self.find_text_panel(ui);
@@ -72954,9 +73862,15 @@ impl App {
                 }
                 ui.label(
                     RichText::new(
-                        "Find File searches depot names and paths locally. Find Text searches \
-                         content. Search Service and Code Review Service have no hosted endpoint \
-                         and are never contacted.",
+                        if self.hosted_search_opt_in || self.hosted_review_opt_in {
+                            "Find File searches depot names and paths locally. Find Text searches \
+                             content. Hosted services are enabled by an explicit opt-in hook and \
+                             only contact the configured server."
+                        } else {
+                            "Find File searches depot names and paths locally. Find Text searches \
+                             content. Search Service and Code Review Service have no hosted endpoint \
+                             and are never contacted."
+                        },
                     )
                     .color(theme_text_dim()),
                 );
@@ -73381,6 +74295,10 @@ impl App {
         if run {
             self.run_find();
         }
+        if switch_to_hosted {
+            open = false;
+            self.open_hosted_search();
+        }
         if run_text {
             self.run_find_text();
         }
@@ -73413,6 +74331,456 @@ impl App {
             open = false;
         }
         self.find.open = open && self.find.open;
+    }
+
+    /// Opt-in hosted search view. Every result is bound to the parsed
+    /// `search-hit` / `search-summary` reply; a malformed, oversized or
+    /// refused reply clears the result claims instead of guessing.
+    fn hosted_search_dialog(&mut self, ctx: &egui::Context) {
+        if !self.hosted_search.open || !self.hosted_search_opt_in {
+            return;
+        }
+        let running = self.busy == Some(Job::HostedSearch);
+        let queued = self
+            .queued
+            .iter()
+            .any(|command| command.job == Job::HostedSearch);
+        let active = running || queued;
+        let mut open = true;
+        let mut run = false;
+        let mut page_delta = 0isize;
+        let mut open_hit = false;
+        let mut close = false;
+        let geometry = self.hosted_search.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(240.0, 120.0),
+                Vec2::new(900.0, 560.0),
+            )
+        });
+        let response = egui::Window::new("Search Service")
+            .id(Id::new("hosted-search-dialog"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([700.0, 420.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Hosted search is enabled by an explicit opt-in hook. Queries go only to \
+                         the configured server; Find File, Find Text and History filtering remain \
+                         available locally.",
+                    )
+                    .color(theme_text_dim()),
+                );
+                ui.add_space(4.0);
+                egui::Grid::new("hosted-search-query-grid")
+                    .num_columns(2)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Pattern:");
+                        let pattern_response = ui.add(
+                            egui::TextEdit::singleline(&mut self.hosted_search.pattern)
+                                .id(Id::new("hosted-search-pattern"))
+                                .desired_width(420.0)
+                                .hint_text("pattern to look up in the hosted index"),
+                        );
+                        if !active
+                            && pattern_response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            run = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Scope:");
+                        ui.horizontal(|ui| {
+                            for (index, scope) in HOSTED_SEARCH_SCOPES.iter().enumerate() {
+                                if ui
+                                    .selectable_label(self.hosted_search.scope == index, *scope)
+                                    .clicked()
+                                {
+                                    self.hosted_search.scope = index;
+                                    self.mark_ui_dirty();
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Limit / offset:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.hosted_search.limit)
+                                    .id(Id::new("hosted-search-limit"))
+                                    .desired_width(64.0),
+                            );
+                            ui.label("of at most 200, offset");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.hosted_search.offset)
+                                    .id(Id::new("hosted-search-offset"))
+                                    .desired_width(72.0),
+                            );
+                            ui.label("of at most 1000");
+                        });
+                        ui.end_row();
+                    });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!active, egui::Button::new("Search"))
+                        .on_disabled_hover_text("A hosted search is already running or queued.")
+                        .clicked()
+                    {
+                        run = true;
+                    }
+                    let offset = self
+                        .hosted_search
+                        .offset
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap_or(0);
+                    if ui
+                        .add_enabled(
+                            !active && offset > 0,
+                            egui::Button::new("Previous page"),
+                        )
+                        .clicked()
+                    {
+                        page_delta = -1;
+                    }
+                    if ui
+                        .add_enabled(
+                            !active && offset + 1 <= HOSTED_SEARCH_MAX_OFFSET,
+                            egui::Button::new("Next page"),
+                        )
+                        .clicked()
+                    {
+                        page_delta = 1;
+                    }
+                    if ui
+                        .add_enabled(
+                            self.hosted_search.selected.is_some(),
+                            egui::Button::new("Open in Files"),
+                        )
+                        .on_hover_text("Jump to the matched depot path using the local Files view.")
+                        .clicked()
+                    {
+                        open_hit = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    if running {
+                        ui.spinner();
+                        ui.label(RichText::new("Searching…").color(theme_text_dim()));
+                    } else if queued {
+                        ui.label(
+                            RichText::new("Queued behind the current command.")
+                                .color(theme_text_dim()),
+                        );
+                    }
+                });
+                if let Some(error) = &self.hosted_search.error {
+                    ui.label(RichText::new(error).color(theme_error()));
+                }
+                if let Some(notice) = &self.hosted_search.notice {
+                    ui.label(RichText::new(notice).color(theme_text_dim()));
+                }
+                if let Some(summary) = &self.hosted_search.summary {
+                    ui.label(format!(
+                        "Summary: {} hit(s), offset {}, {} total{}.",
+                        summary.hits,
+                        summary.offset,
+                        summary.total,
+                        if summary.truncated { " (truncated)" } else { "" }
+                    ));
+                }
+                ui.add_space(4.0);
+                if self.hosted_search.hits.is_empty() {
+                    if self.hosted_search.executed && !self.hosted_search.refused {
+                        ui.label(
+                            RichText::new("No hosted search hits on this page.")
+                                .color(theme_text_dim()),
+                        );
+                    }
+                } else {
+                    let mut clicked: Option<usize> = None;
+                    let mut opened: Option<usize> = None;
+                    egui::ScrollArea::both()
+                        .id_salt("hosted-search-results")
+                        .max_height(320.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("hosted-search-grid")
+                                .num_columns(3)
+                                .striped(true)
+                                .spacing([12.0, 2.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Score");
+                                    ui.strong("Depot path");
+                                    ui.strong("Snippet");
+                                    ui.end_row();
+                                    for (index, hit) in self.hosted_search.hits.iter().enumerate() {
+                                        let selected = self.hosted_search.selected == Some(index);
+                                        let score = ui.add_sized(
+                                            [64.0, 18.0],
+                                            egui::SelectableLabel::new(selected, &hit.score),
+                                        );
+                                        let depot = ui.add_sized(
+                                            [300.0, 18.0],
+                                            egui::SelectableLabel::new(selected, &hit.depot),
+                                        );
+                                        let snippet = ui.add_sized(
+                                            [420.0, 18.0],
+                                            egui::SelectableLabel::new(selected, &hit.snippet),
+                                        );
+                                        for response in [score, depot, snippet] {
+                                            if response.clicked() {
+                                                clicked = Some(index);
+                                            }
+                                            if response.double_clicked() {
+                                                opened = Some(index);
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    if let Some(index) = clicked.or(opened) {
+                        self.hosted_search.selected = Some(index);
+                        self.mark_ui_dirty();
+                    }
+                    if opened.is_some() {
+                        open_hit = true;
+                    }
+                }
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .hosted_search
+                .geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.hosted_search.geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if run {
+            self.run_hosted_search(0);
+        }
+        if page_delta != 0 {
+            self.run_hosted_search(page_delta);
+        }
+        if open_hit {
+            self.hosted_search_open_selected();
+        }
+        self.hosted_search.open = open && self.hosted_search.open;
+    }
+
+    /// Opt-in hosted review view. A server refusal never leaves a local
+    /// success claim: only parsed `review-record` / `review-comment` lines from
+    /// a completed command are committed.
+    fn hosted_review_dialog(&mut self, ctx: &egui::Context) {
+        if !self.hosted_review.open || !self.hosted_review_opt_in {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let mut refresh = false;
+        let mut create = false;
+        let mut comment = false;
+        let mut set_state = false;
+        let geometry = self.hosted_review.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(260.0, 120.0),
+                Vec2::new(860.0, 580.0),
+            )
+        });
+        egui::Window::new("Code Review Service")
+            .id(Id::new("hosted-review-dialog"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([680.0, 420.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Hosted reviews are enabled by an explicit opt-in hook. Actions go only \
+                         to the configured server; `fcc review` and `fcc reviews` stay local.",
+                    )
+                    .color(theme_text_dim()),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh review list").clicked() {
+                        refresh = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                if let Some(error) = &self.hosted_review.error {
+                    ui.label(RichText::new(error).color(theme_error()));
+                }
+                if let Some(ack) = &self.hosted_review.last_ack {
+                    ui.label(RichText::new(ack).color(theme_text_dim()));
+                }
+                if let Some(notice) = &self.hosted_review.notice {
+                    ui.label(RichText::new(notice).color(theme_text_dim()));
+                }
+                ui.separator();
+                egui::Grid::new("hosted-review-actions")
+                    .num_columns(2)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Create review:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.hosted_review.create_change)
+                                    .id(Id::new("hosted-review-change"))
+                                    .desired_width(90.0)
+                                    .hint_text("change"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.hosted_review.create_reviewers)
+                                    .id(Id::new("hosted-review-reviewers"))
+                                    .desired_width(240.0)
+                                    .hint_text("reviewer[,reviewer...]"),
+                            );
+                            ui.checkbox(&mut self.hosted_review.create_gate, "gate");
+                            if ui.button("Create").clicked() {
+                                create = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Add comment:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.hosted_review.comment_id)
+                                    .id(Id::new("hosted-review-comment-id"))
+                                    .desired_width(110.0)
+                                    .hint_text("review id"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.hosted_review.comment_text)
+                                    .id(Id::new("hosted-review-comment-text"))
+                                    .desired_width(280.0)
+                                    .hint_text("comment"),
+                            );
+                            if ui.button("Comment").clicked() {
+                                comment = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Set state:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.hosted_review.state_id)
+                                    .id(Id::new("hosted-review-state-id"))
+                                    .desired_width(110.0)
+                                    .hint_text("review id"),
+                            );
+                            for (index, state) in HOSTED_REVIEW_STATES.iter().enumerate() {
+                                if ui
+                                    .selectable_label(self.hosted_review.state_choice == index, *state)
+                                    .clicked()
+                                {
+                                    self.hosted_review.state_choice = index;
+                                }
+                            }
+                            if ui.button("Apply").clicked() {
+                                set_state = true;
+                            }
+                        });
+                        ui.end_row();
+                    });
+                ui.separator();
+                ui.strong(format!("Hosted reviews ({})", self.hosted_review.records.len()));
+                if self.hosted_review.records.is_empty() {
+                    ui.label(RichText::new("No hosted reviews loaded.").color(theme_text_dim()));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("hosted-review-records")
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("hosted-review-records-grid")
+                                .num_columns(6)
+                                .striped(true)
+                                .spacing([10.0, 2.0])
+                                .show(ui, |ui| {
+                                    for header in ["Id", "Change", "State", "Owner", "Reviewers", "Gate"] {
+                                        ui.strong(header);
+                                    }
+                                    ui.end_row();
+                                    for record in &self.hosted_review.records {
+                                        ui.label(&record.id);
+                                        ui.label(&record.change);
+                                        ui.label(&record.state);
+                                        ui.label(&record.owner);
+                                        ui.label(record.reviewers.join(", "));
+                                        ui.label(if record.gate { "yes" } else { "no" });
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+                ui.strong(format!(
+                    "Hosted review comments ({})",
+                    self.hosted_review.comments.len()
+                ));
+                if self.hosted_review.comments.is_empty() {
+                    ui.label(RichText::new("No hosted comments loaded.").color(theme_text_dim()));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("hosted-review-comments")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("hosted-review-comments-grid")
+                                .num_columns(4)
+                                .striped(true)
+                                .spacing([10.0, 2.0])
+                                .show(ui, |ui| {
+                                    for header in ["Id", "Seq", "Author", "Text"] {
+                                        ui.strong(header);
+                                    }
+                                    ui.end_row();
+                                    for comment in &self.hosted_review.comments {
+                                        ui.label(&comment.id);
+                                        ui.label(comment.seq.to_string());
+                                        ui.label(&comment.author);
+                                        ui.label(&comment.text);
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            });
+        if close {
+            open = false;
+        }
+        if refresh {
+            self.run_hosted_review_list();
+        }
+        if create {
+            self.run_hosted_review_create();
+        }
+        if comment {
+            self.run_hosted_review_comment();
+        }
+        if set_state {
+            self.run_hosted_review_state();
+        }
+        self.hosted_review.open = open && self.hosted_review.open;
     }
 
     fn add_batch_dialog(&mut self, ctx: &egui::Context, state: AddBatchState) {
@@ -84419,6 +85787,8 @@ impl eframe::App for App {
         self.mfa_management_dialog(ctx);
         self.preferences_dialog(ctx);
         self.search_dialog(ctx);
+        self.hosted_search_dialog(ctx);
+        self.hosted_review_dialog(ctx);
         self.submit_dialog(ctx);
         self.pending_edit_dialog(ctx);
         self.pending_move_dialog(ctx);
@@ -84756,6 +86126,10 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             let mut app = App::new(cc.egui_ctx.clone(), instance_rx);
+            app.hosted_search_opt_in =
+                hosted_opt_in(app.hosted_search_opt_in, HOSTED_SEARCH_OPT_IN_ENV);
+            app.hosted_review_opt_in =
+                hosted_opt_in(app.hosted_review_opt_in, HOSTED_REVIEW_OPT_IN_ENV);
             app.pending_launch_paths = initial_launch_paths.into_iter().collect();
             Ok(Box::new(app))
         }),
@@ -100332,6 +101706,536 @@ mod search_boundary_tests {
             assert!(node.1.is_none(), "{label} must never dispatch a command");
             assert_eq!(node.2.as_deref(), Some(expected), "{label} reason");
         }
+    }
+
+    /// Serializes opt-in environment changes with every settings-guarded test
+    /// and points the settings file at a private temporary path.
+    struct HostedEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        settings_path: std::path::PathBuf,
+    }
+
+    impl HostedEnvGuard {
+        fn new(values: &[(&'static str, Option<&str>)]) -> Self {
+            let lock = SETTINGS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let settings_path = std::env::temp_dir().join(format!(
+                "forcecraft-gui-hosted-{}-{}.conf",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or_default()
+            ));
+            let mut previous = vec![("FORCECRAFT_GUI_SETTINGS", std::env::var_os("FORCECRAFT_GUI_SETTINGS"))];
+            std::env::set_var("FORCECRAFT_GUI_SETTINGS", &settings_path);
+            for (name, value) in values {
+                previous.push((*name, std::env::var_os(name)));
+                match value {
+                    Some(text) => std::env::set_var(name, text),
+                    None => std::env::remove_var(name),
+                }
+            }
+            Self {
+                _lock: lock,
+                previous,
+                settings_path,
+            }
+        }
+    }
+
+    impl Drop for HostedEnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in self.previous.drain(..) {
+                match value {
+                    Some(text) => std::env::set_var(name, text),
+                    None => std::env::remove_var(name),
+                }
+            }
+            let _ = std::fs::remove_file(&self.settings_path);
+        }
+    }
+
+    /// Call only while a `HostedEnvGuard` is alive.
+    fn default_hosted_app() -> App {
+        let mut app = App::new(egui::Context::default(), None);
+        app.server = "ssl:127.0.0.1:1666".to_string();
+        app
+    }
+
+    fn inject_hosted_events(app: &mut App, job: Job, lines: &[(&str, bool)], error: bool) {
+        match job {
+            Job::HostedSearch => app.hosted_search.reset_for_query(),
+            Job::HostedReviewList
+            | Job::HostedReviewCreate
+            | Job::HostedReviewComment
+            | Job::HostedReviewState => app.hosted_review.begin_action(),
+            _ => {}
+        }
+        let (tx, rx) = channel();
+        app.rx = Some(rx);
+        app.busy = Some(job);
+        app.begin_activity(format!("fcc {job:?}"));
+        for (text, is_error) in lines {
+            tx.send(UiEvent::Line {
+                text: (*text).to_string(),
+                error: *is_error,
+            })
+            .expect("hosted line sent");
+        }
+        tx.send(UiEvent::Finished {
+            job,
+            error,
+            cancelled: false,
+            cancel: None,
+        })
+        .expect("hosted completion sent");
+        app.poll();
+    }
+
+    #[test]
+    fn hosted_opt_in_is_off_by_default_and_requires_an_explicit_one() {
+        {
+            let _guard = HostedEnvGuard::new(&[
+                (HOSTED_SEARCH_OPT_IN_ENV, Some("0")),
+                (HOSTED_REVIEW_OPT_IN_ENV, Some("yes")),
+            ]);
+            assert!(!hosted_opt_in(false, HOSTED_SEARCH_OPT_IN_ENV));
+            assert!(!hosted_opt_in(true, HOSTED_SEARCH_OPT_IN_ENV));
+            assert!(!hosted_opt_in(true, HOSTED_REVIEW_OPT_IN_ENV));
+        }
+
+        let _guard = HostedEnvGuard::new(&[
+            (HOSTED_SEARCH_OPT_IN_ENV, Some("1")),
+            (HOSTED_REVIEW_OPT_IN_ENV, Some("1")),
+        ]);
+        assert!(!hosted_opt_in(false, HOSTED_SEARCH_OPT_IN_ENV));
+        assert!(!hosted_opt_in(false, HOSTED_REVIEW_OPT_IN_ENV));
+        assert!(hosted_opt_in(true, HOSTED_SEARCH_OPT_IN_ENV));
+        assert!(hosted_opt_in(true, HOSTED_REVIEW_OPT_IN_ENV));
+
+        let app = default_hosted_app();
+        assert!(!app.hosted_search_opt_in);
+        assert!(!app.hosted_review_opt_in);
+        assert!(!app.hosted_search.open);
+        assert!(!app.hosted_review.open);
+        assert!(app.hosted_search.hits.is_empty());
+        assert!(app.hosted_review.records.is_empty());
+    }
+
+    #[test]
+    fn default_hosted_controls_send_nothing_and_local_search_stays_available() {
+        let mut app = default_hosted_app();
+        app.handle_action(Action::OpenHostedSearch);
+        app.handle_action(Action::OpenHostedReview);
+        assert!(!app.hosted_search.open);
+        assert!(!app.hosted_review.open);
+        app.run_hosted_search(0);
+        app.run_hosted_review_list();
+        app.run_hosted_review_create();
+        app.run_hosted_review_comment();
+        app.run_hosted_review_state();
+        assert!(app.busy.is_none(), "no hosted command may start by default");
+        assert!(app.queued.is_empty(), "no hosted command may be queued by default");
+        assert_eq!(app.log_filter, "");
+        assert!(app.filters[MainTab::History.index()].rows.is_empty());
+
+        app.open_find(FindMode::Text);
+        app.find_text.pattern = "needle".to_string();
+        app.find_text.scope = "//depot/...".to_string();
+        app.run_find_text();
+        assert_eq!(app.busy, Some(Job::FindText));
+        assert!(app
+            .activity
+            .back()
+            .is_some_and(|entry| entry.command.contains("fcc user-grep")));
+        app.busy = None;
+        app.open_find(FindMode::File);
+        app.find.pattern = "*.rs".to_string();
+        app.find.scope = "//depot/...".to_string();
+        app.run_find();
+        assert_eq!(app.busy, Some(Job::FindFiles));
+        assert!(app
+            .activity
+            .back()
+            .is_some_and(|entry| entry.command.contains("fcc user-files")));
+    }
+
+    #[test]
+    fn opt_in_enables_only_the_matching_menu_entries_and_opens_the_panels() {
+        let _guard = HostedEnvGuard::new(&[
+            (HOSTED_SEARCH_OPT_IN_ENV, Some("1")),
+            (HOSTED_REVIEW_OPT_IN_ENV, None),
+        ]);
+        let mut app = default_hosted_app();
+        app.hosted_search_opt_in = true;
+        let menus = app.menu_defs();
+        let (_, search) = menus
+            .iter()
+            .find(|(label, _)| *label == "Search")
+            .expect("Search menu");
+        let node = |label: &str| {
+            search
+                .iter()
+                .find_map(|node| match node {
+                    MenuNode::Item {
+                        label: name,
+                        enabled,
+                        action,
+                        reason,
+                        ..
+                    } if name == label => Some((*enabled, action.clone(), reason.clone())),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} entry"))
+        };
+        let (enabled, action, _) = node("Search Service...");
+        assert!(enabled);
+        assert_eq!(action, Some(Action::OpenHostedSearch));
+        let (enabled, action, reason) = node("Code Review Service...");
+        assert!(!enabled);
+        assert_eq!(action, None);
+        assert_eq!(reason.as_deref(), Some(REVIEW_SERVICE_UNAVAILABLE));
+
+        app.handle_action(Action::OpenHostedSearch);
+        assert!(app.hosted_search.open);
+        app.handle_action(Action::OpenHostedReview);
+        assert!(!app.hosted_review.open);
+
+        app.hosted_search_opt_in = false;
+        app.hosted_search.open = false;
+        app.open_hosted_search();
+        assert!(!app.hosted_search.open);
+        assert!(app.busy.is_none());
+    }
+
+    #[test]
+    fn opt_in_search_sends_only_bounded_user_search_to_the_configured_server() {
+        let _guard = HostedEnvGuard::new(&[(HOSTED_SEARCH_OPT_IN_ENV, Some("1"))]);
+        let mut app = default_hosted_app();
+        app.hosted_search_opt_in = true;
+        app.server = "ssl:127.0.0.1:1666".to_string();
+        app.hosted_search.pattern = "needle".to_string();
+        app.hosted_search.limit = "999".to_string();
+        app.hosted_search.offset = "5000".to_string();
+        app.hosted_search.scope = 2;
+        app.run_hosted_search(0);
+        assert_eq!(app.busy, Some(Job::HostedSearch));
+        let command = app.active_activity_command(Job::HostedSearch);
+        assert_eq!(command, "fcc user-search -m 200 -o 1000 -s CONTENT needle");
+        assert!(!command.contains("://"), "no other host may be named");
+
+        app.busy = None;
+        app.hosted_search.limit = "50".to_string();
+        app.hosted_search.offset = "0".to_string();
+        app.run_hosted_search(1);
+        assert_eq!(app.hosted_search.offset, "50");
+        assert!(app
+            .active_activity_command(Job::HostedSearch)
+            .contains("-o 50"));
+        app.busy = None;
+        app.run_hosted_search(-1);
+        assert_eq!(app.hosted_search.offset, "0");
+
+        app.busy = None;
+        app.hosted_search.pattern = "x".repeat(HOSTED_SEARCH_MAX_PATTERN_BYTES + 1);
+        app.run_hosted_search(0);
+        assert!(app.busy.is_none(), "an oversized pattern is refused locally");
+        assert!(app.hosted_search.refused);
+        assert!(app
+            .hosted_search
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("256 bytes")));
+
+        app.hosted_search.pattern = "needle".to_string();
+        app.server = "not a valid server address".to_string();
+        app.run_hosted_search(0);
+        assert!(app.busy.is_none(), "an invalid server refuses the dispatch");
+        assert!(app.hosted_search.refused);
+    }
+
+    #[test]
+    fn hosted_search_parses_hits_summary_empty_and_local_navigation() {
+        let _guard = HostedEnvGuard::new(&[(HOSTED_SEARCH_OPT_IN_ENV, Some("1"))]);
+        let mut app = default_hosted_app();
+        app.hosted_search_opt_in = true;
+        inject_hosted_events(
+            &mut app,
+            Job::HostedSearch,
+            &[
+                (
+                    "search-hit\t//depot/src/main.rs\t12.5\tneedle near the top of the file",
+                    false,
+                ),
+                ("search-hit\t//depot/src/lib.rs\t9\tsecond snippet", false),
+                ("search-summary\t2\t0\t7\t1", false),
+            ],
+            false,
+        );
+        assert!(!app.hosted_search.refused);
+        assert_eq!(app.hosted_search.hits.len(), 2);
+        assert_eq!(app.hosted_search.hits[0].depot, "//depot/src/main.rs");
+        assert_eq!(app.hosted_search.hits[0].score, "12.5");
+        assert_eq!(
+            app.hosted_search.hits[0].snippet,
+            "needle near the top of the file"
+        );
+        assert_eq!(app.hosted_search.selected, Some(0));
+        let summary = app.hosted_search.summary.clone().expect("summary");
+        assert_eq!((summary.hits, summary.offset, summary.total, summary.truncated), (2, 0, 7, true));
+        assert!(app
+            .hosted_search
+            .notice
+            .as_deref()
+            .is_some_and(|note| note.contains("truncated")));
+        assert_eq!(app.status, "Hosted search complete");
+
+        app.hosted_search_open_selected();
+        assert_eq!(app.active_tab, MainTab::Files);
+        assert_eq!(app.address, "//depot/src/");
+        assert_eq!(app.busy, Some(Job::Files));
+        assert!(app
+            .activity
+            .back()
+            .is_some_and(|entry| entry.command.contains("fcc user-files")));
+
+        app.busy = None;
+        inject_hosted_events(
+            &mut app,
+            Job::HostedSearch,
+            &[("search-summary\t0\t0\t0\t0", false)],
+            false,
+        );
+        assert!(app.hosted_search.hits.is_empty());
+        assert!(!app.hosted_search.refused);
+        assert!(app
+            .hosted_search
+            .notice
+            .as_deref()
+            .is_some_and(|note| note.contains("No hosted documents matched")));
+    }
+
+    #[test]
+    fn hosted_search_refuses_unreachable_malformed_oversized_and_unauthorized_replies() {
+        let _guard = HostedEnvGuard::new(&[(HOSTED_SEARCH_OPT_IN_ENV, Some("1"))]);
+        let mut app = default_hosted_app();
+        app.hosted_search_opt_in = true;
+
+        inject_hosted_events(
+            &mut app,
+            Job::HostedSearch,
+            &[("fcc: could not connect to the server", true)],
+            true,
+        );
+        assert!(app.hosted_search.refused);
+        assert!(app
+            .hosted_search
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("could not connect")));
+        assert!(app.hosted_search.hits.is_empty());
+        assert_eq!(app.status, "Hosted search refused");
+
+        inject_hosted_events(
+            &mut app,
+            Job::HostedSearch,
+            &[("search-error\tindex access denied", false)],
+            false,
+        );
+        assert!(app.hosted_search.refused);
+        assert!(app
+            .hosted_search
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("index access denied")));
+
+        inject_hosted_events(
+            &mut app,
+            Job::HostedSearch,
+            &[("search-hit\t//depot/a.rs\tnot-a-score\tsnippet", false)],
+            false,
+        );
+        assert_eq!(app.hosted_search.error.as_deref(), Some(HOSTED_MALFORMED_REPLY));
+        assert!(app.hosted_search.hits.is_empty());
+
+        inject_hosted_events(
+            &mut app,
+            Job::HostedSearch,
+            &[("search-hit\t//depot/a.rs\t4\tsnippet", false)],
+            false,
+        );
+        assert!(app
+            .hosted_search
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("without a summary")));
+        assert!(app.hosted_search.hits.is_empty(), "an incomplete reply claims no hits");
+
+        let oversized = format!("search-hit\t//depot/a.rs\t4\t{}", "x".repeat(HOSTED_LINE_MAX_BYTES));
+        inject_hosted_events(&mut app, Job::HostedSearch, &[(&oversized, false)], false);
+        assert_eq!(app.hosted_search.error.as_deref(), Some(HOSTED_OVERSIZED_REPLY));
+        assert!(app.hosted_search.hits.is_empty());
+
+        assert!(parse_hosted_search_line("search-summary\t1\t0\t1\t2").is_none());
+        assert!(parse_hosted_search_line("search-hit\t/src/no-depot\t1\tsnippet").is_none());
+        assert!(parse_hosted_search_line("usage: search ...").is_none());
+    }
+
+    #[test]
+    fn opt_in_review_dispatches_contract_commands_and_commits_only_confirmed_records() {
+        let _guard = HostedEnvGuard::new(&[(HOSTED_REVIEW_OPT_IN_ENV, Some("1"))]);
+        let mut app = default_hosted_app();
+        app.hosted_review_opt_in = true;
+        app.run_hosted_review_list();
+        assert_eq!(app.busy, Some(Job::HostedReviewList));
+        assert_eq!(
+            app.active_activity_command(Job::HostedReviewList),
+            "fcc user-reviewlist"
+        );
+        inject_hosted_events(
+            &mut app,
+            Job::HostedReviewList,
+            &[
+                (
+                    "review-record\t7\t123\tapproved\talice\talice,bob\t1",
+                    false,
+                ),
+                ("review-comment\t7\t1\talice\tLooks good", false),
+            ],
+            false,
+        );
+        assert!(!app.hosted_review.refused);
+        assert_eq!(app.hosted_review.records.len(), 1);
+        let record = &app.hosted_review.records[0];
+        assert_eq!((record.id.as_str(), record.change.as_str(), record.state.as_str()), ("7", "123", "approved"));
+        assert_eq!(record.owner, "alice");
+        assert_eq!(record.reviewers, vec!["alice", "bob"]);
+        assert!(record.gate);
+        assert_eq!(app.hosted_review.comments.len(), 1);
+        assert_eq!(app.hosted_review.comments[0].seq, 1);
+        assert_eq!(app.hosted_review.comments[0].text, "Looks good");
+        assert!(app.hosted_review.last_ack.is_some());
+
+        app.hosted_review.create_change = "124".to_string();
+        app.hosted_review.create_reviewers = "alice,bob".to_string();
+        app.hosted_review.create_gate = true;
+        app.run_hosted_review_create();
+        assert_eq!(app.busy, Some(Job::HostedReviewCreate));
+        assert_eq!(
+            app.active_activity_command(Job::HostedReviewCreate),
+            "fcc user-reviewcreate 124 alice,bob gate"
+        );
+        app.busy = None;
+        app.hosted_review.comment_id = "7".to_string();
+        app.hosted_review.comment_text = "please recheck".to_string();
+        app.run_hosted_review_comment();
+        assert_eq!(
+            app.active_activity_command(Job::HostedReviewComment),
+            "fcc user-reviewcomment 7 please recheck"
+        );
+        app.busy = None;
+        app.hosted_review.state_id = "7".to_string();
+        app.hosted_review.state_choice = 1;
+        app.run_hosted_review_state();
+        assert_eq!(
+            app.active_activity_command(Job::HostedReviewState),
+            "fcc user-reviewstate 7 rejected"
+        );
+    }
+
+    #[test]
+    fn hosted_review_is_failure_closed_on_refusal_malformed_and_oversized_replies() {
+        let _guard = HostedEnvGuard::new(&[(HOSTED_REVIEW_OPT_IN_ENV, Some("1"))]);
+        let mut app = default_hosted_app();
+        app.hosted_review_opt_in = true;
+        app.hosted_review.records = vec![HostedReviewRecord {
+            id: "7".to_string(),
+            change: "123".to_string(),
+            state: "pending".to_string(),
+            owner: "alice".to_string(),
+            reviewers: vec!["bob".to_string()],
+            gate: false,
+        }];
+
+        inject_hosted_events(
+            &mut app,
+            Job::HostedReviewCreate,
+            &[("fcc: permission denied", true)],
+            true,
+        );
+        assert!(app.hosted_review.refused);
+        assert!(app.hosted_review.last_ack.is_none());
+        assert!(app
+            .hosted_review
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("permission denied")));
+        assert_eq!(app.hosted_review.records.len(), 1, "the confirmed record stays intact");
+
+        inject_hosted_events(
+            &mut app,
+            Job::HostedReviewCreate,
+            &[("review-record\t8\t124\tpending\talice\tbob\tmaybe", false)],
+            false,
+        );
+        assert_eq!(
+            app.hosted_review.error.as_deref(),
+            Some(HOSTED_MALFORMED_REPLY)
+        );
+        assert_eq!(app.hosted_review.records.len(), 1);
+
+        let oversized = format!(
+            "review-comment\t7\t2\talice\t{}",
+            "x".repeat(HOSTED_LINE_MAX_BYTES)
+        );
+        inject_hosted_events(
+            &mut app,
+            Job::HostedReviewComment,
+            &[(&oversized, false)],
+            false,
+        );
+        assert_eq!(
+            app.hosted_review.error.as_deref(),
+            Some(HOSTED_OVERSIZED_REPLY)
+        );
+        assert!(app.hosted_review.comments.is_empty());
+
+        inject_hosted_events(&mut app, Job::HostedReviewState, &[], false);
+        assert!(app.hosted_review.refused);
+        assert!(app
+            .hosted_review
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("did not confirm")));
+        assert!(app.hosted_review.last_ack.is_none());
+
+        assert!(parse_hosted_review_line("review-comment\t7\tx\talice\ttext").is_none());
+        assert!(parse_hosted_review_line("review-record\t7\t123\tpending\talice\tbob\t1\textra").is_none());
+    }
+
+    #[test]
+    fn acceptance_hooks_dispatch_only_with_explicit_opt_in() {
+        let _guard = HostedEnvGuard::new(&[
+            (HOSTED_SEARCH_OPT_IN_ENV, Some("1")),
+            (HOSTED_REVIEW_OPT_IN_ENV, Some("1")),
+            (HOSTED_SEARCH_QUERY_HOOK_ENV, Some("hooked-pattern")),
+            (HOSTED_REVIEW_LIST_HOOK_ENV, Some("1")),
+        ]);
+        let mut app = default_hosted_app();
+        app.connected = true;
+        app.hosted_search_opt_in = true;
+        app.hosted_review_opt_in = false;
+        app.run_acceptance_hooks();
+        assert_eq!(app.busy, Some(Job::HostedSearch));
+        assert!(app.hosted_search.open);
+        assert_eq!(
+            app.active_activity_command(Job::HostedSearch),
+            "fcc user-search -m 50 -o 0 -s NAME hooked-pattern"
+        );
+        assert!(app.queued.is_empty(), "review hook stays off without review opt-in");
     }
 }
 

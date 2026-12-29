@@ -3728,6 +3728,13 @@ const COMMAND_FUNCS: &[(&str, &str)] = &[
     ("fixes", "user-fixes"),
     ("reviews", "user-reviews"),
     ("review", "user-review"),
+    ("search", "user-search"),
+    ("search-status", "user-searchstatus"),
+    ("search-rebuild", "user-searchrebuild"),
+    ("review-create", "user-reviewcreate"),
+    ("review-comment", "user-reviewcomment"),
+    ("review-state", "user-reviewstate"),
+    ("review-list", "user-reviewlist"),
     ("lock", "user-lock"),
     ("unlock", "user-unlock"),
     ("move", "user-move"),
@@ -4323,6 +4330,48 @@ const COMMAND_DOCS: &[CommandDoc] = &[
         summary: "list review subscriptions",
         usage: "reviews [FILE ...]",
         detail: "Lists users subscribed to review the selected files.",
+    },
+    CommandDoc {
+        topic: "search",
+        summary: "search the hosted index",
+        usage: "search [-m MAX] [-o OFFSET] [-s NAME|PATH|CONTENT|CHANGE] <pattern>",
+        detail: "Queries the server's hosted search index and streams ranked hits with a final summary. `-m` bounds the hit count (at most 200), `-o` skips earlier hits (at most 1000) and `-s` selects the search scope. Patterns are limited to 256 bytes.",
+    },
+    CommandDoc {
+        topic: "search-status",
+        summary: "report hosted search index state",
+        usage: "search-status",
+        detail: "Reports whether hosted search is enabled, its document and byte counts, and whether the index is stale.",
+    },
+    CommandDoc {
+        topic: "search-rebuild",
+        summary: "rebuild the hosted search index",
+        usage: "search-rebuild",
+        detail: "Requests an administrator rebuild of the server's hosted search index and reports the resulting document and byte counts.",
+    },
+    CommandDoc {
+        topic: "review-create",
+        summary: "create a hosted review",
+        usage: "review-create <change> <reviewer[,reviewer...]> [gate|nogate]",
+        detail: "Creates a hosted review for a submitted change with the named reviewers and an optional approval gate.",
+    },
+    CommandDoc {
+        topic: "review-comment",
+        summary: "add a hosted review comment",
+        usage: "review-comment <id> <text>",
+        detail: "Appends a comment to a hosted review and reports its assigned sequence number and author.",
+    },
+    CommandDoc {
+        topic: "review-state",
+        summary: "set a hosted review state",
+        usage: "review-state <id> <approved|rejected|pending>",
+        detail: "Updates the state of a hosted review and prints the resulting review record.",
+    },
+    CommandDoc {
+        topic: "review-list",
+        summary: "list hosted reviews",
+        usage: "review-list",
+        detail: "Lists hosted review records visible to the current user.",
     },
     CommandDoc {
         topic: "list",
@@ -4939,6 +4988,8 @@ const CLIENT_TOPICS: &[&str] = &[
     "interchanges", "istat", "copy", "merge", "resolve", "resolved", "lock",
     "unlock", "reopen", "shelve", "unshelve", "reshelve", "resubmit", "unsubmit",
     "populate", "prune", "switch", "undo", "fix", "fixes", "review", "reviews",
+    "search", "search-status", "review-create", "review-comment", "review-state",
+    "review-list",
     "list", "tag", "labelsync", "logger", "login", "login2", "logout", "passwd",
     "client", "workspace", "clients", "workspaces", "user", "users", "group",
     "groups", "label", "labels", "branch", "branches", "depot", "depots",
@@ -4955,6 +5006,7 @@ const ADMIN_TOPICS: &[&str] = &[
     "logappend", "logrotate", "diskspace", "dbverify", "dbschema", "lockstat",
     "storage", "upgrades", "ping", "heartbeat", "topology", "bgtask",
     "cachepurge", "renameclient", "renameuser", "jobspec", "license",
+    "search-rebuild",
     "obliterate", "extension", "ldap", "ldaps", "ldapsync", "failover",
     "failback", "broker",
 ];
@@ -6067,6 +6119,28 @@ mod tests {
         assert_eq!(command_func("client"), Some("user-client"));
         assert_eq!(command_func("clients"), Some("user-clients"));
         assert_eq!(command_func("mfa"), Some("user-mfa"));
+    }
+
+    #[test]
+    fn hosted_search_and_review_aliases_map_only_to_their_custom_functions() {
+        for (alias, wire) in [
+            ("search", "user-search"),
+            ("search-status", "user-searchstatus"),
+            ("search-rebuild", "user-searchrebuild"),
+            ("review-create", "user-reviewcreate"),
+            ("review-comment", "user-reviewcomment"),
+            ("review-state", "user-reviewstate"),
+            ("review-list", "user-reviewlist"),
+        ] {
+            assert_eq!(command_func(alias), Some(wire), "alias {alias}");
+            let help = help_text(Some(alias));
+            assert!(help.contains(&format!("Wire command: {wire}")), "help {alias}");
+            assert!(command_doc(alias).is_some(), "doc {alias}");
+        }
+        // The local review commands keep their original wire functions.
+        assert_eq!(command_func("grep"), Some("user-grep"));
+        assert_eq!(command_func("review"), Some("user-review"));
+        assert_eq!(command_func("reviews"), Some("user-reviews"));
     }
 
     #[test]
