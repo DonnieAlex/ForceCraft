@@ -1,0 +1,38 @@
+Issue #687 server registration and registry tests
+
+Commands:
+  taskset -c 0,8,16,24 bash -c 'cargo test -p forcecraft -- --test-threads=4'
+  TMPDIR under the lane work directory, CARGO_TARGET_DIR under the lane work directory
+
+Results:
+  lib tests: 237 passed, 0 failed
+  bin tests: 517 passed, 0 failed, 1 ignored
+  replication_forward integration tests: 17 passed, 0 failed
+  server_cli integration tests: 5 passed, 0 failed
+
+Focused tests added:
+- repl::tests::topology_registration_signature_binds_every_field_and_window
+  verifies the exact fc-register MAC input, rejects tampering of name, address,
+  role, epoch and cursor, rejects stale timestamps, empty secret, invalid names
+  and non-numeric fields.
+- metadata::tests::server_identity_and_topology_registry_persist_without_touching_state
+  verifies identity name/epoch persistence across reload with updated address
+  and cursor, rejects an invalid name, updates the identity cursor, inserts and
+  refreshes one registry row in place, and keeps both records outside State.
+- admin_surface_tests::topology_lists_registry_entries_and_marks_stale_entries_with_a_reason
+  checks the rendered row fields, live and stale health, the explicit stale
+  reason, lag computation and recovery to live after a refresh.
+- replication_topology_registers_refreshes_marks_stale_and_survives_restart
+  starts two real loopback server processes. The standby registers with role
+  standby, appears live with cursor 0 lag 0, and the commit identity row shows
+  its persisted name, address, epoch and cursor. A signed contentwrite appends
+  journal record 1; the next topology read shows the standby at cursor 0 lag 1
+  and the commit at cursor 1. After user-journalfollow the standby refreshes to
+  cursor 1 lag 0. Stopping the standby marks it stale with the reason
+  "no heartbeat for ... (stale after 2s)". A forged fc-register frame is
+  refused and adds no ghost node. Restarting the commit server keeps the
+  persisted identity and the stale registry entry, and restarting the standby
+  keeps its name, re-registers against the new commit address and returns live.
+
+All existing replica forwarding, replay, content-write and signed journal tests
+continue to pass unchanged.

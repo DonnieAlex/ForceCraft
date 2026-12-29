@@ -444,6 +444,146 @@ pub fn verify_journal_entry(
     Ok(timestamp_value)
 }
 
+/// Joiner for the signed input of one standby topology registration.
+///
+/// Registration is metadata only: a standby announces its identity, address,
+/// epoch and applied journal cursor to the commit server. The signed input binds
+/// every field and the timestamp:
+///
+/// ```text
+/// "fc-register:" || name || "\n" || address || "\n" || role || "\n"
+///                || epoch || "\n" || cursor || "\n" || timestamp
+/// ```
+///
+/// Names are validated identifiers and the address rejects whitespace and
+/// control bytes, so the newline separators cannot be shifted between fields.
+pub const REGISTRATION_DOMAIN: &str = "fc-register:";
+
+/// Fields accepted from a verified standby registration frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistrationClaims {
+    pub name: String,
+    pub address: String,
+    pub role: String,
+    pub epoch: u64,
+    pub cursor: u64,
+}
+
+/// Exact bytes covered by a registration MAC.
+pub fn registration_signed_input(
+    name: &str,
+    address: &str,
+    role: &str,
+    epoch: u64,
+    cursor: u64,
+    timestamp: u64,
+) -> Vec<u8> {
+    let mut input = REGISTRATION_DOMAIN.as_bytes().to_vec();
+    input.extend_from_slice(name.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(address.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(role.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(epoch.to_string().as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(cursor.to_string().as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(timestamp.to_string().as_bytes());
+    input
+}
+
+/// Lowercase-hex HMAC for one standby registration frame.
+pub fn registration_mac(
+    secret: &str,
+    name: &str,
+    address: &str,
+    role: &str,
+    epoch: u64,
+    cursor: u64,
+    timestamp: u64,
+) -> String {
+    let tag = hmac_sha256(
+        secret.as_bytes(),
+        &registration_signed_input(name, address, role, epoch, cursor, timestamp),
+    );
+    tag.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Verify the signature, shape and clock window of one standby registration.
+///
+/// Only the standby role is accepted here; the commit server owns its own
+/// identity record and does not register through this endpoint. A missing
+/// secret, malformed field or out-of-window frame fails closed.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_registration(
+    secret: &str,
+    name: &str,
+    address: &str,
+    role: &str,
+    epoch: &str,
+    cursor: &str,
+    timestamp: &str,
+    mac: &str,
+    window_seconds: u64,
+) -> Result<RegistrationClaims, String> {
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    if !valid_replica_id(name) {
+        return Err("invalid registered server name".to_string());
+    }
+    if role != "standby" {
+        return Err("registration role must be 'standby'".to_string());
+    }
+    if address.is_empty()
+        || address.len() > 256
+        || address != address.trim()
+        || address.bytes().any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err("invalid registered server address".to_string());
+    }
+    let epoch_value: u64 = epoch
+        .trim()
+        .parse()
+        .map_err(|_| "invalid registered epoch".to_string())?;
+    let cursor_value: u64 = cursor
+        .trim()
+        .parse()
+        .map_err(|_| "invalid registered journal cursor".to_string())?;
+    let timestamp_value: u64 = timestamp
+        .trim()
+        .parse()
+        .map_err(|_| "invalid replication timestamp".to_string())?;
+    let expected = registration_mac(
+        secret,
+        name,
+        address,
+        role,
+        epoch_value,
+        cursor_value,
+        timestamp_value,
+    );
+    let expected = decode_hex_32(&expected).expect("computed MAC is always 64 hex digits");
+    let received =
+        decode_hex_32(mac.trim()).ok_or_else(|| "invalid replication MAC".to_string())?;
+    if !constant_time_eq(&expected, &received) {
+        return Err("replication MAC mismatch".to_string());
+    }
+    if now_unix().abs_diff(timestamp_value) > window_seconds {
+        return Err(format!(
+            "replication timestamp is outside the {window_seconds}s window"
+        ));
+    }
+    Ok(RegistrationClaims {
+        name: name.to_string(),
+        address: address.to_string(),
+        role: role.to_string(),
+        epoch: epoch_value,
+        cursor: cursor_value,
+    })
+}
+
 /// Build an `fc-dumpstate` request.
 ///
 /// Signed mode sends only `func`, `ts`, and `mac`; the MAC covers
@@ -1119,6 +1259,111 @@ mod tests {
             &now.to_string(),
             "",
             300
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn topology_registration_signature_binds_every_field_and_window() {
+        let now = now_unix();
+        let mac = registration_mac(
+            "s3cret",
+            "standby-node",
+            "127.0.0.1:1667",
+            "standby",
+            3,
+            12,
+            now,
+        );
+        assert_eq!(
+            verify_registration(
+                "s3cret",
+                "standby-node",
+                "127.0.0.1:1667",
+                "standby",
+                "3",
+                "12",
+                &now.to_string(),
+                &mac,
+                300,
+            ),
+            Ok(RegistrationClaims {
+                name: "standby-node".to_string(),
+                address: "127.0.0.1:1667".to_string(),
+                role: "standby".to_string(),
+                epoch: 3,
+                cursor: 12,
+            })
+        );
+        for (name, address, role, epoch, cursor) in [
+            ("other-node", "127.0.0.1:1667", "standby", "3", "12"),
+            ("standby-node", "127.0.0.1:1668", "standby", "3", "12"),
+            ("standby-node", "127.0.0.1:1667", "commit", "3", "12"),
+            ("standby-node", "127.0.0.1:1667", "standby", "4", "12"),
+            ("standby-node", "127.0.0.1:1667", "standby", "3", "13"),
+        ] {
+            assert!(
+                verify_registration(
+                    "s3cret",
+                    name,
+                    address,
+                    role,
+                    epoch,
+                    cursor,
+                    &now.to_string(),
+                    &mac,
+                    300,
+                )
+                .is_err(),
+                "tampered registration was accepted: {name} {address} {role} {epoch} {cursor}"
+            );
+        }
+        assert!(verify_registration(
+            "s3cret",
+            "standby-node",
+            "127.0.0.1:1667",
+            "standby",
+            "3",
+            "12",
+            &now.saturating_sub(301).to_string(),
+            &mac,
+            300,
+        )
+        .is_err());
+        assert!(verify_registration(
+            "",
+            "standby-node",
+            "127.0.0.1:1667",
+            "standby",
+            "3",
+            "12",
+            &now.to_string(),
+            &mac,
+            300,
+        )
+        .is_err());
+        assert!(verify_registration(
+            "s3cret",
+            "bad name",
+            "127.0.0.1:1667",
+            "standby",
+            "3",
+            "12",
+            &now.to_string(),
+            &mac,
+            300,
+        )
+        .is_err());
+        assert!(verify_registration(
+            "s3cret",
+            "standby-node",
+            "127.0.0.1:1667",
+            "standby",
+            "not-a-number",
+            "12",
+            &now.to_string(),
+            &mac,
+            300,
         )
         .is_err());
     }

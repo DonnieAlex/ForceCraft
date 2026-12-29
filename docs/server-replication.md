@@ -3,11 +3,11 @@
 Status: read-only replica mode · bounded in-server write/lock forwarding
 implemented · bounded single-file depot-content forwarding implemented ·
 signed ordered journal following for those compact commits implemented ·
+metadata-only topology registration and replica status implemented (#687) ·
 pull-only refresh announced in the success reply · post-verification save
-failures roll back · failover, lock transfer and topology registration are
-operator-driven scope (epic #674 split into #687, #688 and #689; automatic
-election is out of scope under decision 0013) · multi-frame content commands
-not yet in the journal
+failures roll back · failover, fencing and lock transfer are operator-driven
+scope (#688/#689; automatic election is out of scope under decision 0013) ·
+multi-frame content commands not yet in the journal
 
 ForceCraft has a single authoritative server process. That process owns depot
 content, changelists, opens and **all lock decisions**. The journal described
@@ -366,10 +366,82 @@ journal source, stop the follower and restore the whole root from a verified
 backup.
 
 Out of scope here: journaling ordinary multi-frame commands, transferring
-open/lock state, automatic failover or lock takeover, and topology
-registration. Those need a workspace exchange and a conflict model that do not
-exist in this codebase; recording an unsupported literal as if it were a live
-path would create two authorities for the same lock.
+open/lock state, automatic failover or lock takeover. Those need a workspace
+exchange and a conflict model that do not exist in this codebase; recording an
+unsupported literal as if it were a live path would create two authorities for
+the same lock. Topology registration is metadata only and is described in the
+next section; it does not change journal records, forwarding permits or lock
+ownership.
+
+## Topology registry and standby status
+
+Every server keeps one local identity record beside its metadata database:
+name, current address, role (`commit` or `standby`), epoch and journal cursor.
+The record persists across restart and is never part of the replicated `State`,
+so a signed snapshot cannot overwrite the identity of the server that received
+it. `FORCECRAFT_SERVER_NAME` pins a readable name; otherwise a random name is
+generated once and kept. The epoch is `0` until failover work changes it.
+
+A server is a standby when it is a read-only replica or when
+`FORCECRAFT_COMMIT_SERVER` / `FORCECRAFT_MASTER` names a commit server.
+Otherwise it is a commit server. Within one interval after startup, a standby
+with a configured peer and shared `FORCECRAFT_REPL_SECRET` registers and then
+refreshes its row every `FORCECRAFT_REGISTRATION_INTERVAL_SECONDS` (default 2
+seconds). The refresh carries the server's current journal cursor, so lag falls
+after a signed `user-journalfollow` advances that cursor.
+
+Registration is a signed metadata frame, `fc-register`:
+
+```text
+fc-register:name\naddress\nrole\nepoch\ncursor\ntimestamp
+mac = HMAC-SHA256(key = FORCECRAFT_REPL_SECRET, input = the line above)
+```
+
+No secret travels on the wire. The commit server requires `fc-register` over
+TLS (unless `FORCECRAFT_ALLOW_PLAIN_REPLICATION=1` is set), verifies the MAC
+and the clock window, accepts only the `standby` role, validates a plain
+`host:port` address, and rejects a name already used by the commit server. It
+then persists the row with `last_seen` in the metadata store. Registration is
+refused on a standby; it writes no depot row, open, change or lock.
+
+Lag is computed when the registry is read as the commit journal's retained head
+sequence minus the standby's reported cursor. An entry is stale when more than
+`FORCECRAFT_TOPOLOGY_STALE_SECONDS` (default 10 seconds) have passed since its
+last registration. A stale entry is not silently dropped: it remains persisted
+across restarts and is reported with the explicit reason, for example
+`health=stale ... reason=no heartbeat for 12s (stale after 10s)`. A restarted
+standby re-registers with its persisted name and becomes live again; its new
+address and refreshed cursor replace the old row.
+
+`fcc topology` is the read-only status command. It needs an administrator
+account and prints one header, one `Server:` row per registered server (the
+local server plus the remote entries), the `State:` counts and the replication
+boundary line. Each row carries `name`, `role`, `address`, `epoch`, `cursor`,
+`lag`, `health`, `last_seen`, and `reason` when stale. An unreadable registry
+or unreachable server is reported as an error instead of a synthetic row; the
+command never invents nodes and never changes state.
+
+The desktop administration panel has a read-only Topology section (Tools >
+Administration > Server Topology...) that reads the same `user-topology`
+command. It renders only the returned rows with columns for name, role,
+address, epoch, cursor, lag, health and last-seen time. Stale rows show the
+server's reason. An empty reply states that no servers were reported, a failed
+or disconnected read states that the registry is unreachable, and neither
+state reuses old rows or invents a node.
+
+Configuration and scope:
+
+- `FORCECRAFT_SERVER_NAME`: optional name for the local identity record.
+- `FORCECRAFT_REGISTRATION_INTERVAL_SECONDS`: standby refresh interval,
+  default 2 seconds.
+- `FORCECRAFT_TOPOLOGY_STALE_SECONDS`: staleness threshold, default 10 seconds.
+- `FORCECRAFT_REPL_SECRET`, `FORCECRAFT_COMMIT_SERVER` / `FORCECRAFT_MASTER`,
+  `FORCECRAFT_ALLOW_PLAIN_REPLICATION` and `FORCECRAFT_SSL_CA` keep their
+  existing replication meanings.
+
+The registry is metadata only. It does not promote a standby, change the
+epoch, fence an old master, move a lock or decide a write. Those remain the
+operator-driven failover and lock-transfer scope of #688/#689.
 
 ## Populating a replica
 
@@ -554,13 +626,13 @@ and open decision on the commit server.
   next `p4 pull`; there are no read-your-writes guarantees on the replica. The
   success reply says so explicitly. A non-replica follower applies journal
   records, not forwarded decisions, through its own stamped path.
-- Automatic failover, promotion, lock takeover or multi-commit-server topology
-  registration. These are accepted scope in epic #674 and are not implemented
-  yet. The observed topology, standby and journal-copy literals do not
-  prove a runtime path here; implementing them would need a leader election and
-  a lock-ownership conflict model. Without one, promotion could create two
-  authorities for the same lock. The supported boundary is an explicit follower
-  that never decides a lock and a commit server that remains the single writer.
+- Automatic failover, promotion, fencing, lock takeover or multi-commit-server
+  election. Topology registration and status are implemented as metadata only
+  (#687); promotion and lock movement remain operator-driven scope in #688 and
+  #689. Automatic election would need a leader election and lock-ownership
+  conflict model; without one, promotion could create two authorities for the
+  same lock. The supported boundary is an explicit follower that never decides
+  a lock and a commit server that remains the single writer.
 - Replica consistency checks beyond the signed ordering, digest, cursor and
   snapshot guards described above.
 

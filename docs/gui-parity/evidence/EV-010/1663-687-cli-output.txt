@@ -1,0 +1,24 @@
+Issue #687 CLI output
+
+Client test:
+  taskset -c 0,8,16,24 bash -c 'cargo test -p forcecraft-client --test output_golden topology_cli -- --test-threads=4'
+  test topology_cli_prints_registered_servers_and_stale_reason ... ok
+  Full client package tests: 134 lib + 73 fcc + 10 output_golden passed.
+
+The CLI help topic topology names role, epoch, journal cursor, lag, health,
+stale and the metadata-only boundary, and maps fcc topology to user-topology.
+The output test feeds the real server line shapes and verifies the human output:
+  Topology: 2 server(s) registered; metadata only (no promotion, fencing or lock movement).
+  Server: name=commit-a role=commit address=127.0.0.1:1666 epoch=0 cursor=2 lag=0 health=live ...
+  Server: name=standby-b role=standby address=127.0.0.1:1667 epoch=0 cursor=1 lag=1 health=stale ...
+  reason=no heartbeat for 60s (stale after 30s)
+
+Live fcc topology output from the two-server loopback run:
+  Topology: 2 server(s) registered; metadata only (no promotion, fencing or lock movement).
+  Server: name=commit-node role=commit address=127.0.0.1:18761 epoch=0 cursor=1 lag=0 health=live last_seen=1798541728
+  Server: name=standby-node role=standby address=127.0.0.1:18762 epoch=0 cursor=0 lag=1 health=live last_seen=1798541728
+  State: files=1 clients=1.
+  Replication: signed snapshot, signed journal and bounded metadata/lock relay; no automatic promotion or failback.
+
+After the standby followed the journal and refreshed its registration:
+  Server: name=standby-node role=standby address=127.0.0.1:18762 epoch=0 cursor=1 lag=0 health=live last_seen=1798541729

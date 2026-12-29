@@ -340,6 +340,61 @@ fn print_offset_and_size_window_each_body() {
 }
 
 #[test]
+fn topology_cli_prints_registered_servers_and_stale_reason() {
+    let (out, err, error) = run_case(
+        "user-topology",
+        &[],
+        Format::Human,
+        vec![
+            record(
+                "301998022",
+                "%line%",
+                &[(
+                    "line",
+                    "Topology: 2 server(s) registered; metadata only (no promotion, fencing or lock movement).",
+                )],
+            ),
+            record(
+                "301998022",
+                "%line%",
+                &[(
+                    "line",
+                    "Server: name=commit-a role=commit address=127.0.0.1:1666 epoch=0 cursor=2 lag=0 health=live last_seen=100",
+                )],
+            ),
+            record(
+                "301998022",
+                "%line%",
+                &[(
+                    "line",
+                    "Server: name=standby-b role=standby address=127.0.0.1:1667 epoch=0 cursor=1 lag=1 health=stale last_seen=40 reason=no heartbeat for 60s (stale after 30s)",
+                )],
+            ),
+        ],
+    );
+    assert!(!error);
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("Topology: 2 server(s) registered"), "{text}");
+    assert!(
+        text.contains(
+            "Server: name=commit-a role=commit address=127.0.0.1:1666 epoch=0 cursor=2 lag=0 health=live"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Server: name=standby-b role=standby address=127.0.0.1:1667 epoch=0 cursor=1 lag=1 health=stale"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("reason=no heartbeat for 60s (stale after 30s)"),
+        "{text}"
+    );
+}
+
+#[test]
 fn tagged_output_matches_golden() {
     let (out, err, error) = run_case(
         "user-files",

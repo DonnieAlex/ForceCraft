@@ -1,0 +1,27 @@
+Issue #687 stale reason, identity persistence and restart
+
+Live run, after stopping the standby process and waiting past the 2s stale
+threshold:
+  Topology: 2 server(s) registered; metadata only (no promotion, fencing or lock movement).
+  Server: name=commit-node role=commit address=127.0.0.1:18761 epoch=0 cursor=1 lag=0 health=live last_seen=1798541732
+  Server: name=standby-node role=standby address=127.0.0.1:18762 epoch=0 cursor=1 lag=0 health=stale last_seen=1798541729 reason=no heartbeat for 3s (stale after 2s)
+  State: files=1 clients=1.
+  Replication: signed snapshot, signed journal and bounded metadata/lock relay; no automatic promotion or failback.
+
+Persisted metadata rows after the standby stopped:
+  server-identity: {"name":"commit-node","role":"commit","address":"127.0.0.1:18761","epoch":0,"cursor":1}
+  topology-registry: [{"name":"standby-node","address":"127.0.0.1:18762","role":"standby","epoch":0,"cursor":1,"last_seen":1798541729}]
+
+Restart proof in
+replication_topology_registers_refreshes_marks_stale_and_survives_restart:
+- restarting the commit server on the same root keeps name commit-node, epoch 0,
+  updates its address to the new port, and reloads the stale standby row with
+  its heartbeat reason;
+- restarting the standby on the same root keeps the persisted name
+  standby-node, re-registers against the new commit address with cursor 1,
+  updates its address and returns to health=live with lag=0;
+- a forged registration frame with an all-zero MAC is refused as
+  "Registration refused: replication MAC mismatch" and no ghost-node row is
+  created.
+Test result: 1 passed in the loopback integration test; full server package
+suite result recorded in record 1662.
