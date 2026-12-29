@@ -11,6 +11,9 @@ pub mod blobtransfer;
 pub mod broker;
 pub mod cache;
 pub mod charset;
+#[path = "../../shared/dvcs.rs"]
+pub mod dvcs;
+pub mod dvcs_transfer;
 pub mod ldap;
 pub mod limits;
 pub mod merge;
