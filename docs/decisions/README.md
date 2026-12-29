@@ -35,9 +35,10 @@ unimplemented.
   0.2.x line, and any future transport must reuse the session with
   repository-scoped permissions, atomic refs and package validation.
 - [0009 — Character-set conversion accepted as scope (#676)](0009-charset-boundary.md)
-  — the core negotiates one encoding marker; `-C`, `-Q` and configured charset
-  names accept UTF-8 spellings only, every other value is refused before
-  connecting, and non-UTF-8 text is reported as an error rather than replaced.
+  — the fixed-UTF-8 interval: the core negotiated one encoding marker, `-C`,
+  `-Q` and configured charset names accepted UTF-8 spellings only, every other
+  value was refused before connecting, and non-UTF-8 text was reported as an
+  error rather than replaced.
 - [0010 — Client identity, retry and language boundaries](0010-client-option-boundaries.md)
   — `-H` and `P4HOST` set the reported host, `-r` retries only pre-command
   connection timeouts (0-10) with no replay, messages stay English-only with
@@ -50,3 +51,8 @@ unimplemented.
   direct listeners negotiate TLS 1.2; TLS 1.3-only peers use an external
   terminator, and credential handling stays pass-through.
 - [0013 — Replication failover is operator-driven, not automatic](0013-replication-failover-scope.md) — fenced promotion with a write freeze, lock transfer under a new epoch and reverse resync; automatic election and synchronous replication stay out of scope (#674, #687-#689).
+- [0014 — Bounded per-connection character sets (#676)](0014-charset-scope.md)
+  — UTF-8 (marker 1) and ISO-8859-1 (marker 2) convert text bodies in the
+  server at the connection boundary; binary files are never converted, stored
+  text stays UTF-8, unmappable characters fail explicitly and every other name
+  is refused before connecting.
