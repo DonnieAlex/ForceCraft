@@ -1,0 +1,31 @@
+#688 summary: Replication B delivered
+
+B1 Fencing: `failover fence` raises the epoch once (0->1), persists role=fenced,
+keeps reads, refuses writes and lock decisions with explicit stale-master text
+and reconnect guidance, and refuses a repeated fence without an epoch change.
+
+B2 Final catch-up: `failover catchup` verifies the signed fenced-source
+statement and one final signed snapshot (HMAC, replay stamp, blobs), records the
+verified digest/epoch durably, refuses unfenced sources, and survives restart.
+
+B3 Promotion: `failover promote` requires the verified catch-up and matching
+stamp, creates epoch 2 (fence epoch + 1), refuses a second promotion without an
+epoch change, updates roles/epoch in the topology registry, tells the old master
+via signed notice, and prints reconnect guidance for clients and brokers.
+Promoted commit stays commit on restart and refuses pull/journal follow.
+
+B4 Lock/open transfer: opens carry epoch; promotion transfers all valid opens
+and locks to the new epoch or removes and lists refused/duplicate locks; lock
+decisions require the current writable authority and open epoch; second
+exclusive lock refused with owner/epoch; fenced old master grants no lock.
+
+B5 Client behaviour: error-severity stale-master refusals with reconnect
+guidance, no state change or silent write acceptance against a fenced server,
+broker log notice, client help and tests updated.
+
+B6 Tests and drill: server lib/bin/integration suites, 11-step repeatable drill
+under scripts/replication-failover-drill.sh (bash -n clean), evidence 1681-1690,
+docs updated. Parity 42/42, authz 70/70, server 81/81.
+
+Remaining: reverse resync (#689); automatic election/quorum/leases/zero-freeze
+out of scope under decision 0013.

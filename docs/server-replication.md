@@ -4,10 +4,11 @@ Status: read-only replica mode · bounded in-server write/lock forwarding
 implemented · bounded single-file depot-content forwarding implemented ·
 signed ordered journal following for those compact commits implemented ·
 metadata-only topology registration and replica status implemented (#687) ·
-pull-only refresh announced in the success reply · post-verification save
-failures roll back · failover, fencing and lock transfer are operator-driven
-scope (#688/#689; automatic election is out of scope under decision 0013) ·
-multi-frame content commands not yet in the journal
+operator-driven fencing, verified final catch-up, promotion and open/lock
+transfer implemented (#688; automatic election is out of scope under decision
+0013) · pull-only refresh announced in the success reply · post-verification
+save failures roll back · reverse resync remains #689 · multi-frame content
+commands not yet in the journal
 
 ForceCraft has a single authoritative server process. That process owns depot
 content, changelists, opens and **all lock decisions**. The journal described
@@ -343,12 +344,16 @@ path's journal record until it is resolved or reverted; applying a submitted
 change underneath a local open would leave an open row the source does not
 own. Opens on unrelated paths are left untouched and are never transferred.
 
-There is no promotion or failover election. If the source stops, a follower
-continues to serve the last applied snapshot for reads, but it does not become
-a commit server and its own protections still decide any local write. Locks
+There is no automatic promotion or failover election. If the source stops, a
+follower continues to serve the last applied snapshot for reads, but it does
+not promote itself. An ordinary follower that is not in read-only replica mode
+refuses client writes and lock decisions while it has the standby role, and a
+read-only replica forwards only its bounded subset to the commit server. Locks
 remain owned by the commit server and are taken through the signed forwarding
 subset or the broker redirect described above. Following a journal therefore
 never creates a second lock authority and never creates a divergent local lock.
+Only the explicit operator-driven promotion described below changes a standby
+into a commit server.
 
 ### Failure and rollback
 
@@ -365,22 +370,25 @@ snapshot is refused by the existing guard. To move a root to a different
 journal source, stop the follower and restore the whole root from a verified
 backup.
 
-Out of scope here: journaling ordinary multi-frame commands, transferring
-open/lock state, automatic failover or lock takeover. Those need a workspace
-exchange and a conflict model that do not exist in this codebase; recording an
-unsupported literal as if it were a live path would create two authorities for
-the same lock. Topology registration is metadata only and is described in the
-next section; it does not change journal records, forwarding permits or lock
-ownership.
+Out of scope here: journaling ordinary multi-frame commands and automatic
+failover or self-promotion. Opens and locks move only through the explicit
+fenced failover and promotion workflow described below; journal records still
+carry submitted changes only. Topology registration is metadata only and is
+described in the next section; it does not change journal records, forwarding
+permits or lock ownership.
 
 ## Topology registry and standby status
 
 Every server keeps one local identity record beside its metadata database:
-name, current address, role (`commit` or `standby`), epoch and journal cursor.
-The record persists across restart and is never part of the replicated `State`,
-so a signed snapshot cannot overwrite the identity of the server that received
-it. `FORCECRAFT_SERVER_NAME` pins a readable name; otherwise a random name is
-generated once and kept. The epoch is `0` until failover work changes it.
+name, current address, role (`commit`, `standby` or `fenced`), epoch, journal
+cursor, fence flag, promotion flag and promoted epoch. The record persists
+across restart and is never part of the replicated `State`, so a signed
+snapshot cannot overwrite the identity of the server that received it.
+`FORCECRAFT_SERVER_NAME` pins a readable name; otherwise a random name is
+generated once and kept. The epoch is `0` on a fresh root and changes only
+through the explicit fence and promotion commands. A fenced or promoted role is
+durable across restart even when the startup environment still names replica
+mode or the old master.
 
 A server is a standby when it is a read-only replica or when
 `FORCECRAFT_COMMIT_SERVER` / `FORCECRAFT_MASTER` names a commit server.
@@ -439,9 +447,166 @@ Configuration and scope:
   `FORCECRAFT_ALLOW_PLAIN_REPLICATION` and `FORCECRAFT_SSL_CA` keep their
   existing replication meanings.
 
-The registry is metadata only. It does not promote a standby, change the
-epoch, fence an old master, move a lock or decide a write. Those remain the
-operator-driven failover and lock-transfer scope of #688/#689.
+The topology registry is read-only status. The explicit fence and promotion
+commands update the local identity and registry rows (the fenced old master as
+`role=fenced` at the frozen epoch and the promoted standby as `role=commit` at
+the new epoch); `fcc topology` itself never changes state. Promotion, fencing,
+final catch-up and open/lock transfer are described next; reverse resync of a
+returning old master remains #689.
+
+## Operator-driven failover: fencing, final catch-up, promotion and open/lock transfer
+
+Failover is explicit and operator-driven under decision 0013. It has one short
+write freeze, no automatic election, no quorum, no lease and no self-promotion:
+
+```text
+1. fcc failover fence     (on the old commit server)
+2. fcc failover catchup   (on the standby, pulls and verifies the final signed snapshot)
+3. fcc failover promote   (on the standby, becomes the commit server at the next epoch)
+4. fcc failover status    (read-only inspection on either server)
+```
+
+All four subcommands require an administrator account; `fence`, `catchup` and
+`promote` need a super user or administrator with mutation permission and are
+audited. The commands carry their own explicit success and refusal lines.
+
+### Fencing the old master
+
+`fcc failover fence` raises the commit server's epoch from `E` to `E+1`, stores
+`role=fenced` and the fence flag, and keeps it readable:
+
+```text
+Fenced old-master at epoch 1; writes and lock decisions are now refused and reads remain available.
+```
+
+Once fenced, every non-read command that could change depot state, metadata,
+content, opens or locks is refused before any handler or user/client
+registration runs:
+
+```text
+Server is fenced at epoch 1 (stale master): writes and lock decisions are refused; reads remain available. Reconnect clients and brokers to the promoted commit server after operator-driven failover.
+```
+
+The refusal uses an error-severity record so a client prints it and exits
+non-zero instead of treating a refused write as success. A broker relaying that
+record logs the reconnect notice and forwards the same guidance to the client.
+Read commands, authentication and signed replication reads (`fc-dumpstate`, `fc-fencestate`,
+`fc-fetchblob`, `fc-journal`) remain available. A forwarded write or lock sent
+through a replica reaches the same gate and returns the same refusal with the
+fenced reason; the replica snapshot is unchanged. A second `failover fence`
+returns `already fenced at epoch ...; no epoch change was made` rather than
+silently advancing the epoch again. The fence survives restart.
+
+An ordinary follower that has the `standby` role but is not in read-only
+replica mode also refuses client writes and lock decisions with an explicit
+standby-at-epoch reason. `user-pull` and `user-journalfollow` remain available
+for snapshot refreshes while it is still a standby.
+
+### Final signed catch-up
+
+`fcc failover catchup` runs on the standby. It first asks the source for a
+signed fence-state statement over the authenticated replication connection:
+
+```text
+request  payload = "fc-fencestate" (signed ts/mac)
+response input   = "fc-fencestate:" || name || "
+" || role || "
+" || address
+                   || "
+" || epoch || "
+" || fenced(0|1) || "
+" || timestamp
+response mac     = HMAC-SHA256(key = FORCECRAFT_REPL_SECRET, input = response input)
+```
+
+The response MAC, shape and clock window are verified before use. Catch-up is
+refused if the source is not fenced, names the same server, or its fenced epoch
+does not advance the standby's epoch; nothing is changed in those cases. After
+the fence is confirmed, catch-up pulls one final snapshot through the existing
+signed snapshot path (`fc-dumpstate`/`fc-state`, HMAC, timestamp window, replay
+digest guard and missing-blob fetch). That snapshot is installed through the
+existing stamped transaction and its durable digest is checked against the
+verified payload. The verified record (`failover-catchup`) stores the source
+name/address, fenced epoch, snapshot timestamp/digest and verification time in
+local metadata, not in replicated state. It survives restart, and the success
+reply reports the verified epoch, snapshot and how many opens and locks are
+ready for transfer. Promotion is impossible until this verified record exists
+and still matches the durable snapshot digest.
+
+### Promotion, epoch change and restart
+
+`fcc failover promote` runs on the standby after the verified catch-up. It
+computes the new epoch as `fenced_epoch + 1`, checks that the durable snapshot
+digest still equals the verified catch-up digest, and moves every open and lock
+under the new epoch before switching the identity in one durable sequence:
+
+1. Every valid open record is assigned the new epoch; its lock moves with it.
+   Invalid records and duplicate exclusive locks on the same depot are not
+   silently accepted under two owners: they are removed and listed for
+   re-establishment in the promotion reply and in the transfer record.
+2. The state with the moved opens is saved synchronously. If that save fails,
+   the previous open epochs are restored in memory and the operator gets an
+   explicit failure; the identity is not switched.
+3. In one metadata transaction the server records `role=commit`, the new epoch,
+   `promoted`, the promoted epoch, the transfer record, and the fenced source
+   row (`role=fenced` at the frozen epoch). If that transaction fails, the open
+   epochs are rolled back and saved back to their previous values.
+4. The promoted server sends a signed `fc-failover-notice` to the old master
+   when it is reachable. The old master verifies the notice and records the new
+   commit address and epoch so its refusal text and topology row tell clients
+   and brokers where to reconnect. A failed notice is reported explicitly in
+   the promotion reply and does not undo the already durable promotion.
+
+The success reply includes the new epoch, reconnect guidance for clients and
+brokers, the transferred open/lock counts, any refused entries, and whether the
+old master notice was delivered. A second `failover promote` without a newer
+epoch is refused with `already promoted at epoch ...; a second promotion without
+an epoch change is refused`. A promoted server keeps the commit role across
+restart even if `FORCECRAFT_REPLICA` and the old master address remain in its
+environment; after promotion `user-pull` and `user-journalfollow` are refused
+so the old snapshot cannot overwrite the new commit authority. The old master
+stays fenced across restart and keeps any reconnect guidance it accepted.
+
+### Lock and open authority under the new epoch
+
+An open record carries the epoch under which it was granted. A lock or unlock
+decision requires the server to be the writable commit authority at that epoch
+and the open record to match the server's current epoch. A stale-epoch open is
+refused with an explicit path and both epochs, listed for re-establishment under
+the current epoch. Two clients cannot hold an exclusive lock on the same depot
+path: the second lock is refused with the owner, client and current epoch. On
+the old master every lock decision is refused by the fence before the handler
+runs; on a standalone promoted commit the snapshot is the only transferred
+open/lock authority. The two servers therefore never grant the same exclusive
+lock, and no stale-epoch server decides a lock or a write.
+
+The registry on both servers shows the new roles and epoch: the fenced old
+master as `role=fenced` at the frozen epoch and the promoted standby as
+`role=commit` at the promoted epoch. `fcc failover status` also reports the
+local role, epoch, fence/promotion flags, the verified catch-up record and the
+transfer counts and refused list.
+
+### Repeatable drill
+
+`scripts/replication-failover-drill.sh` starts two loopback servers, seeds
+submitted content plus an open and lock, refuses catch-up before the freeze,
+fences the master, checks reads and stale-master refusals (including a
+forwarded lock), restarts the fenced master, pulls the final signed snapshot,
+restarts the standby, promotes it, refuses a second promotion, verifies writes
+and locks under epoch 2, checks lock contention, restarts the promoted commit,
+and restarts the old master to confirm the fence and reconnect guidance persist.
+Environment overrides: `SERVER_BIN`, `FCC`, `PARITY_TMPDIR` (or
+`REPL_B_WORK`); `--keep` preserves the sandbox and logs. Every server it starts
+is stopped on exit.
+
+### What remains for #689
+
+Reverse resync is not part of #688. A returning old master is still fenced at
+its old epoch and refuses writes and locks; it does not automatically rejoin as
+a standby or compare cursors/local commits. Rejoining only after epoch and
+cursor reconciliation, and quarantining a divergent local commit for an
+operator decision, remain #689. Automatic election, quorum, leases and
+zero-freeze promotion remain out of scope under decision 0013.
 
 ## Populating a replica
 
@@ -626,13 +791,14 @@ and open decision on the commit server.
   next `p4 pull`; there are no read-your-writes guarantees on the replica. The
   success reply says so explicitly. A non-replica follower applies journal
   records, not forwarded decisions, through its own stamped path.
-- Automatic failover, promotion, fencing, lock takeover or multi-commit-server
-  election. Topology registration and status are implemented as metadata only
-  (#687); promotion and lock movement remain operator-driven scope in #688 and
-  #689. Automatic election would need a leader election and lock-ownership
-  conflict model; without one, promotion could create two authorities for the
-  same lock. The supported boundary is an explicit follower that never decides
-  a lock and a commit server that remains the single writer.
+- Automatic election, quorum, leases, self-promotion or zero-freeze failover.
+  Operator-driven fencing, verified final catch-up, promotion and open/lock
+  transfer are implemented (#688). Without an automatic election and
+  lock-ownership conflict model, self-promotion could create two authorities
+  for the same lock, so a standby never promotes itself.
+- Reverse resync of a returning old master (#689): it stays fenced and refuses
+  writes and locks until an operator reconciles epoch and cursor and returns it
+  to standby service; a divergent local commit is never auto-merged.
 - Replica consistency checks beyond the signed ordering, digest, cursor and
   snapshot guards described above.
 

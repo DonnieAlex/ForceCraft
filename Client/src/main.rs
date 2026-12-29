@@ -3922,9 +3922,9 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     },
     CommandDoc {
         topic: "failover",
-        summary: "explain the failover refusal",
-        usage: "failover",
-        detail: "Returns the precise refusal: this server is single-node and has no standby, promotion or failover-group workflow. No state is changed.",
+        summary: "fence, catch up or promote a standby",
+        usage: "failover fence | catchup | promote | status",
+        detail: "Operator-driven failover with an explicit write freeze. `fence` runs on the commit server, raises the epoch and refuses writes and lock decisions with a stale-master reason while reads remain available. `catchup` runs on the standby, requires the source to be fenced, pulls and verifies one final signed snapshot and records the verified digest. `promote` turns the standby into the commit server at the next epoch, transfers or lists opens and locks, refuses a second promotion without an epoch change, and prints reconnect guidance for clients and brokers. `status` reports the local role, epoch, fence state, catch-up and transfer without changing anything.",
     },
     CommandDoc {
         topic: "failback",
@@ -4230,7 +4230,7 @@ fn administration_help() -> String {
         "Administration commands that exist in this build. Read-only diagnostics need an administrator; mutations need a super user and are audited."
     );
     let _ = writeln!(text);
-    render_command_group(&mut text, "Server operations", &["admin", "dbstat", "verify", "monitor", "journalcopy", "pull", "push", "ping", "heartbeat", "topology", "bgtask"]);
+    render_command_group(&mut text, "Server operations", &["admin", "dbstat", "verify", "monitor", "journalcopy", "pull", "push", "ping", "heartbeat", "topology", "failover", "bgtask"]);
     let _ = writeln!(text);
     render_command_group(
         &mut text,
@@ -4298,7 +4298,7 @@ fn administration_help() -> String {
     );
     let _ = writeln!(
         text,
-        "  Refused with a precise reason: obliterate, extension installation or listing, failover and failback, and LDAP write/synchronization jobs. These commands report why they cannot act and change nothing."
+        "  Refused with a precise reason: obliterate, extension installation or listing, failback, and LDAP write/synchronization jobs. Failover fencing, catch-up and promotion are explicit operator commands; automatic election and self-promotion are not implemented."
     );
     let _ = writeln!(
         text,
@@ -6565,6 +6565,27 @@ mod tests {
         let mfa = help_text(Some("mfa"));
         assert!(mfa.contains("user-mfa") || mfa.contains("mfa [status|enroll"), "{mfa}");
         assert!(mfa.contains("FORCECRAFT_MFA_CODE"), "{mfa}");
+    }
+
+    #[test]
+    fn failover_help_names_operator_steps_and_reconnect_guidance() {
+        assert_eq!(command_func("failover"), Some("user-failover"));
+        let topic = help_text(Some("failover"));
+        for word in [
+            "fence", "catchup", "promote", "status", "epoch", "stale-master",
+            "reconnect", "brokers", "second promotion", "snapshot",
+        ] {
+            assert!(topic.contains(word), "failover help lacks {word}: {topic}");
+        }
+        let admin = help_text(Some("administration"));
+        assert!(admin.contains("failover"), "{admin}");
+        assert!(admin.contains("automatic election"), "{admin}");
+        let failback = help_text(Some("failback"));
+        assert!(
+            failback.contains("no demotion or return-to-primary workflow")
+                && failback.contains("No state is changed"),
+            "failback refusal changed: {failback}"
+        );
     }
 
     #[test]

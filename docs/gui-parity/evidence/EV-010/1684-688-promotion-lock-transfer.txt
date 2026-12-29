@@ -1,0 +1,28 @@
+#688 promotion and open/lock transfer
+
+Promotion success output shape asserted by the two-server integration test:
+  Promoted new-master to commit server at new epoch 2.
+  Reconnect: clients and brokers must reconnect to <address> at epoch 2; the
+  old master old-master is fenced at epoch 1.
+  Transferred 1 open(s) and 1 lock(s) under epoch 2; 0 refused for
+  re-establishment.
+  Old master at <address> was told to send clients and brokers to the new
+  commit server.
+
+Second promotion refusal:
+  Promotion refused: this server was already promoted at epoch 2; a second
+  promotion without an epoch change is refused.
+
+Lock decisions on the promoted commit:
+- transferred open accepted unlock and lock under epoch 2;
+- two clients opened the same submitted file; first lock succeeded, second was
+  refused: exclusive lock refused: already held by alice@ws1 at epoch 2;
+- the fenced old master refused the same path with the fenced-at-epoch-1
+  message and granted no lock;
+- promoted commit refused user-pull with: does not pull from the old master.
+
+State/transfer durability order: open epochs are saved synchronously before the
+identity/registry/transfer metadata transaction; a save or transaction failure
+restores the previous open epochs and reports an explicit refusal. The transfer
+record lists transferred opens, transferred locks and refused entries for
+re-establishment. Transfer counts survived restart (opens=1 locks=1 refused=0).

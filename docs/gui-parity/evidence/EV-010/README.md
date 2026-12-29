@@ -4726,3 +4726,26 @@ checks are listed below.
 | [`1678-676-live-binary.txt`](1678-676-live-binary.txt) | #676 | Binary bytes pass through submit and ISO-8859-1 sync unchanged. |
 | [`1679-676-checks.txt`](1679-676-checks.txt) | #676 | Server, client and GUI suites, workspace check, three parity suites, prose and diff checks. |
 | [`1680-676-summary.txt`](1680-676-summary.txt) | #676 | Delivered M1-M5 summary and residual limits. |
+
+## Replication B: operator-driven failover, fencing and lock transfer (issue #688, 2026-12-29)
+
+Operator-driven failover adds epoch fencing of the old master, verified final
+signed catch-up on the standby, explicit promotion with a second-promotion
+refusal, open/lock transfer under the new epoch with refusal listing, signed
+old-master reconnect notice, client/broker guidance, and a repeatable two-server
+drill. Reverse resync remains #689. Records 1681-1690 hold the design, tests,
+promotion/lock transfer, drill transcript, client/broker behaviour, checks,
+docs, boundary and summary.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1681-688-failover-design.txt`](1681-688-failover-design.txt) | #688 | Durable fence/promotion/epoch semantics, signed fence-state and notice frames, settled docs. |
+| [`1682-688-server-tests.txt`](1682-688-server-tests.txt) | #688 | 246 library, 523 binary, 19 replication_forward and 5 server_cli tests passed; new fence and failover coverage. |
+| [`1683-688-signed-fence-catchup.txt`](1683-688-signed-fence-catchup.txt) | #688 | Signed fence-state/notice tests, catch-up verification and refusals before fence or without catch-up. |
+| [`1684-688-promotion-lock-transfer.txt`](1684-688-promotion-lock-transfer.txt) | #688 | Promotion epoch 2, reconnect guidance, open/lock transfer, lock contention and second-promotion refusal. |
+| [`1685-688-live-drill.txt`](1685-688-live-drill.txt) | #688 | 11-step two-server drill transcript: fence, restarts, catch-up, promote, contention, old-master guidance. |
+| [`1686-688-client-broker-behaviour.txt`](1686-688-client-broker-behaviour.txt) | #688 | Error-severity stale-master refusals, reconnect text, broker log notice, client help/74 tests. |
+| [`1687-688-checks.txt`](1687-688-checks.txt) | #688 | Workspace check, server/client suites, three parity harnesses, drill, prose, evidence and diff checks. |
+| [`1688-688-docs.txt`](1688-688-docs.txt) | #688 | Updates to replication docs, plans index, decision 0013 status, client help and this evidence index. |
+| [`1689-688-boundary.txt`](1689-688-boundary.txt) | #688 | Existing snapshot, journal, forwarding, replay, topology and failback behaviour unchanged; #689 remains. |
+| [`1690-688-summary.txt`](1690-688-summary.txt) | #688 | Summary of B1-B6 and remaining reverse resync. |

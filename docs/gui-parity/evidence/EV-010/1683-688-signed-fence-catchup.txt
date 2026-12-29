@@ -1,0 +1,22 @@
+#688 signed fence-state and catch-up helpers
+
+repl.rs unit tests:
+- fence_state_signature_binds_identity_epoch_flag_and_window
+- failover_notice_signature_binds_new_commit_and_window
+Both passed in the library suite (246 passed total).
+
+metadata.rs unit test:
+- fence_promotion_catchup_and_notice_are_durable_metadata
+Passed in the server binary suite: fence persistence and second-fence refusal,
+catch-up record persistence, promotion record/new epoch, second-promotion
+refusal, promoted role preserved on restart with standby environment, registry
+source row role=fenced epoch=1, notice reconnect target and registry new commit
+role=commit epoch=2.
+
+Catch-up refusal before fence observed in the drill:
+  Final catch-up refused: commit server master-a at epoch 0 is not fenced;
+  fence the old master before catch-up. Nothing was changed.
+
+Promotion refusal without catch-up observed in the integration test:
+  Promotion refused: no verified final catch-up is recorded; run
+  'failover catchup' after fencing the old master.
