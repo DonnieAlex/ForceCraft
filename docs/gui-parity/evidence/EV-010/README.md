@@ -5,8 +5,10 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): 1680 numbered records, contiguous 1-1680, and every
-record stays named below. The ranges 1357-1560 are listed by their owning
+Index status (2026-12-29): 1680 numbered records before this batch, contiguous
+1-1680, and every record stays named below. Records 1701-1703 add the multi-target
+Rename/Move and Change Filetype batch; 1681-1700 stay reserved for other lanes,
+so the contiguous check reports that gap until those records land. The ranges 1357-1560 are listed by their owning
 batches below; 1561-1572 cover multiple selection, 1573-1582 the Get Latest
 chord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
@@ -16,7 +18,8 @@ proxy budget, 1614-1616 the idle release, 1617-1620 the blob sweep,
 multi-target tools, 1640-1643 the executable-bit parity fix, 1644-1647 the
 resident-state measurement, 1648-1653 the measurement confidence pass,
 1654-1660 the batch 19 fixes, 1661-1670 replication topology and status
-(#687), and 1671-1680 character-set conversion (#676).
+(#687), 1671-1680 character-set conversion (#676), and 1701-1703 the multi-target
+Rename/Move and Change Filetype batch (#673 M3).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4726,3 +4729,18 @@ checks are listed below.
 | [`1678-676-live-binary.txt`](1678-676-live-binary.txt) | #676 | Binary bytes pass through submit and ISO-8859-1 sync unchanged. |
 | [`1679-676-checks.txt`](1679-676-checks.txt) | #676 | Server, client and GUI suites, workspace check, three parity suites, prose and diff checks. |
 | [`1680-676-summary.txt`](1680-676-summary.txt) | #676 | Delivered M1-M5 summary and residual limits. |
+
+## Batched Rename/Move and Change Filetype (issue #673 M3, 2026-12-29)
+
+A multi-file selection opens one Rename/Move or Change Filetype dialog that
+lists every target (bounded at 20 with a visible notice), validates each row
+explicitly, runs the existing commands sequentially and reports per-file
+results in the status, Log and Notification Center. Folders and changelist
+rows are refused by name, and single-file behaviour is unchanged. Records
+1701-1703 cover the design and tests plus two live frames.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1701-673-m3-batch-rename-filetype.txt`](1701-673-m3-batch-rename-filetype.txt) | #673 | Batch dialog design, explicit per-file refusals and summaries, focused tests, frames and checks. |
+| [`1702-673-m3-rename-batch.png`](1702-673-m3-rename-batch.png) | #673 | "Rename/Move: 2 files" listing hello.txt (existing destination refusal) and main.rs (valid), confirmation "Rename/Move 1 file(s)". |
+| [`1703-673-m3-filetype-batch.png`](1703-673-m3-filetype-batch.png) | #673 | "Change Filetype: 2 files" listing both files with main.rs explicitly refused as not open and "Apply to 1 file(s)". |
