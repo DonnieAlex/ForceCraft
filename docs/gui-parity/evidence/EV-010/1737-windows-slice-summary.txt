@@ -1,0 +1,40 @@
+EV-010 1737 — Windows server+CLI slice summary and remaining gaps (issue #235)
+
+Verified in CI (run 52569376538, windows-latest)
+------------------------------------------------
+- Release build of `forcecraft.exe` and `fcc.exe` from
+  `cargo build --release -p forcecraft -p forcecraft-client`.
+- Installer parser 0 errors; fresh `-WhatIf -OpenFirewall` plans every action
+  and changes nothing.
+- Elevated install with default LocalSystem, loopback bind 127.0.0.1:1666,
+  super user admin and the firewall rule; service Running with own-process
+  type, auto start, `"C:\Program Files\ForceCraft\forcecraft.exe" --service`,
+  display name, reset period 86400 and three 5000 ms restarts.
+- Environment file and service registry Environment match; data, config and
+  env file ACLs have SYSTEM/Administrators FullControl and no inherited
+  entries.
+- Listener on 127.0.0.1:1666 owned by the service PID; TCP connect succeeds;
+  `fcc info` reports admin/loopback/root; `fcc protect -o` succeeds as a
+  super-user-only command; metadata.db is created.
+- Stop/start changes the PID (7480 -> 4676, stop 0.28 s), the listener follows
+  the new PID, and `fcc info` still works.
+- Plain `-Uninstall` removes service, registry key, install directory and
+  firewall rule, keeps data/config/env with the retained-state message;
+  `-Uninstall -Purge` removes data and config; fast failure paths fail closed;
+  finally cleanup leaves the runner clean.
+
+Still missing / not claimed
+---------------------------
+- No Windows release archive, installer package, checksums, signing or
+  software-bill-of-materials publication. The Linux x86_64 tarball remains the
+  only published artifact, and the Windows installer is not in it.
+- No Windows GUI build or support, no desktop association/registry fragment,
+  and no Windows single-instance listener.
+- Custom service accounts, TLS certificate/key installation, non-loopback
+  firewall reachability, occupied-port startup failure and reboot persistence
+  remain operator checklist items not exercised by this smoke.
+- The `fcc info` server version line still uses the existing
+  `ForceCraft/LINUX26X86_64/0.2.0` label on Windows; not changed here.
+- Documentation was updated to state the CI-verified server+CLI service path
+  without claiming a published Windows artifact. Issue #235 stays open for the
+  orchestrator.

@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-29): 1733 numbered records, contiguous 1-1733, and every
+Index status (2026-12-29): 1738 numbered records, contiguous 1-1738, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -18,8 +18,9 @@ resident-state measurement, 1648-1653 the measurement confidence pass,
 failover (#688), 1701-1703 the multi-target Rename/Move and Change Filetype
 batch (#673 M3), 1704-1705 aggregate File Properties (#673 M4), and
 1706-1708 batched Delete Local File and Mark for Add (#673 M5),
-1709-1710 multi-file Revision Graph and Time-lapse input (#673 M6), and
-1721-1733 the internal drag and drop live follow-up (#672).
+1709-1710 multi-file Revision Graph and Time-lapse input (#673 M6),
+1721-1733 the internal drag and drop live follow-up (#672), and
+1734-1738 the Windows server+CLI build and service smoke slice (#235).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4883,3 +4884,23 @@ and checks.
 | [`1731-672-summary.txt`](1731-672-summary.txt) | #672 | M1-M6 complete, no remaining live gap; bounded folder integrate and server status-line notes. |
 | [`1732-672-integrate-polish.txt`](1732-672-integrate-polish.txt) | #672 | Follow-up polish: integrate status line uses target/source head revisions; folder self-drop refuses with a visible reason; focused tests. |
 | [`1733-672-polish-checks.txt`](1733-672-polish-checks.txt) | #672 | GUI suite 561 passed/1 ignored, focused folder tests 7 passed, server status test 1 passed, helper tests 51 passed, prose, evidence index and diff checks. |
+
+## Windows server+CLI build and service smoke slice (issue #235, 2026-12-29)
+
+Native server `forcecraft.exe` and CLI client `fcc.exe` build in release mode on
+`windows-latest`, and the native service script is exercised end to end by
+`.github/workflows/windows.yaml` (run 52569376538): parser, fresh `-WhatIf`,
+elevated LocalSystem install, service configuration, environment and registry
+match, ACLs, listener, `fcc info` and `protect -o`, stop/start PID change,
+plain uninstall with retained state, purge, failure paths and finally cleanup.
+No Windows release archive, GUI build, signing or desktop association is added.
+Records 1734-1738 hold the design/workflow, live transcript, local checks and
+first CI failure, summary and final checks.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1734-windows-slice-design.txt`](1734-windows-slice-design.txt) | #235 | Cross-device rename helper fix, `windows.yaml` workflow and `test-windows-service-smoke.ps1` coverage. |
+| [`1735-windows-smoke-live.txt`](1735-windows-smoke-live.txt) | #235 | GitHub Actions run 52569376538 on windows-latest: job success, build 15m13s, smoke 21s, parser/WhatIf/install/service/env/ACL/protocol/restart/uninstall/purge/failure transcript, RESULT PASS. |
+| [`1736-windows-local-checks.txt`](1736-windows-local-checks.txt) | #235 | Local PowerShell parse 0 errors, temp-path WhatIf no leftover dirs, client cargo check, YAML/prose/evidence/diff checks, and the first CI failure fixed by 60aed71. |
+| [`1737-windows-slice-summary.txt`](1737-windows-slice-summary.txt) | #235 | Verified items and remaining gaps: no Windows release archive/packaging/signing, no Windows GUI or desktop association, untested operator checklist paths. |
+| [`1738-windows-evidence-checks.txt`](1738-windows-evidence-checks.txt) | #235 | Final parser, original-prose, evidence-index 1..1738 contiguous and diff checks for the docs/evidence update. |

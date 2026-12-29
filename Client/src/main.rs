@@ -2602,6 +2602,24 @@ fn session_local_path(cwd: &str, path: &str) -> PathBuf {
     }
 }
 
+/// True when a rename failed because source and destination live on different
+/// filesystems or volumes. Unix reports `EXDEV`; Windows reports
+/// `ERROR_NOT_SAME_DEVICE` (17).
+#[cfg(unix)]
+fn is_cross_device_rename(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EXDEV)
+}
+
+#[cfg(windows)]
+fn is_cross_device_rename(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(17)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_cross_device_rename(_error: &std::io::Error) -> bool {
+    false
+}
+
 /// Rename the workspace file after the server accepted a move. Cross-device
 /// renames are completed with copy+remove; the source is removed only after
 /// the copy succeeds.
@@ -2630,7 +2648,7 @@ fn move_workspace_file(cwd: &str, command: &MoveCommand) -> Result<(), String> {
     }
     match std::fs::rename(&from, &to) {
         Ok(()) => Ok(()),
-        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+        Err(error) if is_cross_device_rename(&error) => {
             if to.exists() {
                 std::fs::remove_file(&to)
                     .map_err(|error| format!("remove existing {}: {error}", to.display()))?;

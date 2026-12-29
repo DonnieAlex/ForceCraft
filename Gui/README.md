@@ -17,8 +17,10 @@ usual Wayland/X11 client libraries.
 
 ## Platform support and OS integration
 
-Linux x86_64 is the supported target. Windows has build groundwork but no
-supported artifact, and macOS is not supported. See
+Linux x86_64 is the supported target for the desktop GUI. The Windows server
+and CLI client are built and service-smoke tested from source in CI, but the
+desktop GUI is not built, packaged or supported on Windows and no Windows
+release artifact exists. macOS is not supported. See
 [decision 0007](../docs/decisions/0007-macos-support.md) for the scope and the
 prerequisites for any future macOS support.
 

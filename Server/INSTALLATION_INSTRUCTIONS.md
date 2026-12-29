@@ -13,7 +13,7 @@ This guide takes a clean server host to a ForceCraft server that is:
 | Target | Status |
 |---|---|
 | Linux x86_64 | **Supported.** The only platform with a published artifact and a supported installer. |
-| Windows x86_64 | **Build groundwork only.** The PowerShell installer and service code exist in the tree, but no Windows release archive is published, the installer is not in the release tarball, and no CI job builds or runs it. Do not treat a Windows install as supported. |
+| Windows x86_64 | **CI-verified server and CLI from source.** The release build of `forcecraft.exe` and `fcc.exe` and the native service install/start/stop/protocol/uninstall path are verified in GitHub Actions on `windows-latest` (run 52569376538, 2026-12-29). No Windows release archive, packaged installer, signing, desktop GUI or desktop association is published or supported yet. |
 | macOS | **Not supported.** There is no build, package, installer or service integration. See [decision 0007](../docs/decisions/0007-macos-support.md). |
 
 The desktop client follows the same boundary. Its launch paths, per-user Linux
@@ -24,12 +24,13 @@ remains server-only and does not write a desktop entry.
 ## Automated installation
 
 The repository ships the supported Linux systemd installer and a Windows
-PowerShell script kept as unsupported build groundwork. The Linux installer
-creates the service account, directories, environment file and autostart
-service. Both scripts support a dry-run mode that changes nothing. They expect
-the release binary: build it with
-`cargo build --release -p forcecraft` (the Linux release tarball also includes
-it; Windows releases are not published).
+PowerShell service installer verified from source on `windows-latest`; no
+Windows release archive is published. The Linux installer creates the service
+account, directories, environment file and autostart service. Both scripts
+support a dry-run mode that changes nothing. They expect the release binary:
+build it with `cargo build --release -p forcecraft` for the server (add
+`-p forcecraft-client` for `fcc.exe` on Windows; the Linux release tarball also
+includes the server, client and GUI; Windows releases are not published).
 
 ### Verify the release download
 
@@ -77,10 +78,11 @@ share one host.
 `--open-firewall` adds the TCP port through firewalld or ufw when available.
 Omit it if another firewall manager owns the host.
 
-Windows (unsupported build groundwork: from a source checkout with the release
-binary built, then use an elevated PowerShell):
+Windows (CI-verified server and CLI from a source checkout; no Windows release
+archive is published; use an elevated PowerShell):
 
 ```powershell
+cargo build --release -p forcecraft -p forcecraft-client
 .\scripts\install-server-windows.ps1 -WhatIf
 .\scripts\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
 ```
@@ -106,7 +108,7 @@ where you prefer to install the unit/service by hand.
 | Component | Notes |
 |---|---|
 | Linux | x86_64, supported target. CI builds and tests in a Rocky Linux 9 container; the released tarball targets Rocky 9 / glibc 2.34 or newer. |
-| Windows | Build groundwork only, not a supported target. The native service script and Windows source branches are unverified work in progress; no release archive is published. |
+| Windows | x86_64. The server+CLI release build and native service install/start/stop/protocol/uninstall path are CI-verified from source on `windows-latest` (run 52569376538). No release archive, packaged installer, signing, GUI or desktop association is published yet. |
 | macOS | Not supported: no build, package, installer or service integration ([decision 0007](../docs/decisions/0007-macos-support.md)). |
 | Rust toolchain | Only when building from source (`cargo`, `rustc`). |
 | Official `p4` client | Needed on the admin workstation for every administrative command. |
@@ -347,18 +349,23 @@ or, in proxy-terminates-TLS mode, without `, TLS`.
 
 ---
 
-### 5a. Windows native service (unsupported build groundwork)
+### 5a. Windows native service (server and CLI CI-verified from source)
 
-Windows is not a supported deployment target and no Windows release archive is
-published. The following is source-checkout material for ongoing Windows work,
-not an installation promise. From a source checkout with the release binary
-built, use a directory such as `C:\ForceCraft`, open an elevated PowerShell, and
-run the installer from the repository:
+The Windows server (`forcecraft.exe`), CLI client (`fcc.exe`) and native
+service install/start/stop/protocol/uninstall path are verified on
+`windows-latest` in GitHub Actions (run 52569376538, 2026-12-29). No Windows
+release archive, packaged installer, signing, desktop GUI or desktop
+association is published; Linux x86_64 remains the only published artifact.
+From a source checkout with both release binaries built
+(`cargo build --release -p forcecraft -p forcecraft-client`), open an elevated
+PowerShell and run the installer from the repository:
 
 ```powershell
 .\scripts\install-server-windows.ps1 -WhatIf                 # inspect actions only
 .\scripts\install-server-windows.ps1 -Bind 0.0.0.0 `
     -SuperUser admin -OpenFirewall
+# repeatable default LocalSystem loopback smoke:
+pwsh -NoLogo -NoProfile -File .\scripts\tests\test-windows-service-smoke.ps1
 ```
 
 Defaults:
@@ -397,11 +404,13 @@ diagnostics, run `forcecraft.exe` with the same environment from an elevated
 console; use your normal Windows log collector or a wrapper if you need durable
 service logs.
 
-The operator-run install/start/stop/uninstall checklist, including exact
-commands, expected output and the current off-Windows validation record, is in
-[`docs/windows-service-smoke.md`](../docs/windows-service-smoke.md). The live
-Windows run is still `[PENDING]`: no Windows host was available for this tree,
-so treat every Windows result as unverified.
+The install/start/stop/uninstall checklist, including exact commands, expected
+output, the live CI validation record and the remaining unverified operator
+paths (custom service account, TLS, non-loopback firewall reachability, an
+occupied startup port and reboot persistence), is in
+[`docs/windows-service-smoke.md`](../docs/windows-service-smoke.md). The default
+LocalSystem loopback service path is live-verified by GitHub Actions run
+52569376538; no Windows release artifact is claimed.
 
 ## 6. First super user
 

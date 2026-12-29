@@ -24,14 +24,16 @@ sudo scripts/install-server-linux.sh \
 servers share a host (for example a container series). `--config-dir` likewise
 defaults to `/etc/forcecraft`.
 
-Windows is not a supported target: the following is unsupported build
-groundwork from a source checkout, run in an elevated PowerShell. No Windows
-release archive is published. The full service checklist, including expected
-results and the current `[PENDING]` live status, is
-[`windows-service-smoke.md`](windows-service-smoke.md).
+On Windows the server (`forcecraft.exe`) and CLI client (`fcc.exe`) release
+build and the native service install/start/stop/protocol/uninstall path are
+CI-verified from a source checkout on `windows-latest`; no Windows release
+archive, packaged installer, signing or GUI is published or supported. Run the
+following in an elevated PowerShell. The full service checklist, including
+expected results, the live CI validation record and remaining unverified
+operator paths, is [`windows-service-smoke.md`](windows-service-smoke.md).
 
 ```powershell
-cargo build --release -p forcecraft
+cargo build --release -p forcecraft -p forcecraft-client
 .\scripts\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
 ```
 
@@ -57,8 +59,9 @@ The default depot named `depot` is created by the server on first use.
 The single `forcecraft-linux-x86_64.tar.gz` release contains the server,
 proxy, broker, fcc and `forcecraft-gui`, plus the installer and installation
 guide. Unpack it on each machine and use the binaries for that host. To build
-the desktop client from source instead (Linux is the supported target; a
-Windows source build is unsupported):
+the desktop client from source instead (the desktop GUI is supported only on
+Linux; a Windows GUI source build is not supported, while the Windows server
+and CLI client build is CI-verified):
 
 ```sh
 cargo build --release -p forcecraft-gui

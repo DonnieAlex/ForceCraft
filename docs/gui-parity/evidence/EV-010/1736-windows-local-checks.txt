@@ -1,0 +1,46 @@
+EV-010 1736 — Windows slice local checks and first CI failure (issue #235, 2026-12-29)
+
+Local environment and commands
+------------------------------
+Host: AlmaLinux 10.3 x86_64, rustc/cargo 1.100.0, PowerShell 7.4.6.
+Commands ran in /home/alessio/OpenCodeProjects/p4d/fc-wt-235 with scratch
+files under /home/alessio/OpenCodeProjects/p4d/win-work, CPU affinity
+taskset -c 0,16,20,23, and CARGO_BUILD_JOBS=4.
+
+Checks
+------
+1. PowerShell parser:
+   ParseFile on scripts/install-server-windows.ps1 -> 0 errors.
+   ParseFile on scripts/tests/test-windows-service-smoke.ps1 -> 0 errors.
+2. Dry run off Windows:
+   scripts/install-server-windows.ps1 -WhatIf with temporary ProgramFiles and
+   ProgramData paths, -Source <temp dummy>, -Bind 127.0.0.1 -Port 1666
+   -SuperUser admin -OpenFirewall, fake Get-NetFirewallRule/New-NetFirewallRule
+   -> printed all 10 planned actions (including Allow TCP port 1666 on target
+   ForceCraft (1666)) and the summary; LEFTOVER_DIRS=0; no service created.
+3. Client host check:
+   CARGO_TARGET_DIR=... cargo check -p forcecraft-client -> Finished dev
+   profile in 4.03s (the cross-device helper compiled).
+4. Workflow YAML parse: .github/workflows/windows.yaml parsed; jobs =
+   ['windows-smoke'].
+5. Original prose: ./scripts/check-original-prose.sh -> original-prose: ok.
+6. Evidence index before this update: ok: 1733 numbered files, contiguous
+   1..1733, all indexed.
+7. git diff --check: clean.
+
+First Windows CI run (failure before checks)
+-------------------------------------------
+Run 52566199416 on commit e8bdf94:
+- Build server and CLI client (release): success (15m 13s; confirmed the
+  release Windows build of forcecraft.exe and fcc.exe).
+- Run Windows service smoke: failure at the pre-existing listener check:
+  `The property 'Count' cannot be found on this object` because
+  `(Get-Listeners -Port $port).Count` was evaluated when the function returned
+  no listeners under StrictMode.
+- Fix commit 60aed71 wrapped all listener checks in `@(...)`, added a short
+  wait for the listener to disappear after stop, and made the finally cleanup
+  wait for service deletion. Run 52569376538 then passed (see record 1735).
+
+Local toolchain note: the x86_64-pc-windows-gnu target is installed but no
+mingw linker is present, so the native Windows build was validated in CI
+rather than cross-compiled locally.

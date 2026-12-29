@@ -25,10 +25,12 @@ unimplemented.
   — canonical SPDX texts under `third-party/licence-texts/` cover declared
   licences with no shipped file; no holder is fabricated and an unmapped
   identifier blocks the notice generator.
-- [0007 — macOS is unsupported](0007-macos-support.md) — Linux x86_64 is the
-  supported platform and Windows is build groundwork only; no macOS artifact or
-  claim, and future support requires a build host, signing and notarization,
-  packaging, service integration, CI and documented GUI backend assumptions.
+- [0007 — macOS is unsupported](0007-macos-support.md) — Linux x86_64 remains
+  the supported platform and only published artifact; the Windows server+CLI
+  build and native service smoke are CI-verified from source with no Windows
+  release archive or GUI support; no macOS artifact or claim, and future
+  support requires a build host, signing and notarization, packaging, service
+  integration, CI and documented GUI backend assumptions.
 - [0008 — DVCS transfer accepted as scope (#675)](0008-dvcs-transfer-boundary.md) —
   repository specs and read-only graph queries are the boundary; init, clone
   and fetch stay refusals, remote/remotes/zip/unzip are non-goals for the

@@ -1,0 +1,44 @@
+EV-010 1738 — Windows slice documentation and evidence checks (issue #235, 2026-12-29)
+
+Checks run in /home/alessio/OpenCodeProjects/p4d/fc-wt-235 with
+PowerShell 7.4.6, Python 3, bash and git; CPU affinity
+taskset -c 0,16,20,23.
+
+== PowerShell parser ==
+  [System.Management.Automation.Language.Parser]::ParseFile on
+  scripts/install-server-windows.ps1
+  -> 0 errors
+  ParseFile on scripts/tests/test-windows-service-smoke.ps1
+  -> 0 errors
+
+== original prose ==
+  ./scripts/check-original-prose.sh
+  original-prose: ok
+
+== evidence index ==
+  ./scripts/check-evidence-index.sh
+  evidence-index: ok: 1738 numbered files, contiguous 1..1738, all indexed
+
+== shell syntax ==
+  bash -n scripts/install-server-linux.sh
+  exit 0
+
+== workflow YAML ==
+  .github/workflows/windows.yaml parsed: jobs = ['windows-smoke']
+  permissions contents: read; no release publish or artifact upload steps.
+
+== diff check ==
+  git diff --check
+  exit 0
+
+== relative links ==
+  Checked changed Markdown files for broken relative links: ok.
+
+Documentation updated: README.md, Server/INSTALLATION_INSTRUCTIONS.md,
+docs/windows-service-smoke.md, docs/os-integration.md,
+docs/CROSS_MACHINE_TEST.md, scripts/README.md, SECURITY.md, Gui/README.md,
+docs/third-party.md, docs/plans/README.md, docs/agent-status.md,
+docs/decisions/0007-macos-support.md, docs/decisions/README.md,
+docs/gui-parity/P2.md, and this EV-010 index. Historical dated acceptance
+records keep their original wording and point to the new records where needed.
+No test was added and no test count changed.
