@@ -6,6 +6,7 @@
 
 use forcecraft_client::charset::Charset;
 use forcecraft_client::config;
+use forcecraft_client::dvcs_client;
 use forcecraft_client::net::{self, ProxyConfig, ServerAddr, TrustStore};
 use forcecraft_client::output::{self, Format, OutputOptions, Record};
 use forcecraft_client::session::{Config, PrintRange, Session};
@@ -271,11 +272,20 @@ fn real_main(
         let topic = cmd_args.first().map(String::as_str);
         if let Some(topic) = topic {
             if command_func(topic).is_none()
-                && unsupported_dvcs_reason(topic).is_none()
                 && !is_help_only_topic(topic)
                 && !matches!(
                     topic,
-                    "help" | "version" | "trust" | "aliases" | "ignores" | "set" | "tickets"
+                    "help"
+                        | "version"
+                        | "trust"
+                        | "aliases"
+                        | "ignores"
+                        | "set"
+                        | "tickets"
+                        | "remote"
+                        | "remotes"
+                        | "zip"
+                        | "unzip"
                 )
             {
                 return Err(format!(
@@ -291,24 +301,7 @@ fn real_main(
         write_line(out, &format!("fcc {VERSION}"));
         return Ok(0);
     }
-    if let Some(command) = command.as_deref() {
-        // `remote -i` carries its record on stdin. Reading it here proves the
-        // shape before the refusal; the text is never stored.
-        let remote_spec = if command == "remote" && cmd_args.iter().any(|arg| arg == "-i") {
-            let mut text = String::new();
-            std::io::stdin()
-                .read_to_string(&mut text)
-                .map_err(|error| format!("read remote specification from stdin: {error}"))?;
-            Some(text)
-        } else {
-            None
-        };
-        if let Some(reason) =
-            unsupported_dvcs_message(command, &cmd_args, remote_spec.as_deref())
-        {
-            return Err(reason);
-        }
-    }
+
     // Precedence: command line, environment, P4CONFIG/P4ENVIRO, defaults.
     // Both FCC* and P4* spellings are accepted; FCC wins when both are set.
     let lookup = |name: &str| config::resolve(name, &settings);
@@ -403,6 +396,13 @@ fn real_main(
         match local {
             "aliases" => return cmd_aliases(&opts, &settings, &cwd, out, err),
             "ignores" => return cmd_ignores(&opts, &settings, &cwd, out, err),
+            "remote" => {
+                let mut stdin = std::io::stdin();
+                return cmd_remote(&opts, &cwd, &cmd_args, &mut stdin, out);
+            }
+            "remotes" => return cmd_remotes(&opts, &cwd, &cmd_args, out),
+            "zip" => return cmd_zip(&opts, &cwd, &cmd_args, out),
+            "unzip" => return cmd_unzip(&opts, &cwd, &user, &client, &cmd_args, out),
             "set" => return cmd_set(&opts, &settings, &cwd, &cmd_args, out, err),
             "tickets" => {
                 return cmd_tickets(
@@ -1251,6 +1251,21 @@ fn run_one(
             return Err(error);
         }
     }
+    if command == "init" {
+        let repo = parse_init_args(&server_args)?;
+        server_args = vec!["init".to_string(), "-n".to_string(), repo];
+    }
+    if command == "clone" {
+        return run_clone(opts, base, &server_args, proxy, out, err);
+    }
+    if command == "fetch" {
+        return run_fetch(opts, base, &server_args, proxy, out, err);
+    }
+    if command == "push"
+        && dvcs_client::find_local_root(Path::new(&base.cwd)).is_some()
+    {
+        return run_push(opts, base, &server_args, proxy, out, err);
+    }
 
     let mut cfg = base.clone();
     cfg.input_spec = input_spec;
@@ -1325,6 +1340,630 @@ fn run_one(
         }
     }
     Ok(exit)
+}
+
+fn parse_init_args(args: &[String]) -> Result<String, String> {
+    let mut repo: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-n" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("init -n needs a repository name".to_string());
+            };
+            if repo.replace(value.clone()).is_some() {
+                return Err("init accepts one repository name".to_string());
+            }
+        } else if arg.starts_with('-') {
+            return Err(format!("init: unsupported option '{arg}'"));
+        } else if repo.replace(arg.clone()).is_some() {
+            return Err("init accepts one repository name".to_string());
+        }
+        index += 1;
+    }
+    let repo = repo.ok_or_else(|| {
+        "init requires a repository name (for example //depot/repo/name)".to_string()
+    })?;
+    validate_repo_name(&repo)?;
+    Ok(repo)
+}
+
+fn parse_clone_args(args: &[String]) -> Result<(String, Option<String>), String> {
+    let mut source: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-n" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("clone -n needs a repository name".to_string());
+            };
+            if source.replace(value.clone()).is_some() {
+                return Err("clone accepts one source".to_string());
+            }
+        } else if arg.starts_with('-') {
+            return Err(format!("clone: unsupported option '{arg}'"));
+        } else if source.is_none() {
+            source = Some(arg.clone());
+        } else if target.replace(arg.clone()).is_some() {
+            return Err("clone accepts at most one target directory".to_string());
+        }
+        index += 1;
+    }
+    let source = source.ok_or_else(|| {
+        "clone requires a repository source (for example //depot/repo/name)".to_string()
+    })?;
+    if source.starts_with("//") {
+        validate_repo_name(&source)?;
+    } else if !valid_remote_name(&source) {
+        return Err(format!(
+            "invalid repository source '{source}'; use a // repository path or remote name"
+        ));
+    }
+    Ok((source, target))
+}
+
+fn config_with_address(base: &Config, address: &str) -> Result<Config, String> {
+    let mut cfg = base.clone();
+    if !address.is_empty() {
+        cfg.addr = ServerAddr::parse(address)?;
+    }
+    Ok(cfg)
+}
+
+fn write_local_remote(root: &Path, record: &RemoteRecord) -> Result<(), String> {
+    let dir = dvcs_client::remotes_dir(root);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("create remote store {}: {error}", dir.display()))?;
+    let path = dir.join(&record.name);
+    std::fs::write(&path, remote_record_text(record))
+        .map_err(|error| format!("write remote '{}': {error}", record.name))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn check_clone_target(target: &Path) -> Result<(), String> {
+    if target.exists() {
+        if !target.is_dir() {
+            return Err(format!("clone target '{}' is not a directory", target.display()));
+        }
+        let mut entries = std::fs::read_dir(target)
+            .map_err(|error| format!("read clone target {}: {error}", target.display()))?;
+        if entries.next().is_some() {
+            return Err(format!("clone target '{}' is not empty", target.display()));
+        }
+    }
+    Ok(())
+}
+
+fn remove_clone_target(target: &Path, existed: bool) {
+    if existed {
+        if let Ok(entries) = std::fs::read_dir(target) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(path);
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(target);
+    }
+}
+
+fn run_clone(
+    opts: &Options,
+    base: &Config,
+    args: &[String],
+    proxy: Option<&ProxyConfig>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
+    let (source_arg, target_arg) = parse_clone_args(args)?;
+    let (source, address, preferred_branch) = if source_arg.starts_with("//") {
+        (source_arg, base.addr.key(), None)
+    } else {
+        let record = lookup_remote(&base.cwd, &source_arg)?
+            .ok_or_else(|| remote_undefined_message(&base.cwd, &source_arg))?;
+        (record.repo, record.address, record.branch)
+    };
+    let target = match target_arg {
+        Some(path) => session_local_path(&base.cwd, &path),
+        None => {
+            let name = source
+                .trim_start_matches("//")
+                .rsplit('/')
+                .next()
+                .unwrap_or("repository");
+            session_local_path(&base.cwd, name)
+        }
+    };
+    check_clone_target(&target)?;
+    let target_existed = target.exists();
+
+    let cfg = config_with_address(base, &address)?;
+    let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
+    let session = Session::open_with_proxy(&cfg, &mut ui, proxy)?;
+    let outcome = session
+        .with_output(opts.output)
+        .run(
+            "user-graph",
+            &[
+                "fetch".to_string(),
+                "-n".to_string(),
+                source.clone(),
+            ],
+        )
+        .map_err(command_timeout_error)?;
+    if outcome.error {
+        return Ok(1);
+    }
+    let Some(package) = outcome.dvcs else {
+        return Err("server returned no repository package".to_string());
+    };
+    let config = match dvcs_client::install_clone(
+        &target,
+        &package,
+        &source,
+        &address,
+        &base.user,
+        &base.client,
+        preferred_branch.as_deref(),
+    ) {
+        Ok(config) => config,
+        Err(error) => return Err(error),
+    };
+    let origin = RemoteRecord {
+        name: "origin".to_string(),
+        address: address.clone(),
+        repo: source.clone(),
+        branch: config.default_branch.clone(),
+    };
+    if let Err(error) = write_local_remote(&target, &origin) {
+        remove_clone_target(&target, target_existed);
+        return Err(error);
+    }
+    let spec = dvcs_client::client_spec_text(&base.client, &base.user, &source, &target);
+    let mut cfg_spec = config_with_address(base, &address)?;
+    cfg_spec.input_spec = Some(spec);
+    let mut ui_spec = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
+    let spec_session = Session::open_with_proxy(&cfg_spec, &mut ui_spec, proxy)?;
+    let spec_outcome = spec_session
+        .with_output(opts.output)
+        .run("user-client", &["-i".to_string()])
+        .map_err(command_timeout_error)?;
+    if spec_outcome.error {
+        remove_clone_target(&target, target_existed);
+        return Ok(1);
+    }
+    let branch = config
+        .default_branch
+        .as_deref()
+        .map(|name| name.trim_start_matches("refs/heads/"))
+        .unwrap_or("empty");
+    write_line(
+        out,
+        &format!(
+            "Cloned {} into {} (branch {}, client {}).",
+            config.repo,
+            target.display(),
+            branch,
+            base.client
+        ),
+    );
+    Ok(0)
+}
+
+fn parse_zip_args(args: &[String]) -> Result<String, String> {
+    let mut archive: Option<String> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!("zip: unsupported option '{arg}'"));
+        }
+        if archive.replace(arg.clone()).is_some() {
+            return Err("zip accepts one archive path".to_string());
+        }
+    }
+    archive.ok_or_else(|| "zip requires an archive path".to_string())
+}
+
+fn parse_unzip_args(args: &[String]) -> Result<(String, Option<String>), String> {
+    let mut archive: Option<String> = None;
+    let mut target: Option<String> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!("unzip: unsupported option '{arg}'"));
+        }
+        if archive.is_none() {
+            archive = Some(arg.clone());
+        } else if target.replace(arg.clone()).is_some() {
+            return Err("unzip accepts an archive and at most one target directory".to_string());
+        }
+    }
+    let archive = archive.ok_or_else(|| "unzip requires an archive path".to_string())?;
+    Ok((archive, target))
+}
+
+fn cmd_zip(
+    opts: &Options,
+    cwd: &str,
+    args: &[String],
+    out: &mut impl Write,
+) -> Result<u8, String> {
+    let archive_arg = parse_zip_args(args)?;
+    let root = dvcs_client::find_local_root(Path::new(cwd)).ok_or_else(|| {
+        "zip must run inside a cloned working copy; run clone first".to_string()
+    })?;
+    let config = dvcs_client::load_local(&root)?;
+    let package = dvcs_client::build_push_package(&root, &config.repo)?;
+    let parsed = forcecraft_client::dvcs::parse_package(&package)?;
+    let archive = session_local_path(cwd, &archive_arg);
+    if archive.exists() {
+        return Err(format!(
+            "archive '{}' already exists; remove it first",
+            archive.display()
+        ));
+    }
+    if let Some(parent) = archive.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&archive)
+        .map_err(|error| format!("create archive '{}': {error}", archive.display()))?;
+    file.write_all(&package)
+        .map_err(|error| format!("write archive '{}': {error}", archive.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600));
+    }
+    write_utility_line(
+        opts,
+        out,
+        &format!(
+            "Wrote repository package {} ({}, {} ref(s), {} object(s), {} bytes).",
+            archive.display(),
+            parsed.manifest.repo,
+            parsed.manifest.refs.len(),
+            parsed.manifest.object_count,
+            parsed.manifest.pack_bytes
+        ),
+    );
+    Ok(0)
+}
+
+fn cmd_unzip(
+    opts: &Options,
+    cwd: &str,
+    user: &str,
+    client: &str,
+    args: &[String],
+    out: &mut impl Write,
+) -> Result<u8, String> {
+    let (archive_arg, target_arg) = parse_unzip_args(args)?;
+    let archive = session_local_path(cwd, &archive_arg);
+    let metadata = std::fs::metadata(&archive)
+        .map_err(|error| format!("read archive '{}': {error}", archive.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("archive '{}' is not a file", archive.display()));
+    }
+    let limit = (forcecraft_client::dvcs::MAX_PACKAGE_BYTES
+        + forcecraft_client::dvcs::MAX_MANIFEST_BYTES) as u64;
+    if metadata.len() > limit {
+        return Err(format!(
+            "archive '{}' is {} bytes; the package limit is {limit} bytes",
+            archive.display(),
+            metadata.len()
+        ));
+    }
+    let bytes = std::fs::read(&archive)
+        .map_err(|error| format!("read archive '{}': {error}", archive.display()))?;
+    let (manifest, _) = dvcs_client::verify_package(&bytes)?;
+    let target = match target_arg {
+        Some(path) => session_local_path(cwd, &path),
+        None => {
+            let name = manifest
+                .repo
+                .trim_start_matches("//")
+                .rsplit('/')
+                .next()
+                .unwrap_or("repository");
+            session_local_path(cwd, name)
+        }
+    };
+    let occupied = target.exists()
+        && target
+            .read_dir()
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(true);
+    if target.exists() && !target.is_dir() {
+        return Err(format!("unzip target '{}' is not a directory", target.display()));
+    }
+    if occupied {
+        if !dvcs_client::config_path(&target).is_file() {
+            return Err(format!(
+                "unzip target '{}' is not empty and is not a cloned working copy; nothing was changed",
+                target.display()
+            ));
+        }
+        let summary = dvcs_client::import_into_existing(&target, &bytes)?;
+        for change in &summary.remote_updated {
+            let old = change.old.as_deref().unwrap_or("(new)");
+            write_utility_line(
+                opts,
+                out,
+                &format!("Updated {} {} -> {}.", change.name, old, change.new),
+            );
+        }
+        for change in &summary.local_updated {
+            let old = change.old.as_deref().unwrap_or("(new)");
+            write_utility_line(
+                opts,
+                out,
+                &format!("Fast-forwarded {} {} -> {}.", change.name, old, change.new),
+            );
+        }
+        for change in &summary.tags_created {
+            write_utility_line(opts, out, &format!("Created {} at {}.", change.name, change.new));
+        }
+        write_utility_line(
+            opts,
+            out,
+            &format!(
+                "Imported {} into {}: {} updated, {} unchanged.",
+                manifest.repo,
+                target.display(),
+                summary.remote_updated.len() + summary.tags_created.len(),
+                summary.unchanged
+            ),
+        );
+        return Ok(0);
+    }
+    let config = dvcs_client::install_clone(
+        &target,
+        &bytes,
+        &manifest.repo,
+        "",
+        user,
+        client,
+        None,
+    )?;
+    let branch = config
+        .default_branch
+        .as_deref()
+        .map(|name| name.trim_start_matches("refs/heads/"))
+        .unwrap_or("empty");
+    write_utility_line(
+        opts,
+        out,
+        &format!(
+            "Imported {} into {} (branch {}, client {}).",
+            config.repo,
+            target.display(),
+            branch,
+            client
+        ),
+    );
+    Ok(0)
+}
+
+fn parse_fetch_args(args: &[String]) -> Result<Option<String>, String> {
+    let mut source: Option<String> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!("fetch: unsupported option '{arg}'"));
+        }
+        if source.replace(arg.clone()).is_some() {
+            return Err("fetch accepts at most one repository or remote".to_string());
+        }
+    }
+    if let Some(name) = &source {
+        if name.starts_with("//") {
+            validate_repo_name(name)?;
+        } else if !valid_remote_name(name) {
+            return Err(format!(
+                "invalid fetch source '{name}'; use a // repository path or remote name"
+            ));
+        }
+    }
+    Ok(source)
+}
+
+fn parse_push_args(args: &[String]) -> Result<Option<String>, String> {
+    let mut target: Option<String> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!(
+                "push: unsupported option '{arg}'; forced updates and deletes are not supported"
+            ));
+        }
+        if target.replace(arg.clone()).is_some() {
+            return Err("push accepts at most one target repository or remote".to_string());
+        }
+    }
+    if let Some(name) = &target {
+        if name.starts_with("//") {
+            validate_repo_name(name)?;
+        } else if !valid_remote_name(name) {
+            return Err(format!(
+                "invalid push target '{name}'; use a // repository path or remote name"
+            ));
+        }
+    }
+    Ok(target)
+}
+
+fn run_fetch(
+    opts: &Options,
+    base: &Config,
+    args: &[String],
+    proxy: Option<&ProxyConfig>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
+    let requested = parse_fetch_args(args)?;
+    let root = dvcs_client::find_local_root(Path::new(&base.cwd)).ok_or_else(|| {
+        "fetch must run inside a cloned working copy; run clone first".to_string()
+    })?;
+    let config = dvcs_client::load_local(&root)?;
+    let (source, address) = match requested {
+        Some(name) if name.starts_with("//") => (name, base.addr.key()),
+        Some(name) => {
+            let record = lookup_remote(&base.cwd, &name)?
+                .ok_or_else(|| remote_undefined_message(&base.cwd, &name))?;
+            (record.repo, record.address)
+        }
+        None => {
+            if opts.port_cli {
+                (config.repo.clone(), base.addr.key())
+            } else if let Some(record) = lookup_remote(&base.cwd, "origin")? {
+                (record.repo, record.address)
+            } else {
+                (
+                    config.repo.clone(),
+                    if config.address.is_empty() {
+                        base.addr.key()
+                    } else {
+                        config.address.clone()
+                    },
+                )
+            }
+        }
+    };
+    validate_repo_name(&source)?;
+    let cfg = config_with_address(base, &address)?;
+    let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
+    let session = Session::open_with_proxy(&cfg, &mut ui, proxy)?;
+    let outcome = session
+        .with_output(opts.output)
+        .run(
+            "user-graph",
+            &[
+                "fetch".to_string(),
+                "-n".to_string(),
+                source.clone(),
+            ],
+        )
+        .map_err(command_timeout_error)?;
+    if outcome.error {
+        return Ok(1);
+    }
+    let Some(package) = outcome.dvcs else {
+        return Err("server returned no repository package".to_string());
+    };
+    let summary = dvcs_client::update_fetch(&root, &package, &source)?;
+    for change in &summary.remote_updated {
+        let old = change.old.as_deref().unwrap_or("(new)");
+        write_line(
+            out,
+            &format!("Updated {} {} -> {}.", change.name, old, change.new),
+        );
+    }
+    for change in &summary.local_updated {
+        let old = change.old.as_deref().unwrap_or("(new)");
+        write_line(
+            out,
+            &format!("Fast-forwarded {} {} -> {}.", change.name, old, change.new),
+        );
+    }
+    for change in &summary.tags_created {
+        write_line(out, &format!("Created {} at {}.", change.name, change.new));
+    }
+    for note in &summary.local_kept {
+        report_warning(
+            opts.output,
+            err,
+            &format!("local branch {note} was left unchanged"),
+        );
+    }
+    for note in &summary.divergent {
+        report_warning(
+            opts.output,
+            err,
+            &format!("divergent ref {note} was left unchanged; merge explicitly"),
+        );
+    }
+    write_line(
+        out,
+        &format!(
+            "Fetched {} into {}: {} updated, {} unchanged.",
+            source,
+            root.display(),
+            summary.remote_updated.len() + summary.tags_created.len(),
+            summary.unchanged
+        ),
+    );
+    Ok(if summary.divergent.is_empty() { 0 } else { 1 })
+}
+
+fn run_push(
+    opts: &Options,
+    base: &Config,
+    args: &[String],
+    proxy: Option<&ProxyConfig>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
+    let requested = parse_push_args(args)?;
+    let root = dvcs_client::find_local_root(Path::new(&base.cwd)).ok_or_else(|| {
+        "push must run inside a cloned working copy to push repository refs".to_string()
+    })?;
+    let config = dvcs_client::load_local(&root)?;
+    let (target, address) = match requested {
+        Some(name) if name.starts_with("//") => (name, base.addr.key()),
+        Some(name) => {
+            let record = lookup_remote(&base.cwd, &name)?
+                .ok_or_else(|| remote_undefined_message(&base.cwd, &name))?;
+            (record.repo, record.address)
+        }
+        None => {
+            if opts.port_cli {
+                (config.repo.clone(), base.addr.key())
+            } else if let Some(record) = lookup_remote(&base.cwd, "origin")? {
+                (record.repo, record.address)
+            } else {
+                (
+                    config.repo.clone(),
+                    if config.address.is_empty() {
+                        base.addr.key()
+                    } else {
+                        config.address.clone()
+                    },
+                )
+            }
+        }
+    };
+    validate_repo_name(&target)?;
+    let package = dvcs_client::build_push_package(&root, &target)?;
+    let cfg = config_with_address(base, &address)?;
+    let mut ui = CliUi::new(&mut *out, &mut *err, opts.output.message_tags);
+    let session = Session::open_with_proxy(&cfg, &mut ui, proxy)?;
+    let outcome = session
+        .with_output(opts.output)
+        .with_dvcs_upload(package)
+        .run(
+            "user-graph",
+            &[
+                "push".to_string(),
+                "-n".to_string(),
+                target.clone(),
+            ],
+        )
+        .map_err(command_timeout_error)?;
+    Ok(if outcome.error { 1 } else { 0 })
 }
 
 #[derive(Debug, Default)]
@@ -2092,7 +2731,7 @@ fn write_output(out: &mut impl Write, func: &str, data: &str) {
 fn alias_may_change_local_state(command: &str) -> bool {
     matches!(
         command,
-        "set" | "tickets" | "trust" | "aliases" | "ignores"
+        "set" | "tickets" | "trust" | "aliases" | "ignores" | "remote" | "zip" | "unzip"
     )
 }
 
@@ -2101,7 +2740,17 @@ fn alias_may_change_local_state(command: &str) -> bool {
 fn is_local_utility(command: &str) -> bool {
     matches!(
         command,
-        "help" | "version" | "trust" | "aliases" | "ignores" | "set" | "tickets"
+        "help"
+            | "version"
+            | "trust"
+            | "aliases"
+            | "ignores"
+            | "set"
+            | "tickets"
+            | "remote"
+            | "remotes"
+            | "zip"
+            | "unzip"
     )
 }
 
@@ -2579,51 +3228,9 @@ fn is_spec_command(cmd: &str) -> bool {
     )
 }
 
-/// Repository commands the server cannot serve. They are rejected before a
-/// connection so the reason is about the product, not a misleading network or
-/// configuration failure. There is deliberately no local fallback: a faked
-/// clone or fetch would leave a workspace that only looks synchronized.
-fn unsupported_dvcs_reason(command: &str) -> Option<&'static str> {
-    match command {
-        "init" => Some(
-            "init is not supported: the server can create a bare repository with \
-             `fcc repo -i`, but it has no command that builds a local worktree and \
-             workspace for it",
-        ),
-        "clone" => Some(
-            "clone is not supported: the server exposes repository administration and \
-             read-only graph queries, and no command copies a repository and its \
-             history into a workspace",
-        ),
-        "fetch" => Some(
-            "fetch is not supported: the server has no Git fetch service, so there is no \
-             remote connection, ref negotiation or object transfer to run",
-        ),
-        "remote" => Some(
-            "remote is not supported: the client has no remote store, endpoint resolver or \
-             transport, so a named record would describe a destination that cannot be \
-             contacted",
-        ),
-        "remotes" => Some(
-            "remotes is not supported: the client has no remote store, so there are no \
-             remote records to list",
-        ),
-        "zip" => Some(
-            "zip is not supported: no repository package format or offline transport exists, \
-             so no archive can be produced",
-        ),
-        "unzip" => Some(
-            "unzip is not supported: no repository package format, manifest reader or offline \
-             transport exists, so an archive cannot be verified or installed",
-        ),
-        _ => None,
-    }
-}
-
 /// A remote record is client-side configuration: a name, an address, a
-/// repository path and an optional branch. No store exists yet, so this parser
-/// only proves whether a supplied form could be stored safely. It never writes
-/// or returns a value to persist.
+/// repository path and an optional branch. This parser validates the form
+/// before it is stored locally.
 #[derive(Debug)]
 struct RemoteRecord {
     name: String,
@@ -2733,98 +3340,246 @@ fn parse_remote_record(spec: &str) -> Result<RemoteRecord, String> {
     })
 }
 
-fn remote_detail(args: &[String], spec: Option<&str>) -> String {
-    if let Some(spec) = spec {
-        return match parse_remote_record(spec) {
-            Ok(record) => {
-                let branch = record
-                    .branch
-                    .as_deref()
-                    .map(|branch| format!(" with default branch '{branch}'"))
-                    .unwrap_or_default();
-                format!(
-                    "the supplied record is well formed for remote '{}' at '{}' and repository \
-                     '{}'{} but nothing was stored",
-                    record.name, record.address, record.repo, branch
-                )
-            }
-            Err(error) => {
-                format!("the supplied record is invalid: {error}; nothing was stored")
-            }
-        };
+fn remote_record_text(record: &RemoteRecord) -> String {
+    let mut text = format!(
+        "Remote:\t{}\nAddress:\t{}\nRepo:\t{}\n",
+        record.name, record.address, record.repo
+    );
+    if let Some(branch) = &record.branch {
+        text.push_str(&format!("Branch:\t{branch}\n"));
     }
-    let Some(name) = repo_positional_arg(args) else {
-        return "no remote name or specification was supplied and no record was read or \
-                written"
-            .to_string();
-    };
-    if valid_remote_name(name) {
-        format!("remote '{name}' was not read or written and no record was changed")
-    } else {
-        format!(
-            "remote name '{name}' is invalid: use letters, digits, dot, underscore or hyphen, \
-             starting with a letter or digit; no record was read or written"
-        )
-    }
+    text
 }
 
-fn package_requirements() -> &'static str {
-    "a future implementation needs a versioned manifest (format version, repository name, \
-     refs with object ids, default branch, object count, byte count and a SHA-256 digest over \
-     a pack), a pack writer and reader, object-closure verification, conflict rules that \
-     accept only an empty target or a fast-forward, an archive layout confirmed by a \
-     round-trip compatibility test, and a contract that excludes credentials, absolute \
-     server paths, configuration and hooks"
-}
-
-fn zip_detail(args: &[String]) -> String {
-    let requirements = package_requirements();
-    match repo_positional_arg(args) {
-        Some(path) => format!("{requirements}; no package was written to '{path}'"),
-        None => format!("{requirements}; no package file was created"),
+fn remote_store_dirs(cwd: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(root) = dvcs_client::find_local_root(Path::new(cwd)) {
+        dirs.push(dvcs_client::remotes_dir(&root));
     }
-}
-
-fn unzip_detail(args: &[String]) -> String {
-    let requirements = package_requirements();
-    match repo_positional_arg(args) {
-        Some(path) => {
-            format!("{requirements}; no local target was created or changed at '{path}'")
+    if let Some(user) = dvcs_client::user_remotes_dir() {
+        if !dirs.contains(&user) {
+            dirs.push(user);
         }
-        None => format!("{requirements}; no local target was created or changed"),
+    }
+    dirs
+}
+
+fn remote_write_dir(cwd: &str) -> Result<PathBuf, String> {
+    if let Some(root) = dvcs_client::find_local_root(Path::new(cwd)) {
+        return Ok(dvcs_client::remotes_dir(&root));
+    }
+    dvcs_client::user_remotes_dir().ok_or_else(|| {
+        "no client remote store is available; set HOME or FORCECRAFT_REMOTES".to_string()
+    })
+}
+
+fn read_remote_file(path: &Path, expected_name: &str) -> Result<RemoteRecord, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("read remote '{}': {error}", path.display()))?;
+    let record = parse_remote_record(&text)
+        .map_err(|error| format!("remote '{expected_name}': {error}"))?;
+    if record.name != expected_name {
+        return Err(format!(
+            "remote file '{}' names remote '{}' instead of '{expected_name}'",
+            path.display(),
+            record.name
+        ));
+    }
+    Ok(record)
+}
+
+fn lookup_remote(cwd: &str, name: &str) -> Result<Option<RemoteRecord>, String> {
+    for dir in remote_store_dirs(cwd) {
+        let path = dir.join(name);
+        if path.is_file() {
+            return Ok(Some(read_remote_file(&path, name)?));
+        }
+    }
+    Ok(None)
+}
+
+fn all_remotes(cwd: &str) -> Result<Vec<RemoteRecord>, String> {
+    let mut seen = std::collections::BTreeMap::new();
+    for dir in remote_store_dirs(cwd) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.path().is_file())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| valid_remote_name(name))
+            .collect();
+        names.sort();
+        for name in names {
+            if seen.contains_key(&name) {
+                continue;
+            }
+            let record = read_remote_file(&dir.join(&name), &name)?;
+            seen.insert(name, record);
+        }
+    }
+    Ok(seen.into_values().collect())
+}
+
+fn remote_undefined_message(cwd: &str, name: &str) -> String {
+    let names: Vec<String> = all_remotes(cwd)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|record| record.name)
+        .collect();
+    let available = if names.is_empty() {
+        "(none)".to_string()
+    } else {
+        names.join(", ")
+    };
+    format!("remote '{name}' is not defined; available remotes: {available}")
+}
+
+fn remote_name_error(name: &str) -> String {
+    format!(
+        "remote name '{name}' is invalid: use letters, digits, dot, underscore or hyphen, \
+         starting with a letter or digit"
+    )
+}
+
+fn cmd_remote(
+    opts: &Options,
+    cwd: &str,
+    args: &[String],
+    input: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<u8, String> {
+    let mut mode: Option<&str> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-o" | "-i" | "-d" => {
+                if mode.is_some() {
+                    return Err("remote accepts one of -o, -i or -d".to_string());
+                }
+                mode = Some(arg.as_str());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("remote: unsupported option '{other}'"));
+            }
+            _ => positional.push(arg.as_str()),
+        }
+    }
+    match mode {
+        Some("-i") => {
+            if !positional.is_empty() {
+                return Err("remote -i reads the record from standard input and takes no operand"
+                    .to_string());
+            }
+            let mut text = String::new();
+            input
+                .read_to_string(&mut text)
+                .map_err(|error| format!("read remote specification from stdin: {error}"))?;
+            let record = parse_remote_record(&text)?;
+            let dir = remote_write_dir(cwd)?;
+            std::fs::create_dir_all(&dir)
+                .map_err(|error| format!("create remote store {}: {error}", dir.display()))?;
+            let path = dir.join(&record.name);
+            std::fs::write(&path, remote_record_text(&record))
+                .map_err(|error| format!("write remote '{}': {error}", record.name))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+            write_utility_line(opts, out, &format!("Remote {} saved.", record.name));
+            Ok(0)
+        }
+        Some("-d") => {
+            let name = match positional.as_slice() {
+                [name] => *name,
+                _ => return Err("remote -d needs one remote name".to_string()),
+            };
+            if !valid_remote_name(name) {
+                return Err(remote_name_error(name));
+            }
+            let mut removed = false;
+            for dir in remote_store_dirs(cwd) {
+                let path = dir.join(name);
+                if path.is_file() {
+                    std::fs::remove_file(&path)
+                        .map_err(|error| format!("delete remote '{name}': {error}"))?;
+                    removed = true;
+                    break;
+                }
+            }
+            if removed {
+                write_utility_line(opts, out, &format!("Remote {name} deleted."));
+                Ok(0)
+            } else {
+                Err(remote_undefined_message(cwd, name))
+            }
+        }
+        _ => {
+            let name = match positional.as_slice() {
+                [name] => *name,
+                [] => {
+                    return Err(
+                        "remote requires -o NAME, -i or -d NAME (use `remotes` to list)"
+                            .to_string(),
+                    )
+                }
+                _ => return Err("remote takes one remote name".to_string()),
+            };
+            if !valid_remote_name(name) {
+                return Err(remote_name_error(name));
+            }
+            let Some(record) = lookup_remote(cwd, name)? else {
+                return Err(remote_undefined_message(cwd, name));
+            };
+            write_utility_line(opts, out, &format!("Remote:\t{}", record.name));
+            write_utility_line(opts, out, "");
+            write_utility_line(opts, out, &format!("Address:\t{}", record.address));
+            write_utility_line(opts, out, "");
+            write_utility_line(opts, out, &format!("Repo:\t{}", record.repo));
+            if let Some(branch) = &record.branch {
+                write_utility_line(opts, out, "");
+                write_utility_line(opts, out, &format!("Branch:\t{branch}"));
+            }
+            Ok(0)
+        }
     }
 }
 
-/// Add the caller's arguments to the fixed reason so a missing or supplied
-/// remote is named accurately instead of producing a generic refusal.
-fn unsupported_dvcs_message(
-    command: &str,
+fn cmd_remotes(
+    opts: &Options,
+    cwd: &str,
     args: &[String],
-    remote_spec: Option<&str>,
-) -> Option<String> {
-    let reason = unsupported_dvcs_reason(command)?;
-    let target = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
-    let detail = match command {
-        "clone" => match target {
-            Some(source) => format!("cannot copy '{source}'"),
-            None => "no source was supplied because the operation is unavailable".to_string(),
-        },
-        "fetch" => match target {
-            Some(remote) => format!("remote '{remote}' was not contacted"),
-            None => "no remote was supplied and no default remote exists".to_string(),
-        },
-        "remote" => remote_detail(args, remote_spec),
-        "remotes" => "no records were read, written or created".to_string(),
-        "zip" => zip_detail(args),
-        "unzip" => unzip_detail(args),
-        _ => "no local workspace was created or changed".to_string(),
-    };
-    Some(format!(
-        "{reason}; {detail}; supported commands: repo, repos, graph"
-    ))
+    out: &mut impl Write,
+) -> Result<u8, String> {
+    if let Some(bad) = args.iter().find(|arg| arg.starts_with('-')) {
+        return Err(format!("remotes: unsupported option '{bad}'"));
+    }
+    if !args.is_empty() {
+        return Err("remotes takes no arguments".to_string());
+    }
+    let records = all_remotes(cwd)?;
+    if records.is_empty() {
+        write_utility_line(opts, out, "No remotes configured.");
+    } else {
+        for record in records {
+            let branch = record
+                .branch
+                .as_deref()
+                .map(|branch| format!(" {branch}"))
+                .unwrap_or_default();
+            write_utility_line(
+                opts,
+                out,
+                &format!("{} {} {}{}", record.name, record.address, record.repo, branch),
+            );
+        }
+    }
+    Ok(0)
 }
 
 /// Repository names use the server's rule: a `//` depot path with at least two
@@ -3036,6 +3791,9 @@ const COMMAND_FUNCS: &[(&str, &str)] = &[
     ("integrated", "user-integrated"),
     ("list", "user-list"),
     ("graph", "user-graph"),
+    ("init", "user-graph"),
+    ("clone", "user-graph"),
+    ("fetch", "user-graph"),
     ("login", "user-login"),
     ("login2", "user-login2"),
     ("logout", "user-logout"),
@@ -4030,9 +4788,9 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     },
     CommandDoc {
         topic: "push",
-        summary: "replicate server state to an edge",
-        usage: "push",
-        detail: "Pushes ForceCraft server state to the edge configured with `FORCECRAFT_EDGE`. This is not a Git repository push, and it transfers no graph commits. It needs a super user and an edge configuration.",
+        summary: "replicate server state or push repository refs from a clone",
+        usage: "push [REPO]",
+        detail: "Outside a cloned working copy this is server state replication to the edge configured with `FORCECRAFT_EDGE`; it is not a Git repository push. Inside a cloned working copy, `push [REPO]` sends the local branches and tags to the named repository, or to the clone origin when omitted, with fast-forward-only atomic ref updates.",
     },
     CommandDoc {
         topic: "repo",
@@ -4051,6 +4809,24 @@ const COMMAND_DOCS: &[CommandDoc] = &[
         summary: "read graph history or objects",
         usage: "graph {log|rev-list|cat-file} -n REPO ...",
         detail: "`log` prints a bounded commit log, `rev-list` prints commit ids, and `cat-file` prints an object or, with `-t`, its type. `-n` names the repository. Log and rev-list accept `-m`, date and path filters; cat-file accepts `-o FILE` for blob output.",
+    },
+    CommandDoc {
+        topic: "init",
+        summary: "create or open a repository on the server",
+        usage: "init [-n] REPO",
+        detail: "Creates the repository record and bare repository when they are absent, or opens an existing repository. A new repository needs repository write access; an existing one needs read access. The repository can then be listed by `repo` and `repos` and cloned by `clone`.",
+    },
+    CommandDoc {
+        topic: "clone",
+        summary: "clone a repository into a working copy",
+        usage: "clone REPO [TARGET]",
+        detail: "Transfers the repository package over the current session, verifies its manifest and pack, installs a local repository under `.fcc/repo.git`, checks out the default branch into TARGET, and saves a matching client specification. Without TARGET the last repository component is used under the current directory. The target must be absent or empty.",
+    },
+    CommandDoc {
+        topic: "fetch",
+        summary: "fetch new history into a cloned working copy",
+        usage: "fetch [REPO]",
+        detail: "Fetches a verified repository package from the named repository, or the clone origin when omitted, into the local repository. Objects are installed, remote-tracking refs advance only on a fast-forward, a clean local branch advances with the working copy, and divergent refs or local commits are reported and left unchanged.",
     },
     CommandDoc {
         topic: "mfa",
@@ -4165,7 +4941,7 @@ const ADMIN_TOPICS: &[&str] = &[
     "failback", "broker",
 ];
 
-const DVCS_TOPICS: &[&str] = &["repo", "repos", "graph"];
+const DVCS_TOPICS: &[&str] = &["repo", "repos", "graph", "init", "clone", "fetch"];
 
 /// Topics that are meaningful only as help, not as commands.
 const HELP_ONLY_TOPICS: &[&str] = &["commands", "administration", "filetypes", "dvcs"];
@@ -4204,14 +4980,10 @@ fn commands_help() -> String {
     render_command_group(&mut text, "Administration commands", ADMIN_TOPICS);
     let _ = writeln!(text);
     render_command_group(&mut text, "Repository (DVCS) commands", DVCS_TOPICS);
-    let _ = writeln!(text);
-    let _ = writeln!(
-        text,
-        "Unavailable DVCS names (help explains each refusal; no command runs):"
-    );
-    let _ = writeln!(text, "  init, clone, fetch        no local checkout or fetch service");
-    let _ = writeln!(text, "  remote, remotes           no remote record store");
-    let _ = writeln!(text, "  zip, unzip                no repository package format");
+    let _ = writeln!(text, "  remote [-o|-i|-d]     manage client-side remote records");
+    let _ = writeln!(text, "  remotes               list client-side remote records");
+    let _ = writeln!(text, "  zip ARCHIVE           write an internal repository package");
+    let _ = writeln!(text, "  unzip ARCHIVE [TARGET] import an internal repository package");
     let _ = writeln!(text);
     let _ = writeln!(
         text,
@@ -4427,18 +5199,18 @@ fn dvcs_help() -> String {
     let _ = writeln!(text);
     let _ = writeln!(
         text,
-        "The supported repository surface is limited to specifications and read-only graph queries."
+        "Repository specifications, read-only graph queries, init, clone and fetch are available; inside a clone, push moves repository refs."
     );
     let _ = writeln!(text);
     render_command_group(&mut text, "Supported repository commands", DVCS_TOPICS);
     let _ = writeln!(text);
     let _ = writeln!(
         text,
-        "`push` and `pull` are server replica operations listed under administration; they do not move graph commits."
+        "`pull` and `push` outside a clone are server replica operations listed under administration."
     );
     let _ = writeln!(
         text,
-        "`init`, `clone`, `fetch`, `remote`, `remotes`, `zip` and `unzip` are refused before connecting so a workspace is never left looking synchronized. Each has its own help topic with the precise reason."
+        "`remote` and `remotes` manage client-side remote records without contacting a server. `zip` and `unzip` use the internal `forcecraft-repo-package 1` format locally and refuse unknown markers."
     );
     text
 }
@@ -4619,6 +5391,44 @@ fn help_text(topic: Option<&str>) -> String {
                         "  -a, --all      include tickets belonging to other users"
                     );
                 }
+                "remote" => {
+                    let _ = writeln!(
+                        text,
+                        "usage: fcc [global options] remote [-o|-i|-d] [NAME]"
+                    );
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "Manages client-side remote records. `-i` reads a record with Remote, Address, Repo and optional Branch fields from standard input; `-o NAME` prints one; `-d NAME` deletes one. Credentials and address user information are refused. Inside a cloned working copy records live in `.fcc/remotes`; outside, in `~/.fcc/remotes` or `FORCECRAFT_REMOTES`. No command contacts a server."
+                    );
+                }
+                "remotes" => {
+                    let _ = writeln!(text, "usage: fcc [global options] remotes");
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "Lists client-side remote records with their address, repository and optional branch. No connection is opened and no local state is changed."
+                    );
+                }
+                "zip" => {
+                    let _ = writeln!(text, "usage: fcc [global options] zip ARCHIVE");
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "Writes a ForceCraft repository package from the current clone to ARCHIVE. The internal format is marked `forcecraft-repo-package 1` and carries a manifest and Git pack with a SHA-256 digest. It is not a general ZIP archive, is not encrypted, and carries no credentials, server paths, configuration or hooks. The archive path must not already exist. No connection is opened."
+                    );
+                }
+                "unzip" => {
+                    let _ = writeln!(
+                        text,
+                        "usage: fcc [global options] unzip ARCHIVE [TARGET]"
+                    );
+                    let _ = writeln!(text);
+                    let _ = writeln!(
+                        text,
+                        "Verifies a `forcecraft-repo-package 1` package and imports it. An absent or empty TARGET becomes a cloned working copy with real files and a local client specification. An existing clone accepts only fast-forward ref updates; conflicting refs are listed and nothing changes. Unknown markers, bad digests, bad sizes and unsafe paths refuse before any write. No connection is opened."
+                    );
+                }
                 _ => {}
             }
             return text;
@@ -4653,29 +5463,6 @@ fn help_text(topic: Option<&str>) -> String {
             let _ = writeln!(
                 text,
                 "Run `fcc help` for global options, `fcc help commands` for the full list, or `fcc help filetypes` for the type grammar."
-            );
-            return text;
-        }
-        if let Some(reason) = unsupported_dvcs_reason(topic) {
-            let usage = match topic {
-                "remote" => "fcc [global options] remote [-o|-i|-d] [NAME]".to_string(),
-                "remotes" => "fcc [global options] remotes".to_string(),
-                "zip" => "fcc [global options] zip [ARCHIVE]".to_string(),
-                "unzip" => "fcc [global options] unzip [ARCHIVE] [TARGET]".to_string(),
-                _ => format!("fcc [global options] {topic} [arguments]"),
-            };
-            let _ = writeln!(text, "usage: {usage}");
-            let _ = writeln!(text);
-            let _ = writeln!(text, "{reason}.");
-            let _ = writeln!(text);
-            let _ = writeln!(
-                text,
-                "Supported repository commands: repo, repos, graph."
-            );
-            let _ = writeln!(text);
-            let _ = writeln!(
-                text,
-                "No connection is opened and no local state is written."
             );
             return text;
         }
@@ -4925,19 +5712,23 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "  init, clone, fetch    unavailable here; each command states why"
+        "  init, clone           create a repository or clone it into a working copy"
     );
     let _ = writeln!(
         text,
-        "  remote, remotes       no remote store; each command states why"
+        "  fetch                 fetch new history into a cloned working copy"
     );
     let _ = writeln!(
         text,
-        "  zip, unzip            no verified package or transport; each states why"
+        "  remote, remotes       manage or list client-side remote records"
     );
     let _ = writeln!(
         text,
-        "  push, pull            replica replication, not Git push/pull"
+        "  zip, unzip            write or import an internal repository package"
+    );
+    let _ = writeln!(
+        text,
+        "  push, pull            clone push; outside a clone replica replication, not Git push/pull"
     );
     let _ = writeln!(text);
     let _ = writeln!(text, "administration:");
@@ -5451,7 +6242,6 @@ mod tests {
             "Client commands:",
             "Administration commands:",
             "Repository (DVCS) commands:",
-            "Unavailable DVCS names",
         ] {
             assert!(text.contains(heading), "missing {heading}: {text}");
         }
@@ -5470,20 +6260,13 @@ mod tests {
                 "grouped topic {topic} has no documentation record"
             );
         }
-        for unavailable in ["init, clone, fetch", "remote, remotes", "zip, unzip"] {
-            assert!(
-                text.contains(unavailable),
-                "unavailable group missing {unavailable}: {text}"
-            );
-        }
-        // An unavailable name must not be presented as a running client command.
-        for unavailable in ["init", "clone", "fetch", "remote", "remotes", "zip", "unzip"] {
-            assert!(
-                !text
-                    .lines()
-                    .any(|line| line.trim_start().starts_with(&format!("{unavailable} "))),
-                "{unavailable} is listed as an available command: {text}"
-            );
+        for listed in [
+            "remote [-o|-i|-d]",
+            "remotes",
+            "zip ARCHIVE",
+            "unzip ARCHIVE [TARGET]",
+        ] {
+            assert!(text.contains(listed), "commands list omits {listed}: {text}");
         }
     }
 
@@ -6235,106 +7018,123 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_dvcs_commands_explain_the_missing_service() {
-        for (args, expected) in [
-            (&["init", "/tmp/repo"][..], "init is not supported"),
-            (&["clone"][..], "clone is not supported"),
-            (
-                &["clone", "git://example.invalid/repo"][..],
-                "cannot copy 'git://example.invalid/repo'",
-            ),
-            (&["fetch"][..], "no remote was supplied"),
-            (
-                &["fetch", "git://example.invalid/repo"][..],
-                "remote 'git://example.invalid/repo' was not contacted",
-            ),
-        ] {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = run_and_report(&strings(args), &mut out, &mut err);
-            assert_eq!(code, 1, "{args:?}");
-            assert!(out.is_empty(), "{args:?} wrote to stdout");
-            let text = String::from_utf8_lossy(&err);
-            assert!(text.contains(expected), "{args:?}: {text}");
-            assert!(
-                text.contains("supported commands: repo, repos, graph"),
-                "{args:?}: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn remote_and_package_commands_refuse_precisely() {
-        for (args, expected) in [
-            (&["remote"][..], "no remote name or specification was supplied"),
-            (
-                &["remote", "-o", "origin"][..],
-                "remote 'origin' was not read or written",
-            ),
-            (
-                &["remote", "-d", "bad name"][..],
-                "remote name 'bad name' is invalid",
-            ),
-            (
-                &["remotes"][..],
-                "no records were read, written or created",
-            ),
-            (
-                &["zip", "/tmp/example-package.zip"][..],
-                "no repository package format or offline transport",
-            ),
-            (
-                &["unzip", "/tmp/example-package.zip"][..],
-                "no repository package format, manifest reader or offline transport",
-            ),
-        ] {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = run_and_report(&strings(args), &mut out, &mut err);
-            assert_eq!(code, 1, "{args:?}");
-            assert!(out.is_empty(), "{args:?} wrote to stdout");
-            let text = String::from_utf8_lossy(&err);
-            assert!(text.contains(expected), "{args:?}: {text}");
-            assert!(
-                text.contains("supported commands: repo, repos, graph"),
-                "{args:?}: {text}"
-            );
-        }
-
+    fn fetch_outside_a_clone_refuses_before_connecting() {
+        let dir = unique_dir("fetch-outside");
+        std::fs::create_dir_all(&dir).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_and_report(
-            &strings(&["zip", "/tmp/example-package.zip"]),
+            &strings(&[
+                "-d",
+                dir.to_str().unwrap(),
+                "-p",
+                "127.0.0.1:1",
+                "fetch",
+            ]),
             &mut out,
             &mut err,
         );
         assert_eq!(code, 1);
+        assert!(out.is_empty());
         let text = String::from_utf8_lossy(&err);
-        assert!(text.contains("versioned manifest"), "{text}");
-        assert!(text.contains("SHA-256 digest"), "{text}");
-        assert!(
-            text.contains("no package was written to '/tmp/example-package.zip'"),
-            "{text}"
-        );
+        assert!(text.contains("must run inside a cloned working copy"), "{text}");
+        assert!(!text.contains("Connection refused"), "{text}");
 
         out.clear();
         err.clear();
         let code = run_and_report(
-            &strings(&["unzip", "/tmp/example-package.zip", "/tmp/checkout"]),
+            &strings(&[
+                "-d",
+                dir.to_str().unwrap(),
+                "-p",
+                "127.0.0.1:1",
+                "fetch",
+                "origin",
+            ]),
             &mut out,
             &mut err,
         );
         assert_eq!(code, 1);
         let text = String::from_utf8_lossy(&err);
-        assert!(text.contains("fast-forward"), "{text}");
-        assert!(
-            text.contains("no local target was created or changed at '/tmp/checkout'"),
-            "{text}"
+        assert!(text.contains("must run inside a cloned working copy"), "{text}");
+        assert!(!text.contains("Connection refused"), "{text}");
+
+        out.clear();
+        err.clear();
+        let code = run_and_report(
+            &strings(&[
+                "-d",
+                dir.to_str().unwrap(),
+                "-p",
+                "127.0.0.1:1",
+                "fetch",
+                "bad name",
+            ]),
+            &mut out,
+            &mut err,
         );
+        assert_eq!(code, 1);
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("invalid fetch source 'bad name'"), "{text}");
+        assert!(!text.contains("Connection refused"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn remote_record_shape_is_validated_without_storage() {
+    fn package_commands_validate_local_boundary() {
+        let dir = unique_dir("package-boundary");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+        let archive = dir.join("pkg.fcc");
+        let target = dir.join("out");
+        let archive_s = archive.to_string_lossy().into_owned();
+        let target_s = target.to_string_lossy().into_owned();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["-d", &dir_s, "-p", "127.0.0.1:1", "zip", &archive_s]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("must run inside a cloned working copy"), "{text}");
+        assert!(!text.contains("Connection refused"), "{text}");
+        assert!(!archive.exists());
+
+        std::fs::write(&archive, b"forcecraft-repo-package 99\n\n").unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["-d", &dir_s, "unzip", &archive_s, &target_s]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("unsupported repository package marker"), "{text}");
+        assert!(!target.exists());
+
+        std::fs::remove_file(&archive).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["-d", &dir_s, "unzip", &archive_s, &target_s]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("read archive"), "{text}");
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_record_shape_is_validated_and_stored_locally() {
         let record = parse_remote_record(
             "Remote: origin\nAddress: ssl:example.invalid:1666\n\
              Repo: //depot/repo/alpha\nBranch: refs/heads/main\n",
@@ -6344,6 +7144,9 @@ mod tests {
         assert_eq!(record.address, "ssl:example.invalid:1666");
         assert_eq!(record.repo, "//depot/repo/alpha");
         assert_eq!(record.branch.as_deref(), Some("refs/heads/main"));
+        assert!(remote_record_text(&record).contains("Remote:\torigin"));
+        assert!(remote_record_text(&record).contains("Address:\tssl:example.invalid:1666"));
+        assert!(remote_record_text(&record).contains("Branch:\trefs/heads/main"));
 
         for (spec, expected) in [
             (
@@ -6392,19 +7195,82 @@ mod tests {
             assert!(error.contains(expected), "{spec}: {error}");
         }
 
-        let detail = remote_detail(
-            &strings(&["-i"]),
-            Some(
-                "Remote: origin\nAddress: ssl:example.invalid:1666\n\
-                 Repo: //depot/repo/alpha\n",
-            ),
+        let dir = unique_dir("remote-store");
+        std::fs::create_dir_all(dir.join(".fcc")).unwrap();
+        std::fs::write(
+            dir.join(".fcc/config"),
+            "format=1\nrepo=//depot/repo/alpha\ndefault-branch=-\naddress=127.0.0.1:1\nuser=alice\nclient=ws1\n",
+        )
+        .unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+        let opts = Options::default();
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(
+            b"Remote: origin\nAddress: ssl:example.invalid:1666\nRepo: //depot/repo/alpha\nBranch: refs/heads/main\n".to_vec(),
         );
-        assert!(detail.contains("well formed"), "{detail}");
-        assert!(detail.contains("nothing was stored"), "{detail}");
+        cmd_remote(&opts, &dir_s, &strings(&["-i"]), &mut input, &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Remote origin saved."));
+        assert!(dir.join(".fcc/remotes/origin").is_file());
 
-        let detail = remote_detail(&strings(&["-i"]), Some("Repo: depot/repo\n"));
-        assert!(detail.contains("the supplied record is invalid"), "{detail}");
-        assert!(detail.contains("nothing was stored"), "{detail}");
+        let mut out = Vec::new();
+        cmd_remote(
+            &opts,
+            &dir_s,
+            &strings(&["-o", "origin"]),
+            &mut std::io::empty(),
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Remote:\torigin"), "{text}");
+        assert!(text.contains("Repo:\t//depot/repo/alpha"), "{text}");
+        assert!(text.contains("Branch:\trefs/heads/main"), "{text}");
+
+        let mut out = Vec::new();
+        cmd_remotes(&opts, &dir_s, &[], &mut out).unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).contains("origin ssl:example.invalid:1666 //depot/repo/alpha"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+
+        let error = cmd_remote(
+            &opts,
+            &dir_s,
+            &strings(&["-o", "missing"]),
+            &mut std::io::empty(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("remote 'missing' is not defined"), "{error}");
+        assert!(error.contains("available remotes: origin"), "{error}");
+
+        let mut bad_input = std::io::Cursor::new(
+            b"Remote: bad\nAddress: example.invalid:1666\nRepo: //depot/repo/alpha\nPassword: x\n".to_vec(),
+        );
+        let error = cmd_remote(
+            &opts,
+            &dir_s,
+            &strings(&["-i"]),
+            &mut bad_input,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("credential"), "{error}");
+        assert!(!dir.join(".fcc/remotes/bad").exists());
+
+        let mut out = Vec::new();
+        cmd_remote(
+            &opts,
+            &dir_s,
+            &strings(&["-d", "origin"]),
+            &mut std::io::empty(),
+            &mut out,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Remote origin deleted."));
+        assert!(!dir.join(".fcc/remotes/origin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6420,19 +7286,20 @@ mod tests {
         let target_arg = target.to_string_lossy().into_owned();
 
         let cases = [
-            strings(&["-d", &dir_arg, "remote", "-o", "origin"]),
-            strings(&["-d", &dir_arg, "remotes"]),
-            strings(&["-d", &dir_arg, "zip", &archive_arg]),
-            strings(&["-d", &dir_arg, "unzip", &archive_arg, &target_arg]),
+            (strings(&["-d", &dir_arg, "zip", &archive_arg]), "must run inside"),
+            (
+                strings(&["-d", &dir_arg, "unzip", &archive_arg, &target_arg]),
+                "read archive",
+            ),
         ];
-        for args in cases {
+        for (args, expected) in cases {
             let mut out = Vec::new();
             let mut err = Vec::new();
             let code = run_and_report(&args, &mut out, &mut err);
             assert_eq!(code, 1, "{args:?}");
             assert!(out.is_empty(), "{args:?} wrote to stdout");
             assert!(
-                String::from_utf8_lossy(&err).contains("not supported"),
+                String::from_utf8_lossy(&err).contains(expected),
                 "{args:?}: {}",
                 String::from_utf8_lossy(&err)
             );
@@ -6471,6 +7338,90 @@ mod tests {
         ] {
             assert!(!valid_repo_name(bad), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn init_and_clone_arguments_are_validated_before_connecting() {
+        assert_eq!(
+            parse_init_args(&strings(&["//depot/repo/alpha"])).unwrap(),
+            "//depot/repo/alpha"
+        );
+        assert_eq!(
+            parse_init_args(&strings(&["-n", "//depot/repo/alpha"])).unwrap(),
+            "//depot/repo/alpha"
+        );
+        for bad in [
+            strings(&[]),
+            strings(&["depot/repo"]),
+            strings(&["--force", "//depot/repo/alpha"]),
+        ] {
+            assert!(parse_init_args(&bad).is_err(), "{bad:?}");
+        }
+        let (source, target) =
+            parse_clone_args(&strings(&["//depot/repo/alpha", "checkout"])).unwrap();
+        assert_eq!(source, "//depot/repo/alpha");
+        assert_eq!(target.as_deref(), Some("checkout"));
+        let (source, target) =
+            parse_clone_args(&strings(&["-n", "//depot/repo/alpha"])).unwrap();
+        assert_eq!(source, "//depot/repo/alpha");
+        assert!(target.is_none());
+        assert_eq!(parse_fetch_args(&strings(&[])).unwrap(), None);
+        assert_eq!(
+            parse_fetch_args(&strings(&["//depot/repo/alpha"])).unwrap(),
+            Some("//depot/repo/alpha".to_string())
+        );
+        assert!(parse_fetch_args(&strings(&["--force"])).is_err());
+        assert_eq!(
+            parse_fetch_args(&strings(&["origin"])).unwrap(),
+            Some("origin".to_string())
+        );
+        assert!(parse_fetch_args(&strings(&["bad name"])).is_err());
+        assert_eq!(parse_push_args(&strings(&[])).unwrap(), None);
+        assert_eq!(
+            parse_push_args(&strings(&["//depot/repo/beta"])).unwrap(),
+            Some("//depot/repo/beta".to_string())
+        );
+        assert_eq!(
+            parse_push_args(&strings(&["origin"])).unwrap(),
+            Some("origin".to_string())
+        );
+        assert!(parse_push_args(&strings(&["--force"])).is_err());
+        assert!(parse_push_args(&strings(&["bad name"])).is_err());
+        for bad in [
+            strings(&[]),
+            strings(&["depot/repo"]),
+            strings(&["--force", "//depot/repo/alpha"]),
+            strings(&["//depot/repo/alpha", "one", "two"]),
+        ] {
+            assert!(parse_clone_args(&bad).is_err(), "{bad:?}");
+        }
+
+        let dir = unique_dir("clone-args");
+        std::fs::create_dir_all(&dir).unwrap();
+        let occupied = dir.join("occupied");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("keep.txt"), b"keep").unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&[
+                "-d",
+                dir.to_str().unwrap(),
+                "-p",
+                "127.0.0.1:1",
+                "clone",
+                "//depot/repo/alpha",
+                "occupied",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("not empty"), "{text}");
+        assert!(!text.contains("Connection refused"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6519,7 +7470,7 @@ mod tests {
     fn help_records_the_supported_repository_subset_and_limits() {
         let all = help_text(None);
         assert!(all.contains("repository (DVCS) commands:"), "{all}");
-        assert!(all.contains("init, clone, fetch"), "{all}");
+        assert!(all.contains("init, clone"), "{all}");
         assert!(all.contains("remote, remotes"), "{all}");
         assert!(all.contains("zip, unzip"), "{all}");
         assert!(all.contains("replica replication, not Git push/pull"), "{all}");
@@ -6530,34 +7481,44 @@ mod tests {
 
         let init = help_text(Some("init"));
         assert!(
-            init.contains("usage: fcc [global options] init [arguments]"),
+            init.contains("usage: fcc [global options] init [-n] REPO"),
             "{init}"
         );
+        assert!(init.contains("Wire command: user-graph"), "{init}");
 
         let clone = help_text(Some("clone"));
-        assert!(clone.contains("clone is not supported"), "{clone}");
+        assert!(
+            clone.contains("usage: fcc [global options] clone REPO [TARGET]"),
+            "{clone}"
+        );
+        assert!(clone.contains("Wire command: user-graph"), "{clone}");
 
         let fetch = help_text(Some("fetch"));
-        assert!(fetch.contains("no Git fetch service"), "{fetch}");
-
-        for topic in ["remote", "remotes", "zip", "unzip"] {
-            let help = help_text(Some(topic));
-            assert!(
-                help.contains(&format!("{topic} is not supported")),
-                "{topic}: {help}"
-            );
-            assert!(help.contains("no local state is written"), "{topic}: {help}");
-        }
+        assert!(
+            fetch.contains("usage: fcc [global options] fetch [REPO]"),
+            "{fetch}"
+        );
+        assert!(fetch.contains("Wire command: user-graph"), "{fetch}");
 
         let remote = help_text(Some("remote"));
-        assert!(remote.contains("no remote store"), "{remote}");
         assert!(remote.contains("remote [-o|-i|-d]"), "{remote}");
+        assert!(remote.contains("No command contacts a server"), "{remote}");
+        let remotes = help_text(Some("remotes"));
+        assert!(remotes.contains("usage: fcc [global options] remotes"), "{remotes}");
+        assert!(remotes.contains("No connection is opened"), "{remotes}");
 
         let zip = help_text(Some("zip"));
-        assert!(zip.contains("no repository package format"), "{zip}");
+        assert!(zip.contains("usage: fcc [global options] zip ARCHIVE"), "{zip}");
+        assert!(zip.contains("forcecraft-repo-package 1"), "{zip}");
+        assert!(zip.contains("No connection is opened"), "{zip}");
 
         let unzip = help_text(Some("unzip"));
-        assert!(unzip.contains("manifest reader"), "{unzip}");
+        assert!(
+            unzip.contains("usage: fcc [global options] unzip ARCHIVE [TARGET]"),
+            "{unzip}"
+        );
+        assert!(unzip.contains("fast-forward"), "{unzip}");
+        assert!(unzip.contains("Unknown markers"), "{unzip}");
 
         let push = help_text(Some("push"));
         assert!(push.contains("not a Git repository push"), "{push}");

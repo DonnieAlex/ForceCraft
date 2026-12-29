@@ -1,0 +1,30 @@
+#675 live fetch and push round-trip between two servers
+
+Same-server target beta on server 1 and second-server target gamma on server 2
+were initialized as alice. A clone of alpha was pushed to beta, then to gamma.
+
+Initial push:
+$ fcc push //depot/repo/beta
+Ref refs/heads/main updated from (new) to 4b3a8ac87b54f3647aff64acaf22432c5110091b.
+Pushed 1 ref(s) to //depot/repo/beta; 0 unchanged.
+$ fcc -p server2 push //depot/repo/gamma
+Ref refs/heads/main updated from (new) to 4b3a8ac87b54f3647aff64acaf22432c5110091b.
+Pushed 1 ref(s) to //depot/repo/gamma; 0 unchanged.
+
+A second commit was added to alpha on server 1, then fetched into the clone:
+$ fcc fetch
+Updated refs/remotes/origin/main 4b3a8ac... -> 50c2e969...
+Fast-forwarded refs/heads/main 4b3a8ac... -> 50c2e969...
+Fetched //depot/repo/alpha into .../ws/checkout: 1 updated, 0 unchanged.
+Working tree a.txt contained both lines ("one", "two") after the fast-forward.
+
+The updated clone was pushed to gamma on server 2:
+Ref refs/heads/main updated from 4b3a8ac... to 50c2e969...
+Pushed 1 ref(s) to //depot/repo/gamma; 0 unchanged.
+
+Verification:
+source=50c2e969d8b50ec9bd729c6148fd448d36f1a5ba
+gamma =50c2e969d8b50ec9bd729c6148fd448d36f1a5ba
+gamma content a.txt: one, two,
+beta remained at the first pushed commit (4b3a8ac...), as expected.
+History and content round-tripped unchanged to the second server.
