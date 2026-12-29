@@ -6,6 +6,7 @@
 use forcecraft::auditchain;
 use forcecraft::auditship;
 use forcecraft::charset::{Charset, CharsetError, Encoder};
+use forcecraft::dvcs_transfer;
 use forcecraft::merge::{merge, MergeStats};
 use forcecraft::protocol::{decode, encode, Message};
 use rusqlite::Connection;
@@ -25687,7 +25688,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue;
                 }
                 let sub = args[0].clone();
-                let known_flags = ["-n", "-m", "-u", "-A", "-B", "-p", "-P", "-N", "-X", "-o", "-a", "-t", "--oneline", "--no-abbrev"];
+                let known_flags = ["-n", "-m", "-u", "-A", "-B", "-p", "-P", "-N", "-X", "-o", "-a", "-t", "-f", "--force", "--oneline", "--no-abbrev"];
                 if let Some(bad) = args.iter().find(|a| {
                     a.starts_with('-') && !known_flags.iter().any(|k| a == k || a.starts_with(&format!("{}=", k)))
                 }) {
@@ -25702,9 +25703,75 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         "log" => ("805388294", "Usage: %'log -n repo [ -u user ] [ -A date ] [ -B date ] [ -p ] [ -P path ] [ -N N ] [ -X N ] [ --oneline[=tree] [--no-abbrev] ] [ -a | -m N ] [ commit... ]'%"),
                         "rev-list" => ("805388304", "Usage: %'rev-list -n repo [ -m N ] [ commit... ]'%"),
                         "cat-file" => ("805388290", "Usage: %'cat-file [ commit | [ -o localFile ] -n repo blob | -t ] object-sha'%"),
+                        "init" => ("805388300", "Usage: %'init -n repo'%"),
+                        "fetch" => ("805388301", "Usage: %'fetch -n repo'%"),
+                        "push" => ("805388302", "Usage: %'push -n repo'%"),
                         _ => ("805306368", "Unknown graph command"),
                     };
                     send_message_line(&mut stream, code, fmt, &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if sub == "init" {
+                    if !forcecraft::dvcs::valid_repo_name(&repo) {
+                        send_message_line(
+                            &mut stream,
+                            "822165610",
+                            "Repo name '%repo%' invalid. Specify name as //depot/repo/name.",
+                            &[("repo", &repo)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let (exists, allowed) = {
+                        let st = state.read_ok();
+                        let exists = stored_key(&st.repos, &repo).is_some();
+                        let allowed = if exists {
+                            has_read_access(&st, &user, &repo)
+                        } else {
+                            has_write_access(&st, &user, &repo)
+                        };
+                        (exists, allowed)
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    if let Err(error) = dvcs_transfer::init_bare_repository(root, &repo) {
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "%message%",
+                            &[("message", &error)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    if !exists {
+                        let mut st = state.write_ok();
+                        let key = stored_key(&st.repos, &repo).unwrap_or_else(|| repo.clone());
+                        if !st.repos.contains_key(&key) {
+                            st.repos.insert(
+                                key,
+                                RepoRecord {
+                                    name: repo.clone(),
+                                    owner: user.clone(),
+                                    created: unix_now(),
+                                    description: format!("Initialized by {}.", user),
+                                    default_branch: String::new(),
+                                    options: "lfs".to_string(),
+                                },
+                            );
+                            note_state_mutation();
+                        }
+                    }
+                    let fmt = if exists {
+                        "Repository %repo% opened."
+                    } else {
+                        "Repository %repo% initialized."
+                    };
+                    send_message_line(&mut stream, "285229159", fmt, &[("repo", &repo)])?;
                     send_release(&mut stream)?;
                     continue;
                 }
@@ -25819,6 +25886,185 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     "824262808",
                                     "Blob data not found in archives for sha %sha%.",
                                     &[("sha", &sha)],
+                                )?;
+                            }
+                        }
+                    }
+                    "fetch" => {
+                        let readable = {
+                            let st = state.read_ok();
+                            has_read_access(&st, &user, &repo)
+                        };
+                        if !readable {
+                            deny_permission(&mut stream)?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        let default_hint = {
+                            let st = state.read_ok();
+                            stored_get(&st.repos, &repo)
+                                .map(|record| record.default_branch.clone())
+                                .unwrap_or_default()
+                        };
+                        match dvcs_transfer::build_package(root, &repo, &default_hint) {
+                            Ok(built) => {
+                                for chunk in built.bytes.chunks(64 * 1024) {
+                                    let mut m = Message::new();
+                                    m.put("data", chunk)
+                                        .put("func", "client-DvcsData");
+                                    send(&mut stream, &m)?;
+                                }
+                            }
+                            Err(error) => {
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    "%message%",
+                                    &[("message", &error)],
+                                )?;
+                            }
+                        }
+                    }
+                    "push" => {
+                        if args.iter().any(|arg| arg == "-f" || arg == "--force") {
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "Forced updates are not supported; no ref was changed.",
+                                &[],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        let writable = {
+                            let st = state.read_ok();
+                            has_write_access(&st, &user, &repo)
+                        };
+                        if !writable {
+                            deny_permission(&mut stream)?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        let token = new_token();
+                        let mut request = Message::new();
+                        request
+                            .put("func2", token.as_str())
+                            .put("func", "client-DvcsUpload");
+                        send(&mut stream, &request)?;
+                        let mut package = Vec::new();
+                        let mut upload_ok = false;
+                        let mut aborted = false;
+                        loop {
+                            let frame = match decode(&mut stream) {
+                                Ok(Some(frame)) => frame,
+                                Ok(None) => {
+                                    aborted = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    aborted = true;
+                                    break;
+                                }
+                            };
+                            match frame.func().unwrap_or("") {
+                                "dvcs-UploadChunk" => {
+                                    if frame.get_str("func2") != Some(token.as_str()) {
+                                        aborted = true;
+                                        break;
+                                    }
+                                    let Some(data) = frame.get(b"data") else {
+                                        aborted = true;
+                                        break;
+                                    };
+                                    if package.len() + data.len()
+                                        > forcecraft::dvcs::MAX_PACKAGE_BYTES
+                                    {
+                                        send_message_line(
+                                            &mut stream,
+                                            "822220069",
+                                            "Repository package exceeds the %limit%-byte limit; \
+                                             no ref was changed.",
+                                            &[(
+                                                "limit",
+                                                &forcecraft::dvcs::MAX_PACKAGE_BYTES.to_string(),
+                                            )],
+                                        )?;
+                                        send_release(&mut stream)?;
+                                        aborted = true;
+                                        break;
+                                    }
+                                    package.extend_from_slice(data);
+                                }
+                                "dvcs-UploadEnd" => {
+                                    if frame.get_str("func2") != Some(token.as_str()) {
+                                        aborted = true;
+                                        break;
+                                    }
+                                    upload_ok = true;
+                                    break;
+                                }
+                                "dm-AbortCommand" => {
+                                    aborted = true;
+                                    break;
+                                }
+                                _ => {
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !upload_ok {
+                            if aborted && !package.is_empty() {
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    "Transfer interrupted; no ref was changed.",
+                                    &[],
+                                )?;
+                                send_release(&mut stream)?;
+                            } else if aborted {
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    "Transfer cancelled; no ref was changed.",
+                                    &[],
+                                )?;
+                                send_release(&mut stream)?;
+                            }
+                            continue;
+                        }
+                        match dvcs_transfer::push_package(root, &repo, &package) {
+                            Ok(summary) => {
+                                for update in &summary.updated {
+                                    let old = update.old.as_deref().unwrap_or("(new)");
+                                    send_message_line(
+                                        &mut stream,
+                                        "285229160",
+                                        "Ref %ref% updated from %old% to %new%.",
+                                        &[
+                                            ("ref", &update.name),
+                                            ("old", old),
+                                            ("new", &update.new),
+                                        ],
+                                    )?;
+                                }
+                                send_message_line(
+                                    &mut stream,
+                                    "285229161",
+                                    "Pushed %count% ref(s) to %repo%; %unchanged% unchanged.",
+                                    &[
+                                        ("count", &summary.updated.len().to_string()),
+                                        ("repo", &repo),
+                                        ("unchanged", &summary.unchanged.to_string()),
+                                    ],
+                                )?;
+                            }
+                            Err(error) => {
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    "%message%",
+                                    &[("message", &error)],
                                 )?;
                             }
                         }
@@ -28626,7 +28872,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "user-streams" | "user-jobs" | "user-fixes" | "user-users" | "user-groups"
         | "user-servers" | "user-repos" | "user-protects" | "user-counters"
         | "user-spec" | "user-list" | "user-review" | "user-reviews"
-        | "user-logger" | "user-graph" | "user-unloaded" | "user-streamspec"
+        | "user-logger" | "user-unloaded" | "user-streamspec"
         | "fc-dumpstate" | "fc-fencestate" | "fc-fetchblob" | "fc-journal" | "fc-register"
         | "user-journals" | "user-logtail" | "user-logstat" | "user-logschema"
         | "user-logparse" | "user-diskspace" | "user-dbverify" | "user-dbschema"
@@ -28648,6 +28894,10 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
             has("-n") || !(has("-ay") || has("-at") || has("-am") || has("-as") || has("-af"))
         }
         "user-config" | "user-configure" => args.first().map(String::as_str) == Some("show"),
+        "user-graph" => !matches!(
+            args.first().map(String::as_str),
+            Some("init") | Some("push")
+        ),
         "user-mfa" => args
             .first()
             .map(String::as_str)
@@ -40971,6 +41221,94 @@ mod stream_creation_tests {
         let deleted = run(&root, &state, &[with_args("user-server", &["-d", "proxy-one"])]);
         assert!(has_fmt(&deleted, "deleted."), "{deleted:#?}");
         assert!(state.read_ok().servers.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dvcs_init_and_fetch_reuse_repository_permissions() {
+        let (root, state, _workspace_s) = case_workspace("dvcs-protocol");
+        state.write_ok().protects =
+            "super user alice * //...\nread user bob * //depot/...\n".to_string();
+        let init_msg = |user: &str, client: &str| {
+            let mut message = request("user-graph", user, client);
+            message
+                .put("", "init")
+                .put("", "-n")
+                .put("", "//depot/repo/proto");
+            message
+        };
+        let denied = run(&root, &state, &[init_msg("bob", "wsb")]);
+        assert!(has_fmt(&denied, "don't have permission"), "{denied:#?}");
+        assert!(!state.read_ok().repos.contains_key("//depot/repo/proto"));
+
+        let created = run(&root, &state, &[init_msg("alice", "wsa")]);
+        assert!(has_fmt(&created, "initialized."), "{created:#?}");
+        assert!(state.read_ok().repos.contains_key("//depot/repo/proto"));
+        let listed = run(&root, &state, &[with_args("user-repos", &[])]);
+        assert!(has_field(&listed, "repo", "//depot/repo/proto"), "{listed:#?}");
+
+        let mut fetch = request("user-graph", "bob", "wsb");
+        fetch
+            .put("", "fetch")
+            .put("", "-n")
+            .put("", "//depot/repo/proto");
+        let fetched = run(&root, &state, &[fetch]);
+        let chunks: Vec<&[u8]> = fetched
+            .iter()
+            .filter(|frame| frame.func() == Some("client-DvcsData"))
+            .filter_map(|frame| frame.get(b"data"))
+            .collect();
+        assert!(!chunks.is_empty(), "{fetched:#?}");
+        let package: Vec<u8> = chunks.concat();
+        assert!(package.starts_with(b"forcecraft-repo-package 1\n"), "{package:?}");
+
+        let mut fetch_carol = request("user-graph", "carol", "wsc");
+        fetch_carol
+            .put("", "fetch")
+            .put("", "-n")
+            .put("", "//depot/repo/proto");
+        let denied_fetch = run(&root, &state, &[fetch_carol]);
+        assert!(has_fmt(&denied_fetch, "don't have permission"), "{denied_fetch:#?}");
+        assert!(
+            !denied_fetch
+                .iter()
+                .any(|frame| frame.func() == Some("client-DvcsData")),
+            "{denied_fetch:#?}"
+        );
+
+        let mut push = request("user-graph", "bob", "wsb");
+        push.put("", "push")
+            .put("", "-n")
+            .put("", "//depot/repo/proto");
+        let denied_push = run(&root, &state, &[push]);
+        assert!(has_fmt(&denied_push, "don't have permission"), "{denied_push:#?}");
+        assert!(
+            !denied_push
+                .iter()
+                .any(|frame| frame.func() == Some("client-DvcsUpload")),
+            "{denied_push:#?}"
+        );
+
+        // A client that disconnects before sending a package leaves refs alone.
+        let mut interrupted = request("user-graph", "alice", "wsa");
+        interrupted
+            .put("", "push")
+            .put("", "-n")
+            .put("", "//depot/repo/proto");
+        let interrupted_frames = run(&root, &state, &[interrupted]);
+        assert!(
+            interrupted_frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-DvcsUpload")),
+            "{interrupted_frames:#?}"
+        );
+        let gitdir = format!("{}/graph/depot/repo/proto.git", root.to_string_lossy());
+        let refs = std::process::Command::new("git")
+            .args(["--git-dir", &gitdir, "for-each-ref"])
+            .output()
+            .unwrap();
+        assert!(refs.status.success());
+        assert!(refs.stdout.is_empty(), "{refs:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

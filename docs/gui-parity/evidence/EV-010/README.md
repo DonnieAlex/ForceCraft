@@ -4768,3 +4768,25 @@ docs, boundary and summary.
 | [`1688-688-docs.txt`](1688-688-docs.txt) | #688 | Updates to replication docs, plans index, decision 0013 status, client help and this evidence index. |
 | [`1689-688-boundary.txt`](1689-688-boundary.txt) | #688 | Existing snapshot, journal, forwarding, replay, topology and failback behaviour unchanged; #689 remains. |
 | [`1690-688-summary.txt`](1690-688-summary.txt) | #688 | Summary of B1-B6 and remaining reverse resync. |
+
+## DVCS transfer (issue #675, 2026-12-29)
+
+M1-M4 deliver repository init and clone, fetch and fast-forward-only atomic
+push with package validation, client-side remote/remotes records, and an
+internal `forcecraft-repo-package 1` zip/unzip boundary, plus tests and docs.
+Records 1691-1700 hold the format, tests, live round-trip, permissions,
+interrupted/concurrent checks, offline package, remotes, gate checks and
+summary.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1691-675-package-format.txt`](1691-675-package-format.txt) | #675 | Internal marker, manifest fields, limits, digest/size/closure and unknown-marker refusals. |
+| [`1692-675-unit-tests.txt`](1692-675-unit-tests.txt) | #675 | Shared, server, client and CLI tests for package, init, clone, fetch, push, import and remotes. |
+| [`1693-675-live-init-clone.txt`](1693-675-live-init-clone.txt) | #675 | Live init listable by repos/repo and clone with real files, local refs and client spec. |
+| [`1694-675-live-two-server-roundtrip.txt`](1694-675-live-two-server-roundtrip.txt) | #675 | Clone, push to beta/gamma, fetch new commit and push to second server with identical id/content. |
+| [`1695-675-permission-refusal.txt`](1695-675-permission-refusal.txt) | #675 | Repository read/write refusals for init, push, clone and fetch. |
+| [`1696-675-interrupted-concurrent.txt`](1696-675-interrupted-concurrent.txt) | #675 | Disconnect leaves refs unchanged; concurrent push moves exactly one ref with no partial state. |
+| [`1697-675-live-zip-unzip.txt`](1697-675-live-zip-unzip.txt) | #675 | Offline package write/import, unknown marker refusal, fast-forward import and non-empty target refusal. |
+| [`1698-675-remotes.txt`](1698-675-remotes.txt) | #675 | Local remote records, origin, second-server mapping, named clone/push and deletion. |
+| [`1699-675-checks.txt`](1699-675-checks.txt) | #675 | Server/client suites, workspace check, three parity harnesses, prose and diff checks. |
+| [`1700-675-summary.txt`](1700-675-summary.txt) | #675 | Delivered M1-M4/M5/M6 summary and remaining limits. |

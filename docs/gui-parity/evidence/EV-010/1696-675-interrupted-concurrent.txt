@@ -1,0 +1,30 @@
+#675 interrupted transfer and concurrent push
+
+Interrupted transfer:
+- Server test dvcs_init_and_fetch_reuse_repository_permissions sends a push
+  request and disconnects before uploading a package. The server offers
+  client-DvcsUpload and leaves the repository with no refs.
+- A client abort or truncated upload path discards the in-memory package and
+  moves no ref; push_package validates the complete package in a temporary
+  repository before touching target refs.
+- Client fetch/import with a corrupted digest returns "digest mismatch" and
+  leaves local refs and files unchanged (test
+  fetch_fast_forwards_clean_clone_and_reports_divergence).
+
+Concurrent push unit test:
+dvcs_transfer::tests::concurrent_push_serializes_and_moves_refs_once starts two
+threads pushing independent packages to the same empty target. Exactly one
+succeeds and one fails with a reason containing "no ref was moved"; the target
+branch equals exactly one of the two new ids and no partial ref set exists.
+
+Live concurrent push:
+Two clones c1 and c2 with different main commits pushed to the same target on
+server 1 at the same time.
+c1: Ref refs/heads/main updated from (new) to 50c2e969d8b50ec9bd729c6148fd448d36f1a5ba.
+    Pushed 1 ref(s) to //depot/repo/target; 0 unchanged.
+c2: non-fast-forward update for refs/heads/main: old
+    50c2e969d8b50ec9bd729c6148fd448d36f1a5ba, new
+    4b3a8ac87b54f3647aff64acaf22432c5110091b; no ref was moved
+Target refs/heads/main = 50c2e969d8b50ec9bd729c6148fd448d36f1a5ba (c1);
+c2 local ref = 4b3a8ac87b54f3647aff64acaf22432c5110091b. One ref move, no partial
+state.
