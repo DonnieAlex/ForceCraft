@@ -1116,6 +1116,10 @@ const HISTORY_BLOCK_MAX: usize = 32;
 /// Upper bound for one batch Open, Show In or Show In Browser gesture. The
 /// action processes the first N targets and names the cap in a visible notice.
 const MULTI_OPEN_LIMIT: usize = 20;
+/// Upper bound for one batched file command (rename/move, filetype,
+/// properties, local delete, add, and multi-file viewers). Every bound that
+/// applies is named in the dialog and in the result summary.
+const MULTI_FILE_LIMIT: usize = 20;
 const HISTORY_DESCRIPTION_CHARS: usize = 400;
 const HISTORY_FILES_SHOWN: usize = 4;
 
@@ -6597,6 +6601,26 @@ struct RenameDialog {
     awaiting_checkout: bool,
     checked_out: bool,
     error: Option<String>,
+    /// Non-empty when the dialog was opened for several selected files. Each
+    /// entry carries its own requested destination, refusal and result so one
+    /// confirmation lists every target and the summary reports each file.
+    batch: Vec<RenameBatchEntry>,
+    batch_notice: Option<String>,
+    batch_current: Option<usize>,
+}
+
+#[derive(Clone, Default)]
+struct RenameBatchEntry {
+    from_depot: String,
+    from_local: String,
+    new_name: String,
+    new_location: String,
+    to_depot: String,
+    to_local: String,
+    confirm_overwrite: bool,
+    checked_out: bool,
+    refusal: Option<String>,
+    result: Option<Result<String, String>>,
 }
 
 #[derive(Clone, Default)]
@@ -6617,6 +6641,21 @@ struct FiletypeDialog {
     modifiers: BTreeSet<String>,
     error: Option<String>,
     submitting: bool,
+    /// Non-empty for a multi-file filetype change; the base/modifier choice is
+    /// shared and each entry keeps its own refusal or result.
+    batch: Vec<FiletypeBatchEntry>,
+    batch_notice: Option<String>,
+    batch_current: Option<usize>,
+}
+
+#[derive(Clone, Default)]
+struct FiletypeBatchEntry {
+    depot: String,
+    local: String,
+    label: String,
+    current_type: String,
+    refusal: Option<String>,
+    result: Option<Result<String, String>>,
 }
 
 /// One line of the server TypeMap form. Comments, blank lines and
@@ -6792,6 +6831,23 @@ struct PropertiesDialog {
     label: String,
     rows: Vec<(String, String)>,
     loading: bool,
+    error: Option<String>,
+    note: Option<String>,
+    /// Non-empty for an aggregate window over several selected files; each
+    /// entry keeps its own rows or explicit error so no value is borrowed from
+    /// another file.
+    entries: Vec<PropertyEntry>,
+    selected: usize,
+    notice: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct PropertyEntry {
+    depot: String,
+    label: String,
+    rows: Vec<(String, String)>,
+    loading: bool,
+    needs_fstat: bool,
     error: Option<String>,
     note: Option<String>,
 }
@@ -22223,6 +22279,9 @@ struct App {
     /// One-shot target supplied by a context-menu action so a stale tree/table
     /// selection cannot redirect a menu command to another file.
     action_target: Option<FileTarget>,
+    /// One-shot targets for a context-menu action invoked on several selected
+    /// files; the batch path consumes this instead of the lead row.
+    action_targets: Option<Vec<FileTarget>>,
     shelves: BTreeMap<u32, ShelfInfo>,
     shelf_scan: BTreeSet<u32>,
     shelf_errors: Vec<String>,
@@ -24420,6 +24479,7 @@ impl App {
             typemap_capture_pending: false,
             properties_dialog: None,
             action_target: None,
+            action_targets: None,
             shelves: BTreeMap::new(),
             shelf_scan: BTreeSet::new(),
             shelf_errors: Vec::new(),
@@ -33534,6 +33594,28 @@ impl App {
                             "historyrev" => {
                                 self.active_tab = MainTab::History;
                             }
+                            "rename" | "rename-move" => {
+                                self.open_rename_dialog();
+                                if let Some(dialog) = self.rename_dialog.as_mut() {
+                                    for entry in &mut dialog.batch {
+                                        if !entry.from_depot.is_empty() {
+                                            entry.new_name = format!(
+                                                "moved-{}",
+                                                basename(&entry.from_depot)
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            "filetype" | "change-filetype" => {
+                                self.open_filetype_dialog();
+                                if let Some(dialog) = self.filetype_dialog.as_mut() {
+                                    dialog.modifiers.insert("x".to_string());
+                                }
+                            }
+                            "properties" | "file-properties" => {
+                                self.open_properties_dialog()
+                            }
                             _ => {}
                         }
                     }
@@ -37958,6 +38040,89 @@ impl App {
         self.file_target_for_raw(&raw)
     }
 
+    /// File targets for a batchable action from the shared selection model.
+    /// Folders and synthetic changelist rows are refused explicitly instead of
+    /// being dropped or redirected to the lead row.
+    fn selected_file_target_batch(&self, action: &str) -> Result<Vec<FileTarget>, String> {
+        let targets = self.selected_targets(self.active_tab);
+        if targets.is_empty() {
+            return Err("Select a file first.".to_string());
+        }
+        let mut out: Vec<FileTarget> = Vec::new();
+        for target in targets {
+            if !target.is_file {
+                return Err(format!(
+                    "{action} works on files only; folders cannot be included."
+                ));
+            }
+            let path = target.path.trim();
+            if path.is_empty()
+                || path == "change"
+                || (!path.starts_with("//") && !path.contains('/'))
+            {
+                return Err("Select a file, not a changelist row.".to_string());
+            }
+            let raw = if !target.depot_path.trim().is_empty() {
+                target.depot_path.clone()
+            } else {
+                target.path.clone()
+            };
+            let file = self.file_target_for_raw(&raw);
+            if !out
+                .iter()
+                .any(|existing| existing.depot == file.depot && existing.local == file.local)
+            {
+                out.push(file);
+            }
+        }
+        if out.is_empty() {
+            return Err("Select a file first.".to_string());
+        }
+        Ok(out)
+    }
+
+    /// Targets named by a context menu. Multi-row menus carry every selected
+    /// path; a tree multi-selection keeps its list when the right click lands
+    /// on one of its members.
+    fn context_file_targets(&self, menu: &CtxMenu) -> Result<Vec<FileTarget>, String> {
+        if menu.paths.len() > 1 {
+            let mut out: Vec<FileTarget> = Vec::new();
+            for raw in &menu.paths {
+                let raw = raw.trim();
+                if raw.is_empty() || raw == "change" {
+                    continue;
+                }
+                let file = self.file_target_for_raw(raw);
+                if !out
+                    .iter()
+                    .any(|existing| existing.depot == file.depot && existing.local == file.local)
+                {
+                    out.push(file);
+                }
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        if matches!(menu.kind, CtxKind::TreeFile)
+            && self.effective_tree_selections().len() > 1
+        {
+            return self.selected_file_target_batch("This action");
+        }
+        Ok(vec![self.file_target_from_menu(menu)])
+    }
+
+    /// Take any context-menu targets in one place so a later action cannot see
+    /// a stale single target beside a fresh list.
+    fn take_action_file_targets(&mut self) -> Option<Vec<FileTarget>> {
+        let many = self.action_targets.take();
+        let single = self.action_target.take();
+        match many {
+            Some(targets) if !targets.is_empty() => Some(targets),
+            _ => single.map(|target| vec![target]),
+        }
+    }
+
     fn rename_reason_for(&self, target: &FileTarget) -> Option<String> {
         if self.busy.is_some() {
             return Some("Another operation is running; wait for it to finish.".to_string());
@@ -37995,9 +38160,13 @@ impl App {
     }
 
     fn rename_reason(&self) -> Option<String> {
-        match self.selected_file_target() {
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        match self.selected_file_target_batch("Rename/move") {
             Err(reason) => Some(reason),
-            Ok(target) => self.rename_reason_for(&target),
+            Ok(targets) if targets.len() == 1 => self.rename_reason_for(&targets[0]),
+            Ok(_) => None,
         }
     }
 
@@ -38020,9 +38189,13 @@ impl App {
     }
 
     fn change_filetype_reason(&self) -> Option<String> {
-        match self.selected_file_target() {
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        match self.selected_file_target_batch("Change Filetype") {
             Err(reason) => Some(reason),
-            Ok(target) => self.filetype_reason_for(&target),
+            Ok(targets) if targets.len() == 1 => self.filetype_reason_for(&targets[0]),
+            Ok(_) => None,
         }
     }
 
@@ -38038,25 +38211,37 @@ impl App {
     }
 
     fn properties_reason(&self) -> Option<String> {
-        match self.selected_file_target() {
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        match self.selected_file_target_batch("File Properties") {
             Err(reason) => Some(reason),
-            Ok(target) => self.properties_reason_for(&target),
+            Ok(targets) if targets.len() == 1 => self.properties_reason_for(&targets[0]),
+            Ok(_) => None,
         }
     }
 
     fn rename_context_reason(&self, menu: &CtxMenu) -> Option<String> {
         match menu.kind {
             CtxKind::TreeFolder => Some(
-                "Folder rename/move is not supported; select a single tracked file.".to_string(),
+                "Folder rename/move is not supported; select tracked files.".to_string(),
             ),
             CtxKind::PendingRow => {
                 Some("Select an open file, not a changelist.".to_string())
             }
-            CtxKind::FileRow | CtxKind::PendingFile if menu.paths.len() > 1 => Some(
-                "Select exactly one file; multi-file rename/move is not supported.".to_string(),
-            ),
             CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile => {
-                self.rename_reason_for(&self.file_target_from_menu(menu))
+                if self.busy.is_some() {
+                    return Some(
+                        "Another operation is running; wait for it to finish.".to_string(),
+                    );
+                }
+                match self.context_file_targets(menu) {
+                    Err(reason) => Some(reason),
+                    Ok(targets) if targets.len() == 1 => {
+                        self.rename_reason_for(&targets[0])
+                    }
+                    Ok(_) => None,
+                }
             }
             _ => self.rename_reason(),
         }
@@ -38065,18 +38250,24 @@ impl App {
     fn filetype_context_reason(&self, menu: &CtxMenu) -> Option<String> {
         match menu.kind {
             CtxKind::TreeFolder => Some(
-                "Folder filetype changes are not supported; select a single open file."
-                    .to_string(),
+                "Folder filetype changes are not supported; select open files.".to_string(),
             ),
             CtxKind::PendingRow => {
                 Some("Select an open file, not a changelist.".to_string())
             }
-            CtxKind::FileRow | CtxKind::PendingFile if menu.paths.len() > 1 => Some(
-                "Select exactly one file; multi-file filetype changes are not supported."
-                    .to_string(),
-            ),
             CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile => {
-                self.filetype_reason_for(&self.file_target_from_menu(menu))
+                if self.busy.is_some() {
+                    return Some(
+                        "Another operation is running; wait for it to finish.".to_string(),
+                    );
+                }
+                match self.context_file_targets(menu) {
+                    Err(reason) => Some(reason),
+                    Ok(targets) if targets.len() == 1 => {
+                        self.filetype_reason_for(&targets[0])
+                    }
+                    Ok(_) => None,
+                }
             }
             _ => self.change_filetype_reason(),
         }
@@ -38085,23 +38276,31 @@ impl App {
     fn properties_context_reason(&self, menu: &CtxMenu) -> Option<String> {
         match menu.kind {
             CtxKind::TreeFolder | CtxKind::PendingRow => {
-                Some("Select a single file.".to_string())
-            }
-            CtxKind::FileRow | CtxKind::PendingFile if menu.paths.len() > 1 => {
-                Some("Select exactly one file.".to_string())
+                Some("Select a file, not a folder or changelist.".to_string())
             }
             CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile => {
-                self.properties_reason_for(&self.file_target_from_menu(menu))
+                if self.busy.is_some() {
+                    return Some(
+                        "Another operation is running; wait for it to finish.".to_string(),
+                    );
+                }
+                match self.context_file_targets(menu) {
+                    Err(reason) => Some(reason),
+                    Ok(targets) if targets.len() == 1 => {
+                        self.properties_reason_for(&targets[0])
+                    }
+                    Ok(_) => None,
+                }
             }
             _ => self.properties_reason(),
         }
     }
 
     fn open_rename_dialog(&mut self) {
-        let target = match self.action_target.take() {
-            Some(target) => target,
-            None => match self.selected_file_target() {
-                Ok(target) => target,
+        let targets = match self.take_action_file_targets() {
+            Some(targets) => targets,
+            None => match self.selected_file_target_batch("Rename/move") {
+                Ok(targets) => targets,
                 Err(reason) => {
                     self.status = reason;
                     return;
@@ -38112,35 +38311,86 @@ impl App {
             self.status = "Another operation is running; wait for it to finish.".to_string();
             return;
         }
-        if let Some(reason) = self.rename_reason_for(&target) {
-            self.status = reason;
+        if targets.len() == 1 {
+            let target = targets.into_iter().next().expect("one target");
+            if let Some(reason) = self.rename_reason_for(&target) {
+                self.status = reason;
+                return;
+            }
+            let location = target
+                .depot
+                .rsplit_once('/')
+                .map(|(parent, _)| parent.to_string())
+                .unwrap_or_default();
+            self.rename_dialog = Some(RenameDialog {
+                from_depot: target.depot,
+                from_local: target.local,
+                new_name: target.label,
+                new_location: location,
+                to_depot: String::new(),
+                to_local: String::new(),
+                confirm_overwrite: false,
+                submitting: false,
+                awaiting_checkout: false,
+                checked_out: false,
+                error: None,
+                ..RenameDialog::default()
+            });
             return;
         }
-        let location = target
-            .depot
-            .rsplit_once('/')
-            .map(|(parent, _)| parent.to_string())
-            .unwrap_or_default();
+        let total = targets.len();
+        let notice = (total > MULTI_FILE_LIMIT).then(|| {
+            format!(
+                "Rename/move is limited to {MULTI_FILE_LIMIT} files; the first {MULTI_FILE_LIMIT} of {total} are listed."
+            )
+        });
+        let batch = targets
+            .into_iter()
+            .take(MULTI_FILE_LIMIT)
+            .map(|target| {
+                let new_location = target
+                    .depot
+                    .rsplit_once('/')
+                    .map(|(parent, _)| parent.to_string())
+                    .unwrap_or_default();
+                RenameBatchEntry {
+                    from_depot: target.depot,
+                    from_local: target.local,
+                    new_name: target.label,
+                    new_location,
+                    ..RenameBatchEntry::default()
+                }
+            })
+            .collect();
         self.rename_dialog = Some(RenameDialog {
-            from_depot: target.depot,
-            from_local: target.local,
-            new_name: target.label,
-            new_location: location,
-            to_depot: String::new(),
-            to_local: String::new(),
-            confirm_overwrite: false,
-            submitting: false,
-            awaiting_checkout: false,
-            checked_out: false,
-            error: None,
+            batch,
+            batch_notice: notice,
+            ..RenameDialog::default()
         });
     }
 
     fn rename_validation(&self, dialog: &RenameDialog) -> RenamePreview {
-        let name = dialog.new_name.trim();
-        let location = dialog.new_location.trim().trim_end_matches('/');
+        self.rename_validation_fields(
+            &dialog.from_depot,
+            &dialog.from_local,
+            &dialog.new_name,
+            &dialog.new_location,
+            dialog.confirm_overwrite,
+        )
+    }
+
+    fn rename_validation_fields(
+        &self,
+        from_depot: &str,
+        from_local: &str,
+        new_name: &str,
+        new_location: &str,
+        confirm_overwrite: bool,
+    ) -> RenamePreview {
+        let name = new_name.trim();
+        let location = new_location.trim().trim_end_matches('/');
         let mut preview = RenamePreview::default();
-        if dialog.from_depot.is_empty() {
+        if from_depot.is_empty() {
             preview.error = Some("No source file is selected.".to_string());
             return preview;
         }
@@ -38173,7 +38423,7 @@ impl App {
             return preview;
         }
         preview.to_depot = format!("{location}/{name}");
-        if preview.to_depot == dialog.from_depot {
+        if preview.to_depot == from_depot {
             preview.error = Some("The new path is the same as the current path.".to_string());
             return preview;
         }
@@ -38184,13 +38434,12 @@ impl App {
             // A rename within the same depot directory can reuse the source
             // workspace directory even when the view mapping is not in the
             // have list (for example a stream workspace).
-            let same_directory = dialog
-                .from_depot
+            let same_directory = from_depot
                 .rsplit_once('/')
                 .map(|(parent, _)| parent)
                 == Some(location);
             if same_directory {
-                if let Some(parent) = std::path::Path::new(&dialog.from_local).parent() {
+                if let Some(parent) = std::path::Path::new(from_local).parent() {
                     preview.to_local = parent.join(name).display().to_string();
                 }
             }
@@ -38214,7 +38463,7 @@ impl App {
         if let Some(file) = self
             .pending
             .iter()
-            .find(|file| file.depot == dialog.from_depot)
+            .find(|file| file.depot == from_depot)
         {
             if file.change > 0 {
                 preview.error = Some(format!(
@@ -38231,12 +38480,12 @@ impl App {
                 return preview;
             }
         }
-        if !std::path::Path::new(&dialog.from_local).is_file() {
+        if !std::path::Path::new(from_local).is_file() {
             preview.error = Some(format!(
                 "The source workspace file is missing: {}. Sync it before renaming.",
-                dialog.from_local
+                from_local
             ));
-        } else if preview.destination_exists && !dialog.confirm_overwrite {
+        } else if preview.destination_exists && !confirm_overwrite {
             preview.error = Some(format!(
                 "The destination already exists: {}. Enable overwrite to replace it.",
                 preview.to_depot
@@ -38245,7 +38494,73 @@ impl App {
         preview
     }
 
+    fn rename_batch_previews(&self, dialog: &RenameDialog) -> Vec<RenamePreview> {
+        let mut seen_destinations: BTreeSet<String> = BTreeSet::new();
+        let mut previews = Vec::with_capacity(dialog.batch.len());
+        for entry in &dialog.batch {
+            let mut preview = self.rename_validation_fields(
+                &entry.from_depot,
+                &entry.from_local,
+                &entry.new_name,
+                &entry.new_location,
+                entry.confirm_overwrite,
+            );
+            if preview.error.is_none()
+                && !preview.to_depot.is_empty()
+                && !seen_destinations.insert(preview.to_depot.clone())
+            {
+                preview.error = Some(format!(
+                    "The destination {} is also used by another selected file.",
+                    preview.to_depot
+                ));
+            }
+            previews.push(preview);
+        }
+        previews
+    }
+
+    /// Validate every batch row and record the refused ones before any command
+    /// starts. Returns true when at least one target still needs a command.
+    fn prepare_rename_batch(&self, dialog: &mut RenameDialog) -> bool {
+        let previews = self.rename_batch_previews(dialog);
+        let mut any_valid = false;
+        for (entry, preview) in dialog.batch.iter_mut().zip(previews) {
+            if entry.result.is_some() {
+                continue;
+            }
+            if let Some(error) = preview.error {
+                entry.refusal = Some(error.clone());
+                entry.result = Some(Err(format!("Refused: {error}")));
+            } else {
+                entry.refusal = None;
+                entry.to_depot = preview.to_depot;
+                entry.to_local = preview.to_local;
+                any_valid = true;
+            }
+        }
+        any_valid
+    }
+
     fn apply_rename(&mut self, mut dialog: RenameDialog) {
+        if !dialog.batch.is_empty() {
+            if self.busy.is_some() {
+                dialog.error =
+                    Some("Another operation is running; wait for it to finish.".to_string());
+                self.rename_dialog = Some(dialog);
+                return;
+            }
+            if !self.prepare_rename_batch(&mut dialog) {
+                dialog.error = Some(
+                    "No selected file can be renamed or moved with the current fields."
+                        .to_string(),
+                );
+                self.rename_dialog = Some(dialog);
+                return;
+            }
+            dialog.error = None;
+            self.start_next_batch_rename(dialog);
+            return;
+        }
         if self.busy.is_some() {
             dialog.error = Some("Another operation is running; wait for it to finish.".to_string());
             self.rename_dialog = Some(dialog);
@@ -38299,6 +38614,231 @@ impl App {
         self.rename_dialog = Some(dialog);
     }
 
+    /// Start the next valid entry in a batched rename/move. The single worker
+    /// runs one checkout/move command at a time so each file's result and
+    /// server error belong to that specific row.
+    fn start_next_batch_rename(&mut self, mut dialog: RenameDialog) {
+        let next = dialog
+            .batch
+            .iter()
+            .position(|entry| entry.result.is_none() && entry.refusal.is_none());
+        let Some(index) = next else {
+            self.finish_rename_batch(dialog);
+            return;
+        };
+        dialog.batch_current = Some(index);
+        dialog.submitting = true;
+        dialog.error = None;
+        let entry = dialog.batch[index].clone();
+        dialog.from_depot = entry.from_depot.clone();
+        dialog.from_local = entry.from_local.clone();
+        dialog.new_name = entry.new_name.clone();
+        dialog.new_location = entry.new_location.clone();
+        dialog.to_depot = entry.to_depot.clone();
+        dialog.to_local = entry.to_local.clone();
+        dialog.confirm_overwrite = entry.confirm_overwrite;
+        dialog.checked_out = entry.checked_out;
+        dialog.awaiting_checkout = false;
+        self.file_op_errors.clear();
+        let is_open = self
+            .pending
+            .iter()
+            .any(|file| file.depot == entry.from_depot);
+        if !entry.checked_out && !is_open {
+            dialog.awaiting_checkout = true;
+            self.start(Job::Edit, "user-edit", vec![entry.from_depot.clone()]);
+            if self.busy.is_none() {
+                let reason = self.take_file_op_errors(
+                    "The checkout required before the move could not be started; see the Log.",
+                );
+                dialog.awaiting_checkout = false;
+                if let Some(slot) = dialog.batch.get_mut(index) {
+                    slot.result = Some(Err(reason));
+                }
+                self.start_next_batch_rename(dialog);
+                return;
+            }
+        } else {
+            dialog.checked_out = true;
+            self.start(
+                Job::Move,
+                "user-move",
+                vec![entry.from_depot.clone(), entry.to_depot.clone()],
+            );
+            if self.busy.is_none() {
+                let reason = self.take_file_op_errors(
+                    "The move command could not be started; see the Log.",
+                );
+                if let Some(slot) = dialog.batch.get_mut(index) {
+                    slot.result = Some(Err(reason));
+                }
+                self.start_next_batch_rename(dialog);
+                return;
+            }
+        }
+        self.rename_dialog = Some(dialog);
+    }
+
+    fn finish_batch_rename_checkout(&mut self, mut dialog: RenameDialog, error: bool) {
+        dialog.awaiting_checkout = false;
+        let index = dialog.batch_current;
+        if error {
+            let reason = self.take_file_op_errors(
+                "The checkout required before the move failed; the source was not changed.",
+            );
+            if let Some(slot) = index.and_then(|index| dialog.batch.get_mut(index)) {
+                slot.result = Some(Err(reason));
+            }
+            self.start_next_batch_rename(dialog);
+            return;
+        }
+        if let Some(slot) = index.and_then(|index| dialog.batch.get_mut(index)) {
+            slot.checked_out = true;
+        }
+        let Some(entry) = index.and_then(|index| dialog.batch.get(index).cloned()) else {
+            dialog.error = Some("No file is selected for the move.".to_string());
+            self.rename_dialog = Some(dialog);
+            return;
+        };
+        dialog.checked_out = true;
+        dialog.submitting = true;
+        dialog.error = None;
+        self.file_op_errors.clear();
+        self.start(
+            Job::Move,
+            "user-move",
+            vec![entry.from_depot.clone(), entry.to_depot.clone()],
+        );
+        if self.busy.is_none() {
+            let reason = self.take_file_op_errors(
+                "The move command could not be started; see the Log.",
+            );
+            if let Some(slot) = index.and_then(|index| dialog.batch.get_mut(index)) {
+                slot.result = Some(Err(reason));
+            }
+            self.start_next_batch_rename(dialog);
+            return;
+        }
+        self.rename_dialog = Some(dialog);
+    }
+
+    fn finish_batch_move(&mut self, mut dialog: RenameDialog, error: bool) {
+        dialog.awaiting_checkout = false;
+        let index = dialog.batch_current;
+        if error {
+            let reason = self.take_file_op_errors(
+                "The move failed; the server message is shown in the Log.",
+            );
+            if let Some(slot) = index.and_then(|index| dialog.batch.get_mut(index)) {
+                slot.result = Some(Err(reason));
+            }
+        } else if let Some(i) = index {
+            if let Some(entry) = dialog.batch.get(i).cloned() {
+                let result = match copy_workspace_file(
+                    &entry.from_local,
+                    &entry.to_local,
+                    entry.confirm_overwrite,
+                ) {
+                    Ok(outcome) => {
+                        if entry.from_local != entry.to_local {
+                            self.move_source_locals.insert(
+                                entry.from_depot.clone(),
+                                entry.from_local.clone(),
+                            );
+                        }
+                        if let Some((parent, _)) = entry.to_depot.rsplit_once('/') {
+                            self.address = format!("{parent}/");
+                        }
+                        Ok(match outcome {
+                            WorkspaceCopy::Copied => format!(
+                                "Moved {} to {}; the old workspace file stays until submit.",
+                                entry.from_depot, entry.to_depot
+                            ),
+                            WorkspaceCopy::AlreadyPresent => format!(
+                                "Moved {} to {}; the workspace file was already in place.",
+                                entry.from_depot, entry.to_depot
+                            ),
+                            WorkspaceCopy::Unchanged => {
+                                format!("Moved {}", entry.from_depot)
+                            }
+                        })
+                    }
+                    Err(reason) => Err(format!(
+                        "The depot move succeeded, but the workspace copy could not be written: {reason}. Copy {} to {} before submitting.",
+                        entry.from_local, entry.to_local
+                    )),
+                };
+                if let Some(slot) = dialog.batch.get_mut(i) {
+                    slot.result = Some(result);
+                }
+            }
+        }
+        self.refresh_workspace_after_file_op = true;
+        self.start_next_batch_rename(dialog);
+    }
+
+    fn finish_rename_batch(&mut self, mut dialog: RenameDialog) {
+        dialog.submitting = false;
+        dialog.batch_current = None;
+        let total = dialog.batch.len();
+        let mut moved = 0usize;
+        let mut problems: Vec<String> = Vec::new();
+        for entry in &dialog.batch {
+            match &entry.result {
+                Some(Ok(message)) => {
+                    moved += 1;
+                    self.push(format!("Rename/Move {}: {message}", entry.from_depot), false);
+                }
+                Some(Err(reason)) => {
+                    self.push(
+                        format!("Rename/Move {}: {reason}", entry.from_depot),
+                        true,
+                    );
+                    let short = truncate_chars(
+                        reason.lines().next().unwrap_or(reason).trim(),
+                        100,
+                    );
+                    problems.push(format!("{} ({short})", entry.from_depot));
+                }
+                None => {
+                    let reason = entry
+                        .refusal
+                        .clone()
+                        .unwrap_or_else(|| "was not processed".to_string());
+                    self.push(
+                        format!("Rename/Move {}: {reason}", entry.from_depot),
+                        true,
+                    );
+                    problems.push(format!(
+                        "{} ({})",
+                        entry.from_depot,
+                        truncate_chars(&reason, 100)
+                    ));
+                }
+            }
+        }
+        let mut summary = format!("Renamed/moved {moved} of {total} selected file(s).");
+        if !problems.is_empty() {
+            summary.push_str(&format!(
+                " {} refused or failed: {}.",
+                problems.len(),
+                problems.join("; ")
+            ));
+        }
+        if let Some(notice) = &dialog.batch_notice {
+            summary.push(' ');
+            summary.push_str(notice);
+        }
+        self.status = summary.clone();
+        let warning = !problems.is_empty() || dialog.batch_notice.is_some();
+        self.note_batch_result("Rename/Move", &summary, warning);
+        if moved > 0 {
+            self.active_tab = MainTab::Pending;
+            self.refresh_pending(None);
+        }
+        self.rename_dialog = None;
+    }
+
     /// First step of a rename for a tracked-but-unopened file: check it out,
     /// then re-enter `apply_rename` so `user-move` sees an open source.
     fn finish_rename_checkout(&mut self, error: bool) {
@@ -38306,6 +38846,10 @@ impl App {
             self.file_op_errors.clear();
             return;
         };
+        if !dialog.batch.is_empty() {
+            self.finish_batch_rename_checkout(dialog, error);
+            return;
+        }
         dialog.awaiting_checkout = false;
         if error {
             dialog.submitting = false;
@@ -38325,6 +38869,10 @@ impl App {
             self.file_op_errors.clear();
             return;
         };
+        if !dialog.batch.is_empty() {
+            self.finish_batch_move(dialog, error);
+            return;
+        }
         dialog.submitting = false;
         if error {
             dialog.error = Some(self.take_file_op_errors(
@@ -38671,10 +39219,10 @@ impl App {
     }
 
     fn open_filetype_dialog(&mut self) {
-        let target = match self.action_target.take() {
-            Some(target) => target,
-            None => match self.selected_file_target() {
-                Ok(target) => target,
+        let targets = match self.take_action_file_targets() {
+            Some(targets) => targets,
+            None => match self.selected_file_target_batch("Change Filetype") {
+                Ok(targets) => targets,
                 Err(reason) => {
                     self.status = reason;
                     return;
@@ -38685,51 +39233,103 @@ impl App {
             self.status = "Another operation is running; wait for it to finish.".to_string();
             return;
         }
-        if let Some(reason) = self.filetype_reason_for(&target) {
-            self.status = reason;
-            return;
-        }
-        let current = if target.current_type.trim().is_empty() {
-            "text".to_string()
-        } else {
-            target.current_type.trim().to_string()
-        };
-        let (base, modifiers) = split_filetype(&current);
-        self.filetype_dialog = Some(FiletypeDialog {
-            depot: target.depot,
-            local: target.local,
-            label: target.label,
-            current_type: current,
-            base: if base.is_empty() {
+        if targets.len() == 1 {
+            let target = targets.into_iter().next().expect("one target");
+            if let Some(reason) = self.filetype_reason_for(&target) {
+                self.status = reason;
+                return;
+            }
+            let current = if target.current_type.trim().is_empty() {
                 "text".to_string()
             } else {
-                base
-            },
-            modifiers,
-            error: None,
-            submitting: false,
+                target.current_type.trim().to_string()
+            };
+            let (base, modifiers) = split_filetype(&current);
+            self.filetype_dialog = Some(FiletypeDialog {
+                depot: target.depot,
+                local: target.local,
+                label: target.label,
+                current_type: current,
+                base: if base.is_empty() {
+                    "text".to_string()
+                } else {
+                    base
+                },
+                modifiers,
+                error: None,
+                submitting: false,
+                ..FiletypeDialog::default()
+            });
+            return;
+        }
+        let total = targets.len();
+        let notice = (total > MULTI_FILE_LIMIT).then(|| {
+            format!(
+                "Change Filetype is limited to {MULTI_FILE_LIMIT} files; the first {MULTI_FILE_LIMIT} of {total} are listed."
+            )
+        });
+        let batch = targets
+            .into_iter()
+            .take(MULTI_FILE_LIMIT)
+            .map(|target| {
+                let current_type = if target.current_type.trim().is_empty() {
+                    "text".to_string()
+                } else {
+                    target.current_type.trim().to_string()
+                };
+                FiletypeBatchEntry {
+                    depot: target.depot,
+                    local: target.local,
+                    label: target.label,
+                    current_type,
+                    ..FiletypeBatchEntry::default()
+                }
+            })
+            .collect();
+        self.filetype_dialog = Some(FiletypeDialog {
+            base: "text".to_string(),
+            batch,
+            batch_notice: notice,
+            ..FiletypeDialog::default()
         });
     }
 
     fn filetype_validation(&self, dialog: &FiletypeDialog) -> (String, Option<String>) {
-        let new_type = render_filetype(&dialog.base, &dialog.modifiers);
-        if dialog.base.trim().is_empty() {
+        self.filetype_validation_entry(
+            &dialog.depot,
+            &dialog.current_type,
+            &dialog.base,
+            &dialog.modifiers,
+        )
+    }
+
+    fn filetype_validation_entry(
+        &self,
+        depot: &str,
+        current_type: &str,
+        base: &str,
+        modifiers: &BTreeSet<String>,
+    ) -> (String, Option<String>) {
+        let new_type = render_filetype(base, modifiers);
+        if base.trim().is_empty() {
             return (
                 new_type,
                 Some("Choose a base filetype (text or binary).".to_string()),
             );
         }
-        if dialog.base.contains('+') || dialog.base.chars().any(char::is_whitespace) {
+        if base.contains('+') || base.chars().any(char::is_whitespace) {
             return (
                 new_type,
                 Some("The base filetype must not contain spaces or '+'.".to_string()),
             );
         }
-        if !self
-            .pending
-            .iter()
-            .any(|file| file.depot == dialog.depot)
-        {
+        if depot.is_empty() {
+            return (
+                new_type,
+                Some("Select a depot file tracked in this workspace.".to_string()),
+            );
+        }
+        if !self.pending.iter().any(|file| file.depot == depot) {
             return (
                 new_type,
                 Some(
@@ -38738,10 +39338,10 @@ impl App {
                 ),
             );
         }
-        if let Some(reason) = filetype_storage_request_reason(&dialog.modifiers) {
+        if let Some(reason) = filetype_storage_request_reason(modifiers) {
             return (new_type, Some(reason));
         }
-        let (current_base, current_modifiers) = split_filetype(&dialog.current_type);
+        let (current_base, current_modifiers) = split_filetype(current_type);
         if new_type == render_filetype(&current_base, &current_modifiers) {
             return (
                 new_type,
@@ -38751,7 +39351,88 @@ impl App {
         (new_type, None)
     }
 
+    fn filetype_batch_previews(&self, dialog: &FiletypeDialog) -> Vec<Option<String>> {
+        dialog
+            .batch
+            .iter()
+            .map(|entry| {
+                let (_, error) = self.filetype_validation_entry(
+                    &entry.depot,
+                    &entry.current_type,
+                    &dialog.base,
+                    &dialog.modifiers,
+                );
+                if error.is_some() {
+                    return error;
+                }
+                if entry.local.trim().is_empty() {
+                    return Some(
+                        "The workspace path for this file could not be resolved; sync it first."
+                            .to_string(),
+                    );
+                }
+                None
+            })
+            .collect()
+    }
+
+    fn prepare_filetype_batch(&self, dialog: &mut FiletypeDialog) -> bool {
+        let previews = self.filetype_batch_previews(dialog);
+        let mut any_valid = false;
+        for (entry, error) in dialog.batch.iter_mut().zip(previews) {
+            if entry.result.is_some() {
+                continue;
+            }
+            if let Some(error) = error {
+                entry.refusal = Some(error.clone());
+                entry.result = Some(Err(format!("Refused: {error}")));
+            } else {
+                entry.refusal = None;
+                any_valid = true;
+            }
+        }
+        any_valid
+    }
+
+    fn filetype_command_cwd(local: &str) -> Option<String> {
+        // The core resolves `reopen` targets as cwd + basename, so run it with
+        // the file's own directory while passing the full depot path. This
+        // keeps nested workspace files working without changing the stored
+        // workspace root.
+        std::path::Path::new(local)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+            .map(|parent| {
+                if parent.is_absolute() {
+                    parent.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map(|current| current.join(parent))
+                        .unwrap_or_else(|_| parent.to_path_buf())
+                }
+            })
+            .map(|parent| parent.display().to_string())
+    }
+
     fn apply_filetype(&mut self, mut dialog: FiletypeDialog) {
+        if !dialog.batch.is_empty() {
+            if self.busy.is_some() {
+                dialog.error =
+                    Some("Another operation is running; wait for it to finish.".to_string());
+                self.filetype_dialog = Some(dialog);
+                return;
+            }
+            if !self.prepare_filetype_batch(&mut dialog) {
+                dialog.error = Some(
+                    "No selected file can change filetype with the current choice.".to_string(),
+                );
+                self.filetype_dialog = Some(dialog);
+                return;
+            }
+            dialog.error = None;
+            self.start_next_batch_filetype(dialog);
+            return;
+        }
         if self.busy.is_some() {
             dialog.error = Some("Another operation is running; wait for it to finish.".to_string());
             self.filetype_dialog = Some(dialog);
@@ -38766,23 +39447,7 @@ impl App {
         dialog.submitting = true;
         dialog.error = None;
         self.file_op_errors.clear();
-        // The core resolves `reopen` targets as cwd + basename, so run it with
-        // the file's own directory while passing the full depot path. This
-        // keeps nested workspace files working without changing the stored
-        // workspace root.
-        let cwd = std::path::Path::new(&dialog.local)
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
-            .map(|parent| {
-                if parent.is_absolute() {
-                    parent.to_path_buf()
-                } else {
-                    std::env::current_dir()
-                        .map(|current| current.join(parent))
-                        .unwrap_or_else(|_| parent.to_path_buf())
-                }
-            })
-            .map(|parent| parent.display().to_string());
+        let cwd = Self::filetype_command_cwd(&dialog.local);
         self.start_with_client_cwd(
             Job::ReopenType,
             "user-reopen",
@@ -38800,11 +39465,151 @@ impl App {
         self.filetype_dialog = Some(dialog);
     }
 
+    fn start_next_batch_filetype(&mut self, mut dialog: FiletypeDialog) {
+        let next = dialog
+            .batch
+            .iter()
+            .position(|entry| entry.result.is_none() && entry.refusal.is_none());
+        let Some(index) = next else {
+            self.finish_filetype_batch(dialog);
+            return;
+        };
+        dialog.batch_current = Some(index);
+        dialog.submitting = true;
+        dialog.error = None;
+        let entry = dialog.batch[index].clone();
+        dialog.depot = entry.depot.clone();
+        dialog.local = entry.local.clone();
+        dialog.label = entry.label.clone();
+        dialog.current_type = entry.current_type.clone();
+        let new_type = render_filetype(&dialog.base, &dialog.modifiers);
+        self.file_op_errors.clear();
+        let cwd = Self::filetype_command_cwd(&entry.local);
+        self.start_with_client_cwd(
+            Job::ReopenType,
+            "user-reopen",
+            vec!["-t".to_string(), new_type, entry.depot.clone()],
+            None,
+            None,
+            cwd,
+        );
+        if self.busy.is_none() {
+            let reason = self.take_file_op_errors(
+                "The filetype command could not be started; see the Log.",
+            );
+            if let Some(slot) = dialog.batch.get_mut(index) {
+                slot.result = Some(Err(reason));
+            }
+            self.start_next_batch_filetype(dialog);
+            return;
+        }
+        self.filetype_dialog = Some(dialog);
+    }
+
+    fn finish_batch_reopen_type(&mut self, mut dialog: FiletypeDialog, error: bool) {
+        let index = dialog.batch_current;
+        let new_type = render_filetype(&dialog.base, &dialog.modifiers);
+        if error {
+            let reason = self.take_file_op_errors(
+                "The filetype change failed; the server message is shown in the Log.",
+            );
+            if let Some(slot) = index.and_then(|index| dialog.batch.get_mut(index)) {
+                slot.result = Some(Err(reason));
+            }
+        } else if let Some(i) = index {
+            if let Some(entry) = dialog.batch.get(i).cloned() {
+                // The core accepted the reopen, so the open row can show the
+                // new type immediately for that specific file.
+                if let Some(file) = self
+                    .pending
+                    .iter_mut()
+                    .find(|file| file.depot == entry.depot)
+                {
+                    file.kind = new_type.clone();
+                }
+                if let Some(slot) = dialog.batch.get_mut(i) {
+                    slot.result = Some(Ok(format!(
+                        "Changed filetype of {} to {new_type}",
+                        entry.label
+                    )));
+                }
+            }
+            self.refresh_workspace_after_file_op = true;
+        }
+        self.start_next_batch_filetype(dialog);
+    }
+
+    fn finish_filetype_batch(&mut self, mut dialog: FiletypeDialog) {
+        dialog.submitting = false;
+        dialog.batch_current = None;
+        let total = dialog.batch.len();
+        let mut changed = 0usize;
+        let mut problems: Vec<String> = Vec::new();
+        for entry in &dialog.batch {
+            match &entry.result {
+                Some(Ok(message)) => {
+                    changed += 1;
+                    self.push(format!("Change Filetype {}: {message}", entry.depot), false);
+                }
+                Some(Err(reason)) => {
+                    self.push(
+                        format!("Change Filetype {}: {reason}", entry.depot),
+                        true,
+                    );
+                    let short = truncate_chars(
+                        reason.lines().next().unwrap_or(reason).trim(),
+                        100,
+                    );
+                    problems.push(format!("{} ({short})", entry.depot));
+                }
+                None => {
+                    let reason = entry
+                        .refusal
+                        .clone()
+                        .unwrap_or_else(|| "was not processed".to_string());
+                    self.push(
+                        format!("Change Filetype {}: {reason}", entry.depot),
+                        true,
+                    );
+                    problems.push(format!(
+                        "{} ({})",
+                        entry.depot,
+                        truncate_chars(&reason, 100)
+                    ));
+                }
+            }
+        }
+        let mut summary =
+            format!("Changed filetype of {changed} of {total} selected file(s).");
+        if !problems.is_empty() {
+            summary.push_str(&format!(
+                " {} refused or failed: {}.",
+                problems.len(),
+                problems.join("; ")
+            ));
+        }
+        if let Some(notice) = &dialog.batch_notice {
+            summary.push(' ');
+            summary.push_str(notice);
+        }
+        self.status = summary.clone();
+        let warning = !problems.is_empty() || dialog.batch_notice.is_some();
+        self.note_batch_result("Change Filetype", &summary, warning);
+        if changed > 0 {
+            self.refresh_pending(None);
+        }
+        self.filetype_dialog = None;
+    }
+
     fn finish_reopen_type(&mut self, error: bool) {
         let Some(mut dialog) = self.filetype_dialog.take() else {
             self.file_op_errors.clear();
             return;
         };
+        if !dialog.batch.is_empty() {
+            self.finish_batch_reopen_type(dialog, error);
+            return;
+        }
         dialog.submitting = false;
         if error {
             dialog.error = Some(self.take_file_op_errors(
@@ -38830,10 +39635,10 @@ impl App {
     }
 
     fn open_properties_dialog(&mut self) {
-        let target = match self.action_target.take() {
-            Some(target) => target,
-            None => match self.selected_file_target() {
-                Ok(target) => target,
+        let targets = match self.take_action_file_targets() {
+            Some(targets) => targets,
+            None => match self.selected_file_target_batch("File Properties") {
+                Ok(targets) => targets,
                 Err(reason) => {
                     self.status = reason;
                     return;
@@ -38844,6 +39649,25 @@ impl App {
             self.status = "Another operation is running; wait for it to finish.".to_string();
             return;
         }
+        if targets.len() > 1 {
+            let (entries, notice) = self.properties_batch_entries(targets);
+            let loading = entries.iter().any(|entry| entry.needs_fstat);
+            self.properties_dialog = Some(PropertiesDialog {
+                entries,
+                selected: 0,
+                notice,
+                loading,
+                ..PropertiesDialog::default()
+            });
+            if loading {
+                self.start_properties_batch_fetch();
+            }
+            return;
+        }
+        let target = targets
+            .into_iter()
+            .next()
+            .expect("one properties target");
         if let Some(reason) = self.properties_reason_for(&target) {
             self.status = reason;
             return;
@@ -38855,6 +39679,7 @@ impl App {
             loading: false,
             error: None,
             note: None,
+            ..PropertiesDialog::default()
         };
         if target.depot.is_empty() || !target.tracked {
             dialog.rows = self.local_property_rows(&target);
@@ -38913,6 +39738,147 @@ impl App {
         }
     }
 
+    fn property_entry_for_target(&self, target: &FileTarget) -> PropertyEntry {
+        let mut entry = PropertyEntry {
+            depot: target.depot.clone(),
+            label: target.label.clone(),
+            ..PropertyEntry::default()
+        };
+        if target.depot.is_empty() || !target.tracked {
+            entry.rows = self.local_property_rows(target);
+            entry.note = Some(
+                "This file is not tracked in the depot; only local workspace properties are shown."
+                    .to_string(),
+            );
+            return entry;
+        }
+        let pending_add = self
+            .pending
+            .iter()
+            .any(|file| file.depot == target.depot);
+        if !pending_add
+            && !self
+                .files
+                .iter()
+                .any(|file| file.depot == target.depot)
+        {
+            entry.rows = self.local_property_rows(target);
+            entry.note = Some(
+                "This file has no depot revision yet (open add/move); fstat returns a record only after submit."
+                    .to_string(),
+            );
+            return entry;
+        }
+        if !target.depot.starts_with("//depot/") {
+            entry.rows = self.local_property_rows(target);
+            entry.note = Some(
+                "The client core's fstat accepts only //depot paths; local workspace properties are shown."
+                    .to_string(),
+            );
+            return entry;
+        }
+        entry.needs_fstat = true;
+        entry.loading = true;
+        entry
+    }
+
+    fn properties_batch_entries(
+        &self,
+        targets: Vec<FileTarget>,
+    ) -> (Vec<PropertyEntry>, Option<String>) {
+        let total = targets.len();
+        let notice = (total > MULTI_FILE_LIMIT).then(|| {
+            format!(
+                "File Properties is limited to {MULTI_FILE_LIMIT} files; the first {MULTI_FILE_LIMIT} of {total} are listed."
+            )
+        });
+        let entries = targets
+            .into_iter()
+            .take(MULTI_FILE_LIMIT)
+            .map(|target| self.property_entry_for_target(&target))
+            .collect();
+        (entries, notice)
+    }
+
+    fn start_properties_batch_fetch(&mut self) {
+        let Some(dialog) = self.properties_dialog.as_mut() else {
+            return;
+        };
+        let arg_sets: Vec<Vec<String>> = dialog
+            .entries
+            .iter_mut()
+            .filter(|entry| entry.needs_fstat)
+            .map(|entry| {
+                entry.loading = true;
+                entry.error = None;
+                entry.note = None;
+                entry.rows.clear();
+                vec![
+                    "-T".to_string(),
+                    FSTAT_FIELDS.to_string(),
+                    entry.depot.clone(),
+                ]
+            })
+            .collect();
+        if arg_sets.is_empty() {
+            dialog.loading = false;
+            return;
+        }
+        dialog.loading = true;
+        self.fstat_buf.clear();
+        self.fstat_records.clear();
+        self.file_op_errors.clear();
+        self.start_batch(Job::FstatProps, "user-fstat", arg_sets);
+        if self.busy.is_none() {
+            let error = self.take_file_op_errors(
+                "The fstat command could not be started; see the Log.",
+            );
+            if let Some(dialog) = self.properties_dialog.as_mut() {
+                dialog.loading = false;
+                for entry in &mut dialog.entries {
+                    if entry.needs_fstat && entry.loading {
+                        entry.loading = false;
+                        entry.error = Some(error.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_fstat_props_batch(&mut self, mut dialog: PropertiesDialog, error: bool) {
+        dialog.loading = false;
+        let batch_error = if error {
+            Some(self.take_file_op_errors(
+                "The file properties could not be read; the server message is shown in the Log.",
+            ))
+        } else {
+            None
+        };
+        let records = std::mem::take(&mut self.fstat_records);
+        for entry in dialog.entries.iter_mut() {
+            if !entry.needs_fstat {
+                continue;
+            }
+            entry.loading = false;
+            let record = records
+                .iter()
+                .find(|fields| fields.get("depotFile") == Some(&entry.depot))
+                .cloned();
+            if let Some(fields) = record {
+                entry.rows = self.property_rows(&fields);
+                entry.note = Some(
+                    "Read-only values from fstat plus local workspace metadata.".to_string(),
+                );
+                entry.error = None;
+            } else {
+                entry.error = Some(batch_error.clone().unwrap_or_else(|| {
+                    "The server returned no fstat record for this file.".to_string()
+                }));
+            }
+        }
+        self.properties_dialog = Some(dialog);
+    }
+
     fn flush_fstat_record(&mut self) {
         if self.fstat_buf.is_empty() {
             return;
@@ -38927,6 +39893,10 @@ impl App {
             self.file_op_errors.clear();
             return;
         };
+        if !dialog.entries.is_empty() {
+            self.finish_fstat_props_batch(dialog, error);
+            return;
+        }
         dialog.loading = false;
         if error {
             dialog.error = Some(self.take_file_op_errors(
@@ -65810,8 +66780,29 @@ impl App {
                     menu.kind,
                     CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile
                 ) {
-                    let target = self.file_target_from_menu(menu);
-                    self.action_target = Some(target);
+                    match self.context_file_targets(menu) {
+                        Ok(targets) if targets.len() > 1 => {
+                            self.action_targets = Some(targets);
+                            self.action_target = None;
+                        }
+                        Ok(targets) if targets.len() == 1 => {
+                            self.action_target = targets.into_iter().next();
+                            self.action_targets = None;
+                        }
+                        Ok(_) => {
+                            self.action_target = None;
+                            self.action_targets = None;
+                        }
+                        Err(reason) => {
+                            self.action_target = None;
+                            self.action_targets = None;
+                            self.status = reason;
+                            return;
+                        }
+                    }
+                } else {
+                    self.action_target = None;
+                    self.action_targets = None;
                 }
                 self.handle_action(action);
             }
@@ -71957,10 +72948,183 @@ impl App {
         }
     }
 
+    fn rename_batch_dialog(&mut self, ctx: &egui::Context, mut dialog: RenameDialog) {
+        let previews = self.rename_batch_previews(&dialog);
+        let idle = self.busy.is_none() && !dialog.submitting;
+        let valid_count = dialog
+            .batch
+            .iter()
+            .zip(&previews)
+            .filter(|(entry, preview)| entry.result.is_none() && preview.error.is_none())
+            .count();
+        let geometry = self.rename_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(RENAME_DEFAULT_POS.0, RENAME_DEFAULT_POS.1),
+                Vec2::new(RENAME_DEFAULT_SIZE.0, RENAME_DEFAULT_SIZE.1),
+            )
+        });
+        let title = format!("Rename/Move: {} files", dialog.batch.len());
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let response = egui::Window::new(title)
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([620.0, 340.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                if let Some(notice) = &dialog.batch_notice {
+                    ui.label(RichText::new(notice).color(theme_warning()));
+                }
+                ui.label(
+                    RichText::new(
+                        "Every listed file is validated separately. Files that cannot be moved are named with the reason in the result summary.",
+                    )
+                    .color(theme_text_dim()),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("rename-batch-rows")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for (index, entry) in dialog.batch.iter_mut().enumerate() {
+                            let preview = &previews[index];
+                            ui.push_id(index, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&entry.from_depot)
+                                            .monospace()
+                                            .strong()
+                                            .color(theme_text()),
+                                    );
+                                });
+                                if let Some(result) = &entry.result {
+                                    let (text, color) = match result {
+                                        Ok(message) => (message.clone(), theme_text_soft()),
+                                        Err(reason) => (reason.clone(), theme_error()),
+                                    };
+                                    ui.label(RichText::new(text).color(color));
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Name");
+                                        ui.add_enabled(
+                                            !dialog.submitting,
+                                            egui::TextEdit::singleline(&mut entry.new_name)
+                                                .desired_width(150.0),
+                                        );
+                                        ui.label("Location");
+                                        ui.add_enabled(
+                                            !dialog.submitting,
+                                            egui::TextEdit::singleline(&mut entry.new_location)
+                                                .desired_width(300.0),
+                                        );
+                                    });
+                                    if !preview.to_depot.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Destination: {}",
+                                                preview.to_depot
+                                            ))
+                                            .monospace()
+                                            .color(theme_text_dim()),
+                                        );
+                                    }
+                                    if preview.destination_exists && !dialog.submitting {
+                                        ui.checkbox(
+                                            &mut entry.confirm_overwrite,
+                                            "Overwrite the existing destination",
+                                        );
+                                    }
+                                    if let Some(error) = preview.error.as_ref() {
+                                        ui.label(RichText::new(error).color(theme_warning()));
+                                    }
+                                }
+                                ui.separator();
+                            });
+                        }
+                    });
+                if dialog.submitting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Moving files…").color(theme_text_dim()));
+                    });
+                }
+                if let Some(error) = dialog.error.as_ref() {
+                    ui.label(RichText::new(error).color(theme_error()));
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                idle && valid_count > 0,
+                                egui::Button::new(format!(
+                                    "Rename/Move {valid_count} file(s)"
+                                )),
+                            )
+                            .on_disabled_hover_text(
+                                "Fix the listed refusals, wait for the running command, or enter a valid destination for at least one file.",
+                            )
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui
+                            .add_enabled(!dialog.submitting, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if apply {
+            self.apply_rename(dialog);
+            return;
+        }
+        if cancel {
+            self.rename_dialog = None;
+            return;
+        }
+        if !open {
+            if dialog.submitting {
+                self.rename_dialog = Some(dialog);
+            } else {
+                self.rename_dialog = None;
+            }
+            return;
+        }
+        self.rename_dialog = Some(dialog);
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if rect.width() > 1.0
+                && rect.height() > 1.0
+                && self
+                    .rename_geometry
+                    .map(|saved| {
+                        (saved.min - rect.min).length() > 0.5
+                            || (saved.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true)
+            {
+                self.rename_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+    }
+
     fn rename_move_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.rename_dialog.take() else {
             return;
         };
+        if !dialog.batch.is_empty() {
+            self.rename_batch_dialog(ctx, dialog);
+            return;
+        }
         let preview = self.rename_validation(&dialog);
         let idle = self.busy.is_none() && !dialog.submitting;
         let geometry = self.rename_geometry.unwrap_or_else(|| {
@@ -72881,10 +74045,239 @@ impl App {
         }
     }
 
+    fn change_filetype_batch_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        mut dialog: FiletypeDialog,
+    ) {
+        let previews = self.filetype_batch_previews(&dialog);
+        let new_type = render_filetype(&dialog.base, &dialog.modifiers);
+        let idle = self.busy.is_none() && !dialog.submitting;
+        let valid_count = dialog
+            .batch
+            .iter()
+            .zip(&previews)
+            .filter(|(entry, error)| entry.result.is_none() && error.is_none())
+            .count();
+        let geometry = self.filetype_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(FILETYPE_DEFAULT_POS.0, FILETYPE_DEFAULT_POS.1),
+                Vec2::new(FILETYPE_DEFAULT_SIZE.0, FILETYPE_DEFAULT_SIZE.1),
+            )
+        });
+        let title = format!("Change Filetype: {} files", dialog.batch.len());
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let mut typemap_requested = false;
+        let response = egui::Window::new(title)
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([560.0, 340.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                if let Some(notice) = &dialog.batch_notice {
+                    ui.label(RichText::new(notice).color(theme_warning()));
+                }
+                ui.label(
+                    RichText::new(
+                        "Choose one base type and modifier set; each listed file is checked and applied separately.",
+                    )
+                    .color(theme_text_dim()),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Base type:");
+                    egui::ComboBox::from_id_salt("filetype-batch-base")
+                        .selected_text(dialog.base.as_str())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for base in ["text", "binary", "utf16", "unicode"] {
+                                ui.selectable_value(
+                                    &mut dialog.base,
+                                    base.to_string(),
+                                    base,
+                                );
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("Modifiers").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (modifier, label) in FILETYPE_MODIFIERS {
+                        let mut checked = dialog.modifiers.contains(modifier);
+                        if modifier == "C" {
+                            ui.add_enabled(false, egui::Checkbox::new(&mut checked, label))
+                                .on_hover_text(
+                                    "The server assigns this marker when it maps a type; a file request cannot set it.",
+                                );
+                            continue;
+                        }
+                        if ui.checkbox(&mut checked, label).changed() {
+                            if checked {
+                                dialog.modifiers.insert(modifier.to_string());
+                            } else {
+                                dialog.modifiers.remove(modifier);
+                            }
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("New filetype:");
+                    ui.label(
+                        RichText::new(new_type.as_str())
+                            .monospace()
+                            .color(theme_accent()),
+                    );
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("filetype-batch-rows")
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for (index, entry) in dialog.batch.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&entry.depot)
+                                            .monospace()
+                                            .strong()
+                                            .color(theme_text()),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "current: {}",
+                                            entry.current_type
+                                        ))
+                                        .monospace()
+                                        .color(theme_text_dim()),
+                                    );
+                                });
+                                if let Some(result) = &entry.result {
+                                    let (text, color) = match result {
+                                        Ok(message) => (message.clone(), theme_text_soft()),
+                                        Err(reason) => (reason.clone(), theme_error()),
+                                    };
+                                    ui.label(RichText::new(text).color(color));
+                                } else if let Some(error) = previews[index].as_ref() {
+                                    ui.label(RichText::new(error).color(theme_warning()));
+                                }
+                                ui.separator();
+                            });
+                        }
+                    });
+                if dialog.submitting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Applying…").color(theme_text_dim()));
+                    });
+                }
+                if let Some(error) = dialog.error.as_ref() {
+                    ui.label(RichText::new(error).color(theme_error()));
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                idle && valid_count > 0,
+                                egui::Button::new(format!(
+                                    "Apply to {valid_count} file(s)"
+                                )),
+                            )
+                            .on_disabled_hover_text(
+                                "Fix the listed refusals, wait for the running command, or make a type change that applies to at least one file.",
+                            )
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui
+                            .add_enabled(!dialog.submitting, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !dialog.submitting,
+                                egui::Button::new("Edit server typemap…"),
+                            )
+                            .clicked()
+                        {
+                            typemap_requested = true;
+                        }
+                    });
+                });
+            });
+        if typemap_requested {
+            if self.typemap_editor.is_some() {
+                self.status = "The File Types (Typemap) window is already open.".to_string();
+                self.filetype_dialog = Some(dialog);
+                return;
+            }
+            if let Some(reason) = self.typemap_reason() {
+                dialog.error = Some(reason);
+                self.filetype_dialog = Some(dialog);
+                return;
+            }
+            self.typemap_test_path = dialog
+                .batch
+                .first()
+                .map(|entry| entry.depot.clone())
+                .unwrap_or_default();
+            self.mark_ui_dirty();
+            self.filetype_dialog = None;
+            self.open_typemap_editor();
+            return;
+        }
+        if apply {
+            self.apply_filetype(dialog);
+            return;
+        }
+        if cancel {
+            self.filetype_dialog = None;
+            return;
+        }
+        if !open {
+            if dialog.submitting {
+                self.filetype_dialog = Some(dialog);
+            } else {
+                self.filetype_dialog = None;
+            }
+            return;
+        }
+        self.filetype_dialog = Some(dialog);
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if rect.width() > 1.0
+                && rect.height() > 1.0
+                && self
+                    .filetype_geometry
+                    .map(|saved| {
+                        (saved.min - rect.min).length() > 0.5
+                            || (saved.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true)
+            {
+                self.filetype_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+    }
+
     fn change_filetype_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.filetype_dialog.take() else {
             return;
         };
+        if !dialog.batch.is_empty() {
+            self.change_filetype_batch_dialog(ctx, dialog);
+            return;
+        }
         let (new_type, validation_error) = self.filetype_validation(&dialog);
         let idle = self.busy.is_none() && !dialog.submitting;
         let geometry = self.filetype_geometry.unwrap_or_else(|| {
@@ -73083,10 +74476,233 @@ impl App {
         }
     }
 
+    fn file_properties_multi_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        mut dialog: PropertiesDialog,
+    ) {
+        let idle = self.busy.is_none();
+        let refreshable = dialog.entries.iter().any(|entry| entry.needs_fstat);
+        let geometry = self.properties_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(PROPERTIES_DEFAULT_POS.0, PROPERTIES_DEFAULT_POS.1),
+                Vec2::new(PROPERTIES_DEFAULT_SIZE.0, PROPERTIES_DEFAULT_SIZE.1),
+            )
+        });
+        let title = format!("File Properties: {} files", dialog.entries.len());
+        let mut open = true;
+        let mut close = false;
+        let mut refresh = false;
+        let mut copy_selected: Option<String> = None;
+        let response = egui::Window::new(title)
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([
+                geometry.width().max(780.0),
+                geometry.height().max(520.0),
+            ])
+            .min_size([720.0, 520.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                if let Some(notice) = &dialog.notice {
+                    ui.label(RichText::new(notice).color(theme_warning()));
+                }
+                ui.horizontal(|ui| {
+                    let can_refresh = idle && refreshable && !dialog.loading;
+                    if ui
+                        .add_enabled(can_refresh, egui::Button::new("Refresh"))
+                        .on_disabled_hover_text(
+                            "Only depot files have fstat properties to refresh.",
+                        )
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                    if ui.button("Copy Selected").clicked() {
+                        dialog.selected = dialog
+                            .selected
+                            .min(dialog.entries.len().saturating_sub(1));
+                        copy_selected = dialog.entries.get(dialog.selected).map(
+                            |entry| {
+                                entry
+                                    .rows
+                                    .iter()
+                                    .map(|(label, value)| {
+                                        format!("{label}: {value}")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            },
+                        );
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                ui.separator();
+                let labels: Vec<(String, String, String)> = dialog
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        let status = if entry.loading {
+                            "loading…".to_string()
+                        } else if entry.error.is_some() {
+                            "unavailable".to_string()
+                        } else if entry.rows.is_empty() {
+                            "no data".to_string()
+                        } else {
+                            format!("{} rows", entry.rows.len())
+                        };
+                        (entry.label.clone(), entry.depot.clone(), status)
+                    })
+                    .collect();
+                let body_height = 360.0;
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(235.0, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("file-properties-list")
+                                .auto_shrink([false, false])
+                                .max_height(body_height)
+                                .show(ui, |ui| {
+                                    for (index, (label, depot, status)) in
+                                        labels.iter().enumerate()
+                                    {
+                                        let text = format!(
+                                            "{label}\n{status}\n{depot}"
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                dialog.selected == index,
+                                                text,
+                                            )
+                                            .clicked()
+                                        {
+                                            dialog.selected = index;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        dialog.selected = dialog
+                            .selected
+                            .min(dialog.entries.len().saturating_sub(1));
+                        let entry = &dialog.entries[dialog.selected];
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&entry.label)
+                                    .strong()
+                                    .size(14.0)
+                                    .color(theme_text()),
+                            );
+                            ui.label(
+                                RichText::new(&entry.depot)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme_text_dim()),
+                            );
+                        });
+                        if entry.loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Reading fstat…")
+                                        .color(theme_text_dim()),
+                                );
+                            });
+                        }
+                        if let Some(note) = entry.note.as_ref() {
+                            ui.label(RichText::new(note).color(theme_text_dim()));
+                            ui.add_space(4.0);
+                        }
+                        if let Some(error) = entry.error.as_ref() {
+                            ui.label(RichText::new(error).color(theme_error()));
+                            ui.add_space(4.0);
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("file-properties-batch-rows")
+                            .auto_shrink([false, false])
+                            .max_height((body_height - 48.0).max(80.0))
+                            .show(ui, |ui| {
+                                for (label, value) in &entry.rows {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(label.as_str())
+                                                .strong()
+                                                .color(theme_text_soft()),
+                                        );
+                                        if ui.small_button("Copy").clicked() {
+                                            ui.ctx().copy_text(value.clone());
+                                        }
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(value.as_str())
+                                                .monospace()
+                                                .color(theme_text()),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(4.0);
+                                }
+                                if entry.rows.is_empty()
+                                    && !entry.loading
+                                    && entry.error.is_none()
+                                {
+                                    ui.label(
+                                        RichText::new("No properties are available.")
+                                            .color(theme_text_dim()),
+                                    );
+                                }
+                            });
+                    });
+                });
+            });
+        if let Some(text) = copy_selected {
+            ctx.copy_text(text);
+        }
+        if refresh {
+            self.properties_dialog = Some(dialog);
+            self.refresh_properties();
+            return;
+        }
+        if close || !open {
+            self.properties_dialog = None;
+            return;
+        }
+        self.properties_dialog = Some(dialog);
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if rect.width() > 1.0
+                && rect.height() > 1.0
+                && self
+                    .properties_geometry
+                    .map(|saved| {
+                        (saved.min - rect.min).length() > 0.5
+                            || (saved.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true)
+            {
+                self.properties_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+    }
+
     fn file_properties_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.properties_dialog.take() else {
             return;
         };
+        if !dialog.entries.is_empty() {
+            self.file_properties_multi_dialog(ctx, dialog);
+            return;
+        }
         let idle = self.busy.is_none();
         let refreshable = !dialog.depot.is_empty()
             && dialog.depot.starts_with("//depot/")
@@ -73222,6 +74838,17 @@ impl App {
 
     /// Re-run fstat for the currently displayed properties dialog.
     fn refresh_properties(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        if self
+            .properties_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.entries.is_empty())
+        {
+            self.start_properties_batch_fetch();
+            return;
+        }
         let Some(depot) = self
             .properties_dialog
             .as_ref()
@@ -73230,9 +74857,6 @@ impl App {
         else {
             return;
         };
-        if self.busy.is_some() {
-            return;
-        }
         self.fstat_buf.clear();
         self.fstat_records.clear();
         self.file_op_errors.clear();
@@ -94789,6 +96413,393 @@ mod file_ops_tests {
         assert_eq!(row_value(&rows, "Size (depot)"), "not reported by fstat");
         assert_eq!(row_value(&rows, "Size (workspace)"), "8 bytes");
         assert_eq!(row_value(&rows, "Digest"), "not reported by fstat");
+    }
+
+    fn select_file_rows(app: &mut App, indices: &[usize]) {
+        app.active_tab = MainTab::Files;
+        app.selected_rows[MainTab::Files.index()] =
+            indices.iter().copied().collect();
+        app.selected_row[MainTab::Files.index()] = indices.last().copied();
+    }
+
+    #[test]
+    fn rename_batch_lists_every_target_and_refuses_locked_and_existing_destination() {
+        let dir = TestDir::new("rename-batch-prepare");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let (mut app, _settings) = test_app("rename-batch-prepare");
+        app.cwd = dir.path().display().to_string();
+        app.client_root = Some(dir.path().display().to_string());
+        app.files.push(entry("//depot/a.txt", "text"));
+        app.files.push(entry("//depot/b.txt", "text"));
+        app.files.push(entry("//depot/taken.txt", "text"));
+        app.have_local
+            .insert("//depot/a.txt".to_string(), a.display().to_string());
+        app.have_local
+            .insert("//depot/b.txt".to_string(), b.display().to_string());
+        app.pending.push(FileEntry {
+            depot: "//depot/a.txt".to_string(),
+            action: "edit".to_string(),
+            change: 3,
+            kind: "text".to_string(),
+            ..FileEntry::default()
+        });
+        select_file_rows(&mut app, &[0, 1]);
+
+        app.open_rename_dialog();
+        let dialog = app.rename_dialog.as_ref().expect("batch dialog");
+        assert_eq!(dialog.batch.len(), 2);
+        assert_eq!(dialog.batch[0].from_depot, "//depot/a.txt");
+        assert_eq!(dialog.batch[1].from_depot, "//depot/b.txt");
+        assert_eq!(dialog.batch[1].new_name, "b.txt");
+
+        let mut dialog = dialog.clone();
+        dialog.batch[0].new_name = "a-moved.txt".to_string();
+        dialog.batch[1].new_name = "taken.txt".to_string();
+        assert!(!app.prepare_rename_batch(&mut dialog));
+        let a_reason = dialog.batch[0].refusal.clone().unwrap_or_default();
+        let b_reason = dialog.batch[1].refusal.clone().unwrap_or_default();
+        assert!(a_reason.contains("changelist 3"), "{a_reason}");
+        assert!(
+            b_reason.contains("destination already exists"),
+            "{b_reason}"
+        );
+
+        dialog.batch[1].new_name = "moved.txt".to_string();
+        dialog.batch[1].result = None;
+        dialog.batch[1].refusal = None;
+        assert!(app.prepare_rename_batch(&mut dialog));
+        assert!(dialog.batch[0].refusal.is_some());
+        assert!(dialog.batch[1].refusal.is_none());
+        assert_eq!(dialog.batch[1].to_depot, "//depot/moved.txt");
+        assert_eq!(
+            dialog.batch[1].to_local,
+            dir.join("moved.txt").display().to_string()
+        );
+    }
+
+    #[test]
+    fn rename_batch_detects_two_files_mapping_to_the_same_destination() {
+        let dir = TestDir::new("rename-batch-collision");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let (mut app, _settings) = test_app("rename-batch-collision");
+        app.cwd = dir.path().display().to_string();
+        app.client_root = Some(dir.path().display().to_string());
+        app.files.push(entry("//depot/a.txt", "text"));
+        app.files.push(entry("//depot/b.txt", "text"));
+        app.have_local
+            .insert("//depot/a.txt".to_string(), a.display().to_string());
+        app.have_local
+            .insert("//depot/b.txt".to_string(), b.display().to_string());
+        select_file_rows(&mut app, &[0, 1]);
+        app.open_rename_dialog();
+        let mut dialog = app.rename_dialog.clone().expect("batch dialog");
+        dialog.batch[0].new_name = "same.txt".to_string();
+        dialog.batch[1].new_name = "same.txt".to_string();
+
+        // The first row is valid; the second is refused as a collision.
+        assert!(app.prepare_rename_batch(&mut dialog));
+        assert!(
+            dialog.batch[1]
+                .refusal
+                .as_deref()
+                .unwrap_or("")
+                .contains("also used by another selected file"),
+            "{:?}",
+            dialog.batch[1].refusal
+        );
+    }
+
+    #[test]
+    fn rename_batch_summary_reports_per_file_results() {
+        let dir = TestDir::new("rename-batch-summary");
+        let source = dir.join("b.txt");
+        let destination = dir.join("moved.txt");
+        std::fs::write(&source, b"b").unwrap();
+        let (mut app, _settings) = test_app("rename-batch-summary");
+        app.busy = Some(Job::Move);
+        app.rename_dialog = Some(RenameDialog {
+            batch_current: Some(1),
+            batch: vec![
+                RenameBatchEntry {
+                    from_depot: "//depot/a.txt".to_string(),
+                    result: Some(Err(
+                        "Refused: This file is open in changelist 3.".to_string()
+                    )),
+                    ..RenameBatchEntry::default()
+                },
+                RenameBatchEntry {
+                    from_depot: "//depot/b.txt".to_string(),
+                    from_local: source.display().to_string(),
+                    to_depot: "//depot/moved.txt".to_string(),
+                    to_local: destination.display().to_string(),
+                    ..RenameBatchEntry::default()
+                },
+            ],
+            ..RenameDialog::default()
+        });
+        app.finish_move(false);
+        assert!(app.rename_dialog.is_none());
+        assert!(destination.is_file());
+        assert!(
+            app.status.contains("Renamed/moved 1 of 2"),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.status.contains("1 refused or failed"),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains("changelist 3"), "{}", app.status);
+        assert!(app
+            .notifications
+            .iter()
+            .any(|notification| notification.title == "Rename/Move"));
+    }
+
+    #[test]
+    fn filetype_batch_lists_every_target_and_refuses_unopened_files() {
+        let dir = TestDir::new("filetype-batch-prepare");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let (mut app, _settings) = test_app("filetype-batch-prepare");
+        app.cwd = dir.path().display().to_string();
+        app.client_root = Some(dir.path().display().to_string());
+        app.files.push(entry("//depot/a.txt", "text"));
+        app.files.push(entry("//depot/b.txt", "binary"));
+        app.have_local
+            .insert("//depot/a.txt".to_string(), a.display().to_string());
+        app.have_local
+            .insert("//depot/b.txt".to_string(), b.display().to_string());
+        app.pending.push(entry("//depot/a.txt", "text"));
+        select_file_rows(&mut app, &[0, 1]);
+
+        app.open_filetype_dialog();
+        let mut dialog = app.filetype_dialog.clone().expect("batch dialog");
+        assert_eq!(dialog.batch.len(), 2);
+        assert_eq!(dialog.batch[0].current_type, "text");
+        assert_eq!(dialog.batch[1].current_type, "binary");
+        dialog.modifiers = BTreeSet::from(["x".to_string()]);
+        assert!(app.prepare_filetype_batch(&mut dialog));
+        assert!(dialog.batch[0].refusal.is_none());
+        assert!(
+            dialog.batch[1]
+                .refusal
+                .as_deref()
+                .unwrap_or("")
+                .contains("no longer open"),
+            "{:?}",
+            dialog.batch[1].refusal
+        );
+    }
+
+    #[test]
+    fn filetype_batch_summary_reports_success_and_failure() {
+        let dir = TestDir::new("filetype-batch-summary");
+        let local = dir.join("a.txt");
+        std::fs::write(&local, b"content").unwrap();
+        let (mut app, _settings) = test_app("filetype-batch-summary");
+        app.busy = Some(Job::ReopenType);
+        app.pending.push(entry("//depot/a.txt", "text"));
+        app.filetype_dialog = Some(FiletypeDialog {
+            base: "text".to_string(),
+            modifiers: BTreeSet::from(["x".to_string()]),
+            batch_current: Some(1),
+            batch: vec![
+                FiletypeBatchEntry {
+                    depot: "//depot/b.txt".to_string(),
+                    current_type: "text".to_string(),
+                    result: Some(Err(
+                        "Refused: The file is no longer open; refresh Pending and check it out again."
+                            .to_string(),
+                    )),
+                    ..FiletypeBatchEntry::default()
+                },
+                FiletypeBatchEntry {
+                    depot: "//depot/a.txt".to_string(),
+                    local: local.display().to_string(),
+                    label: "a.txt".to_string(),
+                    current_type: "text".to_string(),
+                    ..FiletypeBatchEntry::default()
+                },
+            ],
+            ..FiletypeDialog::default()
+        });
+        app.finish_reopen_type(false);
+        assert!(app.filetype_dialog.is_none());
+        assert_eq!(app.pending[0].kind, "text+x");
+        assert!(
+            app.status.contains("Changed filetype of 1 of 2"),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.status.contains("1 refused or failed"),
+            "{}",
+            app.status
+        );
+        assert!(app
+            .notifications
+            .iter()
+            .any(|notification| notification.title == "Change Filetype"));
+    }
+
+    #[test]
+    fn multi_file_context_actions_allow_the_batch_instead_of_refusing() {
+        let (app, _settings) = test_app("file-context-batch-reason");
+        let menu = CtxMenu {
+            pos: Pos2::ZERO,
+            kind: CtxKind::FileRow,
+            target: "//depot/a.txt".to_string(),
+            name: "a.txt".to_string(),
+            workspace_path: "//depot/a.txt".to_string(),
+            depot_path: "//depot/a.txt".to_string(),
+            tracked: true,
+            paths: vec!["//depot/a.txt".to_string(), "//depot/b.txt".to_string()],
+            change: None,
+            submenu: Vec::new(),
+        };
+        assert!(app.rename_context_reason(&menu).is_none());
+        assert!(app.filetype_context_reason(&menu).is_none());
+        assert!(app.properties_context_reason(&menu).is_none());
+    }
+
+    #[test]
+    fn properties_batch_keeps_local_rows_and_names_every_file() {
+        let dir = TestDir::new("properties-batch-local");
+        let tracked = dir.join("a.txt");
+        let local_only = dir.join("scratch.txt");
+        std::fs::write(&tracked, b"abc").unwrap();
+        std::fs::write(&local_only, b"scratch").unwrap();
+        let (mut app, _settings) = test_app("properties-batch-local");
+        app.cwd = dir.path().display().to_string();
+        app.client_root = Some(dir.path().display().to_string());
+        app.files.push(entry("//depot/a.txt", "text"));
+        app.have_local
+            .insert("//depot/a.txt".to_string(), tracked.display().to_string());
+
+        let a = FileTarget {
+            depot: "//depot/a.txt".to_string(),
+            local: tracked.display().to_string(),
+            tracked: true,
+            label: "a.txt".to_string(),
+            ..FileTarget::default()
+        };
+        let scratch = FileTarget {
+            depot: String::new(),
+            local: local_only.display().to_string(),
+            tracked: false,
+            label: "scratch.txt".to_string(),
+            ..FileTarget::default()
+        };
+        let (entries, notice) = app.properties_batch_entries(vec![a, scratch]);
+        assert!(notice.is_none());
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].needs_fstat);
+        assert!(entries[0].rows.is_empty());
+        assert!(!entries[1].needs_fstat);
+        assert_eq!(
+            row_value(&entries[1].rows, "Size"),
+            format!("{} bytes", b"scratch".len())
+        );
+        assert_eq!(
+            row_value(&entries[1].rows, "Depot path"),
+            "not tracked in the depot"
+        );
+        assert!(entries[1]
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("not tracked"));
+    }
+
+    #[test]
+    fn properties_batch_reports_each_fstat_record_and_refuses_missing_ones() {
+        let dir = TestDir::new("properties-batch-finish");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"abc").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let (mut app, _settings) = test_app("properties-batch-finish");
+        app.cwd = dir.path().display().to_string();
+        app.client_root = Some(dir.path().display().to_string());
+        app.files.push(entry("//depot/a.txt", "text"));
+        app.files.push(entry("//depot/b.txt", "text"));
+        let target = |depot: &str, local: &std::path::Path| FileTarget {
+            depot: depot.to_string(),
+            local: local.display().to_string(),
+            tracked: true,
+            label: basename(depot).to_string(),
+            ..FileTarget::default()
+        };
+        let (entries, _) = app.properties_batch_entries(vec![
+            target("//depot/a.txt", &a),
+            target("//depot/b.txt", &b),
+        ]);
+        app.properties_dialog = Some(PropertiesDialog {
+            entries,
+            selected: 0,
+            loading: true,
+            ..PropertiesDialog::default()
+        });
+        let mut fields = BTreeMap::new();
+        fields.insert("depotFile".to_string(), "//depot/a.txt".to_string());
+        fields.insert("clientFile".to_string(), a.display().to_string());
+        fields.insert("headRev".to_string(), "4".to_string());
+        fields.insert("headType".to_string(), "text".to_string());
+        app.fstat_records.push(fields);
+
+        app.finish_fstat_props(false);
+        let dialog = app.properties_dialog.as_ref().expect("properties stays open");
+        assert_eq!(dialog.entries.len(), 2);
+        assert_eq!(
+            row_value(&dialog.entries[0].rows, "Head revision"),
+            "#4"
+        );
+        assert_eq!(
+            row_value(&dialog.entries[0].rows, "Digest"),
+            "not reported by fstat"
+        );
+        assert!(dialog.entries[0].error.is_none());
+        let missing = dialog.entries[1]
+            .error
+            .as_deref()
+            .unwrap_or_default();
+        assert!(missing.contains("no fstat record"), "{missing}");
+        assert!(dialog.entries[1].needs_fstat);
+        assert!(dialog.entries[1].rows.is_empty());
+    }
+
+    #[test]
+    fn properties_batch_bound_is_named_in_the_notice() {
+        let dir = TestDir::new("properties-batch-bound");
+        let (app, _settings) = test_app("properties-batch-bound");
+        let targets: Vec<FileTarget> = (0..MULTI_FILE_LIMIT + 3)
+            .map(|index| {
+                let local = dir.join(&format!("f{index}.txt"));
+                std::fs::write(&local, b"x").unwrap();
+                FileTarget {
+                    depot: format!("//depot/f{index}.txt"),
+                    local: local.display().to_string(),
+                    tracked: true,
+                    label: format!("f{index}.txt"),
+                    ..FileTarget::default()
+                }
+            })
+            .collect();
+        let (entries, notice) = app.properties_batch_entries(targets);
+        assert_eq!(entries.len(), MULTI_FILE_LIMIT);
+        let notice = notice.expect("bound notice");
+        assert!(notice.contains("limited to 20"), "{notice}");
+        assert!(notice.contains("23"), "{notice}");
     }
 }
 

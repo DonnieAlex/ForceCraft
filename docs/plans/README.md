@@ -69,6 +69,14 @@ verified defect is found.
   entries with an explicit reason, `fcc topology`, and a read-only desktop
   Topology panel over the same live registry. Metadata only: no promotion,
   fencing or lock movement, which remain #688/#689. `[PENDING]` until gated.
+- **#675 (P1, batch 21)** — DVCS transfer M1-M4: repository `init`/`clone`,
+  `fetch` and fast-forward-only atomic `push` with package validation,
+  client-side `remote`/`remotes` records, and offline `zip`/`unzip` over the
+  internal `forcecraft-repo-package 1` format. Repository-scoped read/write
+  protections apply; GUI transfer dialogs, forced updates/deletes, progress
+  and cancellation, graph ref listing, and a reference archive compatibility
+  fixture remain unsupported. `[PENDING]` until gated; evidence EV-010
+  1691-1700.
 - **#688 (P2, batch 20)** — replication B: operator-driven failover. `fcc
   failover fence` raises the epoch and fences the old master with an explicit
   stale-master refusal while keeping reads; `catchup` verifies a signed

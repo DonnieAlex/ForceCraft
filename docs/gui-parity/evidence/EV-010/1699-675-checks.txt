@@ -1,0 +1,26 @@
+#675 checks
+
+Server lib and bin tests:
+  lib: 255 passed, 0 failed
+  bin: 524 passed, 0 failed, 1 ignored
+
+Client tests:
+  lib: 145 passed, 0 failed
+  bin: 75 passed, 0 failed
+  golden: 10 passed, 0 failed
+
+Workspace check:
+  cargo check --workspace passed (server, client and GUI compile).
+
+Parity harnesses against release binaries:
+  scripts/parity.sh --fcc-only: 42 passed, 0 failed, 42 total
+  scripts/parity-authz.sh --fcc-only: 70 passed, 0 failed, 70 total
+  P4D_BIN=<reference server> scripts/parity-server.sh: 81 passed, 0 failed, 81 total
+
+Prose and diff:
+  scripts/check-original-prose.sh: original-prose: ok
+  git diff --check: ok
+
+GUI code was not changed, so no GUI test run was added for this lane.
+Evidence files 1691-1700 are named in this directory's README; the evidence
+index check passes with the contiguous numbered set through 1700.

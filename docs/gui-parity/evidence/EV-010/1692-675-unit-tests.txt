@@ -1,0 +1,34 @@
+#675 focused unit tests
+
+Shared package tests run in both server and client crates:
+- package_round_trips_and_checks_digest_and_size
+- unknown_marker_and_bad_fields_are_refused_explicitly
+- manifest_validation_rejects_unsafe_names_and_duplicate_refs
+- empty_package_with_no_refs_is_valid
+
+Server library and binary:
+- dvcs_transfer::tests::build_package_contains_branches_tags_and_valid_pack
+- dvcs_transfer::tests::empty_repository_builds_a_valid_package
+- dvcs_transfer::tests::missing_directory_and_unsafe_name_refuse_explicitly
+- dvcs_transfer::tests::push_creates_refs_then_fast_forwards_and_rejects_rewrites
+- dvcs_transfer::tests::concurrent_push_serializes_and_moves_refs_once
+- stream_creation_tests::dvcs_init_and_fetch_reuse_repository_permissions
+  (init permission denial, init create/list, fetch read permission, fetch
+  permission denial, push permission denial, interrupted push leaves refs alone)
+
+Client library:
+- dvcs_client::tests::clone_package_produces_files_refs_config_and_client_spec
+- dvcs_client::tests::invalid_package_or_non_empty_target_leaves_no_partial_clone
+- dvcs_client::tests::fetch_fast_forwards_clean_clone_and_reports_divergence
+- dvcs_client::tests::push_package_carries_local_history_and_content
+- dvcs_client::tests::offline_import_accepts_only_fast_forwards
+
+Client binary:
+- init_and_clone_arguments_are_validated_before_connecting
+- fetch_outside_a_clone_refuses_before_connecting
+- remote_record_shape_is_validated_and_stored_locally
+- package_commands_validate_local_boundary
+
+Command transcript:
+server dvcs filter: 9 lib passed + 1 bin passed
+client dvcs filter: 9 lib passed

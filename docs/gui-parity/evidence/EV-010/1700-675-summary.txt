@@ -1,0 +1,29 @@
+#675 DVCS transfer summary
+
+Delivered in four stacked PRs:
+1. M1 init and clone over the existing session; repository-scoped permissions;
+   clone creates real files, local repository, client spec and origin remote.
+2. M2 fetch and push with package validation, fast-forward-only ref updates,
+   one atomic compare-and-swap ref transaction, explicit refusal of forced
+   updates/deletes and concurrent/interrupted safety.
+3. M3 client-side remote/remotes records mapped to the existing spec fields,
+   including remote name resolution for clone/fetch/push and a second server.
+4. M4 internal zip/unzip package boundary with marker
+   forcecraft-repo-package 1, digest/size/object/closure validation, empty-target
+   import and fast-forward-only existing-target import, unknown-marker refusal;
+   M5 tests and M6 docs updated.
+
+Round-trip evidence: live clone from alpha, push to beta on server 1 and gamma
+on server 2, source advance, fetch into the clone, push to gamma; source and
+gamma share commit 50c2e969d8b50ec9bd729c6148fd448d36f1a5ba and content
+"one\ntwo\n". Offline zip/unzip imported the same history and content.
+
+Permission evidence: bob read-only cannot init or push; carol cannot clone;
+alice succeeds. Interrupted and concurrent push tests leave no partial ref
+moves.
+
+Remaining limits: GUI transfer dialogs/progress/cancellation, forced
+push/delete, implicit merge/rebase, graph ref listing, standard ZIP container
+or reference archive compatibility fixture, and repository pull. Existing
+read-only repo/graph behavior and replica push/pull outside a clone are
+unchanged.

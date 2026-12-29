@@ -1,0 +1,35 @@
+#675 repository package format (internal marker)
+
+Marker: forcecraft-repo-package 1
+Manifest fields: repo, default-branch, one ref line per branch/tag, objects,
+pack-bytes and sha256. The manifest is followed by one blank line and the Git
+pack bytes. Limits: 16 MiB pack, 1 MiB manifest, 100000 objects, 4096 refs.
+
+Observed header from a live package:
+forcecraft-repo-package 1
+repo //depot/repo/alpha
+default-branch refs/heads/main
+ref 50c2e969d8b50ec9bd729c6148fd448d36f1a5ba refs/heads/main
+objects 8
+pack-bytes 509
+sha256 <64-hex digest over the pack bytes>
+
+The package carries no credentials, absolute server paths, configuration or
+hooks. It is integrity-checked by SHA-256, not encrypted. This is an internal
+format with a clear marker, not a general ZIP container or a reference archive
+compatibility claim.
+
+Refusals covered by shared/dvcs.rs tests:
+- unknown marker or version: unsupported repository package marker ... expected
+  forcecraft-repo-package 1;
+- pack digest mismatch;
+- declared pack byte count mismatch;
+- unknown manifest field, missing field, duplicate field or duplicate ref;
+- invalid repository name, invalid ref name or invalid object id;
+- default branch absent from the package refs;
+- over-limit object count, ref count, manifest or pack size.
+
+Live refusal of an unknown marker:
+$ fcc unzip bad.fcc badout
+fcc: unsupported repository package marker 'forcecraft-repo-package 99'; expected 'forcecraft-repo-package 1'
+exit status 1; badout was not created.

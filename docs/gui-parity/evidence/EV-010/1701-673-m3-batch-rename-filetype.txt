@@ -1,0 +1,76 @@
+EV-010 1701 — batched Rename/Move and Change Filetype (issue #673 M3, 2026-12-29)
+
+Design
+------
+Rename/Move and Change Filetype accept a multi-file selection through the same
+shared selection model as the earlier multi-target work. A selection that has
+only one file keeps the existing dialog and validation. A selection of several
+files opens one dialog that lists every target, with one confirmation action.
+A selection containing a folder or a changelist row is refused by name instead
+of falling back to the lead row.
+
+Rename/Move batch rows each carry their own requested name and location, with
+live per-row validation, destination preview, overwrite checkbox and error.
+The batch is bounded at 20 files by the shared batch limit; beyond that the
+dialog and result summary name how many selected files were not listed. On
+confirmation the valid rows run one at a time on the existing worker, each
+with the existing checkout-then-move chain. Rows before confirmation that
+cannot move are listed with their exact reason (for example a file open in a
+numbered changelist, an existing destination, a missing source file, or two
+rows mapping to the same destination). Command failures keep the server text
+for that row. The final status, log lines and Notification Center entry
+summarise how many of the listed files moved and name each refusal or failure.
+
+Change Filetype uses one shared base type and modifier choice for all listed
+open files. Each row is validated separately (open in Pending, resolved local
+path, storage modifier, unchanged type) and refused rows state why. Valid rows
+run through the existing reopen command sequentially; each success updates
+that row's pending type and the final summary reports changed and refused or
+failed files by name.
+
+The context menu on a multi-row selection now offers both commands instead of
+disabling them with a single-target refusal. The single-target errors remain
+for a single file that is not eligible.
+
+Focused tests (GUI binary, --test-threads=4)
+--------------------------------------------
+- rename_batch_lists_every_target_and_refuses_locked_and_existing_destination
+- rename_batch_detects_two_files_mapping_to_the_same_destination
+- rename_batch_summary_reports_per_file_results
+- filetype_batch_lists_every_target_and_refuses_unopened_files
+- filetype_batch_summary_reports_success_and_failure
+- multi_file_context_actions_allow_the_batch_instead_of_refusing
+- full GUI suite: 544 passed, 0 failed, 1 ignored.
+
+Live frames
+-----------
+Frame 1702: two depot files selected (hello.txt and main.rs), Rename/Move
+opened. The title reads "Rename/Move: 2 files"; both rows are listed. The
+first destination already exists and shows the overwrite checkbox and the
+refusal "The destination already exists: //depot/src/moved-hello.txt"; the
+second row shows the preview for moved-main.rs. The confirmation button reads
+"Rename/Move 1 file(s)" because one target is refused.
+
+Frame 1703: the same two files selected, Change Filetype opened with text+x
+chosen. The title reads "Change Filetype: 2 files"; both files are listed with
+their current type. hello.txt is open and valid; main.rs is not open and shows
+the explicit refusal "The file is no longer open; refresh Pending and check it
+out again." The confirmation button reads "Apply to 1 file(s)".
+
+Both frames used the disposable screenshot driver with a loopback server and
+the acceptance hooks selecting the two depot files and invoking the actions,
+with a small seed adding an existing destination and opening hello.txt. The
+helper stopped the GUI and server it started.
+
+Checks
+------
+- cargo test -p forcecraft-gui -- --test-threads=4: 544 passed, 0 failed, 1 ignored.
+- cargo check -p forcecraft-gui: clean.
+- scripts/tests/test-gui-screenshot.sh: 44 passed, 0 failed.
+- scripts/check-original-prose.sh: ok.
+- git diff --check: clean.
+- No server, client or wire change; existing single-target behaviour preserved.
+
+Evidence index: 1681-1700 are reserved for other lanes, so this lane starts at
+1701; the contiguous index check reports that reserved gap until those records
+land.
