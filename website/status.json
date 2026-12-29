@@ -1,33 +1,31 @@
 {
-  "schema": 1,
-  "updated": "2026-12-06T23:25:00Z",
-  "areas": {
-    "p0": {
-      "percent": 100,
-      "detail": "Submit, shelve, resolve, settings, layout, delete routing, filters and keyboard selection are live-verified.",
-      "done": 19,
-      "total": 19,
-      "in_flight": 0
+  "schema": 2,
+  "updated": "2026-12-29",
+  "note": "Qualitative testing-stage status; no percentages or completion claims.",
+  "items": [
+    {
+      "key": "core",
+      "label": "Core server and CLI paths",
+      "state": "Partial",
+      "detail": "Selected submit, sync, diff, shelve and resolve paths are exercised in narrow loopback tests; behaviour outside those cases is unverified."
     },
-    "p1": {
-      "percent": 100,
-      "detail": "All P0 and P1 live-verification rows are complete; the remaining work is the advanced P2 surface.",
-      "done": 17,
-      "total": 17,
-      "in_flight": 0
+    {
+      "key": "gui",
+      "label": "Desktop client",
+      "state": "Partial",
+      "detail": "Many desktop surfaces are partial or explicitly disabled with a reason. Hosted search and review controls stay off by default."
     },
-    "metadata": {
-      "percent": 89,
-      "detail": "M0–M7 done. M8 is partial: 10M accepted, parity rerun outstanding.",
-      "done": 8,
-      "total": 9
+    {
+      "key": "storage",
+      "label": "Storage and scale work",
+      "state": "Experimental",
+      "detail": "Bounded local measurements exist; they are not a durability, failure-recovery or production-capacity guarantee."
     },
-    "p2": {
-      "percent": 100,
-      "detail": "All P2 rows are closed: supported surfaces are live-verified, and unsupported ones are explicit. Clone/fetch/push, hosted search/review and OS association registration remain intentionally unsupported or partial.",
-      "done": 13,
-      "total": 13,
-      "in_flight": 0
+    {
+      "key": "hosted",
+      "label": "Hosted search and review",
+      "state": "Opt-in experiment",
+      "detail": "Bounded local-server index and review state exist behind explicit opt-in variables, with local-only behaviour as the default and no external endpoint."
     }
-  }
+  ]
 }

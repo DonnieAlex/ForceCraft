@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ForceCraft — version control, forged</title>
-  <meta name="description" content="ForceCraft is a clean-room, self-hosted version-control server, CLI and desktop client for the p4 wire protocol, written in Rust.">
+  <meta name="description" content="Experimental clean-room version-control tooling for a subset of the p4 wire protocol, written in Rust. Testing-stage builds only; not for production or important data.">
   <meta name="theme-color" content="#0a0807">
   <meta property="og:title" content="ForceCraft — version control, forged">
-  <meta property="og:description" content="A clean-room, self-hosted version-control server, CLI and desktop client for the p4 wire protocol.">
+  <meta property="og:description" content="Experimental clean-room version-control tooling; testing-stage builds only.">
   <meta property="og:type" content="website">
   <meta property="og:image" content="assets/banner.svg">
   <link rel="icon" href="assets/favicon.png" type="image/png">
@@ -43,12 +43,14 @@
     <section class="hero">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="eyebrow"><span class="dot"></span> Clean-room · Rust · p4 wire protocol</p>
+          <p class="eyebrow"><span class="dot"></span> Experimental · Clean-room · Rust</p>
           <h1>Version control,<br><span class="forge-text">forged</span> for your own metal.</h1>
+          <p class="testing-note"><strong>Testing only — not for production or important data.</strong> This is a narrow, partially tested implementation for evaluation and compatibility probing. Do not use it as a system of record or rely on its durability or security.</p>
           <p class="lede">
-            ForceCraft is a self-hosted version-control server, command-line client and desktop
-            client that speak the <code>p4</code> wire protocol. Keep your history, your tooling
-            and your data on infrastructure you control.
+            ForceCraft is experimental clean-room tooling for a subset of the <code>p4</code>
+            wire protocol: a server, a command-line client and a desktop client. Local-only
+            search remains the default; hosted search and review are opt-in local-server
+            experiments with no external endpoint.
           </p>
           <div class="hero-actions">
             <a class="button button-primary" href="#install">Get started</a>
@@ -60,11 +62,7 @@
             <li>Linux</li>
             <li>No vendor code</li>
           </ul>
-          <dl class="hero-stats">
-            <div><dt>10M</dt><dd>rows listed in 38.1 s</dd></div>
-            <div><dt>64</dt><dd>clients, 5.6k–6.4k reads/s</dd></div>
-            <div><dt>0</dt><dd>errors across 300 sessions</dd></div>
-          </dl>
+          <p class="small">Narrow scripted checks exist under <code>docs/gui-parity/</code>; passing them does not imply broad compatibility or production readiness. No headline completion or parity percentages are claimed here.</p>
         </div>
 
         <div class="hero-visual">
@@ -78,13 +76,13 @@
           </figure>
           <div class="float-card float-a">
             <span class="float-kicker">Metadata</span>
-            <strong>10,000,001 rows</strong>
-            <span>38.1 s listing · 9.1 MiB HWM</span>
+            <strong>Bounded local store</strong>
+            <span>Small scripted checks only</span>
           </div>
           <div class="float-card float-b">
             <span class="float-kicker">Replication</span>
-            <strong>Signed snapshots</strong>
-            <span>Safe to re-apply · stale replay rejected</span>
+            <strong>Operator-driven</strong>
+            <span>Failover and resync drills</span>
           </div>
         </div>
       </div>
@@ -92,11 +90,11 @@
 
     <section class="strip" aria-label="Compatibility">
       <div class="container strip-inner">
-        <p><strong>Speaks the wire.</strong> Existing <code>p4</code> clients and scripts keep working. <code>fcc</code> is the clean-room companion client.</p>
+        <p><strong>Wire compatibility is partial.</strong> A narrow set of commands and field names is covered by local scripted matrices; broader interoperability is unverified. <code>fcc</code> is the clean-room companion client.</p>
         <ul>
-          <li><code>P4*</code> or <code>FCC*</code> environment</li>
-          <li>Drop-in proxy and broker</li>
-          <li>Streams, labels, jobs and groups</li>
+          <li><code>P4*</code> or <code>FCC*</code> subset in tested paths</li>
+          <li>Proxy and broker code, not a drop-in guarantee</li>
+          <li>Streams, labels, jobs and groups: partial coverage</li>
         </ul>
       </div>
     </section>
@@ -139,7 +137,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M7 3v6M17 3v6M5 9h14M5 9l-2 5a3 3 0 0 0 6 0L7 9M19 9l-2 5a3 3 0 0 0 6 0l-2-5"/><path d="M12 3v9M12 12v9"/></svg>
             </div>
             <h3>Resolve without drama</h3>
-            <p>Integrated diff3, per-revision previews, interactive resolve and safe remote resolve. The merge result is shown before anything is accepted.</p>
+            <p>Partial diff3, per-revision previews and interactive resolve paths exist in local tests; complex conflict and remote workflows remain unverified.</p>
           </article>
 
           <article class="card">
@@ -256,34 +254,10 @@
     <section class="section section-alt" id="measure">
       <div class="container">
         <div class="section-head">
-          <p class="eyebrow">Measured, not promised</p>
-          <h2>Numbers from the acceptance runs.</h2>
-          <p>Reference host, synthetic seed, committed evidence in the repository. These are engineering measurements, not a service-level guarantee.</p>
+          <p class="eyebrow">Bounded probes</p>
+          <h2>Measurements are narrow.</h2>
+          <p>Some synthetic local probes are recorded under <code>docs/load-benchmarks.md</code> and the numbered evidence records. They are engineering observations on disposable hosts, not capacity, durability or service-level guarantees, and no headline numbers are quoted here.</p>
         </div>
-
-        <div class="stat-grid">
-          <div class="stat">
-            <span class="stat-value">10,000,001</span>
-            <span class="stat-label">rows listed</span>
-            <p>38.1 s end to end at a 9.1 MiB high-water mark.</p>
-          </div>
-          <div class="stat">
-            <span class="stat-value">7.7 MiB</span>
-            <span class="stat-label">startup RSS</span>
-            <p>Ten-million-row metadata root with store and lazy revisions enabled.</p>
-          </div>
-          <div class="stat">
-            <span class="stat-value">5.6k–6.4k</span>
-            <span class="stat-label">reads per second</span>
-            <p>64 concurrent clients, with 519–574 submits/s and zero errors.</p>
-          </div>
-          <div class="stat">
-            <span class="stat-value">0</span>
-            <span class="stat-label">errors</span>
-            <p>Across a 300-session mixed read/write/sync storm.</p>
-          </div>
-        </div>
-        <p class="footnote">Source: <code>docs/load-benchmarks.md</code> and the numbered evidence records in <code>docs/gui-parity/evidence/EV-010/</code>.</p>
       </div>
     </section>
 
@@ -291,32 +265,28 @@
       <div class="container status-grid">
         <div>
           <p class="eyebrow">Project status</p>
-          <h2>Honest about what is done.</h2>
-          <p>ForceCraft is usable today for the core daily workflow. The advanced reference surface is still being closed row by row, and a few large features remain deliberately unimplemented.</p>
-          <p class="small">Snapshot: <span id="status-updated">December 2026</span>. Percentages are roadmap issues and milestones, not code coverage.</p>
-          <p class="status-refresh"><span class="live-dot" id="status-live" aria-hidden="true" hidden></span> Values load from <code>status.json</code> and refresh while the page is open.</p>
+          <h2>Understated, not certified.</h2>
+          <p>ForceCraft is in a testing stage. Individual paths have small local checks; broad interoperability, durability and security are not established. Percentages and completion claims are intentionally omitted.</p>
+          <p class="small">Snapshot: <span id="status-updated">29 December 2026</span>. Qualitative notes load from <code>status.json</code> without percentage bars.</p>
+          <p class="status-refresh"><span class="live-dot" id="status-live" aria-hidden="true" hidden></span> Notes refresh from <code>status.json</code> when the page opens.</p>
         </div>
 
         <div class="status-list">
-          <div class="status-row" data-status="p0">
-            <div class="status-top"><span>P0 — daily-use gate</span><strong data-percent>100%</strong></div>
-            <div class="bar" role="progressbar" aria-label="P0 daily-use gate completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><span style="width:100%"></span></div>
-            <p data-detail>Submit, shelve, resolve, settings, layout, delete routing, filters and keyboard selection are live-verified.</p>
+          <div class="status-row" data-status="core">
+            <div class="status-top"><span>Core server and CLI paths</span><strong>Partial</strong></div>
+            <p data-detail>Selected submit, sync, diff, shelve and resolve paths are exercised in narrow loopback tests; behaviour outside those cases is unverified.</p>
           </div>
-          <div class="status-row" data-status="p1">
-            <div class="status-top"><span>P1 — core workflows</span><strong data-percent>100%</strong></div>
-            <div class="bar" role="progressbar" aria-label="P1 core workflow completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><span style="width:100%"></span></div>
-            <p data-detail>All P0 and P1 live-verification rows are complete; the remaining work is the advanced P2 surface.</p>
+          <div class="status-row" data-status="gui">
+            <div class="status-top"><span>Desktop client</span><strong>Partial</strong></div>
+            <p data-detail>Many desktop surfaces are partial or explicitly disabled with a reason. Hosted search and review controls stay off by default.</p>
           </div>
-          <div class="status-row" data-status="metadata">
-            <div class="status-top"><span>Metadata scale M0–M8</span><strong data-percent>89%</strong></div>
-            <div class="bar" role="progressbar" aria-label="Metadata scale milestone completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="89"><span style="width:89%"></span></div>
-            <p data-detail>M0–M7 done. M8 is partial: 10M accepted, parity rerun outstanding.</p>
+          <div class="status-row" data-status="storage">
+            <div class="status-top"><span>Storage and scale work</span><strong>Experimental</strong></div>
+            <p data-detail>Bounded local measurements exist; they are not a durability, failure-recovery or production-capacity guarantee.</p>
           </div>
-          <div class="status-row" data-status="p2">
-            <div class="status-top"><span>P2 — advanced surface</span><strong data-percent>100%</strong></div>
-            <div class="bar bar-muted" role="progressbar" aria-label="P2 advanced surface completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><span style="width:100%"></span></div>
-            <p data-detail>All P2 rows are closed: supported surfaces are live-verified, and unsupported ones are explicit. Clone/fetch/push, hosted search/review and OS association registration remain intentionally unsupported or partial.</p>
+          <div class="status-row" data-status="hosted">
+            <div class="status-top"><span>Hosted search and review</span><strong>Opt-in experiment</strong></div>
+            <p data-detail>Bounded local-server index and review state exist behind explicit opt-in variables, with local-only behaviour as the default and no external endpoint.</p>
           </div>
         </div>
       </div>
@@ -330,11 +300,11 @@
           <p>One Cargo workspace produces the server, the CLI, the desktop client and the two companion daemons.</p>
           <ol class="steps">
             <li><span>1</span><div><strong>Build from source</strong><p>Rust stable, a C toolchain and the usual GUI libraries for <code>eframe</code>.</p></div></li>
-            <li><span>2</span><div><strong>Start a server</strong><p>Point it at a private root and a port. TLS and the installer are documented for production.</p></div></li>
+            <li><span>2</span><div><strong>Start a disposable server</strong><p>Point it at a throwaway directory and loopback port. Installer notes are for test hosts, not production hardening.</p></div></li>
             <li><span>3</span><div><strong>Connect a client</strong><p>Use <code>fcc</code> or the desktop client. Existing <code>p4</code> clients can connect too.</p></div></li>
           </ol>
-          <p class="platform-note"><strong>Platform support.</strong> Linux is the supported and tested target today. Windows has build groundwork but no supported artifact yet. macOS is not supported.</p>
-          <p class="small">Prebuilt Linux tarballs, checksums, signatures and a CycloneDX SBOM are attached to releases.</p>
+          <p class="platform-note"><strong>Platform scope.</strong> Linux x86_64 is the main local test platform. A Windows x86_64 server+CLI+installer zip is built and service-smoke tested from source on <code>windows-latest</code> with a checksum-only digest; its desktop GUI and associations are not supported. macOS is not supported. No platform is certified for production use.</p>
+          <p class="small">Each release attaches a Linux tarball, a Windows zip, matching SHA-256 checksums, a CycloneDX SBOM and notice texts. Optional signatures cover only the Linux and source checksum files; treat every tag as a test build.</p>
         </div>
 
         <div class="code-card">
@@ -364,7 +334,7 @@ target/release/fcc -p localhost:1666 -u alice -c myws submit -d "first change"
           <p class="eyebrow">Licence</p>
           <h2>AGPL-3.0-only.</h2>
           <p>ForceCraft’s own code is licensed under the GNU Affero General Public License, version 3 only. Commercial use is allowed. If you distribute a build, provide the corresponding source. If you modify it and let others use it over a network, offer them the source of your version.</p>
-          <p>There is no contributor licence agreement and no copyright assignment.</p>
+          <p>There is no contributor licence agreement and no copyright assignment. The licence choice does not imply that this test-stage code is fit for production use.</p>
         </div>
         <div class="license-card">
           <img src="assets/mark.svg" alt="" width="64" height="64">
