@@ -56,7 +56,13 @@ function Assert-True {
 
 function Invoke-Installer {
     param([string[]]$Arguments = @())
-    $lines = @(& $InstallerPath @Arguments 2>&1 | ForEach-Object { "$_" })
+    $pwshName = if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' }
+    $pwshPath = Join-Path $PSHOME $pwshName
+    if (-not (Test-Path -LiteralPath $pwshPath)) {
+        $pwshPath = (Get-Command pwsh -ErrorAction Stop).Source
+    }
+    $all = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $InstallerPath) + $Arguments
+    $lines = @(& $pwshPath @all 2>&1 | ForEach-Object { "$_" })
     return [pscustomobject]@{
         ExitCode = $LASTEXITCODE
         Text = ($lines -join "`n")
@@ -111,11 +117,11 @@ try {
     Assert-True ($preview.Text -match 'What if:') 'default -WhatIf prints planned actions'
     Assert-True (-not (Test-Path -LiteralPath $binDir)) 'default -WhatIf creates no bin directory'
     Assert-True (-not (Test-Path -LiteralPath $shortcutFile)) 'default -WhatIf creates no shortcut'
-    Assert-True (Get-UserEnvPath -ceq [string]$origPathValue) 'default -WhatIf leaves user Path unchanged'
+    Assert-True ((Get-UserEnvPath) -ceq [string]$origPathValue) 'default -WhatIf leaves user Path unchanged'
 
     $previewUninstall = Invoke-Installer @('-Uninstall', '-WhatIf')
     Assert-True ($previewUninstall.ExitCode -eq 0) '-Uninstall -WhatIf exits 0'
-    Assert-True (Get-UserEnvPath -ceq [string]$origPathValue) '-Uninstall -WhatIf leaves user Path unchanged'
+    Assert-True ((Get-UserEnvPath) -ceq [string]$origPathValue) '-Uninstall -WhatIf leaves user Path unchanged'
 
     # 2. Default real install.
     $install = Invoke-Installer @('-SourceDir', $SourceDir)
