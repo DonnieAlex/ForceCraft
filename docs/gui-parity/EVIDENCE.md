@@ -62,7 +62,7 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > renumbered, and 1417 onward stays with later batches.
 >
 > At this head the GUI suite passes 518 tests; the full workspace total is
-> 1600 (server 810, client 230, GUI 560);
+> 1602 (server 811, client 230, GUI 561);
 > `cargo check -p forcecraft-gui` is clean, and the 42/42 command, 70/70
 > authorization, daemon and topology harnesses plus 69/69 client and 81/81
 > server parity were green in the final gate.
