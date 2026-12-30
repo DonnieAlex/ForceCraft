@@ -3,7 +3,7 @@
 > **Testing only — not for production or important data.** Every release tag is a
 > test build for compatibility probing and evaluation. Do not store important or
 > irreplaceable data in ForceCraft, and do not rely on it as a system of record.
-> See [`README.md`](README.md) for the full caveat and platform scope.
+> See README.md in the repository for the full caveat and platform scope.
 
 This guide covers installing the two user programs (`fcc` and `forcecraft-gui`),
 finding the files where they keep their state, and removing that state for a
@@ -46,25 +46,25 @@ handler.
 | `--bin-dir DIR` | Binary directory; default `$HOME/.local/bin`. |
 | `--desktop-dir DIR` | XDG application directory; default `$HOME/.local/share/applications`. |
 | `--icon-dir DIR` | Scalable icon directory; default `$HOME/.local/share/icons/hicolor/scalable/apps`. |
+| `--mime LIST` | Semicolon-separated subset of the supported MIME types advertised by the `.desktop` entry. |
+| `--default` | Make this entry the default only for types with no current default (or already owned by this entry). |
 | `-h`, `--help` | Show usage. |
 
 Custom directories must be absolute paths inside `$HOME`, and `--bin-dir` must
 not contain `:` or shell glob characters.
 
-The companion helper `./install-gui-desktop-linux.sh` shipped beside the release
-controls MIME advertisement separately:
+`--mime LIST` narrows the advertised types to the bounded supported set (plain
+text, Markdown, source files, JSON, YAML and PNG); a well-formed type outside
+that set is refused with a reason. `--default` only fills unclaimed MIME types
+and never replaces another handler's default; a plain install or uninstall
+leaves defaults alone. For example:
 
 ```sh
-./install-gui-desktop-linux.sh --mime "text/plain;image/png;"   # narrow the list
-./install-gui-desktop-linux.sh --default                       # claim unclaimed types only
-./install-gui-desktop-linux.sh --uninstall                     # leave defaults alone
+./install-client-linux.sh --mime "text/plain;image/png;"
+./install-client-linux.sh --default
 ```
 
-`--mime LIST` accepts a semicolon-separated subset of the advertised types and
-refuses unsupported types. `--default` sets this entry as the handler only for
-types with no current default (or already owned by this entry); it never
-replaces another handler's default. See [`docs/os-integration.md`](docs/os-integration.md)
-for the supported type list.
+`docs/os-integration.md` in the repository lists the supported types.
 
 ### Windows
 
@@ -257,8 +257,12 @@ sudo ./install-server-linux.sh --uninstall --keep-state  # retain data/config
 
 ## Further reading
 
-- [`Client/README.md`](Client/README.md) — `fcc` commands, tickets, trust and keyring mode.
-- [`docs/linux-user-installer.md`](docs/linux-user-installer.md) — Linux installer details and server cleanup.
-- [`docs/os-integration.md`](docs/os-integration.md) — desktop registration and in-app association map.
-- [`Server/INSTALLATION_INSTRUCTIONS.md`](Server/INSTALLATION_INSTRUCTIONS.md) — server installer notes.
+Files included flat in both release archives:
+
+- [`INSTALLATION_INSTRUCTIONS.md`](INSTALLATION_INSTRUCTIONS.md) — server installer notes.
 - [`ASSETS.md`](ASSETS.md) — provenance of the original ForceCraft icon.
+- [`NOTICE`](NOTICE) — notices and trademark information.
+
+Other documents in the repository (not shipped in the release archives):
+`README.md`, `Client/README.md`, `docs/linux-user-installer.md` and
+`docs/os-integration.md`.

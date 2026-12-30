@@ -39,12 +39,13 @@ CLI and shared client state
   records live in .fcc/remotes inside a local clone, or in
   $HOME/.fcc/remotes / FORCECRAFT_REMOTES outside a clone.
 
-Installer destinations verified from source
+Installer destinations verified from source at 413d8fb
 - scripts/install-client-linux.sh:63-90, 183-191, 525-576: $HOME/.local/bin,
   marked PATH block in ~/.profile and ~/.bashrc when present,
   forcecraft.desktop with Icon=forcecraft, original forcecraft.svg at
-  ~/.local/share/icons/hicolor/scalable/apps/forcecraft.svg; --mime LIST and
-  --default belong to the companion scripts/install-gui-desktop-linux.sh.
+  ~/.local/share/icons/hicolor/scalable/apps/forcecraft.svg. The parallel
+  consolidation folds --mime LIST and --default into this single installer and
+  removes the separate desktop registration script.
 - scripts/install-user-windows.ps1:13-25, 389-399, 536-647:
   %LOCALAPPDATA%\ForceCraft\bin, user Path in HKCU:\Environment,
   %APPDATA%\Microsoft\Windows\Start Menu\Programs\ForceCraft.lnk with embedded

@@ -2,17 +2,19 @@ EV-010 1769 — User guide checks (2026-12-30)
 
 Checks run in the docs/user-guide worktree at master 413d8fb:
 
-1. Relative links in USER-GUIDE.md (README.md, Client/README.md,
-   docs/linux-user-installer.md, docs/os-integration.md,
-   Server/INSTALLATION_INSTRUCTIONS.md, ASSETS.md, and in-page anchors):
-   7 markdown links, 0 broken targets.
+1. Relative links in USER-GUIDE.md checked against the flat release-archive
+   layout (INSTALLATION_INSTRUCTIONS.md corresponds to
+   Server/INSTALLATION_INSTRUCTIONS.md in the repository):
+   3 markdown links — INSTALLATION_INSTRUCTIONS.md, ASSETS.md, NOTICE —
+   0 broken targets. All three ship flat in both archives; README.md and other
+   repository-only docs are named as plain paths without Markdown links.
 2. ./scripts/check-original-prose.sh: "original-prose: ok".
 3. git diff --cached --check after staging the new files: clean (no trailing
    whitespace or conflict markers).
-4. Shell examples in USER-GUIDE.md were compared with the option parsers in
-   scripts/install-client-linux.sh, scripts/install-gui-desktop-linux.sh,
-   scripts/install-server-linux.sh, scripts/install-user-windows.ps1 and
-   scripts/install-server-windows.ps1; option names and defaults match.
+4. Shell examples in USER-GUIDE.md were compared with the single-installer
+   layout: --mime LIST and --default belong to install-client-linux.sh, and
+   server uninstall options match install-server-linux.sh and
+   install-server-windows.ps1.
 5. Original prose: no third-party product names, no references to other
    products' hidden directories, and no claims about external software. The
    testing-only caveat matches README.md; no parity percentages are stated.
