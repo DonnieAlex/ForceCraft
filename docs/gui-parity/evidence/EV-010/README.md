@@ -4993,3 +4993,4 @@ ships in both 17-entry release archives.
 | [`1771-guide-packaging-design.txt`](1771-guide-packaging-design.txt) | #730 | USER-GUIDE.md added to both packages and release gates. |
 | [`1772-guide-packaging-tests.txt`](1772-guide-packaging-tests.txt) | #730 | 17-entry gate checks and consolidated test counts. |
 | [`1773-guide-packaging-summary.txt`](1773-guide-packaging-summary.txt) | #730 | Final 17-entry two-installer layout summary. |
+| [`1774-authz-lock-fixtures.txt`](1774-authz-lock-fixtures.txt) | #4 | Independent exclusive lock targets in both authorization comparisons. |

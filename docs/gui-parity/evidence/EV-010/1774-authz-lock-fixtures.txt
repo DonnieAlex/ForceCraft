@@ -1,0 +1,14 @@
+EV-010 1774 — Independent lock targets in authorization parity (#4)
+
+On b20fc27 both clients opened the same writable file. The first acquired
+an exclusive lock, so the second received a conflict. The comparison
+passed 69 of 70 cases. The single-client run passed all 70.
+
+Give each client a separate file with identical content under the same
+writable path. Keep the original permission checks, expected outcomes
+and revert. No changes to product code or command handling.
+
+Linux x86_64, debug binaries from b20fc27, reference client 2025.2/3148719.
+scripts/parity-authz.sh                 70 passed, 0 failed
+scripts/parity-authz.sh --fcc-only      70 passed, 0 failed
+bash -n scripts/parity-authz.sh         passed
