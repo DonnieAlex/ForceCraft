@@ -1,0 +1,17 @@
+EV-010 1771 — Package USER-GUIDE.md in both release archives (2026-12-30)
+
+After merging PR #735 (single server and single client installer per platform)
+and PR #734 (USER-GUIDE.md), both release packages were extended from 16 to 17
+flat entries with the same root `USER-GUIDE.md`:
+
+- Linux tarball: `cp Server/INSTALLATION_INSTRUCTIONS.md USER-GUIDE.md dist/`.
+- Windows zip: `USER-GUIDE.md` added to `$sources` in
+  `scripts/package-release-windows.ps1`.
+- Both release gates require `USER-GUIDE.md` and check its title, client
+  installer name, settings file and uninstall text.
+- Release notes, clean-room layout, OS integration, scripts README,
+  installation guide and README now state 17 entries per platform.
+
+The guide's relative links are limited to files shipped in both flat archives
+(`INSTALLATION_INSTRUCTIONS.md`, `ASSETS.md`, `NOTICE`), so it reads correctly
+from the unpacked directory without repository subdirectories.

@@ -86,7 +86,7 @@ later.
       notes. The layout is flat and fixed:
 
       ```
-      forcecraft-linux-x86_64.tar.gz (16 flat entries)
+      forcecraft-linux-x86_64.tar.gz (17 flat entries)
       ├── forcecraft                 server
       ├── forcecraft-proxy           proxy
       ├── forcecraft-broker          broker
@@ -96,6 +96,7 @@ later.
       ├── install-client-linux.sh    single client (GUI + CLI) installer
       ├── forcecraft.svg             original scalable icon
       ├── INSTALLATION_INSTRUCTIONS.md
+      ├── USER-GUIDE.md              client install, state locations, cleanup
       ├── forcecraft-sbom.cdx.json   CycloneDX SBOM (also published beside)
       ├── NOTICE
       ├── LICENSE                    project licence text
@@ -106,7 +107,7 @@ later.
       ```
 
       `scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz` verifies
-      the exact 16-entry flat layout, every required entry, the key notice
+      the exact 17-entry flat layout, every required entry, the key notice
       content, the original `forcecraft.svg` bytes, the client installer's MIME
       set, `--mime`, `--default` and `--uninstall` options, and the absence of
       non-release or nested paths. The packaging job runs it before the archive
@@ -118,10 +119,10 @@ later.
       Windows x86_64 PE binaries, the platform-specific Windows installer
       scripts, the flat installation and checklist documents, the SBOM and the
       complete notice set. Each platform ships exactly two installer scripts
-      (server and clients). The layout is flat and fixed at 16 entries:
+      (server and clients). The layout is flat and fixed at 17 entries:
 
       ```
-      forcecraft-windows-x86_64.zip (16 flat entries)
+      forcecraft-windows-x86_64.zip (17 flat entries)
       ├── forcecraft.exe                 server (Windows x86_64 PE)
       ├── forcecraft-proxy.exe           proxy (Windows x86_64 PE)
       ├── forcecraft-broker.exe          broker (Windows x86_64 PE)
@@ -131,6 +132,7 @@ later.
       ├── install-user-windows.ps1       single per-user CLI and desktop client installer
       ├── INSTALLATION_INSTRUCTIONS.md   release copy of Server/INSTALLATION_INSTRUCTIONS.md
       ├── WINDOWS-SERVICE-SMOKE.md       release copy of docs/windows-service-smoke.md
+      ├── USER-GUIDE.md                  short client install, settings and cleanup guide
       ├── forcecraft-sbom.cdx.json       CycloneDX SBOM
       ├── NOTICE
       ├── LICENSE                        project licence text
@@ -382,8 +384,8 @@ Record the release version, commit, reviewer, date and any accepted exception:
 
 The counts above record the 0.2.0 sign-off, when the tarball had 14 entries. The
 consolidated release stages the two Linux installers and the original
-`forcecraft.svg` icon (16 entries) and also
-publishes the flat Windows archive `forcecraft-windows-x86_64.zip` (16 entries,
+`forcecraft.svg` icon (17 entries) and also
+publishes the flat Windows archive `forcecraft-windows-x86_64.zip` (17 entries,
 carrying the same five release binaries, SBOM and notice set as the Linux
 archive, plus two platform-specific Windows installers) and its
 checksum-only `.sha256` file; the sign-off row must record the counts

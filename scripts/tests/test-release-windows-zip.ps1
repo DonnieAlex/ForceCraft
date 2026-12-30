@@ -4,7 +4,7 @@
 Test the Windows release archive gate and packaging script with throwaway zips.
 
 .DESCRIPTION
-Builds synthetic 16-entry ForceCraft Windows release archives in a temporary
+Builds synthetic 17-entry ForceCraft Windows release archives in a temporary
 directory, then checks that `scripts/check-release-windows-zip.ps1` accepts a
 complete archive and rejects missing entries, forbidden entries, unexpected
 entries, bad or missing checksums, non-Windows binaries and broken installer
@@ -215,6 +215,8 @@ function New-BaseEntries {
         (Join-Path (Join-Path $repoRoot 'Server') 'INSTALLATION_INSTRUCTIONS.md'))
     $entries['WINDOWS-SERVICE-SMOKE.md'] = [System.IO.File]::ReadAllText(
         (Join-Path (Join-Path $repoRoot 'docs') 'windows-service-smoke.md'))
+    $entries['USER-GUIDE.md'] = [System.IO.File]::ReadAllText(
+        (Join-Path $repoRoot 'USER-GUIDE.md'))
     $entries['forcecraft-sbom.cdx.json'] = [System.IO.File]::ReadAllText($SbomPath)
     $entries['NOTICE'] = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'NOTICE'))
     $entries['LICENSE'] = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'LICENSE'))
@@ -248,7 +250,7 @@ try {
     $result = Invoke-Script -ScriptPath $checker -Arguments @($good)
     Assert-True ($result.ExitCode -eq 0) 'complete archive passes the gate'
     Assert-Matches $result.Text 'check-release-windows-zip: ok' 'gate prints ok summary'
-    Assert-Matches $result.Text '16 entries' 'gate reports 16 entries'
+    Assert-Matches $result.Text '17 entries' 'gate reports 17 entries'
     Assert-Matches $result.Text 'checksum verified' 'gate reports checksum verified'
 
     foreach ($binary in $peBinaries) {

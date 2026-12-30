@@ -2,7 +2,7 @@
 #
 # Targeted checks for the consolidated Linux release package.
 #
-# The test builds a throwaway 16-entry archive with placeholder binaries and
+# The test builds a throwaway 17-entry archive with placeholder binaries and
 # the real scripts, icon and notice files. It never downloads a release, never
 # changes the current user's menu or shell profile, and needs no built GUI or
 # display.
@@ -77,7 +77,7 @@ for name in forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui; do
 done
 cp "$REPO_ROOT/scripts/install-server-linux.sh" "$DIST/"
 cp "$REPO_ROOT/scripts/install-client-linux.sh" "$DIST/"
-cp "$REPO_ROOT/Server/INSTALLATION_INSTRUCTIONS.md" "$DIST/"
+cp "$REPO_ROOT/Server/INSTALLATION_INSTRUCTIONS.md" "$REPO_ROOT/USER-GUIDE.md" "$DIST/"
 cp "$REPO_ROOT/assets/logo/forcecraft-mark.svg" "$DIST/forcecraft.svg"
 printf '{}\n' >"$DIST/forcecraft-sbom.cdx.json"
 cp "$REPO_ROOT/NOTICE" "$REPO_ROOT/LICENSE" "$REPO_ROOT/ASSETS.md" \
@@ -95,22 +95,22 @@ EOF
 MEMBERS=(
     forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui
     install-server-linux.sh install-client-linux.sh forcecraft.svg
-    INSTALLATION_INSTRUCTIONS.md forcecraft-sbom.cdx.json
+    INSTALLATION_INSTRUCTIONS.md USER-GUIDE.md forcecraft-sbom.cdx.json
     NOTICE LICENSE ASSETS.md THIRD-PARTY.md THIRD-PARTY-NOTICES.md
     THIRD-PARTY-LICENSES.txt
 )
-[[ ${#MEMBERS[@]} -eq 16 ]] || {
-    echo "test harness expects 16 members, got ${#MEMBERS[@]}" >&2
+[[ ${#MEMBERS[@]} -eq 17 ]] || {
+    echo "test harness expects 17 members, got ${#MEMBERS[@]}" >&2
     exit 2
 }
 TARBALL=$SANDBOX/forcecraft-test.tar.gz
 tar -czf "$TARBALL" -C "$DIST" "${MEMBERS[@]}"
 
 "$CHECKER" "$TARBALL" >"$SANDBOX/check.txt"
-expect_contains "tarball gate passes with the 16 entries" "$SANDBOX/check.txt" \
+expect_contains "tarball gate passes with the 17 entries" "$SANDBOX/check.txt" \
     "check-release-tarball: ok"
 expect_contains "tarball gate counts the entries" "$SANDBOX/check.txt" \
-    "16 entries"
+    "17 entries"
 
 tar -xOzf "$TARBALL" install-client-linux.sh >"$SANDBOX/packaged-client.sh"
 for type in "${EXPECTED_TYPES[@]}"; do

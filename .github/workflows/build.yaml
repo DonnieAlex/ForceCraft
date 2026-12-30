@@ -195,7 +195,7 @@ jobs:
         run: |
           cp scripts/install-server-linux.sh scripts/install-client-linux.sh dist/
           cp assets/logo/forcecraft-mark.svg dist/forcecraft.svg
-          cp Server/INSTALLATION_INSTRUCTIONS.md dist/
+          cp Server/INSTALLATION_INSTRUCTIONS.md USER-GUIDE.md dist/
           cp forcecraft-sbom.cdx.json dist/
           cp NOTICE LICENSE ASSETS.md THIRD-PARTY-NOTICES.md dist/
           cp docs/third-party.md dist/THIRD-PARTY.md
@@ -203,7 +203,7 @@ jobs:
           tar -czf forcecraft-linux-x86_64.tar.gz -C dist \
             forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui \
             install-server-linux.sh install-client-linux.sh forcecraft.svg \
-            INSTALLATION_INSTRUCTIONS.md \
+            INSTALLATION_INSTRUCTIONS.md USER-GUIDE.md \
             forcecraft-sbom.cdx.json \
             NOTICE LICENSE ASSETS.md THIRD-PARTY.md THIRD-PARTY-NOTICES.md \
             THIRD-PARTY-LICENSES.txt
@@ -290,8 +290,8 @@ jobs:
             `forcecraft-broker`, `fcc`, `forcecraft-gui`,
             `install-server-linux.sh`, `install-client-linux.sh`, the original
             `forcecraft.svg` icon (release copy of
-            `assets/logo/forcecraft-mark.svg`), `INSTALLATION_INSTRUCTIONS.md`
-            and the SBOM and notice set. `install-client-linux.sh` is the single
+            `assets/logo/forcecraft-mark.svg`), `INSTALLATION_INSTRUCTIONS.md`,
+            `USER-GUIDE.md` and the SBOM and notice set. `install-client-linux.sh` is the single
             Linux client installer: it writes `Icon=forcecraft`, installs the
             scalable original icon, adds a bounded PATH block and an XDG
             desktop entry, and supports `--mime LIST`, `--default` (only for
@@ -303,8 +303,8 @@ jobs:
             The Windows zip carries `forcecraft.exe`, `forcecraft-proxy.exe`,
             `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`,
             `install-server-windows.ps1`, `install-user-windows.ps1`,
-            `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md` and the
-            SBOM and notice set. `install-server-windows.ps1` is the single
+            `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md`,
+            `USER-GUIDE.md` and the SBOM and notice set. `install-server-windows.ps1` is the single
             Windows server installer; `install-user-windows.ps1` is the single
             Windows client installer, putting `fcc.exe` on the user Path and
             creating a Start Menu shortcut with an embedded original icon by

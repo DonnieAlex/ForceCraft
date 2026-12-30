@@ -17,7 +17,7 @@ The script exits 0 only when every check passes. Run from a source checkout:
   pwsh -NoLogo -NoProfile -File scripts/tests/test-windows-service-smoke.ps1
 
 `install-server-windows.ps1` is the single Windows server installer; the
-former elevated-prompt wrapper has been removed. Or from an unpacked 16-entry
+former elevated-prompt wrapper has been removed. Or from an unpacked 17-entry
 release archive, passing the flat archive files:
 
   pwsh -NoLogo -NoProfile -File scripts/tests/test-windows-service-smoke.ps1 `

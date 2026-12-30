@@ -2,7 +2,7 @@
 
 Status: **Linux x86_64 is the supported deployment target and the only
 platform with the desktop integration artifact.** The release also publishes
-the flat 16-entry Windows x86_64 archive `forcecraft-windows-x86_64.zip` with
+the flat 17-entry Windows x86_64 archive `forcecraft-windows-x86_64.zip` with
 the same five release executables, SBOM and notice set as the Linux tarball,
 built as x86_64 PE binaries. Each platform ships exactly two installers: one
 for the server and one for the clients (GUI and CLI). All five are PE-checked
@@ -25,8 +25,8 @@ cannot do.
 
 | Target | Status | What ships |
 |---|---|---|
-| Linux x86_64 | Supported | `forcecraft-linux-x86_64.tar.gz` (16 flat entries) with the server, proxy, broker, `fcc`, `forcecraft-gui`, `install-server-linux.sh`, `install-client-linux.sh`, the original `forcecraft.svg`, installation guide, SBOM and notice set; the only archive with desktop registration. CI builds and tests on Rocky Linux 9. |
-| Windows x86_64 | Release archive with five PE binaries; service path live-smoke tested | `forcecraft-windows-x86_64.zip` (16 flat entries) is published beside the Linux tarball with `forcecraft.exe`, `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`, `install-server-windows.ps1`, `install-user-windows.ps1`, the installation guide and service checklist, SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; only the `forcecraft.exe`/`fcc.exe` service path and the per-user `install-user-windows.ps1` flow are live-smoke tested from the unpacked archive on `windows-latest`, and the checksum is checksum-only. Windows desktop association and the single-instance listener remain unsupported, and the Windows installers are not in the Linux tarball. |
+| Linux x86_64 | Supported | `forcecraft-linux-x86_64.tar.gz` (17 flat entries) with the server, proxy, broker, `fcc`, `forcecraft-gui`, `install-server-linux.sh`, `install-client-linux.sh`, the original `forcecraft.svg`, installation guide, SBOM and notice set; the only archive with desktop registration. CI builds and tests on Rocky Linux 9. |
+| Windows x86_64 | Release archive with five PE binaries; service path live-smoke tested | `forcecraft-windows-x86_64.zip` (17 flat entries) is published beside the Linux tarball with `forcecraft.exe`, `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`, `install-server-windows.ps1`, `install-user-windows.ps1`, the installation guide and service checklist, SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; only the `forcecraft.exe`/`fcc.exe` service path and the per-user `install-user-windows.ps1` flow are live-smoke tested from the unpacked archive on `windows-latest`, and the checksum is checksum-only. Windows desktop association and the single-instance listener remain unsupported, and the Windows installers are not in the Linux tarball. |
 | macOS | Not supported | No build, package, installer, service definition, association metadata or CI target. The few platform branches in the source are unmaintained fallbacks, not a support claim. See [decision 0007](decisions/0007-macos-support.md). |
 
 The server guide states the same support boundary for service installation:
@@ -227,7 +227,7 @@ Windows has no socket listener, so each GUI launch would be a separate process
 and window, and a launch path would be applied in that new process. No Windows
 desktop association file or registry fragment exists, and Windows
 single-instance focus is not supported. For binary/package parity with the
-Linux archive, the flat 16-entry `forcecraft-windows-x86_64.zip` release archive
+Linux archive, the flat 17-entry `forcecraft-windows-x86_64.zip` release archive
 ships all five Windows x86_64 PE executables — `forcecraft.exe`,
 `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe` and
 `forcecraft-gui.exe` — beside the two Windows installers (`install-server-windows.ps1`
@@ -265,10 +265,10 @@ session sets it.
 
 Each platform ships exactly two installer scripts: `install-server-linux.sh`
 and `install-client-linux.sh` on Linux, `install-server-windows.ps1` and
-`install-user-windows.ps1` on Windows. The Linux tarball (16 flat entries)
+`install-user-windows.ps1` on Windows. The Linux tarball (17 flat entries)
 carries the five binaries, those two Linux installers, the original
-`forcecraft.svg` icon, `INSTALLATION_INSTRUCTIONS.md`, the SBOM and the notice
-set. It carries no prebuilt `.desktop` file, icon theme entry or MIME XML, and
+`forcecraft.svg` icon, `INSTALLATION_INSTRUCTIONS.md`, `USER-GUIDE.md`, the SBOM
+and the notice set. It carries no prebuilt `.desktop` file, icon theme entry or MIME XML, and
 no package hook runs on unpack. Running the client installer is the documented,
 opt-in per-user step; the server installer stays server-only and creates no
 association.
@@ -284,7 +284,7 @@ remain refused by the release gate.
 
 The packaging check
 [`scripts/check-release-tarball.sh`](../scripts/check-release-tarball.sh)
-verifies the exact 16-entry flat layout, the notice set, both Linux installer
+verifies the exact 17-entry flat layout, the notice set, `USER-GUIDE.md`, both Linux installer
 scripts, the original `forcecraft.svg`, every type the client installer
 advertises, its `--mime` and `--default` options, refusal reasons and
 `--uninstall`, and the absence of extra icon, association or nested files.
@@ -353,7 +353,7 @@ type, a narrow subset, invalid MIME, a refusal for each unsupported category,
 alone and an unclaimed default that is set, uninstall and icon ownership
 checks, idempotent reinstall and a headless install. The packaged path has a
 second shell check,
-`scripts/tests/test-release-tarball-desktop.sh`: a throwaway 16-entry archive,
+`scripts/tests/test-release-tarball-desktop.sh`: a throwaway 17-entry archive,
 missing-installer failures, extra-icon, nested-path and substituted-icon
 failures, the unpacked client installer finding the shipped binaries,
 advertising every type and installing the packaged icon, a packaged refusal,

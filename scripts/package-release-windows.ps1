@@ -4,7 +4,7 @@
 Stage and package the ForceCraft Windows x86_64 release archive.
 
 .DESCRIPTION
-Builds the flat 16-entry `forcecraft-windows-x86_64.zip` archive from an
+Builds the flat 17-entry `forcecraft-windows-x86_64.zip` archive from an
 existing release build of `forcecraft.exe`, `forcecraft-proxy.exe`,
 `forcecraft-broker.exe`, `fcc.exe` and `forcecraft-gui.exe`, the two Windows
 installer scripts (server and clients), the installation and service checklist
@@ -109,6 +109,7 @@ $sources['install-server-windows.ps1'] = Join-Path (Join-Path $repoRoot 'scripts
 $sources['install-user-windows.ps1'] = Join-Path (Join-Path $repoRoot 'scripts') 'install-user-windows.ps1'
 $sources['INSTALLATION_INSTRUCTIONS.md'] = Join-Path (Join-Path $repoRoot 'Server') 'INSTALLATION_INSTRUCTIONS.md'
 $sources['WINDOWS-SERVICE-SMOKE.md'] = Join-Path (Join-Path $repoRoot 'docs') 'windows-service-smoke.md'
+$sources['USER-GUIDE.md'] = Join-Path $repoRoot 'USER-GUIDE.md'
 $sources['forcecraft-sbom.cdx.json'] = $sbomFile
 $sources['NOTICE'] = Join-Path $repoRoot 'NOTICE'
 $sources['LICENSE'] = Join-Path $repoRoot 'LICENSE'
