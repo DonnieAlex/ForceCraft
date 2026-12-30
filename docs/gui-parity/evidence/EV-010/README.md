@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-30): 1762 numbered records, contiguous 1-1762, and every
+Index status (2026-12-30): 1773 numbered records, contiguous 1-1773, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -25,8 +25,10 @@ batch (#673 M3), 1704-1705 aggregate File Properties (#673 M4), and
 publication slice (#723), 1744-1749 the opt-in hosted search/review close-out
 and conservative README audit (#677), 1750-1754 Windows release archive binary
 parity and user installer (#723/#729), 1755-1758 the Linux end-user
-installer and full uninstall cleanup (#730), and 1759-1762 the Linux package
-icon and `.desktop` Icon fix (#730 follow-up).
+installer and full uninstall cleanup (#730), 1759-1762 the Linux package
+icon and `.desktop` Icon fix (#730 follow-up), 1763-1767 installer
+consolidation (PR #735), 1768-1770 the end-user guide and state audit
+(PR #734), and 1771-1773 shipping the guide in both 17-entry archives.
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -4972,3 +4974,22 @@ refused by the release gate.
 | [`1760-linux-icon-tests.txt`](1760-linux-icon-tests.txt) | #730 | Desktop helper 82 passed, packed desktop 42 passed, client installer 121 passed, server installer 44 passed. |
 | [`1761-linux-icon-checks.txt`](1761-linux-icon-checks.txt) | #730 | Shell syntax, prose, diff and evidence index checks. |
 | [`1762-linux-icon-summary.txt`](1762-linux-icon-summary.txt) | #730 | Summary and testing-only boundary. |
+
+## Installer consolidation, user guide and 17-entry archives (2026-12-30)
+
+One server installer and one client installer per platform; `USER-GUIDE.md`
+ships in both 17-entry release archives.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1763-consolidation-design.txt`](1763-consolidation-design.txt) | #730 | Removed desktop helper and cmd wrapper; folded MIME/default/icon into single client installer. |
+| [`1764-linux-client-installer-tests.txt`](1764-linux-client-installer-tests.txt) | #730 | 188 client installer tests passed. |
+| [`1765-linux-package-checks.txt`](1765-linux-package-checks.txt) | #730 | 60 packed Linux package tests, 44 server uninstall tests, shell syntax and prose checks. |
+| [`1766-consolidation-summary.txt`](1766-consolidation-summary.txt) | #730 | Consolidated installer summary and boundaries. |
+| [`1767-windows-consolidation.txt`](1767-windows-consolidation.txt) | #730 | Windows server/client single-installer layout, 66 zip gate tests. |
+| [`1768-state-audit.txt`](1768-state-audit.txt) | #730 | Source audit of GUI/CLI state file paths and connections data. |
+| [`1769-user-guide-checks.txt`](1769-user-guide-checks.txt) | #730 | Flat-archive link, prose and diff checks. |
+| [`1770-user-guide-summary.txt`](1770-user-guide-summary.txt) | #730 | User guide summary and testing-only caveat. |
+| [`1771-guide-packaging-design.txt`](1771-guide-packaging-design.txt) | #730 | USER-GUIDE.md added to both packages and release gates. |
+| [`1772-guide-packaging-tests.txt`](1772-guide-packaging-tests.txt) | #730 | 17-entry gate checks and consolidated test counts. |
+| [`1773-guide-packaging-summary.txt`](1773-guide-packaging-summary.txt) | #730 | Final 17-entry two-installer layout summary. |

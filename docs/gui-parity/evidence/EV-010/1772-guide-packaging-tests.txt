@@ -1,0 +1,9 @@
+EV-010 1772 — Guide packaging gate and test results (2026-12-30)
+
+- `scripts/tests/test-release-tarball-desktop.sh` updated to a 17-entry
+  throwaway archive including `USER-GUIDE.md`; gate reports 17 entries.
+- `scripts/tests/test-release-windows-zip.ps1` updated to a 17-entry synthetic
+  archive including `USER-GUIDE.md`; gate reports 17 entries.
+- Consolidated installer suites from PR #735: Linux client 188 passed, Linux
+  server 44 passed, Linux package 60 passed, Windows zip 66 passed.
+- `./scripts/check-original-prose.sh`: original-prose: ok.

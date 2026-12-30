@@ -5,7 +5,7 @@ Inspect a ForceCraft Windows x86_64 release archive.
 
 .DESCRIPTION
 Read-only packaging gate for `forcecraft-windows-x86_64.zip`. It verifies the
-flat 16-entry archive layout, the five Windows x86_64 PE binaries (1:1 binary,
+flat 17-entry archive layout, the five Windows x86_64 PE binaries (1:1 binary,
 SBOM and notice parity with the Linux release archive; the two installer
 scripts are platform-specific), installer scripts, documentation, SBOM and
 notice set, the PE headers of all five binaries, the installer PowerShell
@@ -69,6 +69,7 @@ $requiredEntries = @(
     'install-user-windows.ps1',
     'INSTALLATION_INSTRUCTIONS.md',
     'WINDOWS-SERVICE-SMOKE.md',
+    'USER-GUIDE.md',
     'forcecraft-sbom.cdx.json',
     'NOTICE',
     'LICENSE',
@@ -210,6 +211,14 @@ function Add-TextMarkerProblems {
                 @{ Needle = 'forcecraft.exe'; Label = 'forcecraft.exe' },
                 @{ Needle = 'fcc.exe'; Label = 'fcc.exe' },
                 @{ Needle = 'INSTALLATION_INSTRUCTIONS.md'; Label = 'INSTALLATION_INSTRUCTIONS.md' }
+            )
+        }
+        'USER-GUIDE.md' {
+            @(
+                @{ Needle = '# ForceCraft user guide'; Label = 'user guide title' },
+                @{ Needle = 'install-user-windows.ps1'; Label = 'Windows client installer' },
+                @{ Needle = '.forcecraft_gui.conf'; Label = 'GUI settings file' },
+                @{ Needle = '--uninstall'; Label = 'client uninstall' }
             )
         }
         'NOTICE' {

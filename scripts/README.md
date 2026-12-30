@@ -14,7 +14,7 @@
   installed binary, environment file, data and configuration directories by
   default; add `-KeepState` to retain data/config, while `-Purge` stays accepted
   as a compatibility no-op. It is the single Windows server installer in the
-  flat 16-entry `forcecraft-windows-x86_64.zip` release archive beside all five Windows
+  flat 17-entry `forcecraft-windows-x86_64.zip` release archive beside all five Windows
   x86_64 PE executables (`forcecraft.exe`, `forcecraft-proxy.exe`,
   `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`), the per-user
   `install-user-windows.ps1` installer, the installation guide, the service
@@ -580,7 +580,7 @@ the surrounding release gate are in
 
 # Windows release archive packaging and inspection
 
-`package-release-windows.ps1` stages the flat 16-entry Windows archive layout
+`package-release-windows.ps1` stages the flat 17-entry Windows archive layout
 (the five Windows x86_64 PE executables `forcecraft.exe`,
 `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe` and
 `forcecraft-gui.exe`, matching the Linux release binary set, plus the two
@@ -600,7 +600,7 @@ pwsh -NoLogo -NoProfile -File scripts/check-release-windows-zip.ps1 `
 pwsh -NoLogo -NoProfile -File scripts/tests/test-release-windows-zip.ps1
 ```
 
-`check-release-windows-zip.ps1` verifies the flat 16-entry layout, required
+`check-release-windows-zip.ps1` verifies the flat 17-entry layout, required
 entries and content markers, the PowerShell parser result and service/user
 installer options (including CLI, Start Menu, icon, `-WhatIf` and user Path
 markers), SBOM structure, PE x86_64 headers for all five

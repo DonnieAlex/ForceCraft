@@ -71,7 +71,7 @@ has_entry() {
 problems=()
 
 # Binaries, the server and client installers, the original icon and build
-# metadata promised by the 16-entry flat archive. Unpacking writes no
+# metadata promised by the 17-entry flat archive. Unpacking writes no
 # association or desktop entry; the client installer is an explicit opt-in.
 required=(
     forcecraft
@@ -83,6 +83,7 @@ required=(
     install-client-linux.sh
     forcecraft.svg
     INSTALLATION_INSTRUCTIONS.md
+    USER-GUIDE.md
     forcecraft-sbom.cdx.json
 )
 
@@ -174,6 +175,10 @@ check_content install-client-linux.sh '--dry-run'
 check_content install-client-linux.sh '--source-dir'
 check_content install-client-linux.sh '--uninstall'
 check_content install-client-linux.sh 'Icon=forcecraft'
+check_content USER-GUIDE.md '# ForceCraft user guide'
+check_content USER-GUIDE.md 'install-client-linux.sh'
+check_content USER-GUIDE.md '.forcecraft_gui.conf'
+check_content USER-GUIDE.md '--uninstall'
 check_content forcecraft.svg '<svg'
 if has_entry forcecraft.svg \
     && ! cmp -s <(tar -xOzf "$archive" "${raw_by_name[forcecraft.svg]}" 2>/dev/null) \

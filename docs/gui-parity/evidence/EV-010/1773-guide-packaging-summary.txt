@@ -1,0 +1,12 @@
+EV-010 1773 — Consolidated release and guide summary (2026-12-30)
+
+Each platform now ships 17 flat entries: five release-built matching
+executables, one server installer, one client installer (GUI + CLI), the
+installation guide, the short user guide, platform-specific extras
+(`forcecraft.svg` on Linux; `WINDOWS-SERVICE-SMOKE.md` on Windows), SBOM and
+six notice/licence texts.
+
+`USER-GUIDE.md` documents client installer operation, the actual GUI/CLI
+settings and connection data locations, and complete cleanup for a fresh start
+or machine disposal. The testing-only, no-production or important data caveat
+remains in force, and no new GitHub issue was opened.

@@ -18,9 +18,11 @@ The `0.2.x` tags are rolling test builds. Both the Linux x86_64 tarball and
 the Windows x86_64 zip are flat test archives carrying the same five
 executables (`forcecraft`/`forcecraft.exe`, proxy, broker, `fcc`, GUI), the
 SBOM and notice set, plus exactly two platform-specific installers (server and
-clients), docs and, on Linux, the original `forcecraft.svg` icon (16 entries
+clients), docs and, on Linux, the original `forcecraft.svg` icon (17 entries
 each). The Linux client installer writes `Icon=forcecraft` and installs the icon
-into the user's icon directory.
+into the user's icon directory. Both archives ship [`USER-GUIDE.md`](USER-GUIDE.md)
+with client installer steps, GUI/CLI state locations and thorough cleanup
+instructions for a fresh start or machine disposal.
 
 | Directory | Contents |
 |---|---|
