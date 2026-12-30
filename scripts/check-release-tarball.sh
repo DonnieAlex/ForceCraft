@@ -3,10 +3,10 @@
 # Inspect a ForceCraft release tarball for the files the release checklist
 # requires. This is a packaging gate, not a build: it reads the archive only.
 #
-# The checks cover the shipped binaries, the installer and desktop registration
-# material, the SBOM and the notice set (NOTICE, LICENSE, ASSETS.md, the
-# third-party index, the MPL/font notices and the generated full licence
-# texts). It also rejects obviously unsafe or non-release entries.
+# The checks cover the shipped binaries, the two Linux installers (server and
+# clients), the original icon, the SBOM and the notice set (NOTICE, LICENSE,
+# ASSETS.md, the third-party index, the MPL/font notices and the generated full
+# licence texts). It also rejects unsafe, nested and unexpected entries.
 #
 # Usage: scripts/check-release-tarball.sh [ARCHIVE]
 #        Default ARCHIVE: forcecraft-linux-x86_64.tar.gz
@@ -70,9 +70,9 @@ has_entry() {
 
 problems=()
 
-# Binaries, installer and desktop registration material, and build metadata
-# promised by the package. The desktop helper is opt-in: it ships with the
-# tarball but no association is written just by unpacking the archive.
+# Binaries, the server and client installers, the original icon and build
+# metadata promised by the 16-entry flat archive. Unpacking writes no
+# association or desktop entry; the client installer is an explicit opt-in.
 required=(
     forcecraft
     forcecraft-proxy
@@ -80,7 +80,6 @@ required=(
     fcc
     forcecraft-gui
     install-server-linux.sh
-    install-gui-desktop-linux.sh
     install-client-linux.sh
     forcecraft.svg
     INSTALLATION_INSTRUCTIONS.md
@@ -97,8 +96,9 @@ notices=(
     THIRD-PARTY-LICENSES.txt
 )
 
-# The helper must advertise exactly these supported types. The same list is
-# documented in docs/os-integration.md; a change here is a packaging decision.
+# The client installer must advertise exactly these supported types. The same
+# list is documented in docs/os-integration.md; a change here is a packaging
+# decision.
 desktop_types=(
     text/plain
     text/markdown
@@ -115,6 +115,9 @@ desktop_types=(
 for name in "${required[@]}" "${notices[@]}"; do
     has_entry "$name" || problems+=("missing required entry: $name")
 done
+expected_count=$((${#required[@]} + ${#notices[@]}))
+((${#entries[@]} == expected_count)) \
+    || problems+=("expected $expected_count flat entries, found ${#entries[@]}")
 
 # Reject paths that never belong in a published archive. The single allowed
 # icon is the original `forcecraft.svg` at the archive root, copied from
@@ -124,16 +127,20 @@ for entry in "${entries[@]}"; do
         continue
     fi
     case $entry in
-        /*|..|../*|*/../*)
-            problems+=("unsafe path: $entry")
+        /*|..|../*|*/../*|*/*)
+            problems+=("unsafe or non-flat path: $entry")
+            continue
             ;;
-        target/*|.git/*|.github/*|__pycache__/*|*.pyc|.DS_Store|*~|*.swp)
+    esac
+    case $entry in
+        target|.git|.github|__pycache__|*.pyc|.DS_Store|*~|*.swp)
             problems+=("non-release entry: $entry")
             ;;
-        *.desktop|*.xml|*.png|*.svg|*.ico|hicolor/*)
+        *.desktop|*.xml|*.png|*.svg|*.ico)
             problems+=("association or icon entry must not ship: $entry")
             ;;
     esac
+    has_entry "$entry" || problems+=("unexpected entry: $entry")
 done
 
 # Required files must carry their expected content, so an empty placeholder
@@ -150,17 +157,29 @@ check_content() {
     fi
 }
 
-check_content install-gui-desktop-linux.sh 'Register the ForceCraft desktop client'
-check_content install-gui-desktop-linux.sh 'MIME_LIST=\$\(IFS'
+check_content install-server-linux.sh '--uninstall'
+check_content install-server-linux.sh 'forcecraft'
+check_content install-client-linux.sh 'Install the ForceCraft end-user client'
+check_content install-client-linux.sh 'MIME_LIST=\$\(IFS'
 for type in "${desktop_types[@]}"; do
-    check_content install-gui-desktop-linux.sh "$type"
+    check_content install-client-linux.sh "$type"
 done
-check_content install-gui-desktop-linux.sh 'unsupported MIME type'
-check_content install-gui-desktop-linux.sh '--uninstall'
+check_content install-client-linux.sh 'unsupported MIME type'
+check_content install-client-linux.sh 'mime_refusal_reason'
+check_content install-client-linux.sh '--mime'
+check_content install-client-linux.sh '--default'
 check_content install-client-linux.sh '--no-gui'
 check_content install-client-linux.sh '--no-cli'
+check_content install-client-linux.sh '--dry-run'
+check_content install-client-linux.sh '--source-dir'
 check_content install-client-linux.sh '--uninstall'
+check_content install-client-linux.sh 'Icon=forcecraft'
 check_content forcecraft.svg '<svg'
+if has_entry forcecraft.svg \
+    && ! cmp -s <(tar -xOzf "$archive" "${raw_by_name[forcecraft.svg]}" 2>/dev/null) \
+        assets/logo/forcecraft-mark.svg; then
+    problems+=("forcecraft.svg is not the original ForceCraft mark")
+fi
 check_content NOTICE 'ForceCraft'
 check_content LICENSE 'licen[cs]e'
 check_content ASSETS.md 'Asset provenance'

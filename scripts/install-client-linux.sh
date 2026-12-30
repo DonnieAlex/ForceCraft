@@ -3,14 +3,19 @@
 # Install the ForceCraft end-user client (fcc and forcecraft-gui) for the
 # current Linux user. No root privileges are needed and no system directory is
 # modified. This is a test-stage installer: it is shipped with the unpacked
-# Linux release directory and does not create packages, desktop default
-# handlers or system-wide icons.
+# Linux release directory and does not create packages or system-wide icons.
 #
 # By default both the CLI and the GUI are installed into $HOME/.local/bin, with
 # a bounded PATH block in $HOME/.profile (and $HOME/.bashrc when present), a
-# per-user XDG desktop entry and an original ForceCraft scalable SVG icon.
-# The SVG is embedded here as a fallback for source checkouts; release tarballs
-# also ship the same original `forcecraft.svg` beside the scripts.
+# per-user XDG desktop entry with a bounded MimeType list and an original
+# ForceCraft scalable SVG icon. The SVG is embedded here as a fallback for
+# source checkouts; release tarballs also ship the same original
+# `forcecraft.svg` beside the scripts.
+#
+# Installing the desktop entry advertises Open With; it never changes a default
+# handler unless --default is given, and then only for types with no other
+# default. Only types the GUI can actually preview, diff or decode are
+# advertised; unsupported types are refused with a reason.
 #
 # Binary lookup checks beside this script first (the unpacked release layout),
 # then --source-dir when given, then target/release in the source checkout.
@@ -34,8 +39,7 @@ MARKER_START='# >>> ForceCraft user installer >>>'
 MARKER_END='# <<< ForceCraft user installer <<<'
 DESKTOP_MARKER='# Installed by install-client-linux.sh'
 
-# Kept in step with scripts/install-gui-desktop-linux.sh: only types the GUI
-# can actually preview, diff or decode are advertised.
+# Only types the GUI can actually preview, diff or decode are advertised.
 SUPPORTED_MIME=(
     text/plain
     text/markdown
@@ -56,6 +60,8 @@ DESKTOP_DIR=
 ICON_DIR=
 INSTALL_CLI=1
 INSTALL_GUI=1
+MAKE_DEFAULT=0
+MIME_GIVEN=0
 UNINSTALL=0
 DRY_RUN=0
 TMP_FILES=()
@@ -76,6 +82,12 @@ Options:
                      (default: $HOME/.local/share/applications)
   --icon-dir DIR     scalable icon directory
                      (default: $HOME/.local/share/icons/hicolor/scalable/apps)
+  --mime LIST        semicolon-separated supported MIME types (default: the
+                     full supported set: plain text, Markdown, Rust, Python,
+                     shell, C source/header, JSON, YAML and PNG); a type
+                     outside that set is refused with a reason
+  --default          also set the entry as default where no other handler owns
+                     the type; existing defaults are never replaced
   --no-gui           install/remove only the CLI (fcc and the PATH block)
   --no-cli           install/remove only the GUI (binary, desktop entry, icon)
   --uninstall        remove what this script installed (both by default;
@@ -86,7 +98,9 @@ Options:
 Managed directories must be absolute paths inside $HOME. --bin-dir must also
 avoid ':' and shell glob characters (*, ?, [) so the PATH block stays bounded
 and unambiguous. Uninstall removes only the marked PATH block, desktop entry,
-matching SVG icon, installed binaries and empty directories created here.
+matching SVG icon, installed binaries and empty directories created here, and
+never changes default handlers. See docs/os-integration.md for the supported
+MIME set and refusal reasons.
 EOF
 }
 
@@ -128,10 +142,56 @@ need_value() {
     [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"
 }
 
+# Why a well-formed type is not advertised. Keep these reasons concrete: a
+# silent skip would leave the user believing the type was registered.
+mime_refusal_reason() {
+    case $1 in
+        image/jpeg|image/gif|image/bmp|image/webp|image/tiff|image/svg+xml)
+            echo "this build's image paths decode PNG only; other image pixels are measured but not rendered" ;;
+        application/pdf|application/postscript)
+            echo "the GUI has no document renderer for this type" ;;
+        audio/*|video/*)
+            echo "the GUI has no audio or video preview" ;;
+        application/octet-stream|application/x-executable|application/x-sharedlib)
+            echo "binary content is not previewed; use an external Open With program" ;;
+        inode/directory)
+            echo "folders are selected by workspace path, not by a desktop MIME association" ;;
+        *)
+            echo "not a text/config type or PNG that the GUI previews or diffs (see docs/os-integration.md)" ;;
+    esac
+}
+
+is_supported_mime() {
+    local wanted=$1 candidate
+    for candidate in "${SUPPORTED_MIME[@]}"; do
+        [[ $candidate == "$wanted" ]] && return 0
+    done
+    return 1
+}
+
+normalize_mime() {
+    local raw=$1
+    local item
+    local out=
+    local IFS=';'
+    for item in $raw; do
+        item=$(printf '%s' "$item" | tr -d '[:space:]')
+        [[ -n $item ]] || continue
+        [[ $item =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*/[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]] \
+            || die "invalid MIME type: $item"
+        if ! is_supported_mime "$item"; then
+            die "unsupported MIME type: $item ($(mime_refusal_reason "$item"))"
+        fi
+        out+="${item};"
+    done
+    [[ -n $out ]] || die "--mime needs at least one type"
+    printf '%s' "$out"
+}
+
 OPT_VALUE=
 while (($#)); do
     case $1 in
-        --source-dir|--bin-dir|--desktop-dir|--icon-dir)
+        --source-dir|--bin-dir|--desktop-dir|--icon-dir|--mime)
             need_value "$@"
             OPT_VALUE=$2
             case $1 in
@@ -139,6 +199,7 @@ while (($#)); do
                 --bin-dir) BIN_DIR=$OPT_VALUE ;;
                 --desktop-dir) DESKTOP_DIR=$OPT_VALUE ;;
                 --icon-dir) ICON_DIR=$OPT_VALUE ;;
+                --mime) MIME_LIST=$OPT_VALUE; MIME_GIVEN=1 ;;
             esac
             shift 2 ;;
         --source-dir=*|--bin-dir=*|--desktop-dir=*|--icon-dir=*)
@@ -151,6 +212,13 @@ while (($#)); do
                 --icon-dir) ICON_DIR=$OPT_VALUE ;;
             esac
             shift ;;
+        --mime=*)
+            OPT_VALUE=${1#*=}
+            [[ -n $OPT_VALUE ]] || die "--mime needs a value"
+            MIME_LIST=$OPT_VALUE
+            MIME_GIVEN=1
+            shift ;;
+        --default) MAKE_DEFAULT=1; shift ;;
         --no-gui) INSTALL_GUI=0; shift ;;
         --no-cli) INSTALL_CLI=0; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
@@ -161,6 +229,11 @@ while (($#)); do
 done
 
 ((INSTALL_CLI || INSTALL_GUI)) || die "--no-cli and --no-gui cannot be combined"
+((!MIME_GIVEN || INSTALL_GUI)) || die "--mime requires the GUI (cannot be combined with --no-gui)"
+((!MAKE_DEFAULT || UNINSTALL || INSTALL_GUI)) \
+    || die "--default requires the GUI (cannot be combined with --no-gui)"
+
+MIME_LIST=$(normalize_mime "$MIME_LIST")
 
 [[ -n ${HOME:-} && $HOME != / ]] || die "HOME must be a real user home directory"
 HOME_DIR=$(realpath -m -- "$HOME")
@@ -221,7 +294,7 @@ strip_marker_blocks() {
 }
 
 # Quote one Exec token for a desktop entry. The %f field code follows outside
-# the quotes, matching scripts/install-gui-desktop-linux.sh.
+# the quotes.
 quote_exec() {
     local value=$1
     value=${value//\\/\\\\}
@@ -430,6 +503,36 @@ cleanup_desktop_db() {
     echo "install-client-linux: removed generated desktop cache $cache"
 }
 
+# --default only claims types with no current owner. An unreadable query result
+# is treated as "owned by someone else" so an existing default is never replaced.
+apply_defaults() {
+    local types=() type current
+    IFS=';' read -r -a types <<<"$MIME_LIST"
+    if ((DRY_RUN)); then
+        for type in "${types[@]}"; do
+            [[ -n $type ]] || continue
+            printf '+ xdg-mime query default %q\n' "$type"
+            printf '+ xdg-mime default %s %s  (only when unset or already ours)\n' \
+                "$DESKTOP_FILE" "$type"
+        done
+        return 0
+    fi
+    command -v xdg-mime >/dev/null 2>&1 \
+        || die "xdg-mime not found; the entry is installed but was not made default"
+    for type in "${types[@]}"; do
+        [[ -n $type ]] || continue
+        if ! current=$(xdg-mime query default "$type" 2>/dev/null); then
+            echo "install-client-linux: left default for $type unchanged (query failed)" >&2
+            continue
+        fi
+        if [[ -n $current && $current != "$DESKTOP_FILE" ]]; then
+            echo "install-client-linux: kept existing default for $type: $current"
+            continue
+        fi
+        xdg-mime default "$DESKTOP_FILE" "$type"
+    done
+}
+
 if ((UNINSTALL)); then
     echo "install-client-linux: uninstall scope: cli=$INSTALL_CLI gui=$INSTALL_GUI dry-run=$DRY_RUN"
     if ((INSTALL_CLI)); then
@@ -470,6 +573,10 @@ if ((UNINSTALL)); then
         fi
     fi
     prune_empty_dirs
+    if ((MAKE_DEFAULT)); then
+        echo "install-client-linux: --default is ignored with --uninstall" >&2
+    fi
+    echo "install-client-linux: defaults were not changed"
     echo "install-client-linux: uninstall complete (dry-run=$DRY_RUN)"
     exit 0
 fi
@@ -510,6 +617,7 @@ echo "install-client-linux: cli=$INSTALL_CLI gui=$INSTALL_GUI dry-run=$DRY_RUN"
 echo "install-client-linux: bin-dir=$BIN_DIR"
 ((INSTALL_CLI)) && echo "install-client-linux: cli-source=$CLI_SOURCE"
 ((INSTALL_GUI)) && echo "install-client-linux: gui-source=$GUI_SOURCE"
+((INSTALL_GUI)) && echo "install-client-linux: mime=$MIME_LIST default=$MAKE_DEFAULT"
 
 # GNU install's -o/-g are not used here; ownership stays with the current user.
 install_binary() {
@@ -573,6 +681,9 @@ if ((INSTALL_GUI)); then
     icon_tmp=$(new_tmp)
     svg_content >"$icon_tmp"
     write_content_file "$ICON_DIR/$ICON_FILE" 0644 'icon' "$icon_tmp"
+    if ((MAKE_DEFAULT)); then
+        apply_defaults
+    fi
 fi
 
 echo "install-client-linux: install complete (dry-run=$DRY_RUN)"

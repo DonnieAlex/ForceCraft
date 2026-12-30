@@ -36,17 +36,20 @@ anything.
 | `--bin-dir DIR` | User binary directory; default `$HOME/.local/bin`. |
 | `--desktop-dir DIR` | XDG application directory; default `$HOME/.local/share/applications`. |
 | `--icon-dir DIR` | Scalable icon directory; default `$HOME/.local/share/icons/hicolor/scalable/apps`. |
+| `--mime LIST` | Semicolon-separated subset of the supported MIME types for the desktop entry; an unsupported type is refused with a reason. |
+| `--default` | Also set the entry as default where no other handler owns the type; existing defaults are never replaced. |
 | `--no-gui` | Install or remove only the CLI and its PATH block. |
 | `--no-cli` | Install or remove only the GUI binary, desktop entry and icon. |
 | `--uninstall` | Remove what this installer created (both clients by default). |
 | `--dry-run` | Print every action without writing or deleting anything. |
 | `-h`, `--help` | Show the usage summary. |
 
-Unknown options, missing values and `--no-cli --no-gui` combined all fail
-closed. Every managed directory must be an absolute path that resolves strictly
-inside `$HOME` without traversing `..` or a symlink out of the home directory.
-`--bin-dir` must additionally avoid `:` and the shell glob characters `*`, `?`
-and `[` so the generated PATH block stays unambiguous.
+Unknown options, missing values, `--no-cli --no-gui` combined, and `--mime` or
+`--default` combined with `--no-gui` all fail closed. Every managed directory
+must be an absolute path that resolves strictly inside `$HOME` without
+traversing `..` or a symlink out of the home directory. `--bin-dir` must
+additionally avoid `:` and the shell glob characters `*`, `?` and `[` so the
+generated PATH block stays unambiguous.
 
 ### PATH block
 
@@ -77,11 +80,21 @@ The GUI install copies `forcecraft-gui` into the binary directory, writes
 `forcecraft.desktop` in the XDG application directory and writes
 `forcecraft.svg` in the scalable icon directory. The desktop entry sets
 `Name=ForceCraft`, `Exec="<bin-dir>/forcecraft-gui" %f`, `Terminal=false`,
-`Categories=Utility;Development;`, `Icon=forcecraft` and the same `MimeType`
-list advertised by
-[`scripts/install-gui-desktop-linux.sh`](../scripts/install-gui-desktop-linux.sh):
-plain text, Markdown, Rust, Python, shell, C source and header, JSON, YAML and
-PNG. It does not change any default file handler. When
+`Categories=Utility;Development;`, `Icon=forcecraft` and a bounded `MimeType`
+list of the types the GUI can actually open: plain text, Markdown, Rust,
+Python, shell, C source and header, JSON, YAML and PNG. `--mime LIST` narrows
+that list; a well-formed type outside the set is refused with a concrete reason
+(the PNG-only image decoder, no document or audio/video renderer, no binary or
+folder association). See [`docs/os-integration.md`](os-integration.md) for the
+full set and reasons.
+
+Installing the entry advertises **Open With** and does not change any default
+file handler. `--default` runs `xdg-mime default forcecraft.desktop <type>` only
+for types whose current default is empty or already this entry; an existing
+default is kept with a message, and an unreadable query result is treated as
+owned by another handler. `--dry-run` prints the entry and every planned
+command without querying or changing defaults. Plain installs and uninstalls
+need no display, session manager or `xdg-mime`. When
 `update-desktop-database` is available, the script refreshes the local desktop
 cache and removes an empty generated cache on uninstall.
 
@@ -96,8 +109,9 @@ Uninstall removes the managed files and then prunes empty directories down to
 `$HOME/.local/share` and `$HOME/.local/bin`, stopping before `$HOME/.local`
 itself. `--uninstall --no-gui` removes only the CLI half;
 `--uninstall --no-cli` removes only the GUI half; plain `--uninstall` removes
-both. See [`docs/os-integration.md`](os-integration.md) for the separate
-opt-in desktop registration helper.
+both. `--default` is ignored with `--uninstall`, and defaults are never
+changed. See [`docs/os-integration.md`](os-integration.md) for the MIME set,
+refusal reasons and packaging boundary.
 
 ## Server installer cleanup
 
@@ -128,8 +142,9 @@ prints a note that it is redundant. Path options (`--prefix`, `--data-dir`,
 ## Verification
 
 The targeted suites cover default and scoped installs, dry runs, idempotent
-reinstalls, PATH restoration, desktop and icon ownership checks, unsafe paths
-and complete server cleanup:
+reinstalls, PATH restoration, `--mime` subsets and refusal reasons,
+`--default` with existing/unreadable/unclaimed types, desktop and icon
+ownership checks, unsafe paths and complete server cleanup:
 
 - [`scripts/tests/test-install-client-linux.sh`](../scripts/tests/test-install-client-linux.sh)
 - [`scripts/tests/test-install-server-linux.sh`](../scripts/tests/test-install-server-linux.sh)

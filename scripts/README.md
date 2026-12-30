@@ -10,12 +10,11 @@
   compatibility no-op).
 - `install-server-windows.ps1` performs the equivalent Windows installation and
   creates a native `ForceCraft` service. Run it from an elevated PowerShell;
-  use `-WhatIf` to preview. `install-server-windows.cmd` is a double-click /
-  elevated-prompt wrapper. `-Uninstall` removes the service, firewall rule,
+  use `-WhatIf` to preview. `-Uninstall` removes the service, firewall rule,
   installed binary, environment file, data and configuration directories by
   default; add `-KeepState` to retain data/config, while `-Purge` stays accepted
-  as a compatibility no-op. Both files ship in the flat 17-entry
-  `forcecraft-windows-x86_64.zip` release archive beside all five Windows
+  as a compatibility no-op. It is the single Windows server installer in the
+  flat 16-entry `forcecraft-windows-x86_64.zip` release archive beside all five Windows
   x86_64 PE executables (`forcecraft.exe`, `forcecraft-proxy.exe`,
   `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`), the per-user
   `install-user-windows.ps1` installer, the installation guide, the service
@@ -46,35 +45,31 @@
 
 Only one server process should own a given state directory.
 
-## Desktop client registration
-
-`install-gui-desktop-linux.sh` writes a per-user `.desktop` entry for
-`forcecraft-gui` with `MimeType=text/plain;` and `%f`, so a file chosen in the
-desktop is passed to the client as a launch path. It is separate from the
-server installer and never needs root. `--default` also sets the handler,
-`--dry-run` prints every action, and `--uninstall` removes only this entry.
-
-```sh
-scripts/install-gui-desktop-linux.sh --dry-run
-scripts/install-gui-desktop-linux.sh --bin /usr/local/bin/forcecraft-gui
-scripts/install-gui-desktop-linux.sh --uninstall
-scripts/tests/test-install-gui-desktop.sh
-```
-
-The Linux release tarball ships the script as an opt-in post-install step and
-does not run a package association hook. It writes `Icon=forcecraft` and
-installs the shipped original `forcecraft.svg` into the user icon directory;
-`--uninstall` removes the entry and the installed icon. See
-[`docs/os-integration.md`](../docs/os-integration.md).
-
 ## Linux end-user installer
 
-`scripts/install-client-linux.sh` installs `fcc` and `forcecraft-gui` for a
-normal user (no root) into `$HOME/.local/bin`, adds a bounded idempotent PATH
-block to shell profiles, writes a XDG `.desktop` entry with an original embedded
-ForceCraft SVG icon, and supports `--no-gui`, `--no-cli`, `--dry-run` and full
-`--uninstall` cleanup. See [`docs/linux-user-installer.md`](../docs/linux-user-installer.md)
-and `scripts/tests/test-install-client-linux.sh`.
+`scripts/install-client-linux.sh` is the single Linux client installer: it
+installs `fcc` and `forcecraft-gui` for a normal user (no root) into
+`$HOME/.local/bin`, adds a bounded idempotent PATH block to shell profiles,
+writes a XDG `.desktop` entry with `Icon=forcecraft` and the original ForceCraft
+SVG icon, and advertises only the supported text/config and PNG MIME types.
+`--mime LIST` narrows that set with explicit refusal reasons, and `--default`
+claims only unclaimed types. It also supports `--source-dir`, custom user
+directories, `--no-gui`, `--no-cli`, `--dry-run` and full `--uninstall` cleanup
+with icon ownership checks. The former separate desktop registration helper
+has been removed; its options now live here.
+
+```sh
+scripts/install-client-linux.sh --dry-run
+scripts/install-client-linux.sh --mime "text/plain;image/png;" --default
+scripts/install-client-linux.sh --uninstall
+scripts/tests/test-install-client-linux.sh
+scripts/tests/test-release-tarball-desktop.sh
+```
+
+The Linux release tarball ships this installer as an opt-in post-install step
+and does not run a package association hook. See
+[`docs/linux-user-installer.md`](../docs/linux-user-installer.md) and
+[`docs/os-integration.md`](../docs/os-integration.md).
 
 # Load harness
 
@@ -585,10 +580,10 @@ the surrounding release gate are in
 
 # Windows release archive packaging and inspection
 
-`package-release-windows.ps1` stages the flat 17-entry Windows archive layout
+`package-release-windows.ps1` stages the flat 16-entry Windows archive layout
 (the five Windows x86_64 PE executables `forcecraft.exe`,
 `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe` and
-`forcecraft-gui.exe`, matching the Linux release binary set, plus the three
+`forcecraft-gui.exe`, matching the Linux release binary set, plus the two
 Windows installer scripts, installation guide, service checklist, SBOM and
 notice set) under
 `target/windows-release` and writes deterministic
@@ -605,10 +600,10 @@ pwsh -NoLogo -NoProfile -File scripts/check-release-windows-zip.ps1 `
 pwsh -NoLogo -NoProfile -File scripts/tests/test-release-windows-zip.ps1
 ```
 
-`check-release-windows-zip.ps1` verifies the flat 17-entry layout, required
+`check-release-windows-zip.ps1` verifies the flat 16-entry layout, required
 entries and content markers, the PowerShell parser result and service/user
-installer options (including CLI, Start Menu, icon and user Path markers), the
-cmd wrapper, SBOM structure, PE x86_64 headers for all five
+installer options (including CLI, Start Menu, icon, `-WhatIf` and user Path
+markers), SBOM structure, PE x86_64 headers for all five
 binaries, checksum format/digest and the absence of forbidden entries (nested
 paths, build output, caches, editor files, images, icons, registry fragments,
 keys and environment files). The throwaway-archive test covers good, missing

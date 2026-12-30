@@ -4,7 +4,7 @@
 Test the Windows release archive gate and packaging script with throwaway zips.
 
 .DESCRIPTION
-Builds synthetic 17-entry ForceCraft Windows release archives in a temporary
+Builds synthetic 16-entry ForceCraft Windows release archives in a temporary
 directory, then checks that `scripts/check-release-windows-zip.ps1` accepts a
 complete archive and rejects missing entries, forbidden entries, unexpected
 entries, bad or missing checksums, non-Windows binaries and broken installer
@@ -209,8 +209,6 @@ function New-BaseEntries {
     }
     $entries['install-server-windows.ps1'] = [System.IO.File]::ReadAllText(
         (Join-Path (Join-Path $repoRoot 'scripts') 'install-server-windows.ps1'))
-    $entries['install-server-windows.cmd'] = [System.IO.File]::ReadAllText(
-        (Join-Path (Join-Path $repoRoot 'scripts') 'install-server-windows.cmd'))
     $entries['install-user-windows.ps1'] = [System.IO.File]::ReadAllText(
         (Join-Path (Join-Path $repoRoot 'scripts') 'install-user-windows.ps1'))
     $entries['INSTALLATION_INSTRUCTIONS.md'] = [System.IO.File]::ReadAllText(
@@ -250,7 +248,7 @@ try {
     $result = Invoke-Script -ScriptPath $checker -Arguments @($good)
     Assert-True ($result.ExitCode -eq 0) 'complete archive passes the gate'
     Assert-Matches $result.Text 'check-release-windows-zip: ok' 'gate prints ok summary'
-    Assert-Matches $result.Text '17 entries' 'gate reports 17 entries'
+    Assert-Matches $result.Text '16 entries' 'gate reports 16 entries'
     Assert-Matches $result.Text 'checksum verified' 'gate reports checksum verified'
 
     foreach ($binary in $peBinaries) {
@@ -305,6 +303,20 @@ try {
     $result = Invoke-Script -ScriptPath $checker -Arguments @($badps)
     Assert-True ($result.ExitCode -ne 0) 'archive with broken installer PowerShell syntax is refused'
     Assert-Matches $result.Text 'install-server-windows\.ps1 parser reported' 'gate reports the installer parser error'
+
+    $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
+    $entries.Remove('install-server-windows.ps1')
+    $missingServer = New-ZipCase -Name 'missing-server-installer' -Entries $entries
+    $result = Invoke-Script -ScriptPath $checker -Arguments @($missingServer)
+    Assert-True ($result.ExitCode -ne 0) 'archive missing install-server-windows.ps1 is refused'
+    Assert-Matches $result.Text 'missing required entry: install-server-windows\.ps1' 'gate names the missing server installer'
+
+    $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
+    $entries['install-server-windows.cmd'] = '@echo off'
+    $removedWrapper = New-ZipCase -Name 'removed-cmd-wrapper' -Entries $entries
+    $result = Invoke-Script -ScriptPath $checker -Arguments @($removedWrapper)
+    Assert-True ($result.ExitCode -ne 0) 'archive with the removed cmd wrapper is refused'
+    Assert-Matches $result.Text 'unexpected entry: install-server-windows\.cmd' 'gate names the removed cmd wrapper'
 
     $entries = New-BaseEntries -SbomPath $inputs.SbomPath -NoticesPath $inputs.NoticesPath
     $entries.Remove('install-user-windows.ps1')

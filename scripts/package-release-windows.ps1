@@ -4,10 +4,11 @@
 Stage and package the ForceCraft Windows x86_64 release archive.
 
 .DESCRIPTION
-Builds the flat 17-entry `forcecraft-windows-x86_64.zip` archive from an
+Builds the flat 16-entry `forcecraft-windows-x86_64.zip` archive from an
 existing release build of `forcecraft.exe`, `forcecraft-proxy.exe`,
-`forcecraft-broker.exe`, `fcc.exe` and `forcecraft-gui.exe`, the three Windows
-installer scripts, the installation and service checklist documents, the
+`forcecraft-broker.exe`, `fcc.exe` and `forcecraft-gui.exe`, the two Windows
+installer scripts (server and clients), the installation and service checklist
+documents, the
 generated SBOM and the complete notice set. The five PE binaries, SBOM and
 notice set match the Linux release archive 1:1; the installer scripts are
 platform-specific. The archive contains only those files at its root.
@@ -105,7 +106,6 @@ foreach ($binary in $peBinaries) {
     $sources[$binary] = Join-Path $binPath $binary
 }
 $sources['install-server-windows.ps1'] = Join-Path (Join-Path $repoRoot 'scripts') 'install-server-windows.ps1'
-$sources['install-server-windows.cmd'] = Join-Path (Join-Path $repoRoot 'scripts') 'install-server-windows.cmd'
 $sources['install-user-windows.ps1'] = Join-Path (Join-Path $repoRoot 'scripts') 'install-user-windows.ps1'
 $sources['INSTALLATION_INSTRUCTIONS.md'] = Join-Path (Join-Path $repoRoot 'Server') 'INSTALLATION_INSTRUCTIONS.md'
 $sources['WINDOWS-SERVICE-SMOKE.md'] = Join-Path (Join-Path $repoRoot 'docs') 'windows-service-smoke.md'

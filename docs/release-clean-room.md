@@ -86,14 +86,15 @@ later.
       notes. The layout is flat and fixed:
 
       ```
-      forcecraft-linux-x86_64.tar.gz
+      forcecraft-linux-x86_64.tar.gz (16 flat entries)
       ├── forcecraft                 server
       ├── forcecraft-proxy           proxy
       ├── forcecraft-broker          broker
       ├── fcc                        command-line client
       ├── forcecraft-gui             desktop client
-      ├── install-server-linux.sh
-      ├── install-gui-desktop-linux.sh  opt-in per-user desktop step
+      ├── install-server-linux.sh    server installer
+      ├── install-client-linux.sh    single client (GUI + CLI) installer
+      ├── forcecraft.svg             original scalable icon
       ├── INSTALLATION_INSTRUCTIONS.md
       ├── forcecraft-sbom.cdx.json   CycloneDX SBOM (also published beside)
       ├── NOTICE
@@ -105,27 +106,29 @@ later.
       ```
 
       `scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz` verifies
-      every required entry, the key notice content, the desktop registration
-      script and the absence of non-release paths. The packaging job runs it
-      before the archive is uploaded. The archive is flat: the helper is run
-      from the directory the user unpacks, as described in
+      the exact 16-entry flat layout, every required entry, the key notice
+      content, the original `forcecraft.svg` bytes, the client installer's MIME
+      set, `--mime`, `--default` and `--uninstall` options, and the absence of
+      non-release or nested paths. The packaging job runs it before the archive
+      is uploaded. The archive is flat: the client installer is run from the
+      directory the user unpacks, as described in
       [`os-integration.md`](os-integration.md).
 - [ ] The Windows x86_64 release archive has 1:1 binary, SBOM and notice parity
       with the Linux tarball: the same five release-built executables as
       Windows x86_64 PE binaries, the platform-specific Windows installer
       scripts, the flat installation and checklist documents, the SBOM and the
-      complete notice set. The layout is flat and fixed at 17 entries:
+      complete notice set. Each platform ships exactly two installer scripts
+      (server and clients). The layout is flat and fixed at 16 entries:
 
       ```
-      forcecraft-windows-x86_64.zip
+      forcecraft-windows-x86_64.zip (16 flat entries)
       ├── forcecraft.exe                 server (Windows x86_64 PE)
       ├── forcecraft-proxy.exe           proxy (Windows x86_64 PE)
       ├── forcecraft-broker.exe          broker (Windows x86_64 PE)
       ├── fcc.exe                        command-line client (Windows x86_64 PE)
       ├── forcecraft-gui.exe             desktop client (Windows x86_64 PE)
-      ├── install-server-windows.ps1     native service installer
-      ├── install-server-windows.cmd     elevated-prompt wrapper
-      ├── install-user-windows.ps1       per-user CLI and desktop client installer
+      ├── install-server-windows.ps1     single native service installer
+      ├── install-user-windows.ps1       single per-user CLI and desktop client installer
       ├── INSTALLATION_INSTRUCTIONS.md   release copy of Server/INSTALLATION_INSTRUCTIONS.md
       ├── WINDOWS-SERVICE-SMOKE.md       release copy of docs/windows-service-smoke.md
       ├── forcecraft-sbom.cdx.json       CycloneDX SBOM
@@ -141,8 +144,9 @@ later.
       the deterministic zip together with its checksum file. It requires the
       release build of all five executables, the generated SBOM and
       `THIRD-PARTY-LICENSES.txt`, asserts PE x86_64 headers for every binary,
-      and rejects non-PE inputs. The Windows archive carries only those 17
-      entries: no desktop registration helper, separate icon file, registry
+      and rejects non-PE inputs. The Windows archive carries only those 16
+      entries: no desktop registration helper, elevated-prompt wrapper,
+      separate icon file, registry
       fragment, nested path, build output, cache, editor file or key material.
       The three parity binaries (`forcecraft-proxy.exe`,
       `forcecraft-broker.exe` and `forcecraft-gui.exe`) are release-built,
@@ -151,13 +155,13 @@ later.
       and the `install-user-windows.ps1` user install/uninstall path are
       live-smoke tested. Windows desktop association and the single-instance
       listener remain unsupported; the Linux tarball remains the only artifact
-      with the platform-integration helper.
+      with desktop registration.
 - [ ] `scripts/check-release-windows-zip.ps1 forcecraft-windows-x86_64.zip`
       verifies every required entry and its content, the checksum file format
       and digest, the PE headers and x86_64 machine type of all five binaries,
       the PowerShell parser result and expected options in the service and user
-      installers (including CLI, Start Menu, embedded icon and user Path
-      markers), the cmd wrapper markers, the flat document references, the
+      installers (including CLI, Start Menu, embedded icon, `-WhatIf` and user
+      Path markers), the flat document references, the
       SBOM structure and the notice markers, and rejects forbidden or
       unexpected entries. The throwaway-archive tests in
       `scripts/tests/test-release-windows-zip.ps1` cover acceptance, missing
@@ -175,20 +179,19 @@ later.
       verifies the layout, and the packaging job runs it before upload.
 - [ ] The archive contains no prebuilt `.desktop` file, MIME definition, icon
       theme entry, registry fragment or automatic association hook. It does
-      carry `install-gui-desktop-linux.sh` as an opt-in, per-user post-install
-      step: the user runs it from the unpacked directory to advertise the
-      supported text/code/config types and PNG, and may narrow that set with
-      `--mime`. Unpacking alone still registers no OS association, and the
-      helper leaves existing defaults alone. No icon file ships: the project
-      mark is original, but a flat archive has no stable icon install path, so
-      the entry has no `Icon=` key. See
-      [`os-integration.md`](os-integration.md).
-- [ ] The desktop helper syntax, behaviour and packaged path checks pass
-      (`scripts/tests/test-install-gui-desktop.sh` and
+      carry `install-client-linux.sh` as the single, opt-in per-user client
+      install step: the user runs it from the unpacked directory to install
+      `fcc` and `forcecraft-gui`, advertise the supported text/code/config
+      types and PNG, install the original `forcecraft.svg` and write
+      `Icon=forcecraft`; `--mime` narrows the advertised set and `--default`
+      claims only types with no existing handler. Unpacking alone still
+      registers no OS association. See [`os-integration.md`](os-integration.md).
+- [ ] The Linux client installer syntax, behaviour and packaged path checks
+      pass (`scripts/tests/test-install-client-linux.sh` and
       `scripts/tests/test-release-tarball-desktop.sh`). Both check every
-      registered type, refusal reasons, uninstall and existing-default
-      behaviour; the helper's syntax and --mime validation are checked before
-      the tests in the packaging job.
+      registered type, refusal reasons, `--mime`, `--default`, uninstall and
+      icon ownership; the installer's syntax is checked before the tests in
+      the parity job.
 - [ ] The tarball contains no `target/`, cache, editor backup, local settings,
       test certificate, private key or vendor binary.
 - [ ] `forcecraft-sbom.cdx.json` was generated from the frozen lockfile with
@@ -378,10 +381,11 @@ Record the release version, commit, reviewer, date and any accepted exception:
 | Signing key fingerprint | Not applicable: no release key is configured |
 
 The counts above record the 0.2.0 sign-off, when the tarball had 14 entries. The
-next release stages `install-gui-desktop-linux.sh` as well (15 entries) and also
-publishes the flat Windows archive `forcecraft-windows-x86_64.zip` (17 entries,
+consolidated release stages the two Linux installers and the original
+`forcecraft.svg` icon (16 entries) and also
+publishes the flat Windows archive `forcecraft-windows-x86_64.zip` (16 entries,
 carrying the same five release binaries, SBOM and notice set as the Linux
-archive, plus platform-specific Windows installers) and its
+archive, plus two platform-specific Windows installers) and its
 checksum-only `.sha256` file; the sign-off row must record the counts
 and checksums from the artifacts built for that release. The notice generator
 now includes canonical fallback texts for crates that ship no licence file: as
@@ -401,8 +405,9 @@ counts in that sign-off.
 - `scripts/check-original-prose.sh` — source prose gate.
 - `scripts/check-evidence-index.sh` — numbered GUI evidence index gate.
 - `scripts/audit-third-party.sh` — locked dependency licence audit.
-- `scripts/check-release-tarball.sh` — required file, notice, desktop helper,
-  registered MIME types and path inspection for a packaged release tarball.
+- `scripts/check-release-tarball.sh` — required file, notice, original icon,
+  client installer MIME options and path inspection for a packaged release
+  tarball.
 - `scripts/check-release-windows-zip.ps1` — required entries, PE headers,
   installer syntax/markers, SBOM, notices, checksum and forbidden-entry
   inspection for the published Windows archive.
@@ -411,7 +416,7 @@ counts in that sign-off.
 - `scripts/tests/test-release-windows-zip.ps1` — throwaway-archive cases for
   the Windows gate and deterministic packaging.
 - `scripts/tests/test-release-tarball-desktop.sh` — throwaway-archive check for
-  the packaged registration path.
+  the consolidated Linux package and packaged client installer path.
 - `scripts/check-source-archive.sh` — required tree and forbidden-path
   inspection for the AGPL source archive.
 - `scripts/generate-third-party-notices.py` — deterministic dependency index and

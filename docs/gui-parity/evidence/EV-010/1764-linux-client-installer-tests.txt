@@ -1,0 +1,35 @@
+Linux consolidated installer and package test results
+
+scripts/tests/test-install-client-linux.sh: 188 passed, 0 failed.
+This suite merges the relevant cases from the removed desktop-registration
+test and adds the folded options. It covers:
+- default install of fcc and forcecraft-gui, bounded PATH block, XDG desktop
+  entry with Icon=forcecraft and the original forcecraft.svg icon;
+- --dry-run for install and uninstall with byte-identical HOME;
+- idempotent reinstall (byte-identical shell profiles, single marker block);
+- full uninstall, --uninstall --no-gui and --uninstall --no-cli scoping;
+- icon ownership check on uninstall (modified icon refused, unmarked desktop
+  entry refused), empty-directory pruning and .profile/.bashrc handling;
+- --source-dir, beside-script lookup and paths containing spaces;
+- fail-closed refusal of unknown options, unsafe or outside-$HOME paths,
+  ':' and glob characters in --bin-dir, and --no-cli --no-gui combined;
+- --mime narrow subsets and --mime= form, invalid syntax refused, one refusal
+  case per unsupported category with concrete reasons, mixed list refused
+  with no files written, and --mime/--default refused with --no-gui;
+- --default dry run plans every type without querying, and a real headless
+  --default install keeps an existing default, keeps an unreadable default,
+  sets exactly the eight unclaimed types to forcecraft.desktop, and leaves
+  defaults unchanged on plain install and uninstall.
+
+scripts/tests/test-release-tarball-desktop.sh: 60 passed, 0 failed.
+This suite builds a throwaway 16-entry archive and checks the gate, exact
+entry count, the packaged client installer's MIME set, --mime, --default,
+refusal reasons and --uninstall, missing server/client installers, extra icon,
+nested path and substituted icon refusals, and running the unpacked client
+installer (packaged binary lookup, icon install, narrow MIME, refusal reason,
+--default with a stub handler and uninstall cleanup).
+
+scripts/tests/test-install-server-linux.sh: 44 passed, 0 failed (run in an
+isolated user namespace so the root-only installer's stubbed live path runs).
+
+No host account, service, desktop session or shell startup file was modified.

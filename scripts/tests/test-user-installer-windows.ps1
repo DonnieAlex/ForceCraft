@@ -4,7 +4,9 @@
 Live smoke test for the ForceCraft Windows user installer.
 
 .DESCRIPTION
-Runs on a Windows host against the flat unpacked release archive. It previews
+`install-user-windows.ps1` is the single Windows client installer (GUI and
+CLI). Runs on a Windows host against the flat unpacked 16-entry release
+archive. It previews
 with -WhatIf, performs a default install and checks both binaries, the Start
 Menu shortcut, the embedded icon and the single user Path entry, removes them
 with -Uninstall, then checks the -NoGui and -NoCli scoped install/uninstall

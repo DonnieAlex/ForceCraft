@@ -2,9 +2,11 @@
 
 Status: **Linux x86_64 is the supported deployment target and the only
 platform with the desktop integration artifact.** The release also publishes
-the flat 17-entry Windows x86_64 archive `forcecraft-windows-x86_64.zip` with
+the flat 16-entry Windows x86_64 archive `forcecraft-windows-x86_64.zip` with
 the same five release executables, SBOM and notice set as the Linux tarball,
-built as x86_64 PE binaries. All five are PE-checked and string-scanned; the
+built as x86_64 PE binaries. Each platform ships exactly two installers: one
+for the server and one for the clients (GUI and CLI). All five are PE-checked
+and string-scanned; the
 `forcecraft.exe`/`fcc.exe` service path and the per-user
 `install-user-windows.ps1` install/uninstall path are live-smoke tested from
 the unpacked archive in CI on `windows-latest`, and the checksum is published
@@ -23,8 +25,8 @@ cannot do.
 
 | Target | Status | What ships |
 |---|---|---|
-| Linux x86_64 | Supported | `forcecraft-linux-x86_64.tar.gz` with the server, proxy, broker, `fcc`, `forcecraft-gui`, both Linux installers and the notice set; the only archive with the desktop registration helper. CI builds and tests on Rocky Linux 9. |
-| Windows x86_64 | Release archive with five PE binaries; service path live-smoke tested | `forcecraft-windows-x86_64.zip` is published beside the Linux tarball with `forcecraft.exe`, `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`, `install-server-windows.ps1`, `install-server-windows.cmd`, the installation guide and service checklist, SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; only the `forcecraft.exe`/`fcc.exe` service path is live-smoke tested from the unpacked archive on `windows-latest`, and the checksum is checksum-only. Windows desktop association and the single-instance listener remain unsupported, and the Windows installer is not in the Linux tarball. |
+| Linux x86_64 | Supported | `forcecraft-linux-x86_64.tar.gz` (16 flat entries) with the server, proxy, broker, `fcc`, `forcecraft-gui`, `install-server-linux.sh`, `install-client-linux.sh`, the original `forcecraft.svg`, installation guide, SBOM and notice set; the only archive with desktop registration. CI builds and tests on Rocky Linux 9. |
+| Windows x86_64 | Release archive with five PE binaries; service path live-smoke tested | `forcecraft-windows-x86_64.zip` (16 flat entries) is published beside the Linux tarball with `forcecraft.exe`, `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`, `install-server-windows.ps1`, `install-user-windows.ps1`, the installation guide and service checklist, SBOM and notice set. All five binaries are release-built, PE-checked and string-scanned; only the `forcecraft.exe`/`fcc.exe` service path and the per-user `install-user-windows.ps1` flow are live-smoke tested from the unpacked archive on `windows-latest`, and the checksum is checksum-only. Windows desktop association and the single-instance listener remain unsupported, and the Windows installers are not in the Linux tarball. |
 | macOS | Not supported | No build, package, installer, service definition, association metadata or CI target. The few platform branches in the source are unmaintained fallbacks, not a support claim. See [decision 0007](decisions/0007-macos-support.md). |
 
 The server guide states the same support boundary for service installation:
@@ -39,21 +41,24 @@ Release packaging and the notice set are described in
 The desktop client still does not register OS associations by itself. That is a
 deliberate boundary: a running application should not edit the user's MIME
 database behind their back, and the server installer is server-only. Linux has
-a separate, explicit per-user registration path.
+one explicit, per-user client installer that also performs desktop
+registration; the former separate registration helper has been removed and its
+options now live in `install-client-linux.sh`.
 
 ### Linux desktop registration (implemented; opt-in from the tarball)
 
-[`scripts/install-gui-desktop-linux.sh`](../scripts/install-gui-desktop-linux.sh)
-is shipped beside `forcecraft-gui` in the release tarball. It writes one
-`.desktop` entry for the current user:
+[`scripts/install-client-linux.sh`](../scripts/install-client-linux.sh) is
+shipped beside `forcecraft-gui` in the release tarball. Besides installing
+`fcc` and `forcecraft-gui` and writing the PATH block, it writes one
+`.desktop` entry and the scalable icon for the current user:
 
 - default directory:
-  `$XDG_DATA_HOME/applications`, or `~/.local/share/applications`;
-- with no `--bin`, it registers the binary beside the script, so an unpacked
-  tarball registers the GUI that came with it; `--bin PATH` still overrides the
-  choice;
-- `Exec` names that binary and appends `%f`, so the desktop passes exactly one
-  selected file;
+  `$HOME/.local/share/applications` (override with `--desktop-dir`);
+- with no `--source-dir`, it resolves the binaries beside the script first, so
+  an unpacked tarball installs the GUI that came with it; `--source-dir DIR`
+  checks `DIR` first, then the script directory and `target/release`;
+- `Exec` names the installed binary and appends `%f`, so the desktop passes
+  exactly one selected file;
 - the default `MimeType=` line advertises the types ForceCraft can actually
   open as local paths. Installing the entry is an **Open With** advertisement;
   it never changes a default. The supported set is:
@@ -80,41 +85,45 @@ is shipped beside `forcecraft-gui` in the release tarball. It writes one
   | `inode/directory` | Folders are selected by workspace path, not by a desktop document association. |
   | Any other well-formed type | It is not a text/config type or PNG that the GUI previews or diffs. |
 
-- `--default` runs `xdg-mime default` only for a type whose current default is
-  empty or already this entry. An existing default is kept with an explicit
-  message; an unreadable default is treated as owned by another handler;
+- `--default` runs `xdg-mime default forcecraft.desktop <type>` only for a type
+  whose current default is empty or already this entry. An existing default is
+  kept with an explicit message; an unreadable default is treated as owned by
+  another handler;
 - `--dry-run` prints the entry and every planned command without writing
   anything, changing a default or querying one;
-- `--uninstall` removes the entry this script owns and leaves defaults alone.
-  A default this script set for a previously unset type is not rewritten; with
-  the entry gone, the desktop resolves that type from its remaining handlers.
+- `--uninstall` removes the binaries, marked PATH block, desktop entry and
+  matching icon, and leaves defaults alone. A default this script set for a
+  previously unset type is not rewritten; with the entry gone, the desktop
+  resolves that type from its remaining handlers.
 
-The script does not copy the binary and does not require root. It validates the
-binary path, the syntax of every MIME type and its membership in the supported
-set, quotes the `Exec` token, refreshes the desktop database when the tool
-exists, and fails closed on a missing binary, an invalid value or an unsupported
-type with a reason. No display, session manager or `xdg-mime` is needed for the
-plain install, so the step is safe in a headless install.
+The script requires no root. It validates managed directories against `$HOME`,
+the syntax of every MIME type and its membership in the supported set, quotes
+the `Exec` token, refreshes the desktop database when the tool exists, and
+fails closed on a missing binary, an invalid value or an unsupported type with
+a reason. No display, session manager or `xdg-mime` is needed for the plain
+install, so the step is safe in a headless install. `--no-gui` installs only
+the CLI, and `--no-cli` installs only the GUI binary, desktop entry and icon.
 
-After unpacking the tarball, registration is a separate, user-run step:
+After unpacking the tarball, installation is a separate, user-run step:
 
 ```sh
 mkdir forcecraft-package
 tar -xzf forcecraft-linux-x86_64.tar.gz -C forcecraft-package
-cd forcecraft-package               # the archive is flat, not versioned
-./install-gui-desktop-linux.sh      # advertise the supported types
-# ./install-gui-desktop-linux.sh --dry-run
-# ./install-gui-desktop-linux.sh --mime "text/plain;image/png;"
-# ./install-gui-desktop-linux.sh --uninstall
+cd forcecraft-package                 # the archive is flat, not versioned
+./install-client-linux.sh             # install both clients and advertise the supported types
+# ./install-client-linux.sh --dry-run
+# ./install-client-linux.sh --mime "text/plain;image/png;"
+# ./install-client-linux.sh --default
+# ./install-client-linux.sh --uninstall
 ```
 
 Unpacking alone writes no association; the server installer remains
 server-only and never acts as a desktop hook. The
-[`scripts/tests/test-install-gui-desktop.sh`](../scripts/tests/test-install-gui-desktop.sh)
+[`scripts/tests/test-install-client-linux.sh`](../scripts/tests/test-install-client-linux.sh)
 check covers the dry run, the generated entry, every registered type, invalid
-MIME, refusal reasons, a missing binary, uninstall, a headless install, an
-existing default left in place, an unreadable default and an unclaimed default
-that is set. The packaged path is covered by
+MIME, refusal reasons, `--default` behaviour, uninstall and icon ownership
+checks, idempotent reinstall and a headless install. The packaged path is
+covered by
 [`scripts/tests/test-release-tarball-desktop.sh`](../scripts/tests/test-release-tarball-desktop.sh).
 
 ### In-app association map
@@ -218,11 +227,13 @@ Windows has no socket listener, so each GUI launch would be a separate process
 and window, and a launch path would be applied in that new process. No Windows
 desktop association file or registry fragment exists, and Windows
 single-instance focus is not supported. For binary/package parity with the
-Linux archive, the flat 17-entry `forcecraft-windows-x86_64.zip` release archive
+Linux archive, the flat 16-entry `forcecraft-windows-x86_64.zip` release archive
 ships all five Windows x86_64 PE executables — `forcecraft.exe`,
 `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe` and
-`forcecraft-gui.exe` — beside the native service installer scripts, the
-per-user `install-user-windows.ps1` installer (CLI in the user bin directory on
+`forcecraft-gui.exe` — beside the two Windows installers (`install-server-windows.ps1`
+for the server and the per-user `install-user-windows.ps1` for the clients;
+the former elevated-prompt wrapper has been removed). The client installer puts
+the CLI in the user bin directory on
 Path, desktop client with a Start Menu shortcut and an embedded original icon;
 no desktop association), the installation guide, the service checklist, the
 SBOM and the notice set. Every
@@ -252,30 +263,33 @@ session sets it.
 
 ## 4. Packaging contents
 
-The Linux tarball carries the binaries, the server installer, the end-user
-installer, the desktop registration helper, the original `forcecraft.svg`
-icon, the notice set and the SBOM. It carries no prebuilt `.desktop` file,
-icon theme entry or MIME XML, and no package hook runs on unpack. The shipped
-helpers are the documented, opt-in per-user steps; the server installer stays
-server-only and creates no association.
+Each platform ships exactly two installer scripts: `install-server-linux.sh`
+and `install-client-linux.sh` on Linux, `install-server-windows.ps1` and
+`install-user-windows.ps1` on Windows. The Linux tarball (16 flat entries)
+carries the five binaries, those two Linux installers, the original
+`forcecraft.svg` icon, `INSTALLATION_INSTRUCTIONS.md`, the SBOM and the notice
+set. It carries no prebuilt `.desktop` file, icon theme entry or MIME XML, and
+no package hook runs on unpack. Running the client installer is the documented,
+opt-in per-user step; the server installer stays server-only and creates no
+association.
 
 The single allowed icon in the archive is `forcecraft.svg`, a release copy of
 the original ForceCraft mark (`assets/logo/forcecraft-mark.svg`, provenance in
-[`ASSETS.md`](../ASSETS.md)). `install-gui-desktop-linux.sh` and
-`install-client-linux.sh` install it into
-`$HOME/.local/share/icons/hicolor/scalable/apps/forcecraft.svg` and write
+[`ASSETS.md`](../ASSETS.md)), verified byte for byte by the packaging gate.
+`install-client-linux.sh` installs it into
+`$HOME/.local/share/icons/hicolor/scalable/apps/forcecraft.svg` and writes
 `Icon=forcecraft` in the generated `.desktop` entry; `--uninstall` removes
-the icon when it matches the shipped original. Other image/icon files remain
-refused by the release gate.
+the icon only when it matches the shipped original. Other image/icon files
+remain refused by the release gate.
 
 The packaging check
 [`scripts/check-release-tarball.sh`](../scripts/check-release-tarball.sh)
-verifies the archive layout, the notice set, the presence of both desktop and
-client installer scripts, the original `forcecraft.svg`, every type the
-registration helper advertises, its refusal path and its uninstall option, and
-the absence of extra icon or association files. It does not
-claim that anyone ran the script. The behaviour checks are
-[`scripts/tests/test-install-gui-desktop.sh`](../scripts/tests/test-install-gui-desktop.sh)
+verifies the exact 16-entry flat layout, the notice set, both Linux installer
+scripts, the original `forcecraft.svg`, every type the client installer
+advertises, its `--mime` and `--default` options, refusal reasons and
+`--uninstall`, and the absence of extra icon, association or nested files.
+It does not claim that anyone ran the script. The behaviour checks are
+[`scripts/tests/test-install-client-linux.sh`](../scripts/tests/test-install-client-linux.sh)
 and
 [`scripts/tests/test-release-tarball-desktop.sh`](../scripts/tests/test-release-tarball-desktop.sh).
 
@@ -289,10 +303,12 @@ The client and script now cover the runtime path:
    protocol — done;
 3. select the path after the workspace mapping resolves it, with a visible error
    when it is outside the workspace or missing — done;
-4. add the `.desktop` `MimeType=` line and `%f` — done in the per-user script,
-   now with only the supported text/config types and PNG;
-5. ship that script in the tarball and document the opt-in post-install step —
-   done, with the packaged path verified by the tarball test for every type.
+4. add the `.desktop` `MimeType=` line, `%f` and `Icon=forcecraft` — done in
+   the per-user client installer, with only the supported text/config types and
+   PNG, plus `--mime` and `--default`;
+5. ship that installer in the tarball and document the opt-in post-install
+   step — done, with the packaged path verified by the tarball test for every
+   type.
 
 Still open:
 
@@ -303,9 +319,8 @@ Still open:
   service path is CI-verified from the unpacked archive);
 - provide a macOS document type or UTI, which is out of scope because macOS is
   unsupported;
-- ship an icon in the flat tarball, for the packaging reason in section 4 —
-  original artwork is allowed by policy, but there is no stable install path
-  for it.
+- ship a system-wide icon theme or automatic association hook — deliberately
+  out of scope for this test-stage installer.
 
 The tarball is honest about shipping the binary and an opt-in registration
 script: no menu entry exists until the user runs it.
@@ -331,15 +346,17 @@ unsupported. The packaged Windows service path has its own live check,
 `scripts/tests/test-windows-service-smoke.ps1`, run by
 `.github/workflows/windows.yaml`; it uses only `forcecraft.exe` and `fcc.exe`
 and does not claim desktop or proxy/broker runtime behaviour. The
-desktop entry generator has its own shell check,
-`scripts/tests/test-install-gui-desktop.sh`: dry run, install, every registered
+Linux client installer has its own shell check,
+`scripts/tests/test-install-client-linux.sh`: dry run, install, every registered
 type, a narrow subset, invalid MIME, a refusal for each unsupported category,
-a missing binary, uninstall, a headless install, an existing default kept in
-place, an unreadable default left alone and an unclaimed default that is set.
-The packaged path has a second shell check,
-`scripts/tests/test-release-tarball-desktop.sh`: a throwaway archive with the
-required entries, a missing-script failure, a packaged-icon failure, the
-unpacked helper registering every type and pointing at the shipped binary, a
-packaged refusal, `--default` keeping an existing default, and uninstall
-removing the entry without changing defaults. No test claims a Windows or macOS
+`--default` with an existing default kept in place, an unreadable default left
+alone and an unclaimed default that is set, uninstall and icon ownership
+checks, idempotent reinstall and a headless install. The packaged path has a
+second shell check,
+`scripts/tests/test-release-tarball-desktop.sh`: a throwaway 16-entry archive,
+missing-installer failures, extra-icon, nested-path and substituted-icon
+failures, the unpacked client installer finding the shipped binaries,
+advertising every type and installing the packaged icon, a packaged refusal,
+`--mime` and `--default` behaviour, and uninstall removing the entry, icon and
+PATH block without changing defaults. No test claims a Windows or macOS
 association.
