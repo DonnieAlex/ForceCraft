@@ -1,0 +1,30 @@
+EV-010 1770 — User guide summary (2026-12-30)
+
+Added root USER-GUIDE.md as a short, practical end-user guide in three parts:
+
+1. Operating the client installer: default install of fcc and forcecraft-gui,
+   Linux options (--no-gui, --no-cli, --dry-run, --uninstall, --source-dir,
+   --bin-dir, --desktop-dir, --icon-dir), PATH block in ~/.profile and
+   ~/.bashrc, Icon=forcecraft desktop entry and original forcecraft.svg icon,
+   companion --mime LIST / --default registration helper with --default only
+   filling unclaimed types; Windows options (-NoGui/--no-gui, -NoCli/--no-cli,
+   -Uninstall/--uninstall, -WhatIf), %LOCALAPPDATA%\ForceCraft\bin, user Path
+   entry, Start Menu shortcut with embedded original icon; scoped uninstall and
+   refusal to delete edited or foreign-owned files.
+2. State locations verified from source: GUI settings file
+   .forcecraft_gui.conf (or FORCECRAFT_GUI_SETTINGS) with conn.recent.v1,
+   conn.favorites.v1, ui.bookmarks.v1, ui.* and connection fields; CLI
+   .fccconfig/.p4config upward search, .forcecraft_tickets (file or
+   FORCECRAFT_TICKET_STORE=keyring item forcecraft-client / ticket-store),
+   .forcecraft_trust, alias files, remote records, and the Unix single-instance
+   socket forcecraft-gui-<user>.sock. Explicit positive statement that
+   ForceCraft uses these named files, project-local config files and one
+   keyring item, not separate per-application hidden data directory trees.
+3. Thorough cleanup: stop processes and back up first, scoped client
+   uninstall, remove named state files and keyring item, selective removal of
+   project-local config files, stale Unix socket, warning and commands for
+   server uninstall (--uninstall deletes server state; --keep-state / -KeepState
+   retains it), plus Linux and Windows snippets and a verify-clean checklist.
+
+The guide stays under the testing-only, no production or important data caveat
+in README.md and states no parity percentage.

@@ -1,0 +1,55 @@
+EV-010 1768 — Client state location audit (2026-12-30)
+
+Verified from source at master 413d8fb (branch docs/user-guide):
+
+GUI settings
+- Gui/src/main.rs:14651-14659 settings_path(): FORCECRAFT_GUI_SETTINGS, else
+  $HOME/.forcecraft_gui.conf (%USERPROFILE%\.forcecraft_gui.conf on Windows).
+- Gui/src/main.rs:14665-14710: flat key=value store, mode 0600 on Unix,
+  load-merge-write.
+- Gui/src/main.rs:25404-25424: connection fields server, user, client, cwd,
+  workspace_choice, insecure.
+- Gui/src/main.rs:21335-21336, 21586: conn.recent.v1, conn.favorites.v1,
+  ui.bookmarks.v1; 14712-14870: ui.* keys for tabs, window geometry, columns,
+  filters, fonts, custom tools, Open With, print/export and display settings.
+- Gui/src/main.rs:28303-28329: Connection menu "Clear Recent Connections"
+  clears conn.recent.v1 in-app.
+- Gui/src/main.rs:85916-85932 instance_socket_path(): FORCECRAFT_GUI_SOCKET,
+  else $XDG_RUNTIME_DIR/forcecraft-gui-<user>.sock, else temp dir via
+  std::env::temp_dir ($TMPDIR/forcecraft-gui-<user>.sock on Unix).
+
+CLI and shared client state
+- Client/src/config.rs:47-111: P4ENVIRO/FCCENVIRO then nearest P4CONFIG/FCCONFIG
+  searched upward from the working directory; default config names .fccconfig
+  and .p4config.
+- Client/src/utils.rs:775-797: settings_store_path() uses explicit
+  P4ENVIRO/FCCENVIRO, else existing $HOME/.fccenviro or $HOME/.p4enviro,
+  else $HOME/.fccenviro.
+- Client/src/net.rs:417-437: home_file() resolves HOME/USERPROFILE;
+  trust_path() = FORCECRAFT_TRUST, P4TRUST/FCCTRUST, else .forcecraft_trust;
+  tickets_path() = P4TICKETS/FCCTICKETS, FORCECRAFT_TICKETS, else
+  .forcecraft_tickets (mode 0600 on Unix).
+- Client/src/net.rs:544-551, 568-596, 641-643: one OS keyring item with
+  service forcecraft-client and account ticket-store, selected by
+  FORCECRAFT_TICKET_STORE=keyring or --ticket-store keyring, with private-file
+  fallback.
+- Client/src/utils.rs:200-222: alias_path() uses P4ALIASES, else the first
+  existing of .forcecraft_aliases, .fccaliases, .p4aliases in HOME/USERPROFILE.
+- Client/src/dvcs_client.rs:86-117 and Client/src/main.rs:3385-3392: remote
+  records live in .fcc/remotes inside a local clone, or in
+  $HOME/.fcc/remotes / FORCECRAFT_REMOTES outside a clone.
+
+Installer destinations verified from source
+- scripts/install-client-linux.sh:63-90, 183-191, 525-576: $HOME/.local/bin,
+  marked PATH block in ~/.profile and ~/.bashrc when present,
+  forcecraft.desktop with Icon=forcecraft, original forcecraft.svg at
+  ~/.local/share/icons/hicolor/scalable/apps/forcecraft.svg; --mime LIST and
+  --default belong to the companion scripts/install-gui-desktop-linux.sh.
+- scripts/install-user-windows.ps1:13-25, 389-399, 536-647:
+  %LOCALAPPDATA%\ForceCraft\bin, user Path in HKCU:\Environment,
+  %APPDATA%\Microsoft\Windows\Start Menu\Programs\ForceCraft.lnk with embedded
+  original icon.
+
+ForceCraft stores its own state in the named files above, project-local config
+files and one OS keyring item when keyring mode is enabled; it does not create
+separate per-application hidden data directory trees.
