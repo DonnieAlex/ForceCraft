@@ -483,6 +483,15 @@ cleanup_desktop_db() {
     local cache=$DESKTOP_DIR/mimeinfo.cache
     [[ -f $cache ]] || return 0
     update_desktop_db
+    # New desktop database tools also generate an intent cache.
+    local intent=$DESKTOP_DIR/intent.cache
+    if [[ -f $intent && ! -L $intent ]] && cmp -s "$intent" <(printf '[Intent Cache]\n'); then
+        if ((DRY_RUN)); then
+            printf '+ rm -f %q\n' "$intent"
+        else
+            rm -f -- "$intent"
+        fi
+    fi
     if ((DRY_RUN)); then
         # The planned regeneration drops our entry; the cache is removable only
         # when no other launcher owns a mapping in it.

@@ -247,6 +247,20 @@ expect_absent "uninstall prunes empty .local/share" "$CASE_HOME/.local/share"
 [[ -d $CASE_HOME/.local ]] && ok "uninstall keeps .local boundary directory" \
     || not_ok "uninstall removed .local boundary directory"
 
+# Simulate a desktop database helper on systems without one.
+setup_case intent-cache
+mkdir -p "$APPS"
+printf '#!/bin/sh\nexit 0\n' >"$SRC/update-desktop-database"
+chmod +x "$SRC/update-desktop-database"
+printf '[MIME Cache]\n' >"$APPS/mimeinfo.cache"
+printf '[Intent Cache]\nother=other.desktop;\n' >"$APPS/intent.cache"
+PATH="$SRC:$PATH" run_installer --uninstall $(case_args) >"$CASE_ROOT/keep.txt"
+expect_contains "preserve populated intent cache" "$APPS/intent.cache" "other=other.desktop;"
+printf '[MIME Cache]\n' >"$APPS/mimeinfo.cache"
+printf '[Intent Cache]\n' >"$APPS/intent.cache"
+PATH="$SRC:$PATH" run_installer --uninstall $(case_args) >"$CASE_ROOT/empty.txt"
+expect_absent "remove empty generated intent cache" "$APPS/intent.cache"
+
 # --- --no-gui installs CLI and PATH only -----------------------------------
 setup_case no-gui
 run_installer --no-gui $(case_args) >"$CASE_ROOT/install.txt"
