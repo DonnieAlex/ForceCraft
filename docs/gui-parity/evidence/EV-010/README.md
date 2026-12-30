@@ -4994,3 +4994,7 @@ ships in both 17-entry release archives.
 | [`1772-guide-packaging-tests.txt`](1772-guide-packaging-tests.txt) | #730 | 17-entry gate checks and consolidated test counts. |
 | [`1773-guide-packaging-summary.txt`](1773-guide-packaging-summary.txt) | #730 | Final 17-entry two-installer layout summary. |
 | [`1774-authz-lock-fixtures.txt`](1774-authz-lock-fixtures.txt) | #4 | Independent exclusive lock targets in both authorization comparisons. |
+| [`1775-client-status.txt`](1775-client-status.txt) | fork #1 | Shared file status, field parsing and deep tree fixture. |
+| [`1776-session-contract.txt`](1776-session-contract.txt) | fork #3 | Loopback session contracts and interrupted sync. |
+| [`1777-desktop-cache.txt`](1777-desktop-cache.txt) | fork #5 | Linux desktop cache cleanup and package checks. |
+| [`1778-gpui-probe.txt`](1778-gpui-probe.txt) | fork #2 | Opt-in native browser feasibility and limitations. |

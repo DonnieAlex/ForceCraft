@@ -1,0 +1,12 @@
+EV-010 1777 — Linux desktop cache cleanup, fork #5, 8b843a5
+
+The local desktop database utility writes both mimeinfo.cache and
+intent.cache. The baseline client installer passed 185 of 188 checks.
+The new cleanup recognizes the exact empty intent header and skips
+symlinks. Added cases cover populated and empty files with a stub helper.
+
+Integration run on Linux x86_64
+scripts/tests/test-install-client-linux.sh            190 passed
+unshare -Ur scripts/tests/test-install-server-linux.sh 44 passed
+scripts/tests/test-release-tarball-desktop.sh          60 passed
+No failures. The server installer ran under an isolated user namespace.
