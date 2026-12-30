@@ -1,0 +1,22 @@
+EV-010 1778 — Opt-in GPUI browser, fork #2, fa936b7
+
+cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+Eight tests passed on the combined branch. Loopback listing, row cap,
+cancellation, errors, password refusal, workspace I/O refusal, safe
+configuration, virtual rows and keyboard cancellation are covered.
+
+cargo +1.100.0 build --locked -p forcecraft-gpui --features desktop
+Build passed. The compositor reported a mapped window for both native
+Wayland and XWayland. Processes were terminated after mapping. This check
+does not establish standalone X11, visual, accessibility or performance
+acceptance. Windows and macOS were not tested.
+
+The development binary uses a user-triggered files query. Sign in with
+fcc first. Proxy use is refused. DNS and connection setup can delay
+cancellation. The browser caps the result at 5000 rows and 8 MiB of
+accepted record data. No packaging or default-client switch.
+
+The desktop feature keeps GPUI out of ordinary workspace builds. With all
+features, the license audit reported 882 registry packages, nine review
+entries and zero incompatible. License review and release notices remain
+pending before distribution.

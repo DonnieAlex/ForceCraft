@@ -1,0 +1,14 @@
+EV-010 1775 — Shared client records and status, fork #1, 9fe0101
+
+FileStatus, combine, FSTAT_FIELDS and parse_fstat_field moved to the client
+library. Overlay mapping remains in egui. The focused pre-extraction GUI
+run passed 17 tests. After review, redundant parser assertions were removed
+from the GUI suite and the client parser tests retained.
+
+On this host both baseline deep tree cases blocked writing the fixture
+before reading it. The test now writes on a separate thread, drains the
+reader and checks the writer result. No application socket changes.
+
+cargo test --locked -p forcecraft-client -p forcecraft-gui
+244 client passed. 566 GUI passed, one ignored. No failures.
+Release builds of both packages passed.

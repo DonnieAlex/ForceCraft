@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["Server", "Client", "Gui"]
+members = ["Server", "Client", "Gui", "GuiGpui"]
 default-members = ["Server", "Client"]
 
 [profile.release]

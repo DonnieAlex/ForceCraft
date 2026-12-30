@@ -13,7 +13,9 @@ use eframe::egui::{
 };
 mod file_status;
 
-use file_status::{combine, overlay_icon, FileStatus};
+use file_status::overlay_icon;
+use forcecraft_client::depot::{parse_fstat_field, FSTAT_FIELDS};
+use forcecraft_client::file_status::{combine, FileStatus};
 use forcecraft_client::net;
 use forcecraft_client::session::{
     CancelReport, Config, MfaPromptHook, RunFailure, Session,
@@ -17632,18 +17634,6 @@ fn parse_created_change(line: &str) -> Option<u32> {
         return None;
     }
     number.parse::<u32>().ok()
-}
-
-/// Fields requested for GUI property/submit checks. `fileSize` and `digest`
-/// are server extensions, so they must be asked for explicitly; the default
-/// `fstat` field set stays reference-compatible.
-const FSTAT_FIELDS: &str = "depotFile,clientFile,isMapped,headAction,headType,headTime,headRev,headChange,headModTime,haveRev,fileSize,digest,otherOpen,otherLock,action,change,type,actionOwner,workRev,ourLock,attr-*,openattr-*";
-
-/// Parse one `fstat` field line (the client prints `... key value`).
-fn parse_fstat_field(line: &str) -> Option<(String, String)> {
-    let rest = line.trim().strip_prefix("... ")?;
-    let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
-    Some((key.trim().to_string(), value.trim().to_string()))
 }
 
 /// Parse a `fixes -c` line: `JOB fixed by change N on ...`.
@@ -91966,10 +91956,11 @@ mod deep_tree_latency_tests {
         let address = listener.local_addr().unwrap();
         let mut client = std::net::TcpStream::connect(address).unwrap();
         let (mut server, _) = listener.accept().unwrap();
-        server.write_all(payload.as_bytes()).unwrap();
-        drop(server);
+        // The fixture can exceed the socket buffers. Drain it while writing.
+        let writer = std::thread::spawn(move || server.write_all(payload.as_bytes()));
         let mut received = String::new();
         client.read_to_string(&mut received).unwrap();
+        writer.join().unwrap().unwrap();
         received.lines().map(seeded_file).collect()
     }
 
@@ -99461,6 +99452,238 @@ mod file_ops_tests {
         assert!(missing.contains("no fstat record"), "{missing}");
         assert!(dialog.entries[1].needs_fstat);
         assert!(dialog.entries[1].rows.is_empty());
+    }
+
+    #[test]
+    fn fstat_props_poll_parses_streamed_fstat_lines_into_properties_dialog() {
+        let dir = TestDir::new("fstat-props-poll");
+        let local = dir.join("a.txt");
+        std::fs::write(&local, b"hello").unwrap();
+        let (mut app, _settings) = test_app("fstat-props-poll");
+        app.cwd = dir.path().display().to_string();
+        app.properties_dialog = Some(PropertiesDialog {
+            depot: "//depot/a.txt".to_string(),
+            loading: true,
+            ..PropertiesDialog::default()
+        });
+        let (tx, rx) = channel();
+        app.rx = Some(rx);
+        app.busy = Some(Job::FstatProps);
+        for line in [
+            "... depotFile //depot/a.txt".to_string(),
+            format!("... clientFile {}", local.display()),
+            "... isMapped ".to_string(),
+            "... headRev 5".to_string(),
+            "... haveRev 5".to_string(),
+            "... headType text".to_string(),
+            "... fileSize 5".to_string(),
+            String::new(),
+        ] {
+            tx.send(UiEvent::Line {
+                text: line,
+                error: false,
+            })
+            .unwrap();
+        }
+        tx.send(UiEvent::Finished {
+            job: Job::FstatProps,
+            error: false,
+            cancelled: false,
+            cancel: None,
+        })
+        .unwrap();
+        app.poll();
+        let dialog = app.properties_dialog.as_ref().expect("dialog stays open");
+        assert!(!dialog.loading);
+        assert!(dialog.error.is_none());
+        assert_eq!(row_value(&dialog.rows, "Depot path"), "//depot/a.txt");
+        assert_eq!(row_value(&dialog.rows, "Head revision"), "#5");
+        assert_eq!(row_value(&dialog.rows, "Have revision"), "#5");
+        assert_eq!(row_value(&dialog.rows, "Filetype"), "text");
+        assert_eq!(row_value(&dialog.rows, "Size (depot)"), "5 bytes");
+    }
+
+    #[test]
+    fn fstat_submit_check_and_thumb_attrs_poll_parse_records() {
+        let (mut app, _settings) = test_app("fstat-submit-and-thumb");
+        app.submit = Some(SubmitState {
+            change: 10,
+            client: "ws".to_string(),
+            user: "alice".to_string(),
+            description: "desc".to_string(),
+            files: vec![
+                SubmitFileState {
+                    depot: "//depot/a.txt".to_string(),
+                    rev: 2,
+                    action: "edit".to_string(),
+                    change: 10,
+                    included: true,
+                    checked: false,
+                    head_rev: None,
+                    have_rev: None,
+                    action_owner: None,
+                },
+                SubmitFileState {
+                    depot: "//depot/b.txt".to_string(),
+                    rev: 1,
+                    action: "edit".to_string(),
+                    change: 10,
+                    included: true,
+                    checked: false,
+                    head_rev: None,
+                    have_rev: None,
+                    action_owner: None,
+                },
+            ],
+            jobs: Vec::new(),
+            original_jobs: BTreeSet::new(),
+            removed_jobs: BTreeSet::new(),
+            job_input: String::new(),
+            unchanged: SubmitUnchanged::Submit,
+            keep_open: false,
+            checking: true,
+            loading_jobs: false,
+            jobs_unavailable: false,
+            error: None,
+            last_submitted: None,
+        });
+        let (tx, rx) = channel();
+        app.rx = Some(rx);
+        app.busy = Some(Job::SubmitCheck);
+        for line in [
+            "... depotFile //depot/a.txt",
+            "... headRev 3",
+            "... haveRev 2",
+            "... actionOwner alice",
+            "... depotFile //depot/b.txt",
+            "... headRev 1",
+            "... haveRev 1",
+            "... actionOwner bob",
+        ] {
+            tx.send(UiEvent::Line {
+                text: line.to_string(),
+                error: false,
+            })
+            .unwrap();
+        }
+        tx.send(UiEvent::Finished {
+            job: Job::SubmitCheck,
+            error: false,
+            cancelled: false,
+            cancel: None,
+        })
+        .unwrap();
+        app.poll();
+        let submit = app.submit.as_ref().expect("submit stays open");
+        assert!(submit.files[0].checked);
+        assert_eq!(submit.files[0].head_rev, Some(3));
+        assert_eq!(submit.files[0].have_rev, Some(2));
+        assert_eq!(submit.files[0].action_owner.as_deref(), Some("alice"));
+        assert!(submit.files[1].checked);
+        assert_eq!(submit.files[1].head_rev, Some(1));
+        assert_eq!(submit.files[1].have_rev, Some(1));
+        assert_eq!(submit.files[1].action_owner.as_deref(), Some("bob"));
+
+        app.files.push(FileEntry {
+            depot: "//depot/img.png".to_string(),
+            rev: 4,
+            kind: "binary".to_string(),
+            ..FileEntry::default()
+        });
+        let (tx, rx) = channel();
+        app.rx = Some(rx);
+        app.busy = Some(Job::ThumbAttrs);
+        app.thumb_attrs_loading = true;
+        for line in [
+            "... depotFile //depot/img.png",
+            "... headRev 4",
+            "... attr-thumb 89504e47",
+            "",
+        ] {
+            tx.send(UiEvent::Line {
+                text: line.to_string(),
+                error: false,
+            })
+            .unwrap();
+        }
+        tx.send(UiEvent::Finished {
+            job: Job::ThumbAttrs,
+            error: false,
+            cancelled: false,
+            cancel: None,
+        })
+        .unwrap();
+        app.poll();
+        assert_eq!(
+            app.thumb_attrs.get(&thumb_attr_key("//depot/img.png", 4)),
+            Some(&"89504e47".to_string())
+        );
+    }
+
+    #[test]
+    fn file_status_and_tree_status_characterization() {
+        let (mut app, _settings) = test_app("file-status-char");
+        let e = FileEntry {
+            depot: "//depot/a.txt".to_string(),
+            rev: 3,
+            kind: "text".to_string(),
+            ..FileEntry::default()
+        };
+        app.files.push(e.clone());
+        app.have.insert("//depot/a.txt".to_string(), 3);
+        assert_eq!(app.file_status(&e), (FileStatus::Current, false));
+
+        app.have.insert("//depot/a.txt".to_string(), 2);
+        assert_eq!(app.file_status(&e), (FileStatus::NotLatest, true));
+
+        app.pending.push(FileEntry {
+            depot: "//depot/a.txt".to_string(),
+            rev: 2,
+            action: "edit".to_string(),
+            ..FileEntry::default()
+        });
+        assert_eq!(app.file_status(&e), (FileStatus::CheckedOut, true));
+
+        app.have.insert("//depot/a.txt".to_string(), 3);
+        app.pending[0].rev = 3;
+        app.pending[0].action = "delete".to_string();
+        assert_eq!(app.file_status(&e), (FileStatus::MarkedDelete, false));
+
+        app.pending[0].action = "add".to_string();
+        assert_eq!(app.file_status(&e), (FileStatus::MarkedAdd, false));
+
+        assert_eq!(
+            tree_status_for(&TreeMeta {
+                tracked: true,
+                deleted: true,
+                ..TreeMeta::default()
+            }),
+            Some(FileStatus::MarkedDelete)
+        );
+        assert_eq!(
+            tree_status_for(&TreeMeta {
+                tracked: false,
+                local_only: true,
+                ..TreeMeta::default()
+            }),
+            Some(FileStatus::Untracked)
+        );
+        assert_eq!(
+            tree_status_for(&TreeMeta {
+                tracked: true,
+                out_of_sync: true,
+                ..TreeMeta::default()
+            }),
+            Some(FileStatus::NotLatest)
+        );
+        assert_eq!(
+            tree_status_for(&TreeMeta {
+                tracked: true,
+                pending_action: "add".to_string(),
+                ..TreeMeta::default()
+            }),
+            Some(FileStatus::MarkedAdd)
+        );
     }
 
     #[test]

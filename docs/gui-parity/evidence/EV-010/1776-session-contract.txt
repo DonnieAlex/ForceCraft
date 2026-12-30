@@ -1,0 +1,8 @@
+EV-010 1776 — Session contract, fork #3, 9eacf77
+
+cargo test --locked -p forcecraft-client --test session_contract
+14 passed, zero failed. Loopback peers exercise separate output channels,
+JSON and tagged formats, raw and spec text, print ranges, progress,
+handshake and transport failures, cancellation and partial sync cleanup.
+The fixture uses an exclusive directory and bounded waits. No server or
+client implementation changes. Existing submit-race tests remain separate.
