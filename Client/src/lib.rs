@@ -5,9 +5,11 @@
 
 pub mod charset;
 pub mod config;
+pub mod depot;
 #[path = "../../shared/dvcs.rs"]
 pub mod dvcs;
 pub mod dvcs_client;
+pub mod file_status;
 pub mod mangle;
 pub mod net;
 pub mod output;
