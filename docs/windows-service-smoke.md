@@ -1,6 +1,6 @@
 # Windows service install smoke checklist
 
-Status: **The flat 17-entry Windows x86_64 release archive
+Status: **The flat 16-entry Windows x86_64 release archive
 `forcecraft-windows-x86_64.zip` is published beside the Linux tarball with the
 same five release executables, SBOM and notice set, PE-checked and
 string-scanned. Its `forcecraft.exe`/`fcc.exe` service path and the per-user
@@ -9,16 +9,16 @@ the unpacked archive on `windows-latest` in CI. The archive checksum is
 published without a detached signature. Windows desktop association and the
 single-instance listener remain unsupported, and the runtime behaviour of the
 proxy, broker and GUI executables on Windows is not live-smoke tested.** Linux x86_64 remains the
-supported deployment target and the only archive with the desktop
-platform-integration helper. This page records the repeatable checklist and
+supported deployment target and the only archive with Linux desktop
+registration. This page records the repeatable checklist and
 separates what the live runs verified from what remains open.
 
 In the release archive the files are flat at the root: `forcecraft.exe`,
 `forcecraft-proxy.exe`, `forcecraft-broker.exe`, `fcc.exe`,
 `forcecraft-gui.exe`, `install-server-windows.ps1`,
-`install-server-windows.cmd`, `install-user-windows.ps1`,
+`install-user-windows.ps1`,
 `INSTALLATION_INSTRUCTIONS.md`, this checklist as `WINDOWS-SERVICE-SMOKE.md`,
-the SBOM and the notice set (17 entries). Paths such as
+the SBOM and the notice set (16 entries). Paths such as
 `scripts/...`, `target\release\...` and `docs/...` in this page describe a
 source checkout; the archive contains the matching flat files. The installer
 defaults `-Source` to `forcecraft.exe` beside the script.
@@ -94,9 +94,9 @@ Get-ChildItem | Select-Object Name,Length
 
 Expected: the flat archive contains `forcecraft.exe`, `forcecraft-proxy.exe`,
 `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`,
-`install-server-windows.ps1`, `install-server-windows.cmd`,
+`install-server-windows.ps1`, `install-user-windows.ps1`,
 `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md`,
-`forcecraft-sbom.cdx.json` and the notice files (17 entries). All five
+`forcecraft-sbom.cdx.json` and the notice files (16 entries). All five
 executables are release-built x86_64 PE binaries; the archive has no
 subdirectories, desktop association, image, icon or registry fragment.
 
@@ -590,7 +590,7 @@ records 1734-1738.
 
 The release-archive validation in the same workflow builds all five release
 binaries, generates the notices and SBOM, runs
-`scripts/package-release-windows.ps1`, verifies the 17-entry zip with
+`scripts/package-release-windows.ps1`, verifies the 16-entry zip with
 `scripts/check-release-windows-zip.ps1` and its test script, scans all five
 `.exe` files, extracts `forcecraft-windows-x86_64.zip` to a temporary directory
 and runs `scripts/tests/test-windows-service-smoke.ps1` with `-ServerExe`,
@@ -641,7 +641,8 @@ archive.
 
 Windows run 52619327276 on commit `0bc362e70933` in
 `.github/workflows/windows.yaml` built all five `.exe` binaries, packaged the
-17-entry archive, passed the 62-case archive test suite, the read-only gate,
+then-current 17-entry archive (16 flat entries after consolidation), passed the
+62-case archive test suite, the read-only gate,
 the checksum check and the five-binary string scan, and ran both packed
 installer smokes:
 
@@ -679,7 +680,7 @@ and summary.
 ## 15. Related documents
 
 In the release archive, `INSTALLATION_INSTRUCTIONS.md`,
-`install-server-windows.ps1` and `install-server-windows.cmd` are the flat
+`install-server-windows.ps1` and `install-user-windows.ps1` are the flat
 files beside this checklist; the links below point at the same material in the
 source repository.
 
@@ -690,5 +691,5 @@ source repository.
 - [`CROSS_MACHINE_TEST.md`](CROSS_MACHINE_TEST.md) — the bare-metal server and
   client acceptance path.
 - [`../scripts/install-server-windows.ps1`](../scripts/install-server-windows.ps1)
-  and [`../scripts/install-server-windows.cmd`](../scripts/install-server-windows.cmd)
-  — the installer and its elevated-prompt wrapper.
+  and [`../scripts/install-user-windows.ps1`](../scripts/install-user-windows.ps1)
+  — the two Windows installers (server and clients).

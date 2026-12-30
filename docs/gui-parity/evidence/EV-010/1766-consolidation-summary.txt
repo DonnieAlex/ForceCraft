@@ -1,0 +1,39 @@
+Consolidation summary
+
+Deleted files:
+  scripts/install-gui-desktop-linux.sh
+  scripts/tests/test-install-gui-desktop.sh
+  scripts/install-server-windows.cmd
+
+Each platform now has exactly two installer scripts:
+  Linux: install-server-linux.sh, install-client-linux.sh
+  Windows: install-server-windows.ps1, install-user-windows.ps1
+Each package has 16 flat entries (the orchestrator will add USER-GUIDE.md
+to both later for 17 entries each).
+
+Verification counts:
+  scripts/tests/test-install-client-linux.sh -> 188 passed, 0 failed
+  scripts/tests/test-install-server-linux.sh -> 44 passed, 0 failed
+  scripts/tests/test-release-tarball-desktop.sh -> 60 passed, 0 failed
+  scripts/tests/test-release-windows-zip.ps1 -> 66 passed, 0 failed
+  bash -n on four changed shell scripts -> 0 errors
+  pwsh parser on five changed PowerShell scripts -> 0 errors
+  scripts/check-original-prose.sh -> ok
+  git diff --check -> ok
+  relative link check on nine changed docs -> 180 links, 0 broken
+
+Documentation updated within ownership: docs/os-integration.md,
+docs/release-clean-room.md, docs/linux-user-installer.md,
+docs/windows-service-smoke.md, scripts/README.md,
+Server/INSTALLATION_INSTRUCTIONS.md, conservative package-content sentences
+in README.md and the release notes body in .github/workflows/build.yaml.
+The testing-only/no-production caveat and stingy parity wording are preserved.
+
+Residual notes:
+- scripts/tests/test-user-installer-windows.ps1 and
+  scripts/tests/test-windows-service-smoke.ps1 require a Windows host and
+  were syntax-checked locally only; the release workflow runs them from the
+  unpacked Windows archive on windows-latest.
+- The orchestrator will index evidence 1763-1770 in the EV-010 README and
+  wire USER-GUIDE.md into both release packages, then update the expected
+  entry counts accordingly.

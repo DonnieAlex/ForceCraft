@@ -17,9 +17,10 @@ Experimental clean-room tooling for a subset of the p4 wire protocol, in Rust.
 The `0.2.x` tags are rolling test builds. Both the Linux x86_64 tarball and
 the Windows x86_64 zip are flat test archives carrying the same five
 executables (`forcecraft`/`forcecraft.exe`, proxy, broker, `fcc`, GUI), the
-SBOM, original `forcecraft.svg` icon and notice set, plus platform-specific
-installers and docs (17 entries each). The Linux desktop installers write
-`Icon=forcecraft` and install the icon into the user's icon directory.
+SBOM and notice set, plus exactly two platform-specific installers (server and
+clients), docs and, on Linux, the original `forcecraft.svg` icon (16 entries
+each). The Linux client installer writes `Icon=forcecraft` and installs the icon
+into the user's icon directory.
 
 | Directory | Contents |
 |---|---|
@@ -48,7 +49,8 @@ cargo build --release -p forcecraft-gui
 
 Linux x86_64 is the main local test platform. A separate
 `forcecraft-windows-x86_64.zip` is built from source on `windows-latest` with
-all five PE x86_64 executables, three installer scripts, SBOM and notices; its
+all five PE x86_64 executables, two installer scripts (server and clients),
+SBOM and notices; its
 checksum is checksum-only, the `forcecraft.exe`/`fcc.exe` service path and
 user-installer flow are live-smoke tested, and the proxy/broker/GUI binaries
 are PE-checked and string-scanned without Windows runtime verification.

@@ -12,7 +12,6 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 INSTALLER=$REPO_ROOT/scripts/install-client-linux.sh
-HELPER=$REPO_ROOT/scripts/install-gui-desktop-linux.sh
 ORIGINAL_SVG=$REPO_ROOT/assets/logo/forcecraft-mark.svg
 
 TMP_PARENT=${TMPDIR:-/tmp}
@@ -55,13 +54,20 @@ expect_absent() {
     fi
 }
 
-# Derive the advertised MIME set from the existing desktop helper so the two
-# scripts cannot silently drift apart.
-mapfile -t EXPECTED_TYPES < <(awk '
-    /^SUPPORTED_MIME=\(/ { inside = 1; next }
-    inside && /^\)/ { exit }
-    inside { gsub(/^[ \t]+|[ \t]+$/, ""); gsub(/[ \t]*#.*/, ""); if ($0 != "") print }
-' "$HELPER")
+# The supported set documented in docs/os-integration.md. The installer's
+# SUPPORTED_MIME array and the generated desktop entry are checked against it.
+EXPECTED_TYPES=(
+    text/plain
+    text/markdown
+    text/x-rust
+    text/x-python
+    text/x-shellscript
+    text/x-csrc
+    text/x-chdr
+    application/json
+    application/yaml
+    image/png
+)
 EXPECTED_MIME=$(IFS=';'; printf '%s;' "${EXPECTED_TYPES[*]}")
 MARKER_START='# >>> ForceCraft user installer >>>'
 MARKER_END='# <<< ForceCraft user installer <<<'
@@ -129,6 +135,9 @@ expect_contains "install dry run shows desktop Exec" "$CASE_ROOT/dry-install.txt
     "Exec=\"$BIN/forcecraft-gui\" %f"
 expect_contains "install dry run shows the supported MIME set" \
     "$CASE_ROOT/dry-install.txt" "MimeType=$EXPECTED_MIME"
+expect_contains "install dry run names the icon" "$CASE_ROOT/dry-install.txt" "Icon=forcecraft"
+expect_contains "install dry run plans the icon install" "$CASE_ROOT/dry-install.txt" \
+    "forcecraft.svg"
 expect_contains "install dry run shows the SVG icon" "$CASE_ROOT/dry-install.txt" "<svg "
 
 # --- Default install installs both, PATH, desktop entry and icon ------------
@@ -150,8 +159,11 @@ expect_contains "desktop entry Exec with one file" "$ENTRY" \
 expect_contains "desktop entry Terminal" "$ENTRY" "Terminal=false"
 expect_contains "desktop entry Categories" "$ENTRY" "Categories=Utility;Development;"
 expect_contains "desktop entry Icon" "$ENTRY" "Icon=forcecraft"
-expect_contains "desktop entry MimeType matches desktop helper" "$ENTRY" \
+expect_contains "desktop entry advertises the supported MIME set" "$ENTRY" \
     "MimeType=$EXPECTED_MIME"
+[[ $(grep -c '^MimeType=' "$ENTRY") -eq 1 ]] \
+    && ok "desktop entry has one MimeType line" \
+    || not_ok "desktop entry has more than one MimeType line"
 for type in "${EXPECTED_TYPES[@]}"; do
     expect_contains "desktop entry advertises $type" "$ENTRY" "$type;"
 done
@@ -403,6 +415,180 @@ run_installer --no-gui $(case_args) >"$CASE_ROOT/created-profile.txt"
 expect_absent "install does not create .bashrc when absent" "$CASE_HOME/.bashrc"
 run_installer --uninstall --no-gui $(case_args) >"$CASE_ROOT/created-profile-uninstall.txt"
 expect_absent "uninstall removes the created .profile" "$CASE_HOME/.profile"
+
+# --- The installer's bounded MIME list matches the documented set -----------
+mapfile -t INSTALLER_TYPES < <(awk '
+    /^SUPPORTED_MIME=\(/ { inside = 1; next }
+    inside && /^\)/ { exit }
+    inside { gsub(/^[ \t]+|[ \t]+$/, ""); gsub(/[ \t]*#.*/, ""); if ($0 != "") print }
+' "$INSTALLER")
+[[ $(IFS=';'; printf '%s;' "${INSTALLER_TYPES[*]}") == "$EXPECTED_MIME" ]] \
+    && ok "installer supported MIME array matches the documented set" \
+    || not_ok "installer supported MIME array drifted"
+
+# --- --mime narrows the advertised set; invalid and unsupported types refuse -
+setup_case mime
+run_installer --mime "text/plain;text/x-rust;" $(case_args) \
+    >"$CASE_ROOT/mime-install.txt"
+expect_contains "narrow --mime list is honoured" "$APPS/forcecraft.desktop" \
+    "MimeType=text/plain;text/x-rust;"
+run_installer --uninstall $(case_args) >/dev/null
+run_installer --dry-run --mime "text/plain;text/x-rust;" $(case_args) \
+    >"$CASE_ROOT/mime-subset.txt"
+expect_contains "narrow --mime dry run reflects the list" "$CASE_ROOT/mime-subset.txt" \
+    "MimeType=text/plain;text/x-rust;"
+
+run_installer "--mime=text/plain;image/png;" $(case_args) \
+    >"$CASE_ROOT/mime-equals.txt"
+expect_contains "--mime= form is honoured" "$APPS/forcecraft.desktop" \
+    "MimeType=text/plain;image/png;"
+run_installer --uninstall $(case_args) >/dev/null
+
+if run_installer --mime "plain" $(case_args) \
+    >"$CASE_ROOT/bad-mime.out" 2>"$CASE_ROOT/bad-mime.err"; then
+    not_ok "invalid MIME was accepted"
+else
+    ok "invalid MIME is refused"
+fi
+expect_contains "invalid MIME names the value" "$CASE_ROOT/bad-mime.err" \
+    "invalid MIME type: plain"
+expect_absent "refused MIME creates no desktop dir" "$APPS"
+
+REFUSALS=(
+    "image/jpeg|this build's image paths decode PNG only"
+    "image/svg+xml|this build's image paths decode PNG only"
+    "application/pdf|no document renderer"
+    "video/mp4|no audio or video preview"
+    "application/octet-stream|binary content is not previewed"
+    "inode/directory|folders are selected by workspace path"
+    "application/x-unknown-format|not a text/config type or PNG"
+)
+for refusal in "${REFUSALS[@]}"; do
+    IFS='|' read -r type reason <<<"$refusal"
+    if run_installer --mime "$type" $(case_args) \
+        >"$CASE_ROOT/refuse.out" 2>"$CASE_ROOT/refuse.err"; then
+        not_ok "$type was advertised"
+    else
+        ok "$type is refused"
+    fi
+    expect_contains "$type refusal names the type" "$CASE_ROOT/refuse.err" \
+        "unsupported MIME type: $type"
+    expect_contains "$type refusal gives a reason" "$CASE_ROOT/refuse.err" \
+        "$reason"
+done
+
+MIXED_HOME=$CASE_ROOT/mixed-home
+mkdir -p "$MIXED_HOME"
+if env HOME="$MIXED_HOME" TMPDIR="$TMP" bash "$INSTALLER" \
+    --mime "text/plain;image/jpeg;" \
+    --source-dir "$SRC" \
+    --bin-dir "$MIXED_HOME/.local/bin" \
+    --desktop-dir "$MIXED_HOME/.local/share/applications" \
+    --icon-dir "$MIXED_HOME/.local/share/icons/hicolor/scalable/apps" \
+    >"$CASE_ROOT/mixed.out" 2>"$CASE_ROOT/mixed.err"; then
+    not_ok "a mixed list with an unsupported type was accepted"
+else
+    ok "a mixed list with an unsupported type is refused"
+fi
+expect_absent "a refused MIME list writes no binaries" "$MIXED_HOME/.local/bin"
+expect_absent "a refused MIME list writes no desktop entry" \
+    "$MIXED_HOME/.local/share/applications/forcecraft.desktop"
+
+for bad_pair in "--no-gui --mime text/plain" "--no-gui --default"; do
+    # shellcheck disable=SC2086
+    if run_installer $bad_pair $(case_args) \
+        >"$CASE_ROOT/bad-pair.out" 2>"$CASE_ROOT/bad-pair.err"; then
+        not_ok "accepted GUI option with --no-gui: $bad_pair"
+    else
+        ok "refused GUI option with --no-gui: $bad_pair"
+    fi
+done
+
+# --- --default dry run plans defaults without querying or changing them -----
+SNAP_BEFORE=$(tree_snapshot)
+run_installer --dry-run --default $(case_args) >"$CASE_ROOT/dry-default.txt"
+SNAP_AFTER=$(tree_snapshot)
+[[ $SNAP_BEFORE == "$SNAP_AFTER" ]] \
+    && ok "--default dry run leaves HOME unchanged" \
+    || not_ok "--default dry run changed HOME"
+expect_contains "--default dry run names the desktop entry" \
+    "$CASE_ROOT/dry-default.txt" "xdg-mime default forcecraft.desktop"
+for type in "${EXPECTED_TYPES[@]}"; do
+    expect_contains "--default dry run plans $type" "$CASE_ROOT/dry-default.txt" \
+        "xdg-mime default forcecraft.desktop $type"
+done
+
+# --- --default sets only unclaimed types, including in a headless session ----
+mkdir -p "$CASE_ROOT/bin"
+cat >"$CASE_ROOT/bin/xdg-mime" <<'EOF'
+#!/usr/bin/env bash
+case ${1:-} in
+    query)
+        case ${3:-} in
+            text/plain) printf '%s\n' other-editor.desktop ;;
+            image/png) printf '%s\n' forcecraft.desktop ;;
+            application/json) exit 7 ;;
+            *) printf '\n' ;;
+        esac
+        ;;
+    default) printf '%s\n' "$*" >> "$XDG_DEFAULT_LOG" ;;
+esac
+EOF
+chmod +x "$CASE_ROOT/bin/xdg-mime"
+export XDG_DEFAULT_LOG=$CASE_ROOT/xdg-default-calls
+
+env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_CURRENT_DESKTOP \
+    HOME="$CASE_HOME" TMPDIR="$TMP" PATH="$CASE_ROOT/bin:$PATH" \
+    bash "$INSTALLER" --default $(case_args) \
+    >"$CASE_ROOT/default.txt" 2>&1
+expect_contains "headless --default install writes the entry" \
+    "$CASE_ROOT/default.txt" "installed desktop entry $APPS/forcecraft.desktop"
+expect_contains "an existing default is kept" "$CASE_ROOT/default.txt" \
+    "kept existing default for text/plain: other-editor.desktop"
+expect_contains "an unreadable default is kept" "$CASE_ROOT/default.txt" \
+    "left default for application/json unchanged (query failed)"
+[[ -f $XDG_DEFAULT_LOG ]] && ok "unset types were made default" \
+    || not_ok "no unset type was made default"
+for type in "${EXPECTED_TYPES[@]}"; do
+    case $type in
+        text/plain|application/json) continue ;;
+    esac
+    expect_contains "default was set for $type" "$XDG_DEFAULT_LOG" \
+        "forcecraft.desktop $type"
+done
+[[ $(wc -l <"$XDG_DEFAULT_LOG") -eq 8 ]] \
+    && ok "exactly the eight unclaimed types were set" \
+    || not_ok "the default call count was not eight"
+if grep -Fq 'text/plain' "$XDG_DEFAULT_LOG" \
+    || grep -Fq 'application/json' "$XDG_DEFAULT_LOG"; then
+    not_ok "a claimed or unreadable type was made default"
+else
+    ok "claimed and unreadable types were not made default"
+fi
+
+run_installer --uninstall --default $(case_args) \
+    >"$CASE_ROOT/uninstall-default.txt" 2>&1
+expect_contains "uninstall ignores --default" "$CASE_ROOT/uninstall-default.txt" \
+    "--default is ignored with --uninstall"
+expect_contains "uninstall leaves defaults alone" \
+    "$CASE_ROOT/uninstall-default.txt" "defaults were not changed"
+
+rm -f -- "$XDG_DEFAULT_LOG"
+HEADLESS_APPS=$CASE_HOME/.local/share/headless-applications
+HEADLESS_ICONS=$CASE_HOME/.local/share/headless-icons
+env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_CURRENT_DESKTOP \
+    HOME="$CASE_HOME" TMPDIR="$TMP" PATH="$CASE_ROOT/bin:$PATH" \
+    bash "$INSTALLER" $(case_args) --desktop-dir "$HEADLESS_APPS" \
+    --icon-dir "$HEADLESS_ICONS" \
+    >"$CASE_ROOT/headless.txt"
+expect_contains "plain install needs no display" "$CASE_ROOT/headless.txt" \
+    "installed desktop entry $HEADLESS_APPS/forcecraft.desktop"
+expect_contains "headless entry advertises the supported set" \
+    "$HEADLESS_APPS/forcecraft.desktop" "MimeType=$EXPECTED_MIME"
+[[ ! -e $XDG_DEFAULT_LOG ]] && ok "plain install does not call xdg-mime default" \
+    || not_ok "plain install called xdg-mime default"
+run_installer --uninstall $(case_args) --desktop-dir "$HEADLESS_APPS" \
+    --icon-dir "$HEADLESS_ICONS" >/dev/null
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))

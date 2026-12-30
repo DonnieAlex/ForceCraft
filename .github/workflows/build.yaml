@@ -95,17 +95,15 @@ jobs:
             openssl-devel perl python3 findutils procps-ng diffutils
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Validate Linux installer syntax
-        run: bash -n scripts/install-server-linux.sh
-      - name: Check desktop registration scripts
+      - name: Check Linux installers and package
         run: |
-          bash -n scripts/install-gui-desktop-linux.sh
+          bash -n scripts/install-server-linux.sh
           bash -n scripts/install-client-linux.sh
+          bash -n scripts/tests/test-install-client-linux.sh
+          bash -n scripts/tests/test-install-server-linux.sh
+          bash -n scripts/tests/test-release-tarball-desktop.sh
           scripts/tests/test-install-client-linux.sh
           scripts/tests/test-install-server-linux.sh
-          bash -n scripts/tests/test-install-gui-desktop.sh
-          bash -n scripts/tests/test-release-tarball-desktop.sh
-          scripts/tests/test-install-gui-desktop.sh
           scripts/tests/test-release-tarball-desktop.sh
       - name: Check original helper prose
         run: scripts/check-original-prose.sh
@@ -195,8 +193,7 @@ jobs:
             dist/fcc dist/forcecraft-gui
       - name: Package the single tarball
         run: |
-          cp scripts/install-server-linux.sh scripts/install-gui-desktop-linux.sh \
-            scripts/install-client-linux.sh dist/
+          cp scripts/install-server-linux.sh scripts/install-client-linux.sh dist/
           cp assets/logo/forcecraft-mark.svg dist/forcecraft.svg
           cp Server/INSTALLATION_INSTRUCTIONS.md dist/
           cp forcecraft-sbom.cdx.json dist/
@@ -205,8 +202,7 @@ jobs:
           cp THIRD-PARTY-LICENSES.txt dist/
           tar -czf forcecraft-linux-x86_64.tar.gz -C dist \
             forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui \
-            install-server-linux.sh install-gui-desktop-linux.sh \
-            install-client-linux.sh forcecraft.svg \
+            install-server-linux.sh install-client-linux.sh forcecraft.svg \
             INSTALLATION_INSTRUCTIONS.md \
             forcecraft-sbom.cdx.json \
             NOTICE LICENSE ASSETS.md THIRD-PARTY.md THIRD-PARTY-NOTICES.md \
@@ -276,38 +272,48 @@ jobs:
             ForceCraft ${{ env.VERSION }} from commit
             ${{ github.sha }}, built and tested in Rocky Linux 9; the Windows
             x86_64 archive is built and live-smoke tested on windows-latest.
+            These are testing-only builds, not for production or important
+            data; passing the scripted checks does not imply broad protocol,
+            GUI or operational parity.
 
             Both archives are flat test builds with the same five executables,
-            SBOM and notice set (Linux 17 entries, Windows 17 entries with its
-            additional service checklist and Windows installer script) (`LICENSE`, `NOTICE`,
-            `ASSETS.md`, `THIRD-PARTY.md`, `THIRD-PARTY-NOTICES.md` and
-            `THIRD-PARTY-LICENSES.txt`). `THIRD-PARTY-LICENSES.txt` is also
-            published beside the Linux tarball.
+            SBOM and notice set, and exactly two installer scripts per platform
+            (one for the server and one for the clients). The notice set is
+            `LICENSE`, `NOTICE`, `ASSETS.md`, `THIRD-PARTY.md`,
+            `THIRD-PARTY-NOTICES.md` and `THIRD-PARTY-LICENSES.txt`;
+            `THIRD-PARTY-LICENSES.txt` is also published beside the Linux
+            tarball. The separate desktop registration helper and the elevated
+            command-prompt wrapper have been removed; their capabilities live
+            in the consolidated client and server installers below.
 
             The Linux tarball carries `forcecraft`, `forcecraft-proxy`,
             `forcecraft-broker`, `fcc`, `forcecraft-gui`,
-            `install-server-linux.sh`, `install-gui-desktop-linux.sh`,
-            `install-client-linux.sh` and the original `forcecraft.svg` icon
-            (release copy of `assets/logo/forcecraft-mark.svg`). Both desktop
-            installers write `Icon=forcecraft` and install the scalable icon.
-            `install-client-linux.sh` installs both `fcc` and `forcecraft-gui`
-            for a user (PATH block, XDG desktop entry and icon), supports
-            `--no-gui`, `--no-cli` and
-            full `--uninstall`; `install-server-linux.sh --uninstall` now cleans
-            everything by default with `--keep-state` as the opt-in retention
-            path. `install-gui-desktop-linux.sh` remains the opt-in MIME
-            registration helper.
+            `install-server-linux.sh`, `install-client-linux.sh`, the original
+            `forcecraft.svg` icon (release copy of
+            `assets/logo/forcecraft-mark.svg`), `INSTALLATION_INSTRUCTIONS.md`
+            and the SBOM and notice set. `install-client-linux.sh` is the single
+            Linux client installer: it writes `Icon=forcecraft`, installs the
+            scalable original icon, adds a bounded PATH block and an XDG
+            desktop entry, and supports `--mime LIST`, `--default` (only for
+            unclaimed types), `--no-gui`, `--no-cli`, `--dry-run`,
+            `--source-dir` and full `--uninstall` with icon ownership checks.
+            `install-server-linux.sh --uninstall` cleans everything by default
+            with `--keep-state` as the opt-in retention path.
 
             The Windows zip carries `forcecraft.exe`, `forcecraft-proxy.exe`,
             `forcecraft-broker.exe`, `fcc.exe`, `forcecraft-gui.exe`,
-            `install-server-windows.ps1`, `install-server-windows.cmd` and
-            `install-user-windows.ps1`. The three added PE binaries are
-            release-built, PE-checked and string-scanned; their runtime
-            behaviour on Windows is not live-smoke tested. The user installer
-            puts `fcc.exe` on the user Path and creates a Start Menu shortcut
-            with an embedded original icon by default, with `--no-gui`,
-            `--no-cli` and `--uninstall` cleanup. Windows desktop association
-            and single-instance listener remain unsupported.
+            `install-server-windows.ps1`, `install-user-windows.ps1`,
+            `INSTALLATION_INSTRUCTIONS.md`, `WINDOWS-SERVICE-SMOKE.md` and the
+            SBOM and notice set. `install-server-windows.ps1` is the single
+            Windows server installer; `install-user-windows.ps1` is the single
+            Windows client installer, putting `fcc.exe` on the user Path and
+            creating a Start Menu shortcut with an embedded original icon by
+            default, with `-NoGui` / `--no-gui`, `-NoCli` / `--no-cli`,
+            `-Uninstall` / `--uninstall` and `-WhatIf`. The three added PE
+            binaries are release-built, PE-checked and string-scanned; their
+            runtime behaviour on Windows is not live-smoke tested. Windows
+            desktop association and single-instance listener remain
+            unsupported.
 
             `forcecraft-sbom.cdx.json` is the CycloneDX 1.5 SBOM generated from
             the locked Cargo graph and is included in both archives.

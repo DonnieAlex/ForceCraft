@@ -1,0 +1,61 @@
+Installer consolidation design (branch fix/consolidate-installers)
+
+Each platform ships exactly two installer scripts, one for the server and one
+for the clients (GUI and CLI):
+
+Linux (16 flat entries in forcecraft-linux-x86_64.tar.gz):
+  forcecraft, forcecraft-proxy, forcecraft-broker, fcc, forcecraft-gui,
+  install-server-linux.sh, install-client-linux.sh, forcecraft.svg,
+  INSTALLATION_INSTRUCTIONS.md, forcecraft-sbom.cdx.json and the six notice
+  files (NOTICE, LICENSE, ASSETS.md, THIRD-PARTY.md, THIRD-PARTY-NOTICES.md,
+  THIRD-PARTY-LICENSES.txt).
+
+Windows (16 flat entries in forcecraft-windows-x86_64.zip):
+  forcecraft.exe, forcecraft-proxy.exe, forcecraft-broker.exe, fcc.exe,
+  forcecraft-gui.exe, install-server-windows.ps1, install-user-windows.ps1,
+  INSTALLATION_INSTRUCTIONS.md, WINDOWS-SERVICE-SMOKE.md,
+  forcecraft-sbom.cdx.json and the same six notice files.
+
+Removed files:
+  scripts/install-gui-desktop-linux.sh
+  scripts/tests/test-install-gui-desktop.sh
+  scripts/install-server-windows.cmd
+
+Linux client consolidation:
+- scripts/install-client-linux.sh is the single Linux client installer. It
+  installs fcc and forcecraft-gui into $HOME/.local/bin, writes the bounded
+  PATH block, the XDG desktop entry with Icon=forcecraft and the original
+  scalable forcecraft.svg icon, and provides full --uninstall with byte-for-byte
+  icon ownership checks and marked desktop-entry checks.
+- The removed helper's --mime LIST and --default options are folded into
+  install-client-linux.sh. The bounded supported set is text/plain,
+  text/markdown, text/x-rust, text/x-python, text/x-shellscript, text/x-csrc,
+  text/x-chdr, application/json, application/yaml and image/png.
+- A well-formed type outside that set is refused with a concrete reason
+  (PNG-only image decoding, no document renderer, no audio/video preview,
+  no binary or folder association).
+- --default calls xdg-mime default forcecraft.desktop <type> only when the
+  current default is empty or already forcecraft.desktop; existing defaults
+  are kept with a message and unreadable query results are treated as
+  owned by another handler. --dry-run prints the planned commands without
+  querying or changing defaults, and uninstall never changes defaults.
+- There is one desktop-entry generator and one SVG icon implementation.
+- Existing --no-gui, --no-cli, --dry-run, --source-dir, custom user
+  directories and fail-closed absolute-path checks are retained.
+- --mime and --default are refused with --no-gui so options that describe
+  the GUI entry cannot be silently ignored.
+
+Windows consolidation:
+- scripts/install-server-windows.ps1 is the single Windows server installer;
+  scripts/install-user-windows.ps1 is the single Windows client installer
+  (fcc.exe + forcecraft-gui.exe, user Path, Start Menu shortcut, embedded
+  original icon, --no-gui/--no-cli/--uninstall/-WhatIf).
+- The elevated-prompt .cmd wrapper is removed everywhere; its behaviour is
+  covered by running install-server-windows.ps1 directly from an elevated
+  PowerShell prompt.
+
+Scope language: these are testing-only builds, not for production or important
+data. Passing the scripted checks does not imply broad protocol, GUI or
+operational parity. Windows desktop association and the single-instance
+listener remain unsupported, and the proxy, broker and GUI binaries are not
+live-smoke tested on Windows.

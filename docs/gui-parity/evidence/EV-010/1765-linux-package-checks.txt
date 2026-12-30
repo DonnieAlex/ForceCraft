@@ -1,0 +1,29 @@
+Shell syntax, packaging gate, prose, diff and doc-link checks
+
+bash -n (0 errors):
+  scripts/install-client-linux.sh
+  scripts/check-release-tarball.sh
+  scripts/tests/test-install-client-linux.sh
+  scripts/tests/test-release-tarball-desktop.sh
+
+scripts/check-release-tarball.sh on the 16-entry throwaway archive:
+  accepted with "check-release-tarball: ok (... 16 entries, notices present)".
+The gate verifies the exact 16 flat entries, five binaries, two Linux
+installers, original forcecraft.svg bytes against the shipped mark, the
+client installer's ten supported MIME types, mime_refusal_reason,
+"unsupported MIME type", --mime, --default, --no-gui, --no-cli, --dry-run,
+--source-dir, --uninstall, Icon=forcecraft, server --uninstall, all notice
+contents, and rejects unsafe/nested, extra icon, association and unexpected
+entries.
+
+scripts/check-original-prose.sh: original-prose: ok.
+git diff --check: ok (no whitespace errors).
+Relative link check on the nine changed Markdown documents:
+  180 relative links checked, 0 broken.
+.github/workflows/build.yaml YAML parse: ok (gate, parity, package,
+  windows-package jobs).
+
+No references to the removed scripts remain in active scripts, workflows or
+owned documentation; a single negative test asserts that an archive carrying
+the removed Windows wrapper is refused by the Windows gate. Historical
+numbered evidence records below 1763 and the evidence index are unchanged.

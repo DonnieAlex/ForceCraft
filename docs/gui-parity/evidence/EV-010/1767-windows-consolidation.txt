@@ -1,0 +1,39 @@
+Windows installer consolidation
+
+scripts/install-server-windows.cmd is deleted. scripts/install-server-windows.ps1
+is the single Windows server installer, run from an elevated PowerShell with
+-WhatIf to preview and -Uninstall for cleanup. scripts/install-user-windows.ps1
+is the single Windows client installer (fcc.exe + forcecraft-gui.exe, user
+Path, Start Menu shortcut, embedded original icon, --no-gui/--no-cli/
+--uninstall/-WhatIf).
+
+Packaging and gate updates:
+- scripts/package-release-windows.ps1 stages 16 flat entries without the
+  removed wrapper.
+- scripts/check-release-windows-zip.ps1 requires the exact 16 flat entries,
+  no unexpected or nested entries, five x86_64 PE headers, checksum format
+  and digest, SBOM structure, notice markers, PowerShell parser success for
+  both installers, installer markers (including -WhatIf), and reads the
+  server and user installer names in INSTALLATION_INSTRUCTIONS.md and
+  WINDOWS-SERVICE-SMOKE.md.
+- scripts/tests/test-release-windows-zip.ps1: 66 passed, 0 failed. It checks
+  a complete 16-entry archive, every missing required entry, a negative case
+  confirming that an archive with the removed wrapper is refused as an
+  unexpected entry, forbidden entries, bad or missing checksums, non-PE
+  binaries for all five executables, broken installer syntax for both
+  installers, deterministic packaging output and non-PE input refusals.
+- scripts/tests/test-windows-service-smoke.ps1 and
+  scripts/tests/test-user-installer-windows.ps1 now describe the two
+  consolidated installers; both require Windows for live execution.
+
+PowerShell parser results (0 errors each):
+  scripts/package-release-windows.ps1
+  scripts/check-release-windows-zip.ps1
+  scripts/tests/test-release-windows-zip.ps1
+  scripts/tests/test-user-installer-windows.ps1
+  scripts/tests/test-windows-service-smoke.ps1
+
+Windows desktop association and the single-instance listener remain
+unsupported; the proxy, broker and GUI binaries are PE-checked and
+string-scanned without Windows runtime verification. These are testing-only
+builds, not for production or important data.

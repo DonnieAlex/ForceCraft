@@ -5,8 +5,8 @@ Inspect a ForceCraft Windows x86_64 release archive.
 
 .DESCRIPTION
 Read-only packaging gate for `forcecraft-windows-x86_64.zip`. It verifies the
-flat 17-entry archive layout, the five Windows x86_64 PE binaries (1:1 binary,
-SBOM and notice parity with the Linux release archive; the three installer
+flat 16-entry archive layout, the five Windows x86_64 PE binaries (1:1 binary,
+SBOM and notice parity with the Linux release archive; the two installer
 scripts are platform-specific), installer scripts, documentation, SBOM and
 notice set, the PE headers of all five binaries, the installer PowerShell
 syntax and expected markers (including CLI/Start Menu/icon/PATH expectations),
@@ -66,7 +66,6 @@ $requiredEntries = @(
     'fcc.exe',
     'forcecraft-gui.exe',
     'install-server-windows.ps1',
-    'install-server-windows.cmd',
     'install-user-windows.ps1',
     'INSTALLATION_INSTRUCTIONS.md',
     'WINDOWS-SERVICE-SMOKE.md',
@@ -197,7 +196,7 @@ function Add-TextMarkerProblems {
                 @{ Needle = 'ForceCraft'; Label = 'ForceCraft' },
                 @{ Needle = 'forcecraft-windows-x86_64.zip'; Label = 'forcecraft-windows-x86_64.zip' },
                 @{ Needle = 'install-server-windows.ps1'; Label = 'install-server-windows.ps1' },
-                @{ Needle = 'install-server-windows.cmd'; Label = 'install-server-windows.cmd' },
+                @{ Needle = 'install-user-windows.ps1'; Label = 'install-user-windows.ps1' },
                 @{ Needle = 'WINDOWS-SERVICE-SMOKE.md'; Label = 'WINDOWS-SERVICE-SMOKE.md' },
                 @{ Needle = 'forcecraft.exe'; Label = 'forcecraft.exe' },
                 @{ Needle = 'fcc.exe'; Label = 'fcc.exe' }
@@ -207,7 +206,7 @@ function Add-TextMarkerProblems {
             @(
                 @{ Needle = 'forcecraft-windows-x86_64.zip'; Label = 'forcecraft-windows-x86_64.zip' },
                 @{ Needle = 'install-server-windows.ps1'; Label = 'install-server-windows.ps1' },
-                @{ Needle = 'install-server-windows.cmd'; Label = 'install-server-windows.cmd' },
+                @{ Needle = 'install-user-windows.ps1'; Label = 'install-user-windows.ps1' },
                 @{ Needle = 'forcecraft.exe'; Label = 'forcecraft.exe' },
                 @{ Needle = 'fcc.exe'; Label = 'fcc.exe' },
                 @{ Needle = 'INSTALLATION_INSTRUCTIONS.md'; Label = 'INSTALLATION_INSTRUCTIONS.md' }
@@ -319,6 +318,7 @@ function Test-EntryContent {
             'HKCU:\Environment',
             'REG_EXPAND_SZ',
             'WM_SETTINGCHANGE',
+            '-WhatIf',
             'Start Menu\Programs\ForceCraft.lnk',
             'forcecraft-gui.exe',
             'fcc.exe',
@@ -329,14 +329,6 @@ function Test-EntryContent {
         foreach ($needle in $needles) {
             if (-not $Text.Contains($needle)) {
                 Add-Problem "install-user-windows.ps1 does not contain: $needle"
-            }
-        }
-        return
-    }
-    if ($Name -eq 'install-server-windows.cmd') {
-        foreach ($needle in @('install-server-windows.ps1', '%~dp0', 'powershell.exe', '-ExecutionPolicy Bypass', 'exit /b %ERRORLEVEL%')) {
-            if (-not $Text.Contains($needle)) {
-                Add-Problem "install-server-windows.cmd does not contain: $needle"
             }
         }
         return
@@ -429,6 +421,9 @@ if ($null -ne $zip) {
             if ($found.Count -eq 0) {
                 Add-Problem "missing required entry: $required"
             }
+        }
+        if ($entries.Count -ne $requiredEntries.Count) {
+            Add-Problem "expected $($requiredEntries.Count) flat entries, found $($entries.Count)"
         }
 
         foreach ($required in $requiredEntries) {
