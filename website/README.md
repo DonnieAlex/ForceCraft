@@ -1,10 +1,9 @@
 # ForceCraft website draft (Variant D — Dossier)
 
-> **DO NOT MERGE.** This is the chosen preview draft (`site/variant-d`, PR #390);
-> keep it preview-only until the maintainer publishes the site.
-> tracked by a draft pull request. The Pages workflow is manual-dispatch only;
-> no deployment happens from a push. Do not merge or enable Pages until the
-> repository is ready to publish the site.
+> **Published site (Variant D — Dossier).** This directory is served from
+> `master` via GitHub Pages. `.github/workflows/pages.yml` is manual-dispatch
+> only: no push deploys automatically; run the Deploy website workflow by hand
+> after editing the static files.
 
 A static, dependency-free site for the project, designed for GitHub Pages.
 Content is deliberately understated: testing-stage builds only, no production
@@ -60,6 +59,5 @@ the same notes as a fallback so the page still renders when opened as a local
 ```
 
 `website/tools/update-status.py` is a legacy percentage generator from the
-earlier mockup and is not used by this draft. Recheck the qualitative notes
-against the project README before any publication; README's testing-only,
-no-production warning is authoritative.
+earlier mockup and is not used by this draft. Keep the qualitative notes consistent with the project README; README's
+testing-only, no-production warning is authoritative.

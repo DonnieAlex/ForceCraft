@@ -1,4 +1,4 @@
-/* ForceCraft site mockup — tiny, dependency-free behaviour. */
+/* ForceCraft site — tiny, dependency-free behaviour. */
 (() => {
   const toggle = document.querySelector('.nav-toggle');
   const nav = document.getElementById('site-nav');
