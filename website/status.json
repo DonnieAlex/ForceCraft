@@ -1,0 +1,31 @@
+{
+  "schema": 2,
+  "updated": "2026-12-30",
+  "note": "Qualitative testing-stage status; no percentages or completion claims.",
+  "items": [
+    {
+      "key": "core",
+      "label": "Core server and CLI paths",
+      "state": "Partial",
+      "detail": "Selected submit, sync, diff, shelve and resolve paths are exercised in narrow loopback tests; behaviour outside those cases is unverified."
+    },
+    {
+      "key": "gui",
+      "label": "Desktop client",
+      "state": "Partial",
+      "detail": "Many desktop surfaces are partial or explicitly disabled with a reason. Hosted search and review controls stay off by default."
+    },
+    {
+      "key": "storage",
+      "label": "Storage and scale work",
+      "state": "Experimental",
+      "detail": "Bounded local measurements exist; they are not a durability, failure-recovery or production-capacity guarantee."
+    },
+    {
+      "key": "hosted",
+      "label": "Hosted search and review",
+      "state": "Opt-in experiment",
+      "detail": "Bounded local-server index and review state exist behind explicit opt-in variables, with local-only behaviour as the default and no external endpoint."
+    }
+  ]
+}

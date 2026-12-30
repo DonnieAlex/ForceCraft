@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ForceCraft — version control, forged</title>
+  <meta name="description" content="Experimental clean-room version-control tooling for a subset of the p4 wire protocol, written in Rust. Testing-stage builds only; not for production or important data.">
+  <meta name="theme-color" content="#0a0807">
+  <meta property="og:title" content="ForceCraft — version control, forged">
+  <meta property="og:description" content="Experimental clean-room version-control tooling; testing-stage builds only.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="assets/banner.svg">
+  <link rel="icon" href="assets/favicon.png" type="image/png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="ForceCraft home">
+        <img src="assets/mark.svg" alt="" width="36" height="36">
+        <span>Force<span class="brand-accent">Craft</span></span>
+      </a>
+
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+        <span class="sr-only">Toggle navigation</span>
+        <span aria-hidden="true"></span><span aria-hidden="true"></span><span aria-hidden="true"></span>
+      </button>
+
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#screens">Screenshots</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#status">Status</a>
+        <a href="#install">Install</a>
+        <a class="nav-cta" href="https://github.com/DonnieAlex/ForceCraft">GitHub <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="dot"></span> Experimental · Clean-room · Rust</p>
+          <h1>Version control,<br><span class="forge-text">forged</span> for your own metal.</h1>
+          <p class="testing-note"><strong>Testing only — not for production or important data.</strong> This is a narrow, partially tested implementation for evaluation and compatibility probing. Do not use it as a system of record or rely on its durability or security.</p>
+          <p class="lede">
+            ForceCraft is experimental clean-room tooling for a subset of the <code>p4</code>
+            wire protocol: a server, a command-line client and a desktop client. Local-only
+            search remains the default; hosted search and review are opt-in local-server
+            experiments with no external endpoint.
+          </p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="#install">Get started</a>
+            <a class="button button-ghost" href="https://github.com/DonnieAlex/ForceCraft">View source <span aria-hidden="true">↗</span></a>
+          </div>
+          <ul class="badges" aria-label="Project facts">
+            <li>AGPL-3.0-only</li>
+            <li>Rust</li>
+            <li>Linux</li>
+            <li>No vendor code</li>
+          </ul>
+          <p class="small">Narrow scripted checks exist under <code>docs/gui-parity/</code>; passing them does not imply broad compatibility or production readiness. No headline completion or parity percentages are claimed here.</p>
+        </div>
+
+        <div class="hero-visual">
+          <figure class="window window-hero">
+            <div class="window-bar" aria-hidden="true">
+              <span></span><span></span><span></span>
+              <em>forcecraft-gui — Files</em>
+            </div>
+            <img src="assets/files.png" alt="ForceCraft desktop client showing the Files view with sortable columns" width="2100" height="1000">
+            <figcaption>Files, Pending, Submitted, History, Streams and Workspaces in one desktop client.</figcaption>
+          </figure>
+          <div class="float-card float-a">
+            <span class="float-kicker">Metadata</span>
+            <strong>Bounded local store</strong>
+            <span>Small scripted checks only</span>
+          </div>
+          <div class="float-card float-b">
+            <span class="float-kicker">Replication</span>
+            <strong>Operator-driven</strong>
+            <span>Failover and resync drills</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="strip" aria-label="Compatibility">
+      <div class="container strip-inner">
+        <p><strong>Wire compatibility is partial.</strong> A narrow set of commands and field names is covered by local scripted matrices; broader interoperability is unverified. <code>fcc</code> is the clean-room companion client.</p>
+        <ul>
+          <li><code>P4*</code> or <code>FCC*</code> subset in tested paths</li>
+          <li>Proxy and broker code, not a drop-in guarantee</li>
+          <li>Streams, labels, jobs and groups: partial coverage</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">What is inside</p>
+          <h2>One workspace. Server, CLI and desktop.</h2>
+          <p>The same client core powers the command line and the GUI. The server owns the protocol, metadata, history, TLS, replication and audit trail.</p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="card">
+            <div class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg>
+            </div>
+            <h3>p4-compatible server</h3>
+            <p>Depots, changelists, streams, labels, jobs, protections, triggers and a wire protocol that existing clients already understand.</p>
+          </article>
+
+          <article class="card">
+            <div class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><path d="M7 9l2.5 2.5L7 14M12 15h5"/></svg>
+            </div>
+            <h3>CLI and desktop</h3>
+            <p><code>fcc</code> for scripts and servers, <code>forcecraft-gui</code> for submit, diff, resolve, shelves, history and workspace editing.</p>
+          </article>
+
+          <article class="card">
+            <div class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6M4 11.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
+            </div>
+            <h3>Metadata at scale</h3>
+            <p>A store-backed metadata path, lazy clean revisions and streaming listings keep startup and memory bounded at ten million rows.</p>
+          </article>
+
+          <article class="card">
+            <div class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M7 3v6M17 3v6M5 9h14M5 9l-2 5a3 3 0 0 0 6 0L7 9M19 9l-2 5a3 3 0 0 0 6 0l-2-5"/><path d="M12 3v9M12 12v9"/></svg>
+            </div>
+            <h3>Resolve without drama</h3>
+            <p>Partial diff3, per-revision previews and interactive resolve paths exist in local tests; complex conflict and remote workflows remain unverified.</p>
+          </article>
+
+          <article class="card">
+            <div class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3l8 3v6c0 5-3.4 8-8 9-4.6-1-8-4-8-9V6l8-3z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>
+            </div>
+            <h3>Audit and observability</h3>
+            <p>Structured audit records, optional tamper-evident hash chains, file/UDP/TCP shipping and metadata, admission and proxy counters.</p>
+          </article>
+
+          <article class="card">
+            <div class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.5 6h7M7 8l4 8M17 8l-4 8"/></svg>
+            </div>
+            <h3>Edge and replication</h3>
+            <p>A caching proxy, a policy broker with redirect and filters, and signed snapshot replication for read and write replicas.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="screens">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">A look inside</p>
+          <h2>The workflows you already know.</h2>
+          <p>Every screenshot is a real build running against a disposable server. No mock pixels, no vendor assets.</p>
+        </div>
+
+        <div class="gallery">
+          <figure class="shot shot-wide">
+            <a href="assets/submit.png" class="shot-link" aria-label="Open the Submit window screenshot">
+              <img src="assets/submit.png" alt="Submit window with two files, a description and a job" loading="lazy">
+            </a>
+            <figcaption><strong>Submit.</strong> Per-file inclusion, validation, jobs and a result that matches the server changelist.</figcaption>
+          </figure>
+
+          <figure class="shot">
+            <a href="assets/diff.png" class="shot-link" aria-label="Open the side-by-side diff screenshot">
+              <img src="assets/diff.png" alt="Side-by-side diff with chunk navigation and whitespace controls" loading="lazy">
+            </a>
+            <figcaption><strong>Diff.</strong> Combined or side-by-side, chunk navigation and ignore-whitespace.</figcaption>
+          </figure>
+
+          <figure class="shot">
+            <a href="assets/revgraph.png" class="shot-link" aria-label="Open the revision graph screenshot">
+              <img src="assets/revgraph.png" alt="Revision graph with nodes, edges and filters" loading="lazy">
+            </a>
+            <figcaption><strong>Revision graph.</strong> Date, change, client, lane and deleted filters; SVG export.</figcaption>
+          </figure>
+
+          <figure class="shot">
+            <a href="assets/streams.png" class="shot-link" aria-label="Open the stream creation screenshot">
+              <img src="assets/streams.png" alt="Stream creation dialog with a parent stream" loading="lazy">
+            </a>
+            <figcaption><strong>Streams.</strong> Create, edit, copy, merge, populate and unload from the client.</figcaption>
+          </figure>
+
+          <figure class="shot">
+            <a href="assets/preview.png" class="shot-link" aria-label="Open the image preview screenshot">
+              <img src="assets/preview.png" alt="Image preview with dimensions and zoom controls" loading="lazy">
+            </a>
+            <figcaption><strong>Preview.</strong> Text, Markdown, images and explicit refusals for oversized or binary content.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">How it fits together</p>
+          <h2>A small, legible stack.</h2>
+          <p>Clients talk the protocol to the server. The proxy and broker sit at the edge. Storage is local files and SQLite; replication ships signed snapshots.</p>
+        </div>
+
+        <div class="arch">
+          <div class="arch-layer">
+            <span class="arch-label">Clients</span>
+            <div class="arch-boxes">
+              <div class="arch-box"><code>p4</code><span>existing client</span></div>
+              <div class="arch-box"><code>fcc</code><span>CLI</span></div>
+              <div class="arch-box"><code>forcecraft-gui</code><span>desktop</span></div>
+            </div>
+          </div>
+          <div class="arch-arrow" aria-hidden="true">↓</div>
+          <div class="arch-layer">
+            <span class="arch-label">Edge</span>
+            <div class="arch-boxes">
+              <div class="arch-box"><code>forcecraft-proxy</code><span>cache · TLS · monitoring</span></div>
+              <div class="arch-box"><code>forcecraft-broker</code><span>policy · redirect · filters</span></div>
+            </div>
+          </div>
+          <div class="arch-arrow" aria-hidden="true">↓</div>
+          <div class="arch-layer arch-core">
+            <span class="arch-label">Server</span>
+            <div class="arch-boxes">
+              <div class="arch-box"><code>forcecraft</code><span>protocol · auth · streams · replication</span></div>
+            </div>
+          </div>
+          <div class="arch-arrow" aria-hidden="true">↓</div>
+          <div class="arch-layer">
+            <span class="arch-label">Storage</span>
+            <div class="arch-boxes">
+              <div class="arch-box"><code>metadata</code><span>SQLite store</span></div>
+              <div class="arch-box"><code>CAS</code><span>content-addressed blobs</span></div>
+              <div class="arch-box"><code>audit</code><span>JSONL · hash chain</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="measure">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Bounded probes</p>
+          <h2>Measurements are narrow.</h2>
+          <p>Some synthetic local probes are recorded under <code>docs/load-benchmarks.md</code> and the numbered evidence records. They are engineering observations on disposable hosts, not capacity, durability or service-level guarantees, and no headline numbers are quoted here.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="status">
+      <div class="container status-grid">
+        <div>
+          <p class="eyebrow">Project status</p>
+          <h2>Understated, not certified.</h2>
+          <p>ForceCraft is in a testing stage. Individual paths have small local checks; broad interoperability, durability and security are not established. Percentages and completion claims are intentionally omitted.</p>
+          <p class="small">Snapshot: <span id="status-updated">30 December 2026</span>. Qualitative notes load from <code>status.json</code> without percentage bars.</p>
+          <p class="status-refresh"><span class="live-dot" id="status-live" aria-hidden="true" hidden></span> Notes refresh from <code>status.json</code> when the page opens.</p>
+        </div>
+
+        <div class="status-list">
+          <div class="status-row" data-status="core">
+            <div class="status-top"><span>Core server and CLI paths</span><strong>Partial</strong></div>
+            <p data-detail>Selected submit, sync, diff, shelve and resolve paths are exercised in narrow loopback tests; behaviour outside those cases is unverified.</p>
+          </div>
+          <div class="status-row" data-status="gui">
+            <div class="status-top"><span>Desktop client</span><strong>Partial</strong></div>
+            <p data-detail>Many desktop surfaces are partial or explicitly disabled with a reason. Hosted search and review controls stay off by default.</p>
+          </div>
+          <div class="status-row" data-status="storage">
+            <div class="status-top"><span>Storage and scale work</span><strong>Experimental</strong></div>
+            <p data-detail>Bounded local measurements exist; they are not a durability, failure-recovery or production-capacity guarantee.</p>
+          </div>
+          <div class="status-row" data-status="hosted">
+            <div class="status-top"><span>Hosted search and review</span><strong>Opt-in experiment</strong></div>
+            <p data-detail>Bounded local-server index and review state exist behind explicit opt-in variables, with local-only behaviour as the default and no external endpoint.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="install">
+      <div class="container install-grid">
+        <div>
+          <p class="eyebrow">Quick start</p>
+          <h2>Build it, run it, talk to it.</h2>
+          <p>One Cargo workspace produces the server, the CLI, the desktop client and the two companion daemons.</p>
+          <ol class="steps">
+            <li><span>1</span><div><strong>Build from source</strong><p>Rust stable, a C toolchain and the usual GUI libraries for <code>eframe</code>.</p></div></li>
+            <li><span>2</span><div><strong>Start a disposable server</strong><p>Point it at a throwaway directory and loopback port. Installer notes are for test hosts, not production hardening.</p></div></li>
+            <li><span>3</span><div><strong>Connect a client</strong><p>Use <code>fcc</code> or the desktop client. Existing <code>p4</code> clients can connect too.</p></div></li>
+          </ol>
+          <p class="platform-note"><strong>Platform scope.</strong> Linux x86_64 is the main local test platform. A Windows x86_64 server+CLI+installer zip is built and service-smoke tested from source on <code>windows-latest</code> with a checksum-only digest; its desktop GUI and associations are not supported. macOS is not supported. No platform is certified for production use.</p>
+          <p class="small">Each release attaches a Linux tarball, a Windows zip, matching SHA-256 checksums, a CycloneDX SBOM and notice texts. Optional signatures cover only the Linux and source checksum files; treat every tag as a test build.</p>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head"><span></span><span></span><span></span><em>terminal</em></div>
+          <pre><code><span class="c"># build the workspace</span>
+cargo build --release
+
+<span class="c"># start a private server</span>
+FORCECRAFT_PORT=1666 \
+FORCECRAFT_ROOT=/srv/forcecraft \
+./target/release/forcecraft
+
+<span class="c"># connect and make a change</span>
+target/release/fcc -p localhost:1666 -u alice -c myws info
+target/release/fcc -p localhost:1666 -u alice -c myws add file.txt
+target/release/fcc -p localhost:1666 -u alice -c myws submit -d "first change"
+
+<span class="c"># or open the desktop client</span>
+./target/release/forcecraft-gui</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section license" id="license">
+      <div class="container license-grid">
+        <div>
+          <p class="eyebrow">Licence</p>
+          <h2>AGPL-3.0-only.</h2>
+          <p>ForceCraft’s own code is licensed under the GNU Affero General Public License, version 3 only. Commercial use is allowed. If you distribute a build, provide the corresponding source. If you modify it and let others use it over a network, offer them the source of your version.</p>
+          <p>There is no contributor licence agreement and no copyright assignment. The licence choice does not imply that this test-stage code is fit for production use.</p>
+        </div>
+        <div class="license-card">
+          <img src="assets/mark.svg" alt="" width="64" height="64">
+          <div>
+            <strong>AGPL-3.0-only</strong>
+            <p>Free to use, study, share and improve. The source stays available to the people who use it.</p>
+            <a href="https://github.com/DonnieAlex/ForceCraft/blob/master/docs/licensing.md">Read the licence notes <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top">
+          <img src="assets/mark.svg" alt="" width="28" height="28">
+          <span>Force<span class="brand-accent">Craft</span></span>
+        </a>
+        <p>Clean-room version control for the p4 wire protocol, in Rust.</p>
+      </div>
+      <nav aria-label="Footer">
+        <a href="#features">Features</a>
+        <a href="#screens">Screenshots</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#status">Status</a>
+        <a href="#install">Install</a>
+      </nav>
+      <nav aria-label="Project links">
+        <a href="https://github.com/DonnieAlex/ForceCraft">GitHub</a>
+        <a href="https://github.com/DonnieAlex/ForceCraft/blob/master/README.md">Documentation</a>
+        <a href="https://github.com/DonnieAlex/ForceCraft/blob/master/LICENSE">Licence</a>
+        <a href="https://github.com/DonnieAlex/ForceCraft/blob/master/docs/licensing.md">Licence notes</a>
+      </nav>
+    </div>
+    <div class="container footer-bottom">
+      <p>© <span id="year">2026</span> the ForceCraft contributors. Not affiliated with, endorsed by or sponsored by Perforce Software, Inc. “Perforce”, “P4”, “P4V” and “Helix” are trademarks of Perforce Software, Inc.</p>
+      <p class="mock-note">Static GitHub Pages site. No tracking, no external fonts, no third-party scripts.</p>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
