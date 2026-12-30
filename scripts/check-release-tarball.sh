@@ -82,6 +82,7 @@ required=(
     install-server-linux.sh
     install-gui-desktop-linux.sh
     install-client-linux.sh
+    forcecraft.svg
     INSTALLATION_INSTRUCTIONS.md
     forcecraft-sbom.cdx.json
 )
@@ -115,8 +116,13 @@ for name in "${required[@]}" "${notices[@]}"; do
     has_entry "$name" || problems+=("missing required entry: $name")
 done
 
-# Reject paths that never belong in a published archive.
+# Reject paths that never belong in a published archive. The single allowed
+# icon is the original `forcecraft.svg` at the archive root, copied from
+# assets/logo/forcecraft-mark.svg and installed into the user icon directory.
 for entry in "${entries[@]}"; do
+    if [[ $entry == forcecraft.svg ]]; then
+        continue
+    fi
     case $entry in
         /*|..|../*|*/../*)
             problems+=("unsafe path: $entry")
@@ -154,6 +160,7 @@ check_content install-gui-desktop-linux.sh '--uninstall'
 check_content install-client-linux.sh '--no-gui'
 check_content install-client-linux.sh '--no-cli'
 check_content install-client-linux.sh '--uninstall'
+check_content forcecraft.svg '<svg'
 check_content NOTICE 'ForceCraft'
 check_content LICENSE 'licen[cs]e'
 check_content ASSETS.md 'Asset provenance'

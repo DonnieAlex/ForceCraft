@@ -1,0 +1,11 @@
+EV-010 1762 — Linux icon fix summary (2026-12-30)
+
+The Linux release package now carries the single original `forcecraft.svg`
+icon, and both per-user installers write `Icon=forcecraft` and install the
+scalable icon into the user's icon directory. Uninstall removes the installed
+icon only when it still matches the shipped original, so user edits are not
+clobbered. Extra image or icon assets remain refused by the release gate.
+
+Full release validation and publication of the corrected archive follow via
+the master build dispatch; this change stays under the testing-only, no
+production or important data caveat in README.md.

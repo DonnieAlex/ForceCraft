@@ -9,9 +9,8 @@
 # By default both the CLI and the GUI are installed into $HOME/.local/bin, with
 # a bounded PATH block in $HOME/.profile (and $HOME/.bashrc when present), a
 # per-user XDG desktop entry and an original ForceCraft scalable SVG icon.
-# The SVG is embedded here so the release tarball can keep its no-icon and
-# no-desktop-file policy while the installed desktop session still gets an
-# icon.
+# The SVG is embedded here as a fallback for source checkouts; release tarballs
+# also ship the same original `forcecraft.svg` beside the scripts.
 #
 # Binary lookup checks beside this script first (the unpacked release layout),
 # then --source-dir when given, then target/release in the source checkout.

@@ -7,7 +7,7 @@ screenshots, stylesheets, fonts or translations are included.
 | Family | Files | Origin |
 |---|---|---|
 | Application icons | `assets/icons/*.svg` | Original SVG artwork drawn for ForceCraft |
-| Product marks | `assets/logo/*.svg`, `assets/logo/*.png` | Original ForceCraft mark/banner; PNG sizes generated from the SVG |
+| Product marks | `assets/logo/*.svg`, `assets/logo/*.png`, release `forcecraft.svg` | Original ForceCraft mark/banner; PNG sizes generated from the SVG; `forcecraft.svg` in the Linux tarball is a copy of `assets/logo/forcecraft-mark.svg` |
 | GUI evidence | `docs/gui-parity/evidence/**/*.png` | Screenshots of ForceCraft's own GUI run against a disposable server |
 | Reference notes | `docs/re/reference-client/*` | Black-box observations and field notes, no vendor screenshots |
 

@@ -68,6 +68,7 @@ cp "$REPO_ROOT/Server/INSTALLATION_INSTRUCTIONS.md" "$DIST/"
 printf '{}\n' >"$DIST/forcecraft-sbom.cdx.json"
 cp "$REPO_ROOT/scripts/install-gui-desktop-linux.sh" "$DIST/"
 cp "$REPO_ROOT/scripts/install-client-linux.sh" "$DIST/"
+cp "$REPO_ROOT/assets/logo/forcecraft-mark.svg" "$DIST/forcecraft.svg"
 cp "$REPO_ROOT/NOTICE" "$REPO_ROOT/LICENSE" "$REPO_ROOT/ASSETS.md" \
     "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$DIST/"
 cp "$REPO_ROOT/docs/third-party.md" "$DIST/THIRD-PARTY.md"
@@ -84,7 +85,7 @@ MEMBERS=(
     forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui
     install-server-linux.sh INSTALLATION_INSTRUCTIONS.md
     forcecraft-sbom.cdx.json install-gui-desktop-linux.sh
-    install-client-linux.sh
+    install-client-linux.sh forcecraft.svg
     NOTICE LICENSE ASSETS.md THIRD-PARTY.md THIRD-PARTY-NOTICES.md
     THIRD-PARTY-LICENSES.txt
 )
@@ -95,7 +96,7 @@ tar -czf "$TARBALL" -C "$DIST" "${MEMBERS[@]}"
 expect_contains "tarball gate passes with the script" "$SANDBOX/check.txt" \
     "check-release-tarball: ok"
 expect_contains "tarball gate counts the new entry" "$SANDBOX/check.txt" \
-    "16 entries"
+    "17 entries"
 
 tar -xOzf "$TARBALL" install-gui-desktop-linux.sh >"$SANDBOX/packaged-script.sh"
 for type in "${EXPECTED_TYPES[@]}"; do
@@ -122,8 +123,7 @@ fi
 expect_contains "checker names the missing script" "$SANDBOX/no-script.err" \
     "missing required entry: install-gui-desktop-linux.sh"
 
-# An image asset is not an icon theme entry; a packaged icon would need an
-# install path, so the release gate refuses association and icon files.
+# The original forcecraft.svg is required; other image/icon assets are refused.
 ICON_DIST=$SANDBOX/icon-dist
 mkdir -p "$ICON_DIST"
 cp -a "$DIST/." "$ICON_DIST/"
@@ -132,11 +132,11 @@ ICON_TARBALL=$SANDBOX/icon.tar.gz
 tar -czf "$ICON_TARBALL" -C "$ICON_DIST" \
     "${MEMBERS[@]}" forcecraft.png
 if "$CHECKER" "$ICON_TARBALL" >"$SANDBOX/icon.out" 2>"$SANDBOX/icon.err"; then
-    not_ok "a tarball with a packaged icon was accepted"
+    not_ok "a tarball with an extra icon was accepted"
 else
-    ok "a tarball with a packaged icon is refused"
+    ok "a tarball with an extra icon is refused"
 fi
-expect_contains "checker names the icon entry" "$SANDBOX/icon.err" \
+expect_contains "checker names the extra icon entry" "$SANDBOX/icon.err" \
     "association or icon entry must not ship: forcecraft.png"
 
 # Run the unpacked helper with no --bin: it must register the shipped binary
@@ -155,6 +155,18 @@ expect_contains "entry runs the shipped binary with one file" "$ENTRY" \
     "Exec=\"$UNPACK/forcecraft-gui\" %f"
 expect_contains "unpacked entry advertises the supported set" "$ENTRY" \
     "MimeType=$EXPECTED_MIME"
+expect_contains "unpacked entry names the installed icon" "$ENTRY" \
+    "Icon=forcecraft"
+ICON_DIR=$SANDBOX/unpacked-icons
+env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_CURRENT_DESKTOP \
+    "$UNPACK/install-gui-desktop-linux.sh" --desktop-dir "$DESKTOP_DIR" \
+    --icon-dir "$ICON_DIR" >/dev/null
+[[ -f $ICON_DIR/forcecraft.svg ]] \
+    && ok "unpacked helper installs the packaged icon" \
+    || not_ok "unpacked helper missed the icon"
+cmp -s "$UNPACK/forcecraft.svg" "$ICON_DIR/forcecraft.svg" \
+    && ok "installed icon matches the packaged original" \
+    || not_ok "installed icon differs from the packaged original"
 for type in "${EXPECTED_TYPES[@]}"; do
     expect_contains "unpacked entry advertises $type" "$ENTRY" "$type;"
 done
