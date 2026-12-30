@@ -1,0 +1,23 @@
+[package]
+name = "forcecraft-gpui"
+version = "0.2.0"
+edition = "2021"
+# GPUI 0.3.0 calls `str::trim_prefix`, stable since this release.
+# Opt in with cargo +1.100.0 run -p forcecraft-gpui --features desktop
+description = "ForceCraft desktop client feasibility slice (GPUI, read-only)"
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "forcecraft-gpui"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+desktop = ["dep:gpui", "dep:gpui_platform", "dep:forcecraft-client", "dep:serde_json"]
+ui-tests = ["desktop", "gpui/test-support"]
+
+[dependencies]
+forcecraft-client = { optional = true, path = "../Client" }
+gpui = { optional = true, version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
+gpui_platform = { optional = true, version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
+serde_json = { optional = true, version = "1" }
