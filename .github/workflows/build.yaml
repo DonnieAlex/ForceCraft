@@ -197,6 +197,7 @@ jobs:
         run: |
           cp scripts/install-server-linux.sh scripts/install-gui-desktop-linux.sh \
             scripts/install-client-linux.sh dist/
+          cp assets/logo/forcecraft-mark.svg dist/forcecraft.svg
           cp Server/INSTALLATION_INSTRUCTIONS.md dist/
           cp forcecraft-sbom.cdx.json dist/
           cp NOTICE LICENSE ASSETS.md THIRD-PARTY-NOTICES.md dist/
@@ -205,7 +206,7 @@ jobs:
           tar -czf forcecraft-linux-x86_64.tar.gz -C dist \
             forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui \
             install-server-linux.sh install-gui-desktop-linux.sh \
-            install-client-linux.sh \
+            install-client-linux.sh forcecraft.svg \
             INSTALLATION_INSTRUCTIONS.md \
             forcecraft-sbom.cdx.json \
             NOTICE LICENSE ASSETS.md THIRD-PARTY.md THIRD-PARTY-NOTICES.md \
@@ -277,7 +278,7 @@ jobs:
             x86_64 archive is built and live-smoke tested on windows-latest.
 
             Both archives are flat test builds with the same five executables,
-            SBOM and notice set (Linux 16 entries, Windows 17 entries with its
+            SBOM and notice set (Linux 17 entries, Windows 17 entries with its
             additional service checklist and Windows installer script) (`LICENSE`, `NOTICE`,
             `ASSETS.md`, `THIRD-PARTY.md`, `THIRD-PARTY-NOTICES.md` and
             `THIRD-PARTY-LICENSES.txt`). `THIRD-PARTY-LICENSES.txt` is also
@@ -285,10 +286,13 @@ jobs:
 
             The Linux tarball carries `forcecraft`, `forcecraft-proxy`,
             `forcecraft-broker`, `fcc`, `forcecraft-gui`,
-            `install-server-linux.sh`, `install-gui-desktop-linux.sh` and
-            `install-client-linux.sh`. `install-client-linux.sh` installs both
-            `fcc` and `forcecraft-gui` for a user (PATH block, XDG desktop entry
-            and original embedded icon), supports `--no-gui`, `--no-cli` and
+            `install-server-linux.sh`, `install-gui-desktop-linux.sh`,
+            `install-client-linux.sh` and the original `forcecraft.svg` icon
+            (release copy of `assets/logo/forcecraft-mark.svg`). Both desktop
+            installers write `Icon=forcecraft` and install the scalable icon.
+            `install-client-linux.sh` installs both `fcc` and `forcecraft-gui`
+            for a user (PATH block, XDG desktop entry and icon), supports
+            `--no-gui`, `--no-cli` and
             full `--uninstall`; `install-server-linux.sh --uninstall` now cleans
             everything by default with `--keep-state` as the opt-in retention
             path. `install-gui-desktop-linux.sh` remains the opt-in MIME

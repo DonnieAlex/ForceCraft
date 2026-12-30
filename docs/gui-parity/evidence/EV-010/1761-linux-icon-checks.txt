@@ -1,0 +1,7 @@
+EV-010 1761 — Linux icon fix document checks (2026-12-30)
+
+- `bash -n` on changed scripts and tests: ok.
+- `./scripts/check-original-prose.sh`: original-prose: ok.
+- `git diff --check`: clean.
+- Evidence index after adding 1759-1761 and this record: 1762 numbered files,
+  contiguous 1..1762, all indexed.

@@ -62,7 +62,9 @@ scripts/tests/test-install-gui-desktop.sh
 ```
 
 The Linux release tarball ships the script as an opt-in post-install step and
-does not run a package association hook; see
+does not run a package association hook. It writes `Icon=forcecraft` and
+installs the shipped original `forcecraft.svg` into the user icon directory;
+`--uninstall` removes the entry and the installed icon. See
 [`docs/os-integration.md`](../docs/os-integration.md).
 
 ## Linux end-user installer

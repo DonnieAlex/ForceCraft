@@ -60,6 +60,7 @@ EXPECTED_MIME=$(IFS=';'; printf '%s;' "${EXPECTED_TYPES[*]}")
 
 BIN=$SANDBOX/bin/forcecraft-gui
 DESKTOP_DIR=$SANDBOX/applications
+ICON_DIR=$SANDBOX/icons
 mkdir -p "$SANDBOX/bin"
 cat >"$BIN" <<'EOF'
 #!/usr/bin/env bash
@@ -77,6 +78,8 @@ chmod +x "$BIN"
 expect_contains "dry run quotes the binary" "$SANDBOX/dry.txt" "Exec=\"$BIN\" %f"
 expect_contains "dry run lists the supported set" "$SANDBOX/dry.txt" \
     "MimeType=$EXPECTED_MIME"
+expect_contains "dry run names the icon" "$SANDBOX/dry.txt" "Icon=forcecraft"
+expect_contains "dry run plans the icon install" "$SANDBOX/dry.txt" "forcecraft.svg"
 for type in "${EXPECTED_TYPES[@]}"; do
     expect_contains "dry run plans the default for $type" "$SANDBOX/dry.txt" \
         "xdg-mime default forcecraft-gui.desktop $type"
@@ -240,3 +243,22 @@ expect_contains "uninstall after --default leaves defaults alone" \
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))
+
+# The helper installs the original ForceCraft icon and removes it on uninstall.
+ICON_CHECK_DIR=$SANDBOX/icon-applications
+ICON_CHECK_ICONS=$SANDBOX/icon-store
+"$HELPER" --bin "$BIN" --desktop-dir "$ICON_CHECK_DIR" \
+    --icon-dir "$ICON_CHECK_ICONS" >"$SANDBOX/icon-install.txt"
+expect_contains "installed desktop entry names the icon" \
+    "$ICON_CHECK_DIR/forcecraft-gui.desktop" "Icon=forcecraft"
+[[ -f $ICON_CHECK_ICONS/forcecraft.svg ]] \
+    && ok "helper installed forcecraft.svg" \
+    || not_ok "helper missed forcecraft.svg"
+cmp -s "$REPO_ROOT/assets/logo/forcecraft-mark.svg" "$ICON_CHECK_ICONS/forcecraft.svg" \
+    && ok "installed icon matches the original mark" \
+    || not_ok "installed icon differs from the original mark"
+"$HELPER" --uninstall --desktop-dir "$ICON_CHECK_DIR" \
+    --icon-dir "$ICON_CHECK_ICONS" >"$SANDBOX/icon-uninstall.txt"
+[[ ! -e $ICON_CHECK_ICONS/forcecraft.svg ]] \
+    && ok "uninstall removed forcecraft.svg" \
+    || not_ok "uninstall left forcecraft.svg"

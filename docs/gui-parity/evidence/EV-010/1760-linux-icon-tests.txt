@@ -1,0 +1,12 @@
+EV-010 1760 — Linux icon installer and archive tests (2026-12-30)
+
+Commands and results (taskset -c 10,18,22):
+- `scripts/tests/test-install-gui-desktop.sh`: 80 passed, 0 failed. Dry run
+  plans `Icon=forcecraft` and `forcecraft.svg`; install writes the icon and
+  matches assets/logo/forcecraft-mark.svg; uninstall removes it.
+- `scripts/tests/test-release-tarball-desktop.sh`: 42 passed, 0 failed.
+  Packaged 17-entry tarball includes forcecraft.svg; arbitrary extra images
+  such as forcecraft.png are still refused; unpacked helper writes
+  `Icon=forcecraft` and installs the packaged icon; uninstall removes it.
+- `scripts/tests/test-install-client-linux.sh`: 121 passed, 0 failed.
+- `scripts/tests/test-install-server-linux.sh`: 44 passed, 0 failed.

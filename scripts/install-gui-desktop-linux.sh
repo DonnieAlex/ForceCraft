@@ -4,8 +4,9 @@
 #
 # The server installer is deliberately server-only: it writes a systemd unit
 # and never touches a user's application menu. This script is the separate,
-# per-user desktop path. It writes one .desktop entry with a `MimeType` line and
-# a `%f` field code so a desktop launcher passes the chosen file to the client.
+# per-user desktop path. It writes one .desktop entry with a `MimeType` line,
+# an `Icon=forcecraft` line and a `%f` field code, and installs the original
+# ForceCraft scalable SVG icon beside the user's application data.
 #
 # It does not copy the binary, never runs as root, and changes no default
 # handler unless --default is given and no other handler owns the type. When the
@@ -30,8 +31,11 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)
 
 APP_NAME=forcecraft-gui
 DISPLAY_NAME=ForceCraft
+ICON_NAME=forcecraft
+ICON_FILE=forcecraft.svg
 BIN=
 DESKTOP_DIR=
+ICON_DIR=
 
 # Text files are previewed and diffed line by line; the installed image loader
 # decodes PNG only. Every type here is one the GUI can open by local path.
@@ -69,6 +73,9 @@ Options:
   --desktop-dir DIR  application directory
                      (default: $XDG_DATA_HOME/applications or
                       $HOME/.local/share/applications)
+  --icon-dir DIR     scalable icon directory
+                     (default: $XDG_DATA_HOME/icons/hicolor/scalable/apps or
+                      $HOME/.local/share/icons/hicolor/scalable/apps)
   --mime LIST        semicolon-separated supported MIME types (default: the
                      full supported set: plain text, Markdown, Rust, Python,
                      shell, C source/header, JSON, YAML and PNG)
@@ -168,6 +175,7 @@ while (($#)); do
     case $1 in
         --bin) [[ $# -ge 2 && -n $2 ]] || die "--bin needs a value"; BIN=$2; shift 2 ;;
         --desktop-dir) [[ $# -ge 2 && -n $2 ]] || die "--desktop-dir needs a value"; DESKTOP_DIR=$2; shift 2 ;;
+        --icon-dir) [[ $# -ge 2 && -n $2 ]] || die "--icon-dir needs a value"; ICON_DIR=$2; shift 2 ;;
         --mime) [[ $# -ge 2 && -n $2 ]] || die "--mime needs a value"; MIME_LIST=$2; shift 2 ;;
         --default) MAKE_DEFAULT=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
@@ -181,6 +189,17 @@ if [[ -z $DESKTOP_DIR ]]; then
     DESKTOP_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/applications
 fi
 DESKTOP_FILE=$DESKTOP_DIR/$APP_NAME.desktop
+if [[ -z $ICON_DIR ]]; then
+    ICON_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps
+fi
+ICON_TARGET=$ICON_DIR/$ICON_FILE
+if [[ -f $SCRIPT_DIR/$ICON_FILE ]]; then
+    ICON_SOURCE=$SCRIPT_DIR/$ICON_FILE
+elif [[ -f $REPO_ROOT/assets/logo/forcecraft-mark.svg ]]; then
+    ICON_SOURCE=$REPO_ROOT/assets/logo/forcecraft-mark.svg
+else
+    die "icon source $ICON_FILE not found beside this script or in assets/logo/forcecraft-mark.svg"
+fi
 MIME_LIST=$(normalize_mime "$MIME_LIST")
 
 if ((UNINSTALL)); then
@@ -189,6 +208,12 @@ if ((UNINSTALL)); then
         echo "install-gui-desktop-linux: removed $DESKTOP_FILE"
     else
         echo "install-gui-desktop-linux: no entry at $DESKTOP_FILE"
+    fi
+    if [[ -f $ICON_TARGET ]] && cmp -s -- "$ICON_SOURCE" "$ICON_TARGET"; then
+        run rm -f -- "$ICON_TARGET"
+        echo "install-gui-desktop-linux: removed $ICON_TARGET"
+    elif [[ -f $ICON_TARGET ]]; then
+        echo "install-gui-desktop-linux: kept modified icon $ICON_TARGET" >&2
     fi
     if ((!DRY_RUN)) && command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
@@ -230,15 +255,18 @@ Comment=Open a local file in the ForceCraft desktop client
 Exec=$EXEC_QUOTED %f
 Terminal=false
 Categories=Development;
+Icon=$ICON_NAME
 MimeType=$MIME_LIST
 StartupNotify=true"
 
 echo "install-gui-desktop-linux: binary=$BIN"
+echo "install-gui-desktop-linux: icon=$ICON_TARGET"
 echo "install-gui-desktop-linux: desktop=$DESKTOP_FILE"
 echo "install-gui-desktop-linux: mime=$MIME_LIST default=$MAKE_DEFAULT"
 
 if ((DRY_RUN)); then
-    echo "+ mkdir -p $(printf '%q' "$DESKTOP_DIR")"
+    echo "+ mkdir -p $(printf '%q' "$DESKTOP_DIR") $(printf '%q' "$ICON_DIR")"
+    echo "+ copy $(printf '%q' "$ICON_SOURCE") $(printf '%q' "$ICON_TARGET")"
     echo "+ write $(printf '%q' "$DESKTOP_FILE") <<EOF"
     printf '%s\n' "$DESKTOP_CONTENT" | sed 's/^/    /'
     echo "EOF"
@@ -255,7 +283,9 @@ if ((DRY_RUN)); then
     exit 0
 fi
 
-mkdir -p -- "$DESKTOP_DIR"
+mkdir -p -- "$DESKTOP_DIR" "$ICON_DIR"
+cp -- "$ICON_SOURCE" "$ICON_TARGET"
+chmod 0644 "$ICON_TARGET"
 printf '%s\n' "$DESKTOP_CONTENT" >"$DESKTOP_FILE"
 chmod 0644 "$DESKTOP_FILE"
 

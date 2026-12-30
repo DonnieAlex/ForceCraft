@@ -85,9 +85,9 @@ PNG. It does not change any default file handler. When
 `update-desktop-database` is available, the script refreshes the local desktop
 cache and removes an empty generated cache on uninstall.
 
-The original ForceCraft SVG mark is embedded as a heredoc in the installer so
-the release tarball keeps its no-icon and no-desktop-file policy described in
-[`ASSETS.md`](../ASSETS.md) while installed sessions still show an icon. The
+The original ForceCraft SVG mark is embedded as a heredoc for source checkouts
+and also ships as `forcecraft.svg` in the release tarball (provenance in
+[`ASSETS.md`](../ASSETS.md)); installed sessions get `Icon=forcecraft`. The
 desktop entry carries an installer comment and the icon is compared byte for
 byte before deletion, so uninstall refuses to remove a user-edited icon or an
 unmarked desktop entry of the same name.

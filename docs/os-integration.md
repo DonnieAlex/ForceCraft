@@ -252,26 +252,28 @@ session sets it.
 
 ## 4. Packaging contents
 
-The Linux tarball carries the binaries, the server installer, the notice set,
-the SBOM and `install-gui-desktop-linux.sh`. It carries no prebuilt `.desktop`
-file, icon theme entry or MIME XML, and no package hook runs on unpack. The
-shipped script is the documented, opt-in post-install step for the per-user
-entry; the server installer stays server-only and creates no association.
+The Linux tarball carries the binaries, the server installer, the end-user
+installer, the desktop registration helper, the original `forcecraft.svg`
+icon, the notice set and the SBOM. It carries no prebuilt `.desktop` file,
+icon theme entry or MIME XML, and no package hook runs on unpack. The shipped
+helpers are the documented, opt-in per-user steps; the server installer stays
+server-only and creates no association.
 
-No icon ships. The project mark is original and has provenance in
-[`ASSETS.md`](../ASSETS.md), so the clean-room policy does allow it; the reason
-is packaging honesty instead. The archive is flat and can be unpacked anywhere,
-so an `Icon=` line could only point at a temporary unpack path, and an icon
-theme file would need an install location and a theme-name convention the helper
-does not own. The generated entry therefore has no `Icon=` key and the tarball
-gate refuses icon and `.desktop` entries. A user who installs a mark into an
-icon theme can add `Icon=` to the entry by hand, as described above.
+The single allowed icon in the archive is `forcecraft.svg`, a release copy of
+the original ForceCraft mark (`assets/logo/forcecraft-mark.svg`, provenance in
+[`ASSETS.md`](../ASSETS.md)). `install-gui-desktop-linux.sh` and
+`install-client-linux.sh` install it into
+`$HOME/.local/share/icons/hicolor/scalable/apps/forcecraft.svg` and write
+`Icon=forcecraft` in the generated `.desktop` entry; `--uninstall` removes
+the icon when it matches the shipped original. Other image/icon files remain
+refused by the release gate.
 
 The packaging check
 [`scripts/check-release-tarball.sh`](../scripts/check-release-tarball.sh)
-verifies the archive layout, the notice set, the presence of the desktop
-registration script, every type it advertises, its refusal path and its
-uninstall option, and the absence of icon or association files. It does not
+verifies the archive layout, the notice set, the presence of both desktop and
+client installer scripts, the original `forcecraft.svg`, every type the
+registration helper advertises, its refusal path and its uninstall option, and
+the absence of extra icon or association files. It does not
 claim that anyone ran the script. The behaviour checks are
 [`scripts/tests/test-install-gui-desktop.sh`](../scripts/tests/test-install-gui-desktop.sh)
 and

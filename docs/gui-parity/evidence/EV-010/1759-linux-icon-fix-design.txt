@@ -1,0 +1,29 @@
+EV-010 1759 — Linux release icon and .desktop Icon fix (#730 follow-up, 2026-12-30)
+
+Problem
+-------
+The Linux release tarball shipped no icon file and the per-user desktop
+registration helper wrote a .desktop entry without an `Icon=` key. The
+end-user installer embedded an SVG and wrote `Icon=forcecraft`, but a user
+running only `install-gui-desktop-linux.sh` got no visible menu icon.
+
+Fix
+---
+- The Linux package now ships `forcecraft.svg` at its root, copied from the
+  original `assets/logo/forcecraft-mark.svg` (provenance in ASSETS.md). Only
+  that one original icon is allowed by `scripts/check-release-tarball.sh`;
+  other image/icon and association entries remain refused.
+- `scripts/install-gui-desktop-linux.sh` accepts `--icon-dir`, resolves the
+  icon beside the script in an unpacked release or from
+  `assets/logo/forcecraft-mark.svg` in a source checkout, writes
+  `Icon=forcecraft` in the .desktop entry, installs
+  `$ICON_DIR/forcecraft.svg` with mode 0644, and removes it on `--uninstall`
+  only if it still matches the shipped original.
+- `scripts/install-client-linux.sh` keeps its embedded SVG fallback for source
+  checkouts and continues to write `Icon=forcecraft`.
+- Release packaging, release notes, clean-room checklist, OS integration,
+  scripts README, Linux user-installer doc and the conservative README now
+  state the 17-entry Linux archive and the installed icon.
+
+No new GitHub issue was opened; this is a direct follow-up to the final
+private-repository epic close-out.
