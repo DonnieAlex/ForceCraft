@@ -710,6 +710,9 @@ make_depot_file no-open no-open-item.txt "no-open content"
 make_depot_file no-write no-write-item.txt "no-write content"
 make_depot_file openonly open-only.txt "openonly content"
 make_depot_file writable writable-item.txt "writable content"
+# Each client must acquire its own exclusive lock under the same protections.
+make_depot_file writable lock-p4.txt "lock content"
+make_depot_file writable lock-fcc.txt "lock content"
 
 require_ok_as "$SUPER" "$CLIENT_SUPER" "$WS_SUPER" "add depot files" add $add_files
 require_ok_as "$SUPER" "$CLIENT_SUPER" "$WS_SUPER" "submit depot files" submit -d "authz base"
@@ -853,8 +856,8 @@ run_action "edit read-only file denied" denied plain edit //depot/no-open/no-ope
 run_action "edit write-right-denied file allowed" allowed plain edit //depot/no-write/no-write-item.txt
 run_action "lock write-right-denied file denied" denied plain lock //depot/no-write/no-write-item.txt
 run_action "revert after write-right edit" allowed plain revert //...
-run_action "edit writable file" allowed plain edit //depot/writable/writable-item.txt
-run_action "lock writable file" allowed plain lock //depot/writable/writable-item.txt
+run_action "edit writable file" allowed plain edit //depot/writable/lock-@SIDE@.txt
+run_action "lock writable file" allowed plain lock //depot/writable/lock-@SIDE@.txt
 run_action "revert after writable edit" allowed plain revert //...
 
 # Submit checks need a modified open file. The deny case leaves only an open
