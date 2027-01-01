@@ -620,8 +620,7 @@ impl Opening {
         for (open, have) in self.opens {
             if let Some(rev) = have {
                 let key = have_key(&open.client, &open.depot_file);
-                st.have.insert(key.clone(), open.local_file.clone());
-                st.have_rev.insert(key, rev);
+                remember_have(st, key, open.local_file.clone(), rev);
             }
             if !st.opened.contains_key(&open.key()) {
                 st.opened.insert(open.key(), open);

@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1843 numbered records, contiguous 1-1843, and every
+Index status (2027-01-01): 1846 numbered records, contiguous 1-1846, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -30,8 +30,9 @@ icon and `.desktop` Icon fix (#730 follow-up), 1763-1767 installer
 consolidation (PR #735), 1768-1770 the end-user guide and state audit
 (PR #734), 1771-1773 shipping the guide in both 17-entry archives,
 1774-1837 the fork rounds and fixes through fork #175, 1838-1840 the
-2027-01-01 server parity refresh (#739), and 1841-1843 the 2026.2 server
-surface fields (#740).
+2027-01-01 server parity refresh (#739), 1841-1843 the 2026.2 server
+surface fields (#740), and 1844-1846 the server structured-answer field
+completion (#741).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5089,3 +5090,6 @@ records; `configure show` adds `security`, `dataset.id` and
 | [`1841-server-2026-fields-design.txt`](1841-server-2026-fields-design.txt) | #740 | Design and emitted fields for counters, configure and group spec. |
 | [`1842-server-2026-fields-tests.txt`](1842-server-2026-fields-tests.txt) | #740 | Nine focused tests pass; full server suite 937 passed, 1 ignored; checks recorded. |
 | [`1843-server-2026-fields-parity.txt`](1843-server-2026-fields-parity.txt) | #740 | Final parity run 328 passed, 0 failed, 27 known; counters/configure/group cases now match; normalization notes. |
+| [`1844-server-ztag-fields-design.txt`](1844-server-ztag-fields-design.txt) | #741 | Structured server fields fixed: have syncTime, info capabilities, form defaults, typemap/reconcile types, opened -s/status, review/verify/resolve/protects and boundaries. |
+| [`1845-server-ztag-fields-tests.txt`](1845-server-ztag-fields-tests.txt) | #741 | Ten focused structured tests plus typemap and metadata tests pass; full server suite 949 passed, 1 ignored; checks recorded. |
+| [`1846-server-ztag-fields-parity.txt`](1846-server-ztag-fields-parity.txt) | #741 | Reference/ForceCraft structured probes and form round-trips match; parity harness 328 passed, 0 failed, 27 known; known list unchanged. |

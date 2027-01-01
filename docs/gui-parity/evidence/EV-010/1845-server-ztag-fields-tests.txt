@@ -1,0 +1,57 @@
+Server structured-answer field tests (issue #741)
+Date: 2027-01-01
+Linux x86_64.
+
+Focused tests added for each corrected structured-output case:
+
+  structured_have_carries_the_sync_time
+  structured_info_reports_capabilities_and_short_form
+  structured_forms_add_workspace_and_user_defaults
+  structured_client_form_roundtrip_keeps_scripted_fields
+  structured_opened_short_uses_only_the_short_fields
+  structured_status_lists_opened_and_typed_reconcile_records
+  structured_review_and_verify_fields
+  structured_resolve_and_resolved_fields
+  structured_describe_answers_for_several_numbers
+  structured_protects_orders_flags_and_honors_filters
+  reconcile_types_drop_client_storage_markers
+  metadata::tests::have_sync_time_roundtrips_and_old_schema_adds_the_column
+
+Updated existing typemap tests to the observed 2026.2 applied-type rules:
+  typemap_tests::typemap_types_keep_requested_storage_modifiers
+  stream_creation_tests::add_applies_typemap_storage_and_keeps_matching_case_sensitive
+  stream_creation_tests::case_insensitive_mode_matches_files_fstat_add_sync_and_typemap
+  stream_creation_tests::scoped_typemap_row_applies_an_exclusive_type_on_add
+
+Targeted runs:
+
+  cargo test --locked -p forcecraft structured_
+  10 passed, 0 failed
+
+  cargo test --locked -p forcecraft -- have_sync_time_roundtrips reconcile_types_drop typemap
+  20 passed, 0 failed
+
+Full server suite:
+
+  cargo test --locked -p forcecraft
+  lib:                 260 passed, 0 failed, 0 ignored
+  bin forcecraft:      661 passed, 0 failed, 1 ignored
+  replication_forward:  23 passed, 0 failed, 0 ignored
+  server_cli:            5 passed, 0 failed, 0 ignored
+  total:               949 passed, 0 failed, 1 ignored
+
+Release build:
+
+  cargo build --locked --release -p forcecraft
+  finished cleanly; only the two pre-existing warnings were reported
+
+Repository checks:
+
+  ./scripts/check-original-prose.sh
+  original-prose: ok
+
+  git diff --check
+  clean
+
+  ./scripts/check-evidence-index.sh
+  ok: 1846 numbered records, contiguous 1..1846, all indexed

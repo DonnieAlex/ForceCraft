@@ -335,12 +335,10 @@ pub(super) fn sync(
                 }
                 match step.want.filter(|_| !step.gone) {
                     Some(rev) => {
-                        st.have.insert(have.clone(), step.local);
-                        st.have_rev.insert(have, rev);
+                        remember_have(&mut st, have, step.local, rev);
                     }
                     None => {
-                        st.have.remove(&have);
-                        st.have_rev.remove(&have);
+                        forget_have(&mut st, &have);
                     }
                 }
                 continue;
@@ -372,8 +370,7 @@ pub(super) fn sync(
 pub(super) fn forget_at(st: &mut State, client: &str, depot: &str, local: &str) {
     let have = have_key(client, depot);
     if st.have.get(&have).is_some_and(|held| place(held) == place(local)) {
-        st.have.remove(&have);
-        st.have_rev.remove(&have);
+        forget_have(st, &have);
     }
 }
 
@@ -412,8 +409,7 @@ fn sync_open_file(
         let mut st = state.write_ok();
         sync_keeps_opened_file(&mut st, asker.client, &step.local, depot, want, had);
         let have = have_key(asker.client, depot);
-        st.have.insert(have.clone(), step.local.clone());
-        st.have_rev.insert(have, want);
+        remember_have(&mut st, have, step.local.clone(), want);
         if let Some(waiting) = st.resolves.get(&resolve_key(asker.client, depot)) {
             range = resolve_range(&st, waiting);
         }

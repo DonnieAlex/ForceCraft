@@ -1,0 +1,89 @@
+Structured-answer comparison and parity run for issue #741
+Date: 2027-01-01
+Linux x86_64. Reference server 2026.2, build 3151160, with its matching client.
+
+## Structured probes (reference vs ForceCraft)
+
+Fresh matching roots and workspaces were driven side by side with the reference
+client. After normalising paths, addresses, dates/times and server version,
+the following `-ztag` commands matched field names, values and order:
+
+  info (apart from the boundaries below), info -s
+  have
+  opened, opened -s
+  status, status -s
+  client -o, workspace form, clients
+  user -o
+  describe -s 1, describe -s 1 2
+  review
+  verify //depot/file.txt
+  resolve -n, resolve, resolved
+  protects (with -a, -u, -m and file operands)
+  fstat, files, filelog, print -q, annotate, sizes
+  counters, keys, key, depots, labels, branches, users, groups, jobs, streams
+
+`opened -s` now answers with only:
+
+  depotFile, action, change, user, client
+
+`status` now lists opened files with the reference seven fields:
+
+  depotFile, clientFile, localFile, workRev, action, change, type
+
+and reconcile adds carry the normalised type (`text` for a plain new file,
+`text+x` for an executable new file); `status -s` emits one
+`//depot/newdir/...` summary record per subdirectory with `workRev none` and
+`type unset`.
+
+`review` records are `change user email name`; `verify` records are
+`depotFile rev action change type digest fileSize expectedDigest expectedFileSize`;
+`resolve -n` and interactive previews carry
+`clientFile fromFile startFromRev endFromRev resolveType resolveFlag contentResolveType`
+(`3waytext` for text, `2wayraw` for binary); `resolved` carries
+`path toFile fromFile startToRev endToRev startFromRev endFromRev how resolveType`.
+
+`-Mj -ztag` was checked for have, opened -s, status, review, verify and
+client -o; all matched after the same normalisation.
+
+`info` differs only in environment/boundary fields: server address spelling
+(`localhost` vs loopback address), random dataset ID, and the deliberately
+omitted `memoryManager` and `transportInfo` fields.
+
+## Typemap application
+
+Both servers applied the same typemap rows to new files. Reference and
+ForceCraft agreed on all 18 supported rows (including `text`, `text+x`,
+`text+C`, `text+F`, `text+l`, `text+Sw`, `text+ko`, `binary`, `binary+C`,
+`binary+Cl`, `apple+Cw`, `resource+Ck`, `unicode`, `ctext`, `cxtext`, `xtext`,
+`ubinary`, `tempobj`). ForceCraft's existing refusal of `+D`/`+X` typemap rows
+is unchanged.
+
+## Form round-trips
+
+`-G form -o` output was modified by a script and fed back with `-G form -i`.
+The changed value was read back identically on reference and ForceCraft for
+client, label, branch, job, group, depot, stream, user, typemap and protect
+forms; the change form key layout also matched. Plain form output was left
+unchanged.
+
+## Parity harness
+
+Command shape:
+
+  P4D_BIN=... P4BIN=... SERVER_BIN=target/release/forcecraft \
+    scripts/parity-server.sh --timeout 20
+
+Result:
+
+  parity-server: 328 passed, 0 failed, 27 known differences, 355 total
+  exit status 0
+
+`scripts/parity-server.known` was not edited (branch constraint); the known
+list remains the same 27 entries, and no previously passing case regressed.
+
+## Boundaries
+
+- `info` omits `memoryManager` and `transportInfo` as documented in 1844.
+- `protects -g NAME` for a nonexistent group remains governed by the existing
+  protection filter in `Server/src/protects.rs`; options/files and structured
+  field order match for existing rules.
