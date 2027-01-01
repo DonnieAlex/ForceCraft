@@ -5093,15 +5093,18 @@ records; `configure show` adds `security`, `dataset.id` and
 ## Shelf semantics, @=N and refusal contracts (issue #744, 2027-01-01)
 
 The server now refuses a second `shelve -c N` without `-f`, resolves shelved
-revisions in `files @=N` and `print @=N` for text and binary content, shows the
-pending/shelved header and shelved rows in `describe -S`, orders and reports
-unshelve clobbers as the reference does, and matches the reference text and
-exit codes for submit, change delete and shelf delete refusals. The stored
-shelf format is unchanged. Every release tag remains a testing-only build not
-for production or important data.
+revisions in `files @=N` and `print @=N` for text and binary content with
+client-view path mapping, view and per-file permission filtering, mixed
+operand ordering, limits and output targets, shows the pending/shelved header
+and shelved rows plus classic/unified/summary differences in `describe -S`,
+orders and reports unshelve clobbers as the reference does, and matches the
+reference text and exit codes for submit, change delete, mixed shelf delete
+and subset shelve refusals/warnings. The stored shelf format is unchanged.
+Every release tag remains a testing-only build not for production or important
+data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1844-shelf-parity-behaviour.txt`](1844-shelf-parity-behaviour.txt) | #744 | Before/after behaviour for the nine shelf gaps, refusal wording and exit codes, binary round-trip probe and residual boundary. |
-| [`1845-shelf-parity-tests.txt`](1845-shelf-parity-tests.txt) | #744 | Focused shelf tests 16 passed, unshelve 6 passed, full server suite 943 passed, 1 ignored; prose, diff and evidence checks. |
-| [`1846-shelf-parity-parity.txt`](1846-shelf-parity-parity.txt) | #744 | Final parity run 337 passed, 0 failed, 18 known; nine shelf labels removed and all 22 shelf cases pass; depotStats epoch normalization note. |
+| [`1844-shelf-parity-behaviour.txt`](1844-shelf-parity-behaviour.txt) | #744 | Before/after behaviour for the shelf gaps and review follow-up: path/view/wildcard/mixed resolution, per-file permissions, `-m`/`-o`/`-T`, submitted and non-short `describe -S`, mixed delete and subset warnings, live probes and boundaries. |
+| [`1845-shelf-parity-tests.txt`](1845-shelf-parity-tests.txt) | #744 | Focused shelf tests 20 passed, unshelve 6 passed, full server suite 947 passed, 1 ignored; live probes and checks. |
+| [`1846-shelf-parity-parity.txt`](1846-shelf-parity-parity.txt) | #744 | Final and review-rerun parity 337 passed, 0 failed, 18 known; nine shelf labels removed and all 22 shelf cases pass; depotStats epoch normalization note. |

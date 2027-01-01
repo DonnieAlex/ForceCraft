@@ -4,15 +4,27 @@ Linux x86_64.
 
 Focused shelf tests:
   cargo test --locked -p forcecraft shelf
-  16 passed, 0 failed
+  20 passed, 0 failed
 
 The focused shelf run covers the existing shelf, subset, store and global
-shelf tests plus five new cases:
+shelf tests plus nine issue tests:
   shelve_refuses_second_shelf_without_force_and_preserves_it
   files_and_print_resolve_shelf_text_binary_add_and_delete
   describe_shelf_shows_pending_header_and_shelved_actions
   shelve_delete_reports_reference_text_and_keeps_shelf_on_refusal
   submit_and_delete_refusals_keep_the_shelf
+  shelf_files_and_print_resolve_paths_wildcards_view_mixed_and_limits
+  shelf_files_and_print_apply_per_file_permissions
+  describe_shelf_handles_submitted_change_and_diff_modes
+  shelf_subset_shelve_warns_unmatched_and_shelves_matched
+
+The review follow-up tests cover relative and subdirectory paths, `...` and
+`*` wildcards, view exclusion and view messages, mixed shelf/normal operands
+in order, `-m`, `-o`, `-T`, per-file list/read permissions, submitted change
+`describe -s -S`, classic/unified/summary shelf differences, binary and delete
+difference omission, mixed `shelve -d` operands, pending/global reset after
+deleting the last shelf file, and subset shelve warnings with successful
+matched shelving.
 
 Focused unshelve tests:
   cargo test --locked -p forcecraft unshelve
@@ -23,17 +35,25 @@ unshelve_reports_failed_add_with_none_revision_and_sorted_entries checks sorted
 depot order, the `#none` add line and the failed-add message while leaving the
 shelf and unopened file unchanged.
 
-Full server suite:
+Full server suite after review fixes:
   cargo test --locked -p forcecraft
   260 library tests passed
-  655 binary tests passed, 1 ignored (656 run)
+  659 binary tests passed, 1 ignored (660 run)
   23 replication_forward integration tests passed
   5 server_cli integration tests passed
-  total: 943 passed, 0 failed, 1 ignored
+  total: 947 passed, 0 failed, 1 ignored
 
 Release build:
   cargo build --locked --release -p forcecraft --bin forcecraft
   finished cleanly with only the pre-existing `moves` unused-assignment warning
+
+Live probes:
+  Dual-server reference comparison: 30 shelf comparisons matched for paths,
+  wildcards, view, mixed operands, -m, -o, -T, describe modes and shelve
+  delete/subset warnings. One unrelated setup `add` of a view-excluded path
+  reported the pre-existing add wording difference, not a shelf case.
+  Permission probe with the reference protect table matched the reference for
+  files listing and explicit print refusal.
 
 Checks:
   ./scripts/check-original-prose.sh
@@ -41,7 +61,7 @@ Checks:
   git diff --check
   clean
   scripts/check-evidence-index.sh
-  ok after adding records 1844-1846 (contiguous 1..1846, all indexed)
+  ok, contiguous numbered records and all indexed
 
 Existing shelf/spec suites pass; the subset shelve test now uses `-f` because
 replacing an already shelved file without force is the reference refusal fixed
