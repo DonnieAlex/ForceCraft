@@ -460,14 +460,17 @@ capture_stdin() {
 #   HH:MM:SS(.fraction), including uptime         -> <TIME>
 #   fstat headTime/headModTime epoch seconds       -> <TIME>
 #   depotStats lastCalculated(epoch);#digest        -> <TIME>; <DIGEST>
+#   depotStats changes(...) epoch values           -> <TIME>
 #   configure show dataset.id=UUID                 -> <DATASETID>
 #   trailing +HHMM and zone                        -> <TZ>
 #
 # Deliberately NOT normalized: spec help/comment text (`reference software` vs
 # `ForceCraft` headers), default protection tables, internal counter names/counts,
 # other configure keys/values, error wording, counts, and exit status. Only the
-# per-database `dataset.id` random UUID and the volatile depotStats timestamp and
-# opaque digest suffix are normalized as environment-dependent values.
+# per-database `dataset.id` random UUID, the volatile depotStats lastCalculated
+# timestamp and opaque digest suffix, and depotStats change epoch values (which
+# can cross a one-second boundary between the two server setups) are normalized
+# as environment-dependent values.
 
 # Escape a literal string for use in a sed ERE with '|' as the delimiter.
 sed_regex() {
