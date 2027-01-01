@@ -15903,7 +15903,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut revert_restored = 0usize;
     // Set while `revert -a` asks for the unchanged files; true for a preview.
     let mut revert_unchanged: Option<bool> = None;
-    let mut revert_targets: HashMap<String, (String, String)> = HashMap::new(); // local -> (depot, action)
+    let mut revert_targets: HashMap<String, (String, String, bool)> = HashMap::new(); // local -> (depot, action, already reported)
     // Workspace paths belong to the client. The server may touch them only for
     // a local (loopback) client; a remote client must not turn the server into
     // a file oracle or an arbitrary-path writer. The env override exists for
@@ -19855,9 +19855,37 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                 };
                 let operands = file_operands(&args, &["-c"]);
-                let (mut targets, missed) =
-                    opened_by_operands(&state.read_ok(), &client, &cwd, &operands, change);
-                add_move_halves(&state.read_ok(), &mut targets);
+                let (targets, specials, missed) = {
+                    let st = state.read_ok();
+                    revert_operand_targets(&st, &client, &cwd, &operands, change, is_foreign(&prog))
+                };
+                for source in &specials {
+                    let rev = {
+                        let st = state.read_ok();
+                        let key = have_key(&client, &source.depot_file);
+                        let head = stored_get(&st.files, &source.depot_file)
+                            .map(|record| record.head_rev);
+                        let held = match head {
+                            Some(head_rev) => fstat_have_rev(
+                                &st.have,
+                                &st.have_rev,
+                                &client,
+                                &source.depot_file,
+                                head_rev,
+                            )
+                            .or(Some(head_rev)),
+                            None => st.have_rev.get(&key).copied(),
+                        };
+                        held.map(|rev| format!("#{rev}"))
+                            .unwrap_or_else(|| "#none".to_string())
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile%%haveRev% - has been moved, not reverted",
+                        &[("depotFile", &source.depot_file), ("haveRev", &rev)],
+                    )?;
+                }
                 for path in &missed {
                     send_message_line(
                         &mut stream,
@@ -19891,7 +19919,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if let Some(rec) = rec.filter(|_| action == "edit" && same_type && !merged) {
                             let digest = stored_size_digest(&rec.content, rec.content_size, &rec.content_digest).1;
                             send_copy_check(&mut stream, "revert", &local, &rec.head_type, &digest)?;
-                            revert_targets.insert(local, (depot, action));
+                            revert_targets.insert(local, (depot, action, false));
                             touched = true;
                         }
                         continue;
@@ -19954,6 +19982,18 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
                         )?;
                     } else if rec.is_some() {
+                        // For the source half of a move the line comes before
+                        // the target half is reported; the release exchange
+                        // still restores the file in the workspace.
+                        let source_move = action == "move/delete";
+                        if source_move {
+                            send_message_line(
+                                &mut stream,
+                                "318773565",
+                                "%depotFile%%haveRev% - was %action%, reverted",
+                                &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
+                            )?;
+                        }
                         // Preflight: ask the client to release the file to us.
                         if let Some(rec) = &rec {
                             let token = new_token();
@@ -19972,7 +20012,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 .put("confirm", "server-ReleaseFile")
                                 .put("func", "client-CheckFile");
                             send(&mut stream, &ck)?;
-                            revert_targets.insert(local.clone(), (depot.clone(), action.clone()));
+                            revert_targets.insert(
+                                local.clone(),
+                                (depot.clone(), action.clone(), source_move),
+                            );
                         }
                     } else {
                         send_message_line(
@@ -20073,7 +20116,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .cloned();
                     key.and_then(|k| revert_targets.remove(&k))
                 };
-                if let (Some(preview), Some((depot, _))) = (revert_unchanged, &target) {
+                if let (Some(preview), Some((depot, _, _))) = (revert_unchanged, &target) {
                     let gone = matches!(msg.get_str("status"), Some("same" | "missing"));
                     if gone && !preview {
                         let mut st = state.write_ok();
@@ -20096,7 +20139,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     }
                 }
-                if let Some((depot, action)) = target {
+                if let Some((depot, action, reported)) = target {
                     let rec = held_record(&mut state.write_ok(), root, &client, &depot);
                     if let Some(rec) = rec {
                         if !has_read_access(&state.read_ok(), &user, &depot) {
@@ -20106,12 +20149,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                         let status = msg.get_str("status").unwrap_or_default().to_string();
                         let rev = rec.head_rev;
-                        send_message_line(
-                            &mut stream,
-                            "318773565",
-                            "%depotFile%%haveRev% - was %action%, reverted",
-                            &[("depotFile", &depot), ("haveRev", &format!("#{}", rev)), ("action", &action)],
-                        )?;
+                        if !reported {
+                            send_message_line(
+                                &mut stream,
+                                "318773565",
+                                "%depotFile%%haveRev% - was %action%, reverted",
+                                &[("depotFile", &depot), ("haveRev", &format!("#{}", rev)), ("action", &action)],
+                            )?;
+                        }
                         if status != "same" {
                             let binary = wire_binary_type(&rec.head_type);
                             if !binary && !wire_charset.is_utf8() {
@@ -31705,6 +31750,113 @@ fn add_move_halves(st: &State, files: &mut Vec<OpenedFile>) {
     files.extend(others);
 }
 
+/// Chooses the open files a revert names. The returned targets put every move's
+/// `move/delete` half before its `move/add` half, exactly as the reference
+/// reports them. For another client, naming only the source half of a move is
+/// not a revert: it is returned separately as "has been moved, not reverted".
+/// Our own client still pulls the partner along when either half is named.
+fn revert_operand_targets(
+    st: &State,
+    client: &str,
+    cwd: &str,
+    operands: &[String],
+    change: Option<u32>,
+    foreign: bool,
+) -> (Vec<OpenedFile>, Vec<OpenedFile>, Vec<String>) {
+    let depots: Vec<String> = operands.iter().map(|p| depot_for(cwd, p)).collect();
+    let locals: Vec<Option<String>> = operands
+        .iter()
+        .map(|p| (!p.starts_with("//")).then(|| local_for(cwd, p)))
+        .collect();
+    let candidates: Vec<OpenedFile> = st
+        .opened
+        .values()
+        .filter(|o| o.client.is_empty() || o.client == client)
+        .filter(|o| change.is_none_or(|n| o.change == n))
+        .cloned()
+        .collect();
+    let mut groups: Vec<Vec<OpenedFile>> = Vec::new();
+    let mut missed = Vec::new();
+    if operands.is_empty() {
+        let mut all = candidates;
+        all.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+        groups.push(all);
+    } else {
+        for (i, operand) in operands.iter().enumerate() {
+            let mut group: Vec<OpenedFile> = candidates
+                .iter()
+                .filter(|o| {
+                    let named = |path: &String| depot_matches(path, &o.local_file);
+                    o.local_file == *operand
+                        || depot_matches(&depots[i], &o.depot_file)
+                        || locals[i].as_ref().is_some_and(named)
+                })
+                .cloned()
+                .collect();
+            if group.is_empty() {
+                missed.push(operand.clone());
+            }
+            group.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+            groups.push(group);
+        }
+    }
+    let mut specials = Vec::new();
+    if foreign {
+        let mut special_keys = HashSet::new();
+        for group in &groups {
+            let keys: HashSet<String> = group.iter().map(OpenedFile::key).collect();
+            for file in group.iter().filter(|file| file.action == "move/delete") {
+                let paired_within = move_partner(st, file).is_some_and(|partner| keys.contains(&partner.key()));
+                if !paired_within && special_keys.insert(file.key()) {
+                    specials.push(file.clone());
+                }
+            }
+        }
+    }
+    let mut targets = Vec::new();
+    let mut emitted = HashSet::new();
+    for group in groups {
+        let keys: HashSet<String> = group.iter().map(OpenedFile::key).collect();
+        for file in group {
+            if emitted.contains(&file.key()) {
+                continue;
+            }
+            match file.action.as_str() {
+                "move/add" => {
+                    if let Some(source) = move_partner(st, &file) {
+                        if source.client.is_empty() || source.client == client {
+                            if emitted.insert(source.key()) {
+                                targets.push(source.clone());
+                            }
+                        }
+                    }
+                    if emitted.insert(file.key()) {
+                        targets.push(file);
+                    }
+                }
+                "move/delete" => {
+                    let partner = move_partner(st, &file)
+                        .filter(|partner| !foreign || keys.contains(&partner.key()));
+                    if let Some(partner) = partner {
+                        if emitted.insert(file.key()) {
+                            targets.push(file);
+                        }
+                        if emitted.insert(partner.key()) {
+                            targets.push(partner.clone());
+                        }
+                    }
+                }
+                _ => {
+                    if emitted.insert(file.key()) {
+                        targets.push(file);
+                    }
+                }
+            }
+        }
+    }
+    (targets, specials, missed)
+}
+
 /// Why `opened` cannot be submitted: half of a move would leave the file under
 /// both names or under none.
 fn half_move(st: &State, opened: &[OpenedFile]) -> Option<String> {
@@ -35108,6 +35260,7 @@ fn fstat_emit_record(
     have: &DirtyMap<String, String>,
     have_rev: &DirtyMap<String, u32>,
     clients: &HashMap<String, String>,
+    moved_revs: &HashMap<String, u32>,
 ) -> std::io::Result<()> {
     let rel = depot_path.trim_start_matches("//depot/");
     let local = VIEW_CTX
@@ -35119,9 +35272,30 @@ fn fstat_emit_record(
     let client_file = opened_entry
         .map(|o| o.local_file.clone())
         .unwrap_or_else(|| local.clone());
+    let move_add = opened_entry.is_some_and(|o| o.action == "move/add" && !o.moved.is_empty());
+    let moved_source = opened_entry
+        .filter(|o| !o.moved.is_empty())
+        .map(|o| o.moved.as_str());
+    let moved_rev = moved_source.and_then(|source| moved_revs.get(source).copied());
+    let normal_have = fstat_have_rev(have, have_rev, client, depot_path, rec.head_rev);
+    let reported_have = if move_add {
+        let source = moved_source.unwrap_or_default();
+        fstat_have_rev(
+            have,
+            have_rev,
+            client,
+            source,
+            moved_rev.unwrap_or(rec.head_rev),
+        )
+    } else {
+        normal_have
+    };
     let wanted = |name: &str| fstat_wanted(filter, name);
-    let mut fields: Vec<(String, String)> = vec![
-        ("depotFile".to_string(), depot_path.to_string()),
+    let mut fields: Vec<(String, String)> = vec![("depotFile".to_string(), depot_path.to_string())];
+    if let Some(source) = moved_source {
+        fields.push(("movedFile".to_string(), source.to_string()));
+    }
+    fields.extend([
         ("clientFile".to_string(), client_file),
         ("isMapped".to_string(), String::new()),
         ("headAction".to_string(), rec.head_action.clone()),
@@ -35130,8 +35304,11 @@ fn fstat_emit_record(
         ("headRev".to_string(), rec.head_rev.to_string()),
         ("headChange".to_string(), rec.head_change.to_string()),
         ("headModTime".to_string(), rec.head_mod_time.to_string()),
-    ];
-    if let Some(have_rev) = fstat_have_rev(have, have_rev, client, depot_path, rec.head_rev) {
+    ]);
+    if let Some(moved_rev) = moved_rev.filter(|_| move_add) {
+        fields.push(("movedRev".to_string(), moved_rev.to_string()));
+    }
+    if let Some(have_rev) = reported_have {
         fields.push(("haveRev".to_string(), have_rev.to_string()));
     }
     // `fileSize`/`digest` are ForceCraft extensions in this server version;
@@ -35170,8 +35347,15 @@ fn fstat_emit_record(
             },
         ));
         fields.push(("actionOwner".to_string(), user.to_string()));
-        let held = fstat_have_rev(have, have_rev, client, depot_path, rec.head_rev);
-        fields.push(("workRev".to_string(), held.unwrap_or(rec.head_rev).to_string()));
+        let work_rev = if move_add {
+            rec.head_rev
+        } else {
+            normal_have.unwrap_or(rec.head_rev)
+        };
+        fields.push(("workRev".to_string(), work_rev.to_string()));
+        if move_add {
+            fields.push(("resolved".to_string(), String::new()));
+        }
     }
     if open.our_lock {
         fields.push(("ourLock".to_string(), "1".to_string()));
@@ -35274,6 +35458,47 @@ fn send_fstat(
             st.clients.clone_inner(),
         )
     };
+    let mut moved_revs: HashMap<String, u32> = HashMap::new();
+    let mut unresolved_sources: Vec<String> = Vec::new();
+    {
+        let st = state.read_ok();
+        for entry in opened
+            .values()
+            .filter(|entry| entry.action == "move/add" && !entry.moved.is_empty())
+        {
+            if moved_revs.contains_key(&entry.moved) || unresolved_sources.contains(&entry.moved) {
+                continue;
+            }
+            match stored_get(&st.files, &entry.moved) {
+                Some(record) => {
+                    moved_revs.insert(entry.moved.clone(), record.head_rev);
+                }
+                None => unresolved_sources.push(entry.moved.clone()),
+            }
+        }
+    }
+    if !unresolved_sources.is_empty() {
+        unresolved_sources.sort();
+        unresolved_sources.dedup();
+        let use_store = metadata_store_reads();
+        let exact = if use_store {
+            store_exact_files(root, &unresolved_sources)
+        } else {
+            None
+        };
+        for source in unresolved_sources {
+            let head_rev = exact
+                .as_ref()
+                .and_then(|records| records.get(&source))
+                .map(|record| record.head_rev)
+                .or_else(|| {
+                    record_for_path(state, root, &source, use_store).map(|record| record.head_rev)
+                });
+            if let Some(rev) = head_rev {
+                moved_revs.insert(source, rev);
+            }
+        }
+    }
     // Pending adds are the only rows without a store record. Tracking their
     // depot paths keeps the duplicate check bounded by the opened working set,
     // not by the number of files the wildcard matches.
@@ -35303,7 +35528,7 @@ fn send_fstat(
                 }
                 fstat_emit_record(
                     stream, &depot, &rec, cwd, client, user, &filter, show_attrs, &opened,
-                    &attributes, &have, &have_rev, &clients,
+                    &attributes, &have, &have_rev, &clients, &moved_revs,
                 )
             },
         );
@@ -35345,6 +35570,7 @@ fn send_fstat(
                 &have,
                 &have_rev,
                 &clients,
+                &moved_revs,
             )?;
         }
     }
@@ -35379,10 +35605,32 @@ fn send_fstat(
             None
         };
         let report = opened_report(&opened, &clients, client, user, depot_path);
-        let mut fields: Vec<(String, String)> = vec![
-            ("depotFile".to_string(), depot_path.clone()),
+        let move_add = entry.action == "move/add" && !entry.moved.is_empty();
+        let moved_rev = move_add.then(|| moved_revs.get(&entry.moved).copied()).flatten();
+        let mut fields: Vec<(String, String)> = vec![("depotFile".to_string(), depot_path.clone())];
+        if !entry.moved.is_empty() {
+            fields.push(("movedFile".to_string(), entry.moved.clone()));
+        }
+        fields.extend([
             ("clientFile".to_string(), local.clone()),
             ("isMapped".to_string(), String::new()),
+        ]);
+        if let Some(rev) = moved_rev {
+            fields.push(("movedRev".to_string(), rev.to_string()));
+        }
+        if move_add {
+            let source_have = fstat_have_rev(
+                &have,
+                &have_rev,
+                client,
+                &entry.moved,
+                moved_rev.unwrap_or(1),
+            );
+            if let Some(rev) = source_have {
+                fields.push(("haveRev".to_string(), rev.to_string()));
+            }
+        }
+        fields.extend([
             ("action".to_string(), entry.action.clone()),
             (
                 "change".to_string(),
@@ -35401,7 +35649,7 @@ fn send_fstat(
                 },
             ),
             ("actionOwner".to_string(), user.to_string()),
-        ];
+        ]);
         if let Some((size, digest)) = local_meta {
             if want_size {
                 fields.push(("fileSize".to_string(), size.to_string()));
@@ -35418,6 +35666,10 @@ fn send_fstat(
         }
         if report.our_lock {
             fields.push(("ourLock".to_string(), "1".to_string()));
+        }
+        fields.push(("workRev".to_string(), "1".to_string()));
+        if move_add {
+            fields.push(("resolved".to_string(), String::new()));
         }
         let mut m = Message::new();
         for (key, value) in fields {
@@ -37555,6 +37807,118 @@ fn send_print(
     send_release(stream)
 }
 
+struct FilelogSection {
+    depot: String,
+    head_type: String,
+    revisions: Vec<Revision>,
+    credits: Vec<Vec<integrate::Credit>>,
+}
+
+/// The history sections of one filelog answer: the asked name first, then the
+/// older names it was moved from. Old states that kept only revision actions
+/// are followed through the inferred move links just the same, including when
+/// the file records come from the metadata store.
+fn filelog_sections(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    depot: &str,
+    rec: &FileRecord,
+    limit: usize,
+    history: &mut integrate::MoveHistory,
+) -> Vec<FilelogSection> {
+    let mut sections = Vec::new();
+    let mut current_depot = depot.to_string();
+    let mut current = rec.clone();
+    let (mut low, mut high, mut before): (Option<u32>, Option<u32>, Option<u32>) = (None, None, None);
+    let mut seen: HashSet<(String, u32, u32, u32)> = HashSet::new();
+    let store = metadata_store_reads();
+    for _ in 0..64 {
+        let selected: Vec<Revision> = current
+            .revisions
+            .iter()
+            .filter(|rev| {
+                low.is_none_or(|low| rev.rev >= low)
+                    && high.is_none_or(|high| rev.rev <= high)
+                    && before.is_none_or(|before| rev.change < before)
+            })
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect();
+        if !sections.is_empty() && selected.is_empty() {
+            break;
+        }
+        let first = sections.is_empty();
+        let shown = selected.len();
+        let (credits, origin) = {
+            let st = state.read_ok();
+            let credits = history.history_credits_for(
+                &st,
+                root,
+                user,
+                &current_depot,
+                &current,
+                &selected,
+            );
+            let origin = if limit > 0 && shown < limit {
+                selected.iter().find_map(|rev| {
+                    if rev.action != "move/add" {
+                        return None;
+                    }
+                    let credit = history.move_from_record(
+                        &st,
+                        root,
+                        &current_depot,
+                        &current,
+                        rev.rev,
+                        rev.change,
+                    )?;
+                    (!credit.into && credit.how == "moved").then(|| {
+                        (
+                            rev.change,
+                            credit.file.clone(),
+                            credit.file_start,
+                            credit.file_end,
+                        )
+                    })
+                })
+            } else {
+                None
+            };
+            (credits, origin)
+        };
+        sections.push(FilelogSection {
+            depot: current_depot.clone(),
+            head_type: current.head_type.clone(),
+            revisions: selected,
+            credits,
+        });
+        if first && origin.is_none() {
+            break;
+        }
+        let Some((change, old_depot, old_start, old_end)) = origin else { break };
+        let allowed = {
+            let st = state.read_ok();
+            has_list_access(&st, user, &old_depot)
+        };
+        if !allowed {
+            break;
+        }
+        let key = (old_depot.clone(), change, old_start, old_end);
+        if !seen.insert(key) {
+            break;
+        }
+        let Some(old_record) = record_for_path(state, root, &old_depot, store) else { break };
+        current_depot = old_depot;
+        current = old_record;
+        low = Some(old_start);
+        high = Some(old_end);
+        before = Some(change);
+    }
+    sections
+}
+
 fn send_filelog(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
@@ -37606,48 +37970,56 @@ fn send_filelog(
         return Ok(());
     }
     let whole = msg.args().iter().any(|arg| matches!(*arg, b"-l" | b"-L"));
+    let mut history = integrate::MoveHistory::default();
     for (depot, rec) in selected {
+        let sections = filelog_sections(state, root, user, &depot, &rec, limit, &mut history);
         if tagged::on() {
-            let text = |text: &str| if whole { text.to_string() } else { one_line(changes::short(text)) };
-            tagged::history(stream, state, user, &depot, &rec, limit, text)?;
+            for section in &sections {
+                let text = |text: &str| if whole { text.to_string() } else { one_line(changes::short(text)) };
+                tagged::history(
+                    stream,
+                    state,
+                    &section.depot,
+                    &section.head_type,
+                    &section.revisions,
+                    &section.credits,
+                    text,
+                )?;
+            }
             continue;
         }
-        send_message_line(stream, "285219047", "%depotFile%", &[("depotFile", &depot)])?;
-        for rev in rec.revisions.iter().rev().take(limit) {
-            let depot_rev = format!("#{}", rev.rev);
-            let change = format!("change {}", rev.change);
-            let date = fmt_date(rev.time);
-            let (cu, cc, cdesc) = match changes.get(&rev.change) {
-                Some(c) => (c.user.clone(), c.client.clone(), format!(" '{}'", one_line(&c.description))),
-                None => (String::new(), String::new(), String::new()),
-            };
-            send_message_line(
-                stream,
-                "402725097",
-                "%depotRev% %change% %action% on %date% by %user%@%client% (%type%)%description%",
-                &[
-                    ("depotRev", &depot_rev),
-                    ("change", &change),
-                    ("action", &rev.action),
-                    ("date", &date),
-                    ("user", &cu),
-                    ("client", &cc),
-                    ("type", rec.head_type.as_str()),
-                    ("description", &cdesc),
-                ],
-            )?;
-            let mut credits: Vec<integrate::Credit> = {
-                let st = state.read_ok();
-                let all = st.credits.get(&depot).into_iter().flatten();
-                let shown = all.filter(|credit| credit.end == rev.rev && has_list_access(&st, user, &credit.file));
-                shown.cloned().collect()
-            };
-            credits.sort_by(|a, b| (&a.file, a.file_end).cmp(&(&b.file, b.file_end)));
-            for credit in credits {
-                let range = integrate::span(credit.file_start, credit.file_end);
-                let args = [("how", credit.text()), ("fromFile", credit.file), ("fromRev", range)];
-                let args = args.each_ref().map(|(name, value)| (*name, value.as_str()));
-                send_message_line(stream, "318904554", "%how% %fromFile%%fromRev%", &args)?;
+        for section in sections {
+            send_message_line(stream, "285219047", "%depotFile%", &[("depotFile", &section.depot)])?;
+            for (at, rev) in section.revisions.iter().enumerate() {
+                let depot_rev = format!("#{}", rev.rev);
+                let change = format!("change {}", rev.change);
+                let date = fmt_date(rev.time);
+                let (cu, cc, cdesc) = match changes.get(&rev.change) {
+                    Some(c) => (c.user.clone(), c.client.clone(), format!(" '{}'", one_line(&c.description))),
+                    None => (String::new(), String::new(), String::new()),
+                };
+                send_message_line(
+                    stream,
+                    "402725097",
+                    "%depotRev% %change% %action% on %date% by %user%@%client% (%type%)%description%",
+                    &[
+                        ("depotRev", &depot_rev),
+                        ("change", &change),
+                        ("action", &rev.action),
+                        ("date", &date),
+                        ("user", &cu),
+                        ("client", &cc),
+                        ("type", section.head_type.as_str()),
+                        ("description", &cdesc),
+                    ],
+                )?;
+                let credits = section.credits.get(at).into_iter().flatten();
+                for credit in credits {
+                    let range = integrate::span(credit.file_start, credit.file_end);
+                    let args = [("how", credit.text()), ("fromFile", credit.file.clone()), ("fromRev", range)];
+                    let args = args.each_ref().map(|(name, value)| (*name, value.as_str()));
+                    send_message_line(stream, "318904554", "%how% %fromFile%%fromRev%", &args)?;
+                }
             }
         }
     }
@@ -46267,6 +46639,976 @@ mod stream_creation_tests {
             parse_blob_gc_interval(Some("not-a-number")),
             Some(Duration::from_secs(3600))
         );
+    }
+
+    fn move_history_record(kind: &str, revs: &[(u32, u32, &str, Vec<u8>)]) -> FileRecord {
+        let revisions: Vec<Revision> = revs
+            .iter()
+            .map(|(rev, change, action, body)| {
+                let digest = md5_hex(body);
+                Revision {
+                    rev: *rev,
+                    change: *change,
+                    action: (*action).into(),
+                    time: 1_700_000_000 + *rev as i64,
+                    content: body.clone(),
+                    content_size: body.len() as u64,
+                    content_digest: digest,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let head = revisions.last().expect("at least one revision").clone();
+        FileRecord {
+            head_rev: head.rev,
+            head_action: head.action,
+            head_change: head.change,
+            head_type: kind.into(),
+            head_time: head.time,
+            head_mod_time: head.time,
+            content: head.content,
+            content_size: head.content_size,
+            content_digest: head.content_digest,
+            revisions,
+            ..Default::default()
+        }
+    }
+
+    fn message_lines(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let fmt = frame.get_str("fmt0")?;
+                let mut line = fmt.to_string();
+                while let Some(start) = line.find("%'") {
+                    let Some(end) = line[start + 2..].find("'%") else { break };
+                    let word = line[start + 2..start + 2 + end].to_string();
+                    line.replace_range(start..start + 2 + end + 2, &word);
+                }
+                while let Some(start) = line.find('[') {
+                    let Some(end) = line[start..].find(']') else { break };
+                    line.replace_range(start..start + end + 1, "");
+                }
+                for (key, value) in &frame.fields {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(key);
+                    let value = String::from_utf8_lossy(value);
+                    line = line.replace(&format!("%{key}%"), &value);
+                }
+                Some(line.trim().to_string())
+            })
+            .collect()
+    }
+
+    fn filelog_events(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let code = frame.get_str("code0")?;
+                match code {
+                    "285219047" => Some(format!("head {}", frame.get_str("depotFile")?)),
+                    "402725097" => Some(format!(
+                        "rev {} {} {}",
+                        frame.get_str("depotRev")?,
+                        frame.get_str("change")?,
+                        frame.get_str("action")?
+                    )),
+                    "318904554" => Some(format!(
+                        "credit {} {}{}",
+                        frame.get_str("how")?,
+                        frame.get_str("fromFile")?,
+                        frame.get_str("fromRev")?
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn open_move_pair(
+        st: &mut State,
+        client: &str,
+        ws: &str,
+        old: &str,
+        new: &str,
+        kind: &str,
+    ) -> String {
+        let source_local = format!("{ws}/{}", old.trim_start_matches("//depot/"));
+        let key = open_key(client, &source_local);
+        st.opened.insert(
+            key.clone(),
+            OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: old.to_string(),
+                action: "edit".to_string(),
+                local_file: source_local.clone(),
+                change: 0,
+                locked: false,
+                client: client.to_string(),
+                file_type: kind.to_string(),
+            },
+        );
+        let target = OpenedFile {
+            moved: String::new(),
+            epoch: 0,
+            depot_file: new.to_string(),
+            action: "move/add".to_string(),
+            local_file: format!("{ws}/{}", new.trim_start_matches("//depot/")),
+            change: 0,
+            locked: false,
+            client: client.to_string(),
+            file_type: kind.to_string(),
+        };
+        open_move(st, &key, target, false);
+        source_local
+    }
+
+    #[test]
+    fn move_fstat_reports_both_halves_for_text_binary_executable_and_empty_files() {
+        for (label, kind, body) in [
+            ("text", "text", b"one\ntwo\n".as_slice()),
+            ("binary", "binary", b"\0\xffbinary".as_slice()),
+            ("executable", "text+x", b"#!/bin/sh\necho ok\n".as_slice()),
+            ("empty", "text", b"".as_slice()),
+        ] {
+            let (root, state, ws) = case_workspace(&format!("fstat-move-{label}"));
+            let old = "//depot/wm/a.txt";
+            let new = "//depot/wm/renamed/a2.dat";
+            {
+                let mut st = state.write_ok();
+                st.files.insert(
+                    old.into(),
+                    move_history_record(
+                        kind,
+                        &[
+                            (1, 1, "add", body.to_vec()),
+                            (2, 2, "edit", body.to_vec()),
+                        ],
+                    ),
+                );
+                st.have.insert(have_key("wsa", old), format!("{ws}/wm/a.txt"));
+                st.have_rev.insert(have_key("wsa", old), 2);
+                open_move_pair(&mut st, "wsa", &ws, old, new, kind);
+            }
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args(
+                    "user-fstat",
+                    &ws,
+                    &[
+                        "-T",
+                        "depotFile,movedFile,movedRev,haveRev,headRev,action,headAction,workRev,resolved",
+                        "//depot/wm/...",
+                    ],
+                )],
+            );
+            let names = |frame: &Message| -> Vec<String> {
+                frame
+                    .fields
+                    .iter()
+                    .filter_map(|(name, _)| {
+                        let name = String::from_utf8_lossy(name);
+                        (!name.is_empty() && name != "func").then(|| name.into_owned())
+                    })
+                    .collect()
+            };
+            let source = frames
+                .iter()
+                .find(|frame| frame.get_str("depotFile") == Some(old))
+                .unwrap_or_else(|| panic!("{label}: source fstat missing: {frames:?}"));
+            assert_eq!(
+                names(source),
+                [
+                    "depotFile",
+                    "movedFile",
+                    "headAction",
+                    "headRev",
+                    "haveRev",
+                    "action",
+                    "workRev",
+                ],
+                "{label}"
+            );
+            assert_eq!(source.get_str("movedFile"), Some(new), "{label}");
+            assert_eq!(source.get_str("headRev"), Some("2"), "{label}");
+            assert_eq!(source.get_str("haveRev"), Some("2"), "{label}");
+            assert_eq!(source.get_str("action"), Some("move/delete"), "{label}");
+            assert_eq!(source.get_str("workRev"), Some("2"), "{label}");
+            assert!(source.get(b"resolved").is_none(), "{label}");
+            let target = frames
+                .iter()
+                .find(|frame| frame.get_str("depotFile") == Some(new))
+                .unwrap_or_else(|| panic!("{label}: target fstat missing: {frames:?}"));
+            assert_eq!(
+                names(target),
+                [
+                    "depotFile",
+                    "movedFile",
+                    "movedRev",
+                    "haveRev",
+                    "action",
+                    "workRev",
+                    "resolved",
+                ],
+                "{label}"
+            );
+            assert_eq!(target.get_str("movedFile"), Some(old), "{label}");
+            assert_eq!(target.get_str("movedRev"), Some("2"), "{label}");
+            assert_eq!(target.get_str("haveRev"), Some("2"), "{label}");
+            assert_eq!(target.get_str("action"), Some("move/add"), "{label}");
+            assert_eq!(target.get_str("workRev"), Some("1"), "{label}");
+            assert_eq!(target.get_str("resolved"), Some(""), "{label}");
+
+            let mut revert = cwd_args("user-revert", &ws, &[new]);
+            revert.put("prog", "p4/LINUX26X86_64/2026.2");
+            let mut answer = Message::new();
+            answer
+                .put("path", format!("{ws}/wm/a.txt"))
+                .put("status", "same")
+                .put("func", "server-ReleaseFile");
+            let frames = run(&root, &state, &[revert, answer]);
+            assert_eq!(
+                message_lines(&frames),
+                [
+                    format!("{old}#2 - was move/delete, reverted"),
+                    format!("{new}#none - was move/add, deleted"),
+                ],
+                "{label}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn filelog_follows_old_names_limits_chains_and_legacy_records() {
+        for legacy in [false, true] {
+            let (root, state, ws) = case_workspace(&format!("filelog-move-{legacy}"));
+            {
+                let mut st = state.write_ok();
+                st.files.insert(
+                    "//depot/wm/b.txt".into(),
+                    move_history_record(
+                        "text",
+                        &[
+                            (1, 1, "add", b"one\ntwo\n".to_vec()),
+                            (2, 2, "edit", b"one\nTWO\n".to_vec()),
+                            (3, 3, "move/delete", Vec::new()),
+                        ],
+                    ),
+                );
+                st.files.insert(
+                    "//depot/wm/b2.txt".into(),
+                    move_history_record(
+                        "text",
+                        &[
+                            (1, 3, "move/add", b"one\nTWO\n".to_vec()),
+                            (2, 4, "edit", b"one\nTWO\nthree\n".to_vec()),
+                        ],
+                    ),
+                );
+                if !legacy {
+                    integrate::record_move(&mut st, "//depot/wm/b.txt", "//depot/wm/b2.txt", 1, 3);
+                }
+            }
+            let events = |args: &[&str]| {
+                let frames = run(&root, &state, &[cwd_args("user-filelog", &ws, args)]);
+                filelog_events(&frames)
+            };
+            let full = events(&["//depot/wm/b2.txt"]);
+            assert_eq!(
+                full,
+                [
+                    "head //depot/wm/b2.txt",
+                    "rev #2 change 4 edit",
+                    "rev #1 change 3 move/add",
+                    "credit moved from //depot/wm/b.txt#1,#2",
+                    "head //depot/wm/b.txt",
+                    "rev #2 change 2 edit",
+                    "credit moved into //depot/wm/b2.txt#1",
+                    "rev #1 change 1 add",
+                ],
+                "legacy={legacy}"
+            );
+            assert_eq!(
+                events(&["-m", "2", "//depot/wm/b2.txt"]),
+                [
+                    "head //depot/wm/b2.txt",
+                    "rev #2 change 4 edit",
+                    "rev #1 change 3 move/add",
+                    "credit moved from //depot/wm/b.txt#1,#2",
+                ],
+                "limit stops before the old name, legacy={legacy}"
+            );
+            assert_eq!(
+                events(&["-m", "3", "//depot/wm/b2.txt"]),
+                full,
+                "limit above the new file's revisions follows the old name, legacy={legacy}"
+            );
+            assert_eq!(
+                events(&["//depot/wm/b.txt"]),
+                [
+                    "head //depot/wm/b.txt",
+                    "rev #3 change 3 move/delete",
+                    "rev #2 change 2 edit",
+                    "credit moved into //depot/wm/b2.txt#1",
+                    "rev #1 change 1 add",
+                ],
+                "old name keeps its own history, legacy={legacy}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        let (root, state, ws) = case_workspace("filelog-move-chain");
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/wm/b.txt".into(),
+                move_history_record("text", &[(1, 1, "add", b"one\n".to_vec())]),
+            );
+            st.files.insert(
+                "//depot/wm/b2.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 2, "move/add", b"one\n".to_vec()),
+                        (2, 3, "move/delete", Vec::new()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                "//depot/wm/b3.txt".into(),
+                move_history_record("text", &[(1, 3, "move/add", b"one\n".to_vec())]),
+            );
+            integrate::record_move(&mut st, "//depot/wm/b.txt", "//depot/wm/b2.txt", 1, 2);
+            integrate::record_move(&mut st, "//depot/wm/b2.txt", "//depot/wm/b3.txt", 1, 3);
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-filelog", &ws, &["//depot/wm/b3.txt"])],
+        );
+        let heads: Vec<String> = filelog_events(&frames)
+            .into_iter()
+            .filter(|event| event.starts_with("head "))
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "head //depot/wm/b3.txt",
+                "head //depot/wm/b2.txt",
+                "head //depot/wm/b.txt",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filelog_tagged_move_history_emits_each_section_record() {
+        let (root, state, ws) = case_workspace("filelog-move-tagged");
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/wm/old.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "move/delete", Vec::new()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                "//depot/wm/new.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 2, "move/add", b"one\n".to_vec()),
+                        (2, 3, "edit", b"one\ntwo\n".to_vec()),
+                    ],
+                ),
+            );
+            integrate::record_move(&mut st, "//depot/wm/old.txt", "//depot/wm/new.txt", 1, 2);
+        }
+        let mut msg = cwd_args("user-filelog", &ws, &["//depot/wm/new.txt"]);
+        msg.fields.insert(0, (b"tag".to_vec(), Vec::new()));
+        let frames = run(&root, &state, &[msg]);
+        let records: Vec<&Message> = frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-FstatInfo"))
+            .collect();
+        assert_eq!(records.len(), 2, "{records:#?}");
+        assert_eq!(records[0].get_str("depotFile"), Some("//depot/wm/new.txt"));
+        assert_eq!(records[0].get_str("rev0"), Some("2"));
+        assert_eq!(records[0].get_str("action0"), Some("edit"));
+        assert_eq!(records[0].get_str("rev1"), Some("1"));
+        assert_eq!(records[0].get_str("action1"), Some("move/add"));
+        assert_eq!(records[0].get_str("how1,0"), Some("moved from"));
+        assert_eq!(records[0].get_str("file1,0"), Some("//depot/wm/old.txt"));
+        assert_eq!(records[0].get_str("erev1,0"), Some("#1"));
+        assert_eq!(records[1].get_str("depotFile"), Some("//depot/wm/old.txt"));
+        assert_eq!(records[1].get_str("rev0"), Some("1"));
+        assert_eq!(records[1].get_str("action0"), Some("add"));
+        assert_eq!(records[1].get_str("how0,0"), Some("moved into"));
+        assert_eq!(records[1].get_str("file0,0"), Some("//depot/wm/new.txt"));
+        assert_eq!(records[1].get_str("erev0,0"), Some("#1"));
+        assert!(records[1].get_str("rev1").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filelog_move_history_covers_binary_executable_empty_and_renamed_paths() {
+        for (label, kind, body) in [
+            ("binary", "binary", b"\0\xffbinary".as_slice()),
+            ("executable", "text+x", b"#!/bin/sh\necho ok\n".as_slice()),
+            ("empty", "text", b"".as_slice()),
+        ] {
+            let (root, state, ws) = case_workspace(&format!("filelog-move-kind-{label}"));
+            let old = "//depot/wm/source.dat";
+            let new = "//depot/wm/renamed/out.dat";
+            {
+                let mut st = state.write_ok();
+                st.files.insert(
+                    old.into(),
+                    move_history_record(
+                        kind,
+                        &[
+                            (1, 1, "add", body.to_vec()),
+                            (2, 2, "edit", body.to_vec()),
+                            (3, 3, "move/delete", Vec::new()),
+                        ],
+                    ),
+                );
+                st.files.insert(
+                    new.into(),
+                    move_history_record(kind, &[(1, 3, "move/add", body.to_vec())]),
+                );
+            }
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args("user-filelog", &ws, &[new])],
+            );
+            assert_eq!(
+                filelog_events(&frames),
+                [
+                    format!("head {new}"),
+                    "rev #1 change 3 move/add".to_string(),
+                    format!("credit moved from {old}#1,#2"),
+                    format!("head {old}"),
+                    "rev #2 change 2 edit".to_string(),
+                    format!("credit moved into {new}#1"),
+                    "rev #1 change 1 add".to_string(),
+                ],
+                "{label}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn filelog_legacy_move_works_from_the_deferred_store() {
+        let _env = crate::metadata_read_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        struct FlagGuard(Option<String>);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+                    None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+                }
+            }
+        }
+        let _guard = FlagGuard(previous);
+        let root = scratch("store-legacy-move");
+        let root_s = root.to_string_lossy().into_owned();
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ws = workspace.to_string_lossy().into_owned();
+        let old = "//depot/wm/b.txt";
+        let new = "//depot/wm/b2.txt";
+        let mut initial = default_state();
+        initial.clients.insert(
+            "wsa".to_string(),
+            format!("Client:\twsa\n\nOwner:\talice\n\nRoot:\t{ws}\n\nView:\n\t//depot/... //wsa/...\n"),
+        );
+        initial.files.insert(
+            old.into(),
+            move_history_record(
+                "text",
+                &[
+                    (1, 1, "add", b"one\ntwo\n".to_vec()),
+                    (2, 2, "edit", b"one\nTWO\n".to_vec()),
+                    (3, 3, "move/delete", Vec::new()),
+                ],
+            ),
+        );
+        initial.files.insert(
+            new.into(),
+            move_history_record(
+                "text",
+                &[
+                    (1, 3, "move/add", b"one\nTWO\n".to_vec()),
+                    (2, 4, "edit", b"one\nTWO\nthree\n".to_vec()),
+                ],
+            ),
+        );
+        assert!(initial.credits.is_empty(), "fixture is a legacy move");
+        metadata::save(&root_s, &mut initial).unwrap();
+        let flags = metadata::Flags {
+            lazy_revisions: false,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred store state");
+        assert!(loaded.files.is_empty() && !loaded.files_loaded);
+        assert!(loaded.credits.is_empty());
+        let state = Arc::new(RwLock::new(loaded));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-filelog", &ws, &[new])],
+        );
+        assert_eq!(
+            filelog_events(&frames),
+            [
+                format!("head {new}"),
+                "rev #2 change 4 edit".to_string(),
+                "rev #1 change 3 move/add".to_string(),
+                format!("credit moved from {old}#1,#2"),
+                format!("head {old}"),
+                "rev #2 change 2 edit".to_string(),
+                format!("credit moved into {new}#1"),
+                "rev #1 change 1 add".to_string(),
+            ]
+        );
+        let old_frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-filelog", &ws, &[old])],
+        );
+        assert_eq!(
+            filelog_events(&old_frames),
+            [
+                format!("head {old}"),
+                "rev #3 change 3 move/delete".to_string(),
+                "rev #2 change 2 edit".to_string(),
+                format!("credit moved into {new}#1"),
+                "rev #1 change 1 add".to_string(),
+            ]
+        );
+        assert!(
+            state.read_ok().files.is_empty() && !state.read_ok().files_loaded,
+            "legacy filelog inference must not materialize the whole store"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fstat_keeps_moved_rev_for_a_pending_move_after_store_restart() {
+        let _env = crate::metadata_read_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        struct FlagGuard(Option<String>);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+                    None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+                }
+            }
+        }
+        let _guard = FlagGuard(previous);
+        let root = scratch("store-pending-move-fstat");
+        let root_s = root.to_string_lossy().into_owned();
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ws = workspace.to_string_lossy().into_owned();
+        let old = "//depot/wm/a.txt";
+        let new = "//depot/wm/renamed/a2.dat";
+        let mut initial = default_state();
+        initial.clients.insert(
+            "wsa".to_string(),
+            format!("Client:\twsa\n\nOwner:\talice\n\nRoot:\t{ws}\n\nView:\n\t//depot/... //wsa/...\n"),
+        );
+        initial.files.insert(
+            old.into(),
+            move_history_record(
+                "text",
+                &[
+                    (1, 1, "add", b"one\n".to_vec()),
+                    (2, 2, "edit", b"two\n".to_vec()),
+                ],
+            ),
+        );
+        initial
+            .have
+            .insert(have_key("wsa", old), format!("{ws}/wm/a.txt"));
+        initial.have_rev.insert(have_key("wsa", old), 1);
+        open_move_pair(&mut initial, "wsa", &ws, old, new, "text");
+        metadata::save(&root_s, &mut initial).unwrap();
+        let flags = metadata::Flags {
+            lazy_revisions: false,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred store state");
+        assert!(loaded.files.is_empty() && !loaded.files_loaded);
+        assert_eq!(
+            loaded.opened.values().filter(|open| open.moved.len() > 0).count(),
+            2,
+            "the pending move pair survives the restart"
+        );
+        let state = Arc::new(RwLock::new(loaded));
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args(
+                "user-fstat",
+                &ws,
+                &[
+                    "-T",
+                    "depotFile,action,movedFile,movedRev,haveRev,headRev,workRev,resolved",
+                    "//depot/wm/...",
+                ],
+            )],
+        );
+        let source = frames
+            .iter()
+            .find(|frame| frame.get_str("depotFile") == Some(old))
+            .unwrap_or_else(|| panic!("source fstat missing: {frames:?}"));
+        assert_eq!(source.get_str("movedFile"), Some(new));
+        assert_eq!(source.get_str("headRev"), Some("2"));
+        assert_eq!(source.get_str("haveRev"), Some("1"));
+        assert_eq!(source.get_str("action"), Some("move/delete"));
+        assert_eq!(source.get_str("workRev"), Some("1"));
+        let target = frames
+            .iter()
+            .find(|frame| frame.get_str("depotFile") == Some(new))
+            .unwrap_or_else(|| panic!("target fstat missing: {frames:?}"));
+        assert_eq!(target.get_str("movedFile"), Some(old));
+        assert_eq!(target.get_str("movedRev"), Some("2"));
+        assert_eq!(target.get_str("haveRev"), Some("1"));
+        assert_eq!(target.get_str("action"), Some("move/add"));
+        assert_eq!(target.get_str("workRev"), Some("1"));
+        assert_eq!(target.get_str("resolved"), Some(""));
+        assert!(
+            state.read_ok().files.is_empty() && !state.read_ok().files_loaded,
+            "fstat must resolve the move source from the store without materializing the map"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revert_orders_move_delete_before_move_add_and_keeps_a_lone_source_open() {
+        let (root, state, ws) = case_workspace("revert-move-order");
+        let old = "//depot/wm/z.txt";
+        let new = "//depot/wm/a3.txt";
+        let other = "//depot/wm/m.txt";
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                old.into(),
+                move_history_record("text", &[(1, 1, "add", b"z\n".to_vec())]),
+            );
+            st.files.insert(
+                new.into(),
+                move_history_record("text", &[(1, 2, "move/add", b"z\n".to_vec())]),
+            );
+            st.files.insert(
+                other.into(),
+                move_history_record("text", &[(1, 1, "add", b"m\n".to_vec())]),
+            );
+            open_move_pair(&mut st, "wsa", &ws, old, new, "text");
+            st.opened.insert(
+                open_key("wsa", &format!("{ws}/wm/m.txt")),
+                OpenedFile {
+                    moved: String::new(),
+                    epoch: 0,
+                    depot_file: other.into(),
+                    action: "edit".into(),
+                    local_file: format!("{ws}/wm/m.txt"),
+                    change: 0,
+                    locked: false,
+                    client: "wsa".into(),
+                    file_type: "text".into(),
+                },
+            );
+        }
+        let revert = |args: &[&str]| {
+            let mut msg = cwd_args("user-revert", &ws, args);
+            msg.put("prog", "p4/LINUX26X86_64/2026.2");
+            msg
+        };
+        let answer = |name: &str| {
+            let mut msg = Message::new();
+            msg.put("path", format!("{ws}/wm/{name}"))
+                .put("status", "same")
+                .put("func", "server-ReleaseFile");
+            msg
+        };
+
+        let frames = run(&root, &state, &[revert(&[old])]);
+        assert_eq!(
+            message_lines(&frames),
+            [format!("{old}#1 - has been moved, not reverted")]
+        );
+        assert_eq!(state.read_ok().opened.len(), 3, "source alone stays open");
+
+        let frames = run(&root, &state, &[revert(&[new]), answer("z.txt")]);
+        assert_eq!(
+            message_lines(&frames),
+            [
+                format!("{old}#1 - was move/delete, reverted"),
+                format!("{new}#none - was move/add, deleted"),
+            ]
+        );
+        let left: Vec<String> = state
+            .read_ok()
+            .opened
+            .values()
+            .map(|open| open.depot_file.clone())
+            .collect();
+        assert_eq!(left, [other.to_string()]);
+
+        {
+            let mut st = state.write_ok();
+            open_move_pair(&mut st, "wsa", &ws, old, new, "text");
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[revert(&["//depot/wm/..."]), answer("z.txt"), answer("m.txt")],
+        );
+        assert_eq!(
+            message_lines(&frames),
+            [
+                format!("{old}#1 - was move/delete, reverted"),
+                format!("{new}#none - was move/add, deleted"),
+                format!("{other}#1 - was edit, reverted"),
+            ]
+        );
+
+        {
+            let mut st = state.write_ok();
+            open_move_pair(&mut st, "wsa", &ws, old, new, "text");
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[revert(&[new, old]), answer("z.txt")],
+        );
+        assert_eq!(
+            message_lines(&frames),
+            [
+                format!("{old}#1 - has been moved, not reverted"),
+                format!("{old}#1 - was move/delete, reverted"),
+                format!("{new}#none - was move/add, deleted"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revert_source_only_uses_the_workspace_revision_not_the_depot_head() {
+        let (root, state, ws) = case_workspace("revert-source-rev");
+        let old = "//depot/wm/b.txt";
+        let new = "//depot/wm/b2.txt";
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                old.into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "edit", b"two\n".to_vec()),
+                    ],
+                ),
+            );
+            open_move_pair(&mut st, "wsa", &ws, old, new, "text");
+            st.have.insert(have_key("wsa", old), format!("{ws}/wm/b.txt"));
+            st.have_rev.insert(have_key("wsa", old), 1);
+        }
+        let mut revert = cwd_args("user-revert", &ws, &[old]);
+        revert.put("prog", "p4/LINUX26X86_64/2026.2");
+        let frames = run(&root, &state, &[revert.clone()]);
+        assert_eq!(
+            message_lines(&frames),
+            [format!("{old}#1 - has been moved, not reverted")],
+            "workspace has #1 while depot head is #2"
+        );
+
+        state.write_ok().have_rev.remove(&have_key("wsa", old));
+        let frames = run(&root, &state, &[revert.clone()]);
+        assert_eq!(
+            message_lines(&frames),
+            [format!("{old}#2 - has been moved, not reverted")],
+            "legacy have entry falls back to the head revision"
+        );
+
+        state.write_ok().have.remove(&have_key("wsa", old));
+        let frames = run(&root, &state, &[revert]);
+        assert_eq!(
+            message_lines(&frames),
+            [format!("{old}#2 - has been moved, not reverted")],
+            "no workspace record falls back to the head revision"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn integrate_enforces_move_halves_and_reverted_undo_stays_visible() {
+        let (root, state, ws) = case_workspace("integrate-move-rules");
+        let old = "//depot/wm/b.txt";
+        let new = "//depot/wm/b2.txt";
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                old.into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "move/delete", Vec::new()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                new.into(),
+                move_history_record("text", &[(1, 2, "move/add", b"one\n".to_vec())]),
+            );
+            integrate::record_move(&mut st, old, new, 1, 2);
+            for (number, description, files) in [
+                (1, "seed", vec![old]),
+                (2, "move b", vec![old, new]),
+            ] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time: 1_700_000_000 + number as i64,
+                        description: description.into(),
+                        files: files.into_iter().map(str::to_string).collect(),
+                        status: "submitted".into(),
+                        shelved: Vec::new(),
+                        unsubmitted: false,
+                        shelf_specs: Vec::new(),
+                        global: false,
+                    },
+                );
+            }
+        }
+        let lines = |args: &[&str]| {
+            message_lines(&run(
+                &root,
+                &state,
+                &[cwd_args("user-integrate", &ws, args)],
+            ))
+        };
+
+        assert_eq!(
+            lines(&["-n", old, "//depot/wm/c.txt"]),
+            [format!(
+                "{old} - move/delete(s) must be integrated along with matching move/add(s)."
+            )]
+        );
+        assert_eq!(
+            lines(&["-n", new, old]),
+            [format!("{old}#2 - sync/delete from {new}#1")]
+        );
+        assert_eq!(
+            lines(&["-n", "-f", new, old]),
+            [format!("{old}#2 - branch/sync from {new}#1")]
+        );
+        let copy = message_lines(&run(
+            &root,
+            &state,
+            &[cwd_args("user-copy", &ws, &["-n", old, "//depot/wm/c.txt"])],
+        ));
+        assert_eq!(copy, ["File(s) up-to-date."]);
+        let merge = message_lines(&run(
+            &root,
+            &state,
+            &[cwd_args("user-merge", &ws, &["-n", new, old])],
+        ));
+        assert_eq!(
+            merge,
+            [
+                format!("{old}#2 - sync/delete from {new}#1"),
+                format!("must resolve branch from {new}#1"),
+            ]
+        );
+
+        // An undo of the move, reverted, must leave the moved-away source as
+        // a move error rather than reporting it already integrated.
+        let mut taken = Message::new();
+        taken.put("func", "dm-IntegFile");
+        let undo = run(
+            &root,
+            &state,
+            &[cwd_args("user-undo", &ws, &["//depot/wm/...@=2"]), taken],
+        );
+        assert!(
+            !message_lines(&undo).is_empty(),
+            "undo opens the reverse move"
+        );
+        assert_eq!(
+            state.read_ok().opened.len(),
+            2,
+            "undo opens both halves: {:?}",
+            message_lines(&undo)
+        );
+        let mut revert = cwd_args("user-revert", &ws, &["//depot/wm/..."]);
+        revert.put("prog", "p4/LINUX26X86_64/2026.2");
+        let mut answer = Message::new();
+        answer
+            .put("path", format!("{ws}/wm/b2.txt"))
+            .put("status", "same")
+            .put("func", "server-ReleaseFile");
+        let reverted = run(&root, &state, &[revert, answer]);
+        assert_eq!(
+            message_lines(&reverted),
+            [
+                format!("{new}#1 - was move/delete, reverted"),
+                format!("{old}#none - was move/add, deleted"),
+            ]
+        );
+        assert!(
+            state.read_ok().opened.is_empty(),
+            "the reverted undo is back to the submitted move"
+        );
+        let after = lines(&["-n", old, "//depot/wm/c.txt"]);
+        assert_eq!(
+            after,
+            [format!(
+                "{old} - move/delete(s) must be integrated along with matching move/add(s)."
+            )]
+        );
+        assert!(!after
+            .iter()
+            .any(|line| line.contains("already integrated") || line.contains("up-to-date")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

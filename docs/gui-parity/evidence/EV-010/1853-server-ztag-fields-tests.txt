@@ -54,4 +54,4 @@ Repository checks:
   clean
 
   ./scripts/check-evidence-index.sh
-  ok: 1846 numbered records, contiguous 1..1846, all indexed
+  ok: 1854 numbered records, contiguous 1..1854, all indexed
