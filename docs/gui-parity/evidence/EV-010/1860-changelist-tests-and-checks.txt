@@ -1,7 +1,7 @@
-EV-010 1857 — Changelist lifecycle tests, checks and summary (issue #743, 2027-01-01)
+EV-010 1860 — Changelist lifecycle tests, checks and summary (issue #743, 2027-01-01)
 
 Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-743
-Branch:   issue/743-changelist-parity (merged master 3a831c1)
+Branch:   issue/743-changelist-parity (merged master 4fb760d)
 
 Targeted tests (cargo test --locked -p forcecraft <filter>)
 -----------------------------------------------------------
@@ -38,22 +38,22 @@ Targeted tests (cargo test --locked -p forcecraft <filter>)
 Full server suite after merging master and review fixes
 -------------------------------------------------------
 cargo test --locked -p forcecraft
--> 970 passed, 0 failed, 1 ignored (260 library, 682 binary, 23 integration,
+-> 993 passed, 0 failed, 1 ignored (260 library, 705 binary, 23 integration,
    5 server_cli)
 
 Release build and checks
 ------------------------
 - cargo build --release --locked -p forcecraft
-  -> clean build; release server used by the parity run in EV-010 1856.
+  -> clean build; release server used by the parity run in EV-010 1859.
 - scripts/parity-server.sh --keep --timeout 20
   -> 349 passed, 0 failed, 6 known differences, 355 total, exit 0;
-     kept sandbox /tmp/forcecraft-parity-server.cEImav.
+     kept sandbox /tmp/forcecraft-parity-server.NXVWcW.
 - ./scripts/check-original-prose.sh
   -> original-prose: ok
 - git diff --check
   -> clean (no output)
 - ./scripts/check-evidence-index.sh
-  -> evidence-index: ok: 1857 numbered files, contiguous 1..1857, all indexed
+  -> evidence-index: ok: 1860 numbered files, contiguous 1..1860, all indexed
 
 Changed files
 -------------
@@ -71,15 +71,15 @@ Changed files
   preserved final newline and multibyte 31-byte boundaries (no production
   change; existing short formatter already truncated on character
   boundaries).
-- scripts/parity-server.known: resolved the merge with master #744 and kept
-  only the 6 non-#743 labels from the merged 15 (removed eight changelist
-  labels and `end: changes`).
+- scripts/parity-server.known: resolved the merge with master and kept only
+  the 6 non-#743 labels (removed eight changelist labels and `end: changes`).
 - docs/gui-parity/evidence/EV-010/README.md,
-  1855-changelist-behavior.txt, 1856-changelist-parity-run.txt and
-  1857-changelist-tests-and-checks.txt (renumbered from the branch's
-  1852-1854 to follow master #744's 1852-1854).
-- Merge of master 3a831c1 also carries the #744 shelf changes and
-  depotStats/parity normalization unchanged.
+  1858-changelist-behavior.txt, 1859-changelist-parity-run.txt and
+  1860-changelist-tests-and-checks.txt (renumbered from the branch's
+  1852-1854 to follow master #744's 1852-1854 and #741's 1855-1857).
+- Merge of master 4fb760d carries #741 structured fields, #744 shelf changes
+  and depotStats/parity normalization unchanged; the merged README keeps all
+  master sections and appends the #743 section.
 
 Acceptance state
 ----------------

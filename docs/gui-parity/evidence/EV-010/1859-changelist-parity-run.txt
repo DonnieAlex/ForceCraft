@@ -1,4 +1,4 @@
-EV-010 1856 — Changelist lifecycle server parity run (issue #743, 2027-01-01)
+EV-010 1859 — Changelist lifecycle server parity run (issue #743, 2027-01-01)
 
 Date:        2027-01-01
 Task:         #743
@@ -6,16 +6,18 @@ Type:         acceptance
 Command:      scripts/parity-server.sh --keep --timeout 20
 Environment:  Linux x86_64; reference server and client 2026.2, build
               3151160; ForceCraft release server built from this branch
-              merged with master 3a831c1; fresh temporary roots, homes,
-              tickets, workspaces and loopback ports.
+              merged with master 4fb760d (including #741 structured fields);
+              fresh temporary roots, homes, tickets, workspaces and loopback
+              ports.
 
 Result
 ------
-After merging master (including #744 and its depotStats normalization) and
-removing the nine labels this issue makes match, the harness reported:
+After merging master (including #741 structured fields, #744 and its
+depotStats normalization) and removing the nine labels this issue makes
+match, the harness reported:
 
   parity-server: 349 passed, 0 failed, 6 known differences, 355 total
-  exit status 0; kept sandbox /tmp/forcecraft-parity-server.cEImav
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.NXVWcW
 
 The merged master kept 15 active known labels after #744 removed the shelf
 labels. This branch removes the nine #743 labels and leaves 6; 355 total -
@@ -98,6 +100,10 @@ Merged behavior retained
   `shelf: change -d refused`, `shelf: unshelve`, `shelf: delete all` and
   `shelf: delete none`; the merged pending-describe path keeps the master
   shelf -S branch, header and Shelved files section.
+- Master #741 structured-answer field completion is preserved across
+  `have`, `info`, `opened`, `status`, forms, `review`, `verify`, `resolve`
+  and `protects`; the merged full suite and structured probes pass, and the
+  reopen type helper stays independent of the typemap applied-type path.
 - Master's depotStats normalization and server/script parity changes are
   carried in the merge; `counters` and `configure show` pass.
 
