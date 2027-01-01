@@ -72,6 +72,9 @@ cargo test --locked -p forcecraft
   merged master (#741/#744), default host zone:
   -> 265 library, 708 binary (1 ignored), 23 replication integration,
      5 server_cli tests: 1001 passed, 0 failed, 1 ignored.
+  merged latest master (#741/#743/#744), default host zone:
+  -> 265 library, 715 binary (1 ignored), 23 replication integration,
+     5 server_cli tests: 1008 passed, 0 failed, 1 ignored.
 
 Release build
 -------------
@@ -118,7 +121,8 @@ Residual boundaries
   launch; script, reference binaries and release binary were unmodified.
 - The merged branch includes #744 depotStats timestamp normalization; the
   post-review parity runs under the default host zone and fixed
-  America/New_York both reported 340 passed / 15 known / 0 failed, with the
+  America/New_York both reported 340 passed / 15 known / 0 failed (later
+  merged master #743 rerun: 349 passed / 6 known / 0 failed), with the
   fixed-TZ sandboxes recorded in EV-010 1862.
 
 Every release tag remains a testing-only build not for production or important

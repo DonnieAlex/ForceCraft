@@ -83,6 +83,17 @@ approach as above; unmodified reference/ForceCraft binaries):
 Both post-review runs kept the 15 active labels with no failures or new known
 entries.
 
+Merged latest master (#743) rerun
+---------------------------------
+After merging master 0ccab7b (which removed nine more known labels), the
+merged branch was rerun with the reference binaries:
+
+  parity-server: 349 passed, 0 failed, 6 known differences, 355 total
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.0jlGOL
+
+The merged run keeps master's six active labels (2 delete, 1 disk revert,
+2 merge, 1 end verify) and no #747 changes affected known-list status.
+
 Direct read-command cross-check
 -------------------------------
 In addition to the harness matrix, the same seeded server state was compared
