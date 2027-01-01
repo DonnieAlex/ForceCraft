@@ -39,11 +39,13 @@ Result matrix compared on loopback against the reference server:
 The -m rule: with -a, -g or another user with -u, it is the highest granted
 mode among rows for that subject and host whose path meets the file pattern,
 ignoring exclusions (hence "write" for a hidden path). With no subject option,
-or with -u naming the caller, it gates on effective access first (none when
-excluded) and then reports the highest raw granted mode. -M always evaluates
-effective access in line order, including exclusions and rights, and reports
-the permission level (review displays as read). Both default and -M/-m file
-arguments still validate through the filespec parser.
+or with -u naming the caller, only grants whose path intersection with the
+queried pattern has some effective access count (so a fully excluded path is
+none), and the highest raw grant among those is reported. -M evaluates
+effective access in line order, including exclusions and rights, over the
+paths a wildcard pattern covers and reports the highest resulting permission
+level (review displays as read). Both default and -M/-m file arguments still
+validate through the filespec parser.
 
 -s SPEC handling:
 - non-super is refused first (805705769);
@@ -56,8 +58,19 @@ arguments still validate through the filespec parser.
 - valid-looking `//spec/...#N` without a spec depot: 822155366
   `Unintelligible revision specification '%arg%'.` with the path before #;
 - with a spec depot configured: warning 554768782 `%argc% - no file(s) at
-  that revision.` (historical snapshots are not stored; see 1844).
+  that revision.` (historical snapshots are not stored; see 1847).
+- wildcard path components in a validated spec report 822155275 before depot
+  resolution; left-to-right path components also report 822155274 (dot) and
+  822155273 (empty) where the reference does, and `./foo` / `./foo#1` /
+  `./foo@1` take the invalid-revision, unintelligible-spec and revision-char
+  paths respectively.
+
+The -m/-M and row-filter follow-up cases were verified on the loopback pair:
+wildcard `-M`/`-m` results follow each path's effective walk, and own
+non-super file queries omit fully excluded and owner-only rows while super
+`-a`/`-u other` and fileless queries keep raw rows.
 
 Tests: protects::tests covers the option/error matrix, the -m/-M cases above,
-spec validation, and canonical quoted table saving. The full server suite and
-scripts/parity-authz.sh (70/70) passed as recorded in 1843.
+the multi-path wildcard cases, row filtering, spec validation including
+wildcard and dot forms, and canonical quoted table saving. The full server
+suite and scripts/parity-authz.sh (70/70) passed as recorded in 1846.

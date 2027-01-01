@@ -24,16 +24,33 @@ Hidden and visible refusals now follow the reference server wording:
 - a user without the required level anywhere gets error 805705769:
   `You don't have permission for this operation.` (for example a list-only
   user printing or syncing, a read-only user opening, locking or unlocking);
-- wildcard operands omit hidden or unreadable files silently and report
-  no such file(s) when nothing visible matches.
+- wildcard operands with a readable/visible match omit hidden or read-denied
+  rows silently; when a wildcard operand matches only hidden or only
+  read-denied files, the command reports one operand-level warning carrying
+  the operand as typed (`%argc%` = `//depot/hidden/...`, `hidden/hid.txt#1`
+  and so on) instead of a concrete file or a no-such-file message. Hidden and
+  read-denied matches together report the read-denied warning first. Files
+  still list read-denied files because listing only needs list access.
+- `sizes` processes each operand on its own: non-summary hidden exact or
+  wildcard operands report warning 554768754 with the typed operand, missing
+  paths report warning 554768759 with the typed operand (`<path> - no such
+  file(s).`), and summary mode always prints the `%path% %fileCount% files
+  %fileSize% bytes` row with no hidden warning for either hidden or missing
+  paths.
+- `lock` checks visibility, then open membership, then write permission:
+  unopened existing, missing and write-denied paths report the operand-level
+  `not opened on this client` warning before any permission check, while an
+  open file whose write right is denied reports 285219095
+  `%depotFile% - no permission to lock file` with exit status 0. Unlock keeps
+  its existing open-membership order.
 
-Commands compared for hidden (`//depot/hidden.txt`), visible read-denied
-(`//depot/noread.txt`, `write` followed by `=read` denial), visible open-denied
-(`//depot/noopen.txt`) and missing paths: files, print, sync, edit, delete,
-lock, unlock, add, sizes. The loopback pair matched the reference server for
-all of these except the known residuals listed in 1847. `files //depot/...`
-and `print //depot/...` omit hidden/read-denied files and keep the readable
-rows.
+Commands compared for hidden (`//depot/hidden.txt`, `//depot/hidden/...`),
+visible read-denied (`//depot/noread.txt`, `write` followed by `=read`
+denial), visible open-denied (`//depot/noopen.txt`) and missing paths: files,
+print, sync, edit, delete, lock, unlock, add, sizes. The loopback pair matched
+the reference server for all of these except the explicit boundaries listed
+in 1847. `files //depot/...` and `print //depot/...` omit hidden/read-denied
+files and keep the readable rows.
 
 2. Right denials and opens
 
@@ -83,3 +100,28 @@ precondition no longer refuses them with another user's workspace name. A
 plain user with `P4CLIENT` naming the super user's workspace received their
 own rule rows, matching the reference server; workspace operations keep the
 fail-closed owner refusal.
+
+6. Review follow-up and corrected claims
+
+The earlier blanket claim that wildcard operands always omit hidden rows
+silently was too broad; the operand-level warning rules above replace it.
+Wildcard `protects -m`/`-M` now filters candidate rows by path intersection
+before evaluation. `-M` explores the nodes of the path-pattern product so
+paths covered by a wildcard are walked in table order with exclusions and
+`=read`/`=open`/`=write`/`=branch` rights applied per path; own `-m` only
+counts a grant whose path intersection with the queried pattern has some
+effective access, while `-a`/`-g`/`-u other` keep the raw highest grant.
+Own non-super file queries also omit rows whose matched path has final
+effective access `none` (fully excluded and owner-only rows), while fileless
+queries and super `-a`/`-u other` queries keep the raw rows.
+
+`-s` validation follows the reference order for the leading path shape,
+revision separators and left-to-right path components: wildcard components
+report 822155275, dot components report 822155274, an empty component reports
+822155273, `@` reports 822155271, an invalid revision reports 822155281, and
+a path that is not a valid depot filespec reports 822155366. `./foo` is an
+invalid revision while `./foo#1` reaches the unintelligible-filespec refusal;
+`//spec/...#0`, `//spec/...#1`, `//spec/*#1` and `//spec/a...b#1` report the
+wildcard refusal before depot resolution. Saving a protection table keeps
+`##`/`###` comment rows and drops single-`#` comment rows as the reference
+`protect -o` does.

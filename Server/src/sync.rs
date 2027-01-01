@@ -37,6 +37,8 @@ struct Step {
     over: Option<(String, u32)>,
     /// Only the note that the workspace has it goes: another file is there.
     forget: bool,
+    /// A read-denied open file: its refusal is still shown under `-q`.
+    read_denied: bool,
 }
 
 /// A local path to compare with others; Windows clients send both slashes.
@@ -82,16 +84,14 @@ fn plan(
     hidden_denied: &mut Vec<String>,
 ) -> Result<Vec<Step>, pick::Refusal> {
     let client = asker.client;
-    let exact = !is_pattern(&pick.pattern) && !pick.anywhere;
     let mine = st.opened.values().filter(|open| open.client == client);
     let opens: HashMap<&str, &str> = mine.map(|open| (open.depot_file.as_str(), open.action.as_str())).collect();
     let (mut steps, mut found, mut held) = (Vec::new(), false, false);
+    let (mut hidden_matched, mut denied_matched, mut readable_seen) = (false, false, false);
     let files = pick.files(st);
     for (depot, file) in &files {
         if !has_list_access(st, asker.user, depot) {
-            if exact {
-                hidden_denied.push(depot.to_string());
-            }
+            hidden_matched = true;
             continue;
         }
         if !has_read_access(st, asker.user, depot) {
@@ -114,17 +114,15 @@ fn plan(
                         open: Some(action.to_string()),
                         over: None,
                         forget: false,
+                        read_denied: true,
                     });
                     continue;
                 }
             }
-            if exact {
-                denied.push(depot.to_string());
-            } else {
-                found = true;
-            }
+            denied_matched = true;
             continue;
         }
+        readable_seen = true;
         let key = have_key(client, depot);
         let mut had = coming.get(*depot).copied().unwrap_or_else(|| {
             st.have.contains_key(&key).then(|| st.have_rev.get(&key).copied().unwrap_or(1))
@@ -146,6 +144,7 @@ fn plan(
                 open: open.map(str::to_string),
                 over: None,
                 forget: false,
+                read_denied: false,
             });
         }
         if want.is_none() && pick.ranged() {
@@ -170,7 +169,15 @@ fn plan(
             open: open.map(str::to_string),
             over: None,
             forget: false,
+            read_denied: false,
         });
+    }
+    if !readable_seen && steps.is_empty() {
+        if denied_matched {
+            denied.push(pick.typed.clone());
+        } else if hidden_matched {
+            hidden_denied.push(pick.typed.clone());
+        }
     }
     settle_places(st, client, &mut steps, coming, known);
     if steps.is_empty() && denied.is_empty() && hidden_denied.is_empty() && !found && (!held || pick.ranged()) {
@@ -450,7 +457,7 @@ fn sync_open_file(
     let (had, want) = (step.had.unwrap_or(0), step.want.unwrap_or(0));
     let work = format!("#{had}");
     if step.gone || want < had {
-        if quiet {
+        if quiet && !step.read_denied {
             return Ok(());
         }
         let action = step.open.as_deref().unwrap_or_default();
@@ -558,6 +565,7 @@ pub(super) fn send_again(
         open: open.then(String::new),
         over: None,
         forget: false,
+        read_denied: false,
     };
     send_file(stream, deferred, state, asker, &step, true)
 }
@@ -737,5 +745,98 @@ mod tests {
         st.have.insert(have_key("c", "//s/b/one"), "/w/one".into());
         st.have_rev.insert(have_key("c", "//s/b/one"), 1);
         assert!(planned(&st, &[("//s/b/...", "//c/...")]).contains(&("//s/a/one".into(), "/w/one".into(), "forget")));
+    }
+
+    #[test]
+    fn wildcard_warnings_and_quiet_open_read_denial() {
+        let mut st = default_state();
+        st.protects = "super user root * //...\n\
+write user u * //...\n\
+list user u * -//depot/hidden/...\n\
+write user u * //depot/noread/...\n\
+=read user u * -//depot/noread/...\n"
+            .to_string();
+        let record = || FileRecord {
+            head_rev: 1,
+            head_action: "add".into(),
+            ..Default::default()
+        };
+        for depot in [
+            "//depot/hidden/h.txt",
+            "//depot/noread/n.txt",
+            "//depot/public/p.txt",
+        ] {
+            st.files.insert(depot.into(), record());
+        }
+        VIEW_CTX.with(|view| {
+            *view.borrow_mut() = ViewCtx {
+                client: "c".into(),
+                root: "/w".into(),
+                rules: vec![ViewRule {
+                    depot: "//depot/...".into(),
+                    client: "//c/...".into(),
+                }],
+                ..Default::default()
+            }
+        });
+        let asker = Asker {
+            client: "c",
+            user: "u",
+            cwd: "/w",
+            prog: "",
+            root: "",
+            charset: Charset::Utf8,
+            resume: false,
+        };
+        let plan_for = |st: &State, pattern: &str| {
+            let pick = Pick::parse(st, "c", "/w", pattern).ok().unwrap();
+            let mut denied = Vec::new();
+            let mut hidden = Vec::new();
+            let steps = plan(
+                st,
+                &pick,
+                &asker,
+                false,
+                &HashMap::new(),
+                &mut None,
+                &mut denied,
+                &mut hidden,
+            )
+            .ok()
+            .unwrap();
+            (steps, denied, hidden)
+        };
+        let (_, denied, hidden) = plan_for(&st, "//depot/hidden/...");
+        assert!(denied.is_empty());
+        assert_eq!(hidden, ["//depot/hidden/..."]);
+        let (_, denied, hidden) = plan_for(&st, "//depot/noread/...");
+        assert_eq!(denied, ["//depot/noread/..."]);
+        assert!(hidden.is_empty());
+        let (_, denied, hidden) = plan_for(&st, "//depot/...");
+        assert!(denied.is_empty() && hidden.is_empty());
+
+        // An open file whose read right is denied is refused even under -q.
+        let local = "/w/noread/n.txt";
+        let open = OpenedFile {
+            client: "c".into(),
+            depot_file: "//depot/noread/n.txt".into(),
+            local_file: local.into(),
+            action: "edit".into(),
+            ..Default::default()
+        };
+        st.opened.insert(open_key("c", local), open);
+        let (steps, denied, hidden) = plan_for(&st, "//depot/noread/n.txt");
+        assert!(denied.is_empty() && hidden.is_empty());
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].read_denied && steps[0].gone);
+        let state = Arc::new(RwLock::new(st));
+        let mut out = Vec::new();
+        sync_open_file(&mut out, &state, &asker, &steps[0], false, true).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("318773591")
+                && text.contains("is opened for %action% and can't be deleted"),
+            "{text}"
+        );
     }
 }

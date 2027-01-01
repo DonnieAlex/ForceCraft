@@ -1,5 +1,7 @@
 //! The protections table: reading its rows, checking a new one, and `protects`.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use super::pick::{refuse, Pick, Refusal};
 use super::*;
 
@@ -93,11 +95,18 @@ impl Access {
     /// Apply one protection row to `path` (a concrete path or a wildcard test
     /// path). `none` gives nothing and takes nothing away.
     pub(super) fn apply(&mut self, rule: &Rule, path: &str) {
+        self.apply_matched(rule, depot_matches_strict(rule.path, path));
+    }
+
+    fn apply_matched(&mut self, rule: &Rule, matched: bool) {
+        if !matched {
+            return;
+        }
         let (mode, legacy_dash) = match rule.mode.strip_prefix('-') {
             Some(rest) => (rest, true),
             None => (rule.mode, false),
         };
-        if mode == "none" || !depot_matches_strict(rule.path, path) {
+        if mode == "none" {
             return;
         }
         if rule.exclude || legacy_dash {
@@ -171,6 +180,11 @@ pub(super) fn canonical(table: &str) -> String {
             continue;
         }
         if line.starts_with('#') {
+            // The reference server drops a lone `#` comment row when saving,
+            // while `##` and `###` rows are kept.
+            if !line.starts_with("##") {
+                continue;
+            }
             lines.push(line.to_string());
             continue;
         }
@@ -312,27 +326,208 @@ fn display_mode(mode: &str) -> &str {
     }
 }
 
-/// The effective access of `rules` to a wildcard pattern: the old maximum
-/// walk over a representative path that satisfies the pattern.
-fn effective_wildcard(rules: &[(usize, Rule)], pattern: &str, host: &str) -> String {
-    let everything = pattern.replace("...", "\u{1}/\u{1}").replace('*', "\u{1}");
-    let (mut best, mut any) = ("none", false);
+/// One token of a protection path pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GlobToken {
+    Char(char),
+    Star,
+    Any,
+}
+
+fn glob_tokens(pattern: &str) -> Vec<GlobToken> {
+    let folded = if case_insensitive() { fold_case_name(pattern) } else { pattern.to_string() };
+    let chars: Vec<char> = folded.chars().collect();
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let ch = chars[at];
+        if ch == '.' && chars.get(at + 1) == Some(&'.') && chars.get(at + 2) == Some(&'.') {
+            tokens.push(GlobToken::Any);
+            at += 3;
+        } else if ch == '*' {
+            tokens.push(GlobToken::Star);
+            at += 1;
+        } else if ch == '%'
+            && chars.get(at + 1) == Some(&'%')
+            && chars.get(at + 2).is_some_and(|next| next.is_ascii_digit())
+        {
+            tokens.push(GlobToken::Star);
+            at += 3;
+        } else {
+            tokens.push(GlobToken::Char(ch));
+            at += 1;
+        }
+    }
+    tokens
+}
+
+fn glob_closure(tokens: &[GlobToken], starts: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    let mut seen = vec![false; tokens.len() + 1];
+    let mut queue = VecDeque::new();
+    for pos in starts {
+        if pos <= tokens.len() && !seen[pos] {
+            seen[pos] = true;
+            queue.push_back(pos);
+        }
+    }
+    while let Some(pos) = queue.pop_front() {
+        if matches!(tokens.get(pos), Some(GlobToken::Star | GlobToken::Any)) && pos + 1 <= tokens.len() && !seen[pos + 1] {
+            seen[pos + 1] = true;
+            queue.push_back(pos + 1);
+        }
+    }
+    (0..=tokens.len()).filter(|pos| seen[*pos]).collect()
+}
+
+fn glob_step(tokens: &[GlobToken], states: &[usize], ch: char) -> Vec<usize> {
+    let mut next = Vec::new();
+    for &pos in states {
+        match tokens.get(pos) {
+            Some(GlobToken::Char(expected)) if *expected == ch => next.push(pos + 1),
+            Some(GlobToken::Star) if ch != '/' => next.push(pos),
+            Some(GlobToken::Any) => next.push(pos),
+            _ => {}
+        }
+    }
+    glob_closure(tokens, next)
+}
+
+fn level_rank(level: &str) -> usize {
+    match level {
+        "list" => 1,
+        "read" | "review" => 2,
+        "open" => 3,
+        "write" => 4,
+        "admin" => 5,
+        "super" => 6,
+        _ => 0,
+    }
+}
+
+fn component_index(
+    components: &mut Vec<Vec<GlobToken>>,
+    indices: &mut HashMap<Vec<GlobToken>, usize>,
+    pattern: &str,
+) -> usize {
+    let tokens = glob_tokens(pattern);
+    if let Some(index) = indices.get(&tokens) {
+        return *index;
+    }
+    let index = components.len();
+    indices.insert(tokens.clone(), index);
+    components.push(tokens);
+    index
+}
+
+/// The highest effective level over paths that match every required pattern.
+/// All matching rules are walked in table order for each path; the regular
+/// path patterns are explored as a finite product automaton so exclusions and
+/// right denials are evaluated per concrete path instead of on the patterns.
+fn best_access_level(
+    rules: &[(usize, Rule)],
+    host: &str,
+    required: &[&str],
+) -> Option<&'static str> {
+    let mut components: Vec<Vec<GlobToken>> = Vec::new();
+    let mut indices: HashMap<Vec<GlobToken>, usize> = HashMap::new();
+    let required_components: Vec<usize> = required
+        .iter()
+        .map(|pattern| component_index(&mut components, &mut indices, pattern))
+        .collect();
+    let mut rule_entries: Vec<(&Rule, usize)> = Vec::new();
     for (_, rule) in rules {
         if !host_matches(rule.host, host) {
             continue;
         }
-        if rule.exclude {
-            if !rule.mode.starts_with('=') && depot_matches_strict(rule.path, &everything) {
-                any = false;
-            }
-        } else {
-            any = true;
-            if rank(rule.mode) > rank(best) {
-                best = rule.mode;
+        if !required.iter().all(|pattern| meet(rule.path, pattern)) {
+            continue;
+        }
+        let component = component_index(&mut components, &mut indices, rule.path);
+        rule_entries.push((rule, component));
+    }
+    let mut required_mask = vec![false; components.len()];
+    for index in &required_components {
+        required_mask[*index] = true;
+    }
+    let mut literal = HashSet::new();
+    for component in &components {
+        for token in component {
+            if let GlobToken::Char(ch) = token {
+                literal.insert(*ch);
             }
         }
     }
-    if any { display_mode(best) } else { "none" }.to_string()
+    let mut alphabet: Vec<char> = literal.iter().copied().collect();
+    alphabet.sort_unstable();
+    if !literal.contains(&'/') {
+        alphabet.push('/');
+    }
+    let mut other = '\u{0}';
+    while literal.contains(&other) || other == '/' {
+        other = char::from_u32(other as u32 + 1).unwrap_or('\u{10FFFF}');
+    }
+    alphabet.push(other);
+    alphabet.dedup();
+
+    let start: Vec<Vec<usize>> = components.iter().map(|tokens| glob_closure(tokens, [0])).collect();
+    let mut visited: HashSet<Vec<Vec<usize>>> = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start.clone());
+    queue.push_back(start);
+    let mut best: Option<&'static str> = None;
+    let mut best_rank = 0usize;
+    while let Some(state) = queue.pop_front() {
+        if required_components
+            .iter()
+            .all(|index| state[*index].contains(&components[*index].len()))
+        {
+            let mut access = Access::default();
+            for (rule, component) in &rule_entries {
+                let matched = state[*component].contains(&components[*component].len());
+                access.apply_matched(rule, matched);
+            }
+            let level = access.level();
+            let rank = level_rank(level);
+            if best.is_none() || rank > best_rank {
+                best = Some(level);
+                best_rank = rank;
+            }
+        }
+        for &ch in &alphabet {
+            let mut next = Vec::with_capacity(components.len());
+            let mut alive = true;
+            for (index, tokens) in components.iter().enumerate() {
+                let stepped = glob_step(tokens, &state[index], ch);
+                if required_mask[index] && stepped.is_empty() {
+                    alive = false;
+                    break;
+                }
+                next.push(stepped);
+            }
+            if !alive {
+                continue;
+            }
+            if visited.insert(next.clone()) {
+                queue.push_back(next);
+            }
+        }
+    }
+    best
+}
+
+/// Whether the rules give any effective access on a path matching both
+/// patterns.
+fn accessible_between(rules: &[(usize, Rule)], host: &str, left: &str, right: &str) -> bool {
+    best_access_level(rules, host, &[left, right]).is_some_and(|level| level_rank(level) > 0)
+}
+
+/// The effective access of `rules` to a wildcard pattern: the highest level
+/// reached on any concrete path the pattern covers.
+fn effective_wildcard(rules: &[(usize, Rule)], pattern: &str, host: &str) -> String {
+    best_access_level(rules, host, &[pattern])
+        .map(display_mode)
+        .unwrap_or("none")
+        .to_string()
 }
 
 /// The access after walking `rules` in order for one path.
@@ -348,13 +543,23 @@ fn access_for_rows(rules: &[(usize, Rule)], path: &str, host: &str) -> Access {
 }
 
 /// The highest granted mode, ignoring exclusions, for exact or wildcard paths.
-fn raw_highest(rules: &[(usize, Rule)], pattern: &str, host: &str) -> String {
+/// For an own `-m` query a grant only counts when its path intersection with
+/// the queried pattern has some effective access.
+fn raw_highest(
+    rules: &[(usize, Rule)],
+    pattern: &str,
+    host: &str,
+    accessible_only: bool,
+) -> String {
     let (mut best, mut any) = ("none", false);
     for (_, rule) in rules {
         if !host_matches(rule.host, host) {
             continue;
         }
         if rule.exclude || !meet(rule.path, pattern) {
+            continue;
+        }
+        if accessible_only && !accessible_between(rules, host, pattern, rule.path) {
             continue;
         }
         any = true;
@@ -370,7 +575,7 @@ fn effective(rules: &[(usize, Rule)], pattern: &str, host: &str) -> String {
     if is_pattern(pattern) {
         effective_wildcard(rules, pattern, host)
     } else {
-        access_for_rows(rules, pattern, host).level().to_string()
+        display_mode(access_for_rows(rules, pattern, host).level()).to_string()
     }
 }
 
@@ -445,14 +650,15 @@ fn asked(args: &[String]) -> Result<Asked, (Refusal, bool)> {
 
 /// What is wrong with a `-s` specification, if anything.
 fn spec_refusal(spec: &str) -> Option<Refusal> {
-    let relative = !spec.starts_with('/')
-        || spec.split('/').any(|part| part == "." || part == "..");
-    if relative {
-        return Some((
+    let relative = |text: &str| {
+        Some((
             "822155274",
             "Relative paths (., ..) not allowed in '%id%'.",
-            vec![("id", spec.to_string())],
-        ));
+            vec![("id", text.to_string())],
+        ))
+    };
+    if !(spec.starts_with("//") || spec.starts_with('/') || spec.starts_with("./")) {
+        return relative(spec);
     }
     if spec.contains('@') {
         return Some((
@@ -461,18 +667,53 @@ fn spec_refusal(spec: &str) -> Option<Refusal> {
             vec![("id", spec.to_string())],
         ));
     }
-    let valid = spec.rsplit_once('#').is_some_and(|(path, rev)| {
-        !path.is_empty()
-            && !path.contains('#')
-            && !rev.is_empty()
-            && rev.bytes().all(|byte| byte.is_ascii_digit())
-    });
-    if !valid {
+    let Some((path, rev)) = spec.rsplit_once('#') else {
         return Some((
             "822155281",
             "Invalid revision number '%rev%'.",
             vec![("rev", spec.to_string())],
         ));
+    };
+    if path.is_empty()
+        || path.contains('#')
+        || rev.is_empty()
+        || !rev.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Some((
+            "822155281",
+            "Invalid revision number '%rev%'.",
+            vec![("rev", spec.to_string())],
+        ));
+    }
+    let rest = if let Some(rest) = path.strip_prefix("//") {
+        rest
+    } else if let Some(rest) = path.strip_prefix('/') {
+        rest
+    } else if let Some(rest) = path.strip_prefix("./") {
+        rest
+    } else {
+        path
+    };
+    if !rest.is_empty() {
+        for part in rest.split('/') {
+            if part.is_empty() {
+                return Some((
+                    "822155273",
+                    "Null directory (//) not allowed in '%id%'.",
+                    vec![("id", spec.to_string())],
+                ));
+            }
+            if part == "." || part == ".." {
+                return relative(spec);
+            }
+            if part.contains('*') || part.contains("...") {
+                return Some((
+                    "822155275",
+                    "Wildcards (*, %%%%x, ...) not allowed in '%id%'.",
+                    vec![("id", spec.to_string())],
+                ));
+            }
+        }
     }
     None
 }
@@ -505,13 +746,13 @@ pub(super) fn answer(
         if let Some(refusal) = spec_refusal(spec) {
             say(stream, &refusal, &[], &[])?;
         } else {
+            let path = spec.rsplit_once('#').map_or(spec.as_str(), |(path, _)| path);
             let has_spec_depot = state
                 .read_ok()
                 .depots
                 .values()
                 .any(|depot| depot.kind == "spec");
-            if !has_spec_depot {
-                let path = spec.split_once('#').map_or(spec.as_str(), |(path, _)| path);
+            if !path.starts_with("//") || !has_spec_depot {
                 send_message_line(
                     stream,
                     "822155366",
@@ -524,7 +765,7 @@ pub(super) fn answer(
                 send_message_line(
                     stream,
                     "554768782",
-                    "%argc% - no file(s) at that revision.",
+                    "[%argc% - no|No] file(s) at that revision.",
                     &[("argc", spec)],
                 )?;
             }
@@ -554,6 +795,11 @@ pub(super) fn answer(
     let others_target = asked.all
         || asked.group.is_some()
         || asked.user.as_deref().is_some_and(|target| target != user);
+    let caller_super = {
+        let st = state.read_ok();
+        is_super_user(&st, user)
+    };
+    let filter_own_rows = !others_target && !caller_super && !asked.files.is_empty();
     let whole = String::new();
     for typed in asked.files.iter().chain(asked.files.is_empty().then_some(&whole)) {
         let refusal = {
@@ -581,16 +827,24 @@ pub(super) fn answer(
             let perm = if asked.strict_highest {
                 effective(&rows, &pattern, &effective_host)
             } else if others_target {
-                raw_highest(&rows, &pattern, &effective_host)
-            } else if effective(&rows, &pattern, &effective_host) == "none" {
-                "none".to_string()
+                raw_highest(&rows, &pattern, &effective_host, false)
             } else {
-                raw_highest(&rows, &pattern, &effective_host)
+                raw_highest(&rows, &pattern, &effective_host, true)
             };
             send_message_line(stream, "285219268", "%perm%", &[("perm", &perm)])?;
             continue;
         }
-        for (number, rule) in rows.iter().filter(|row| near(row)) {
+        let keep = |row: &(usize, Rule)| {
+            if !near(row) {
+                return false;
+            }
+            if filter_own_rows {
+                accessible_between(&rows, &effective_host, &pattern, row.1.path)
+            } else {
+                true
+            }
+        };
+        for (number, rule) in rows.iter().filter(|row| keep(row)) {
             let values = [
                 ("perm", rule.mode),
                 ("isgroup", if rule.group { "group" } else { "user" }),
@@ -778,7 +1032,7 @@ mod tests {
             ("u", "-g g", "read//depot/r/..."),
             ("u", "-g none", ""),
             ("u", "", "write//... super//..."),
-            ("v", "//depot/r/* //depot/x/a", "write//... read//depot/r/... write//... list-//depot/x/..."),
+            ("v", "//depot/r/* //depot/x/a", "write//... read//depot/r/..."),
             ("v", "-m", "write"),
             ("v", "-M", "write"),
             ("v", "-m //depot/x/a //depot/x/y/z //depot/x/...", "none none none"),
@@ -801,6 +1055,16 @@ mod tests {
             ("u", "-s //spec/1", "822155281"),
             ("u", "-s //spec/...@1", "822155271"),
             ("u", "-s //spec/1#1", "822155366"),
+            ("u", "-s ./foo", "822155281"),
+            ("u", "-s ./foo#1", "822155366"),
+            ("u", "-s ./foo@1", "822155271"),
+            ("u", "-s ../foo#1", "822155274"),
+            ("u", "-s /./foo#1", "822155274"),
+            ("u", "-s .//foo#1", "822155273"),
+            ("u", "-s //spec/...#0", "822155275"),
+            ("u", "-s //spec/...#1", "822155275"),
+            ("u", "-s //spec/*#1", "822155275"),
+            ("u", "-s //spec/a...b#1", "822155275"),
             ("u", "-a -u v", "805379411"),
             ("u", "-u", "822150149"),
             ("u", "-x", "822150148"),
@@ -812,10 +1076,10 @@ mod tests {
 
     #[test]
     fn quoted_table_values_are_canonicalised() {
-        let input = "super user super * //...\n## note\nwrite user \"v\" * \"//depot/a b.txt\" ## why\nlist group \"g h\" \"10.0.0.1, 127.*\" \"-//depot/c d\"\n\nread user v * \"//depot/plain.txt\"";
+        let input = "super user super * //...\n# single\n#no-space\n## note\n### triple\nwrite user \"v\" * \"//depot/a b.txt\" ## why\nlist group \"g h\" \"10.0.0.1, 127.*\" \"-//depot/c d\"\n\nread user v * \"//depot/plain.txt\"";
         assert_eq!(
             canonical(input),
-            "super user super * //...\n## note\nwrite user v * \"//depot/a b.txt\"\t## why\nlist group g_h 10.0.0.1,_127.* \"-//depot/c d\"\nread user v * //depot/plain.txt"
+            "super user super * //...\n## note\n### triple\nwrite user v * \"//depot/a b.txt\"\t## why\nlist group g_h 10.0.0.1,_127.* \"-//depot/c d\"\nread user v * //depot/plain.txt"
         );
         let parsed: Vec<String> = rules(&canonical(input))
             .map(|(_, rule)| format!("{} {} {} {} {} {}", rule.mode, rule.group, rule.who, rule.host, rule.exclude, rule.path))
@@ -885,20 +1149,116 @@ mod tests {
             },
         );
         let state = Arc::new(RwLock::new(st));
+        let ask = |spec: &str| -> Vec<String> {
+            let mut msg = Message::new();
+            msg.put("func", "user-protects").put("", "-s").put("", spec);
+            let mut out = Vec::new();
+            answer(&mut out, &state, ("c", "u", "/w"), &msg).unwrap();
+            let (mut input, mut codes) = (out.as_slice(), Vec::new());
+            while let Some(message) = decode(&mut input).unwrap() {
+                let code = message.get_str("code0").unwrap_or_default();
+                if !code.is_empty() {
+                    codes.push(code.to_string());
+                }
+            }
+            codes
+        };
+        for (spec, want) in [
+            ("//spec/1#1", "554768782"),
+            ("//spec/...#1", "822155275"),
+            ("//spec/*#1", "822155275"),
+            ("//spec/a...b#1", "822155275"),
+            ("./foo#1", "822155366"),
+            ("./foo", "822155281"),
+            ("./foo@1", "822155271"),
+        ] {
+            assert_eq!(ask(spec), [want], "{spec}");
+        }
+    }
+
+    fn protects_answer(table: &str, user: &str, args: &str) -> String {
+        let mut st = default_state();
+        st.protects = table.to_string();
+        let state = Arc::new(RwLock::new(st));
         let mut msg = Message::new();
         msg.put("func", "user-protects");
-        for arg in ["-s", "//spec/1#1"] {
-            msg.put("", arg);
-        }
+        args.split_whitespace().for_each(|arg| {
+            let _ = msg.put("", arg);
+        });
         let mut out = Vec::new();
-        answer(&mut out, &state, ("c", "u", "/w"), &msg).unwrap();
-        let (mut input, mut codes) = (out.as_slice(), Vec::new());
+        answer(&mut out, &state, ("c", user, "/w"), &msg).unwrap();
+        let (mut input, mut said) = (out.as_slice(), Vec::new());
         while let Some(message) = decode(&mut input).unwrap() {
-            let code = message.get_str("code0").unwrap_or_default();
-            if !code.is_empty() {
-                codes.push(code.to_string());
+            let get = |name: &str| message.get_str(name).unwrap_or_default().to_string();
+            match get("code0").as_str() {
+                "369105336" => said.push(format!("{}{}{}", get("perm"), get("mapFlag"), get("depotFile"))),
+                "285219268" => said.push(get("perm")),
+                "" => {}
+                code => said.push(code.to_string()),
             }
         }
-        assert_eq!(codes, ["554768782"]);
+        said.join(" ")
+    }
+
+    #[test]
+    fn wildcard_effective_and_own_m_results_follow_paths() {
+        let table = "super user super * //...\n\
+read user plain * //depot/a/...\n\
+write user plain * //depot/b/...\n\
+=write user plain * -//depot/b/file.txt\n\
+review user plain * //depot/c/...\n\
+admin user plain * //depot/d/...\n";
+        for (who, args, want) in [
+            ("plain", "-M //depot/a/...", "read"),
+            ("plain", "-m //depot/a/...", "read"),
+            ("plain", "-M //depot/b/...", "write"),
+            ("plain", "-m //depot/b/...", "write"),
+            ("plain", "-M //depot/b/file.txt", "open"),
+            ("plain", "-m //depot/b/file.txt", "write"),
+            ("plain", "-M //depot/c/...", "read"),
+            ("plain", "-m //depot/c/...", "review"),
+            ("plain", "-M //depot/...", "admin"),
+            ("plain", "-m //depot/...", "admin"),
+            ("plain", "-M //depot/missing/...", "none"),
+            ("plain", "-m //depot/missing/...", "none"),
+            ("super", "-M -u plain //depot/b/file.txt", "open"),
+            ("super", "-m -u plain //depot/b/file.txt", "write"),
+            ("super", "-M -u plain //depot/missing/...", "none"),
+            ("super", "-m -u plain //depot/missing/...", "none"),
+            ("super", "-M -u plain //depot/...", "admin"),
+            ("super", "-m -u plain //depot/...", "admin"),
+        ] {
+            assert_eq!(protects_answer(table, who, args), want, "{who} {args}");
+        }
+    }
+
+    #[test]
+    fn own_file_queries_omit_rows_without_effective_access() {
+        let table = "super user super * //...\n\
+write user plain * //depot/only/...\n\
+write user plain * -//depot/only/...\n\
+read user plain * //depot/other/...\n\
+owner user plain * //depot/owner/...\n";
+        for (who, args, want) in [
+            ("plain", "//depot/only/...", ""),
+            ("plain", "//depot/owner/...", ""),
+            ("plain", "//depot/other/...", "read//depot/other/..."),
+            ("plain", "//depot/...", "read//depot/other/..."),
+            ("plain", "-m //depot/only/...", "none"),
+            ("plain", "-M //depot/only/...", "none"),
+            ("plain", "-m //depot/...", "read"),
+            ("plain", "-M //depot/...", "read"),
+            ("plain", "", "write//depot/only/... write-//depot/only/... read//depot/other/... owner//depot/owner/..."),
+            ("super", "-u plain //depot/only/...", "write//depot/only/... write-//depot/only/..."),
+            ("super", "-m -u plain //depot/only/...", "write"),
+            ("super", "-M -u plain //depot/only/...", "none"),
+            (
+                "super",
+                "-a //depot/...",
+                "super//... write//depot/only/... write-//depot/only/... read//depot/other/... owner//depot/owner/...",
+            ),
+        ] {
+            assert_eq!(protects_answer(table, who, args), want, "{who} {args}");
+        }
     }
 }

@@ -3,24 +3,30 @@ Date: 2027-01-01   Linux x86_64. Reference server 2026.2, build 3151160,
 observed from the outside only. Every release tag remains a testing-only build
 not for production or important data.
 
-Residuals left outside this issue's owned regions:
+Residuals left outside this issue's owned regions or deliberately bounded:
 - fstat and filelog handlers are owned by the move/history issue (#742). In
   this branch a hidden exact path through fstat still emits nothing and
   through filelog emits `no such file(s)` with exit status 1; the reference
   server emits warning 554768754 `protected namespace - access denied.` with
   exit status 0, and for a wildcard or missing path emits warning 554768759
-  `no such file(s).` with exit status 0. File listings, print, sync, edit,
-  delete, lock, unlock, add and sizes in the owned call sites do match the
-  reference wording.
+  `no such file(s).` with exit status 0. In the owned call sites, files,
+  print, sync, edit, delete, lock, unlock, add and sizes match the reference
+  wording for the hidden/read-denied operand cases recorded in 1844.
 - The revert handler is also outside this issue's owned call sites. An open
   file whose read right is denied still refuses revert with the command-level
   permission error here, while the reference server reverts it. Diff of an
   open or read-denied file also remains handler-specific.
+- Sync of a wildcard read-denied operand whose files are already in the
+  workspace still reports the operand-level permission warning here, while
+  the reference server emits deletion rows for those already-held files in
+  that setup. A fresh workspace wildcard and the exact, open-file and quiet
+  paths match the operand warning / open-file refusal wording.
 - Historical protect-spec snapshots are not persisted in a spec depot. The
-  -s option now validates its argument, checks for a configured spec depot,
-  and matches the reference errors and missing-file warning, but a valid
-  spec revision always resolves to "no file(s) at that revision." rather than
-  replaying an old table.
+  -s option validates its argument, including wildcard, dot, empty-component
+  and leading `./` forms, checks for a configured spec depot, and matches the
+  reference errors and missing-file warning, but a valid spec revision always
+  resolves to "no file(s) at that revision." rather than replaying an old
+  table.
 - Stream protection lines and the streamspec configurable are not implemented.
   -S and -A are accepted with the reference conflict rules; -S returns no
   rows and -A returns the file rows for tables without stream lines.
@@ -31,8 +37,17 @@ Residuals left outside this issue's owned regions:
 
 Decisions:
 - The protections table is canonicalised when saved (quotes, spaces in
-  non-path fields, comments), matching the reference protect form while
-  keeping the server's own form header prose.
+  non-path fields, `##`/`###` comment rows kept and single-`#` rows dropped),
+  matching the reference protect form while keeping the server's own form
+  header prose.
+- Own wildcard `protects -M`/`-m` evaluates paths covered by the pattern in
+  table order, including exclusions and rights; own non-super file queries
+  omit rows without effective access, while fileless and super `-a`/`-u other`
+  queries keep raw rows.
+- Lock now orders visibility, open membership and write permission, reporting
+  285219095 for an open write-denied file; wildcard hidden/read-denied operand
+  warnings carry the typed operand in files, print, sync, edit, delete, add,
+  lock, unlock and sizes.
 - Rights are tracked as capabilities in table order: a later grant restores
   the rights it includes; a later exclusion removes them. =write reduces the
   reported level to open; =read and =open keep the level and remove only their
@@ -43,8 +58,11 @@ Decisions:
   without an owner note): the script was updated only to reflect the corrected
   reference behaviour. Three hidden-path print cases now check "protected
   namespace - access denied", and run_action counts a file-level permission
-  warning (which exits 0 on the reference protocol) as denied. The case count
-  and all 70 outcomes stay the same; no fail-closed action was loosened.
+  warning (which exits 0 on the reference protocol) as denied. The lock
+  permission-ordering fix also changed the unopened open-only lock case from
+  denied to allowed, matching the reference server's "not opened on this
+  client" warning with exit 0. The case count and all 70 outcomes stay the
+  same; no fail-closed action was loosened.
 - The 12 forms and negative cases from 1837 stay covered by unit and live
   checks; the protection table validation still refuses unreadable rows with
   line numbers and a table without a super entry.

@@ -18168,7 +18168,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-sizes" => {
-                send_sizes(&mut stream, state, root, &msg, &user, metadata_store_reads())?
+                send_sizes_at(&mut stream, state, root, &msg, &user, metadata_store_reads(), &cwd)?
             }
 
             "user-label" => {
@@ -19018,7 +19018,33 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let explicit_type = flag_value(&args, "-t");
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let forced = args.iter().any(|a| *a == b"-f".as_slice());
-                let files = file_operands(&args, &["-t", "-c"]);
+                let mut files = file_operands(&args, &["-t", "-c"]);
+                let mut kept = Vec::new();
+                for arg in files.drain(..) {
+                    if is_pattern(&arg) {
+                        let pattern = depot_for(&cwd, &arg);
+                        let (hidden, visible) = {
+                            let st = state.read_ok();
+                            let (mut hidden, mut visible) = (false, false);
+                            for depot in st.files.keys() {
+                                if depot_matches(&pattern, depot) {
+                                    if has_list_access(&st, &user, depot) {
+                                        visible = true;
+                                    } else {
+                                        hidden = true;
+                                    }
+                                }
+                            }
+                            (hidden, visible)
+                        };
+                        if hidden && !visible {
+                            send_hidden_path(&mut stream, &arg)?;
+                            continue;
+                        }
+                    }
+                    kept.push(arg);
+                }
+                let files = kept;
                 let change = match open_change(&state.read_ok(), &args, &user, &client) {
                     Ok(change) => change,
                     Err(number) => {
@@ -19055,16 +19081,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let (hidden, allowed) = {
                         let st = state.write_ok();
                         (
-                            hidden_path(&st, &user, &depot),
+                            !has_list_access(&st, &user, &depot),
                             has_open_access(&st, &user, &depot),
                         )
                     };
                     if hidden {
-                        send_hidden_path(&mut stream, &depot)?;
+                        send_hidden_path(&mut stream, &arg)?;
                         continue;
                     }
                     if !allowed {
-                        send_file_permission_denied(&mut stream, &depot)?;
+                        send_file_permission_denied(&mut stream, &arg)?;
                         continue;
                     }
                     // Add is only for a path that is not in the depot and is
@@ -19237,7 +19263,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let pattern = depot_for(&cwd, &folder);
                 let mut found: Vec<String> = (0..)
                     .map_while(|i| msg.get_str(&format!("file{i}")).map(str::to_string))
-                    .filter(|file| depot_matches(&pattern, &depot_for(&cwd, file)))
+                    .filter(|file| {
+                        let depot = depot_for(&cwd, file);
+                        let st = state.read_ok();
+                        depot_matches(&pattern, &depot) && has_list_access(&st, &user, &depot)
+                    })
                     .collect();
                 if found.is_empty() {
                     let text = "[%argc% - no|No] such file(s).";
@@ -19288,14 +19318,49 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let mut files = Vec::new();
                 for arg in file_operands(&args, &["-t", "-c"]) {
-                    if !is_pattern(&arg) {
-                        let depot = depot_for(&cwd, &arg);
+                    let operand_pattern = depot_for(&cwd, &arg);
+                    if is_pattern(&arg) {
+                        let (hidden, visible, openable) = {
+                            let st = state.read_ok();
+                            let (mut hidden, mut visible, mut openable) = (false, false, false);
+                            for depot in st.files.keys() {
+                                if !depot_matches(&operand_pattern, depot) {
+                                    continue;
+                                }
+                                if !has_list_access(&st, &user, depot) {
+                                    hidden = true;
+                                } else {
+                                    visible = true;
+                                    if has_open_access(&st, &user, depot) {
+                                        openable = true;
+                                    }
+                                }
+                            }
+                            (hidden, visible, openable)
+                        };
+                        if hidden && !visible {
+                            if arg.starts_with("//") {
+                                send_hidden_path(&mut stream, &arg)?;
+                            } else {
+                                send_file_permission_denied(&mut stream, &arg)?;
+                            }
+                            continue;
+                        }
+                        if visible && !openable {
+                            send_file_permission_denied(&mut stream, &arg)?;
+                            continue;
+                        }
+                    } else {
                         let hidden = {
                             let st = state.read_ok();
-                            hidden_path(&st, &user, &depot)
+                            hidden_path(&st, &user, &operand_pattern)
                         };
                         if hidden {
-                            send_hidden_path(&mut stream, &depot)?;
+                            if arg.starts_with("//") {
+                                send_hidden_path(&mut stream, &arg)?;
+                            } else {
+                                files.push(arg);
+                            }
                             continue;
                         }
                     }
@@ -19305,7 +19370,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     }
                     // Only files the workspace has, or has open.
-                    let held = held_by_operand(&state.read_ok(), &client, &cwd, &arg);
+                    let held_all = held_by_operand(&state.read_ok(), &client, &cwd, &arg);
+                    let held: Vec<String> = if is_pattern(&arg) {
+                        let st = state.read_ok();
+                        held_all
+                            .into_iter()
+                            .filter(|depot| has_list_access(&st, &user, depot))
+                            .collect()
+                    } else {
+                        held_all
+                    };
                     if held.is_empty() && VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) {
                         let text = "[%argc% - file(s)|File(s)] not on client.";
                         send_message_line(&mut stream, "554768760", text, &[("argc", &arg)])?;
@@ -19339,17 +19413,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let (hidden, allowed, target_exists) = {
                     let st = state.write_ok();
                     (
-                        hidden_path(&st, &user, &depot),
+                        arg.starts_with("//") && hidden_path(&st, &user, &depot),
                         has_open_access(&st, &user, &depot),
                         open_target_exists(&st, &client, &depot, &local, allow_local_io),
                     )
                 };
                 if hidden {
-                    send_hidden_path(&mut stream, &depot)?;
+                    send_hidden_path(&mut stream, &arg)?;
                     continue;
                 }
                 if !allowed {
-                    send_file_permission_denied(&mut stream, &depot)?;
+                    send_file_permission_denied(&mut stream, &arg)?;
                     continue;
                 }
                 if !target_exists {
@@ -22320,17 +22394,51 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let depot = depot_for(&cwd, &arg);
                         let hidden = {
                             let st = state.read_ok();
-                            hidden_path(&st, &user, &depot)
+                            arg.starts_with("//") && hidden_path(&st, &user, &depot)
                         };
                         if hidden {
-                            send_hidden_path(&mut stream, &depot)?;
+                            send_hidden_path(&mut stream, &arg)?;
                             continue;
                         }
                         files.push((local_for(&cwd, &arg), depot, arg));
                         continue;
                     }
-                    let (open, missed) =
-                        opened_by_operands(&state.read_ok(), &client, &cwd, std::slice::from_ref(&arg), None);
+                    if arg.starts_with("//") {
+                        let pattern = depot_for(&cwd, &arg);
+                        let (hidden, visible) = {
+                            let st = state.read_ok();
+                            let mut hidden = false;
+                            let mut visible = false;
+                            for depot in st.files.keys() {
+                                if depot_matches(&pattern, depot) {
+                                    if has_list_access(&st, &user, depot) {
+                                        visible = true;
+                                    } else {
+                                        hidden = true;
+                                    }
+                                }
+                            }
+                            (hidden, visible)
+                        };
+                        if hidden && !visible {
+                            send_hidden_path(&mut stream, &arg)?;
+                            continue;
+                        }
+                    }
+                    let (open, missed) = {
+                        let st = state.read_ok();
+                        let (open, missed) =
+                            opened_by_operands(&st, &client, &cwd, std::slice::from_ref(&arg), None);
+                        if arg.starts_with("//") {
+                            let open: Vec<OpenedFile> = open
+                                .into_iter()
+                                .filter(|o| has_list_access(&st, &user, &o.depot_file))
+                                .collect();
+                            (open, missed)
+                        } else {
+                            (open, missed)
+                        }
+                    };
                     files.extend(open.into_iter().map(|o| (o.local_file, o.depot_file, arg.clone())));
                     for path in missed {
                         let text = "[%argc% - file(s)|File(s)] not opened on this client.";
@@ -22339,15 +22447,34 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                 }
                 for (local, depot, arg) in files {
+                    let matches_open = {
+                        let st = state.read_ok();
+                        st.opened
+                            .get(&open_key(&client, &local))
+                            .is_some_and(|o| o.depot_file == depot)
+                    };
+                    if !matches_open {
+                        send_message_line(
+                            &mut stream,
+                            "554768766",
+                            "[%argc% - file(s)|File(s)] not opened on this client.",
+                            &[("argc", &arg)],
+                        )?;
+                        continue;
+                    }
                     if lock {
                         let allowed = {
-                            let st = state.write_ok();
+                            let st = state.read_ok();
                             has_write_access(&st, &user, &depot)
                         };
                         if !allowed {
-                            send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                            send_release(&mut stream)?;
-                            continue 'session;
+                            send_message_line(
+                                &mut stream,
+                                "285219095",
+                                "%depotFile% - no permission to lock file",
+                                &[("depotFile", &depot)],
+                            )?;
+                            continue;
                         }
                     }
                     let authority_epoch = server_epoch(root);
@@ -33407,7 +33534,6 @@ fn resolve_listing_operands(func: &str, cwd: &str, msg: &mut Message) {
         "user-files"
             | "user-print"
             | "user-filelog"
-            | "user-sizes"
             | "user-changes"
             | "user-changelists"
     ) {
@@ -34721,6 +34847,34 @@ fn send_files(
             }
         }
     }
+    // A pattern whose matches are all hidden gets one operand-level warning;
+    // a pattern with any visible match omits hidden rows silently.
+    let warnings: Vec<(FileWarning, String)> = {
+        let st = state.read_ok();
+        patterns
+            .iter()
+            .filter_map(|pattern| {
+                if pattern.is_empty() || is_super_user(&st, user) {
+                    return None;
+                }
+                let (mut hidden, mut visible) = (false, false);
+                for depot in st.files.keys() {
+                    if !(depot_matches(pattern, depot) || bare_name_eq(pattern, depot)) {
+                        continue;
+                    }
+                    if has_list_access(&st, user, depot) {
+                        visible = true;
+                    } else {
+                        hidden = true;
+                    }
+                }
+                (hidden && !visible).then(|| (FileWarning::Hidden, pattern.clone()))
+            })
+            .collect()
+    };
+    for (warning, path) in &warnings {
+        send_file_warning(stream, *warning, path)?;
+    }
     // Stream compact rows in depot order. `-m` is applied by the selector, so
     // an unconstrained listing never builds a full result vector and never
     // clones a body or revision history.
@@ -34753,18 +34907,8 @@ fn send_files(
         },
     )?;
     metadata::metrics().record_listing(stats.selected, listing_started.elapsed());
-    let hidden: Vec<String> = {
-        let st = state.read_ok();
-        patterns
-            .iter()
-            .filter_map(|pattern| hidden_exact_key(&st, user, pattern))
-            .collect()
-    };
-    for path in &hidden {
-        send_hidden_path(stream, path)?;
-    }
     if stats.selected == 0 {
-        if stats.matched || !hidden.is_empty() {
+        if stats.matched || !warnings.is_empty() {
             return send_release(stream);
         }
         if !patterns.is_empty() {
@@ -37064,35 +37208,37 @@ fn send_print_store(
     };
     let matcher = |depot: &str| !revs_for(depot).is_empty();
 
-    let exact_for = |depot: &str| {
-        patterns.iter().any(|pattern| {
-            let (path, _) = split_rev(pattern);
-            !is_pattern(path) && (path == depot || bare_name_eq(path, depot))
-        })
+    let path_matches = |pattern: &str, depot: &str| {
+        let (path, _) = split_rev(pattern);
+        depot_matches(path, depot) || bare_name_eq(path, depot) || path == depot
     };
     let mut total = 0usize;
-    let mut hidden: Vec<String> = Vec::new();
-    let mut denied: Vec<String> = Vec::new();
+    let mut hidden_flags = vec![false; patterns.len()];
+    let mut denied_flags = vec![false; patterns.len()];
+    let mut readable_flags = vec![false; patterns.len()];
     let first = for_each_store_record(root, &lookup_patterns, false, &matcher, |depot, _| {
         let revs = revs_for(&depot);
         if revs.is_empty() {
             return Ok(());
         }
-        let exact = exact_for(&depot);
         let st = state.read_ok();
-        if !has_list_access(&st, user, &depot) {
-            if exact {
-                hidden.push(depot);
+        let listed = has_list_access(&st, user, &depot);
+        let can_read = has_read_access(&st, user, &depot);
+        for (index, pattern) in patterns.iter().enumerate() {
+            if !path_matches(pattern, &depot) {
+                continue;
             }
-            return Ok(());
-        }
-        if !has_read_access(&st, user, &depot) {
-            if exact {
-                denied.push(depot);
+            if !listed {
+                hidden_flags[index] = true;
+            } else if !can_read {
+                denied_flags[index] = true;
+            } else {
+                readable_flags[index] = true;
             }
-            return Ok(());
         }
-        total += revs.len();
+        if listed && can_read {
+            total += revs.len();
+        }
         Ok(())
     });
     match first {
@@ -37100,9 +37246,23 @@ fn send_print_store(
         Some(Err(error)) => return Some(Err(error)),
         None => return None,
     }
-    let warned = hidden.len() + denied.len();
+    let warnings: Vec<(FileWarning, String)> = patterns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, pattern)| {
+            if readable_flags[index] {
+                None
+            } else if denied_flags[index] {
+                Some((FileWarning::Denied, pattern.clone()))
+            } else if hidden_flags[index] {
+                Some((FileWarning::Hidden, pattern.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
 
-    if total == 0 && warned == 0 {
+    if total == 0 && warnings.is_empty() {
         let path = patterns.first().cloned().unwrap_or_default();
         let sent = send_message_line(
             stream,
@@ -37112,13 +37272,8 @@ fn send_print_store(
         );
         return Some(sent.and_then(|_| send_release(stream)));
     }
-    for depot in &hidden {
-        if let Err(error) = send_hidden_path(stream, depot) {
-            return Some(Err(error));
-        }
-    }
-    for depot in &denied {
-        if let Err(error) = send_file_permission_denied(stream, depot) {
+    for (warning, path) in &warnings {
+        if let Err(error) = send_file_warning(stream, *warning, path) {
             return Some(Err(error));
         }
     }
@@ -37141,8 +37296,14 @@ fn send_print_store(
 
     let mut stopped = false;
     let second = for_each_store_record(root, &lookup_patterns, needs_history, &matcher, |depot, rec| {
-        if stopped || !has_read_access(&state.read_ok(), user, &depot) {
+        if stopped {
             return Ok(());
+        }
+        {
+            let st = state.read_ok();
+            if !has_list_access(&st, user, &depot) || !has_read_access(&st, user, &depot) {
+                return Ok(());
+            }
         }
         for want_rev in revs_for(&depot) {
             let mut revisions: Vec<Revision> = if all_revs {
@@ -37317,6 +37478,10 @@ fn send_print(
         };
         (files, st.archives.clone(), st.attributes.clone())
     };
+    let warnings = {
+        let st = state.read_ok();
+        print_operand_warnings(&st, user, &patterns, &files)
+    };
     let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
     if patterns.is_empty() {
         selected = files.into_iter().map(|(d, r)| (d, r, None)).collect();
@@ -37333,39 +37498,12 @@ fn send_print(
     selected.sort_by(|a, b| (a.0.as_str(), a.2).cmp(&(b.0.as_str(), b.2)));
     selected.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
     let had_match = !selected.is_empty();
-    let exact_for = |depot: &str| {
-        patterns.iter().any(|pattern| {
-            let (path, _) = split_rev(pattern);
-            !is_pattern(path)
-                && (path == depot
-                    || bare_name_eq(path, depot)
-                    || (path.starts_with("//") && depot_matches(path, depot)))
-        })
-    };
-    let mut hidden: Vec<String> = Vec::new();
-    let mut denied: Vec<String> = Vec::new();
     selected.retain(|(depot, _, _)| {
         let st = state.read_ok();
-        let exact = exact_for(depot);
-        if !has_list_access(&st, user, depot) {
-            if exact && !hidden.contains(depot) {
-                hidden.push(depot.clone());
-            }
-            false
-        } else if !has_read_access(&st, user, depot) {
-            if exact && !denied.contains(depot) {
-                denied.push(depot.clone());
-            }
-            false
-        } else {
-            true
-        }
+        has_list_access(&st, user, depot) && has_read_access(&st, user, depot)
     });
-    for depot in &hidden {
-        send_hidden_path(stream, depot)?;
-    }
-    for depot in &denied {
-        send_file_permission_denied(stream, depot)?;
+    for (warning, path) in &warnings {
+        send_file_warning(stream, *warning, path)?;
     }
     // A file-backed print may reuse the download-resume extension. It is only
     // safe for one selected revision because the open carries one exact
@@ -37381,7 +37519,7 @@ fn send_print(
         None
     };
     if selected.is_empty() {
-        if !hidden.is_empty() || !denied.is_empty() || (had_match && patterns.is_empty()) {
+        if !warnings.is_empty() || (had_match && patterns.is_empty()) {
             return send_release(stream);
         }
         let path = patterns.first().cloned().unwrap_or_default();
@@ -39111,6 +39249,7 @@ fn hidden_path(st: &State, user: &str, path: &str) -> bool {
 
 /// The stored depot path named by an exact (non-pattern) filespec when it is
 /// hidden from `user`.
+#[cfg(test)]
 fn hidden_exact_key(st: &State, user: &str, pattern: &str) -> Option<String> {
     if is_pattern(pattern) || is_super_user(st, user) {
         return None;
@@ -39148,6 +39287,61 @@ fn send_file_permission_denied(stream: &mut impl Write, path: &str) -> std::io::
         "[%argc% - no|No] permission for operation on file(s).",
         &[("argc", path)],
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileWarning {
+    Hidden,
+    Denied,
+}
+
+fn send_file_warning(stream: &mut impl Write, warning: FileWarning, path: &str) -> std::io::Result<()> {
+    match warning {
+        FileWarning::Hidden => send_hidden_path(stream, path),
+        FileWarning::Denied => send_file_permission_denied(stream, path),
+    }
+}
+
+/// Operand-level hidden/permission warnings for `print`: a pattern whose
+/// matches are only hidden or read-denied gets one warning carrying the
+/// operand as typed, while a pattern with a readable match omits the others.
+fn print_operand_warnings(
+    st: &State,
+    user: &str,
+    patterns: &[String],
+    files: &HashMap<String, FileRecord>,
+) -> Vec<(FileWarning, String)> {
+    if is_super_user(st, user) {
+        return Vec::new();
+    }
+    patterns
+        .iter()
+        .filter_map(|pattern| {
+            let (path, _) = split_rev(pattern);
+            let (mut hidden, mut denied, mut readable) = (false, false, false);
+            for depot in files.keys() {
+                if !(depot_matches(path, depot) || bare_name_eq(path, depot) || path == depot) {
+                    continue;
+                }
+                if !has_list_access(st, user, depot) {
+                    hidden = true;
+                } else if !has_read_access(st, user, depot) {
+                    denied = true;
+                } else {
+                    readable = true;
+                }
+            }
+            if readable {
+                None
+            } else if denied {
+                Some((FileWarning::Denied, pattern.clone()))
+            } else if hidden {
+                Some((FileWarning::Hidden, pattern.clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Whether `user` may see and unshelve a shelf.
@@ -39905,6 +40099,35 @@ fn send_sizes_file(
     )
 }
 
+fn send_sizes_summary(
+    stream: &mut impl Write,
+    path: &str,
+    count: usize,
+    total: u64,
+) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "335550910",
+        "%path% %fileCount% files %fileSize% bytes [%blockCount% blocks]",
+        &[
+            ("path", path),
+            ("fileCount", &count.to_string()),
+            ("fileSize", &total.to_string()),
+            ("blockCount", ""),
+        ],
+    )
+}
+
+fn send_sizes_missing(stream: &mut impl Write, path: &str) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "554768759",
+        "[%argc% - no|No] such file(s).",
+        &[("argc", path)],
+    )
+}
+
+#[cfg(test)]
 fn send_sizes(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
@@ -39913,128 +40136,128 @@ fn send_sizes(
     user: &str,
     use_store: bool,
 ) -> std::io::Result<()> {
+    send_sizes_at(stream, state, root, msg, user, use_store, "")
+}
+
+fn send_sizes_at(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    msg: &Message,
+    user: &str,
+    use_store: bool,
+    cwd: &str,
+) -> std::io::Result<()> {
     let args: Vec<String> = msg
         .args()
         .iter()
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .collect();
     let summary = args.iter().any(|a| a == "-s");
-    let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
-    let hidden: Vec<String> = {
-        let st = state.read_ok();
-        patterns
-            .iter()
-            .filter_map(|pattern| hidden_exact_key(&st, user, pattern))
-            .collect()
-    };
-    let matcher = |depot: &str| {
-        patterns.is_empty()
-            || patterns
-                .iter()
-                .any(|p| depot_matches(p, depot) || bare_name_eq(p, depot))
-    };
-    if use_store {
-        let streamed = if summary {
+    let mut patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    if patterns.is_empty() {
+        patterns.push(String::new());
+    }
+    for typed in patterns {
+        let pattern = if cwd.is_empty() {
+            typed.clone()
+        } else {
+            depot_for(cwd, &typed)
+        };
+        let matcher = |depot: &str| {
+            pattern.is_empty() || depot_matches(&pattern, depot) || bare_name_eq(&pattern, depot)
+        };
+        let mut streamed = false;
+        if use_store {
             let mut count = 0usize;
             let mut total = 0u64;
+            let mut matched_any = false;
+            let mut hidden_match = false;
             let result = for_each_store_record(
                 root,
-                &patterns,
+                std::slice::from_ref(&pattern),
                 false,
                 &matcher,
                 |depot, rec| {
-                    if !has_list_access(&state.read_ok(), user, &depot) {
+                    if !matcher(&depot) {
                         return Ok(());
                     }
-                    count += 1;
-                    total +=
-                        stored_size_digest(&rec.content, rec.content_size, &rec.content_digest).0;
+                    matched_any = true;
+                    if !has_list_access(&state.read_ok(), user, &depot) {
+                        hidden_match = true;
+                        return Ok(());
+                    }
+                    if summary {
+                        count += 1;
+                        total +=
+                            stored_size_digest(&rec.content, rec.content_size, &rec.content_digest).0;
+                    } else {
+                        count += 1;
+                        send_sizes_file(stream, &depot, &rec)?;
+                    }
                     Ok(())
                 },
             );
-            match result {
-                Some(result) => {
-                    result?;
-                    let path = patterns.first().cloned().unwrap_or_default();
-                    send_message_line(
-                        stream,
-                        "335550910",
-                        "%path% %fileCount% files %fileSize% bytes [%blockCount% blocks]",
-                        &[
-                            ("path", &path),
-                            ("fileCount", &count.to_string()),
-                            ("fileSize", &total.to_string()),
-                            ("blockCount", ""),
-                        ],
-                    )?;
-                    true
+            if let Some(result) = result {
+                result?;
+                streamed = true;
+                if summary {
+                    send_sizes_summary(stream, &typed, count, total)?;
+                } else if count == 0 {
+                    if hidden_match {
+                        send_hidden_path(stream, &typed)?;
+                    } else if !matched_any {
+                        send_sizes_missing(stream, &typed)?;
+                    }
                 }
-                None => false,
+            }
+        }
+        if streamed {
+            continue;
+        }
+        ensure_snapshot_files(state, root);
+        let (mut list, matched_any, hidden_match): (Vec<(String, FileRecord)>, bool, bool) = {
+            let st = state.read_ok();
+            let matched: Vec<(String, FileRecord)> = st
+                .files
+                .iter()
+                .filter(|(depot, _)| matcher(depot))
+                .map(|(depot, record)| (depot.clone(), record.without_content()))
+                .collect();
+            let matched_any = !matched.is_empty();
+            let mut hidden_match = false;
+            let list = matched
+                .into_iter()
+                .filter(|(depot, _)| {
+                    if has_list_access(&st, user, depot) {
+                        true
+                    } else {
+                        hidden_match = true;
+                        false
+                    }
+                })
+                .collect();
+            (list, matched_any, hidden_match)
+        };
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        if summary {
+            let count = list.len();
+            let total: u64 = list
+                .iter()
+                .map(|(_, r)| stored_size_digest(&r.content, r.content_size, &r.content_digest).0)
+                .sum();
+            send_sizes_summary(stream, &typed, count, total)?;
+        } else if list.is_empty() {
+            if hidden_match {
+                send_hidden_path(stream, &typed)?;
+            } else if !matched_any {
+                send_sizes_missing(stream, &typed)?;
             }
         } else {
-            let result = for_each_store_record(
-                root,
-                &patterns,
-                false,
-                &matcher,
-                |depot, rec| {
-                    if !has_list_access(&state.read_ok(), user, &depot) {
-                        return Ok(());
-                    }
-                    send_sizes_file(stream, &depot, &rec)
-                },
-            );
-            match result {
-                Some(result) => {
-                    result?;
-                    true
-                }
-                None => false,
+            for (depot, rec) in list {
+                send_sizes_file(stream, &depot, &rec)?;
             }
-        };
-        if streamed {
-            for path in &hidden {
-                send_hidden_path(stream, path)?;
-            }
-            return send_release(stream);
         }
-    }
-    ensure_snapshot_files(state, root);
-    let mut list: Vec<(String, FileRecord)> = {
-        let st = state.read_ok();
-        st.files
-            .iter()
-            .filter(|(depot, _)| matcher(depot))
-            .filter(|(depot, _)| has_list_access(&st, user, depot))
-            .map(|(depot, record)| (depot.clone(), record.without_content()))
-            .collect()
-    };
-    list.sort_by(|a, b| a.0.cmp(&b.0));
-    if summary {
-        let count = list.len().to_string();
-        let total: u64 = list
-            .iter()
-            .map(|(_, r)| stored_size_digest(&r.content, r.content_size, &r.content_digest).0)
-            .sum();
-        let path = patterns.first().cloned().unwrap_or_default();
-        send_message_line(
-            stream,
-            "335550910",
-            "%path% %fileCount% files %fileSize% bytes [%blockCount% blocks]",
-            &[
-                ("path", &path),
-                ("fileCount", &count),
-                ("fileSize", &total.to_string()),
-                ("blockCount", ""),
-            ],
-        )?;
-    } else {
-        for (depot, rec) in list {
-            send_sizes_file(stream, &depot, &rec)?;
-        }
-    }
-    for path in &hidden {
-        send_hidden_path(stream, path)?;
     }
     send_release(stream)
 }
@@ -40948,6 +41171,80 @@ mod lock_enforcement_tests {
         let removed = recover_orphaned_locks(&mut st, &depots).expect("orphan recoverable");
         assert_eq!(removed.len(), 1);
         assert!(!st.opened.contains_key(&open_key("orphan-ws", "/old/orphan.bin")));
+    }
+
+    #[test]
+    fn lock_checks_visibility_open_membership_and_write_right_in_order() {
+        let fixture = fixture("lock-protection-order", |state, ws1, _| {
+            state.protects = "super user root * //...\n\
+write user alice * //...\n\
+=write user alice * -//depot/noopen.txt\n\
+=write user alice * -//depot/blocked.txt\n\
+list user alice * -//depot/hidden/...\n"
+                .to_string();
+            state.files.insert("//depot/noopen.txt".into(), file_record("text", "one"));
+            state.files.insert("//depot/hidden/h.txt".into(), file_record("text", "one"));
+            state
+                .opened
+                .open(opened_record("//depot/noopen.txt", "ws1", &format!("{ws1}/noopen.txt"), false, "text"));
+        });
+        let lock = |args: &[&str]| {
+            let mut request = message("user-lock", "alice", "ws1", &fixture.ws1);
+            for arg in args {
+                request.put("", *arg);
+            }
+            run(&fixture.root_s, &fixture.state, &[request])
+        };
+
+        let frames = lock(&["//depot/noopen.txt"]);
+        assert!(saw(&frames, "//depot/noopen.txt - no permission to lock file"), "{frames:?}");
+        assert!(!saw(&frames, "You don't have permission for this operation."));
+        let frames = lock(&["//depot/blocked.txt"]);
+        assert!(saw(&frames, "//depot/blocked.txt") && saw(&frames, "not opened on this client"), "{}", frame_text(&frames));
+        assert!(!saw(&frames, "You don't have permission for this operation."));
+        let frames = lock(&["//depot/missing/x.txt"]);
+        assert!(saw(&frames, "//depot/missing/x.txt") && saw(&frames, "not opened on this client"), "{}", frame_text(&frames));
+        assert!(!saw(&frames, "You don't have permission for this operation."));
+        let frames = lock(&["//depot/hidden/..."]);
+        assert!(saw(&frames, "//depot/hidden/... - protected namespace - access denied."));
+        let frames = lock(&["//depot/hidden/h.txt"]);
+        assert!(saw(&frames, "//depot/hidden/h.txt - protected namespace - access denied."));
+        let st = fixture.state.read_ok();
+        assert!(!st.opened.values().any(|entry| entry.locked));
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn wildcard_hidden_operands_keep_the_typed_warning_in_edit_delete_add() {
+        let fixture = fixture("hidden-edit-delete-add", |state, ws1, _| {
+            state.protects = "super user root * //...\n\
+write user alice * //...\n\
+list user alice * -//depot/hidden/...\n"
+                .to_string();
+            state.files.insert("//depot/hidden/h.txt".into(), file_record("text", "one"));
+            std::fs::create_dir_all(format!("{ws1}/hidden")).unwrap();
+            std::fs::write(format!("{ws1}/hidden/h.txt"), "one").unwrap();
+            state.have.insert(have_key("ws1", "//depot/hidden/h.txt"), format!("{ws1}/hidden/h.txt"));
+            state.have_rev.insert(have_key("ws1", "//depot/hidden/h.txt"), 1);
+        });
+        for (func, arg, want) in [
+            ("user-edit", "//depot/hidden/...", "//depot/hidden/... - protected namespace - access denied."),
+            ("user-delete", "//depot/hidden/...", "//depot/hidden/... - protected namespace - access denied."),
+            ("user-add", "//depot/hidden/...", "//depot/hidden/... - protected namespace - access denied."),
+            ("user-edit", "hidden/h.txt", "hidden/h.txt"),
+            ("user-delete", "hidden/h.txt", "hidden/h.txt"),
+            ("user-add", "hidden/new.txt", "hidden/new.txt - protected namespace - access denied."),
+        ] {
+            let mut request = message(func, "alice", "ws1", &fixture.ws1);
+            request.put("", "-n").put("", arg);
+            let frames = run(&fixture.root_s, &fixture.state, &[request]);
+            let text = frame_text(&frames);
+            assert!(text.contains(want), "{func} {arg}: {text}");
+            if arg == "hidden/h.txt" && func != "user-add" {
+                assert!(text.contains("permission for operation on file(s)"), "{text}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&fixture.root);
     }
 }
 
@@ -50477,6 +50774,53 @@ mod store_read_path_tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn sizes_warns_for_hidden_and_missing_and_stays_quiet_for_summary() {
+        let mut st = default_state();
+        st.protects = "super user root * //...\n\
+write user plain * //...\n\
+list user plain * -//depot/hidden/...\n"
+            .to_string();
+        let record = || FileRecord {
+            head_rev: 1,
+            head_action: "add".into(),
+            head_change: 1,
+            content: b"abc".to_vec(),
+            content_size: 3,
+            ..Default::default()
+        };
+        st.files.insert("//depot/hidden/h.txt".into(), record());
+        st.files.insert("//depot/public/p.txt".into(), record());
+        let root = std::env::temp_dir().join(format!("fc-sizes-{}", random_hex(6).unwrap()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(st));
+        let run = |args: &[&str]| -> String {
+            let mut msg = Message::new();
+            for arg in args {
+                msg.put("", *arg);
+            }
+            let mut out = Vec::new();
+            send_sizes_at(&mut out, &state, &root_s, &msg, "plain", false, "").unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let hidden = run(&["//depot/hidden/h.txt"]);
+        assert!(hidden.contains("554768754") && hidden.contains("//depot/hidden/h.txt"), "{hidden}");
+        let summary = run(&["-s", "//depot/hidden/h.txt"]);
+        assert!(summary.contains("335550910") && summary.contains("//depot/hidden/h.txt"), "{summary}");
+        assert!(!summary.contains("554768754"), "{summary}");
+        let missing = run(&["//depot/missing/x.txt"]);
+        assert!(missing.contains("554768759") && missing.contains("//depot/missing/x.txt"), "{missing}");
+        let missing_summary = run(&["-s", "//depot/missing/x.txt"]);
+        assert!(missing_summary.contains("335550910") && !missing_summary.contains("554768759"), "{missing_summary}");
+        let hidden_wild = run(&["//depot/hidden/..."]);
+        assert!(hidden_wild.contains("554768754") && hidden_wild.contains("//depot/hidden/..."), "{hidden_wild}");
+        let mixed = run(&["//depot/..."]);
+        assert!(mixed.contains("//depot/public/p.txt"), "{mixed}");
+        assert!(!mixed.contains("554768754") && !mixed.contains("//depot/hidden/h.txt"), "{mixed}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn workspace_paths_cannot_escape_the_client_root() {

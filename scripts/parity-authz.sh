@@ -868,7 +868,7 @@ run_compare "labels listing as plain" 0 plain labels
 echo "parity-authz: open/write and right-denial actions"
 run_action "edit open-granted file" allowed plain edit //depot/openonly/open-only.txt
 run_action "revert after edit" allowed plain revert //...
-run_action "lock open-only file denied" denied plain lock //depot/openonly/open-only.txt
+run_action "lock unopened open-only file" allowed plain lock //depot/openonly/open-only.txt
 run_action "edit read-only file denied" denied plain edit //depot/no-open/no-open-item.txt
 run_action "edit write-right-denied file allowed" allowed plain edit //depot/no-write/no-write-item.txt
 run_action "lock write-right-denied file denied" denied plain lock //depot/no-write/no-write-item.txt
