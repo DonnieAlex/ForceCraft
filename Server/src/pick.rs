@@ -93,6 +93,109 @@ pub(super) fn date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Opti
     ))
 }
 
+fn date_parts(text: &str, mark: char) -> Option<Vec<i64>> {
+    text.split(mark)
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let raw: u64 = part.parse().ok()?;
+            Some(i64::from((raw as u32) as i32))
+        })
+        .collect()
+}
+
+fn civil_days(year: i64, month: i64, day: i64) -> Option<i64> {
+    let year = year.checked_sub(i64::from(month <= 2))?;
+    let era = year.div_euclid(400);
+    let year_of_era = year.checked_sub(era.checked_mul(400)?)?;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era
+        .checked_mul(365)?
+        .checked_add(year_of_era / 4)?
+        .checked_sub(year_of_era / 100)?
+        .checked_add(day_of_year)?;
+    era.checked_mul(146_097)?
+        .checked_add(day_of_era)?
+        .checked_sub(719_468)
+}
+
+fn civil_from_days(days: i64) -> Option<(i64, u32, u32)> {
+    let z = days.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524
+        - day_of_era / 146_096)
+        / 365;
+    let year = year_of_era.checked_add(era.checked_mul(400)?)?;
+    let day_of_year =
+        day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        (month_prime + 3) as u32
+    } else {
+        (month_prime - 9) as u32
+    };
+    Some((if month <= 2 { year + 1 } else { year }, month, day))
+}
+
+/// Reference date selectors parse fields into signed 32-bit values and
+/// normalise the date in constant time; dates at or before the epoch and
+/// conversions that overflow are invalid, and a day past 31 has no upper date.
+fn normalized_date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Option<i64> {
+    let (day, clock) = text.split_once([':', ' ']).unwrap_or((text, "0:0:0"));
+    let day = date_parts(day, '/')?;
+    let clock = date_parts(clock, ':')?;
+    let ([year, month, day_of_month], [hour, minute, second]) =
+        (day.as_slice(), clock.as_slice())
+    else {
+        return None;
+    };
+    if *day_of_month > 31 {
+        return Some(i64::MAX);
+    }
+    let month_minus_one = (*month as i32).wrapping_sub(1);
+    let mut year = year.checked_add(i64::from(month_minus_one / 12))?;
+    let mut month = i64::from(month_minus_one % 12 + 1);
+    if month < 1 {
+        month += 12;
+        year = year.checked_sub(1)?;
+    }
+    if year <= 0 {
+        return None;
+    }
+    let total = hour
+        .checked_mul(3_600)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(*second)?;
+    let extra_days = total.div_euclid(86_400);
+    let time = total.rem_euclid(86_400);
+    let days = civil_days(year, month, *day_of_month)?.checked_add(extra_days)?;
+    let (year, month, day) = civil_from_days(days)?;
+    if year <= 0 {
+        return None;
+    }
+    let epoch = crate::datetime::local_epoch_at_in(
+        tz,
+        now,
+        year,
+        month,
+        day,
+        time / 3_600,
+        (time % 3_600) / 60,
+        time % 60,
+    );
+    (epoch >= 0).then_some(epoch)
+}
+
+/// Seconds for a date selector, including reference-normalised out-of-range
+/// date fields such as `2026/13/01`.
+pub(super) fn selector_date_seconds(text: &str) -> Option<i64> {
+    normalized_date_seconds_in_at(text, None, crate::datetime::current_epoch())
+}
+
 fn mark(st: &State, client: &str, kind: char, text: &str) -> Result<Mark, Refusal> {
     if text.is_empty() || (kind == '@' && text.contains(['@', '#'])) {
         let words = "Unintelligible revision specification '%arg%'.";
@@ -120,7 +223,7 @@ fn mark(st: &State, client: &str, kind: char, text: &str) -> Result<Mark, Refusa
     if text == "now" {
         return Ok(Mark::Time(i64::MAX));
     }
-    date_seconds(text).map(Mark::Time).ok_or_else(|| {
+    selector_date_seconds(text).map(Mark::Time).ok_or_else(|| {
         let words = "Invalid changelist/client/label/date '@%arg%'.";
         ("822351973", words, vec![("arg", text.to_string())])
     })
@@ -144,9 +247,53 @@ impl Pick {
         let (mut low, mut high) = (None, Mark::Head);
         if let Some(kind) = marks.chars().next() {
             let text = &marks[1..];
-            if let Some(one) = text.strip_prefix('=').filter(|_| kind == '@') {
-                high = mark(st, client, kind, one)?;
-                low = Some(high.clone());
+            let mut changes = None;
+            if kind == '@' && text.contains(',') {
+                let mut parts: Vec<(bool, u32)> = Vec::new();
+                let mut numeric = true;
+                for part in text.split(',') {
+                    let part = part.strip_prefix('@').unwrap_or(part);
+                    let exact = part.starts_with('=');
+                    let digits = part.strip_prefix('=').unwrap_or(part);
+                    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                        numeric = false;
+                        break;
+                    }
+                    parts.push((exact, digits.parse::<u32>().unwrap_or(u32::MAX)));
+                }
+                if numeric && parts.len() >= 2 {
+                    changes = Some(parts);
+                }
+            }
+            if let Some(parts) = changes {
+                let (first_exact, first) = parts[0];
+                let mut lower = first;
+                let mut upper = first_exact.then_some(first);
+                for &(exact, value) in &parts[1..] {
+                    if exact {
+                        lower = lower.max(value);
+                    }
+                    upper = Some(upper.map_or(value, |bound| bound.min(value)));
+                }
+                low = Some(Mark::Change(lower));
+                high = Mark::Change(upper.expect("at least one later change part"));
+            } else if let Some(one) = text.strip_prefix('=').filter(|_| kind == '@') {
+                match mark(st, client, kind, one) {
+                    Ok(value) => {
+                        high = value;
+                        low = Some(high.clone());
+                    }
+                    Err((code, words, mut values)) => {
+                        if code == "822351973" {
+                            for (name, value) in &mut values {
+                                if *name == "arg" {
+                                    *value = text.to_string();
+                                }
+                            }
+                        }
+                        return Err((code, words, values));
+                    }
+                }
             } else if let Some((from, to)) = text.split_once(',') {
                 low = Some(mark(st, client, kind, from)?);
                 let (to_kind, to) = match to.strip_prefix(['#', '@']) {
@@ -308,12 +455,14 @@ impl Pick {
             let path = if self.typed.starts_with("//") { &self.typed[..end] } else { self.pattern.as_str() };
             return ("838998116", words, vec![("path", path.to_string()), ("client", client.to_string())]);
         }
+        let zero_change = matches!(self.high, Mark::Change(0));
         let backwards = matches!(
             (&self.low, &self.high),
             (Some(Mark::Rev(low)), Mark::Rev(high)) if low > high
         ) || (self.ranged() && self.none());
         let (code, text) = match &self.high {
             _ if !known => ("554768759", "[%argc% - no|No] such file(s)."),
+            _ if zero_change => ("554768779", "[%argc% - no|No] file(s) as of that date."),
             _ if backwards => ("554768788", "[%argc% - no|No] revision(s) below that revision."),
             _ if self.ranged() => ("554768759", "[%argc% - no|No] such file(s)."),
             Mark::Head | Mark::None | Mark::Rev(_) => ("554768782", "[%argc% - no|No] file(s) at that revision."),
@@ -519,7 +668,7 @@ pub(super) fn print(
                 hidden.push(typed.clone());
                 None
             } else {
-                Some(pick.nothing(&st, client, false))
+                Some(pick.nothing(&st, client, !files.is_empty()))
             }
         };
         for depot in hidden {
@@ -756,6 +905,110 @@ mod tests {
                 assert_eq!(date_seconds(bad), None, "{bad}");
             }
         });
+    }
+
+    #[test]
+    fn out_of_range_dates_and_multipart_changes_match_reference() {
+        crate::datetime::with_timezone("UTC", || {
+            assert_eq!(selector_date_seconds("2026/13/01"), date_seconds("2027/01/01"));
+            assert_eq!(selector_date_seconds("2026/00/01"), date_seconds("2025/12/01"));
+            assert_eq!(selector_date_seconds("2026/02/30"), date_seconds("2026/03/02"));
+            assert_eq!(
+                selector_date_seconds("2026/13/01:25:00:00"),
+                date_seconds("2027/01/02:01:00:00")
+            );
+            assert_eq!(selector_date_seconds("2026/01/32"), Some(i64::MAX));
+            assert_eq!(selector_date_seconds("2026/01/32:00:00:00"), Some(i64::MAX));
+            assert_eq!(selector_date_seconds("not/date"), None);
+        });
+        let st = default_state();
+        let changes = |typed: &str| {
+            let pick = Pick::parse(&st, "ws", "/ws", typed).unwrap();
+            (pick.low.clone(), pick.high.clone())
+        };
+        assert_eq!(changes("//depot/file@=1,2"), (Some(Mark::Change(1)), Mark::Change(1)));
+        assert_eq!(changes("//depot/file@=1,=2"), (Some(Mark::Change(2)), Mark::Change(1)));
+        assert_eq!(changes("//depot/file@1,2,3"), (Some(Mark::Change(1)), Mark::Change(2)));
+        assert_eq!(changes("//depot/file@1,3,2"), (Some(Mark::Change(1)), Mark::Change(2)));
+        assert_eq!(changes("//depot/file@=2,2,1"), (Some(Mark::Change(2)), Mark::Change(1)));
+        assert_eq!(changes("//depot/file@1,=2,3"), (Some(Mark::Change(2)), Mark::Change(2)));
+        let pick = Pick::parse(&st, "ws", "/ws", "//depot/file@2026/13/01").unwrap();
+        assert!(matches!(pick.high, Mark::Time(_)));
+    }
+
+    #[test]
+    fn out_of_range_dates_bounds_match_reference_and_do_not_spin() {
+        crate::datetime::with_timezone("UTC", || {
+            let start = std::time::Instant::now();
+            for value in [
+                "2026/01/01:1000000:00:00",
+                "2026/01/01:1000000000:00:00",
+                "2026/01/01:00:1000000000:00",
+                "2026/01/01:00:00:1000000000",
+                "2026/01/01:2147483647:00:00",
+                "2147483647/01/01",
+                "2026/01/2147483647",
+                "2026/2147483647/01",
+                "2026/2147483648/01",
+                "2026/01/01:00:00:1000000000000",
+                "2026/01/01:4294967295:00:00",
+                "2026/01/01:4294967296:00:00",
+            ] {
+                assert!(selector_date_seconds(value).is_some(), "{value}");
+            }
+            assert_eq!(selector_date_seconds("2026/01/2147483647"), Some(i64::MAX));
+            assert_eq!(selector_date_seconds("1970/01/01"), Some(0));
+            assert_eq!(selector_date_seconds("1970/01/01:00:00:00"), Some(0));
+            assert_eq!(selector_date_seconds("1970/01/01:00:00:01"), Some(1));
+            assert_eq!(selector_date_seconds("1970/01/01:01:00:00"), Some(3_600));
+            assert_eq!(selector_date_seconds("1970/01/32"), Some(i64::MAX));
+            assert_eq!(selector_date_seconds("1969/12/32"), Some(i64::MAX));
+            for value in [
+                "2026/01/01:1000000000000:00:00",
+                "2026/01/01:00:1000000000000:00",
+                "2026/01/01:2147483648:00:00",
+                "2026/01/01:00:2147483648:00",
+                "2026/01/01:00:00:2147483648",
+                "2147483648/01/01",
+                "2026/01/2147483648",
+                "1969/12/31",
+                "1969/12/31:23:59:59",
+            ] {
+                assert_eq!(selector_date_seconds(value), None, "{value}");
+            }
+            for _ in 0..200 {
+                assert!(selector_date_seconds("2026/01/01:2147483647:00:00").is_some());
+                assert!(selector_date_seconds("2026/01/01:1000000000000:00:00").is_none());
+                assert!(selector_date_seconds("2026/01/01:00:1000000000000:00").is_none());
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "bounded date parsing took {:?}",
+                start.elapsed()
+            );
+        });
+        if Path::new("/usr/share/zoneinfo/Europe/London").is_file() {
+            crate::datetime::with_timezone("Europe/London", || {
+                assert_eq!(selector_date_seconds("1970/01/01:00:00:00"), None);
+                assert_eq!(selector_date_seconds("1970/01/01:00:00:01"), None);
+                assert_eq!(selector_date_seconds("1970/01/01:00:59:59"), None);
+                assert_eq!(selector_date_seconds("1970/01/01:01:00:00"), Some(0));
+                assert_eq!(selector_date_seconds("1970/01/01:01:00:01"), Some(1));
+                assert_eq!(selector_date_seconds("1969/12/31:23:59:59"), None);
+                assert_eq!(selector_date_seconds("1970/01/32"), Some(i64::MAX));
+                assert_eq!(selector_date_seconds("1969/12/32"), Some(i64::MAX));
+            });
+        }
+        if Path::new("/usr/share/zoneinfo/America/New_York").is_file() {
+            crate::datetime::with_timezone("America/New_York", || {
+                assert_eq!(selector_date_seconds("1969/12/31:18:59:59"), None);
+                assert_eq!(selector_date_seconds("1969/12/31:19:00:00"), Some(0));
+                assert_eq!(selector_date_seconds("1969/12/31:19:00:01"), Some(1));
+                assert_eq!(selector_date_seconds("1970/01/01:00:00:00"), Some(18_000));
+                assert_eq!(selector_date_seconds("1970/01/32"), Some(i64::MAX));
+                assert_eq!(selector_date_seconds("1969/12/32"), Some(i64::MAX));
+            });
+        }
     }
 
     #[test]

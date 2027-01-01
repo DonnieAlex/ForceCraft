@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1870 numbered records, contiguous 1-1870, and every
+Index status (2027-01-01): 1873 numbered records, contiguous 1-1873, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -37,7 +37,8 @@ semantics, @=N resolution and refusal contracts (#744), 1855-1857 the server
 structured-answer field completion (#741), and 1858-1860 changelist lifecycle
 wording and pending describe (#743), 1861-1863 timezone-aware server date
 rendering (#747), 1864-1866 deleted-file, revert/disk and merge/sync wording
-(#746), and 1867-1870 protection visibility and matching semantics (#751).
+(#746), 1867-1870 protection visibility and matching semantics (#751), and
+1871-1873 undo first revision, verify `-q` and end-state parity (#745).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5231,3 +5232,29 @@ testing-only build not for production or important data.
 | [`1868-protects-options-m.txt`](1868-protects-options-m.txt) | #751 | `protects` option matrix and `-m`/`-M` results including bounded wildcard witnesses, numbered wildcards, own file-row filtering, `-S`/`-A`/`-s` handling and error codes. |
 | [`1869-protection-tests-checks.txt`](1869-protection-tests-checks.txt) | #751 | Server tests, targeted protects/security/lock/sync/pick tests, parity-server 354/1 known, parity-authz 70/70, prose, diff and evidence index checks. |
 | [`1870-protection-residuals.txt`](1870-protection-residuals.txt) | #751 | Residual boundaries in handlers owned elsewhere, historical `-s` snapshots, streamspec limits, proxy synthesis, and the parity-authz owner note. |
+
+## Undo first revision, verify -q and end-state parity (issue #745, 2027-01-01)
+
+An open delete at an older workspace revision now submits without demanding a
+resolve, so undoing a first revision or first change with newer history
+leaves no dangling resolve, credit, have, open or pending-change state and
+keeps workspace/change listings consistent. `verify` parses its options with
+the reference grammar and conflict rules, expands filespec patterns and
+revision selectors, reports every non-delete revision with the reference
+output, stream and exit status (`verify -q //...` is silent and exits 0),
+reports BAD!/MISSING! rows with error severity, computed/expected fields and
+tagged/-Mj shapes, validates regular, shelf (`-S`) and archive (`-A`)
+selectors (including explicit `@=N`-only pending checks, zero-change dates,
+archive range warnings, missing-path selector warnings, bounded constant-time
+date-like normalisation and multipart change ranges), looks up shelves by path
+or pending `@=change` (base revision column, deletes omitted), validates
+unknown depots before the `-U` summary, applies per-file
+list/read/administrator checks without emitting denied metadata or digests,
+and is classified read-only. Every release tag remains a testing-only build
+not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1871-undo-verify-behavior.txt`](1871-undo-verify-behavior.txt) | #745 | Before/after undo first revision/change state, workspace and changes behaviour, reference probes, verify option grammar/conflicts, selector-edge rules for pending/zero/range/missing-path/date/multipart selectors with bounded constant-time date parsing, healthy and BAD!/MISSING! rows with tagged/-Mj shapes, regular/shelf/archive selectors, per-file protection probes and refusals, and residual verification depth. |
+| [`1872-undo-verify-tests-and-checks.txt`](1872-undo-verify-tests-and-checks.txt) | #745 | Focused verify/undo tests, review-fix selector/shelf/error/option tests, selector-edge pending/date/multipart tests, bounded-date, missing-path archive and epoch-timezone boundary tests, protected shelf and global shelf regressions, merged full server suite 1052 passed/1 ignored, 66-command plus 191-case differential, 24-case error-row, 78-case selector-edge, 52-case bounded-date/missing-path and 84-case timezone probes, release build, prose/diff/evidence checks and changed files. |
+| [`1873-undo-verify-parity-run.txt`](1873-undo-verify-parity-run.txt) | #745 | Server parity 355 passed, 0 failed, 0 known of 355; no active known labels remain, earlier 354/1 and 350/5 history, 78-case selector-edge, 52-case bounded-date/missing-path and 84-case timezone probes, acceptance and residual note. |
