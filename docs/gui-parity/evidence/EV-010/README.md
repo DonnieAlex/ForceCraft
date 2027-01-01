@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1857 numbered records, contiguous 1-1857, and every
+Index status (2027-01-01): 1860 numbered records, contiguous 1-1860, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -32,9 +32,10 @@ consolidation (PR #735), 1768-1770 the end-user guide and state audit
 1774-1837 the fork rounds and fixes through fork #175, 1838-1840 the
 2027-01-01 server parity refresh (#739), 1841-1843 the 2026.2 server surface
 fields (#740), 1844-1847 the fcc option and structured-output parity slice
-(#750), 1848-1851 move metadata and history continuity (#742), and 1852-1854
-shelf semantics, @=N resolution and refusal contracts (#744), and 1855-1857 the
-server structured-answer field completion (#741).
+(#750), 1848-1851 move metadata and history continuity (#742), 1852-1854 shelf
+semantics, @=N resolution and refusal contracts (#744), 1855-1857 the server
+structured-answer field completion (#741), and 1858-1860 changelist lifecycle
+wording and pending describe (#743).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5166,3 +5167,17 @@ build not for production or important data.
 | [`1855-server-ztag-fields-design.txt`](1855-server-ztag-fields-design.txt) | #741 | Structured fields corrected, before/after field lists, form round-trips and explicit info/protects boundaries. |
 | [`1856-server-ztag-fields-tests.txt`](1856-server-ztag-fields-tests.txt) | #741 | Focused structured/status/resolve/metadata tests, merged full server suite 986 passed, 1 ignored, and checks recorded. |
 | [`1857-server-ztag-fields-parity.txt`](1857-server-ztag-fields-parity.txt) | #741 | Reference/ForceCraft structured probes, typemap/form matrices, parity 340 passed/15 known, and boundaries. |
+
+## Changelist lifecycle wording and pending describe (issue #743, 2027-01-01)
+
+Changelist output now matches the reference for `opened` selection attribution,
+`reopen` default/type wording, canonical reopen modifier order, pending
+`describe` including `-m`, submit and delete errors, and the description
+trailing line end with 31-byte short forms in changes and filelog. Every release
+tag remains a testing-only build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1858-changelist-behavior.txt`](1858-changelist-behavior.txt) | #743 | Per-command before/after behavior and reference probes for opened -c attribution and -m/-u/-C, reopen default/type and canonical modifier order, retype, pending describe including -m, submit/delete errors, description line ends and 31-byte changes/filelog short forms. |
+| [`1859-changelist-parity-run.txt`](1859-changelist-parity-run.txt) | #743 | Merged server parity run 349 passed, 0 failed, 6 known of 355; nine #743 labels removed from the merged 15 (base 24 minus #744 shelf nine), with shelf, move and #741 structured cases retained. |
+| [`1860-changelist-tests-and-checks.txt`](1860-changelist-tests-and-checks.txt) | #743 | Targeted filters, merged full server suite 993 passed and 1 ignored, release build, parity, prose/diff/evidence checks, changed files, residual boundaries and summary. |

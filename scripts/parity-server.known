@@ -10,16 +10,5 @@ disk: revert
 merge: outdated submit
 merge: sync
 
-# Changelists: wording, and pending changes described without their files.
-change: opened -c
-change: reopen
-change: retype
-change: describe pending
-change: submit again
-change: files
-change: delete twice
-change: submit empty
-
 # Undo of a first revision, and what differs at the end because of it.
-end: changes
 end: verify
