@@ -67292,6 +67292,29 @@ mod admin_surface_tests {
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn info_timezone_labels_match_reference_for_invalid_tz() {
+        let _env = env_guard();
+        let root = scratch("tz-invalid");
+        clear_log_env();
+        let state = admin_state();
+        for (tz, suffix) in [
+            ("garbage", "+0000 garbage"),
+            ("America/NoSuchZone", "+0000 America"),
+            ("/nonexistent/zone", "+0000 "),
+        ] {
+            crate::datetime::with_timezone(tz, || {
+                let frames = run(&root, &state, &[with_args("user-info", &[])]);
+                let info = text(&frames);
+                assert!(
+                    info.lines().any(|line| line.starts_with("Server date: ") && line.ends_with(suffix)),
+                    "{tz}: {info}"
+                );
+            });
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

@@ -5173,12 +5173,14 @@ build not for production or important data.
 Server date and time output follows the configured timezone (`TZ`) with TZif
 zone files, POSIX rules and DST transitions: `info`, handshake `tzoffset`,
 changes, describe, filelog, annotate, jobs/users/labels, forms, keyword
-expansion and diff headers. Stored Unix timestamps are unchanged and numeric
-formats stay untranslated. Every release tag remains a testing-only build not
-for production or important data.
+expansion and diff headers. Ambiguous fall-back wall times prefer the offset
+matching the server's current clock, invalid/name-only TZ values preserve the
+observed reference abbreviation convention, stored Unix timestamps are
+unchanged and numeric formats stay untranslated. Every release tag remains a
+testing-only build not for production or important data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1858-timezone-rendering-behavior.txt`](1858-timezone-rendering-behavior.txt) | #747 | Reference comparison matrix under UTC, New York, Sydney DST and Rome for info, changes, describe, filelog, annotate, forms, keywords, diff headers and date specifications, with before/after behavior and DST coverage. |
-| [`1859-timezone-rendering-parity-run.txt`](1859-timezone-rendering-parity-run.txt) | #747 | Server parity runs under UTC and America/New_York on old base and merged rerun, kept sandboxes and timezone-pinning note. |
-| [`1860-timezone-rendering-tests-and-summary.txt`](1860-timezone-rendering-tests-and-summary.txt) | #747 | Changed files, targeted and full test counts, release build, checks, environment assumptions and residual bounds. |
+| [`1858-timezone-rendering-behavior.txt`](1858-timezone-rendering-behavior.txt) | #747 | Fixed-fixture and fresh-run reference comparison under UTC, New York, Sydney DST and Rome for info, changes, describe, filelog, annotate, forms, keywords, diff headers and date specifications; invalid/name-only TZ probes, ambiguous fall-back current-clock probes, before/after behavior and honest residual limits. |
+| [`1859-timezone-rendering-parity-run.txt`](1859-timezone-rendering-parity-run.txt) | #747 | Server parity runs under UTC and America/New_York on old base, merged rerun with nine shelf labels removed (24 -> 15), post-review default and fixed-TZ runs at 340/15/0, kept sandboxes and timezone-pinning note. |
+| [`1860-timezone-rendering-tests-and-summary.txt`](1860-timezone-rendering-tests-and-summary.txt) | #747 | Changed files, targeted filters (including ambiguous fall-back and invalid TZ tests), full server suite 1001 passed / 1 ignored, release build, checks, environment assumptions and residual bounds. |

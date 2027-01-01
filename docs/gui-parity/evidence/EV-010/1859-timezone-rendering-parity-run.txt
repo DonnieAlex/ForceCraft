@@ -47,9 +47,9 @@ Result:
 
 Both old-base runs kept the identical 24 known-difference set from the
 pre-#744 baseline (EV-010 1849), so no previously passing case regressed. After
-merging master (#741/#744, which removed fifteen known labels and added the
-depotStats timestamp normalization), the merged branch was rerun with the
-reference binaries:
+merging master (#741/#744, which removed nine known labels — the shelf labels;
+#741 removed none — and added the depotStats timestamp normalization), the
+merged branch was rerun with the reference binaries:
 
   P4D_BIN=.../p4d  P4BIN=.../p4  scripts/parity-server.sh --keep --timeout 20
   parity-server: 340 passed, 0 failed, 15 known differences, 355 total
@@ -57,6 +57,31 @@ reference binaries:
 
 The merged rerun had no failures and kept the 15 active labels inherited from
 master; no new known entry is needed.
+
+Post-review-fix reruns (ambiguous fall-back and invalid TZ corrections)
+-----------------------------------------------------------------------
+Default host zone run after the review fixes, with unmodified reference
+binaries and release server:
+
+  PARITY_TMPDIR=.../issue-747-work/parity-review-default
+  scripts/parity-server.sh --keep --timeout 20
+  parity-server: 340 passed, 0 failed, 15 known differences, 355 total
+  exit status 0
+  kept sandbox:
+  /home/alessio/OpenCodeProjects/p4d/issue-747-work/parity-review-default/forcecraft-parity-server.2PeDCA
+
+Fixed TZ=America/New_York run after the review fixes (same wrapper-pinned TZ
+approach as above; unmodified reference/ForceCraft binaries):
+
+  PARITY_TMPDIR=.../issue-747-work/parity-review-ny
+  scripts/parity-server.sh --keep --timeout 20
+  parity-server: 340 passed, 0 failed, 15 known differences, 355 total
+  exit status 0
+  kept sandbox:
+  /home/alessio/OpenCodeProjects/p4d/issue-747-work/parity-review-ny/forcecraft-parity-server.oYSwZF
+
+Both post-review runs kept the 15 active labels with no failures or new known
+entries.
 
 Direct read-command cross-check
 -------------------------------

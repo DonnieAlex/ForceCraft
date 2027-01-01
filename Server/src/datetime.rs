@@ -106,7 +106,7 @@ impl Zone {
         (record.offset, record.abbr.as_str())
     }
 
-    fn local_to_epoch(&self, wall: i64) -> i64 {
+    fn local_to_epoch(&self, wall: i64, now: i64) -> i64 {
         let mut offsets = Vec::new();
         for probe in [wall, wall - 86_400, wall + 86_400, wall - 172_800, wall + 172_800] {
             let offset = i64::from(self.info_at(probe).0);
@@ -114,17 +114,21 @@ impl Zone {
                 offsets.push(offset);
             }
         }
-        let mut candidates: Vec<i64> = offsets
+        let mut candidates: Vec<(i64, i64)> = offsets
             .iter()
             .filter_map(|&offset| {
                 let epoch = wall - offset;
-                (i64::from(self.info_at(epoch).0) == offset).then_some(epoch)
+                (i64::from(self.info_at(epoch).0) == offset).then_some((epoch, offset))
             })
             .collect();
         candidates.sort_unstable();
         candidates.dedup();
-        if let Some(&earliest) = candidates.first() {
-            return earliest;
+        if !candidates.is_empty() {
+            let current = i64::from(self.info_at(now).0);
+            if let Some(&(epoch, _)) = candidates.iter().find(|(_, offset)| *offset == current) {
+                return epoch;
+            }
+            return candidates[0].0;
         }
         // A local time skipped by a forward transition is normalized to the
         // later side, like a calendar conversion does.
@@ -238,24 +242,41 @@ fn load_zone(tz: Option<&str>) -> Zone {
     if let Some(zone) = bytes.as_deref().and_then(parse_tzif) {
         return zone;
     }
-    if !value.starts_with('/') {
-        if value == "UTC" {
-            return Zone::fixed(0, "UTC");
-        }
-        if value == "GMT" {
-            return Zone::fixed(0, "GMT");
-        }
-        if let Some(posix) = parse_posix_tz(value) {
-            return Zone {
-                transitions: Vec::new(),
-                indices: Vec::new(),
-                types: vec![ZoneType { offset: posix.std.offset, dst: false, abbr: posix.std.abbr.clone() }],
-                default_type: 0,
-                posix: Some(posix),
-            };
-        }
+    if value.starts_with('/') {
+        return Zone::fixed(0, "");
     }
-    Zone::fixed(0, "UTC")
+    if let Some(posix) = parse_posix_tz(value) {
+        return Zone {
+            transitions: Vec::new(),
+            indices: Vec::new(),
+            types: vec![ZoneType { offset: posix.std.offset, dst: false, abbr: posix.std.abbr.clone() }],
+            default_type: 0,
+            posix: Some(posix),
+        };
+    }
+    Zone::fixed(0, &fallback_tz_abbr(value))
+}
+
+/// Conservative abbreviation extraction for TZ values that name no readable
+/// zone file and do not form a complete POSIX rule. This matches the observed
+/// platform behaviour for name-only values, unknown zone paths and invalid
+/// absolute paths while leaving partial rules untouched as UTC.
+fn fallback_tz_abbr(value: &str) -> String {
+    let bytes = value.as_bytes();
+    if bytes.first() == Some(&b'<') {
+        let Some(end) = bytes.iter().skip(1).position(|byte| *byte == b'>') else {
+            return String::new();
+        };
+        return String::from_utf8_lossy(&bytes[1..1 + end]).into_owned();
+    }
+    let end = bytes.iter().take_while(|byte| byte.is_ascii_alphabetic()).count();
+    if end == 0 {
+        return String::new();
+    }
+    if bytes.get(end).is_some_and(|byte| byte.is_ascii_digit()) && value[end..].contains('/') {
+        return String::new();
+    }
+    value[..end].to_string()
 }
 
 fn parse_tzif(data: &[u8]) -> Option<Zone> {
@@ -601,12 +622,17 @@ fn format_offset(offset: i32, plus_sign: bool) -> String {
     }
 }
 
-/// Current server wall-clock time as `(full, date-only)`.
-pub fn local_now() -> (String, String) {
-    let secs = std::time::SystemTime::now()
+/// Current Unix time in seconds.
+pub fn current_epoch() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// Current server wall-clock time as `(full, date-only)`.
+pub fn local_now() -> (String, String) {
+    let secs = current_epoch();
     (fmt_date_time(secs), fmt_date(secs))
 }
 
@@ -652,7 +678,7 @@ pub fn timezone_suffix_in(secs: i64, tz: Option<&str>) -> String {
     let zone = zone_for(tz);
     let (offset, abbr) = zone.info_at(secs);
     let offset_text = format_offset(offset, true);
-    if !abbr.is_empty() && abbr.is_ascii() {
+    if abbr.is_ascii() {
         format!("{offset_text} {abbr}")
     } else {
         offset_text
@@ -671,11 +697,7 @@ pub fn tz_offset_at_in(secs: i64, tz: Option<&str>) -> i32 {
 
 /// Current offset from UTC in seconds east.
 pub fn tz_offset_now() -> i32 {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0);
-    tz_offset_at(secs)
+    tz_offset_at(current_epoch())
 }
 
 /// Unified-diff header timestamp: UTC date/time with the local offset digits.
@@ -689,9 +711,11 @@ pub fn fmt_diff_date_in(secs: i64, tz: Option<&str>) -> String {
     format!("{}.000000000 {}", format_date_time(secs).replace('/', "-"), format_offset(offset, false))
 }
 
-/// Convert a local wall-clock date and time to Unix seconds in an explicit timezone.
-pub fn local_epoch_in(
+/// Convert a local wall-clock date and time to Unix seconds in an explicit
+/// timezone, using an explicit "now" epoch to disambiguate a fall-back hour.
+pub fn local_epoch_at_in(
     tz: Option<&str>,
+    now: i64,
     year: i64,
     month: u32,
     day: u32,
@@ -700,7 +724,7 @@ pub fn local_epoch_in(
     second: i64,
 ) -> i64 {
     let wall = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
-    zone_for(tz).local_to_epoch(wall)
+    zone_for(tz).local_to_epoch(wall, now)
 }
 
 /// The time a form has as `2026/12/31 12:00:00`; 0 when it is something else.
@@ -710,10 +734,15 @@ pub fn spec_time(text: &str) -> i64 {
 
 /// Parse a form timestamp in an explicit timezone.
 pub fn spec_time_in(text: &str, tz: Option<&str>) -> i64 {
+    spec_time_in_at(text, tz, current_epoch())
+}
+
+/// Parse a form timestamp with an explicit "now" epoch.
+pub fn spec_time_in_at(text: &str, tz: Option<&str>, now: i64) -> i64 {
     let parts: Vec<i64> = text.split(['/', ' ', ':']).map_while(|part| part.parse().ok()).collect();
     let [year, month @ 1..=12, day @ 1..=31, ref clock @ ..] = parts[..] else { return 0 };
     let at = |place: usize| clock.get(place).copied().unwrap_or(0);
-    local_epoch_in(tz, year, month as u32, day as u32, at(0), at(1), at(2))
+    local_epoch_at_in(tz, now, year, month as u32, day as u32, at(0), at(1), at(2))
 }
 
 #[cfg(test)]
@@ -783,6 +812,7 @@ mod tests {
     #[test]
     fn local_parsing_round_trips_forms_across_zones() {
         let seconds = 1_798_827_203;
+        let summer_now = 1_814_443_200; // 2027/07/01 12:00:00 UTC
         assert_eq!(spec_time_in("2027/01/01 18:13:23", Some("UTC")), seconds);
         if zone_available("America/New_York") {
             assert_eq!(spec_time_in("2027/01/01 13:13:23", Some("America/New_York")), seconds);
@@ -793,8 +823,90 @@ mod tests {
             assert_eq!(spec_time_in("2027/01/02 05:13:23", Some("Australia/Sydney")), seconds);
         }
         let tz = Some("EST5EDT,M3.2.0,M11.1.0");
-        assert_eq!(spec_time_in("2024/03/10 03:00:00", tz), 1_710_054_000);
-        assert_eq!(spec_time_in("2024/11/03 01:00:00", tz), 1_730_610_000);
-        assert_eq!(spec_time_in("2024/03/10 02:30:00", tz), 1_710_055_800);
+        assert_eq!(spec_time_in_at("2024/03/10 03:00:00", tz, summer_now), 1_710_054_000);
+        assert_eq!(spec_time_in_at("2024/11/03 01:00:00", tz, summer_now), 1_730_610_000);
+        assert_eq!(spec_time_in_at("2024/11/03 01:00:00", tz, seconds), 1_730_613_600);
+        assert_eq!(spec_time_in_at("2024/03/10 02:30:00", tz, summer_now), 1_710_055_800);
+        assert_eq!(spec_time_in_at("2024/03/10 02:30:00", tz, seconds), 1_710_055_800);
+    }
+
+    #[test]
+    fn ambiguous_fall_back_prefers_the_current_offset() {
+        let northern_summer = 1_814_443_200; // 2027/07/01 12:00 UTC
+        let northern_winter = 1_798_827_203; // 2027/01/01 18:13:23 UTC
+        if zone_available("America/New_York") {
+            assert_eq!(
+                local_epoch_at_in(Some("America/New_York"), northern_summer, 2024, 11, 3, 1, 30, 0),
+                1_730_611_800
+            );
+            assert_eq!(
+                local_epoch_at_in(Some("America/New_York"), northern_winter, 2024, 11, 3, 1, 30, 0),
+                1_730_615_400
+            );
+        }
+        if zone_available("Australia/Sydney") {
+            assert_eq!(
+                local_epoch_at_in(Some("Australia/Sydney"), northern_winter, 2024, 4, 7, 2, 30, 0),
+                1_712_417_400
+            );
+            assert_eq!(
+                local_epoch_at_in(Some("Australia/Sydney"), northern_summer, 2024, 4, 7, 2, 30, 0),
+                1_712_421_000
+            );
+        }
+        if zone_available("Europe/Dublin") {
+            assert_eq!(
+                local_epoch_at_in(Some("Europe/Dublin"), northern_winter, 2024, 10, 27, 1, 30, 0),
+                1_729_992_600
+            );
+            assert_eq!(
+                local_epoch_at_in(Some("Europe/Dublin"), northern_summer, 2024, 10, 27, 1, 30, 0),
+                1_729_989_000
+            );
+        }
+        let tz = Some("EST5EDT,M3.2.0,M11.1.0");
+        assert_eq!(
+            local_epoch_at_in(tz, northern_summer, 2024, 11, 3, 1, 0, 0),
+            1_730_610_000
+        );
+        assert_eq!(
+            local_epoch_at_in(tz, northern_winter, 2024, 11, 3, 1, 0, 0),
+            1_730_613_600
+        );
+        assert_eq!(
+            local_epoch_at_in(tz, northern_summer, 2024, 3, 10, 2, 30, 0),
+            1_710_055_800
+        );
+        assert_eq!(
+            local_epoch_at_in(tz, northern_winter, 2024, 3, 10, 2, 30, 0),
+            1_710_055_800
+        );
+    }
+
+    #[test]
+    fn invalid_tz_values_keep_reference_timezone_labels() {
+        let secs = 1_798_827_203;
+        assert_eq!(fmt_date_time_in(secs, Some("garbage")), "2027/01/01 18:13:23");
+        assert_eq!(timezone_suffix_in(secs, Some("garbage")), "+0000 garbage");
+        assert_eq!(timezone_suffix_in(secs, Some(":garbage")), "+0000 garbage");
+        if !zone_available("utc") {
+            assert_eq!(timezone_suffix_in(secs, Some("utc")), "+0000 utc");
+        }
+        if !zone_available("America/NoSuchZone") {
+            assert_eq!(timezone_suffix_in(secs, Some("America/NoSuchZone")), "+0000 America");
+            assert_eq!(timezone_suffix_in(secs, Some(":America/NoSuchZone")), "+0000 America");
+        }
+        assert_eq!(timezone_suffix_in(secs, Some("America")), "+0000 America");
+        assert_eq!(timezone_suffix_in(secs, Some("NoSuch/Zone/Name")), "+0000 NoSuch");
+        assert_eq!(timezone_suffix_in(secs, Some("Foo/Bar=Baz")), "+0000 Foo");
+        assert_eq!(timezone_suffix_in(secs, Some("/nonexistent/zone")), "+0000 ");
+        assert_eq!(timezone_suffix_in(secs, Some("/etc/passwd")), "+0000 ");
+        assert_eq!(timezone_suffix_in(secs, Some("+05:30")), "+0000 ");
+        assert_eq!(timezone_suffix_in(secs, Some("_foo")), "+0000 ");
+        assert_eq!(timezone_suffix_in(secs, Some("Foo5/Bar")), "+0000 ");
+        assert_eq!(timezone_suffix_in(secs, Some("")), "+0000 UTC");
+        assert_eq!(timezone_suffix_in(secs, Some(":")), "+0000 UTC");
+        assert_eq!(timezone_suffix_in(secs, Some("GMT+5")), "-0500 GMT");
+        assert_eq!(timezone_suffix_in(secs, Some("UTC0")), "+0000 UTC");
     }
 }
