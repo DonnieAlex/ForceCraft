@@ -13,10 +13,11 @@ Targeted and full server tests (release test profile not required):
        command-level gate tests, and workspace-owner precondition test)
   cargo test --locked -p forcecraft
     -> lib 260 passed, 0 failed
-       bin 647 passed, 0 failed, 1 ignored
+       bin 656 passed, 0 failed, 1 ignored
        replication_forward 23 passed, 0 failed
        server_cli 5 passed, 0 failed
-       total 935 passed, 0 failed, 1 ignored
+       total 944 passed, 0 failed, 1 ignored
+  (rerun after merging master, including #740 server fields)
 
 Authorization parity (local reference client and our client against our
 server, shadowing the reference server behaviour):
@@ -37,4 +38,5 @@ Documentation and hygiene checks:
   git diff --check -> clean (no output)
   bash -n scripts/parity-authz.sh -> clean
   ./scripts/check-evidence-index.sh
-    -> evidence-index: ok: 1844 numbered files, contiguous 1..1844, all indexed
+    -> evidence-index: ok: 1847 numbered files, contiguous 1..1847, all indexed
+  (protection records renumbered 1844-1847 after merging master)

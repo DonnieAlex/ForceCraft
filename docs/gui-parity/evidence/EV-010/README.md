@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1844 numbered records, contiguous 1-1844, and every
+Index status (2027-01-01): 1847 numbered records, contiguous 1-1847, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -30,8 +30,9 @@ icon and `.desktop` Icon fix (#730 follow-up), 1763-1767 installer
 consolidation (PR #735), 1768-1770 the end-user guide and state audit
 (PR #734), 1771-1773 shipping the guide in both 17-entry archives,
 1774-1837 the fork rounds and fixes through fork #175, 1838-1840 the
-2027-01-01 server parity refresh (#739), and 1841-1844 the protection
-semantics follow-up (#751).
+2027-01-01 server parity refresh (#739), 1841-1843 the 2026.2 server
+surface fields (#740), and 1844-1847 protection semantics and residual notes
+(#751).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5077,6 +5078,19 @@ remains a testing-only build not for production or important data.
 | [`1839-parity-docs-checks.txt`](1839-parity-docs-checks.txt) | #739 | Evidence index, original-prose, diff and relative-link checks. |
 | [`1840-parity-docs-summary.txt`](1840-parity-docs-summary.txt) | #739 | Summary of the parity documentation refresh and boundary. |
 
+## Server 2026.2 surface fields (issue #740, 2027-01-01)
+
+`counters` gains the 2026.2 `depotStats`, `security` and `upgrade = 61`
+records; `configure show` adds `security`, `dataset.id` and
+`dm.user.noautocreate` in the reference layout; group specs add `MaxCost`,
+`CostThreshold` and `MaxCommands` before `Timeout: 43200`.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1841-server-2026-fields-design.txt`](1841-server-2026-fields-design.txt) | #740 | Design and emitted fields for counters, configure and group spec. |
+| [`1842-server-2026-fields-tests.txt`](1842-server-2026-fields-tests.txt) | #740 | Nine focused tests pass; full server suite 937 passed, 1 ignored; checks recorded. |
+| [`1843-server-2026-fields-parity.txt`](1843-server-2026-fields-parity.txt) | #740 | Final parity run 328 passed, 0 failed, 27 known; counters/configure/group cases now match; normalization notes. |
+
 ## Protection semantics follow-up (issue #751, 2027-01-01)
 
 Reference-server comparisons and targeted checks for protections visibility,
@@ -5086,7 +5100,7 @@ data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1841-protection-semantics.txt`](1841-protection-semantics.txt) | #751 | 12 protection forms and negative cases stay covered; hidden (554768754) and visible (554768753 or 805705769) refusal wording, right/open ordering, host CIDR/comma/`proxy-` matching, canonical quoted tables and workspace precondition matched the reference server. |
-| [`1842-protects-options-m.txt`](1842-protects-options-m.txt) | #751 | `protects` option matrix and `-m`/`-M` results, including `-m -u X FILE` ignoring exclusions, `-S`/`-A`/`-s` handling and error codes, matched the reference server. |
-| [`1843-protection-tests-checks.txt`](1843-protection-tests-checks.txt) | #751 | Server tests 935 passed (1 ignored), targeted protects 7 and security 40 passed, parity-authz 70/70, original-prose, diff and evidence index checks clean. |
-| [`1844-protection-residuals.txt`](1844-protection-residuals.txt) | #751 | Residuals in handlers owned elsewhere (fstat/filelog/revert), historical `-s` snapshots, streamspec limits, and the parity-authz owner note. |
+| [`1844-protection-semantics.txt`](1844-protection-semantics.txt) | #751 | 12 protection forms and negative cases stay covered; hidden/visible refusal wording, right/open ordering, host CIDR/comma/`proxy-` matching, canonical quoted tables and workspace precondition matched the reference server. |
+| [`1845-protects-options-m.txt`](1845-protects-options-m.txt) | #751 | `protects` option matrix and `-m`/`-M` results, including `-m -u X FILE` ignoring exclusions, `-S`/`-A`/`-s` handling and error codes, matched the reference server. |
+| [`1846-protection-tests-checks.txt`](1846-protection-tests-checks.txt) | #751 | Server tests, targeted protects/security tests, parity-authz 70/70, original-prose, diff and evidence index checks. |
+| [`1847-protection-residuals.txt`](1847-protection-residuals.txt) | #751 | Residuals in handlers owned elsewhere (fstat/filelog/revert), historical `-s` snapshots, streamspec limits, and the parity-authz owner note. |
