@@ -1,14 +1,6 @@
 # Cases of parity-server.sh whose difference is known and open. One label a
 # line. A case that matches again fails until its line is gone.
 
-# Deleted files: wording, an edit without a synced copy.
-delete: files -e
-delete: edit old
-disk: revert
-
-# Around merging: wording.
-merge: outdated submit
-merge: sync
 
 # Undo of a first revision, and what differs at the end because of it.
 end: verify

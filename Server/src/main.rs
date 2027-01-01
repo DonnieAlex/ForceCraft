@@ -15932,7 +15932,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
     let mut revert_restored = 0usize;
     // Set while `revert -a` asks for the unchanged files; true for a preview.
     let mut revert_unchanged: Option<bool> = None;
-    let mut revert_targets: HashMap<String, (String, String, bool)> = HashMap::new(); // local -> (depot, action, already reported)
+    let mut revert_targets: HashMap<String, (String, String, bool, bool)> = HashMap::new(); // local -> (depot, action, already reported, locked)
     // Workspace paths belong to the client. The server may touch them only for
     // a local (loopback) client; a remote client must not turn the server into
     // a file oracle or an arbitrary-path writer. The env override exists for
@@ -19624,14 +19624,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_message_line(&mut stream, code, text, &args)?;
                     continue;
                 }
-                let (head_rev, head_type) = {
+                let (head_rev, head_type, head_action) = {
                     let st = state.write_ok();
+                    let head = stored_get(&st.files, &depot);
                     (
-                        stored_get(&st.files, &depot).map(|r| r.head_rev).unwrap_or(1),
-                        st.files
-                            .get(&depot)
-                            .map(|r| r.head_type.clone())
+                        head.map(|r| r.head_rev).unwrap_or(1),
+                        head.map(|r| r.head_type.clone())
                             .unwrap_or_else(|| "text".to_string()),
+                        head.map(|r| r.head_action.clone()).unwrap_or_default(),
                     )
                 };
                 // The head type owns the automatic exclusive lock. A `-t` may
@@ -19703,17 +19703,31 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     ],
                 )?;
                 if had.is_none() && action == "edit" && held < head_rev {
-                    let missing = if held + 1 < head_rev {
-                        format!("#{},#{head_rev}", held + 1)
-                    } else {
-                        format!("#{head_rev}")
+                    let warning = match head_action.as_str() {
+                        "delete" => Some("%depotFile% - warning: %action% of deleted file"),
+                        "move/delete" => Some("%depotFile% - warning: %action% of moved file"),
+                        _ => None,
                     };
-                    send_message_line(
-                        &mut stream,
-                        "302061865",
-                        "%depotFile% - must sync/resolve %workRev% before submitting",
-                        &[("depotFile", &depot), ("workRev", &missing)],
-                    )?;
+                    if let Some(fmt) = warning {
+                        send_message_line(
+                            &mut stream,
+                            "302061865",
+                            fmt,
+                            &[("depotFile", &depot), ("action", action)],
+                        )?;
+                    } else {
+                        let missing = if held + 1 < head_rev {
+                            format!("#{},#{head_rev}", held + 1)
+                        } else {
+                            format!("#{head_rev}")
+                        };
+                        send_message_line(
+                            &mut stream,
+                            "302061865",
+                            "%depotFile% - must sync/resolve %workRev% before submitting",
+                            &[("depotFile", &depot), ("workRev", &missing)],
+                        )?;
+                    }
                 }
                 if !preview {
                     let open = OpenedFile {
@@ -20159,6 +20173,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 for opened_entry in targets {
                     let local = opened_entry.local_file.clone();
                     let depot = opened_entry.depot_file.clone();
+                    let locked = opened_entry.locked;
                     if !has_read_access(&state.read_ok(), &user, &depot) {
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
                         continue;
@@ -20179,7 +20194,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if let Some(rec) = rec.filter(|_| action == "edit" && same_type && !merged) {
                             let digest = stored_size_digest(&rec.content, rec.content_size, &rec.content_digest).1;
                             send_copy_check(&mut stream, "revert", &local, &rec.head_type, &digest)?;
-                            revert_targets.insert(local, (depot, action, false));
+                            revert_targets.insert(local, (depot, action, false, locked));
                             touched = true;
                         }
                         continue;
@@ -20199,33 +20214,36 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                     }
                     if keep {
+                        let fmt = revert_result_fmt(locked, "cleared");
                         send_message_line(
                             &mut stream,
                             "318773563",
-                            "%depotFile%%haveRev% - was %action%, cleared",
+                            &fmt,
                             &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
                         )?;
                         touched = true;
                         continue;
                     }
                     if lacked && action == "delete" {
-                        let text = "%depotFile%%haveRev% - was %action%, cleared";
+                        let text = revert_result_fmt(locked, "cleared");
                         let args = [("depotFile", depot.as_str()), ("haveRev", "#none"), ("action", &action)];
-                        send_message_line(&mut stream, "318773563", text, &args)?;
+                        send_message_line(&mut stream, "318773563", &text, &args)?;
                     } else if lacked || action == "add" || action == "branch" || action == "move/add" {
                         // Revert of an add keeps the local file; it becomes an
                         // untracked file. Only Delete Local File removes it.
                         // A moved file is back under its first name.
                         // One that an integration brought was never the user's.
                         let gone = lacked || (action == "move/add" && is_foreign(&prog));
+                        let result = match gone {
+                            true => "deleted",
+                            false if is_foreign(&prog) => "abandoned",
+                            false => "reverted",
+                        };
+                        let fmt = revert_result_fmt(locked, result);
                         send_message_line(
                             &mut stream,
                             if gone { "318773564" } else { "318773565" },
-                            match gone {
-                                true => "%depotFile%%haveRev% - was %action%, deleted",
-                                false if is_foreign(&prog) => "%depotFile%%haveRev% - was %action%, abandoned",
-                                false => "%depotFile%%haveRev% - was %action%, reverted",
-                            },
+                            &fmt,
                             &[("depotFile", &depot), ("haveRev", "#none"), ("action", &action)],
                         )?;
                         if gone && !preview {
@@ -20235,10 +20253,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send(&mut stream, &delete)?;
                         }
                     } else if preview {
+                        let fmt = revert_result_fmt(locked, "reverted");
                         send_message_line(
                             &mut stream,
                             "318773565",
-                            "%depotFile%%haveRev% - was %action%, reverted",
+                            &fmt,
                             &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
                         )?;
                     } else if rec.is_some() {
@@ -20247,10 +20266,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         // still restores the file in the workspace.
                         let source_move = action == "move/delete";
                         if source_move {
+                            let fmt = revert_result_fmt(locked, "reverted");
                             send_message_line(
                                 &mut stream,
                                 "318773565",
-                                "%depotFile%%haveRev% - was %action%, reverted",
+                                &fmt,
                                 &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
                             )?;
                         }
@@ -20274,14 +20294,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             send(&mut stream, &ck)?;
                             revert_targets.insert(
                                 local.clone(),
-                                (depot.clone(), action.clone(), source_move),
+                                (depot.clone(), action.clone(), source_move, locked),
                             );
                         }
                     } else {
+                        let fmt = revert_result_fmt(locked, "reverted");
                         send_message_line(
                             &mut stream,
                             "318773565",
-                            "%depotFile%%haveRev% - was %action%, reverted",
+                            &fmt,
                             &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
                         )?;
                     }
@@ -20376,7 +20397,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .cloned();
                     key.and_then(|k| revert_targets.remove(&k))
                 };
-                if let (Some(preview), Some((depot, _, _))) = (revert_unchanged, &target) {
+                if let (Some(preview), Some((depot, _, _, locked))) = (revert_unchanged, &target) {
                     let gone = matches!(msg.get_str("status"), Some("same" | "missing"));
                     if gone && !preview {
                         let mut st = state.write_ok();
@@ -20385,10 +20406,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     } else {
                         if gone {
                             let rev = state.read_ok().have_rev.get(&have_key(&client, depot)).copied().unwrap_or(1);
+                            let fmt = revert_result_fmt(*locked, "reverted");
                             send_message_line(
                                 &mut stream,
                                 "318773565",
-                                "%depotFile%%haveRev% - was %action%, reverted",
+                                &fmt,
                                 &[("depotFile", depot), ("haveRev", &format!("#{rev}")), ("action", "edit")],
                             )?;
                         }
@@ -20399,7 +20421,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         continue;
                     }
                 }
-                if let Some((depot, action, reported)) = target {
+                if let Some((depot, action, reported, locked)) = target {
                     let rec = held_record(&mut state.write_ok(), root, &client, &depot);
                     if let Some(rec) = rec {
                         if !has_read_access(&state.read_ok(), &user, &depot) {
@@ -20410,10 +20432,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let status = msg.get_str("status").unwrap_or_default().to_string();
                         let rev = rec.head_rev;
                         if !reported {
+                            let fmt = revert_result_fmt(locked, "reverted");
                             send_message_line(
                                 &mut stream,
                                 "318773565",
-                                "%depotFile%%haveRev% - was %action%, reverted",
+                                &fmt,
                                 &[("depotFile", &depot), ("haveRev", &format!("#{}", rev)), ("action", &action)],
                             )?;
                         }
@@ -29065,18 +29088,32 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                let unresolved = {
-                    let mut st = state.write_ok();
-                    // As a sync would do: the newer revision must be resolved.
-                    for (file, head, had) in outdated_for_submit(&st, &client, &opened) {
-                        let (local, depot) = (&file.local_file, &file.depot_file);
-                        sync_keeps_opened_file(&mut st, &client, local, depot, head, had);
-                        let hk = have_key(&client, depot);
-                        remember_have(&mut st, hk, local.clone(), head);
-                    }
-                    unresolved_for_submit(&st, &client, &opened)
+                let (mut outdated, existing_unresolved) = {
+                    let st = state.read_ok();
+                    (
+                        outdated_for_submit(&st, &client, &opened),
+                        unresolved_for_submit(&st, &client, &opened),
+                    )
                 };
-                if !unresolved.is_empty() {
+                // A pending resolve that already covers the current head is
+                // reported as a pending merge, not again as out of date.
+                outdated.retain(|(file, head, _)| {
+                    !existing_unresolved.iter().any(|rec| {
+                        rec.depot == file.depot_file
+                            && (rec.source_depot.is_empty() || rec.source_depot == file.depot_file)
+                            && rec.source_rev >= *head
+                    })
+                });
+                if !outdated.is_empty() {
+                    let mut st = state.write_ok();
+                    // The newer revision waits for resolve; the workspace is
+                    // still at the old revision until sync or resolve.
+                    for (file, head, had) in &outdated {
+                        let (local, depot) = (&file.local_file, &file.depot_file);
+                        sync_keeps_opened_file(&mut st, &client, local, depot, *head, *had);
+                    }
+                }
+                if !outdated.is_empty() || !existing_unresolved.is_empty() {
                     // The reference moves the opened files into a pending
                     // changelist before reporting the unresolved conflicts, so
                     // `p4 submit -c N` can retry after resolving.
@@ -29123,7 +29160,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         "Submitting change %change%.",
                         &[("change", &change_hint.to_string())],
                     )?;
-                    for rec in unresolved {
+                    for rec in &existing_unresolved {
                         let source = if rec.source_depot.is_empty() {
                             rec.depot.clone()
                         } else {
@@ -29138,12 +29175,33 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         // the summaries below are errors.
                         send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
                     }
-                    send_message_line(
-                        &mut stream,
-                        "839061543",
-                        "Merges still pending -- use 'resolve' to merge files.",
-                        &[],
-                    )?;
+                    for (file, head, had) in &outdated {
+                        let range = if *had > 0 && *had + 1 < *head {
+                            format!("#{},#{}", had + 1, head)
+                        } else {
+                            format!("#{head}")
+                        };
+                        let line = format!("{} - must resolve before submitting", file.depot_file);
+                        send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
+                        let line = format!("{} - must resolve {range}", file.depot_file);
+                        send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
+                    }
+                    if !outdated.is_empty() {
+                        send_message_line(
+                            &mut stream,
+                            "839061543",
+                            "Out of date files must be resolved or reverted.",
+                            &[],
+                        )?;
+                    }
+                    if !existing_unresolved.is_empty() {
+                        send_message_line(
+                            &mut stream,
+                            "839061543",
+                            "Merges still pending -- use 'resolve' to merge files.",
+                            &[],
+                        )?;
+                    }
                     send_message_line(
                         &mut stream,
                         "839061543",
@@ -29174,6 +29232,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     "Locking %unlockedCount% files ...",
                     &[("unlockedCount", &opened.len().to_string()), ("+change", &change.to_string())],
                 )?;
+                // The reference locks every file it is about to submit and
+                // leaves it locked when the transfer aborts in the client.
+                {
+                    let mut st = state.write_ok();
+                    for of in &opened {
+                        if let Some(open) = st.opened.get_mut(&of.key()) {
+                            open.locked = true;
+                        }
+                    }
+                }
                 let submitted_files: Vec<String> = opened.iter().map(|o| o.depot_file.clone()).collect();
                 let trigger_result = run_triggers(state, change, &user, &client, &submitted_files, "change-submit")
                     .and_then(|_| run_triggers(state, change, &user, &client, &submitted_files, "change-content"));
@@ -32482,6 +32550,12 @@ fn add_move_halves(st: &State, files: &mut Vec<OpenedFile>) {
     files.extend(others);
 }
 
+/// The revert result line; a locked open is reported as unlocked as well.
+fn revert_result_fmt(locked: bool, result: &str) -> String {
+    let unlocked = if locked { "unlocked and " } else { "" };
+    format!("%depotFile%%haveRev% - was %action%, {unlocked}{result}")
+}
+
 /// Chooses the open files a revert names. The returned targets put every move's
 /// `move/delete` half before its `move/add` half, exactly as the reference
 /// reports them. For another client, naming only the source half of a move is
@@ -35328,6 +35402,7 @@ fn for_each_store_listing_row(
     user: &str,
     patterns: &[String],
     max: usize,
+    excluded: &impl Fn(&str) -> bool,
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> Option<std::io::Result<ListingStats>> {
     if !metadata::exists(root) {
@@ -35435,7 +35510,10 @@ fn for_each_store_listing_row(
             let st = state.read_ok();
             has_list_access(&st, user, &depot)
         };
-        if !visible || !VIEW_CTX.with(|view| view.borrow().in_view(&depot)) {
+        if !visible
+            || excluded(&head.head_action)
+            || !VIEW_CTX.with(|view| view.borrow().in_view(&depot))
+        {
             continue;
         }
         stats.matched = true;
@@ -35641,6 +35719,7 @@ fn for_each_snapshot_listing_row(
     user: &str,
     patterns: &[String],
     max: usize,
+    excluded: &impl Fn(&str) -> bool,
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> std::io::Result<ListingStats> {
     let st = state.read_ok();
@@ -35649,9 +35728,12 @@ fn for_each_snapshot_listing_row(
     };
     let mut stats = ListingStats::default();
     if max == 0 {
-        for depot in st.files.keys() {
+        for (depot, record) in st.files.iter() {
             stats.scanned += 1;
-            if matches(depot) && has_list_access(&st, user, depot) {
+            if matches(depot)
+                && has_list_access(&st, user, depot)
+                && !excluded(&record.head_action)
+            {
                 stats.matched = true;
                 break;
             }
@@ -35661,8 +35743,13 @@ fn for_each_snapshot_listing_row(
     if max == usize::MAX {
         let mut depots: Vec<&String> = st
             .files
-            .keys()
-            .filter(|depot| matches(depot) && has_list_access(&st, user, depot))
+            .iter()
+            .filter(|(depot, record)| {
+                matches(depot)
+                    && has_list_access(&st, user, depot)
+                    && !excluded(&record.head_action)
+            })
+            .map(|(depot, _)| depot)
             .collect();
         depots.sort();
         stats.matched = !depots.is_empty();
@@ -35677,7 +35764,10 @@ fn for_each_snapshot_listing_row(
     let mut heap: BinaryHeap<DepotOrdered> = BinaryHeap::new();
     for (depot, record) in st.files.iter() {
         stats.scanned += 1;
-        if !matches(depot) || !has_list_access(&st, user, depot) {
+        if !matches(depot)
+            || !has_list_access(&st, user, depot)
+            || excluded(&record.head_action)
+        {
             continue;
         }
         stats.matched = true;
@@ -35700,24 +35790,25 @@ fn for_each_snapshot_listing_row(
 /// Select and stream `files` rows in depot order. The store answers exact
 /// paths and `...` prefixes; everything else keeps the snapshot matcher. `-m`
 /// is applied while rows are produced, before anything is buffered.
-fn for_each_listing_row(
+fn for_each_listing_row_filtered(
     state: &Arc<RwLock<State>>,
     root: &str,
     user: &str,
     patterns: &[String],
     max: usize,
     use_store: bool,
+    excluded: &impl Fn(&str) -> bool,
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> std::io::Result<ListingStats> {
     if use_store {
         if let Some(result) =
-            for_each_store_listing_row(state, root, user, patterns, max, &mut visit)
+            for_each_store_listing_row(state, root, user, patterns, max, excluded, &mut visit)
         {
             return result;
         }
     }
     ensure_snapshot_files(state, root);
-    for_each_snapshot_listing_row(state, user, patterns, max, visit)
+    for_each_snapshot_listing_row(state, user, patterns, max, excluded, visit)
 }
 
 /// Split a filespec that names a shelved change (`path@=N` or `@=N`).
@@ -36380,7 +36471,7 @@ fn send_files(
             "-m" => {
                 if let Some(value) = args.get(index + 1) {
                     if let Ok(parsed) = String::from_utf8_lossy(value).parse::<usize>() {
-                        max = parsed;
+                        max = if parsed == 0 { usize::MAX } else { parsed };
                     }
                 }
                 index += 2;
@@ -36410,19 +36501,27 @@ fn send_files(
             }
         }
     }
-    // A pattern whose matches are all hidden gets one operand-level warning;
-    // a pattern with any visible match omits hidden rows silently.
-    let warnings: Vec<(FileWarning, String)> = {
-        let st = state.read_ok();
+    // Stream compact rows in depot order. `-m` is applied after `-e`
+    // exclusion, so deleted rows do not consume the limit; each operand is
+    // reported independently like the reference command.
+    let listing_started = std::time::Instant::now();
+    let excluded = |action: &str| exclude_deleted && deletes_file(action);
+    let operands: Vec<String> = if patterns.is_empty() {
+        vec![String::new()]
+    } else {
         patterns
-            .iter()
-            .filter_map(|pattern| {
-                if pattern.is_empty() || is_super_user(&st, user) {
-                    return None;
-                }
+    };
+    let mut left = max;
+    let mut selected = 0usize;
+    for operand in operands {
+        let warning = {
+            let st = state.read_ok();
+            if operand.is_empty() || is_super_user(&st, user) {
+                None
+            } else {
                 let (mut hidden, mut visible) = (false, false);
                 for depot in st.files.keys() {
-                    if !(depot_matches(pattern, depot) || bare_name_eq(pattern, depot)) {
+                    if !(depot_matches(&operand, depot) || bare_name_eq(&operand, depot)) {
                         continue;
                     }
                     if has_list_access(&st, user, depot) {
@@ -36431,58 +36530,57 @@ fn send_files(
                         hidden = true;
                     }
                 }
-                (hidden && !visible).then(|| (FileWarning::Hidden, typed_listing_operand(pattern)))
-            })
-            .collect()
-    };
-    for (warning, path) in &warnings {
-        send_file_warning(stream, *warning, path)?;
-    }
-    // Stream compact rows in depot order. `-m` is applied by the selector, so
-    // an unconstrained listing never builds a full result vector and never
-    // clones a body or revision history.
-    let listing_started = std::time::Instant::now();
-    let stats = for_each_listing_row(
-        state,
-        root,
-        user,
-        &patterns,
-        max,
-        metadata_store_reads(),
-        |rec| {
-            if exclude_deleted && rec.head_action == "delete" {
-                return Ok(());
+                (hidden && !visible).then(|| (FileWarning::Hidden, typed_listing_operand(&operand)))
             }
-            let rev = format!("#{}", rec.head_rev);
-            let change = format!("change {}", rec.head_change);
-            send_message_line(
-                stream,
-                "352327915",
-                "%depotFile%%depotRev% - %action% %change% (%type%)",
-                &[
-                    ("depotFile", rec.depot.as_str()),
-                    ("depotRev", rev.as_str()),
-                    ("action", rec.head_action.as_str()),
-                    ("change", change.as_str()),
-                    ("type", rec.head_type.as_str()),
-                ],
-            )
-        },
-    )?;
-    metadata::metrics().record_listing(stats.selected, listing_started.elapsed());
-    if stats.selected == 0 {
-        if stats.matched || !warnings.is_empty() {
-            return send_release(stream);
-        }
-        if !patterns.is_empty() {
+        };
+        let warned = if let Some((kind, path)) = warning {
+            send_file_warning(stream, kind, &path)?;
+            true
+        } else {
+            false
+        };
+        let pats: Vec<String> = if operand.is_empty() {
+            Vec::new()
+        } else {
+            vec![operand.clone()]
+        };
+        let stats = for_each_listing_row_filtered(
+            state,
+            root,
+            user,
+            &pats,
+            left,
+            metadata_store_reads(),
+            &excluded,
+            |rec| {
+                let rev = format!("#{}", rec.head_rev);
+                let change = format!("change {}", rec.head_change);
+                send_message_line(
+                    stream,
+                    "352327915",
+                    "%depotFile%%depotRev% - %action% %change% (%type%)",
+                    &[
+                        ("depotFile", rec.depot.as_str()),
+                        ("depotRev", rev.as_str()),
+                        ("action", rec.head_action.as_str()),
+                        ("change", change.as_str()),
+                        ("type", rec.head_type.as_str()),
+                    ],
+                )
+            },
+        )?;
+        selected += stats.selected;
+        left = left.saturating_sub(stats.selected);
+        if !stats.matched && !operand.is_empty() && !warned {
             let refusal = {
                 let st = state.read_ok();
-                pick::Pick::parse(&st, client, "", &patterns[0]).map(|pick| pick.nothing(&st, client, false))
+                pick::Pick::parse(&st, client, "", &operand)
+                    .map(|pick| pick.nothing(&st, client, false))
             };
             pick::refuse(stream, &refusal.unwrap_or_else(|refusal| refusal))?;
         }
-        return send_release(stream);
     }
+    metadata::metrics().record_listing(selected, listing_started.elapsed());
     send_release(stream)
 }
 
@@ -40426,10 +40524,20 @@ fn send_opened(
         let st = state.read_ok();
         let known = |of: &OpenedFile| {
             let resolve = st.resolves.get(&resolve_key(&of.client, &of.depot_file));
-            (
-                st.have_rev.get(&have_key(&of.client, &of.depot_file)).copied(),
-                resolve.is_some_and(|record| !record.resolved),
-            )
+            let unresolved = resolve.is_some_and(|record| !record.resolved);
+            let held = st.have_rev.get(&have_key(&of.client, &of.depot_file)).copied();
+            // A submit refused as out of date leaves the workspace at the old
+            // revision but shows the newer one it must resolve.
+            let held = if unresolved {
+                resolve
+                    .filter(|record| record.action == "sync")
+                    .map(|record| record.source_rev)
+                    .filter(|source| *source > held.unwrap_or(0))
+                    .or(held)
+            } else {
+                held
+            };
+            (held, unresolved)
         };
         opened.iter().map(known).collect()
     };
@@ -45285,9 +45393,526 @@ mod stream_creation_tests {
             let st = state.read_ok();
             assert_eq!(st.opened.len(), 1, "{case}: the work stays open");
             assert!(!st.resolves.values().next().unwrap().resolved, "{case}");
-            assert_eq!(st.have_rev.get(&hk), Some(&head), "{case}");
+            assert_eq!(st.have_rev.get(&hk).copied(), had, "{case}");
             assert_eq!(st.files[&depot].head_rev, head, "{case}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn add_second_revision(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        depot: &str,
+        action: &str,
+        body: &[u8],
+    ) {
+        let root_s = root.to_string_lossy().into_owned();
+        let content_id = write_blob(&root_s, body).unwrap();
+        let digest = md5_hex(body);
+        let now = unix_now();
+        let key = depot.to_string();
+        let mut st = state.write_ok();
+        let file = st.files.get_mut(&key).unwrap();
+        let mut next = file.revisions[0].clone();
+        next.rev = 2;
+        next.action = action.to_string();
+        next.change = 2;
+        next.time = now;
+        next.content = body.to_vec();
+        next.content_id = content_id.clone();
+        next.content_size = body.len() as u64;
+        next.content_digest = digest.clone();
+        file.revisions.push(next);
+        file.head_rev = 2;
+        file.head_action = action.to_string();
+        file.head_change = 2;
+        file.head_time = now;
+        file.head_mod_time = now;
+        file.content = body.to_vec();
+        file.content_id = content_id;
+        file.content_size = body.len() as u64;
+        file.content_digest = digest;
+    }
+
+    fn p4_args(func: &str, cwd: &str, args: &[&str]) -> Message {
+        let mut msg = cwd_args(func, cwd, args);
+        msg.put("prog", "p4/LINUX26X86_64/2026.2");
+        msg
+    }
+
+    #[test]
+    fn files_exclude_deleted_reports_no_such_file() {
+        let (root, state, ws) = case_workspace("files-e-deleted");
+        let depot = "//depot/wd/c.txt";
+        seed_source_file(&root, &state, depot, b"c\n", "add");
+        add_second_revision(&root, &state, depot, "delete", b"c\n");
+        let files = |args: &[&str], prog: Option<&str>| {
+            let mut msg = cwd_args("user-files", &ws, args);
+            if let Some(prog) = prog {
+                msg.put("prog", prog);
+            }
+            run(&root, &state, &[msg])
+        };
+        let no_such = |frames: &[Message], operand: &str| {
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("[%argc% - no|No] such file(s).")
+                    && frame.get_str("argc") == Some(operand)
+            })
+        };
+        let missing_mark = |frames: &[Message], fmt: &str, operand: &str| {
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some(fmt) && frame.get_str("argc") == Some(operand)
+            })
+        };
+        let rev1 = format!("{depot}#1");
+        let rev2 = format!("{depot}#2");
+        let rev99 = format!("{depot}#99");
+        let dated = format!("{depot}@2000/01/01");
+        for prog in [None, Some("p4/LINUX26X86_64/2026.2")] {
+            let frames = files(&["-e", depot], prog);
+            assert!(no_such(&frames, depot), "{prog:?}: {frames:#?}");
+            assert!(
+                !frames.iter().any(|f| f.get_str("depotFile").is_some()),
+                "{prog:?}: {frames:#?}"
+            );
+
+            let frames = files(&["-e", &rev1], prog);
+            assert!(
+                frames.iter().any(|f| f.get_str("depotFile") == Some(depot)
+                    && f.get_str("depotRev") == Some("#1")),
+                "{prog:?}: {frames:#?}"
+            );
+
+            let frames = files(&["-e", &rev2], prog);
+            assert!(no_such(&frames, &rev2), "{prog:?}: {frames:#?}");
+
+            let frames = files(&["-e", &rev99], prog);
+            assert!(
+                missing_mark(
+                    &frames,
+                    "[%argc% - no|No] file(s) at that revision.",
+                    &rev99
+                ),
+                "{prog:?}: {frames:#?}"
+            );
+
+            let frames = files(&["-e", &dated], prog);
+            assert!(
+                missing_mark(
+                    &frames,
+                    "[%argc% - no|No] file(s) as of that date.",
+                    &dated
+                ),
+                "{prog:?}: {frames:#?}"
+            );
+
+            let frames = files(&[depot], prog);
+            assert!(
+                frames.iter().any(|f| f.get_str("depotFile") == Some(depot)
+                    && f.get_str("action") == Some("delete")),
+                "{prog:?}: {frames:#?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_of_a_deleted_file_warns_with_deleted_wording() {
+        let (root, state, ws) = case_workspace("edit-deleted-warning");
+        let depot = "//depot/wd/c.txt";
+        seed_source_file(&root, &state, depot, b"c\n", "add");
+        add_second_revision(&root, &state, depot, "delete", b"c\n");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", depot);
+            st.have.insert(key.clone(), format!("{ws}/wd/c.txt"));
+            st.have_rev.insert(key, 1);
+        }
+        let frames = run(&root, &state, &[p4_args("user-edit", &ws, &["wd/c.txt"])]);
+        assert!(
+            frames.iter().any(|f| {
+                f.get_str("fmt0") == Some("%depotFile% - warning: %action% of deleted file")
+                    && f.get_str("depotFile") == Some(depot)
+                    && f.get_str("action") == Some("edit")
+            }),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "must sync/resolve"), "{frames:#?}");
+        let st = state.read_ok();
+        assert_eq!(st.opened.values().next().map(|o| o.action.as_str()), Some("edit"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_of_a_moved_file_warns_with_moved_wording() {
+        let (root, state, ws) = case_workspace("edit-moved-warning");
+        let depot = "//depot/wd/mv1.txt";
+        seed_source_file(&root, &state, depot, b"moved\n", "add");
+        add_second_revision(&root, &state, depot, "move/delete", b"moved\n");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", depot);
+            st.have.insert(key.clone(), format!("{ws}/wd/mv1.txt"));
+            st.have_rev.insert(key, 1);
+        }
+        let frames = run(&root, &state, &[p4_args("user-edit", &ws, &["wd/mv1.txt"])]);
+        assert!(
+            frames.iter().any(|f| {
+                f.get_str("fmt0") == Some("%depotFile% - warning: %action% of moved file")
+                    && f.get_str("depotFile") == Some(depot)
+                    && f.get_str("action") == Some("edit")
+            }),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "must sync/resolve"), "{frames:#?}");
+        let st = state.read_ok();
+        assert_eq!(st.opened.values().next().map(|o| o.action.as_str()), Some("edit"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn own_client_files_excludes_deleted_before_limit_and_handles_mixed_operands() {
+        let (root, state, ws) = case_workspace("own-files-e-limit");
+        for (name, action) in [("a", "delete"), ("b", "add"), ("c", "add")] {
+            let depot = format!("//depot/wd/{name}.txt");
+            seed_source_file(&root, &state, &depot, b"body\n", "add");
+            if action == "delete" {
+                add_second_revision(&root, &state, &depot, action, b"body\n");
+            }
+        }
+        let files = |args: &[&str]| run(&root, &state, &[cwd_args("user-files", &ws, args)]);
+        let rows = |frames: &[Message]| -> Vec<String> {
+            frames
+                .iter()
+                .filter_map(|f| f.get_str("depotFile").map(str::to_string))
+                .collect()
+        };
+        let no_such = |frames: &[Message], operand: &str| {
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("[%argc% - no|No] such file(s).")
+                    && frame.get_str("argc") == Some(operand)
+            })
+        };
+        let all = "//depot/wd/...";
+        let b = "//depot/wd/b.txt";
+        let c = "//depot/wd/c.txt";
+        let a = "//depot/wd/a.txt";
+
+        let frames = files(&["-e", "-m", "1", all]);
+        assert_eq!(rows(&frames), [b], "{frames:#?}");
+        let frames = files(&["-e", "-m", "2", all]);
+        assert_eq!(rows(&frames), [b, c], "{frames:#?}");
+        let frames = files(&["-e", "-m", "0", all]);
+        assert_eq!(rows(&frames), [b, c], "{frames:#?}");
+        let frames = files(&["-m", "0", all]);
+        assert_eq!(rows(&frames), [a, b, c], "{frames:#?}");
+
+        let frames = files(&["-e", "-m", "0", a]);
+        assert!(rows(&frames).is_empty(), "{frames:#?}");
+        assert!(no_such(&frames, a), "{frames:#?}");
+
+        let frames = files(&["-e", a, b]);
+        assert_eq!(rows(&frames), [b], "{frames:#?}");
+        assert!(no_such(&frames, a), "{frames:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outdated_submit_uses_out_of_date_wording_and_sync_skips_duplicate() {
+        let (root, state, ws) = case_workspace("outdated-wording");
+        let depot = "//depot/wg/a.txt";
+        seed_source_file(&root, &state, depot, b"one\n", "add");
+        add_second_revision(&root, &state, depot, "edit", b"two\n");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", depot);
+            st.have.insert(key.clone(), format!("{ws}/wg/a.txt"));
+            st.have_rev.insert(key, 1);
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: format!("{ws}/wg/a.txt"),
+                change: 0,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-submit", &ws, &["-d", "outdated"])],
+        );
+        let lines = message_lines(&frames);
+        assert!(
+            lines.contains(&format!("{depot} - must resolve before submitting")),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&format!("{depot} - must resolve #2")), "{lines:?}");
+        assert!(
+            has_fmt(&frames, "Out of date files must be resolved or reverted."),
+            "{frames:#?}"
+        );
+        assert!(
+            has_fmt(
+                &frames,
+                "Submit failed -- fix problems above then use 'p4 submit -c %change%'."
+            ),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "Merges still pending"), "{frames:#?}");
+        let change = {
+            let st = state.read_ok();
+            assert_eq!(
+                st.have_rev.get(&have_key("wsa", depot)).copied(),
+                Some(1),
+                "the refused submit keeps the workspace revision"
+            );
+            let rec = st.resolves.get(&resolve_key("wsa", depot)).unwrap();
+            assert_eq!(
+                (rec.source_rev, rec.base_rev, rec.resolved),
+                (2, 1, false)
+            );
+            let change = st.opened.values().next().unwrap().change;
+            assert!(change > 0 && st.changes[&change].status == "pending");
+            change
+        };
+
+        // Repeating submit -c on the pending change before sync reports the
+        // pending merge only, not the out-of-date lines again.
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-submit", &ws, &["-c", &change.to_string()])],
+        );
+        let lines = message_lines(&frames);
+        assert!(
+            lines.contains(&format!("//wsa/wg/a.txt - must resolve {depot}#2")),
+            "{lines:?}"
+        );
+        assert!(
+            has_fmt(&frames, "Merges still pending -- use 'resolve' to merge files."),
+            "{frames:#?}"
+        );
+        assert!(
+            has_fmt(
+                &frames,
+                "Submit failed -- fix problems above then use 'p4 submit -c %change%'."
+            ),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "Out of date files must be resolved or reverted."), "{frames:#?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("must resolve before submitting")),
+            "{lines:?}"
+        );
+        assert_eq!(state.read_ok().resolves.len(), 1);
+
+        let opened = run(&root, &state, &[p4_args("user-opened", &ws, &[])]);
+        let row = opened
+            .iter()
+            .find(|f| f.get_str("depotFile") == Some(depot))
+            .expect("opened row");
+        assert_eq!(row.get_str("workRev"), Some("#2"), "{opened:#?}");
+
+        let frames = run(&root, &state, &[p4_args("user-sync", &ws, &["wg/a.txt"])]);
+        assert!(
+            frames.iter().any(|f| {
+                f.get_str("fmt0") == Some("%depotFile%%workRev% - is opened and not being changed")
+                    && f.get_str("depotFile") == Some(depot)
+                    && f.get_str("workRev") == Some("#2")
+            }),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "must resolve"), "{frames:#?}");
+        assert_eq!(
+            state
+                .read_ok()
+                .have_rev
+                .get(&have_key("wsa", depot))
+                .copied(),
+            Some(2)
+        );
+        let again = run(&root, &state, &[p4_args("user-sync", &ws, &["wg/a.txt"])]);
+        assert!(has_fmt(&again, "up-to-date"), "{again:#?}");
+
+        // Without an earlier refused submit, sync records the new head and
+        // warns that it must be resolved.
+        let other = "//depot/wg/b.txt";
+        seed_source_file(&root, &state, other, b"one\n", "add");
+        add_second_revision(&root, &state, other, "edit", b"two\n");
+        {
+            let mut st = state.write_ok();
+            st.opened.clear();
+            st.resolves.clear();
+            let key = have_key("wsa", other);
+            st.have.insert(key.clone(), format!("{ws}/wg/b.txt"));
+            st.have_rev.insert(key, 1);
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: other.to_string(),
+                action: "edit".to_string(),
+                local_file: format!("{ws}/wg/b.txt"),
+                change: 0,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let frames = run(&root, &state, &[p4_args("user-sync", &ws, &["wg/b.txt"])]);
+        let lines = message_lines(&frames);
+        assert!(
+            lines.contains(&format!("{other}#2 - is opened and not being changed")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("must resolve #2 before submitting")),
+            "{lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outdated_submit_lists_pending_merges_with_out_of_date_files() {
+        let (root, state, ws) = case_workspace("outdated-mixed");
+        let (f, g) = ("//depot/wg/f.txt", "//depot/wg/g.txt");
+        for (depot, have) in [(f, 2), (g, 1)] {
+            seed_source_file(&root, &state, depot, b"one\n", "add");
+            add_second_revision(&root, &state, depot, "edit", b"two\n");
+            let name = depot.rsplit('/').next().unwrap();
+            let local = format!("{ws}/wg/{name}");
+            let mut st = state.write_ok();
+            let key = have_key("wsa", depot);
+            st.have.insert(key.clone(), local.clone());
+            st.have_rev.insert(key, have);
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: local,
+                change: 0,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let local_f = format!("{ws}/wg/f.txt");
+        let client_f = "//wsa/wg/f.txt".to_string();
+        state.write_ok().resolves.insert(
+            resolve_key("wsa", f),
+            ResolveRecord {
+                depot: f.to_string(),
+                client: "wsa".to_string(),
+                local: local_f.clone(),
+                action: "sync".to_string(),
+                source_depot: f.to_string(),
+                source_rev: 2,
+                base_rev: 1,
+                target_rev: 1,
+                note: "file is open; sync left the workspace copy unchanged".to_string(),
+                ..Default::default()
+            },
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-submit", &ws, &["-d", "mixed"])],
+        );
+        let lines = message_lines(&frames);
+        let merge_at = lines
+            .iter()
+            .position(|line| line == &format!("{client_f} - must resolve {f}#2"))
+            .unwrap_or_else(|| panic!("missing pending merge line: {lines:?}"));
+        let out_of_date_at = lines
+            .iter()
+            .position(|line| line == &format!("{g} - must resolve before submitting"))
+            .unwrap_or_else(|| panic!("missing out-of-date line: {lines:?}"));
+        assert!(merge_at < out_of_date_at, "{lines:?}");
+        let out_err = frames
+            .iter()
+            .position(|f| f.get_str("fmt0") == Some("Out of date files must be resolved or reverted."))
+            .expect("out-of-date error");
+        let merge_err = frames
+            .iter()
+            .position(|f| {
+                f.get_str("fmt0")
+                    == Some("Merges still pending -- use 'resolve' to merge files.")
+            })
+            .expect("merge pending error");
+        assert!(out_err < merge_err, "{frames:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_submit_locks_opens_and_revert_reports_unlocked() {
+        let (root, state, ws) = case_workspace("submit-lock-revert");
+        for name in ["a", "b"] {
+            let depot = format!("//depot/{name}");
+            seed_source_file(&root, &state, &depot, b"one\n", "add");
+            let key = have_key("wsa", &depot);
+            let mut st = state.write_ok();
+            st.have.insert(key.clone(), format!("{ws}/{name}"));
+            st.have_rev.insert(key, 1);
+        }
+        run(&root, &state, &[cwd_args("user-edit", &ws, &["a", "b"])]);
+        let open = |name: &str| {
+            let mut msg = cwd_args("dm-LbrOpen", &ws, &[]);
+            msg.put("path", format!("{ws}/{name}"));
+            msg
+        };
+        let answer = |func: &str| {
+            let mut msg = cwd_args(func, &ws, &[]);
+            msg.put("handle", "submit");
+            msg
+        };
+        let frames = run(
+            &root,
+            &state,
+            &[
+                cwd_args("user-submit", &ws, &["-d", "missing"]),
+                open("a"),
+                answer("lbr-ForsakeFile"),
+                open("b"),
+                answer("dm-SubmitFile"),
+            ],
+        );
+        let submit_lines = message_lines(&frames);
+        assert!(
+            submit_lines
+                .iter()
+                .any(|line| line.contains("Submit aborted")),
+            "{submit_lines:?}"
+        );
+        {
+            let st = state.read_ok();
+            let locked: Vec<bool> = st.opened.values().map(|open| open.locked).collect();
+            assert!(!locked.is_empty() && locked.iter().all(|locked| *locked), "{locked:?}");
+            assert!(st.changes.values().any(|change| change.status == "pending"));
+        }
+        let revert = p4_args("user-revert", &ws, &["//..."]);
+        let mut answers = Vec::new();
+        for name in ["a", "b"] {
+            let mut msg = Message::new();
+            msg.put("path", format!("{ws}/{name}"))
+                .put("status", "modified")
+                .put("func", "server-ReleaseFile");
+            answers.push(msg);
+        }
+        let frames = run(&root, &state, &[revert, answers[0].clone(), answers[1].clone()]);
+        let lines = message_lines(&frames);
+        assert!(
+            lines.contains(&"//depot/a#1 - was edit, unlocked and reverted".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"//depot/b#1 - was edit, unlocked and reverted".to_string()),
+            "{lines:?}"
+        );
+        assert!(state.read_ok().opened.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -61711,10 +62336,19 @@ mod metadata_read_tests {
         use_store: bool,
     ) -> (Vec<FileListRow>, ListingStats) {
         let mut rows = Vec::new();
-        let stats = for_each_listing_row(state, root, user, patterns, max, use_store, |row| {
-            rows.push(row);
-            Ok(())
-        })
+        let stats = for_each_listing_row_filtered(
+            state,
+            root,
+            user,
+            patterns,
+            max,
+            use_store,
+            &|_| false,
+            |row| {
+                rows.push(row);
+                Ok(())
+            },
+        )
         .unwrap();
         (rows, stats)
     }
@@ -61899,10 +62533,11 @@ mod metadata_read_tests {
         state.protects = "write alice * * //...\nread alice * * -//depot/hidden.txt\n".to_string();
         let (root, root_s) = persisted("listing-access", &mut state);
         let state = Arc::new(RwLock::new(state));
-        let cases: [&[&str]; 4] = [
+        let cases: [&[&str]; 5] = [
             &["//depot/..."],
             &["-e", "//depot/..."],
             &["-m", "2", "//depot/..."],
+            &["-e", "-m", "1", "//depot/..."],
             &["-e", "-m", "2", "//depot/..."],
         ];
 
@@ -61921,11 +62556,11 @@ mod metadata_read_tests {
         assert!(b < c, "depot order changed");
         assert!(!text.contains("a.deleted"));
 
-        // -m limits the selected rows before -e drops deleted entries.
+        // -e drops deleted entries before -m limits the selected live rows.
         let text = run_files(&state, &root_s, "alice", &["-e", "-m", "2", "//depot/..."]);
         assert!(!text.contains("a.deleted"));
         assert!(text.contains("//depot/b.txt"));
-        assert!(!text.contains("//depot/c.txt"));
+        assert!(text.contains("//depot/c.txt"));
         match previous {
             Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
             None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),

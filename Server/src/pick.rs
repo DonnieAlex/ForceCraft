@@ -361,7 +361,9 @@ pub(super) fn files(
 ) -> std::io::Result<()> {
     let has = |flag: &str| args.iter().any(|arg| *arg == flag.as_bytes());
     let (every, living) = (has("-a"), has("-e"));
-    let mut left = flag_value(args, "-m").and_then(|max| max.parse().ok()).unwrap_or(usize::MAX);
+    let mut left = flag_value(args, "-m")
+        .and_then(|max| max.parse().ok())
+        .map_or(usize::MAX, |max: usize| if max == 0 { usize::MAX } else { max });
     let mut named = file_operands(args, &["-m"]);
     if named.is_empty() {
         if FOREIGN.with(|foreign| foreign.get()) {
@@ -399,10 +401,15 @@ pub(super) fn files(
                 listed
             });
             let mut found = false;
+            let mut skipped_deleted = false;
             for (depot, file) in &named {
                 for (rev, action, change) in pick.revisions(&st, depot, file, every) {
+                    if living && deletes_file(action) {
+                        skipped_deleted = true;
+                        continue;
+                    }
                     found = true;
-                    if rows.len() < left && !(living && deletes_file(action)) {
+                    if rows.len() < left {
                         let time = file.revisions.iter().find(|known| known.rev == rev).map_or(file.head_time, |known| known.time);
                         let kind = file.head_type.clone();
                         rows.push((depot.to_string(), rev, action.to_string(), change, kind, time.to_string()));
@@ -414,7 +421,7 @@ pub(super) fn files(
             } else if hidden_matched && !visible_matched {
                 Some(hidden_refusal(&typed))
             } else {
-                Some(pick.nothing(&st, client, !named.is_empty()))
+                Some(pick.nothing(&st, client, !named.is_empty() && !skipped_deleted))
             }
         };
         if let Some(refusal) = refusal {

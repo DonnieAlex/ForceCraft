@@ -32,25 +32,24 @@ Targeted and full server tests (release test profile not required):
        and master's timezone-rendering pick tests)
   cargo test --locked -p forcecraft
     -> lib 265 passed, 0 failed
-       bin 734 passed, 0 failed, 1 ignored
+       bin 741 passed, 0 failed, 1 ignored
        replication_forward 23 passed, 0 failed
        server_cli 5 passed, 0 failed
-       total 1027 passed, 0 failed, 1 ignored
-  (merged branch head on current master 0d6007f, including #744 shelf, #741
-   structured-answer field completion, #743 changelist parity and #747
-   timezone-aware date rendering)
+       total 1034 passed, 0 failed, 1 ignored
+  (merged branch head on current master 55da285, including #744 shelf, #741
+   structured-answer field completion, #743 changelist parity, #747
+   timezone-aware date rendering and #746 delete/merge wording)
 
-Server parity after merging current master (0d6007f):
+Server parity after merging current master (55da285):
   P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4d \
   P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
   SERVER_BIN=/home/alessio/OpenCodeProjects/p4d/fc-wt-751/target/release/forcecraft \
   PARITY_TMPDIR=/home/alessio/OpenCodeProjects/p4d/issue-751-work \
   scripts/parity-server.sh --keep --timeout 20
-    -> 349 passed, 0 failed, 6 known differences, 355 total (exit 0)
-       kept sandbox /home/alessio/OpenCodeProjects/p4d/issue-751-work/forcecraft-parity-server.3SDBNP
-  The active known list matches master's 6 labels (`delete: files -e`,
-  `delete: edit old`, `disk: revert`, `merge: outdated submit`,
-  `merge: sync`, `end: verify`); #751 removes none.
+    -> 354 passed, 0 failed, 1 known difference, 355 total (exit 0)
+       kept sandbox /home/alessio/OpenCodeProjects/p4d/issue-751-work/forcecraft-parity-server.QIiP2z
+  The active known list matches master's single label `end: verify`; #751
+  removes none.
 
 Authorization parity (local reference client and our client against our
 server, shadowing the reference server behaviour):
@@ -61,7 +60,7 @@ server, shadowing the reference server behaviour):
   The script's three hidden-path print cases now expect the reference wording
   "protected namespace - access denied", action polarity treats a file-level
   permission warning (exit 0) as denied, and the unopened open-only lock case
-  is allowed after the permission-ordering fix; see 1867 for the owner note
+  is allowed after the permission-ordering fix; see 1870 for the owner note
   on those script changes.
 
 Release build:
@@ -74,5 +73,5 @@ Documentation and hygiene checks:
   git diff --check -> clean (no output)
   bash -n scripts/parity-authz.sh -> clean
   ./scripts/check-evidence-index.sh
-    -> evidence-index: ok: 1867 numbered files, contiguous 1..1867, all indexed
-  (protection records renumbered 1864-1867 after merging master 0d6007f)
+    -> evidence-index: ok: 1870 numbered files, contiguous 1..1870, all indexed
+  (protection records renumbered 1867-1870 after merging master 55da285)
